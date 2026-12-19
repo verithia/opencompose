@@ -12,7 +12,7 @@ use crate::ai::project_instructions::{self, ProjectInstructions};
 use crate::state::AppState;
 use crate::state::{UndoEdit, UndoScope};
 
-use super::shared::{ProjectSnapshot, resync_with_undo, snapshot};
+use super::shared::{ProjectSnapshot, snapshot};
 
 /// Build AI context for editing a subtree.
 #[tauri::command]
@@ -43,7 +43,10 @@ pub fn ai_validate_edit(
     target_path: String,
     state: State<AppState>,
 ) -> Result<oc_dsl::ai::ValidationResult, String> {
-    Ok(validate_agent_edit(&state, new_dsl, target_path))
+    let mut validation = validate_agent_edit(&state, new_dsl, target_path);
+    // The editor already has the source and consumes only errors and validity.
+    validation.parsed_dsl = None;
+    Ok(validation)
 }
 
 pub(crate) fn validate_agent_edit(
@@ -56,37 +59,35 @@ pub(crate) fn validate_agent_edit(
         return validate_edit_in_project(&inner, new_dsl, target_path);
     };
     drop(inner);
-    validate_clip(
-        &input.document.project,
-        &input.source,
-        &new_dsl,
-        &target_path,
-    )
+    validate_clip(&input, &new_dsl, &target_path)
 }
 
 fn validate_clip(
-    project: &oc_dsl::authored::Project,
-    source: &str,
+    input: &crate::agent_tools::clips::ClipInput,
     new_dsl: &str,
     target_path: &str,
 ) -> oc_dsl::ai::ValidationResult {
-    match crate::agent_tools::clips::replacement(project, source, target_path, new_dsl) {
+    match input.stage_replacement(target_path, new_dsl) {
         Ok(candidate) => oc_dsl::ai::ValidationResult {
             valid: true,
             errors: vec![],
-            parsed_dsl: Some(candidate.source),
-            warnings: candidate.warnings.into_iter().map(|w| w.message).collect(),
+            parsed_dsl: Some(candidate.source.into_inner()),
+            warnings: crate::agent_tools::warnings::WarningPage::preview(&candidate.warnings),
         },
         Err(error) => oc_dsl::ai::ValidationResult {
             valid: false,
-            errors: vec![if error.message.contains(&*error.hint) {
-                format!("{}: {}", error.code, error.message)
-            } else {
-                format!("{}: {}. {}", error.code, error.message, error.hint)
-            }],
+            errors: vec![clip_validation_message(&error)],
             parsed_dsl: None,
             warnings: vec![],
         },
+    }
+}
+
+pub(crate) fn clip_validation_message(error: &crate::state::clip_document::Issue) -> String {
+    if error.message.contains(&*error.hint) {
+        format!("{}: {}", error.code, error.message)
+    } else {
+        format!("{}: {}. {}", error.code, error.message, error.hint)
     }
 }
 
@@ -101,8 +102,8 @@ pub fn validate_edit_in_project(
     new_dsl: String,
     target_path: String,
 ) -> oc_dsl::ai::ValidationResult {
-    if let Some(doc) = &inner.authored {
-        return validate_clip(&doc.project, &inner.dsl_source, &new_dsl, &target_path);
+    if let Some(input) = crate::agent_tools::clips::ClipInput::capture(inner) {
+        return validate_clip(&input, &new_dsl, &target_path);
     }
     let edit = oc_dsl::ai::AiEdit {
         new_dsl,
@@ -177,9 +178,34 @@ pub(crate) fn clip_errors(after: String) -> Vec<String> {
         .collect()
 }
 
+pub(crate) fn reviewed_edit_errors(
+    state: &AppState,
+    before: &str,
+    after: &crate::ai::agent_loop::Document,
+    owner: &str,
+) -> Result<Vec<String>, String> {
+    let inner = state.lock_inner();
+    if after.epoch.is_none() {
+        return introduced_by_change(&inner, before, &after.dsl);
+    }
+    // Only the installed reader for this exact publication can supply the
+    // semantic result. Detached text still needs its own validation.
+    if after.matches_clip(&inner, owner)
+        && let Some(session) = inner
+            .authored
+            .as_ref()
+            .and_then(|clip| clip.session.as_ref())
+        && session.validated_source(&after.dsl)
+    {
+        return Ok(Vec::new());
+    }
+    drop(inner);
+    Ok(clip_errors(after.dsl.to_string()))
+}
+
+crate::commands::score_ipc::score_command! {[]
 /// Apply a validated AI edit to the project.
 /// The edit is recorded in the undo stack as a patch with a descriptive label.
-#[tauri::command]
 pub fn ai_apply_edit(
     new_dsl: String,
     target_path: String,
@@ -189,6 +215,7 @@ pub fn ai_apply_edit(
     let mut inner = state.lock_inner();
     apply_edit_to_project(&mut inner, new_dsl, target_path, expected_dsl)
 }
+}
 
 /// Apply an edit atomically: nothing changes when it fails validation.
 pub fn apply_edit_to_project(
@@ -197,6 +224,16 @@ pub fn apply_edit_to_project(
     target_path: String,
     expected_dsl: String,
 ) -> Result<ProjectSnapshot, String> {
+    apply_agent_score_edit(inner, new_dsl, target_path, expected_dsl.into())?;
+    Ok(snapshot(inner))
+}
+
+pub(crate) fn apply_agent_score_edit(
+    inner: &mut crate::state::AppStateInner,
+    new_dsl: String,
+    target_path: String,
+    expected_dsl: oc_dsl::authored::Shared<String>,
+) -> Result<(), String> {
     // Applying straight from a proposal would land on whichever preview side is
     // on screen; the preview must be accepted or declined first.
     inner.require_score()?;
@@ -217,14 +254,12 @@ pub fn apply_edit_to_project(
     let result = oc_dsl::ai::apply_edit_in(&mut candidate, &edit, root.as_deref())?;
     inner.project = candidate;
 
-    // Use resync_with_undo for standard undo push + audio preload
-    resync_with_undo(
+    super::shared::resync_score_source_with_undo(
         inner,
         old_project,
+        Some(result.dsl_text),
         UndoEdit::new("AI edit", UndoScope::Project),
     )?;
-    // Override DSL with AI result text (preserves subtree formatting)
-    inner.dsl_source = result.dsl_text;
     // Keep a recovery copy of every applied edit: a process killed between
     // timer ticks must not lose the turn's work.
     crate::autosave::flush_dirty(inner);
@@ -235,7 +270,7 @@ pub fn apply_edit_to_project(
     if let Err(reason) = crate::project_persist::flush(inner) {
         log::error!("[ai] applied edit not written to the project file: {reason}");
     }
-    Ok(snapshot(inner))
+    Ok(())
 }
 
 /// What a recovery committed, and whether the file took it.
@@ -257,6 +292,8 @@ pub struct RecoveredBatch {
 /// conversation; committing it only keeps edits that already landed. A batch
 /// an external client opened is that client's to finish, so it is left alone.
 /// Calling this with no open batch and calling it twice are both no-ops.
+/// A remounted panel may have missed the provisional edits, so the recovery
+/// supplies the complete committed publication for hydration.
 pub fn recover_panel_batch(state: &AppState) -> Result<Option<RecoveredBatch>, String> {
     let Some(saved) = crate::ai::agent_loop::host::commit_stranded(state)? else {
         return Ok(None);

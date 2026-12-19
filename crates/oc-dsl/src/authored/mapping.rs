@@ -22,7 +22,7 @@ impl AutomationClip {
             return Err("mapping requires an envelope on a continuous effect parameter".into());
         }
         for p in &self.points {
-            if p.bezier.is_some()
+            if p.playback_curve().is_err()
                 || p.tension
                     .is_some_and(|t| p.curve != Some(Curve::Smooth) || !(0.0..=1.0).contains(&t))
                 || p.curvature.is_some_and(|k| {

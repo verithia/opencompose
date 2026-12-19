@@ -374,8 +374,8 @@ pub(crate) fn summary(project: &ast::Project, revision: u64) -> Result<Value, St
     }))
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Add a section.
-#[tauri::command]
 pub fn add_section(
     name: String,
     start: ast::BarBeat,
@@ -393,6 +393,7 @@ pub fn add_section(
         UndoEdit::new("add section", UndoScope::Project),
     )?;
     Ok(snapshot(&inner))
+}
 }
 
 /// Update a section.
@@ -425,8 +426,8 @@ pub fn set_section(
     Ok(snapshot(&inner))
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Remove a section.
-#[tauri::command]
 pub fn remove_section(name: String, state: State<AppState>) -> Result<ProjectSnapshot, String> {
     let mut inner = state.lock_inner();
     let old_project = inner.project.clone();
@@ -437,4 +438,5 @@ pub fn remove_section(name: String, state: State<AppState>) -> Result<ProjectSna
         UndoEdit::new("remove section", UndoScope::Project),
     )?;
     Ok(snapshot(&inner))
+}
 }

@@ -40,23 +40,7 @@ impl ClipDefinition {
                     duration.checked_mul(stretch)?.checked_div(speed)?,
                 ));
             }
-            ClipContent::Instrument(clip) => {
-                for instrument in &clip.instruments {
-                    let mut cursor = Rational::zero();
-                    for event in &instrument.events {
-                        let Some(start) = local_start(event.position.as_ref(), cursor) else {
-                            return Ok(Extent::PlacementDependent);
-                        };
-                        let Some(duration) = event.duration() else {
-                            cursor = advance(clip.step, start, start)?;
-                            continue;
-                        };
-                        let end = start.checked_add(duration)?;
-                        latest = latest.max(end);
-                        cursor = advance(clip.step, start, end)?;
-                    }
-                }
-            }
+            ClipContent::Instrument(clip) => return clip.visit_event_ends(|_, _, _| {}),
             ClipContent::Automation(clip) => {
                 let mut cursor = Rational::zero();
                 for point in &clip.points {
@@ -69,6 +53,98 @@ impl ClipDefinition {
             }
         }
         Ok(Extent::Musical(latest))
+    }
+}
+
+impl InstrumentClip {
+    /// Visit each duration-bearing event's end in clip-local quarters, with
+    /// its instrument and event indices, and return the inferred extent.
+    /// A dependent extent or error may leave the visitor with a partial scan.
+    pub fn visit_event_ends(
+        &self,
+        mut visit: impl FnMut(usize, usize, Rational),
+    ) -> Result<Extent, UnitError> {
+        let mut latest = Rational::zero();
+        for (part, instrument) in self.instruments.iter().enumerate() {
+            let mut cursor = Rational::zero();
+            for (index, event) in instrument.events.iter().enumerate() {
+                let Some(start) = local_start(event.position.as_ref(), cursor) else {
+                    return Ok(Extent::PlacementDependent);
+                };
+                let Some(duration) = event.duration() else {
+                    cursor = advance(self.step, start, start)?;
+                    continue;
+                };
+                let end = start.checked_add(duration)?;
+                latest = latest.max(end);
+                visit(part, index, end);
+                cursor = advance(self.step, start, end)?;
+            }
+        }
+        Ok(Extent::Musical(latest))
+    }
+}
+
+impl AutomationClip {
+    /// Locate an inserted anchor on the selected placement's first pass.
+    /// Source validation checks the result on all passes and linked placements.
+    pub fn insertion_index(
+        &self,
+        project: &Project,
+        placement: &Placement,
+        position: &Position,
+    ) -> Result<usize, window::WindowError> {
+        let clock = window::Clock::new(&project.properties())?;
+        let (start, _, _) = clock.span(placement)?;
+        let origin = clock.origin(start, placement.offset)?;
+        self.insertion_index_at_origin(&clock, origin, position)
+    }
+
+    /// Locate an inserted anchor in the source editor's clock at project zero.
+    pub fn source_insertion_index(
+        &self,
+        project: &Project,
+        position: &Position,
+    ) -> Result<usize, window::WindowError> {
+        let clock = window::Clock::new(&project.properties())?;
+        self.insertion_index_at_origin(&clock, Rational::zero(), position)
+    }
+
+    fn insertion_index_at_origin(
+        &self,
+        clock: &window::Clock,
+        origin: Rational,
+        position: &Position,
+    ) -> Result<usize, window::WindowError> {
+        let target = clock.local(origin, position)?;
+        let mut cursor = origin;
+        for (index, point) in self.points.iter().enumerate() {
+            let at = match &point.position {
+                Some(position) => clock.local(origin, position)?,
+                None => cursor,
+            };
+            if at >= target {
+                return Ok(index);
+            }
+            cursor = advance(self.step, at, at)?;
+        }
+        Ok(self.points.len())
+    }
+
+    /// Resolve a fixed-step point without baking any placement's tempo into
+    /// its source. An elapsed predecessor makes that impossible in general.
+    pub fn musical_anchor(&self, index: usize) -> Option<Rational> {
+        let points = self.points.get(..=index)?;
+        let start = points
+            .iter()
+            .rposition(|p| p.position.is_some())
+            .unwrap_or(0);
+        let mut cursor = Rational::zero();
+        for point in &points[start..index] {
+            let at = local_start(point.position.as_ref(), cursor)?;
+            cursor = advance(self.step, at, at).ok()?;
+        }
+        local_start(points[index].position.as_ref(), cursor)
     }
 }
 

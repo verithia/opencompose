@@ -82,8 +82,8 @@ pub(crate) fn update_track_mix_inner(
     )
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Update one track mix settings.
-#[tauri::command]
 pub fn update_track_mix(
     track_index: usize,
     volume_db: Option<f64>,
@@ -93,6 +93,7 @@ pub fn update_track_mix(
     let mut inner = state.lock_inner();
     update_track_mix_inner(&mut inner, track_index, volume_db, pan)?;
     Ok(snapshot(&inner))
+}
 }
 
 /// Open a mixer fader drag. The pre-gesture project is kept until the pointer
@@ -179,8 +180,8 @@ fn track_index_of(target: &str) -> Option<usize> {
     target.strip_prefix("track:")?.parse().ok()
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Set the master volume in dB.
-#[tauri::command]
 pub fn set_master_volume(
     volume_db: f64,
     state: State<AppState>,
@@ -211,9 +212,10 @@ pub fn set_master_volume(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Mute or unmute one track.
-#[tauri::command]
 pub fn set_track_mute(
     track_index: usize,
     mute: bool,
@@ -235,9 +237,10 @@ pub fn set_track_mute(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Solo or unsolo one track.
-#[tauri::command]
 pub fn set_track_solo(
     track_index: usize,
     solo: bool,
@@ -258,6 +261,7 @@ pub fn set_track_solo(
         UndoEdit::new("track solo", UndoScope::MixerLevels),
     )?;
     Ok(snapshot(&inner))
+}
 }
 
 fn bus_mut<'a>(project: &'a mut ast::Project, name: &str) -> Result<&'a mut ast::Bus, String> {
@@ -288,8 +292,8 @@ pub(crate) fn apply_bus_mix(
     Ok(())
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Update any subset of a bus return's fader, mute and solo as one undo entry.
-#[tauri::command]
 pub fn update_bus_mix(
     name: String,
     volume_db: Option<f64>,
@@ -310,9 +314,10 @@ pub fn update_bus_mix(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Mute or unmute one bus.
-#[tauri::command]
 pub fn set_bus_mute(
     name: String,
     mute: bool,
@@ -320,9 +325,10 @@ pub fn set_bus_mute(
 ) -> Result<ProjectSnapshot, String> {
     update_bus_mix(name, None, Some(mute), None, state)
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Solo or unsolo one bus.
-#[tauri::command]
 pub fn set_bus_solo(
     name: String,
     solo: bool,
@@ -330,9 +336,10 @@ pub fn set_bus_solo(
 ) -> Result<ProjectSnapshot, String> {
     update_bus_mix(name, None, None, Some(solo), state)
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Rename one track.
-#[tauri::command]
 pub fn rename_track(
     track_index: usize,
     new_name: String,
@@ -357,6 +364,7 @@ pub fn rename_track(
         UndoEdit::new("track rename", UndoScope::Project),
     )?;
     Ok(snapshot(&inner))
+}
 }
 
 // ============================================================================
@@ -475,8 +483,8 @@ pub(crate) fn apply_set_track_output_port(
     Ok(())
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Select a track output port.
-#[tauri::command]
 pub fn set_track_output_port(
     track_index: usize,
     port: u16,
@@ -493,9 +501,10 @@ pub fn set_track_output_port(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Route a track to a bus or the master.
-#[tauri::command]
 pub fn set_track_output(
     track_index: usize,
     output: String,
@@ -510,6 +519,7 @@ pub fn set_track_output(
         UndoEdit::new("track output", UndoScope::MixerRouting),
     )?;
     Ok(snapshot(&inner))
+}
 }
 
 /// Add or replace the send from one track tap into a bus.
@@ -809,8 +819,8 @@ pub(crate) fn apply_remove_control_route(
     Ok(())
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Connect a control source to a device's control input in the selected node.
-#[tauri::command]
 pub fn add_control_route(
     owner: String,
     target: String,
@@ -827,9 +837,10 @@ pub fn add_control_route(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Disconnect a device's control input in the selected node.
-#[tauri::command]
 pub fn remove_control_route(
     owner: String,
     target: String,
@@ -845,8 +856,9 @@ pub fn remove_control_route(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 // Tauri command arity is the frontend IPC contract.
 #[allow(clippy::too_many_arguments)]
 /// Add a send from a track to a bus. `pre_fader` defaults to post-fader.
@@ -887,8 +899,9 @@ pub fn add_send(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 // Tauri command arity is the frontend IPC contract.
 #[allow(clippy::too_many_arguments)]
 /// Update one existing send. Missing fields keep their current value.
@@ -946,6 +959,7 @@ pub fn set_send(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
 /// Move one existing send to another bus without touching its level, tap or pan.
 pub(crate) fn apply_set_send_target(
@@ -984,8 +998,8 @@ pub(crate) fn apply_set_send_target(
     Ok(())
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Re-point a send at another bus as one undo entry.
-#[tauri::command]
 pub fn set_send_target(
     track_index: usize,
     from_bus: String,
@@ -1012,9 +1026,10 @@ pub fn set_send_target(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Remove a send from a track
-#[tauri::command]
 pub fn remove_send(
     track_index: usize,
     bus_name: String,
@@ -1045,10 +1060,11 @@ pub fn remove_send(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Set presentation/solo overrides on one channel. `None` leaves a field
 /// unchanged; an empty string clears the display name or colour.
-#[tauri::command]
 pub fn set_track_channel_overrides(
     track_index: usize,
     display_name: Option<String>,
@@ -1092,6 +1108,7 @@ pub fn set_track_channel_overrides(
         UndoEdit::new("channel overrides", UndoScope::MixerLevels),
     )?;
     Ok(snapshot(&inner))
+}
 }
 
 /// First bus-routing cycle in the project, if any.
@@ -1143,8 +1160,8 @@ pub(crate) fn apply_add_bus(
     Ok(name)
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Add a bus.
-#[tauri::command]
 pub fn add_bus(
     name: String,
     routes: Vec<String>,
@@ -1159,6 +1176,7 @@ pub fn add_bus(
         UndoEdit::new("add bus", UndoScope::MixerRouting),
     )?;
     Ok(snapshot(&inner))
+}
 }
 
 /// Typed refusal for one bus route edit.
@@ -1190,8 +1208,8 @@ impl std::fmt::Display for BusRoutesError {
     }
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Set a bus routing graph.
-#[tauri::command]
 pub fn set_bus_routes(
     name: String,
     routes: Vec<String>,
@@ -1207,6 +1225,7 @@ pub fn set_bus_routes(
         UndoEdit::new("bus routing", UndoScope::MixerRouting),
     )?;
     Ok(snapshot(&inner))
+}
 }
 
 pub(crate) fn set_bus_routes_in_project(
@@ -1387,8 +1406,8 @@ pub(crate) fn apply_remove_bus(
     remove_bus_references(project, name)
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Remove a bus.
-#[tauri::command]
 pub fn remove_bus(
     name: String,
     reroute: Option<bool>,
@@ -1403,6 +1422,7 @@ pub fn remove_bus(
         UndoEdit::new("remove bus", UndoScope::MixerRouting),
     )?;
     Ok(snapshot(&inner))
+}
 }
 
 /// Remove a bus and every edge that targets it. Keeping dangling sends or
@@ -1458,9 +1478,123 @@ mod tests {
             // otherwise the first commit would diff against a raw parse.
             inner.project = oc_dsl::parse(SONG).unwrap();
             oc_dsl::instruments::apply_defaults(&mut inner.project);
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         }
         state
+    }
+
+    fn check_volumes(desktop: &serde_json::Value, expected: &[f64]) {
+        let slots = &desktop["edit_patch"]["score"]["tracks"];
+        assert_eq!(slots["changed"], serde_json::json!([]));
+        assert_eq!(desktop["project"]["tracks"], serde_json::json!([]));
+        let edits = slots["edits"].as_array().unwrap();
+        assert_eq!(edits.len(), expected.len());
+        for (i, volume) in expected.iter().enumerate() {
+            assert_eq!(
+                edits[i],
+                serde_json::json!([i, {"Fields":{
+                    "remove": [], "put": [["mix", {"Fields":{
+                        "remove": [], "put": [["volume_db", {"Set":volume}]]
+                    }}]]
+                }}])
+            );
+        }
+    }
+
+    #[test]
+    fn a_no_edit_batch_does_not_claim_a_mixer_touch_or_clear_redo() {
+        use crate::commands::{DocumentBase, shared::published_score};
+        use crate::state::{TransactionAction, TransactionBaseMode};
+
+        for action in [TransactionAction::Commit, TransactionAction::Rollback] {
+            let state = state();
+            let stamp = {
+                let mut inner = state.lock_inner();
+                inner.audio.set_automatic_preload(false);
+                update_track_mix_inner(&mut inner, 0, Some(-3.0), None).unwrap();
+                inner.undo_step().unwrap();
+                begin_mixer_touch_inner(&mut inner, "track:0").unwrap();
+                update_mixer_touch_inner(&mut inner, "track:0", Some(-8.0), None).unwrap();
+                DocumentBase::capture(&inner)
+            };
+            state
+                .begin_owned_transaction("empty".into(), "agent".into())
+                .unwrap();
+            assert!(
+                state
+                    .close_owned_transaction(Some("other"), action, TransactionBaseMode::RetainBase)
+                    .is_err()
+            );
+            assert_eq!(state.batch_owner().as_deref(), Some("agent"));
+            let closed = state
+                .close_owned_transaction(Some("agent"), action, TransactionBaseMode::RetainBase)
+                .unwrap();
+            let inner = state.lock_inner();
+            assert_eq!(DocumentBase::capture(&inner), stamp);
+            assert_eq!(closed.base.unwrap().project.tracks[0].mix.volume_db, 0.0);
+            assert_eq!(inner.project.tracks[0].mix.volume_db, -8.0);
+            assert_eq!(
+                published_score(&inner, &inner.project).tracks[0]
+                    .mix
+                    .volume_db,
+                0.0
+            );
+            assert!(inner.mixer_touch.is_some());
+            assert_eq!(inner.undo.applied_level(), 0);
+            assert_eq!(inner.undo.redo_entries().len(), 1);
+        }
+    }
+
+    #[test]
+    fn mixer_publication_keeps_the_native_snapshot_and_thins_the_desktop_reply() {
+        use crate::commands::score_ipc::DesktopScoreReply;
+
+        let state = state();
+        let mut inner = state.lock_inner();
+        let base = oc_dsl::parse(&format!(
+            "{SONG}\n@track b | instrument: piano/acoustic_grand\n"
+        ))
+        .unwrap();
+        inner.project = base;
+        oc_dsl::instruments::apply_defaults(&mut inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
+        let revision = inner.revision;
+
+        begin_mixer_touch_inner(&mut inner, "track:0").unwrap();
+        update_mixer_touch_inner(&mut inner, "track:0", Some(-8.0), None).unwrap();
+        update_track_mix_inner(&mut inner, 0, Some(-8.0), None).unwrap();
+
+        let published = snapshot(&inner);
+        let native = serde_json::to_value(&published).unwrap();
+        assert_eq!(native["project"]["tracks"].as_array().unwrap().len(), 2);
+        assert!(native.get("edit_patch").is_none());
+        let desktop = serde_json::to_value(published.desktop_reply()).unwrap();
+        assert_eq!(desktop["edit_patch"]["base"]["revision"], revision);
+        check_volumes(&desktop, &[-8.0]);
+        assert!(desktop["dsl_source"].as_str().unwrap().contains("-8"));
+        assert!(snapshot(&inner).edit_patch.is_none());
+    }
+
+    #[test]
+    fn a_publication_during_a_live_touch_includes_changes_since_the_committed_score() {
+        use crate::commands::score_ipc::DesktopScoreReply;
+
+        let state = state();
+        let mut inner = state.lock_inner();
+        let mut second = inner.project.tracks[0].clone();
+        second.name = "b".into();
+        inner.project.tracks.push(second);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
+        begin_mixer_touch_inner(&mut inner, "track:0").unwrap();
+        update_mixer_touch_inner(&mut inner, "track:0", Some(-8.0), None).unwrap();
+        assert_eq!(inner.project.tracks[0].mix.volume_db, -8.0);
+        assert_eq!(snapshot(&inner).project.tracks[0].mix.volume_db, 0.0);
+
+        update_track_mix_inner(&mut inner, 1, Some(-12.0), None).unwrap();
+        let desktop = serde_json::to_value(snapshot(&inner).desktop_reply()).unwrap();
+        check_volumes(&desktop, &[-8.0, -12.0]);
+        assert_eq!(snapshot(&inner).project.tracks[0].mix.volume_db, -8.0);
+        assert!(inner.mixer_touch.is_none());
     }
 
     #[test]

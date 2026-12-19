@@ -5,6 +5,11 @@
   z-index: 101; width: 0; height: calc(var(--ruler-height) - 1px);
   pointer-events: none;
 }
+/* The dock consumes one column before the track header. Keep both wings
+   in the same top layer even when the ruler moves away from the brand. */
+.daw-root:has(> .daw-body > .clip-resources) .clip-cursor-layer {
+  left: calc(var(--resources-width) + var(--track-header-width));
+}
 .clip-cursor-layer .clip-cursor-head { pointer-events: auto; }
 
 /* ── Product mark ── */

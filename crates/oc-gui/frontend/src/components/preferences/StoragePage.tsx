@@ -101,7 +101,7 @@ export function StoragePage(props: {
   onMount(() => {
     void storageStore.load();
     void storageStore.loadSessionAudio();
-    void historyStorage.refresh();
+    void historyStorage.refresh(true);
   });
 
   const report = () => storageStore.report();

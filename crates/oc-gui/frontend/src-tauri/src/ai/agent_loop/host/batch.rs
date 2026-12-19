@@ -2,7 +2,7 @@
 
 use super::super::CommitError;
 use crate::ai::sessions::Store;
-use crate::state::AppState;
+use crate::state::{AppState, TransactionAction, TransactionBaseMode, TransactionPublication};
 
 /// A turn reports success only after its committed edits reach the working file.
 /// Commits a batch a gone turn left open, so the edits that landed stay, and
@@ -52,16 +52,37 @@ pub(crate) fn begin_loop_batch(
     Ok(stranded)
 }
 
-pub(crate) fn commit_batch_and_save(state: &AppState, owner: &str) -> Result<(), CommitError> {
-    let receipt =
-        crate::agent_api::transaction_commit(state, owner).map_err(CommitError::commit)?;
-    crate::project_persist::flush_receipt(state, &receipt)
+pub(crate) struct BatchClose {
+    pub(crate) publication: Option<TransactionPublication>,
+    pub(crate) outcome: Result<(), CommitError>,
+}
+
+pub(crate) fn commit_batch_and_save(state: &AppState, owner: &str) -> BatchClose {
+    let (receipt, commit) = match crate::agent_api::transaction_close(
+        state,
+        owner,
+        TransactionAction::Commit,
+        TransactionBaseMode::Close,
+    ) {
+        Ok(committed) => committed,
+        Err(error) => {
+            return BatchClose {
+                publication: None,
+                outcome: Err(CommitError::commit(error)),
+            };
+        }
+    };
+    let outcome = crate::project_persist::flush_receipt(state, &receipt)
         .map(|_| ())
         .map_err(|reason| {
             CommitError::save(format!(
                 "The edits are committed in memory but the project file was not written: {reason}"
             ))
-        })
+        });
+    BatchClose {
+        publication: Some(commit.publication),
+        outcome,
+    }
 }
 
 /// Whether the open batch was left by a backend turn that is gone. It is

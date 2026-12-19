@@ -98,7 +98,7 @@ describe("the pattern's preset dropdown", () => {
     );
     // No spring-back: the row shows what was chosen once the snapshot lands.
     await vi.waitFor(() => expect(selectOf(container).value).toBe("Lead"));
-    expect(store.project.patterns[0].preset).toBe("Lead");
+    await vi.waitFor(() => expect(store.project.patterns[0].preset).toBe("Lead"));
     // The hosting tracks keep their own presets; only the pattern moved.
     expect(store.project.tracks[0].preset).toBe("Piano 1");
     expect(store.project.tracks[1].preset).toBe("Drums 1");

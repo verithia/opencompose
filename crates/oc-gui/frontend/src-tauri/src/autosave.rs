@@ -825,7 +825,7 @@ struct RestoreRequest {
     project_name: Option<String>,
     session: String,
     /// The document the safety copy keeps before a previous version replaces it.
-    dsl_source: String,
+    dsl_source: oc_dsl::authored::Shared<String>,
     base: crate::commands::DocumentBase,
     /// The copy to load.
     path: PathBuf,
@@ -1155,7 +1155,7 @@ pub async fn restore_recovery(
             inner
                 .authored
                 .as_ref()
-                .map(|_| inner.undo.clip_predecessor()),
+                .map(|document| inner.undo.clip_predecessor(document, &inner.dsl_source)),
         )
     };
     if let Some(predecessor) = clips {
@@ -1254,7 +1254,7 @@ mod tests {
         let state = AppState::new();
         let mut inner = state.inner.into_inner().unwrap();
         inner.project = project.clone();
-        inner.dsl_source = source.to_string();
+        inner.dsl_source = source.to_string().into();
         inner.file_path = Some(path.to_path_buf());
         inner.dirty = true;
         inner

@@ -147,8 +147,8 @@ fn wide_length_edits_are_authoritative() {
     wire["length_spellings"][0][1] = serde_json::json!("1/1000q~1/1001q\n    C4 q");
     assert!(serde_json::from_value::<Project>(wire).is_err());
     let q = Some(oc_dsl::units::Rational::from_i128(2));
-    p.clips[0].authored_length = q;
-    let ClipContent::Instrument(i) = &mut p.clips[0].content else {
+    p.clips[0].make_mut().authored_length = q;
+    let ClipContent::Instrument(i) = &mut p.clips[0].make_mut().content else {
         unreachable!()
     };
     let EventKind::Notes { performance, .. } = &mut i.instruments[0].events[0].kind else {
@@ -245,7 +245,7 @@ fn generated_positions_reopen_in_their_original_domains() {
     );
     let pos = oc_dsl::position::Position::from_quarters(oc_dsl::units::Rational::from_i128(7));
     p.markers[0].position = pos.clone();
-    let ClipContent::Instrument(i) = &mut p.clips[0].content else {
+    let ClipContent::Instrument(i) = &mut p.clips[0].make_mut().content else {
         unreachable!()
     };
     i.instruments[0].events[0].position = Some(pos);

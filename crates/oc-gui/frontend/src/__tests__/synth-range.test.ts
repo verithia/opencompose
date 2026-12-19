@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { CLIP_CONTROLS } from "../data/clipControls.gen";
 import { SYNTH_CATALOG, specForConcreteKey } from "../data/synthCatalog";
 import { parameterFromPosition, parameterKeyValue, parameterPosition } from "../components/synth/numericRange";
 
@@ -31,4 +32,23 @@ describe("canonical numeric synth ranges", () => {
         .toBeCloseTo(Math.min(spec.max, Math.round((spec.default + spec.step) / spec.step) * spec.step));
     }
   });
+});
+
+it("maps an explicit neutral value across both halves of an asymmetric level dial", () => {
+  for (const range of [CLIP_CONTROLS.outputGainDb, CLIP_CONTROLS.sendLevelDb]) {
+    const values = [range.min, range.min / 2, 0, range.max / 2, range.max];
+    values.forEach((value, index) => {
+      const position = index / 4;
+      expect(parameterPosition(range, value, 0)).toBe(position);
+      expect(parameterFromPosition(range, position, 0)).toBe(value);
+    });
+    for (const value of [-1, -0.5, 0.5, 1]) {
+      expect(parameterFromPosition(range, parameterPosition(range, value, 0), 0)).toBe(value);
+    }
+    expect(parameterPosition(range, -Infinity, 0)).toBe(0);
+    expect(parameterPosition(range, 0)).toBe(-range.min / (range.max - range.min));
+  }
+  const speed = CLIP_CONTROLS.sampleSpeed;
+  expect(parameterPosition(speed, 2)).toBe(0.75);
+  expect(parameterFromPosition(speed, 0.75)).toBe(2);
 });

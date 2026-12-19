@@ -10,7 +10,7 @@
  *
  * Run with `npm run layout-check`.
  */
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { render, waitFor } from "@solidjs/testing-library";
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -18,11 +18,14 @@ import { chromium, type Browser } from "@playwright/test";
 import { invokeMock, makeSnapshot, TRANSPORT_STOPPED } from "../setup";
 import { store } from "../../stores/project";
 import { i18n } from "../../stores/i18n";
+import { panelStore } from "../../stores/panels";
 import { Toolbar } from "../../components/Toolbar";
+import { ResourcesDock } from "../../components/ResourcesPanel";
 import { ClipTimeline } from "../../components/ClipTimeline";
 import { Timeline } from "../../components/Timeline";
 import { Brand } from "../../components/Brand";
 import { AiPanel } from "../../components/AiPanel";
+import { indexClipUses } from "../../utils/clipUses";
 
 const STYLE_ROOT = path.resolve(process.cwd(), "src/styles");
 const WINDOW_WIDTH = 1400;
@@ -35,6 +38,7 @@ function stylesheet(): string {
     .map((match) => path.resolve(STYLE_ROOT, match[1]));
   expect(imports.length).toBeGreaterThan(10);
   imports.push(path.resolve(STYLE_ROOT, "../components/ClipTimeline.css"));
+  imports.push(path.resolve(STYLE_ROOT, "../components/ResourcesPanel.css"));
   return imports
     .map((file) => `/* ${path.basename(file)} */\n${readFileSync(file, "utf8")}`)
     .join("\n");
@@ -46,7 +50,7 @@ function mountFixture(includeTimeline: boolean | "clip", includeAi = false) {
     <Brand />
     <div class="clip-cursor-layer" ref={cursorLayer} />
     <Toolbar />
-    {includeTimeline && <div class="daw-body"><div class="daw-main">
+    {includeTimeline && <div class="daw-body">{includeTimeline === "clip" && <ResourcesDock />}<div class="daw-main">
       <div class="split-top" style={{ height: "100%" }}>{includeTimeline === "clip" ? <ClipTimeline cursorLayer={cursorLayer} /> : <Timeline />}</div>
     </div>{includeAi && <aside class="right-sidebar" style={{ width: "360px" }}><AiPanel /></aside>}</div>}
   </>);
@@ -269,6 +273,9 @@ describe("the toolbar at a large interface scale", () => {
 
 
 function mockStackRow() {
+  const index = indexClipUses();
+  const uses = vi.spyOn(store, "authoredClipUses").mockImplementation(() => index(store.authoredRows()));
+  onTestFinished(() => { uses.mockRestore(); });
   return vi.spyOn(store, "authoredRows").mockReturnValue([{
     id: 1, name: "Row", muted: false, placements: [{
       id: 2, clipId: 3, shared: true, label: "Stack", clipName: "Stack", kind: "notes",
@@ -367,9 +374,15 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
       it(`${platform} at ${scale}x shares one divider with the authored clip ruler`, async () => {
         const page = await browser.newPage();
         const documentState = vi.spyOn(store, "authored");
+        const resources = vi.spyOn(panelStore, "resourcesOpen");
         const rows = mockStackRow();
+        rows.mockReturnValue(store.authoredRows().map(row => ({
+          ...row, name: "Main orchestral performance with an exceptionally long track name",
+        })));
         try {
-          for (const width of [Math.round(WINDOW_WIDTH / scale), 640]) {
+          const wide = Math.round(WINDOW_WIDTH / scale);
+          for (const [width, open] of [[wide, false], [640, false], [wide, true], [640, true]] as const) {
+            resources.mockReturnValue(open);
             await page.setViewportSize({ width, height: Math.round(900 / scale) });
             documentState.mockReturnValue({
               project: { tracks: [], buses: [] },
@@ -383,10 +396,35 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
               const handle = document.querySelector(".clip-cursor-layer .clip-cursor-head")!;
               const head = handle.getBoundingClientRect();
               const line = document.querySelector(".clip-lines b")!.getBoundingClientRect();
-              const divider = brand.getBoundingClientRect().right;
+              const dock = document.querySelector(".clip-resources")?.getBoundingClientRect();
+              const search = document.querySelector(".clip-resources input")?.getBoundingClientRect();
+              const categories = document.querySelector(".clip-resources .resources-categories")?.getBoundingClientRect();
+              const createButton = document.querySelector<HTMLButtonElement>(".resources-new");
+              const create = createButton?.getBoundingClientRect();
+              const divider = brand.getBoundingClientRect().right + (dock?.width ?? 0);
               const center = head.left + head.width / 2;
               const beatZero = axis.querySelector(".clip-bars")!.getBoundingClientRect().left;
+              const axisButtons = [...document.querySelectorAll<HTMLButtonElement>(".clip-track-tools button")];
+              const trackHeader = document.querySelector(".clip-track-header")!;
+              const rowName = trackHeader.querySelector<HTMLElement>(".clip-row-button span")!;
+              const rowControls = [...trackHeader.querySelectorAll<HTMLButtonElement>("button:not(.clip-row-button)")];
+              const hit = (button: HTMLButtonElement) => {
+                const { left, right, top, bottom, width, height } = button.getBoundingClientRect();
+                return right <= divider && top >= brand.getBoundingClientRect().bottom - .5 &&
+                  bottom <= document.querySelector(".clip-footer")!.getBoundingClientRect().bottom + .5 && width >= 20 && height >= 18 &&
+                  button.contains(document.elementFromPoint(left + width / 2, top + height / 2));
+              };
+              const createActions = dock ? [...document.querySelectorAll<HTMLButtonElement>(".clip-resources button")]
+                .filter(button => button.getAttribute("aria-label") === "New clip" || button.textContent?.includes("New clip")) : [];
               return {
+                // New clip is a square icon on the search row, inside the dock.
+                dockVisible: !!(dock && search && categories && create && createButton) &&
+                  dock.top >= brand.getBoundingClientRect().bottom - .5 && createActions.length === 1 &&
+                  createActions[0] === createButton && createButton.textContent === "" &&
+                  Math.abs(create.top - search.top) <= .5 && Math.abs(create.bottom - search.bottom) <= .5 &&
+                  Math.abs(create.width - create.height) <= 1 && create.left >= search.right &&
+                  create.right <= dock.right && search.bottom <= categories.top + .5 &&
+                  categories.bottom <= dock.bottom + .5 && hit(createButton),
                 originOffsets: [
                   center, line.left + line.width / 2, beatZero,
                   axis.querySelector(".clip-ticks span")!.getBoundingClientRect().left,
@@ -400,6 +438,16 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
                 scrollBottom: document.querySelector(".clip-scroll")!.getBoundingClientRect().bottom,
                 rowHeights: [".clip-row", ".clip-row-button", ".clip-use"].map(selector =>
                   document.querySelector(selector)!.getBoundingClientRect().height),
+                noSpacer: Math.abs(trackHeader.getBoundingClientRect().top - axis.getBoundingClientRect().bottom) <= .5,
+                axisActions: axisButtons.length === 2 && axisButtons.every(hit) &&
+                  axisButtons[0].getBoundingClientRect().right < axisButtons[1].getBoundingClientRect().left,
+                // The labelled Add Track action keeps clear of Follow playhead.
+                addFollowGap: axisButtons.length === 2 && /Add Track/.test(axisButtons[0].textContent ?? "") &&
+                  axisButtons[1].hasAttribute("aria-pressed")
+                  ? axisButtons[1].getBoundingClientRect().left - axisButtons[0].getBoundingClientRect().right : -1,
+                rowActions: rowControls.length === 2 && rowControls.every(hit) &&
+                  rowControls[1].matches('[data-track-action="mute"][aria-haspopup="menu"]') &&
+                  rowName.scrollWidth > rowName.clientWidth && getComputedStyle(rowName).textOverflow === "ellipsis",
                 noteHeight: document.querySelector(".clip-picture svg")!.getBoundingClientRect().height,
                 delta: brand.getBoundingClientRect().bottom - axis.getBoundingClientRect().bottom,
                 corner: getComputedStyle(brand).borderBottom,
@@ -409,6 +457,11 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
             if (width === 640) expect(geometry.warningTop).toBeGreaterThanOrEqual(geometry.scrollBottom);
             else expect(geometry.warningTop).toBeUndefined();
             expect(geometry.rowHeights).toEqual([54, 54, 54]);
+            expect(geometry.dockVisible).toBe(open);
+            expect(geometry.noSpacer).toBe(true);
+            expect(geometry.axisActions, JSON.stringify({ width, open, geometry })).toBe(true);
+            expect(geometry.addFollowGap).toBeGreaterThanOrEqual(4);
+            expect(geometry.rowActions).toBe(true);
             expect(geometry.noteHeight).toBeGreaterThanOrEqual(32);
             expect(Math.max(...geometry.originOffsets)).toBeLessThanOrEqual(0.5);
             expect(geometry.wingHits).toEqual([true, true, true, true]);
@@ -420,6 +473,7 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
           }
         } finally {
           rows.mockRestore();
+          resources.mockRestore();
           documentState.mockRestore();
           await page.close();
         }

@@ -660,7 +660,7 @@ mod tests {
         {
             let mut inner = state.lock_inner();
             inner.project = oc_dsl::parse("@project\n  tempo: 120\n    @2:1 60\n").unwrap();
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         }
         let receipt = receipt(&dir);
         let mut inner = state.lock_inner();
@@ -772,7 +772,7 @@ mod tests {
         let state = crate::state::AppState::new();
         let mut inner = state.lock_inner();
         inner.project = oc_dsl::parse("@project\n  tempo: 120\n").unwrap();
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         inner.file_path = Some(dir.join("song.ocp"));
         drop(inner);
         (state, dir)

@@ -24,6 +24,7 @@ import type {
 } from "../stores/api";
 import { preferencesUi } from "../stores/preferencesUi";
 import { sampleCredentialsChanged } from "../stores/sampleCredentials";
+import { rememberSampleUse } from "../stores/clipResources";
 import { useTooltip } from "./Tooltip";
 import { openContextMenu } from "./ContextMenu";
 import "./SampleMarketPanel.css";
@@ -76,7 +77,8 @@ const KIND_LABELS: Record<string, I18nKey> = {
 /** Grey rows that stand in for results until the markets answer. */
 const SKELETON_ROWS = [0, 1, 2, 3];
 
-export function SampleMarketPanel() {
+/** `provider` starts with only that market included, as a chosen filter. */
+export function SampleMarketPanel(props: { provider?: string } = {}) {
   /** Copy a credit, link or download URL; attribution has to travel with the
    * sample, and a page-only result has no file to add. */
   const copyText = async (text: string) => {
@@ -92,8 +94,9 @@ export function SampleMarketPanel() {
   const [commercial, setCommercial] = createSignal(false);
   const [providers, setProviders] = createSignal<SampleProviderAvailability[]>([]);
   const [providersLoading, setProvidersLoading] = createSignal(true);
-  const [selectedProviders, setSelectedProviders] = createSignal<string[]>([]);
-  const [providersTouched, setProvidersTouched] = createSignal(false);
+  const initialProvider = props.provider;
+  const [selectedProviders, setSelectedProviders] = createSignal<string[]>(initialProvider ? [initialProvider] : []);
+  const [providersTouched, setProvidersTouched] = createSignal(!!initialProvider);
   const [sourcesOpen, setSourcesOpen] = createSignal(false);
   const sourcesListId = createUniqueId();
   const pager = api.createSampleMarketSearchPager();
@@ -333,7 +336,10 @@ export function SampleMarketPanel() {
     try {
       const track = store.sampleAddTrack();
       const result = await store.addSample(base => api.localSampleAdd(item.path, track, base), () => mounted);
-      if (result) setStatus(i18n.t("sample.added", { track: result.track }));
+      if (result) {
+        rememberSampleUse(item.path, result.placement_id);
+        setStatus(i18n.t("sample.added", { track: result.track }));
+      }
     } catch (error) {
       setStatus(commandErrorText(error));
     } finally {

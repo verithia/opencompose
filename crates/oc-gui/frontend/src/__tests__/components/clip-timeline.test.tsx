@@ -1,18 +1,21 @@
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { mountExternalProjectChanges } from "../../stores/externalProjectChanges";
+import { holdDocumentWrite } from "../../stores/documentAdmission";
 import { invokeMock, listenMock, makeSnapshot, TRANSPORT_STOPPED } from "../setup";
 import { store } from "../../stores/project";
 import { i18n } from "../../stores/i18n";
 import { dispatchKeydown, resetBinding, setBinding } from "../../stores/keymap";
 import { parseBinding } from "../../stores/commands";
 import { gridDivision } from "../../stores/grid";
+import { closeNewClip, newClipRequest } from "../../stores/clipResources";
 import { panelStore } from "../../stores/panels";
 import { ClipTimeline } from "../../components/ClipTimeline";
 import { ClipEditor } from "../../components/ClipEditor";
 import { Toolbar } from "../../components/Toolbar";
 import { ContextMenuLayer, closeContextMenu } from "../../components/ContextMenu";
 import { TooltipLayer } from "../../components/Tooltip";
+import { ClipSpanIndex } from "../../utils/clipSpanIndex";
 
 function fixture(revision = 1) {
   const at = (bar: number) => ({ bar, beat: 1, subdivision: 0, authored: bar + ":1" });
@@ -53,11 +56,22 @@ beforeEach(async () => {
 
 afterEach(() => {
   closeContextMenu();
+  closeNewClip();
   cleanup();
   panelStore.closeSidebar();
   panelStore.closeBottom();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+it("snaps the track menu's new clip position from a fractional transport cursor", async () => {
+  store.adoptTransport({ ...TRANSPORT_STOPPED(), position_beats: 1.23456789 });
+  render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  const track = screen.getByRole("button", { name: "01 Opening" });
+  fireEvent.contextMenu(track);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "New clip" }));
+  const division = gridDivision();
+  expect(newClipRequest()?.target).toEqual({ trackId: 5, start: `${Math.round(1.23456789 * division)}/${division}q` });
 });
 
 const edits = () => invokeMock.mock.calls.filter(([cmd]) => cmd === "clip_operation").map(([, args]) => args.request);
@@ -67,6 +81,167 @@ function pointer(el: EventTarget, type: string, x: number, y = 10) {
   Object.defineProperty(event, "pointerId", { value: 5 });
   el.dispatchEvent(event);
 }
+
+it("retains row, placement and thumbnail nodes through selection and metadata edits", () => {
+  render(() => <ClipTimeline />);
+  const header = screen.getByRole("button", { name: "01 Opening" });
+  const row = header.closest(".clip-row");
+  const first = placement(4), overlay = placement(6);
+  const thumbnail = first.querySelector("svg path");
+  first.focus();
+  const query = vi.spyOn(ClipSpanIndex.prototype, "query");
+  const uses = store.authoredClipUses();
+  fireEvent.click(overlay, { detail: 1 });
+  expect(overlay).toHaveAttribute("aria-pressed", "true");
+  expect(overlay).toHaveFocus();
+  expect(store.authoredClipUses()).toBe(uses);
+  first.focus();
+
+  const { project } = snapshot.authored;
+  const [track, unaffected] = project.tracks;
+  const after = {
+    ...project, tracks: [{ ...track, name: "Verse", placements: [
+      { ...track.placements[0], name: "Lead" }, { ...track.placements[1], muted: true },
+    ] }, unaffected],
+  };
+  expect(store.applyExternalSnapshot({ ...snapshot, revision: 2, content_epoch: 2,
+    authored: { ...snapshot.authored, project: after } })).toBe(true);
+  expect(screen.getByRole("button", { name: "01 Verse" })).toBe(header);
+  expect(header.closest(".clip-row")).toBe(row);
+  expect(placement(4)).toBe(first);
+  expect(placement(6)).toBe(overlay);
+  expect(first.querySelector("svg path")).toBe(thumbnail);
+  expect(first).toHaveAccessibleName(/Lead/);
+  expect(first).toHaveFocus();
+  expect(overlay).toHaveAttribute("data-muted", "true");
+  expect(query).not.toHaveBeenCalled();
+});
+
+it("lifts only the authored edge dot at a clean join with a selected clip", () => {
+  const at = (q: number) => ({
+    bar: 1, beat: 1, subdivision: 0, authored: `${q}q`,
+    exact: { anchored: false, musical: { num: q, den: 1 }, has_time: false },
+  });
+  const before = snapshot.authored.project;
+  const track = {
+    ...before.tracks[0],
+    placements: [
+      { id: 4, pass: { start: at(0), end: at(4) }, muted: false, name: null,
+        content: { Shared: { id: 9, name: "Curve" } } },
+      { ...before.tracks[0].placements[1], pass: { start: at(4), end: at(8) } },
+    ],
+  };
+  const project = { ...before, tracks: [track], clips: [...before.clips, {
+    id: 9, name: "Curve", authored_length: { num: 4, den: 1 },
+    content: { Automation: { target: { MasterMix: { control: "Vol" } }, step: "Follow",
+      points: [{ id: 11, position: at(0), value: { Number: 0 } },
+        { id: 12, position: at(4), value: { Number: 1 } }],
+    } },
+  }] };
+  const publish = (next: typeof project, revision: number) => store.applyExternalSnapshot({
+    ...snapshot, revision, content_epoch: revision, authored: { ...snapshot.authored, project: next },
+  });
+  expect(publish(project, 2)).toBe(true);
+  const { container } = render(() => <ClipTimeline />);
+  const clip = placement(4), neighbour = placement(6);
+  const main = clip.querySelector(".clip-automation-anchors")!;
+  const dots = main.getAttribute("d")!.match(/M[^h]+h0/g)!;
+  expect(dots).toHaveLength(2);
+  expect(container.querySelector(".clip-automation-seam")).toBeNull();
+
+  fireEvent.click(neighbour, { detail: 1 });
+  const seam = container.querySelector(".clip-automation-seam")!;
+  expect(seam.closest(".clip-placements")).toBe(clip.parentElement);
+  expect(seam.closest("button")).toBeNull();
+  expect(neighbour).toHaveAttribute("aria-pressed", "true");
+  expect(main).toHaveAttribute("d", dots[0]);
+  expect(seam).toHaveAttribute("width", "1");
+  expect(seam.querySelector("path")).toHaveAttribute("d", dots[1].replace(/^M[\d.]+/, "M0.000"));
+
+  const overlap = { ...track, placements: [...track.placements, {
+    ...track.placements[1], id: 10, pass: { start: at(3), end: at(7) },
+  }] };
+  expect(publish({ ...project, tracks: [overlap] }, 3)).toBe(true);
+  expect(placement(6)).toBe(neighbour);
+  expect(neighbour).toHaveAttribute("aria-pressed", "true");
+  expect(container.querySelector(".clip-automation-seam")).toBeNull();
+  expect(main).toHaveAttribute("d", dots.join(""));
+});
+
+it("coalesces viewport resize measurements into a frame and cancels them on unmount", () => {
+  let resize!: ResizeObserverCallback;
+  const disconnect = vi.fn();
+  vi.stubGlobal("ResizeObserver", function (callback: ResizeObserverCallback) {
+    resize = callback;
+    return { observe() {}, disconnect };
+  });
+  let frameId = 0;
+  const request = vi.fn((_callback: FrameRequestCallback) => ++frameId);
+  const cancel = vi.fn();
+  vi.stubGlobal("requestAnimationFrame", request);
+  vi.stubGlobal("cancelAnimationFrame", cancel);
+  const { container, unmount } = render(() => <ClipTimeline />);
+  const viewport = container.querySelector(".clip-scroll")!;
+  const clientWidth = vi.fn(() => 750);
+  Object.defineProperty(viewport, "clientWidth", { get: clientWidth });
+  const signalResize = () => resize([], {} as ResizeObserver);
+
+  request.mockClear();
+  signalResize();
+  signalResize();
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(clientWidth).not.toHaveBeenCalled();
+  request.mock.calls[0][0](0);
+  expect(clientWidth).toHaveBeenCalledTimes(1);
+
+  signalResize();
+  unmount();
+  expect(disconnect).toHaveBeenCalledOnce();
+  expect(cancel).toHaveBeenCalledWith(frameId);
+});
+
+it.each(["commit", "refusal", "stale"] as const)("shows local pending mute without changing audio state before %s", async outcome => {
+  render(() => <ClipTimeline />);
+  const mute = screen.getByRole("button", { name: "Opening · Mute" });
+  const other = screen.getByRole("button", { name: "Empty · Mute" });
+  const clip = placement(4);
+  const preview = screen.getByRole("button", { name: "Opening · Preview" });
+  let resolve!: (value: ReturnType<typeof fixture>) => void;
+  let reject!: (reason: Error) => void;
+  invokeMock.mockImplementationOnce(() => new Promise((done, fail) => { resolve = done; reject = fail; }));
+
+  fireEvent.click(mute);
+  expect(mute).toHaveFocus();
+  expect(mute).toHaveAttribute("aria-busy", "true");
+  expect(mute).toHaveAttribute("aria-disabled", "true");
+  expect(mute).toHaveAttribute("aria-pressed", "false");
+  expect(other).not.toHaveAttribute("aria-busy");
+  expect(clip).not.toHaveClass("inactive");
+  expect(preview).toBeEnabled();
+  fireEvent.click(mute);
+  expect(labels()).toHaveLength(1);
+
+  if (outcome === "refusal") reject(new Error("Mute refused"));
+  else {
+    if (outcome === "stale") {
+      expect(store.applyExternalSnapshot({ ...snapshot, revision: 3, content_epoch: 3 })).toBe(true);
+      expect(mute).not.toHaveAttribute("aria-busy");
+      expect(mute).toHaveAttribute("aria-pressed", "false");
+    }
+    const { project } = snapshot.authored;
+    const [track, unaffected] = project.tracks;
+    const after = { ...project, tracks: [{ ...track, muted: true }, unaffected] };
+    resolve({ ...snapshot, revision: 2, content_epoch: 2, authored: { ...snapshot.authored, project: after } });
+  }
+  await waitFor(() => expect(mute).not.toHaveAttribute("aria-disabled"));
+  const committed = outcome === "commit";
+  expect(mute).not.toHaveAttribute("aria-busy");
+  expect(mute).toHaveAttribute("aria-pressed", String(committed));
+  expect(mute).toHaveFocus();
+  expect(placement(4)).toBe(clip);
+  expect(clip.classList.contains("inactive")).toBe(committed);
+  expect(preview).toHaveProperty("disabled", committed);
+});
 
 it("keeps empty rows, combined instruments and keyboard access to an overlapping placement", async () => {
   const root = render(() => <><ClipTimeline /><ContextMenuLayer /><TooltipLayer /></>);
@@ -128,6 +303,29 @@ it("keeps Space on transport after pointer selection and zoom but respects keybo
   }
 });
 
+it("previews a row from its earliest unmuted placement, regardless of authored order", () => {
+  const project = snapshot.authored.project;
+  const [row, empty] = project.tracks;
+  const at = (bar: number) => ({ bar, beat: 1, subdivision: 0, authored: bar + ":1" });
+  const [first, next] = row.placements;
+  const updated = {
+    ...snapshot, revision: 2, content_epoch: 2,
+    authored: { ...snapshot.authored, project: { ...project, tracks: [
+      { ...row, placements: [
+        { ...first, pass: { start: at(3), end: at(4) } },
+        { ...next, pass: { start: at(2), end: at(3) } },
+        { ...first, id: 10, muted: true },
+      ] }, empty,
+    ] } },
+  };
+  expect(store.applyExternalSnapshot(updated)).toBe(true);
+  const preview = vi.spyOn(store, "previewAuthored").mockImplementation(() => undefined);
+  render(() => <ClipTimeline />);
+  expect(screen.getByRole("button", { name: "Empty · Preview" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Opening · Preview" }));
+  expect(preview).toHaveBeenCalledWith({ kind: "track", id: 5 }, 4, "Opening");
+});
+
 it("auditions stable authored placement and row IDs through the same paused handoff", async () => {
   const regular = invokeMock.getMockImplementation()!;
   invokeMock.mockImplementation(async (cmd, args) => {
@@ -154,11 +352,235 @@ it("auditions stable authored placement and row IDs through the same paused hand
     }));
     await pauseFromTimeline(1);
     fireEvent.contextMenu(root.getByRole("button", { name: /Opening$/ }));
-    fireEvent.click(screen.getByText("Solo"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Preview" }));
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("preview_authored", {
       selection: { kind: "track", id: 5 }, base, startPaused: true,
     }));
     await pauseFromTimeline(2);
+  } finally {
+    await store.stop();
+  }
+});
+
+it.each(["end", "before", "after"] as const)("adds an authored track at %s and transfers focus after publication", async kind => {
+  const regular = invokeMock.getMockImplementation()!;
+  const root = render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  const position = kind === "end" ? { kind } : { kind, track: kind === "before" ? 5 : 7 };
+  const next = fixture(2);
+  next.authored.project.tracks.splice(kind === "before" ? 0 : 2, 0, { id: 51, name: "Track", placements: [] });
+  invokeMock.mockImplementation(async (command, args) => command === "clip_create"
+    ? { snapshot: next, track_id: 51, placement_id: null }
+    : regular(command, args));
+  if (kind === "end") fireEvent.click(root.getByRole("button", { name: "+ Add Track" }));
+  else {
+    const row = root.getByRole("button", { name: kind === "before" ? /Opening$/ : /Empty$/ });
+    fireEvent.keyDown(row, { key: "F10", shiftKey: true });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Insert track " + kind }));
+  }
+  await waitFor(() => expect(root.getByRole("button", { name: /\d Track$/ })).toHaveFocus());
+  expect(invokeMock).toHaveBeenCalledWith("clip_create", { request: { base, source: { kind: "track", position, label: "Track" } } });
+  expect([...root.container.querySelectorAll(".clip-row")].map(row => row.getAttribute("data-clip-row")))
+    .toEqual(kind === "before" ? ["51", "5", "7"] : ["5", "7", "51"]);
+  expect(store.selectedPlacementId()).toBe(4);
+});
+
+it("creates the first track from the empty authored arrangement", async () => {
+  const empty = fixture(2);
+  empty.authored.project.tracks = [];
+  store.applyPreviewSnapshot(empty);
+  const regular = invokeMock.getMockImplementation()!;
+  const next = fixture(3);
+  next.authored.project.tracks = [{ id: 51, name: "Track", placements: [] }];
+  invokeMock.mockImplementation(async (command, args) => command === "clip_create"
+    ? { snapshot: next, track_id: 51, placement_id: null }
+    : regular(command, args));
+  render(() => <ClipTimeline />);
+  fireEvent.click(screen.getByRole("button", { name: "+ Add Track" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "01 Track" })).toHaveFocus());
+  expect(store.selectedPlacementId()).toBeNull();
+});
+
+it("offers New clip on an empty arrangement and opens one creation request at the snapped cursor", async () => {
+  const empty = fixture(2);
+  empty.authored.project.tracks = [{ id: 7, name: "Empty", placements: [] }];
+  empty.authored.project.clips = [];
+  store.applyPreviewSnapshot(empty);
+  store.setSelectedTrackIndex(0);
+  store.adoptTransport({ ...TRANSPORT_STOPPED(), position_beats: 2.5 });
+  render(() => <ClipTimeline />);
+  const empties = document.querySelectorAll(".clip-empty");
+  expect(empties).toHaveLength(1);
+  const create = within(empties[0] as HTMLElement).getByRole("button", { name: "New clip" });
+  fireEvent.click(create);
+  const division = gridDivision();
+  expect(newClipRequest()?.target).toEqual({ trackId: 7, start: `${Math.round(2.5 * division)}/${division}q` });
+  expect(invokeMock.mock.calls.some(([command]) => command === "clip_create")).toBe(false);
+  closeNewClip();
+  const release = holdDocumentWrite(() => true, "clip");
+  try {
+    expect(create).toBeDisabled();
+    fireEvent.click(create);
+    expect(newClipRequest()).toBeUndefined();
+  } finally { release(); }
+  expect(create).toBeEnabled();
+});
+
+it("pauses and resumes the same track preview from the header", async () => {
+  const regular = invokeMock.getMockImplementation()!;
+  const audition = (paused: boolean) => ({ ...TRANSPORT_STOPPED(),
+    audition: { paused, label: "Opening", status: "playing", position_seconds: 0, duration_seconds: 1 } });
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "preview_authored" || command === "stop_audition") return;
+    if (command === "resume_audition") return audition(false);
+    if (command === "pause_audition") return audition(true);
+    if (command === "transport_stop" || command === "get_transport_state") return TRANSPORT_STOPPED();
+    return regular(command, args);
+  });
+  const root = render(() => <ClipTimeline />);
+  const control = (row: string, name: string) => root.getByRole("button", { name: row + " · " + name });
+  try {
+    expect(control("Empty", "Preview")).toBeDisabled();
+    fireEvent.click(control("Opening", "Preview"));
+    await waitFor(() => expect(control("Opening", "Pause preview")).toHaveAttribute("aria-pressed", "true"));
+    expect(dispatchKeydown(new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true }))).toBe(true);
+    await waitFor(() => expect(control("Opening", "Resume preview")).toHaveAttribute("aria-pressed", "false"));
+    fireEvent.click(control("Opening", "Resume preview"));
+    await waitFor(() => expect(control("Opening", "Pause preview")).toHaveAttribute("aria-pressed", "true"));
+    expect(invokeMock.mock.calls.filter(([command]) => command === "preview_authored")).toHaveLength(1);
+  } finally {
+    await store.stop();
+  }
+});
+
+it("toggles temporary track isolation by mouse and keyboard independently of persistent mute", async () => {
+  const regular = invokeMock.getMockImplementation()!;
+  let isolated: number[] = [];
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "clip_track_solo") {
+      isolated = args.enabled ? [...isolated, args.track] : isolated.filter(id => id !== args.track);
+      return isolated;
+    }
+    if (command === "clip_label") {
+      const next = fixture(2);
+      Object.assign(next.authored.project.tracks[0], { muted: true });
+      return { ...next, clip_solo_tracks: isolated };
+    }
+    return regular(command, args);
+  });
+  render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  const openingMute = screen.getByRole("button", { name: "Opening · Mute" });
+  const emptyMute = screen.getByRole("button", { name: "Empty · Mute" });
+  const emptyHeader = screen.getByRole("button", { name: "02 Empty" });
+  const toggle = () => screen.getByRole("menuitemcheckbox", { name: "Mute other tracks" });
+  const openingRow = openingMute.closest(".clip-row");
+
+  expect(screen.queryByRole("button", { name: / · Solo$/ })).toBeNull();
+  fireEvent.contextMenu(emptyMute, { button: 2, clientX: 84, clientY: 107 });
+  const menu = screen.getByRole("menu", { name: "Empty mute options" });
+  await waitFor(() => expect(menu).toHaveFocus());
+  expect(toggle()).toHaveAttribute("aria-checked", "false");
+  fireEvent.keyDown(menu, { key: "Escape" });
+  expect(emptyMute).toHaveFocus();
+  expect(store.clipSoloTracks()).toEqual([]);
+  fireEvent.contextMenu(emptyMute, { button: 2 });
+  fireEvent.click(toggle());
+  await waitFor(() => expect(emptyMute).toHaveAttribute("data-isolated", "true"));
+  expect(openingRow).toHaveAttribute("data-isolation-muted", "true");
+  expect(openingMute).toHaveAttribute("aria-pressed", "false");
+  expect(placement(4)).toHaveAttribute("aria-description", "Muted by track isolation");
+  expect(screen.getByRole("button", { name: "Opening · Preview" })).toBeEnabled();
+
+  fireEvent.keyDown(openingMute, { key: "F10", shiftKey: true });
+  const keyboardMenu = screen.getByRole("menu", { name: "Opening mute options" });
+  await waitFor(() => expect(keyboardMenu).toHaveFocus());
+  fireEvent.keyDown(keyboardMenu, { key: "Enter" });
+  await waitFor(() => expect(store.clipSoloTracks()).toEqual([7, 5]));
+  expect(openingMute).toHaveFocus();
+  expect(openingMute).toHaveAttribute("data-isolated", "true");
+  expect(openingRow).not.toHaveAttribute("data-isolation-muted");
+  expect(store.documentRevision()).toBe(1);
+  expect(labels()).toEqual([]);
+
+  fireEvent.click(openingMute);
+  const unmute = await screen.findByRole("button", { name: "Opening · Unmute" });
+  await waitFor(() => expect(unmute).toHaveFocus());
+  expect(unmute).toHaveAttribute("aria-pressed", "true");
+  expect(unmute).toHaveAttribute("data-isolated", "true");
+  expect(labels()).toEqual([{ base, edit: { action: "track_mute", id: 5, muted: true } }]);
+
+  fireEvent.click(emptyHeader);
+  expect(toggle()).toHaveAttribute("aria-checked", "true");
+  fireEvent.click(toggle());
+  await waitFor(() => expect(store.clipSoloTracks()).toEqual([5]));
+  fireEvent.keyDown(unmute, { key: "ContextMenu" });
+  expect(toggle()).toHaveAttribute("aria-checked", "true");
+  fireEvent.click(toggle());
+  await waitFor(() => expect(store.clipSoloTracks()).toEqual([]));
+  expect(unmute).toHaveAttribute("aria-pressed", "true");
+  expect(unmute).not.toHaveAttribute("data-isolated");
+  expect(labels()).toHaveLength(1);
+
+  fireEvent.contextMenu(unmute);
+  fireEvent.click(toggle());
+  await waitFor(() => expect(unmute).toHaveAttribute("data-isolated", "true"));
+  await store.initProject();
+  expect(screen.getByRole("button", { name: "Opening · Mute" })).not.toHaveAttribute("data-isolated");
+});
+
+it("marks the isolated track busy until its reply and ignores a reply for older content", async () => {
+  const regular = invokeMock.getMockImplementation()!;
+  const replies: ((tracks: number[]) => void)[] = [];
+  invokeMock.mockImplementation(async (command, args) => command === "clip_track_solo"
+    ? new Promise<number[]>(resolve => replies.push(resolve)) : regular(command, args));
+  render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  const emptyMute = screen.getByRole("button", { name: "Empty · Mute" });
+  const openingMute = screen.getByRole("button", { name: "Opening · Mute" });
+  const toggle = () => screen.getByRole("menuitemcheckbox", { name: "Mute other tracks" });
+  fireEvent.contextMenu(emptyMute, { button: 2 });
+  fireEvent.click(toggle());
+  await waitFor(() => expect(emptyMute).toHaveAttribute("aria-busy", "true"));
+  expect(emptyMute).toHaveAccessibleDescription(i18n.t("project.waitForEdit"));
+  expect(openingMute).not.toHaveAttribute("aria-busy");
+  // A second request waits for the first.
+  fireEvent.contextMenu(openingMute, { button: 2 });
+  expect(toggle()).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(toggle());
+  closeContextMenu();
+  expect(replies).toHaveLength(1);
+
+  // An edit lands before the reply; the reply describes the older content.
+  expect(store.applyExternalSnapshot(fixture(2))).toBe(true);
+  replies[0]([7]);
+  await waitFor(() => expect(emptyMute).not.toHaveAttribute("aria-busy"));
+  expect(store.clipSoloTracks()).toEqual([]);
+  expect(emptyMute).not.toHaveAttribute("data-isolated");
+  expect(screen.getByRole("button", { name: "Opening · Mute" }).closest(".clip-row"))
+    .not.toHaveAttribute("data-isolation-muted");
+});
+
+it.each(["Preview", "Mute"])("never opens the track menu from the %s button", async control => {
+  const regular = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "preview_authored" || command === "stop_audition") return;
+    if (command === "transport_stop" || command === "get_transport_state") return TRANSPORT_STOPPED();
+    if (command === "clip_label") return fixture(args.base.revision + 1);
+    return regular(command, args);
+  });
+  render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  const names = control === "Preview" ? "Preview|Pause preview|Resume preview" : "Mute|Unmute";
+  const button = () => screen.getByRole("button", { name: new RegExp(`^Opening · (${names})$`) });
+  try {
+    for (const press of [
+      () => fireEvent.click(button()),
+      () => { fireEvent.keyDown(button(), { key: "Enter" }); fireEvent.click(button(), { detail: 0 }); },
+      () => { fireEvent.keyDown(button(), { key: " " }); fireEvent.keyUp(button(), { key: " " }); fireEvent.click(button(), { detail: 0 }); },
+    ]) {
+      press();
+      await Promise.resolve();
+      expect(screen.queryByRole("menu")).toBeNull();
+    }
+    expect(invokeMock.mock.calls.some(([command]) => command === (control === "Preview" ? "preview_authored" : "clip_label")))
+      .toBe(true);
   } finally {
     await store.stop();
   }
@@ -342,7 +764,7 @@ it("makes only the selected shared placement unique through the domain operation
   expect(edits()).toEqual([{ action: "make_unique", name: "Variant", placement_id: 6, expected_revision: 1 }]);
   await waitFor(() => expect(store.documentRevision()).toBe(2));
   expect(store.selectedPlacementId()).toBe(6);
-  expect(original.isConnected).toBe(false);
+  expect(placement(6)).toBe(original);
   expect(store.authoredRows()[0].placements[1].clipId).toBe(9);
   expect(placement(6)).toHaveFocus();
 });
@@ -371,10 +793,9 @@ it("reveals and refocuses a keyboard move beyond the mounted range after commit"
   fireEvent.click(root.getByLabelText("Zoom in"));
   const { original, finish } = await submitMove();
   finish();
-  await waitFor(() => expect(store.documentRevision()).toBe(2));
-  expect(original.isConnected).toBe(false);
+  await waitFor(() => expect(root.container.querySelector(".clip-scroll")!.scrollLeft).toBeGreaterThan(0));
+  expect(placement(4)).toBe(original);
   expect(store.authoredRows()[0].placements.find(p => p.id === 4)?.start).toBe(400);
-  expect(root.container.querySelector(".clip-scroll")!.scrollLeft).toBeGreaterThan(0);
   expect(placement(4)).toHaveAttribute("aria-pressed", "true");
   expect(placement(4)).toHaveFocus();
 });
@@ -411,7 +832,8 @@ it.each(["toolbar", "other placement", "new document"])("leaves focus with %s du
   await move.mock.results[0].value;
   expect(store.documentRevision()).toBe(target === "new document" ? 1 : 2);
   expect(store.acceptsTerminalEdit(store.documentRevision())).toBe(true);
-  expect(original.isConnected).toBe(false);
+  if (target === "new document") expect(original.isConnected).toBe(false);
+  else expect(placement(4)).toBe(original);
   expect(placement(4)).not.toHaveFocus();
   if (target === "toolbar") expect(toolbar).toHaveFocus();
 });
@@ -458,6 +880,80 @@ it("bounds overscan, keeps zoom anchored and remounts the whole arrangement on f
   fireEvent.click(root.getByLabelText(i18n.t("command.view.zoomToFit")));
   expect(placement(11)).toBeVisible();
   expect(viewport.scrollLeft).toBe(0);
+});
+
+it("aligns ruler and track beats through meter changes and hides crowded ticks without changing snap", async () => {
+  snapshot = fixture(2);
+  snapshot.project.properties.time_sig_map = [
+    { position: { bar: 2, beat: 1, subdivision: 0 }, numerator: 3, denominator: 4 },
+    { position: { bar: 3, beat: 1, subdivision: 0 }, numerator: 6, denominator: 8 },
+  ];
+  await store.initProject();
+  const { container } = render(() => <ClipTimeline />);
+  const snap = gridDivision();
+  const viewport = container.querySelector<HTMLElement>(".clip-scroll")!;
+  const ticks = (layer: string) => Array.from(container.querySelectorAll<HTMLElement>(layer + " .clip-beat-tick"),
+    el => parseFloat(el.style.left) * 16 / 100);
+  expect(ticks(".clip-ticks").slice(0, 10)).toEqual([1, 2, 3, 5, 6, 7.5, 8, 8.5, 9, 9.5]);
+  expect(ticks(".clip-lines")).toEqual(ticks(".clip-ticks"));
+  const zoomOut = () => fireEvent.wheel(viewport, { ctrlKey: true, deltaY: 1, clientX: 0 });
+  zoomOut();
+  expect(ticks(".clip-lines")).toEqual([1, 2, 3, 5, 6]);
+  for (let i = 0; i < 4; i++) zoomOut();
+  expect(ticks(".clip-lines")).toEqual([]);
+  expect(ticks(".clip-ticks")).toEqual([]);
+  expect(gridDivision()).toBe(snap);
+});
+
+it("bounds beat ticks to the scrolled window and keeps them on beats through pointer-centred zoom", async () => {
+  snapshot = fixture();
+  const row = snapshot.authored.project.tracks[0];
+  row.placements.push({ ...row.placements[0], id: 11, pass: {
+    start: { ...row.placements[0].pass.start, bar: 901, authored: "901:1" },
+    end: { ...row.placements[0].pass.end, bar: 1001, authored: "1001:1" },
+  } });
+  await store.initProject();
+  const root = render(() => <ClipTimeline />);
+  const viewport = root.container.querySelector<HTMLElement>(".clip-scroll")!;
+  const ruler = root.getByRole("slider");
+  // The ruler scrolls with the sheet, so its box moves left as the sheet scrolls.
+  vi.spyOn(ruler, "getBoundingClientRect").mockImplementation(() => new DOMRect(-viewport.scrollLeft, 0, 0, 0));
+  const total = 4000, size = 1024;
+  const layer = root.container.querySelector<HTMLElement>(".clip-ticks .clip-grid-span")!;
+  const scale = () => parseFloat(layer.style.width) / total;
+  const ticks = (selector: string) => Array.from(root.container.querySelectorAll<HTMLElement>(selector + " .clip-beat-tick"),
+    tick => parseFloat(tick.style.left) * total / 100);
+  const expectWindowedBeats = () => {
+    const beats = ticks(".clip-ticks");
+    expect(beats.length).toBeGreaterThan(0);
+    expect(ticks(".clip-lines")).toEqual(beats);
+    const left = (viewport.scrollLeft - size) / scale(), right = (viewport.scrollLeft + 2 * size) / scale();
+    for (const beat of beats) {
+      expect(beat).toBeGreaterThanOrEqual(left - 1e-6);
+      expect(beat).toBeLessThanOrEqual(right + 1e-6);
+      // In 4/4, a beat tick sits on a whole quarter that is not a bar line.
+      expect(Math.abs(beat - Math.round(beat))).toBeLessThan(1e-6);
+      expect(Math.round(beat) % 4).not.toBe(0);
+    }
+    return beats;
+  };
+  for (let i = 0; i < 25; i++) fireEvent.wheel(viewport, { ctrlKey: true, deltaY: -1, clientX: 0 });
+  expect(scale()).toBeGreaterThanOrEqual(14);
+
+  viewport.scrollLeft = 50_000;
+  fireEvent.scroll(viewport);
+  const scrolled = expectWindowedBeats();
+  expect(scrolled[0]).toBeGreaterThan(40_000 / scale());
+
+  const pointer = 300;
+  const before = { scale: scale(), at: (viewport.scrollLeft + pointer) / scale() };
+  fireEvent.wheel(viewport, { ctrlKey: true, deltaY: -1, clientX: pointer });
+  expect(scale()).toBeCloseTo(before.scale * 1.2);
+  expect((viewport.scrollLeft + pointer) / scale()).toBeCloseTo(before.at, 6);
+  expectWindowedBeats();
+  fireEvent.wheel(viewport, { ctrlKey: true, deltaY: 1, clientX: pointer });
+  expect((viewport.scrollLeft + pointer) / scale()).toBeCloseTo(before.at, 6);
+  expect(expectWindowedBeats()).toEqual(scrolled);
 });
 
 it("rescales the ruler and grid without rewriting retained bar positions", async () => {
@@ -753,6 +1249,8 @@ it("keeps the timeline move prompt open during composing Escape", async () => {
 
 it("keeps an inline rename while other clip edits wait, then admits Enter", async () => {
   render(() => <><Toolbar /><ClipTimeline /><ContextMenuLayer /><ClipEditor /></>);
+  // Exact note fields describe an explicit selection.
+  fireEvent.click(document.querySelector<HTMLButtonElement>(".ce-grid .ce-key")!);
   const captured = store.captureLabelEdit();
   fireEvent.contextMenu(placement(6));
   fireEvent.click(await screen.findByRole("menuitem", { name: i18n.t("arrangement.placementLabel") }));
@@ -1050,6 +1548,8 @@ it("keeps stable swatch IDs and announces and reveals each focused option separa
 it("protects the edited note from placement commands until the field is clean", async () => {
   store.setSelectedPlacementId(4);
   render(() => <><ClipTimeline /><ContextMenuLayer /><ClipEditor /></>);
+  // Exact note fields describe an explicit selection.
+  fireEvent.click(document.querySelector<HTMLButtonElement>(".ce-grid .ce-key")!);
   const captured = store.captureLabelEdit();
   const field = screen.getByLabelText("Velocity");
   fireEvent.input(field, { target: { value: "86" } });
@@ -1099,13 +1599,13 @@ it("protects the edited note from placement commands until the field is clean", 
   expect(labels()).toEqual([{ base, edit: { action: "placement_mute", id: 4, muted: true } }]);
 });
 
-it("allows the note form to apply and keeps its write reserved across navigation", async () => {
+it("keeps an immediate note edit reserved across navigation", async () => {
   store.setSelectedPlacementId(4);
   render(() => <><ClipTimeline /><ContextMenuLayer /><ClipEditor /></>);
-  fireEvent.input(screen.getByLabelText("Velocity"), { target: { value: "86" } });
+  const note = document.querySelector<HTMLButtonElement>(".ce-grid .ce-key")!;
   let finish!: () => void;
   invokeMock.mockImplementationOnce(() => new Promise(done => { finish = () => done(fixture(2)); }));
-  fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+  fireEvent.keyDown(note, { key: "Delete" });
   expect(invokeMock).toHaveBeenCalledWith("clip_notes", expect.anything());
   fireEvent.contextMenu(placement(6));
   expect(store.selectedPlacementId()).toBe(6);
@@ -1116,7 +1616,7 @@ it("allows the note form to apply and keeps its write reserved across navigation
   finish();
   await waitFor(() => expect(store.documentRevision()).toBe(2));
   expect(store.selectedPlacementId()).toBe(6);
-  expect(screen.getByLabelText("Velocity")).toBeEnabled();
+  expect(store.clipMenuPending()).toBe(false);
 });
 
 it("keeps label edits out of a pending route change, including a captured menu action", async () => {
@@ -1285,6 +1785,34 @@ it("pins a revealed row before the observer reports it", async () => {
   await waitFor(() => expect(placement(11)).toBeVisible());
 });
 
+it("reveals a transferred occurrence in its new row while retaining other uses of the same clip", async () => {
+  const show = rowsObserver();
+  const { container } = render(() => <ClipTimeline />);
+  const firstRow = container.querySelector('[data-clip-row="5"]')!;
+  const secondRow = container.querySelector('[data-clip-row="7"]')!;
+  show(firstRow, true);
+  await waitFor(() => expect(placement(4)).toBeVisible());
+  const overlay = placement(6);
+  const { project } = snapshot.authored;
+  const [opening, target] = project.tracks;
+  const [moved, other] = opening.placements;
+  const tracks = [{ ...opening, placements: [other] }, {
+    ...target, placements: [{ ...moved, name: "Transferred" }],
+  }];
+  expect(store.applyExternalSnapshot({ ...snapshot, revision: 2, content_epoch: 2,
+    authored: { ...snapshot.authored, project: { ...project, tracks } },
+  })).toBe(true);
+  expect(placement(4)).toBeNull();
+  expect(placement(6)).toBe(overlay);
+
+  store.setSelectedPlacementId(4);
+  window.dispatchEvent(new CustomEvent("oc:reveal-placement", { detail: { id: 4 } }));
+  await waitFor(() => expect(secondRow).toContainElement(placement(4)));
+  expect(placement(4)).toHaveAccessibleName(/Transferred/);
+  expect(placement(4)).toHaveAttribute("aria-pressed", "true");
+  expect(overlay).toHaveAttribute("aria-pressed", "false");
+});
+
 it("does not read a remote placement's span while scrolling the row window", async () => {
   snapshot = fixture();
   const row = snapshot.authored.project.tracks[0];
@@ -1342,4 +1870,188 @@ it("keeps dense remote rows unmounted across a scroll jump and fit", async () =>
   fireEvent.click(getByRole("button", { name: i18n.t("command.view.zoomToFit") }));
   await waitFor(() => expect(mounted()).toEqual(["111"]));
   expect(container.querySelectorAll(".clip-row")).toHaveLength(12);
+});
+
+it.each(["start", "end"])("previews a placement %s trim, cancels, then commits one boundary", async edge => {
+  const root = render(() => <ClipTimeline />);
+  const grip = placement(4).querySelector<HTMLElement>(`[data-trim="${edge}"]`)!;
+  const band = root.container.querySelector('[data-clip-row="5"] .clip-band');
+  Object.defineProperty(document, "elementFromPoint", { value: () => band, configurable: true });
+  try {
+    const x = edge === "start" ? 0 : 224;
+    const end = edge === "start" ? 28 : 196;
+    for (const finish of ["cancel", "up"]) {
+      pointer(grip, "down", x);
+      pointer(window, "move", end);
+      expect(root.container.querySelector<HTMLElement>(".clip-drop")?.style.width).toBe("196px");
+      expect(edits()).toEqual([]);
+      pointer(window, finish, end);
+    }
+    expect(edits()).toEqual([{ action: "trim", placement_id: 4, edge,
+      position: edge === "start" ? "4/4q" : "28/4q", expected_revision: 1 }]);
+    await waitFor(() => expect(store.documentRevision()).toBe(2));
+  } finally { Reflect.deleteProperty(document, "elementFromPoint"); }
+});
+
+it("keeps both trim grips on a placement too short for a caption and trims it", async () => {
+  // Two sixteenths over the shared placements: half a quarter, 14 px at the default zoom.
+  const short = { ...snapshot.authored.project.tracks[0].placements[0], id: 9,
+    pass: { start: { bar: 1, beat: 1, subdivision: 0, authored: "1:1" }, end: { bar: 1, beat: 1, subdivision: 2, authored: "1:1:2" } } };
+  const { project } = snapshot.authored;
+  const tracks = [{ ...project.tracks[0], placements: [...project.tracks[0].placements, short] }, project.tracks[1]];
+  expect(store.applyExternalSnapshot({ ...snapshot, revision: 2, content_epoch: 2,
+    authored: { ...snapshot.authored, project: { ...project, tracks } } })).toBe(true);
+  const root = render(() => <ClipTimeline />);
+  const block = placement(9);
+  expect(block.querySelector("span")).toBeNull();
+  const grips = [...block.querySelectorAll<HTMLElement>(".clip-trim")].map(grip => grip.dataset.trim);
+  expect(grips).toEqual(["start", "end"]);
+  const band = root.container.querySelector('[data-clip-row="5"] .clip-band');
+  Object.defineProperty(document, "elementFromPoint", { value: () => band, configurable: true });
+  try {
+    pointer(block.querySelector('[data-trim="end"]')!, "down", 14);
+    pointer(window, "move", 56);
+    const ghost = root.container.querySelector<HTMLElement>('[data-clip-row="5"] .clip-drop');
+    expect(ghost?.style.left).toBe("0px");
+    expect(ghost?.style.width).toBe("56px");
+    pointer(window, "up", 56);
+    const [edit] = edits();
+    expect(edit).toMatchObject({ action: "trim", placement_id: 9, edge: "end", expected_revision: 2 });
+    const [num, den] = edit.position.slice(0, -1).split("/").map(Number);
+    expect(num / den).toBe(2);
+  } finally { Reflect.deleteProperty(document, "elementFromPoint"); }
+});
+
+it("snaps a resource drop to its destination track and rejects a stale drag", async () => {
+  const { dragResource, endResourceDrag } = await import("../../stores/clipResources");
+  onTestFinished(endResourceDrag);
+  const root = render(() => <ClipTimeline />);
+  const previous = invokeMock.getMockImplementation()!;
+  const next = fixture(2);
+  next.authored.project.tracks[1].placements.push({ ...next.authored.project.tracks[0].placements[0], id: 54 });
+  invokeMock.mockImplementation(async (command, args) => command === "clip_create"
+    ? { snapshot: next, track_id: 7, placement_id: 54 } : previous(command, args));
+  const begin = () => dragResource({ dataTransfer: { setData: vi.fn() } } as unknown as DragEvent,
+    { kind: "clip", label: "Phrase", clipId: 3, duration: 8 });
+  const band = () => root.container.querySelector('[data-clip-row="7"] .clip-band')!;
+  const send = (type: string) => fireEvent(band(), new MouseEvent(type, { bubbles: true, cancelable: true, clientX: 0 }));
+  begin();
+  send("dragover");
+  expect(root.container.querySelector('[data-clip-row="7"] .clip-drop')).toHaveTextContent("Phrase");
+  send("drop");
+  await waitFor(() => expect(store.selectedPlacementId()).toBe(54));
+  expect(invokeMock).toHaveBeenCalledWith("clip_create", { request: {
+    source: { kind: "reuse", clip_id: 3 }, track_id: 7, start: "0/" + gridDivision() + "q", base: expect.anything(),
+  } });
+  begin();
+  store.applyPreviewSnapshot(fixture(3));
+  send("drop");
+  expect(invokeMock.mock.calls.filter(([command]) => command === "clip_create")).toHaveLength(1);
+});
+
+it("rehydrates only changed slots, retaining unrelated rows and source comments", async () => {
+  const source = "// 🎵\nold\n// 音";
+  const before = fixture(2);
+  const definitions = before.authored.project.clips;
+  Object.assign(before.authored.project, { presets: [] });
+  store.applyPreviewSnapshot({ ...before, dsl_source: source });
+  const first = store.authoredRows()[0];
+  const other = store.authoredRows()[1];
+  const after = fixture(3);
+  after.authored.project.tracks[0].placements[0].name = "Renamed";
+  after.authored.project.tracks.length = 1;
+  Object.assign(after.authored.project, { clips: [], buses: [], presets: [] });
+  const empty = { length: 0, changed: [] };
+  const retained = { length: 1, changed: [] };
+  const delta = {
+    base: { revision: 2, content_epoch: 2, document_start: 1, save_epoch: 0 },
+    prefix: source.indexOf("old"), suffix: source.length - source.indexOf("\n//"),
+    authored: { tracks: { length: 2, changed: [0] }, definitions: retained, presets: empty, buses: retained },
+    score: { tracks: empty, definitions: empty, presets: { length: 1, changed: [0] }, buses: empty },
+    audio: empty, audio_clips: [],
+  };
+  const previous = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (cmd, args) => cmd === "clip_operation"
+    ? { ...after, dsl_source: "new", edit_patch: delta } : previous(cmd, args));
+  expect(await store.movePlacement(4, 5, "0q", 2)).toBe(true);
+  expect(store.authoredRows()[0].placements[0].label).toBe("Renamed");
+  expect(store.authoredRows()[0].placements[1]).toBe(first.placements[1]);
+  expect(store.authoredRows()[1]).toBe(other);
+  expect(store.authored()?.project).toHaveProperty("clips", definitions);
+  expect(store.dslSource()).toBe(source.replace("old", "new"));
+});
+
+function stalePlacementReply(key = "content_epoch") {
+  return {
+    ...fixture(2), dsl_source: "fragment", edit_patch: {
+      base: { revision: 1, content_epoch: 1, document_start: 1, save_epoch: 0, [key]: 33 },
+      prefix: 0, suffix: 0,
+    },
+  };
+}
+
+it.each(["revision", "content_epoch", "save_epoch", "document_start"])(
+  "reconciles a stale %s patch without resubmitting or publishing fragments", async key => {
+    const old = invokeMock.getMockImplementation()!;
+    const committed = fixture(2);
+    committed.authored.project.tracks[0].name = "Committed";
+    invokeMock.mockClear();
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd === "clip_operation") return stalePlacementReply(key);
+      return cmd === "get_project" ? committed : old(cmd, args);
+    });
+    await store.movePlacement(4, 5, "2q", 1);
+    expect(edits()).toHaveLength(1);
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "get_project")).toHaveLength(1);
+    expect(store.authoredRows()[0].name).toBe("Committed");
+    expect(store.dslSource()).toBe(committed.dsl_source);
+  });
+
+it.each([
+  { content_epoch: 3, transaction_id: 8 },
+  { content_epoch: 1 },
+  { document_start: 9 },
+])("rejects an unrelated recovery read and allows the next edit through (%j)", async stamps => {
+  const old = invokeMock.getMockImplementation()!;
+  const committed = fixture(2);
+  committed.authored.project.tracks[0].name = "Committed";
+  const unrelated = { ...fixture(2), ...stamps };
+  unrelated.authored.project.tracks[0].name = "Unrelated";
+  let read: ReturnType<typeof fixture> = unrelated;
+  invokeMock.mockClear();
+  invokeMock.mockImplementation(async (cmd, args) => {
+    if (cmd === "clip_operation") return stalePlacementReply();
+    return cmd === "get_project" ? read : old(cmd, args);
+  });
+
+  expect(await store.movePlacement(4, 5, "2q", 1)).toBe(false);
+  expect(store.authoredRows()[0].name).toBe("Opening");
+  expect(store.documentRevision()).toBe(1);
+  expect(edits()).toHaveLength(1);
+  read = committed;
+  expect(await store.movePlacement(4, 5, "2q", 1)).toBe(true);
+  expect(store.authoredRows()[0].name).toBe("Committed");
+  expect(edits()).toHaveLength(2);
+  expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "get_project")).toHaveLength(2);
+});
+
+it("reconciles the selected part when recovery adopts a later committed clip publication", async () => {
+  const old = invokeMock.getMockImplementation()!;
+  const later = { ...fixture(2), content_epoch: 3, dsl_source: snapshot.dsl_source + "// Later\n" };
+  later.authored.project.tracks[0].name = "Later";
+  later.authored.project.clips[0].content.Instrument.instruments.shift();
+  store.setSelectedClipPart({ clip: 3, placement: 4, part: 1, name: "Part 1" });
+  invokeMock.mockClear();
+  invokeMock.mockImplementation(async (cmd, args) => {
+    if (cmd === "clip_operation") return stalePlacementReply();
+    return cmd === "get_project" ? later : old(cmd, args);
+  });
+
+  expect(await store.movePlacement(4, 5, "2q", 1)).toBe(false);
+  expect(store.authoredRows()[0].name).toBe("Later");
+  expect(store.selectedPlacementId()).toBe(4);
+  expect(store.authoredClipDefinitions().has(3)).toBe(true);
+  expect(store.selectedClipPart()).toBeUndefined();
+  expect(store.documentRevision()).toBe(2);
+  expect(edits()).toHaveLength(1);
 });

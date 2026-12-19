@@ -110,6 +110,7 @@ impl SavedTurn {
                 request_id: Some(request_id),
                 incarnation: &incarnation,
                 project: Some(&binding.project),
+                document_base: None,
                 // The panel surface `/ai/complete` offers when it sends tools,
                 // counted as the window it takes.
                 tool_tokens: if tools {

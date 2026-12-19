@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use crate::ai::sessions;
 use crate::ai_service::Requests;
 use crate::commands::{
-    compact_for, current_for, delete_session_for, facts, list_for, new_for, new_fork, open_for,
-    open_session_for, sessions_load, sessions_page, sessions_rename, set_permission_for,
+    DocumentBase, compact_for, current_for, delete_session_for, facts, list_for, new_for, new_fork,
+    open_for, open_session_for, sessions_load, sessions_page, sessions_rename, set_permission_for,
+    snapshot_for,
 };
 use crate::state::AppState;
 use crate::workspaces;
@@ -61,11 +62,130 @@ fn state_with_project(dir: &Path, source: &str) -> AppState {
     let project = oc_dsl::parse(source).expect("fixture parses");
     {
         let mut inner = state.lock_inner();
-        inner.dsl_source = oc_dsl::serialize(&project);
+        inner.dsl_source = oc_dsl::serialize(&project).into();
         inner.project = project;
         inner.file_path = Some(path);
     }
     state
+}
+
+#[test]
+fn panel_snapshot_uses_the_exact_live_source_and_refuses_stale_targets() {
+    let fixture = fixture("panel-snapshot");
+    let state = state_with_project(&fixture.dir, PROJECT);
+    let first = new_for(&state, None, Some("first"), None).unwrap();
+    let second = new_for(&state, None, Some("second"), None).unwrap();
+    let source = format!("// Original spelling\n{PROJECT}");
+    let base = {
+        let mut inner = state.lock_inner();
+        inner.dsl_source = source.clone().into();
+        DocumentBase::capture(&inner)
+    };
+
+    assert!(snapshot_for(&state, &first.id, base).unwrap().is_none());
+    open_session_for(&state, &first.id, Some(1)).unwrap();
+    assert!(snapshot_for(&state, &second.id, base).unwrap().is_none());
+    let saved = snapshot_for(&state, &first.id, base).unwrap().unwrap();
+    assert_eq!(saved.bytes, source.len());
+    assert_eq!(
+        sessions::Store::config()
+            .dsl_version(&first.id, &saved.sha)
+            .unwrap(),
+        source,
+    );
+
+    let current = {
+        let mut inner = state.lock_inner();
+        inner.content_epoch += 1;
+        inner.dsl_source = PROJECT.to_string().into();
+        DocumentBase::capture(&inner)
+    };
+    assert!(snapshot_for(&state, &first.id, base).unwrap().is_none());
+    open_session_for(&state, &second.id, Some(1)).unwrap();
+    assert!(snapshot_for(&state, &first.id, current).unwrap().is_none());
+    state.lock_inner().workspace_epoch += 1;
+    assert!(snapshot_for(&state, &second.id, current).unwrap().is_none());
+}
+
+#[test]
+fn a_panel_turn_checks_its_document_and_conversation_again_at_admission() {
+    use crate::ai::session_usage::{Purpose, SessionLease};
+    use crate::commands::{PrepareTurnError, SavedTurnBinding, prepare_turn_for, update_dsl_inner};
+    use serde_json::json;
+    use tauri::{
+        Manager,
+        test::{mock_builder, mock_context, noop_assets},
+    };
+
+    let fixture = fixture("panel-admission");
+    let state = state_with_project(&fixture.dir, PROJECT);
+    let first = new_for(&state, None, Some("first"), None).unwrap();
+    let second = new_for(&state, None, Some("second"), None).unwrap();
+    open_session_for(&state, &first.id, Some(1)).unwrap();
+    let old = DocumentBase::capture(&state.lock_inner());
+    let snapshot = snapshot_for(&state, &first.id, old).unwrap().unwrap();
+    let store = sessions::Store::config();
+    let lease = SessionLease::admit(
+        sessions::Store::config(),
+        &first.id,
+        "panel-request",
+        Purpose::Chat,
+    )
+    .unwrap();
+    let incarnation = lease.update().incarnation;
+    let provider = outside_provider();
+    let messages = json!([
+        {"role":"system","content":"prompt"},
+        {"role":"user","content":"hi","message_meta":{"version":1,"kind":"user"}},
+    ]);
+    let app = mock_builder()
+        .manage(state)
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let state = app.state::<AppState>();
+    let prepare = |base| {
+        tauri::async_runtime::block_on(prepare_turn_for(
+            app.handle(),
+            &provider,
+            &messages,
+            SavedTurnBinding {
+                id: &first.id,
+                request_id: None,
+                incarnation: &incarnation,
+                project: None,
+                document_base: Some(base),
+                tool_tokens: 0,
+                surface: None,
+                cancel: None,
+            },
+        ))
+    };
+
+    let (current, source, history) = {
+        let mut inner = state.lock_inner();
+        update_dsl_inner(PROJECT.replace("tempo: 128", "tempo: 132"), &mut inner).unwrap();
+        (
+            DocumentBase::capture(&inner),
+            inner.dsl_source.clone(),
+            crate::ai::sessions::HistoryAt::of(&inner).unwrap(),
+        )
+    };
+    assert_eq!(prepare(old).unwrap_err(), PrepareTurnError::StaleDocument);
+    open_session_for(&state, &second.id, Some(1)).unwrap();
+    assert_eq!(
+        prepare(current).unwrap_err(),
+        PrepareTurnError::StaleDocument
+    );
+    assert!(store.view(&first.id).unwrap().is_empty());
+
+    open_session_for(&state, &first.id, Some(1)).unwrap();
+    prepare(current).unwrap();
+    let saved = store.view(&first.id).unwrap();
+    let user = saved.iter().find(|row| row["role"] == "user").unwrap();
+    let sha = user["dsl_sha"].as_str().unwrap();
+    assert_ne!(sha, snapshot.sha);
+    assert_eq!(store.dsl_version(&first.id, sha).unwrap(), source);
+    assert_eq!(user["history_at"], serde_json::to_value(history).unwrap());
 }
 
 #[test]
@@ -456,6 +576,7 @@ fn a_headless_turn_bound_to_another_open_file_is_refused_as_session_binding() {
             request_id: None,
             incarnation: &incarnation,
             project: Some(&open),
+            document_base: None,
             tool_tokens: 0,
             surface: None,
             cancel: None,
@@ -636,6 +757,7 @@ fn a_prepared_turn_reports_edits_made_outside_its_conversation() {
             request_id: None,
             incarnation: &incarnation,
             project: Some(&open),
+            document_base: None,
             tool_tokens: wire::offered_tool_tokens(None, false, false),
             surface: None,
             cancel: None,
@@ -726,6 +848,7 @@ fn a_pending_binding_suppresses_the_outside_changes_notice() {
             request_id: None,
             incarnation: &incarnation,
             project: Some(&second),
+            document_base: None,
             tool_tokens: wire::offered_tool_tokens(None, false, false),
             surface: None,
             cancel: None,
@@ -787,6 +910,7 @@ fn every_prepared_turn_moves_the_mark_so_the_outside_notice_is_not_repeated() {
                 request_id: None,
                 incarnation: &incarnation,
                 project: Some(&open),
+                document_base: None,
                 tool_tokens: wire::offered_tool_tokens(None, false, false),
                 surface: None,
                 cancel: None,

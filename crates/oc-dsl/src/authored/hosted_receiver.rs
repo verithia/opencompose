@@ -155,12 +155,8 @@ impl AutomationClip {
             )
             || matches!(
                 &self.target,
-                Address::ClipOutputEffect { parameter, output, effect: EffectSelector::Label(_), .. }
-                    if parameter.is_hosted() && output.is_main_port()
-            )
-            || matches!(
-                &self.target,
-                Address::BusEffect { parameter, effect: EffectSelector::Label(_), .. }
+                Address::ClipOutputEffect { parameter, effect: EffectSelector::Label(_), .. }
+                | Address::BusEffect { parameter, effect: EffectSelector::Label(_), .. }
                 | Address::MasterEffect { parameter, effect: EffectSelector::Label(_), .. }
                     if parameter.is_hosted()
             )

@@ -9,12 +9,15 @@ use crate::{
     warning::{self, WarningHit},
 };
 use DiagnosticKind as D;
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 mod clips;
 mod edit;
-pub use edit::EditSession;
 use edit::Owner;
+pub use edit::{EditSession, OwnedEditSession};
 mod snapshot;
 pub(super) use snapshot::LocalPositions;
 mod events;
@@ -52,6 +55,12 @@ pub fn parse(source: &str) -> Result<Project, Diagnostic> {
 pub fn parse_document(source: &str) -> Result<Document<'_>, Diagnostic> {
     parse_with_limits(source, SourceLimits::default())
 }
+
+/// Locate declarations in previously validated source without decoding values.
+pub fn scan_source(source: &str) -> Result<SourceTree<'_>, Diagnostic> {
+    scan(source, SourceLimits::default()).map_err(|error| error.locate(source, &[]))
+}
+
 pub fn parse_with_limits(text: &str, limits: SourceLimits) -> Result<Document<'_>, Diagnostic> {
     read_document(text, limits, &mut Reader::new(text, limits))
 }
@@ -61,6 +70,8 @@ fn read_document<'a>(
     limits: SourceLimits,
     reader: &mut Reader,
 ) -> Result<Document<'a>, Diagnostic> {
+    crate::probe::record(crate::probe::Stage::Parse);
+    crate::probe::add(crate::probe::Stage::ParsedBytes, text.len());
     let source = scan(text, limits).map_err(|e| e.locate(text, &[]))?;
     let project = reader
         .project(&source.blocks)
@@ -88,7 +99,7 @@ struct Reader {
     warnings: warning::AuthoringWarnings,
     id_base: usize,
     lines: Vec<crate::source_map::ByteSpan>,
-    clips: HashMap<String, ClipId>,
+    clips: Arc<HashMap<String, ClipId>>,
     placements: HashMap<String, PlacementId>,
     clip_names: HashSet<String>,
 }
@@ -194,7 +205,7 @@ impl Reader {
             if !names.insert(preset.name.clone()) {
                 return Err(duplicate(line.text));
             }
-            p.presets.push(preset);
+            p.presets.push(preset.into());
             self.record(line, Owner::Preset(p.presets.len() - 1));
         }
         for line in clips {
@@ -203,12 +214,12 @@ impl Reader {
                 .split_once(char::is_whitespace)
                 .ok_or_else(|| expected(head, "a clip name"))?;
             let clip = self.clip(n.trim(), props, line)?;
-            self.clips.insert(clip.name.clone(), clip.id);
-            p.clips.push(clip);
+            Arc::make_mut(&mut self.clips).insert(clip.name.clone(), clip.id);
+            p.clips.push(clip.into());
             self.record(line, Owner::Clip(p.clips.len() - 1));
         }
         for line in tracks {
-            p.tracks.push(self.track(line)?);
+            p.tracks.push(self.track(line)?.into());
             self.record(line, Owner::Track(p.tracks.len() - 1));
         }
         names.clear();
@@ -255,7 +266,7 @@ impl Reader {
             self.record(line, Owner::Group(p.placement_groups.len() - 1));
         }
         for line in buses {
-            p.buses.push(self.bus(line)?);
+            p.buses.push(self.bus(line)?.into());
             self.record(line, Owner::Bus(p.buses.len() - 1));
         }
         if let Some(line) = master {

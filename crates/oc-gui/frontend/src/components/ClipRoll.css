@@ -1,0 +1,93 @@
+.ce-board { --ce-ruler: 21px; grid-template-rows: var(--ce-ruler) minmax(max-content, 1fr); }
+.ce-ruler-corner, .ce-ruler {
+  position: sticky; top: 0; z-index: 3; overflow: hidden;
+  background: var(--bg-secondary); border-bottom: 1px solid var(--border);
+}
+.ce-ruler-corner { left: 0; z-index: 4; border-right: 1px solid var(--border); }
+.ce-ruler { cursor: crosshair; touch-action: none; font-size: 10px; }
+.ce-bar, .ce-beat, .ce-play-position { position: absolute; bottom: 0; height: 100%; pointer-events: none; }
+.ce-bar { border-left: 1px solid var(--grid-beat); }
+.ce-beat { border-left: 1px solid var(--grid-line); }
+.ce-ruler .ce-bar { height: 80%; padding-inline-start: 4px; border-color: var(--text-muted); }
+.ce-ruler .ce-beat { height: 35%; border-color: var(--border); }
+.ce-play-position { border-left: 1px solid var(--accent); z-index: 2; }
+.ce-play-head {
+  position: absolute; top: 0; bottom: 0; z-index: 2; width: 11px; margin-left: -5px;
+  cursor: ew-resize;
+  background: linear-gradient(var(--accent), var(--accent)) center / 1px 100% no-repeat;
+}
+.ce-play-head::before {
+  content: ""; position: absolute; top: 0; left: 0;
+  border: 5px solid transparent; border-top: 6px solid var(--accent); border-bottom: 0;
+}
+.ce-clip-end {
+  position: absolute; top: 0; bottom: 0; z-index: 3; width: 9px; margin-left: -9px;
+  cursor: ew-resize; touch-action: none;
+  border-right: 2px solid var(--text-secondary);
+  background: color-mix(in srgb, var(--text-secondary) 22%, transparent);
+}
+.ce-clip-end:hover { border-color: var(--accent); }
+.ce-grid-lines { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+.ce-board .ce-grid {
+  touch-action: none; user-select: none;
+  background:
+    linear-gradient(90deg, color-mix(in srgb, var(--grid-line) 45%, transparent) 1px, transparent 1px) 0 0 / var(--ce-snap, 100%) 100%,
+    linear-gradient(var(--grid-line) 1px, transparent 1px) 0 0 / 100% var(--ce-height);
+}
+.ce-grid[data-tool=draw] { cursor: crosshair; }
+.ce-lanes:has(.ce-pitch) { background: #e9e9e6; overflow: clip; }
+.ce-board .ce-lanes > .ce-pitch {
+  position: relative;
+  overflow: visible;
+  padding: 0;
+  border: 0;
+  pointer-events: none;
+}
+.ce-pitch > span {
+  position: absolute;
+  inset-inline: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  box-sizing: border-box;
+  padding-right: 3px;
+  background: linear-gradient(to right, #dfdfda, #f4f4f1 74%);
+  box-shadow: inset 0 -1px #999b9b, inset -2px 0 #0001;
+  color: #373d42;
+  font-size: 10px;
+  line-height: 1;
+  pointer-events: auto;
+}
+.ce-pitch.accidental > span {
+  z-index: 1;
+  inset: 3% 40% auto 0;
+  height: 94%;
+  justify-content: center;
+  padding: 0;
+  color: #f7f7f4;
+  border-radius: 0 2px 2px 0;
+  background: linear-gradient(#45494d, #181b1e);
+  box-shadow: inset -2px -1px #0006, 0 1px 1px #0003;
+}
+.ce-pitch:not(.accidental):is(:hover,.ce-current) > span { background: color-mix(in srgb, var(--accent) 38%, #fff); }
+.ce-pitch.accidental:is(:hover,.ce-current) > span { background: color-mix(in srgb, var(--accent) 58%, #111); }
+.ce-pitch:not(.ce-octave,.ce-current,:hover) > span { font-size: 0; }
+.ce-pitch.ce-octave > span { font-weight: 700; }
+.ce-marquee {
+  position: absolute; z-index: 2; box-sizing: border-box; pointer-events: none;
+  border: 1px solid var(--accent); background: var(--accent-dim);
+}
+.ce-roll-primary .ce-tool { display: inline-grid; place-items: center; }
+.ce-roll-primary .ce-tool[aria-pressed=true] { color: var(--text-accent); border-color: var(--accent); }
+.ce-performance .ce-key.ce-erasing { opacity: .3; }
+.ce-performance footer[hidden] { display: none; }
+.ce-roll-primary .ce-tool { gap: 2px; grid-auto-flow: column; }
+.ce-roll-primary .ce-tool kbd { font: inherit; font-size: 9px; color: var(--text-muted); }
+/* The originals stay visible but recede while their ghosts show the result. */
+.ce-performance .ce-key.ce-dragged { opacity: .35; }
+.ce-ghost.ce-hover { box-shadow: inset 0 0 0 1px var(--text-secondary); background: color-mix(in srgb, var(--note-fill) 25%, transparent); }
+.clip-editor .ce-key .ce-resize-start {
+  position: absolute; inset: 0 auto 0 0; width: min(35%, 6px); cursor: ew-resize;
+  background: color-mix(in srgb, currentColor 28%, transparent);
+}
+.ce-lanes { cursor: default; }

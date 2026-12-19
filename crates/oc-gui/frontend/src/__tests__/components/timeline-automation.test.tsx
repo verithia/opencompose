@@ -7,7 +7,7 @@
  * snapped position. A muted lane shows its reason and writes nothing.
  */
 import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
-import { render, fireEvent } from "@solidjs/testing-library";
+import { render, fireEvent, screen } from "@solidjs/testing-library";
 import { getLastCallArgs, invokeMock, makePattern, makeSnapshot, makeTrack, TRANSPORT_STOPPED } from "../setup";
 import { store } from "../../stores/project";
 import { resetGridDivision } from "../../stores/grid";
@@ -263,6 +263,20 @@ describe("automation curve shapes", () => {
     for (const curve of ["half_sine", "smooth"] as const) {
       expect(vertices(drawnPoints(segment(curve))).length, curve).toBeGreaterThan(2);
     }
+  });
+
+  it("evaluates the score wire Bézier using the authored curve geometry", () => {
+    const curve = segment("linear");
+    const bezier = [1 / 3, 0, 2 / 3, 0] as const;
+    const [first, last] = curve.points;
+    const score = { ...curve, points: [{ ...first, curve: { bezier } }, last] };
+    const authored = { ...curve, points: [{ ...first, bezier }, last] };
+    const drawn = drawnPoints(score);
+    expect(drawn).toBe(drawnPoints(authored));
+    const samples = vertices(drawn);
+    expect(samples).toHaveLength(17);
+    expect(samples[8]).toEqual({ x: 48, y: 33.25 });
+    expect(samples.at(-1)).toEqual({ x: 96, y: 0 });
   });
 
   it("draws a stairs segment as a hold that jumps at the segment end", () => {
@@ -568,6 +582,30 @@ describe("automation row gestures", () => {
 
     expect(onCurve).toHaveBeenCalledWith(0, "smooth", 1);
     view.unmount();
+  });
+
+  it("shows a score Bézier without offering legacy curve writes", async () => {
+    installBackend([makeTrack("Piano", 0)]);
+    await store.initProject();
+    const shaped = lane();
+    shaped.points[0].curve = { bezier: [0.15, 0, 0.6, 1] };
+    const onCurve = vi.fn();
+    const onTension = vi.fn();
+    const view = render(() => (
+      <>
+        <AutomationLaneRow {...rowProps({ lane: shaped, onCurve, onTension })} />
+        <ContextMenuLayer />
+      </>
+    ));
+    fireEvent.contextMenu(view.container.querySelector(".automation-point")!);
+    const bezier = screen.getByRole("menuitemradio", { name: "Bézier" });
+    expect(bezier).toHaveAttribute("aria-checked", "true");
+    expect(bezier).toHaveAttribute("aria-disabled", "true");
+    expect(screen.queryByRole("menuitemradio", { name: "Linear" })).toBeNull();
+    fireEvent.click(bezier);
+    expect(onCurve).not.toHaveBeenCalled();
+    expect(onTension).not.toHaveBeenCalled();
+    expect(screen.getByRole("menuitem", { name: "Delete point" })).toBeEnabled();
   });
 
   it("asks for a tension value from the point menu", async () => {

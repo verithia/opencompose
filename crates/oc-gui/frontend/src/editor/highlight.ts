@@ -1,3 +1,6 @@
+import { changedSpan, type TextEdit } from "../stores/editSubtree";
+import { installedSourceEdits } from "../utils/sourcePublication";
+
 /**
  * Simple syntax highlighter for OCP DSL.
  * Returns HTML with <span> tags for colored tokens.
@@ -15,7 +18,7 @@ const RULES: Rule[] = [
   // Comments (must be first)
   { pattern: /\/\/.*$/gm, className: "syn-comment" },
   // Strings
-  { pattern: /"[^"]*"/g, className: "syn-string" },
+  { pattern: /"[^"\r\n\u2028\u2029]*"/g, className: "syn-string" },
   // Keywords (@project, @track, etc.)
   { pattern: /@(?:project|track|phrase|pattern|bus|master|section)\b/g, className: "syn-keyword" },
   // Properties (tempo:, instrument:, etc.)
@@ -37,7 +40,7 @@ const RULES: Rule[] = [
   // Modifiers
   { pattern: /\b(?:vibrato|expression|articulation|send|vol|pan|mute|solo)\b/g, className: "syn-modifier" },
   // Bar line
-  { pattern: /^\s*\|\s*$/gm, className: "syn-barline" },
+  { pattern: /^[^\S\r\n\u2028\u2029]*\|[^\S\r\n\u2028\u2029]*$/gm, className: "syn-barline" },
   // Rest
   { pattern: /\brest\b/g, className: "syn-rest" },
 ];
@@ -74,25 +77,14 @@ export function highlightOcp(source: string): string {
   // Sort by start position, longer matches first for ties
   tokens.sort((a, b) => a.start - b.start || b.end - a.end);
 
-  // Remove overlapping tokens (keep first match)
-  const filtered: Token[] = [];
-  let lastEnd = 0;
-  for (const t of tokens) {
-    if (t.start >= lastEnd) {
-      filtered.push(t);
-      lastEnd = t.end;
-    }
-  }
-
-  // Build HTML
+  // Interleave the first non-overlapping matches with escaped text.
   const parts: string[] = [];
   let pos = 0;
-  for (const t of filtered) {
-    if (t.start > pos) {
-      parts.push(escapeHtml(source.slice(pos, t.start)));
-    }
-    parts.push(`<span class="${t.className}">${escapeHtml(t.text)}</span>`);
-    pos = t.end;
+  for (const token of tokens) {
+    if (token.start < pos) continue;
+    if (token.start > pos) parts.push(escapeHtml(source.slice(pos, token.start)));
+    parts.push(`<span class="${token.className}">${escapeHtml(token.text)}</span>`);
+    pos = token.end;
   }
   if (pos < source.length) {
     parts.push(escapeHtml(source.slice(pos)));
@@ -106,4 +98,135 @@ function escapeHtml(s: string): string {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");
+}
+
+type Line = { length: number; node: HTMLElement };
+type Block = { lines: Line[]; length: number };
+type IndexedBlock = { block: Block; end: number };
+type Position = { block: number; line: number };
+type Region = { start: number; oldEnd: number; newStart: number; newEnd: number };
+const BLOCK_LINES = 128;
+
+function locate(blocks: IndexedBlock[], offset: number) {
+  let lo = 0, hi = blocks.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (blocks[mid].end <= offset) lo = mid + 1;
+    else hi = mid;
+  }
+  let line = 0;
+  let from = lo ? blocks[lo - 1].end : 0;
+  for (const current of blocks[lo]?.block.lines ?? []) {
+    if (from + current.length > offset) break;
+    from += current.length;
+    line++;
+  }
+  return { block: lo, line, from };
+}
+
+function lineRegions(blocks: IndexedBlock[], before: string, after: string, edits: readonly Readonly<TextEdit>[]): Region[] {
+  const regions: Region[] = [];
+  let oldCursor = 0, newCursor = 0;
+  for (const [retain, remove, insert] of edits) {
+    if (!remove && !insert.length) {
+      oldCursor += retain;
+      newCursor += retain;
+      continue;
+    }
+    const oldStart = oldCursor + retain;
+    const newStart = newCursor + retain;
+    oldCursor = oldStart + remove;
+    newCursor = newStart + insert.length;
+    const atEof = oldStart === before.length && before.length > 0;
+    const extendsLastLine = atEof && before[oldStart - 1] !== "\n";
+    const start = locate(blocks, extendsLastLine ? oldStart - 1 : oldStart).from;
+    const end = locate(blocks, oldCursor);
+    const startsLine = end.from === oldCursor && (newCursor === 0 || after[newCursor - 1] === "\n");
+    const oldEnd = startsLine ? oldCursor : end.from + (blocks[end.block]?.block.lines[end.line].length ?? 0);
+    const newEnd = newCursor + oldEnd - oldCursor;
+
+    const last = regions[regions.length - 1];
+    if (last && start <= last.oldEnd) {
+      last.oldEnd = oldEnd;
+      last.newEnd = newEnd;
+    } else {
+      regions.push({ start, oldEnd, newStart: newStart - (oldStart - start), newEnd });
+    }
+  }
+  return regions;
+}
+
+/** Edit only the affected line nodes. A sparse index jumps to retained DOM
+ * ranges and reuses whole blocks without remapping each unchanged line. */
+export function createOcpHighlighter(pre: HTMLPreElement) {
+  const tail = pre.ownerDocument.createTextNode("\n");
+  pre.replaceChildren(tail);
+  let previous = "";
+  let blocks: IndexedBlock[] = [];
+  return (source: string, committed = false) => {
+    if (source === previous) return;
+    let edits = committed ? installedSourceEdits(previous, source) : undefined;
+    if (!edits) {
+      const [start, oldEnd, newEnd] = changedSpan(previous, source, true);
+      edits = [[start, oldEnd - start, source.slice(start, newEnd)]];
+    }
+
+    const next: IndexedBlock[] = [];
+    let pending: Block = { lines: [], length: 0 };
+    let cursor: Position = { block: 0, line: 0 };
+    function appendBlock(block: Block) {
+      next.push({ block, end: (next[next.length - 1]?.end ?? 0) + block.length });
+    }
+    function flush() {
+      if (pending.lines.length) appendBlock(pending);
+      pending = { lines: [], length: 0 };
+    }
+    function appendLine(line: Line) {
+      pending.lines.push(line);
+      pending.length += line.length;
+      if (pending.lines.length === BLOCK_LINES) flush();
+    }
+    function copyThrough(end: Position) {
+      while (cursor.block < end.block) {
+        const { block } = blocks[cursor.block++];
+        if (!cursor.line && block.lines.length === BLOCK_LINES) {
+          flush();
+          appendBlock(block);
+        } else {
+          while (cursor.line < block.lines.length) appendLine(block.lines[cursor.line++]);
+        }
+        cursor.line = 0;
+      }
+      while (cursor.line < end.line) appendLine(blocks[cursor.block].block.lines[cursor.line++]);
+    }
+    const nodeAt = ({ block, line }: Position) => blocks[block]?.block.lines[line].node ?? tail;
+
+    for (const region of lineRegions(blocks, previous, source, edits)) {
+      const first = locate(blocks, region.start);
+      const after = locate(blocks, region.oldEnd);
+      copyThrough(first);
+      const fragment = pre.ownerDocument.createDocumentFragment();
+      for (let offset = region.newStart; offset < region.newEnd;) {
+        const lf = source.indexOf("\n", offset);
+        const end = lf === -1 ? region.newEnd : Math.min(lf + 1, region.newEnd);
+        const node = pre.ownerDocument.createElement("span");
+        node.innerHTML = highlightOcp(source.slice(offset, end));
+        appendLine({ node, length: end - offset });
+        fragment.append(node);
+        offset = end;
+      }
+      const endNode = nodeAt(after);
+      for (let node: Node = nodeAt(first); node !== endNode;) {
+        const following = node.nextSibling!;
+        pre.removeChild(node);
+        node = following;
+      }
+      pre.insertBefore(fragment, endNode);
+      cursor = after;
+    }
+    copyThrough({ block: blocks.length, line: 0 });
+    flush();
+    blocks = next;
+    previous = source;
+  };
 }

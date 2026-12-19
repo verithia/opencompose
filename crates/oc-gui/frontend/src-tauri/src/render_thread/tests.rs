@@ -254,18 +254,53 @@ fn streaming_insert_sidecars_are_loaded_from_each_projects_own_directory() {
     }
     let mut state = RenderState::new(8000);
     state
-        .load_project_from(&project, PathBuf::new(), Some(first.path().to_owned()), 0)
+        .load_project_from(
+            Cow::Borrowed(&project),
+            PathBuf::new(),
+            Some(first.path().to_owned()),
+            0,
+        )
         .unwrap();
     let before = state.render_chunk(64);
     assert!(before.iter().any(|value| value.abs() > 0.05));
     state
-        .load_project_from(&project, PathBuf::new(), Some(second.path().to_owned()), 0)
+        .load_project_from(
+            Cow::Borrowed(&project),
+            PathBuf::new(),
+            Some(second.path().to_owned()),
+            0,
+        )
         .unwrap();
     let after = state.render_chunk(64);
     assert_eq!(before.len(), after.len());
     for (before, after) in before.into_iter().zip(after) {
         assert!((before * 2.0 - after).abs() < 1e-6);
     }
+}
+
+#[test]
+fn owned_arrangement_load_installs_the_queued_score() {
+    let project = oc_dsl::parse(
+        r#"@project
+@preset lead | source: builtin, plugin: "builtin.open_synth"
+@track lead | preset: lead, instrument: synth/lead
+  @phrase notes [1:1 - 2:1]
+    C4 q
+"#,
+    )
+    .unwrap();
+    let tracks = project.tracks.as_ptr();
+    let mut state = RenderState::new(8_000);
+    state
+        .load_project_from(Cow::Owned(project), PathBuf::new(), None, 0)
+        .unwrap();
+    assert_eq!(state.project.as_ref().unwrap().tracks.as_ptr(), tracks);
+    assert!(
+        state
+            .render_chunk(256)
+            .iter()
+            .any(|sample| sample.abs() > 1e-6)
+    );
 }
 
 #[test]
@@ -1416,7 +1451,12 @@ fn paused_seek_crosses_missing_media_and_playback_still_checks_the_destination()
     .unwrap();
     let mut state = RenderState::new(48_000);
     state
-        .load_project_from(&project, PathBuf::new(), Some(root.clone()), 0)
+        .load_project_from(
+            Cow::Borrowed(&project),
+            PathBuf::new(),
+            Some(root.clone()),
+            0,
+        )
         .unwrap();
     state.seek_to(96_513).unwrap();
     let start = std::time::Instant::now();
@@ -3671,7 +3711,7 @@ fn patterns_on_one_track_have_independent_sources_and_sum_into_mixer() {
             swing: None,
             bars: None,
             effects: vec![],
-            events: phrase.events.clone(),
+            events: phrase.events.to_vec(),
             pedals: phrase.pedals.clone(),
             hairpins: Vec::new(),
             controllers: Vec::new(),
@@ -3764,7 +3804,12 @@ fn review_project_startup_profile() {
             .map(PathBuf::from)
             .unwrap_or_default();
         state
-            .load_project_from(&project, soundfont, path.parent().map(PathBuf::from), 0)
+            .load_project_from(
+                Cow::Borrowed(&project),
+                soundfont,
+                path.parent().map(PathBuf::from),
+                0,
+            )
             .unwrap();
         let loaded = start.elapsed().as_secs_f64();
         let audio = state.render_chunk(super::CHUNK_FRAMES);
@@ -4381,11 +4426,11 @@ fn instrument_placement_rest_survives_play_seek_and_shortening() {
         if end == "33" {
             // A pristine preview can hand its graph straight to the arrangement.
             let mut cold = RenderState::new(8000);
-            cold.load_track_preview(&project, PathBuf::new(), None, 0)
+            cold.load_track_preview(Cow::Borrowed(&project), PathBuf::new(), None, 0)
                 .unwrap();
             cold.play_end_frame = Some(4000);
             assert_eq!(cold.playback_end(), 4000);
-            cold.load_project_from(&project, PathBuf::new(), None, 0)
+            cold.load_project_from(Cow::Borrowed(&project), PathBuf::new(), None, 0)
                 .unwrap();
             assert_eq!(cold.total_frames, frames);
             assert_eq!(cold.play_end_frame, None);
@@ -7354,7 +7399,7 @@ fn block_workers_stream_the_same_audio_as_one_thread() {
         let mut state = RenderState::new(48_000);
         state.block_workers = workers;
         state
-            .load_project_from(&project, PathBuf::new(), None, 0)
+            .load_project_from(Cow::Borrowed(&project), PathBuf::new(), None, 0)
             .unwrap();
         state.prepare_streaming().unwrap();
         state.seek_to(0).unwrap();

@@ -6,7 +6,7 @@ use super::{
     outcome::{Commit, DocumentEvidence, Stage, archive_preview},
     policy, receipt,
 };
-use crate::{state, tool_registry::ToolId};
+use crate::{ai::agent_loop::Dispatched, commands::DocumentBase, state, tool_registry::ToolId};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -115,45 +115,66 @@ pub(super) fn idle(inner: &AppStateInner) -> Result<()> {
 struct Batch<'a> {
     state: &'a AppState,
     owner: &'a str,
-    history: Option<state::UndoHistory>,
+    rollback: Option<BatchRollback>,
     base: state::TransactionSnapshot,
+}
+
+enum BatchRollback {
+    Clip,
+    Score(state::UndoHistory),
 }
 
 impl<'a> Batch<'a> {
     fn begin(state: &'a AppState, owner: &'a str) -> Result<Self> {
-        let history = state.lock_inner().undo.take_copy();
+        let rollback = {
+            let inner = state.lock_inner();
+            // Clip edits keep their deltas in the transaction. Score edits
+            // can evict undo entries or drop the published redo branch.
+            if inner.authored.is_some() {
+                BatchRollback::Clip
+            } else {
+                BatchRollback::Score(inner.undo.take_copy())
+            }
+        };
         let snapshot = state
             .begin_owned_transaction("Terminal edit".into(), owner.to_owned())
             .map_err(|_| Error::Busy)?;
         Ok(Self {
             state,
             owner,
-            history: Some(history),
+            rollback: Some(rollback),
             base: snapshot,
         })
     }
 
-    fn commit(mut self) -> Result<()> {
-        self.state
-            .commit_owned_transaction(Some(self.owner))
+    fn commit(mut self, mode: state::TransactionBaseMode) -> Result<state::ClosedTransaction> {
+        let commit = self
+            .state
+            .close_owned_transaction(Some(self.owner), state::TransactionAction::Commit, mode)
             .map_err(|_| Error::ToolFailed)?;
-        self.history = None;
-        Ok(())
+        self.rollback = None;
+        Ok(commit)
     }
 }
 
 impl Drop for Batch<'_> {
     fn drop(&mut self) {
-        if let Some(history) = self.history.take()
+        if let Some(rollback) = self.rollback.take()
             && self
                 .state
-                .rollback_owned_transaction(Some(self.owner))
+                .close_owned_transaction(
+                    Some(self.owner),
+                    state::TransactionAction::Rollback,
+                    state::TransactionBaseMode::Close,
+                )
                 .is_ok()
         {
             // These provisional changes are never observable by another
             // editor. Preserve even a redo branch discarded by an early edit.
             let mut inner = self.state.lock_inner();
-            inner.undo.put_back(history);
+            if let BatchRollback::Score(history) = rollback {
+                inner.undo.put_back(history);
+            }
             inner.revision = self.base.revision;
             // An inverse can clear the transaction's changed flag while
             // advancing its epoch. Aborted terminal edits expose neither.
@@ -266,7 +287,7 @@ impl Client<'_> {
         binding: &Binding,
         owner: &str,
         cancel: &AtomicBool,
-    ) -> Result<Value> {
+    ) -> Result<Dispatched> {
         use crate::{content_library, soundfont_store};
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
@@ -281,12 +302,13 @@ impl Client<'_> {
                         .map_err(|_| Error::ToolFailed)?
                 );
                 listing["discovered_soundfonts"] = json!([]);
-                Ok(listing)
+                Ok(listing.into())
             }
             ToolId::SoundfontsList => Ok(json!(
                 soundfont_store::registered_listing(&soundfont_store::dir(), &[])
                     .map_err(|_| Error::ToolFailed)?
-            )),
+            )
+            .into()),
             ToolId::AnalyzeNotes | ToolId::AudioAnalyze | ToolId::AudioCompare => {
                 let keys: &[&str] = if id == ToolId::AudioCompare {
                     &["reference", "candidate"]
@@ -307,6 +329,7 @@ impl Client<'_> {
                     scoped[key] = json!(retained);
                 }
                 crate::agent_tools::audio_analysis::dispatch_cancellable(id, &scoped, Some(cancel))
+                    .map(Dispatched::from)
                     .map_err(|_| Error::ToolFailed)
             }
             _ => (self.dispatch)(id, args, owner),
@@ -354,7 +377,14 @@ impl Client<'_> {
             }
         }
         let writing = edit.then(|| self.state.terminal_edit());
-        drop(self.checked_document(binding, version, meta, false)?);
+        let desktop = !self.host.standalone();
+        let (mut before, base) = {
+            let inner = self.checked_document(binding, version, meta, false)?;
+            (
+                (history && desktop).then(|| super::super::DesktopProjectBase::capture(&inner)),
+                DocumentBase::capture(&inner),
+            )
+        };
         if edit && self.host.standalone() {
             drop(self.checked_destination(binding)?);
         }
@@ -368,6 +398,8 @@ impl Client<'_> {
         let mut results = Vec::new();
         let mut size = 0usize;
         let mut staged_epoch = version.epoch;
+        let mut clip_edit = None;
+        let keep_edit_receipt = desktop && calls.len() == 1;
         for (index, call) in calls.iter_mut().enumerate() {
             let cancel = self.checkpoint(index, history)?;
             if placements {
@@ -387,17 +419,22 @@ impl Client<'_> {
                     &owner,
                     Some(cancel.clone()),
                 )
+                .map(Dispatched::from)
                 .map_err(|_| Error::ToolFailed)
             } else {
                 self.dispatch_scoped(call.id, &call.args, binding, &owner, &cancel)
             };
             if audition && let Ok(delivery) = &result {
-                handoff.0 = delivery["source_render"].as_str().map(Into::into);
+                handoff.0 = delivery.value["source_render"].as_str().map(Into::into);
             }
             if cancel.load(Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
-            let mut result = result?;
+            let dispatched = result?;
+            if keep_edit_receipt {
+                clip_edit = dispatched.clip_edit;
+            }
+            let mut result = dispatched.value;
             if call.id == ToolId::ReadSkill && self.state.lock_inner().authored.is_some() {
                 let names = crate::tool_registry::catalog()
                     .into_iter()
@@ -423,7 +460,14 @@ impl Client<'_> {
             if edit {
                 // Mutation snapshots belong to the GUI event. The caller
                 // receives the final revision, never a provisional snapshot.
-                result = json!({"tool":call.id.name(),"warnings":result["warnings"]});
+                let mut receipt =
+                    json!({"tool":call.id.name(),"warnings":result["warnings"].take()});
+                for key in ["warning_count", "next_warning_offset"] {
+                    if let Some(value) = result.get_mut(key) {
+                        receipt[key] = value.take();
+                    }
+                }
+                result = receipt;
             }
             size = size.saturating_add(result.to_string().len());
             if size > receipt::MAX_RESULT - 4096 {
@@ -435,10 +479,26 @@ impl Client<'_> {
         // Writers still hold the document guard through publication. Reads
         // keep the final validation lock until their revision and content
         // epoch are captured, so a later edit cannot stamp an older result.
+        let mut staged_reply = None;
+        let mut committed = None;
         let inner = if let Some(batch) = batch {
-            drop(self.checked_document(binding, version, meta, true)?);
+            let inner = self.checked_document(binding, version, meta, true)?;
+            if let Some(edit) = &clip_edit {
+                staged_reply = Some(edit.stage_commit(base, &inner).ok_or(Error::Stale)?);
+            }
+            let mode = if desktop && inner.content_epoch != version.epoch && staged_reply.is_none()
+            {
+                state::TransactionBaseMode::RetainBase
+            } else {
+                state::TransactionBaseMode::Close
+            };
+            drop(inner);
             receipt.start()?;
-            batch.commit()?;
+            let commit = batch.commit(mode)?;
+            before = commit
+                .base
+                .map(super::super::DesktopProjectBase::from_transaction);
+            committed = Some(commit.publication);
             self.state.lock_inner()
         } else if history {
             self.state.lock_inner()
@@ -465,7 +525,6 @@ impl Client<'_> {
         let changed = edit && inner.revision != revision;
         let current = Version::of(&inner);
         let destination = inner.file_path.clone().ok_or(Error::Binding)?;
-        let saved_source = changed.then(|| inner.dsl_source.clone());
         let history = changed
             .then(|| state::HistoryCursor::captured(&inner.undo))
             .flatten();
@@ -473,15 +532,42 @@ impl Client<'_> {
         // epoch. The desktop still needs the committed base for its next edit.
         let refresh_base = edit && inner.authored.is_some() && current.epoch != version.epoch;
         // Standalone edits never need to materialize a desktop snapshot.
-        let notification = (!self.host.standalone() && (changed || refresh_base))
+        let update = (desktop && (changed || refresh_base))
             .then(|| {
-                super::super::external_project_notification(&inner, first.name(), &owner, &result)
+                if let Some(snapshot) = staged_reply
+                    .zip(committed)
+                    .and_then(|(reply, publication)| reply.finish(&inner, publication))
+                {
+                    return Some(super::super::DesktopProjectNotification {
+                        snapshot,
+                        replaces_document: false,
+                    });
+                }
+                super::super::capture_external_project_update(
+                    &inner,
+                    first.name(),
+                    &owner,
+                    &result,
+                    super::super::DesktopEditBase {
+                        before: before.as_ref(),
+                        edit: clip_edit.as_deref(),
+                    },
+                )
             })
             .flatten();
+        // Document evidence names the committed source, never a sparse reply fragment.
+        let source = changed
+            .then(|| state::clip_document::EditSource::capture_indexed(&inner))
+            .flatten();
+        let fallback = (changed && source.is_none())
+            .then(|| crate::project_data::content_sha256_bytes(inner.dsl_source.as_bytes()))
+            .flatten();
         drop(inner);
+        drop(before);
+        let source_hash = source.and_then(|text| text.source_sha256()).or(fallback);
         let mut reply = json!({
             "ok":true, "code":null, "host": binding.host, "revision":current.revision,
-            "content_epoch":current.epoch, "changed":changed, "ui_synced":notification.is_none()
+            "content_epoch":current.epoch, "changed":changed, "ui_synced":update.is_none()
         });
         if let Some(code) = playback_gap_code {
             reply["playback_gap_code"] = Value::String(code);
@@ -505,13 +591,9 @@ impl Client<'_> {
         } else {
             Stage::Skipped
         };
-        let document = saved_source.and_then(|source| {
-            crate::project_data::content_sha256_bytes(source.as_bytes()).map(|source_sha256| {
-                DocumentEvidence {
-                    source_sha256,
-                    history,
-                }
-            })
+        let document = source_hash.map(|source_sha256| DocumentEvidence {
+            source_sha256,
+            history,
         });
         let mut commit = Commit {
             host: binding.host.clone(),
@@ -540,7 +622,7 @@ impl Client<'_> {
             self.settle_document(binding, &mut commit);
         }
         drop(writing);
-        commit.reply["ui_synced"] = json!(notification.is_none_or(self.notify));
+        commit.reply["ui_synced"] = json!(update.as_ref().is_none_or(self.notify));
         self.settle_archive(
             binding,
             &receipt.operation(),

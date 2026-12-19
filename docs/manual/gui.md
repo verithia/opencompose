@@ -7,23 +7,71 @@ source is in `crates/oc-gui/frontend/`, and the Rust backend is in
 ## Layout
 
 ```
-┌──────────────────────────────────────────────────────────────┐
-│ toolbar: transport, position, tempo, meter, file, MIDI, render│
-├───────────────────────────────────────────────┬──────────────┤
-│ Timeline (always visible)                     │  Sidebar:     │
-│  track headers + ruler + clips                │  DSL          │
-├───────────────────────────────────────────────┤  Plugins      │
-│ Bottom panel: Clips | Piano Roll | Presets |   │  Store        │
-│ Mixer | Drum Kit | Samples | History |         │  AI           │
-│ Inspector                                     │               │
-├───────────────────────────────────────────────┴──────────────┤
-│ status bar: state, track/bus count, selection, project, time  │
-└──────────────────────────────────────────────────────────────┘
+┌───────────────────────────────────────────────────────────────┐
+│ File   Resources   Transport   Position   Tempo   Meter       │
+├───────────────┬────────────────────────────────────┬──────────┤
+│ Resources     │ Timeline                           │ Sidebar  │
+│ New clip      │ Track headers, ruler and clips     │          │
+│ Search        ├────────────────────────────────────┤          │
+│ Categories    │ Clip editor   Mixer   History      │          │
+│ Results       ├──────────────┬─────────────────────┤          │
+│               │ Opened clips │ Active clip editor  │          │
+├───────────────┴──────────────┴─────────────────────┴──────────┤
+│ Status, selection, project and time                           │
+└───────────────────────────────────────────────────────────────┘
 ```
 
 Drag the split between the timeline and the bottom panel to resize them. The
 sidebar has a drag handle on its left edge and can be 220 to 600 px wide. The
 **Inspector** tab appears in the bottom strip only while a clip is open in it.
+
+Resources opens when you open an empty clip project. Use **Resources** in the
+toolbar or press **R** outside a text field to toggle the panel. The toolbar
+tooltip shows the binding configured in **Keyboard shortcuts** when it toggles
+Resources. While a track is armed or recording, the binding controls recording
+and the toolbar button still toggles Resources. Closing Resources keeps it
+folded while you edit the same project. Search reusable clips, files in your
+sound folders or available sample providers. Each category remembers its search
+and its list, so switching categories does not search the folders or providers
+again.
+
+Right-click a resource row or focus it and press **Shift+F10**. You can open a
+clip in the editor, show one of its placements in the timeline, or place a
+reusable clip or local sample at the playhead. From a provider row, choose
+**Search this provider** or **Open source settings** when setup is required.
+
+Use **Preview clip** to hear an audible placement or **Preview** to hear a
+local sample. Open the menu again to pause, resume, or stop that preview.
+Leaving **Samples** stops its local preview. A local file's menu also offers
+**Copy path**.
+
+Click a project clip once to highlight it in Resources. Double-click it or
+focus it and press **Enter** to open the shared clip in the editor, even before
+it has a placement. A sample defined directly on the timeline opens at its
+placement. Drag a clip onto a track to add a placement. The piano keyboard
+marks an instrument clip, the musical notes mark a sample and the curve marks
+automation. The colour stripe shows the clip's colour or the colour of its
+associated track.
+
+**Samples** lists project samples and a page of files from your sound folders
+even when the search is blank. Manage folders from that panel. Select a local
+file and choose **Add** to place it at the playhead on the selected track.
+Drag a reusable clip or local file onto a track to preview its snapped position,
+then drop it to place it. A local file you place from Resources, **New clip**
+or the Samples browser moves to the top of the blank-search list, even if
+it was outside the first page of files.
+
+**Providers** lists the online sample sources. Choose a source to open its
+sample search in **Browse** with only that source included. A source that needs
+a key is marked and opens External Sources in Preferences. A source the app
+cannot search stays listed but unavailable.
+
+Choose **+** (**New clip**) beside the Resources search field. An empty clip
+project also offers **New clip** on the timeline.
+Choose an instrument, a local sample or an automation target, then select a track
+or choose **New track**. **Place clip** opens the placement it created in the
+editor, even when two tracks share a name, and adds one undo entry for the
+creation, including a new track. Reuse the new clip from Resources.
 
 ## Transport
 
@@ -97,8 +145,8 @@ The folder holds four files:
   of the file's content.
 - `entries.jsonl` has one entry per line.
 - `index.bin` is the live linear history.
-- `state.json` holds the cursor, the id of the applied entry and the document at
-  that entry.
+- `state.json` holds the cursor, the ID of the applied entry and the state
+  needed to restore it. See [On-disk storage](../storage-layout.md#edit-history).
 
 Every entry records its author: you, the agent of a named conversation, an
 external client, or a change made to the file outside OpenCompose. It also
@@ -112,10 +160,13 @@ changes in the app's language, and names the author. While an agent turn is
 running or holds a batch, undo waits and the status bar says
 `Agent is editing the project, cannot undo.`
 
-The **History** tab in the bottom panel lists entries newest first, 64 at a
-time; **Load older entries** shows the rest. Click an entry to move the project
-to the state after it. Undone entries stay in the list until a new edit
-replaces them.
+The **History** tab opens while it loads the newest entries. Select **Load older
+entries** to fetch another page of up to 64. Switching back to History in the
+same project revision keeps the entries you already loaded. After an edit, undo
+or redo, the tab fetches only the entries it does not already hold. History
+opens over the clip editor without closing it, so switching back returns to the
+editor as you left it. Click an entry to move the project to the state after
+it. Undone entries stay in the list until a new edit replaces them.
 
 The tab also shows how much space the history uses. **Clear older history**
 keeps the number of newest entries you choose and drops the rest after asking.
@@ -160,6 +211,16 @@ several instruments. The preview shows their notes on one pitch scale. Colours
 blend where parts play the same pitch together. Drum hits have separate rows.
 Dense previews sample notes from each part. Double-click the block and select
 an instrument in the clip editor to see all its notes.
+
+Choose **Add Track** in the lower left of the timeline to append a track. Right-click a
+track name and choose **Insert track before** or **Insert track after** to
+place one next to it. **Preview** plays the selected track while the arrangement
+playhead stays parked. Press **Space** to pause or resume the preview.
+Click **M** to toggle the track's saved mute setting. To isolate a track, open
+the **M** menu with a right-click, **Shift+F10** or the **Context Menu** key and
+choose **Mute other tracks**. The same option is available in the track menu.
+You can enable it for several tracks. The selection applies to arrangement
+playback for the current session and keeps sidechain inputs available.
 
 To change a sound, select the instrument and choose **Change preset** in
 the instrument header. Pick a compatible preset from this project. For a
@@ -288,10 +349,26 @@ edit shows them.
 - **Save project clock** keeps the rate and start label in the project when it
   is saved and reopened. **Clear saved clock** removes them. Both can be undone.
 
+### Automation clips
+
+In a clip project, open an automation clip to edit its anchors. The graph
+shows circular points with a larger grab area. When grab areas overlap,
+pressing selects the point whose center is closest to the pointer and
+keeps that point selected through the drag. With a point focused, use
+**Left** and **Right** to select its neighbors or **Home** and **End** to
+select the first or last point. A focus ring marks the keyboard target.
+
+For a time-valued anchor, enter seconds or milliseconds in **Anchor value**.
+The editor preserves up to 18 decimal places in seconds when you apply the edit.
+
+The timeline thumbnail follows the placement's timing and pass. It shows
+fewer dots when anchors are close together on screen. The editor and
+playback still use the complete authored lane.
+
 ### Automation rows
 
-Every track can show its automation under its lane. The **A** button in the
-track header (next to **M** and **S**) and **Show automation** in the track
+In a score project, each track can show its automation below the track. The
+**A** button in the track header (next to **M** and **S**) and **Show automation** in the track
 menu open and close the area. It starts closed, and the state is kept per track
 for the session.
 
@@ -451,8 +528,29 @@ grid step, and Shift+Left/Right by one beat.
 
 ## Mixer
 
-The Mixer panel has the selected node's inspector on the left and the routing
-view on the right, with a project-level routing toolbar above the bus graph.
+In a clip project, the mixer graph shows instrument output ports, sample
+outputs, buses and master. Shared placements use the same output nodes. Click
+a bus, master or a connection to see the receiving node's incoming streams.
+Each input shows its source, output port and tap, with a separate fader for its
+send level. Dashed sidechain connections identify the receiving effect and
+input. An instrument output that receives a sidechain lists those inputs too,
+including sends limited to one placement. The output fader above the list
+adjusts the selected node's own level; for a sample it sets the output volume,
+not the clip's own gain. Every fader is the same dial as the clip editor's level
+controls, and each move is one undoable edit of the definition, so every
+placement of a shared clip hears it. A sidechain into a clip that has no
+placement has no node; the inspector lists it with an explanation instead. The
+effects section lists the selected node's inserts, and supported plug-in
+inserts expose their automation controls there.
+
+To automate a plug-in on a secondary output, select that output in the
+mixer or the clip editor, then choose the control on its insert. The lane
+stays bound to that output and plug-in. An insert with the same name on
+the main output does not receive the automation.
+
+In a score project, the Mixer panel has the selected node's inspector on the
+left and the routing view on the right, with a project-level routing toolbar
+above the bus graph.
 The graph shows the topology, the toolbar creates buses, and the inspector
 edits the selected node and connection.
 
@@ -559,8 +657,10 @@ a separate window and lists the bundled catalog of free plugins.
 ## DSL editor
 
 Press **D** to open the DSL sidebar, which shows the project as highlighted
-text. **Mod+Enter** parses and applies the text. A parse error is shown inline
-and nothing is applied. Each apply is one undo entry.
+text. **Mod+Enter** validates and applies your draft against the document
+revision it started from. A syntax error appears inline and keeps the draft
+available for correction. If the document changes before you apply the draft,
+the editor refuses the stale edit. Each successful apply is one undo entry.
 
 ## AI panel
 
@@ -603,7 +703,7 @@ text field has focus.
 | Mod+E | Export audio |
 | Mod+Z / Mod+Shift+Z | Undo / redo |
 | C | Toggle the Clips panel |
-| R | Toggle the Piano Roll |
+| R | Start or stop recording when armed. Otherwise toggle Resources in a clip project or Piano Roll in a score project |
 | P | Toggle the Presets panel |
 | M | Toggle the Mixer |
 | K | Toggle the Drum Kit panel |
@@ -703,6 +803,17 @@ back. **Quit OpenCompose** uses the app-wide unsaved-work prompt.
 
 In a clip project, right-click a block to select it and read its properties.
 Choose **Open clip editor** to keep working on it. The playhead stays in place.
+Click a clip on the timeline to add it to **Opened clips**. Double-click to
+open the editor. Its left column keeps clips in opening order. A shared clip
+has one entry and remembers its most recent placement. Use the arrow keys,
+**Home** and **End** to switch entries. Click **×** to close an entry. Closing
+the active clip returns to the last one you used, and keyboard focus moves to
+that entry. Closing leaves the project and its history untouched. Search reusable clips in **Resources**, where
+recently used clips appear first. Open a named clip there to edit its shared
+definition. Open a timeline block to work from a specific placement.
+
+Right-click an item in **Opened clips** or focus it and press **Shift+F10** to
+show it in the editor or close it.
 
 In a score project, right-click a clip to read its properties without changing
 the selection or moving playback. The menu shows the placement and duration, the track, the
@@ -716,6 +827,48 @@ that the file exists on disk.
 Choose **Inspect clip** to keep the view open in the **Inspector**. A note clip
 shows a piano roll beside its source details. An audio clip shows the file,
 trim, gain, fades, stretch and pitch, without a note editor.
+
+### Edit notes in a clip
+
+Select an instrument in the clip editor to open its roll. The editor header
+holds the drawing and selection tools and the grid control. On narrow layouts,
+use **…** for zoom and other roll controls.
+
+The ruler above the notes shows bar numbers on the project clock and stays in
+place while you scroll. Click or drag the ruler, or drag its play head, to move the playhead.
+The move happens when you release the pointer, so scrubbing plays nothing.
+When you edit a placement, drag the **Clip end** handle to trim where the
+placement ends.
+
+The keyboard beside the grid follows the rows. Press a key to hear its pitch
+on an OpenSynth or drum kit instrument. Shift-click a key to select every note
+on it.
+
+- **Draw** (**D**): click to add a note on the grid cell under the pointer. It
+  uses the length of the last note you drew, resized or pressed. Drag sideways
+  before you release to set a new length, or up and down to change the key.
+- **Select** (**S**): drag empty space to box-select. Shift adds to the
+  selection.
+- With either tool, drag a note to move it, drag its right edge to change its
+  length or its left edge to trim its start. Right-click or right-drag over
+  notes to erase them. Shift-click a note to add or remove it.
+
+Erasing a note can leave a rest in the clip source to keep later notes in
+place or preserve the clip’s inferred length. If the timing depends on the
+placement, the editor keeps the rest. Existing rests stay intact.
+
+Keys act on the whole selection: **↑**/**↓** transpose, **Shift+↑**/**↓**
+change velocity and **Shift+←**/**→** move by one grid step. **Delete** removes
+the selection, **Mod+A** selects all notes and **Esc** clears the selection.
+**Mod+C** copies, **Mod+V** pastes at the playhead when it is inside the clip
+(otherwise at the clip start) and **Mod+D** places a copy right after the
+selection. With nothing selected, these keys change nothing.
+
+Each gesture or key is one edit and one undo step on the selected instrument.
+You can keep working while an edit is being saved: the next change shows at
+once and is saved after it. If an edit is refused, the changes queued behind
+it are discarded. **Note details** shows the exact position, length and
+velocity of the selected note.
 
 ### Add an instrument to a clip
 
@@ -740,6 +893,44 @@ isolates the placement. Select **Add to all** to edit every use of the clip.
 Undo reverses the addition and any isolation together. Only successful choices
 move to the top of their section.
 
+Under **Instruments**, a distinct preset name appears below the instrument
+name. Hover over the instrument for its sound source, output levels, effects
+and routes. Right-click the instrument or focus it and press **Shift+F10** to
+choose **Change preset** or **Show audio outputs**.
+
+### Edit clip output effects
+
+In the clip editor, choose an instrument and its **Audio output**. Under
+**Effect stages**, open **+ FX** or the chain summary. The chain belongs to the
+instrument preset on that output. The output's **Level** knob adjusts its
+mix level separately. Its **0 dB** position is at the center of the dial.
+Click the **Audio output** header to collapse or expand the panel. The panel
+keeps its selected output.
+
+Right-click **+ FX** or the effect chain summary, or focus it and press
+**Shift+F10**, to add a built-in effect. Use the same menu shortcut on an effect
+row or its controls to toggle bypass or reset an editable Gain factor.
+
+- Choose **Add Gain** or **Add Compression** to append a device. Gain
+  starts at 1 (unity) and Compression starts bypassed.
+- Use **Bypass** or **Bypassed** to turn a built-in device off or on while
+  keeping its place in the chain. Drag the **Gain factor** knob to adjust
+  the Gain device. Double-click the knob or press **F2** to enter an exact
+  factor, then press **Enter** to apply it or **Escape** to cancel.
+
+The effect scope defaults to **All preset uses**, including instruments
+in other clips that reuse the preset. Opening a clip from **Resources**
+also edits all uses. From a timeline placement, choose **This occurrence**
+inside the effects panel to limit the change to its selected instrument.
+The editor makes the clip and preset independent when needed. One undo
+reverses the effect change and any copies together. The editor refuses a
+copy when it cannot preserve existing automation.
+
+Finish or cancel open note and source edits before changing effects. If the
+selected output or any effect group in the preset uses a named port, add
+effects in the project source. Use the source also to add plugin inserts,
+reorder or remove inserts, or edit other built-in settings.
+
 ### Route a clip instrument to a bus
 
 Select an instrument and its **Audio output** in the clip editor. Check the
@@ -752,6 +943,10 @@ select other notes and inspect instruments.
   beside **Routes** or press **Shift+B** in the editor to add another path.
   Parallel sends can raise the level. Removing the last send with **×**
   disconnects the output.
+- Right-click an output name, the output level or a send row. You can also focus
+  the name or one of the row's controls and press **Shift+F10**. Use the menu to
+  reset that level to **0 dB**. The output menu also adds sends. The send menu
+  can replace an eligible destination or remove the send.
 - Type a bus name and use the arrow keys and **Enter** to connect. **Escape**
   closes the picker. If the project uses control links, edit connections to
   existing buses in the project source so the full graph can be checked.

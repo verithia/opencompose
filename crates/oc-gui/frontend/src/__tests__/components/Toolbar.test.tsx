@@ -552,7 +552,8 @@ describe("authored transport clock", () => {
       ...snap, revision, document_start: 4, content_epoch: revision + 3, save_epoch: 2,
       dsl_source: '@project "Set" | tempo: ' + tempo + ' // keep',
       authored: {
-        project: { tracks: [{ id: 1, name: "Keys", placements: [{ id: 10 }, { id: 11 }] }], buses: [] },
+        project: { tracks: [{ id: 1, name: "Keys", placements: [{ id: 10 }, { id: 11 }] }],
+          buses: [], clips: [], presets: [] },
         playback_gap: null,
       },
     };
@@ -698,7 +699,22 @@ describe("authored transport clock", () => {
     store.setSelectedClipPart(selected);
     tempo.focus();
     fireEvent.input(tempo, { target: { value: "135.5" } });
-    invokeMock.mockResolvedValueOnce(clips(8, 135.5));
+    const nextTempo = clips(8, 135.5);
+    const before = store.dslSource();
+    const unchanged = (length: number) => ({ length, changed: [] });
+    const empty = unchanged(0);
+    invokeMock.mockResolvedValueOnce({
+      ...nextTempo,
+      dsl_source: "135.5",
+      project: { ...nextTempo.project, presets: [] },
+      authored: { ...nextTempo.authored, project: { ...nextTempo.authored.project, tracks: [] } },
+      edit_patch: {
+        base: { document_start: 4, revision: 7, content_epoch: 10, save_epoch: 2 },
+        prefix: before.indexOf("128"), suffix: " // keep".length, audio: empty, audio_clips: [],
+        authored: { tracks: unchanged(1), definitions: empty, presets: empty, buses: empty },
+        score: { tracks: empty, definitions: empty, presets: unchanged(1), buses: empty },
+      },
+    });
     fireEvent.keyDown(tempo, { key: "Enter" });
     await vi.waitFor(() => expect(tempo.value).toBe("135.5"));
     expect(store.dslSource()).toContain("135.5 // keep");

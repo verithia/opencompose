@@ -2549,6 +2549,8 @@ export const zhHans = {
   "ai.recall.confirm": "这还会撤销 {edits}。继续吗？",
   "ai.recall.otherEdit": "1 项编辑来自 {author}",
   "ai.recall.otherEdits": "{count} 项编辑来自 {author}",
+  "ai.recall.oneMoreEdit": "另 1 项编辑",
+  "ai.recall.moreEdits": "另 {count} 项编辑",
   "ai.recall.refused.batchOpen": "仍有一个编辑批次处于打开状态，先完成它再召回。",
   "ai.recall.refused.otherProject": "这条消息是针对另一个工程文件发送的；请打开那个文件再撤销它的编辑。",
   "ai.recall.refused.noRecordedPosition": "这条消息没有记录历史位置，因此无法撤销它的编辑。",

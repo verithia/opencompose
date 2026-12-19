@@ -116,4 +116,20 @@ mod tests {
             assert!(crate::validate(&p).is_err(), "{mapping}");
         }
     }
+
+    #[test]
+    fn authored_bezier_gain_lowers_compactly_and_keeps_its_endpoints() {
+        let source = "@project\n  tempo: 120\n@master\n@clip gain | automation: master.vol\n  @0 0% curve=bezier(0.25, 0, 0.75, 0)\n  @2q 100%\n@track row\n  clip: gain [0q - 2q]\n";
+        let p = crate::authored::parse(source).unwrap().lower().unwrap();
+        let clip = &p.master.as_ref().unwrap().gain_automation[0];
+        assert_eq!(clip.points.len(), 2);
+        let clock = ProjectClock::new(&p.properties).unwrap();
+        let curve = compile_segments(clip, &clock, 48_000).unwrap();
+        assert_eq!(curve.envelope_value(0.0), Some(0.0));
+        assert!((curve.envelope_value(24_000.0).unwrap() - 0.125).abs() < 1e-7);
+        assert_eq!(curve.envelope_value(48_000.0), None);
+        assert_eq!(crate::parse(&crate::serialize(&p)).unwrap(), p);
+        let legacy = "@project\n@bus b\n  gain_automation: linear [1:1 - 2:1] {1:1=0 curve=bezier(0.25, 0, 0.75, 0), 2:1=1}";
+        assert!(crate::validate(&crate::parse(legacy).unwrap()).is_err());
+    }
 }

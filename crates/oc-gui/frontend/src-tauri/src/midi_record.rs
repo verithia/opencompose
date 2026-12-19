@@ -15,7 +15,7 @@ use oc_dsl::ast::{self, BarBeat};
 use oc_dsl::timing::ProjectClock;
 use serde::{Deserialize, Serialize};
 
-use crate::commands::shared::{ProjectSnapshot, resync_with_undo, snapshot};
+use crate::commands::shared::resync_with_undo;
 use crate::midi_bridge::LiveEvent;
 use crate::state::{AppStateInner, UndoEdit, UndoScope};
 
@@ -825,8 +825,7 @@ pub(crate) fn poll_inner(inner: &mut AppStateInner) -> Result<(), String> {
         "MIDI take ended: {}",
         error.as_deref().unwrap_or("the input closed")
     );
-    finish_inner(inner, Finish::InputLost(error))?;
-    Ok(())
+    finish_inner(inner, Finish::InputLost(error))
 }
 
 /// The clause a take line adds when the capture dropped events.
@@ -856,9 +855,9 @@ fn stopped_line(kept: usize, dropped: u64, reason: Option<&str>) -> String {
 }
 
 /// Stop the take and write its notes into the pattern.
-pub(crate) fn stop_inner(inner: &mut AppStateInner) -> Result<Option<ProjectSnapshot>, String> {
+pub(crate) fn stop_inner(inner: &mut AppStateInner) -> Result<(), String> {
     if !inner.audio.midi_recorder.recording() {
-        return Ok(None);
+        return Ok(());
     }
     finish_inner(inner, Finish::Stop)
 }
@@ -887,12 +886,9 @@ fn resolve_roll(inner: &mut AppStateInner) {
     }
 }
 
-fn finish_inner(
-    inner: &mut AppStateInner,
-    finish: Finish,
-) -> Result<Option<ProjectSnapshot>, String> {
+fn finish_inner(inner: &mut AppStateInner, finish: Finish) -> Result<(), String> {
     let Some(mut session) = inner.audio.midi_recorder.session.take() else {
-        return Ok(None);
+        return Ok(());
     };
     // The transport may have rolled since the last poll; resolve the trim at
     // the stop position as well, so a short take is not written late.
@@ -916,7 +912,7 @@ fn finish_inner(
             }
             Finish::Stop => inner.audio.midi_recorder.report = None,
         }
-        return Ok(None);
+        return Ok(());
     }
     let clock = ProjectClock::new(&inner.project.properties)?;
     // A transport that never advanced still reports the span the events cover.
@@ -954,7 +950,7 @@ fn finish_inner(
             "Nothing was recorded: no notes arrived.".to_string()
         };
         say(inner, line);
-        return Ok(None);
+        return Ok(());
     }
     let pattern = commit(inner, &session, &take)?;
     let line = match finish {
@@ -964,7 +960,7 @@ fn finish_inner(
         Finish::Stop => take_line(&pattern, &take, captured.overflowed, captured.dropped),
     };
     say(inner, line);
-    Ok(Some(snapshot(inner)))
+    Ok(())
 }
 
 /// The report line a finished MIDI take shows.

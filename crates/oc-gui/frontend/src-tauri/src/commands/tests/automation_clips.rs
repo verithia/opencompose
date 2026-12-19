@@ -623,7 +623,7 @@ fn split_on_discontinuity_keeps_the_left_limit_and_right_write() {
 fn agent_subtree_edit_rejects_mapped_output_before_publishing_or_undo() {
     use crate::commands::ai::{apply_edit_to_project, validate_edit_in_project};
     let mut inner = state(WHOLE);
-    inner.dsl_source = oc_dsl::serialize(&inner.project);
+    inner.dsl_source = oc_dsl::serialize(&inner.project).into();
     let original_project = inner.project.clone();
     let original_dsl = inner.dsl_source.clone();
     let track = oc_dsl::ops::extract(&inner.project, "track:t")
@@ -648,7 +648,7 @@ fn agent_subtree_edit_rejects_mapped_output_before_publishing_or_undo() {
         "{:?}",
         preview.errors
     );
-    let error = apply_edit_to_project(&mut inner, edit, "track:t".into(), original_dsl.clone())
+    let error = apply_edit_to_project(&mut inner, edit, "track:t".into(), original_dsl.to_string())
         .unwrap_err();
     assert!(error.contains("recipient range"), "{error}");
     assert_eq!(inner.project, original_project);

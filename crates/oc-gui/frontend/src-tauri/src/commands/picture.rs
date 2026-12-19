@@ -6,6 +6,7 @@ use oc_dsl::timing::ProjectClock;
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
+use super::shared::ProjectSnapshot;
 use crate::state::AppState;
 
 #[derive(Deserialize)]
@@ -148,25 +149,26 @@ pub fn picture_timecode(
     resolve_picture_timecode(state.inner(), request)
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Set the picture clock.
-#[tauri::command]
 pub fn set_picture_clock(
     clock: Option<PictureClock>,
     expected_revision: u64,
     state: State<AppState>,
-) -> Result<super::shared::ProjectSnapshot, String> {
+) -> Result<ProjectSnapshot, String> {
     let mut inner = state.lock_inner();
     if inner.transaction.is_some() {
         return Err("Finish the active agent transaction before changing the picture clock".into());
     }
     set_picture_clock_inner(&mut inner, clock, expected_revision)
 }
+}
 
 pub(crate) fn set_picture_clock_inner(
     inner: &mut crate::state::AppStateInner,
     clock: Option<PictureClock>,
     expected_revision: u64,
-) -> Result<super::shared::ProjectSnapshot, String> {
+) -> Result<ProjectSnapshot, String> {
     use crate::state::{UndoEdit, UndoScope};
     inner.refuse_in_preview()?;
     inner.check_revision(Some(expected_revision))?;
@@ -186,9 +188,10 @@ pub(crate) fn set_picture_clock_inner(
             inner.project = old;
             return Err(error);
         }
-        inner.dsl_source = source;
+        let patch = super::shared::replace_score_edit_source(inner, &old, source);
         inner.dirty = true;
         inner.bump_revision();
+        super::shared::finish_score_edit_reply(inner, patch);
     }
     Ok(super::shared::snapshot(inner))
 }

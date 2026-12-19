@@ -2525,6 +2525,8 @@ export const en = {
   "ai.recall.confirm": "This also undoes {edits}. Continue?",
   "ai.recall.otherEdit": "1 edit by {author}",
   "ai.recall.otherEdits": "{count} edits by {author}",
+  "ai.recall.oneMoreEdit": "1 additional edit",
+  "ai.recall.moreEdits": "{count} additional edits",
   "ai.recall.refused.batchOpen": "A batch of edits is still open; finish it before recalling.",
   "ai.recall.refused.otherProject": "This message was sent against another project file; open that file to undo its edits.",
   "ai.recall.refused.noRecordedPosition": "This message has no recorded history position, so its edits cannot be undone.",

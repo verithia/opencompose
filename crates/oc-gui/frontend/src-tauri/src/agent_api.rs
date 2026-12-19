@@ -27,9 +27,16 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::agent_tools::project_query::validation_value;
 use crate::agent_tools::separation::{SeparateStemsArgs, SeparateStemsMode};
 use crate::ai_service::AiError;
-use crate::commands;
+pub(crate) use crate::commands::clip_reply::PublicationBase as DesktopProjectBase;
+use crate::commands::{
+    self,
+    clip_reply::{EditReply, ScopedClipEdit},
+};
 use crate::midi_commands;
-use crate::state::{AppState, HTTP_BATCH_OWNER};
+use crate::state::{
+    AppState, ClosedTransaction, HTTP_BATCH_OWNER, TransactionAction, TransactionBase,
+    TransactionBaseMode, foreign_batch_error,
+};
 use crate::tool_registry::arguments::ToolArguments;
 use crate::tool_registry::{ToolId, is_mutation_tool, mcp_tools};
 
@@ -39,9 +46,11 @@ pub(crate) mod session;
 use access_token::make_token;
 mod audition_media;
 mod dispatch_policy;
+mod edit_publication;
 mod mutation_reply;
 use dispatch_policy::{DispatchOptions, InstallPolicy};
-use mutation_reply::ReplyProjection;
+pub(crate) use edit_publication::describe_edit;
+use edit_publication::{changes_baseline, published_revision, reviewed_score_write, tool_changes};
 mod separator_process;
 
 const DEFAULT_PORT: u16 = 38642;
@@ -860,6 +869,7 @@ fn parse_turn(
         label,
         allowed: Vec::new(),
         project: Some(binding.project().to_path_buf()),
+        document_base: None,
         text_protocol: None,
     };
     Ok((start, binding))
@@ -1425,49 +1435,48 @@ pub fn transaction_begin(
 }
 
 pub fn transaction_commit(state: &AppState, owner: &str) -> Result<Value, String> {
-    guard_batch_owner(state, owner)?;
-    let (label, snapshot, publish) = state.commit_owned_transaction(Some(owner))?;
-    Ok(json!({
-        "committed": true,
-        "publish":publish,
-        "label": label,
-        "revision": snapshot.revision,
-        "content_epoch": snapshot.content_epoch,
-        "dirty": snapshot.dirty,
-        "track_count": snapshot.track_count,
-    }))
-}
-
-pub fn transaction_rollback(state: &AppState, owner: &str) -> Result<Value, String> {
-    guard_batch_owner(state, owner)?;
-    let (label, snapshot) = state.rollback_owned_transaction(Some(owner))?;
-    Ok(json!({
-        "rolled_back": true,
-        "label": label,
-        "revision": snapshot.revision,
-        "content_epoch": snapshot.content_epoch,
-        "dirty": snapshot.dirty,
-        "track_count": snapshot.track_count,
-    }))
-}
-
-/// Refuse to close a batch the caller did not open. A rollback by another
-/// caller would discard edits it never owned, and a commit would publish them.
-fn guard_batch_owner(state: &AppState, caller: &str) -> Result<(), String> {
-    let Some(open) = state.batch_owner() else {
-        return Ok(());
-    };
-    if open == caller {
-        return Ok(());
-    }
-    Err(foreign_batch_error(&open, caller))
-}
-
-fn foreign_batch_error(open: &str, caller: &str) -> String {
-    format!(
-        "the open project transaction belongs to {open}; {caller} cannot edit or close it. \
-         Wait for it to commit or roll back, then retry."
+    transaction_close(
+        state,
+        owner,
+        TransactionAction::Commit,
+        TransactionBaseMode::Close,
     )
+    .map(|(receipt, _)| receipt)
+}
+
+#[cfg(test)]
+pub fn transaction_rollback(state: &AppState, owner: &str) -> Result<Value, String> {
+    transaction_close(
+        state,
+        owner,
+        TransactionAction::Rollback,
+        TransactionBaseMode::Close,
+    )
+    .map(|(receipt, _)| receipt)
+}
+
+pub(crate) fn transaction_close(
+    state: &AppState,
+    owner: &str,
+    action: TransactionAction,
+    mode: TransactionBaseMode,
+) -> Result<(Value, ClosedTransaction), String> {
+    let closed = state.close_owned_transaction(Some(owner), action, mode)?;
+    let mut receipt = json!({
+        "label": closed.label,
+        "revision": closed.snapshot.revision,
+        "content_epoch": closed.snapshot.content_epoch,
+        "dirty": closed.snapshot.dirty,
+        "track_count": closed.snapshot.track_count,
+    });
+    match action {
+        TransactionAction::Commit => {
+            receipt["committed"] = true.into();
+            receipt["publish"] = closed.publish.into();
+        }
+        TransactionAction::Rollback => receipt["rolled_back"] = true.into(),
+    }
+    Ok((receipt, closed))
 }
 
 /// A tool refusal with the stable kind a client may branch on.
@@ -1584,7 +1593,6 @@ pub fn dispatch(
             install_policy: InstallPolicy::External,
             attach_changes: false,
             cancel: None,
-            reply_projection: ReplyProjection::Snapshot,
         },
     )
     .map(|dispatched| dispatched.value)
@@ -1610,88 +1618,9 @@ pub(crate) fn dispatch_panel(
             install_policy: InstallPolicy::Panel,
             attach_changes: true,
             cancel: Some(cancel),
-            reply_projection: ReplyProjection::AgentReceipt,
         },
     )
     .map_err(|error| error.message)
-}
-
-/// The document a call starts from. A batch commit leaves the document as it
-/// is, so it describes its base.
-fn baseline_project<'a>(
-    inner: &'a crate::state::AppStateInner,
-    tool: &str,
-) -> Option<&'a oc_dsl::ast::Project> {
-    if tool == "transaction_commit" {
-        return inner.transaction_base_project();
-    }
-    is_mutation_tool(tool).then_some(&inner.project)
-}
-
-/// The document and revision a tool call starts from.
-struct ChangeBaseline {
-    project: oc_dsl::ast::Project,
-    revision: u64,
-}
-
-/// The revision a tool's result reports publishing, read at the JSON boundary.
-#[derive(Clone, Copy)]
-struct PublishedRevision(u64);
-
-fn published_revision(result: &Value) -> Option<PublishedRevision> {
-    let revision = result.get("revision")?;
-    serde_json::from_value::<u64>(revision.clone())
-        .ok()
-        .map(PublishedRevision)
-}
-
-fn changes_baseline(state: &AppState, tool: &str, attach_changes: bool) -> Option<ChangeBaseline> {
-    if !attach_changes {
-        return None;
-    }
-    // The project and the revision that describes it come from one lock, so a
-    // later comparison cannot mix a document with another revision.
-    let inner = state.lock_inner();
-    let project = baseline_project(&inner, tool)?.clone();
-    Some(ChangeBaseline {
-        project,
-        revision: inner.revision,
-    })
-}
-
-/// The typed facts between `baseline` and the current document. The loop puts
-/// them on the saved message row, where they are local-only; the model never
-/// reads them.
-fn tool_changes(
-    state: &AppState,
-    baseline: Option<&ChangeBaseline>,
-    published: Option<PublishedRevision>,
-) -> Option<oc_dsl::change::ChangeSet> {
-    let (baseline, published) = (baseline?, published?);
-    let inner = state.lock_inner();
-    // A document that moved after the tool reported it is no longer the tool's
-    // result, so its edit would be attributed to the wrong caller. A result
-    // without a typed revision fails closed instead of skipping the check.
-    if inner.revision != published.0 || published.0 < baseline.revision {
-        return None;
-    }
-    describe_edit(&baseline.project, &inner.project)
-}
-
-/// The typed facts of the mutation from `before` to `after`, described from
-/// the patch's subtree changes with the meter `after` has. `None` when nothing
-/// changed. Every tool row that edits the project describes itself here.
-pub(crate) fn describe_edit(
-    before: &oc_dsl::ast::Project,
-    after: &oc_dsl::ast::Project,
-) -> Option<oc_dsl::change::ChangeSet> {
-    let patch = oc_dsl::diff::diff(before, after).ok()??;
-    let inverse = oc_dsl::diff::invert_patch(before, after, &patch);
-    Some(oc_dsl::change::describe(
-        &patch,
-        &inverse,
-        &after.properties,
-    ))
 }
 
 fn dispatch_with_policy(
@@ -1704,30 +1633,76 @@ fn dispatch_with_policy(
     let tool = tool.replace('.', "_");
     let state = state(app);
     guard_mutation(&state, &tool, args, caller)?;
+    let route = DispatchRoute::from_tool(
+        ToolId::parse(&tool).ok_or_else(|| format!("unknown tool '{tool}'"))?,
+    );
     let baseline = changes_baseline(&state, &tool, options.attach_changes);
+    let closes_transaction = matches!(route, DispatchRoute::Close(_));
+    let desktop = (closes_transaction || may_publish_project(&tool))
+        && tool != "transaction_begin"
+        && publishes_to_desktop(app)
+        && crate::state::is_external_caller(caller);
+    let replaces_document = matches!(tool.as_str(), "project_new" | "project_open");
+    let before = (desktop && !replaces_document && !closes_transaction)
+        .then(|| {
+            let inner = state.lock_inner();
+            inner
+                .transaction
+                .is_none()
+                .then(|| DesktopProjectBase::capture(&inner))
+        })
+        .flatten();
     let acting = crate::edit_history::act_as(crate::edit_history::Author::from_caller(caller));
-    let mut result = dispatch_tool(
-        app,
-        &tool,
-        args,
-        caller,
-        options.install_policy,
-        options.reply_projection,
-        options.cancel,
-    )?;
+    let mode = if desktop {
+        TransactionBaseMode::RetainBase
+    } else {
+        TransactionBaseMode::Close
+    };
+    let RoutedTool {
+        dispatched,
+        transaction_base,
+    } = dispatch_tool(app, route, args, caller, &options, mode)?;
+    let crate::ai::agent_loop::Dispatched {
+        value: mut result,
+        changes,
+        written,
+        clip_edit,
+    } = dispatched;
+    let before = before.or_else(|| transaction_base.map(DesktopProjectBase::from_transaction));
     drop(acting);
     if tool == "read_skill" && state.lock_inner().authored.is_some() {
         crate::agent_tools::reference::scope_clip_skill(&mut result, options.toolsets);
     }
     let published = published_revision(&result);
-    let changes = tool_changes(&state, baseline.as_ref(), published);
+    let written = written
+        .or_else(|| reviewed_score_write(&state, &tool, caller, baseline.as_ref(), published));
+    let changes = tool_changes(&state, baseline.as_ref(), published, changes);
     // A call that published a document leaves the project file stale, and the
     // file is the durable record the next process reads. A write that failed is
     // put into the result, so the model does not report a save that did not happen.
     crate::project_persist::after_tool(&state, &tool, &mut result);
-    let notification = external_project_notification(&state.lock_inner(), &tool, caller, &result);
-    if let Some(notification) = notification
-        && let Err(error) = app.emit("agent_project_changed", notification)
+    let update = if desktop {
+        let inner = state.lock_inner();
+        if let Some(replaces_document) =
+            external_project_update_kind(&inner, &tool, caller, &result, before.as_ref())
+        {
+            let before = before.as_ref().filter(|_| !replaces_document);
+            let next = DesktopProjectBase::capture_after(&inner, before, clip_edit.as_deref());
+            let reply = next.prepare(&inner, before, clip_edit.as_deref());
+            drop(inner);
+            Some(DesktopProjectNotification {
+                snapshot: reply.finish(),
+                replaces_document,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    drop(before);
+    if let Some(update) = update
+        && let Err(error) = app.emit("agent_project_changed", &update)
     {
         log::warn!("External project edit could not notify the GUI: {error}");
         if let Some(object) = result.as_object_mut() {
@@ -1737,17 +1712,63 @@ fn dispatch_with_policy(
     Ok(crate::ai::agent_loop::Dispatched {
         value: result,
         changes,
+        written,
+        clip_edit,
     })
 }
 
-/// External batches publish one committed snapshot; the panel publishes its
-/// own snapshots after each tool and must not race a duplicate event.
-fn external_project_notification(
+pub(crate) fn publishes_to_desktop(app: &AppHandle) -> bool {
+    app.try_state::<crate::startup::RunMode>()
+        .is_none_or(|mode| mode.is_desktop())
+}
+
+pub(crate) fn may_publish_project(tool: &str) -> bool {
+    is_mutation_tool(tool)
+        || matches!(
+            tool,
+            "transaction_commit" | "transaction_rollback" | "project_save"
+        )
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct DesktopProjectNotification {
+    pub(crate) snapshot: EditReply,
+    pub(crate) replaces_document: bool,
+}
+
+#[derive(Default)]
+struct DesktopEditBase<'a> {
+    before: Option<&'a DesktopProjectBase>,
+    edit: Option<&'a ScopedClipEdit>,
+}
+
+/// External batches publish one committed edit; the panel publishes its own
+/// provisional edits after each tool and must not race a duplicate event.
+fn capture_external_project_update(
     inner: &crate::state::AppStateInner,
     tool: &str,
     caller: &str,
     result: &Value,
-) -> Option<Value> {
+    base: DesktopEditBase<'_>,
+) -> Option<DesktopProjectNotification> {
+    let replaces_document = external_project_update_kind(inner, tool, caller, result, base.before)?;
+    Some(DesktopProjectNotification {
+        snapshot: DesktopProjectBase::reply(
+            inner,
+            base.before.filter(|_| !replaces_document),
+            base.edit,
+        ),
+        replaces_document,
+    })
+}
+
+fn external_project_update_kind(
+    inner: &crate::state::AppStateInner,
+    tool: &str,
+    caller: &str,
+    result: &Value,
+    before: Option<&DesktopProjectBase>,
+) -> Option<bool> {
     let saved = tool == "project_save"
         && result["path"]["published"] == true
         && result["path"]["save_epoch"].as_u64() == Some(inner.save_epoch)
@@ -1755,16 +1776,18 @@ fn external_project_notification(
             .as_u64()
             .is_some_and(|revision| revision >= inner.document_start);
     if !crate::state::is_external_caller(caller)
-        || !(is_mutation_tool(tool) || saved)
+        || !may_publish_project(tool)
+        || (tool == "project_save" && !saved)
         || inner.transaction.is_some()
         || result.get("ok").and_then(Value::as_bool) == Some(false)
     {
         return None;
     }
-    Some(json!({
-        "snapshot": commands::shared::snapshot(inner),
-        "replaces_document": matches!(tool, "project_new" | "project_open"),
-    }))
+    let replaces_document = matches!(tool, "project_new" | "project_open");
+    if !replaces_document && before.is_some_and(|base| base.is_current(inner)) {
+        return None;
+    }
+    Some(replaces_document)
 }
 
 /// Reject a mutation planned against an older project version, or one a caller
@@ -3077,7 +3100,7 @@ fn open_clip(
         .map_err(|e| e.to_string())?
         .expected()
         .ok_or("Clip projects require expected_revision")?;
-    to_value(block_on(commands::clip_project(
+    mutation_reply::opened(block_on(commands::clip_project(
         path,
         create,
         expected,
@@ -3159,27 +3182,96 @@ fn project_save_result(saved: commands::SavedFile) -> Result<Value, ToolError> {
     Ok(json!({ "path": saved }))
 }
 
+struct RoutedTool {
+    dispatched: crate::ai::agent_loop::Dispatched,
+    transaction_base: Option<TransactionBase>,
+}
+
+#[derive(Clone, Copy)]
+enum DispatchRoute {
+    Close(TransactionAction),
+    Tool(ToolId),
+}
+
+impl DispatchRoute {
+    fn from_tool(id: ToolId) -> Self {
+        match id {
+            ToolId::TransactionCommit => Self::Close(TransactionAction::Commit),
+            ToolId::TransactionRollback => Self::Close(TransactionAction::Rollback),
+            _ => Self::Tool(id),
+        }
+    }
+}
+
 fn dispatch_tool(
     app: &AppHandle,
-    tool: &str,
+    route: DispatchRoute,
+    args: &Value,
+    caller: &str,
+    options: &DispatchOptions<'_>,
+    mode: TransactionBaseMode,
+) -> Result<RoutedTool, ToolError> {
+    let id = match route {
+        DispatchRoute::Tool(id) => id,
+        DispatchRoute::Close(action) => {
+            match action {
+                TransactionAction::Commit => {
+                    crate::agent_tools::session::TransactionCommitArgs::decode(args).map(drop)
+                }
+                TransactionAction::Rollback => {
+                    crate::agent_tools::session::TransactionRollbackArgs::decode(args).map(drop)
+                }
+            }
+            .map_err(|error| error.to_string())?;
+            let (receipt, closed) = transaction_close(&state(app), caller, action, mode)?;
+            return Ok(RoutedTool {
+                dispatched: receipt.into(),
+                transaction_base: closed.base,
+            });
+        }
+    };
+    let dispatched = match crate::agent_tools::clips::dispatch_with_changes(
+        &state(app),
+        id,
+        args,
+        caller,
+        options.attach_changes,
+    ) {
+        Some(result) => result,
+        None => dispatch_builtin_tool(
+            app,
+            id,
+            args,
+            caller,
+            options.install_policy,
+            options.cancel,
+        )?
+        .into(),
+    };
+    Ok(RoutedTool {
+        dispatched,
+        transaction_base: None,
+    })
+}
+
+fn dispatch_builtin_tool(
+    app: &AppHandle,
+    id: ToolId,
     args: &Value,
     caller: &str,
     install_policy: InstallPolicy,
-    reply_projection: ReplyProjection,
     cancel: Option<&AtomicBool>,
 ) -> Result<Value, ToolError> {
-    let id = ToolId::parse(tool).ok_or_else(|| format!("unknown tool '{tool}'"))?;
-    if let Some(result) = crate::agent_tools::clips::dispatch(&state(app), id, args, caller) {
-        return Ok(result);
-    }
     match id {
         ToolId::ClipOperation => Err("Open a clip project first.".into()),
         ToolId::ListSkills | ToolId::ReadSkill => dispatch_skill(id, args)
             .ok_or_else(|| format!("No reference handler for '{}'", id.name()))?
             .map_err(ToolError::from),
-        ToolId::EditSubtree | ToolId::PlanUpdate | ToolId::AskUser => {
-            Err(format!("unknown tool '{}'", id.name()).into())
-        }
+        ToolId::EditSubtree
+        | ToolId::PlanUpdate
+        | ToolId::AskUser
+        | ToolId::TransactionCommit
+        | ToolId::TransactionRollback => Err(format!("unknown tool '{}'", id.name()).into()),
         // ---- system -----------------------------------------------------
         ToolId::SystemCapabilities => {
             let _ = crate::agent_tools::misc::SystemCapabilitiesArgs::decode(args)
@@ -3255,16 +3347,6 @@ fn dispatch_tool(
             let request = crate::agent_tools::session::TransactionBeginArgs::decode(args)
                 .map_err(|error| error.to_string())?;
             transaction_begin(&state(app), request.label, caller).map_err(ToolError::from)
-        }
-        ToolId::TransactionCommit => {
-            let _ = crate::agent_tools::session::TransactionCommitArgs::decode(args)
-                .map_err(|error| error.to_string())?;
-            transaction_commit(&state(app), caller).map_err(ToolError::from)
-        }
-        ToolId::TransactionRollback => {
-            let _ = crate::agent_tools::session::TransactionRollbackArgs::decode(args)
-                .map_err(|error| error.to_string())?;
-            transaction_rollback(&state(app), caller).map_err(ToolError::from)
         }
 
         // ---- project ----------------------------------------------------
@@ -3399,7 +3481,7 @@ fn dispatch_tool(
                 .map_err(|error| error.to_string())?
                 .expected();
             let base = commands::DocumentBase::admit_open(&state(app), None, expected)?;
-            to_value(
+            mutation_reply::opened(
                 block_on(commands::new_project_at(
                     request.path,
                     request.template,
@@ -3420,7 +3502,7 @@ fn dispatch_tool(
                 .map_err(|error| error.to_string())?
                 .expected()
                 .unwrap_or_else(|| state(app).lock_inner().revision);
-            to_value(
+            mutation_reply::opened(
                 block_on(commands::open_file(
                     request.path,
                     expected,
@@ -3521,6 +3603,8 @@ fn dispatch_tool(
                 midi_commands::apply_for_agent(app, &request.path, request.import_options())?;
             Ok(json!({
                 "summary": summary,
+                "revision": snapshot.revision,
+                "content_epoch": snapshot.content_epoch,
                 "track_count": snapshot.track_count,
                 "dirty": snapshot.dirty,
             }))
@@ -3566,7 +3650,7 @@ fn dispatch_tool(
                 .map_err(|error| error.to_string())?;
             let app_state = state(app);
             let mut inner = app_state.lock_inner();
-            to_value(commands::add_track_checked(
+            mutation_reply::from_command(commands::add_track_checked(
                 &mut inner,
                 &request.name,
                 request.instrument_category.as_deref().unwrap_or("synth"),
@@ -3580,7 +3664,7 @@ fn dispatch_tool(
                 .map_err(|error| error.to_string())?;
             let app_state = state(app);
             let mut inner = app_state.lock_inner();
-            to_value(commands::create_track_checked(
+            mutation_reply::from_command(commands::create_track_checked(
                 &mut inner,
                 &request.name,
                 request.instrument_category.as_deref().unwrap_or("synth"),
@@ -3593,7 +3677,7 @@ fn dispatch_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::tracks::TracksRemoveArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::remove_track(request.index, state(app))?)
+            mutation_reply::from_command(commands::remove_track(request.index, state(app))?)
         }
         ToolId::TracksDuplicate => {
             use crate::tool_registry::arguments::ToolArguments;
@@ -3605,7 +3689,7 @@ fn dispatch_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::tracks::TracksRenameArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::rename_track(
+            mutation_reply::from_command(commands::rename_track(
                 request.index,
                 request.name,
                 state(app),
@@ -3615,13 +3699,13 @@ fn dispatch_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::tracks::TracksMixArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            mutation_reply::tracks_mix(app, request, reply_projection)
+            mutation_reply::tracks_mix(app, request)
         }
         ToolId::TracksMute => {
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::tracks::TracksMuteArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::set_track_mute(
+            mutation_reply::from_command(commands::set_track_mute(
                 request.index,
                 request.mute,
                 state(app),
@@ -3631,7 +3715,7 @@ fn dispatch_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::tracks::TracksSoloArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::set_track_solo(
+            mutation_reply::from_command(commands::set_track_solo(
                 request.index,
                 request.solo,
                 state(app),
@@ -3641,7 +3725,7 @@ fn dispatch_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::tracks::TracksPresetArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::set_track_preset_blocking(
+            mutation_reply::from_command(commands::set_track_preset_blocking(
                 &state(app),
                 request.index,
                 request.preset,
@@ -3651,7 +3735,7 @@ fn dispatch_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::tracks::TracksOutputArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::set_track_output(
+            mutation_reply::from_command(commands::set_track_output(
                 request.index,
                 request.output,
                 state(app),
@@ -3661,7 +3745,7 @@ fn dispatch_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::tracks::TracksSendAddArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::add_send(
+            mutation_reply::from_command(commands::add_send(
                 request.index,
                 request.bus,
                 request.amount.unwrap_or(1.0),
@@ -3676,7 +3760,7 @@ fn dispatch_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::tracks::TracksSendRemoveArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::remove_send(
+            mutation_reply::from_command(commands::remove_send(
                 request.index,
                 request.bus,
                 request.source_owner,
@@ -3707,7 +3791,7 @@ fn dispatch_tool(
                 request.label,
                 state(app),
             )?;
-            commands::summary(&snapshot.project, snapshot.revision).map_err(ToolError::from)
+            mutation_reply::from_command(snapshot)
         }
         ToolId::SectionsSet => {
             use crate::tool_registry::arguments::ToolArguments;
@@ -3734,14 +3818,14 @@ fn dispatch_tool(
                 label,
                 state(app),
             )?;
-            commands::summary(&snapshot.project, snapshot.revision).map_err(ToolError::from)
+            mutation_reply::from_command(snapshot)
         }
         ToolId::SectionsRemove => {
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::sections::SectionsRemoveArgs::decode(args)
                 .map_err(|error| error.to_string())?;
             let snapshot = commands::remove_section(request.name, state(app))?;
-            commands::summary(&snapshot.project, snapshot.revision).map_err(ToolError::from)
+            mutation_reply::from_command(snapshot)
         }
 
         // ---- content libraries ------------------------------------------
@@ -3804,13 +3888,19 @@ fn dispatch_tool(
                 let inner = state.lock_inner();
                 return preset_details(&inner.project, name).map_err(ToolError::from);
             }
-            let snapshot = commands::get_project(state(app))?;
+            let presets = {
+                let state = state(app);
+                let inner = state.lock_inner();
+                commands::shared::published_score(&inner, &inner.project)
+                    .presets
+                    .clone()
+            };
             // A pack is named by an absolute path, so the listing carries both
             // the rows and the folder they live in.
             let soundfonts = crate::soundfont_store::installed(&crate::soundfont_store::dir())
                 .unwrap_or_default();
             Ok(json!({
-                "presets": snapshot.project.presets,
+                "presets": presets,
                 "soundfonts": soundfonts,
                 "discovered_soundfonts": crate::soundfont_store::discover(&crate::soundfont_store::dir()),
                 "soundfonts_dir": crate::soundfont_store::dir().display().to_string(),
@@ -3842,7 +3932,7 @@ fn dispatch_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::presets::PresetsAddArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::add_preset(
+            mutation_reply::from_command(commands::add_preset(
                 request.name,
                 request.source,
                 request.program,
@@ -3856,7 +3946,7 @@ fn dispatch_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::presets::PresetsRemoveArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::remove_preset(request.name, state(app))?)
+            mutation_reply::from_command(commands::remove_preset(request.name, state(app))?)
         }
         ToolId::PresetsRename => {
             use crate::tool_registry::arguments::ToolArguments;
@@ -3874,7 +3964,7 @@ fn dispatch_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::presets::PresetsSetParamArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::set_preset_param(
+            mutation_reply::from_command(commands::set_preset_param(
                 request.name,
                 request.param,
                 request.value,
@@ -3888,7 +3978,7 @@ fn dispatch_tool(
             let params = params_to_pairs(&request.params)?;
             let replace_synth = request.replace_synth.unwrap_or(false);
             let ticket = replace_synth.then(|| state(app).patch_load.begin());
-            to_value(commands::set_preset_params_blocking(
+            mutation_reply::from_command(commands::set_preset_params_blocking(
                 &state(app),
                 request.name,
                 params,
@@ -4044,12 +4134,12 @@ fn dispatch_tool(
             let request = crate::agent_tools::plugins::PluginsSaveStateArgs::decode(args)
                 .map_err(|error| error.to_string())?;
             match request.mode.as_str() {
-                "embedded" => to_value(on_main(app, move |state| {
+                "embedded" => mutation_reply::from_command(on_main(app, move |state| {
                     commands::save_plugin_state_embedded_inner(state, &request.preset)
                 })?),
                 "file" => {
                     let path = request.path.clone().ok_or("mode=file needs path")?;
-                    to_value(on_main(app, move |state| {
+                    mutation_reply::from_command(on_main(app, move |state| {
                         commands::save_plugin_state_file_inner(state, &request.preset, &path)
                     })?)
                 }
@@ -4079,7 +4169,7 @@ fn dispatch_tool(
                 mode: request.mode,
                 path: request.path,
             };
-            to_value(on_main(app, move |state| {
+            mutation_reply::from_command(on_main(app, move |state| {
                 commands::select_plugin_program_request(state, &request.preset, selection)
             })?)
         }
@@ -4096,7 +4186,7 @@ fn dispatch_tool(
         ToolId::PluginsApplyState => {
             let request = crate::agent_tools::plugins::PluginsApplyStateArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::apply_plugin_state_value(
+            mutation_reply::from_command(commands::apply_plugin_state_value(
                 &state(app),
                 &request.preset,
                 &request.state_hex,
@@ -4225,7 +4315,7 @@ fn dispatch_tool(
         ToolId::DevicePresetApply => {
             let request = crate::agent_tools::device::DevicePresetApplyArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(crate::device_presets::apply_to(
+            mutation_reply::from_command(crate::device_presets::apply_to(
                 &state(app),
                 &request.id,
                 &request.target,
@@ -4236,7 +4326,7 @@ fn dispatch_tool(
         ToolId::EffectsAdd => {
             let request = crate::agent_tools::effects::EffectsAddArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::add_effect(
+            mutation_reply::from_command(commands::add_effect(
                 request.target,
                 request.effect_type,
                 state(app),
@@ -4245,7 +4335,7 @@ fn dispatch_tool(
         ToolId::EffectsRemove => {
             let request = crate::agent_tools::effects::EffectsRemoveArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::remove_effect(
+            mutation_reply::from_command(commands::remove_effect(
                 request.target,
                 request.index,
                 state(app),
@@ -4270,7 +4360,7 @@ fn dispatch_tool(
         ToolId::EffectsSetParam => {
             let request = crate::agent_tools::effects::EffectsSetParamArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::set_effect_param(
+            mutation_reply::from_command(commands::set_effect_param(
                 request.target,
                 request.index,
                 request.param,
@@ -4281,7 +4371,7 @@ fn dispatch_tool(
         ToolId::BusesAdd => {
             let request = crate::agent_tools::bus::BusesAddArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::add_bus(
+            mutation_reply::from_command(commands::add_bus(
                 request.name,
                 request.routes.unwrap_or_default(),
                 state(app),
@@ -4290,7 +4380,7 @@ fn dispatch_tool(
         ToolId::BusesRoutes => {
             let request = crate::agent_tools::bus::BusesRoutesArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::set_bus_routes(
+            mutation_reply::from_command(commands::set_bus_routes(
                 request.name,
                 request.routes,
                 state(app),
@@ -4299,7 +4389,7 @@ fn dispatch_tool(
         ToolId::BusesMix => {
             let request = crate::agent_tools::bus::BusesMixArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::update_bus_mix(
+            mutation_reply::from_command(commands::update_bus_mix(
                 request.name,
                 request.volume_db,
                 request.mute,
@@ -4310,7 +4400,7 @@ fn dispatch_tool(
         ToolId::BusesRemove => {
             let request = crate::agent_tools::bus::BusesRemoveArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::remove_bus(
+            mutation_reply::from_command(commands::remove_bus(
                 request.name,
                 request.reroute,
                 state(app),
@@ -6653,69 +6743,14 @@ providers:
         assert!(tool_names(&panel_tools_body("/ai/tools?toolsets=")).is_empty());
     }
 
-    fn panel_state(project: &str) -> AppState {
+    pub(super) fn panel_state(project: &str) -> AppState {
         let state = AppState::new();
         {
             let mut inner = state.lock_inner();
             inner.project = oc_dsl::parse(project).unwrap();
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         }
         state
-    }
-
-    #[test]
-    fn a_mutating_tool_result_carries_typed_changes_and_a_read_only_one_does_not() {
-        let state = panel_state(PRODUCER_PROJECT);
-        let before = state.lock_inner().project.clone();
-        {
-            let mut inner = state.lock_inner();
-            let old = inner.project.clone();
-            inner.project.properties.tempo = 132.0;
-            crate::commands::shared::resync_with_undo(
-                &mut inner,
-                old,
-                crate::state::UndoEdit::new("tempo", crate::state::UndoScope::Transport),
-            )
-            .unwrap();
-        }
-        let baseline = ChangeBaseline {
-            project: before.clone(),
-            revision: 0,
-        };
-        let changed = json!({"revision": 1});
-        let published = published_revision(&changed);
-        let changes = tool_changes(&state, Some(&baseline), published).unwrap();
-        assert_eq!(
-            serde_json::to_value(changes).unwrap()["changes"],
-            json!([{"kind": "tempo", "from": 120.0, "to": 132.0}])
-        );
-
-        // A document that moved after the tool answered is not the tool's
-        // edit, so its facts are not attributed to that row.
-        let stale = json!({"revision": 0});
-        let published = published_revision(&stale);
-        assert!(tool_changes(&state, Some(&baseline), published).is_none());
-
-        // A result without the typed revision fails closed instead of skipping
-        // the comparison.
-        let untyped = json!({});
-        let published = published_revision(&untyped);
-        assert!(tool_changes(&state, Some(&baseline), published).is_none());
-        assert!(tool_changes(&state, None, None).is_none());
-        assert!(changes_baseline(&state, "tracks_list", true).is_none());
-        assert!(changes_baseline(&state, "project_set_tempo", true).is_some());
-        // Only the panel path takes the baseline, so an external adapter's
-        // result can never carry the facts.
-        assert!(changes_baseline(&state, "project_set_tempo", false).is_none());
-
-        // A batch commit leaves the document as it is; its base is what the
-        // commit's typed facts compare against.
-        state
-            .begin_transaction("turn".into(), crate::state::panel_batch_owner(Some("s1")))
-            .unwrap();
-        let base = changes_baseline(&state, "transaction_commit", true).unwrap();
-        assert_eq!(base.project.properties.tempo, 132.0);
-        state.rollback_transaction().unwrap();
     }
 
     /// A preview fixture: one pattern, one clip, and a proposal that bumps a note.
@@ -6748,7 +6783,7 @@ providers:
             &mut inner,
             PREVIEW_BUMPER.to_string(),
             "pattern:riff".to_string(),
-            base,
+            base.into_inner(),
         )
         .expect("the preview opens");
     }
@@ -6955,7 +6990,7 @@ providers:
             let mut inner = state.lock_inner();
             inner.check_revision(Some(base)).unwrap();
             inner.project.properties.tempo = 128.0;
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             inner.bump_revision();
         }
         assert!(state.lock_inner().check_revision(Some(base)).is_ok());
@@ -6974,7 +7009,7 @@ providers:
             let mut inner = state.lock_inner();
             inner.check_revision(Some(base)).unwrap();
             inner.project.properties.tempo = 128.0;
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             inner.bump_revision();
         }
         let committed = transaction_commit(&state, "test").unwrap();
@@ -7000,7 +7035,7 @@ providers:
         {
             let mut inner = state.lock_inner();
             inner.project.properties.tempo = 140.0;
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             inner.bump_revision();
         }
 
@@ -7134,7 +7169,7 @@ providers:
         {
             let mut inner = state.lock_inner();
             inner.project.properties.tempo = 150.0;
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             inner.bump_revision();
         }
         let recovered = crate::commands::recover_panel_batch(&state)
@@ -7181,7 +7216,7 @@ providers:
         {
             let mut inner = state.lock_inner();
             inner.project.properties.tempo = 100.0;
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             inner.bump_revision();
         }
         transaction_commit(&state, "test").unwrap();
@@ -7192,7 +7227,7 @@ providers:
         {
             let mut inner = state.lock_inner();
             inner.project.properties.tempo = 140.0;
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             inner.bump_revision();
         }
         let refused = guard_mutation(
@@ -7276,7 +7311,7 @@ providers:
         {
             let mut inner = state.lock_inner();
             inner.project.properties.tempo = 100.0;
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             inner.bump_revision();
         }
         transaction_commit(&state, "test").unwrap();
@@ -7301,7 +7336,7 @@ providers:
             let mut inner = state.lock_inner();
             inner.check_revision(Some(revision)).unwrap();
             inner.project.properties.tempo = 140.0;
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             inner.bump_revision();
         }
         transaction_commit(&state, "test").unwrap();
@@ -8312,7 +8347,7 @@ providers:
 
     // ---- producer tools -------------------------------------------------
 
-    const PRODUCER_PROJECT: &str = r#"@ocp "0.2.0"
+    pub(super) const PRODUCER_PROJECT: &str = r#"@ocp "0.2.0"
 
 @project "producer fixture"
   tempo: 120
@@ -8349,7 +8384,14 @@ providers:
         let result = project_save_result(saved).unwrap();
         let mut inner = state.lock_inner();
         let notify = |inner: &crate::state::AppStateInner| {
-            external_project_notification(inner, "project_save", HTTP_BATCH_OWNER, &result)
+            capture_external_project_update(
+                inner,
+                "project_save",
+                HTTP_BATCH_OWNER,
+                &result,
+                DesktopEditBase::default(),
+            )
+            .map(|update| json!(update))
         };
         let event = notify(&inner).unwrap();
         assert_eq!(event["replaces_document"], false);
@@ -8374,36 +8416,158 @@ providers:
         let state = panel_state("@project \"Timing\"\n  tempo: 120\n");
         let mut inner = state.lock_inner();
         let ok = json!({"revision":inner.revision});
-        assert!(external_project_notification(&inner, "tracks_mix", "panel:test", &ok).is_none());
         assert!(
-            external_project_notification(&inner, "project_get", HTTP_BATCH_OWNER, &ok).is_none()
-        );
-        assert!(
-            external_project_notification(
+            capture_external_project_update(
                 &inner,
                 "tracks_mix",
-                HTTP_BATCH_OWNER,
-                &json!({"ok":false})
+                "panel:test",
+                &ok,
+                DesktopEditBase::default()
             )
             .is_none()
         );
-        let edit =
-            external_project_notification(&inner, "tracks_mix", HTTP_BATCH_OWNER, &ok).unwrap();
+        assert!(
+            capture_external_project_update(
+                &inner,
+                "project_get",
+                HTTP_BATCH_OWNER,
+                &ok,
+                DesktopEditBase::default()
+            )
+            .is_none()
+        );
+        assert!(
+            capture_external_project_update(
+                &inner,
+                "tracks_mix",
+                HTTP_BATCH_OWNER,
+                &json!({"ok":false}),
+                DesktopEditBase::default(),
+            )
+            .is_none()
+        );
+        let update = capture_external_project_update(
+            &inner,
+            "tracks_mix",
+            HTTP_BATCH_OWNER,
+            &ok,
+            DesktopEditBase::default(),
+        )
+        .unwrap();
+        let edit = json!(update);
         assert_eq!(edit["snapshot"]["revision"], inner.revision);
         assert_eq!(edit["replaces_document"], false);
         // A client bound to a saved conversation is still external to the panel.
         let bound = crate::state::http_session_owner("abc123");
-        assert!(external_project_notification(&inner, "tracks_mix", &bound, &ok).is_some());
-        assert_eq!(
-            external_project_notification(&inner, "project_open", HTTP_BATCH_OWNER, &ok).unwrap()["replaces_document"],
-            true
+        assert!(
+            capture_external_project_update(
+                &inner,
+                "tracks_mix",
+                &bound,
+                &ok,
+                DesktopEditBase::default()
+            )
+            .is_some()
+        );
+        assert!(
+            capture_external_project_update(
+                &inner,
+                "project_open",
+                HTTP_BATCH_OWNER,
+                &ok,
+                DesktopEditBase::default()
+            )
+            .unwrap()
+            .replaces_document
         );
         inner
             .begin_transaction("batch".into(), HTTP_BATCH_OWNER.into())
             .unwrap();
         assert!(
-            external_project_notification(&inner, "tracks_mix", HTTP_BATCH_OWNER, &ok).is_none()
+            capture_external_project_update(
+                &inner,
+                "tracks_mix",
+                HTTP_BATCH_OWNER,
+                &ok,
+                DesktopEditBase::default()
+            )
+            .is_none()
         );
+    }
+
+    #[test]
+    fn agent_baseline_does_not_consume_the_desktop_score_receipt() {
+        let state = panel_state("@project \"Timing\"\n  tempo: 120\n");
+        let mut inner = state.lock_inner();
+        commands::set_tempo_inner(&mut inner, 132.0).unwrap();
+        let baseline = EditReply::since_snapshot(None, &inner);
+        assert!(json!(baseline).get("edit_patch").is_none());
+        let command_reply = EditReply::from(commands::shared::snapshot(&inner));
+        assert!(json!(command_reply).get("edit_patch").is_some());
+    }
+
+    #[test]
+    fn external_no_op_stays_quiet_and_batch_close_publishes_against_its_start() {
+        let state = panel_state("@project \"Timing\"\n  tempo: 120\n");
+        let inner = state.lock_inner();
+        let base = DesktopProjectBase::capture(&inner);
+        assert!(
+            capture_external_project_update(
+                &inner,
+                "tracks_mix",
+                HTTP_BATCH_OWNER,
+                &json!({"revision":inner.revision}),
+                DesktopEditBase {
+                    before: Some(&base),
+                    ..Default::default()
+                },
+            )
+            .is_none()
+        );
+        drop(inner);
+
+        for (tool, action) in [
+            ("transaction_commit", TransactionAction::Commit),
+            ("transaction_rollback", TransactionAction::Rollback),
+        ] {
+            let revision = {
+                let mut inner = state.lock_inner();
+                let revision = inner
+                    .begin_transaction("test edit".into(), HTTP_BATCH_OWNER.into())
+                    .unwrap();
+                inner.project.properties.tempo += 5.0;
+                inner.dsl_source = oc_dsl::serialize(&inner.project).into();
+                inner.bump_revision();
+                revision
+            };
+            let (receipt, closed) = transaction_close(
+                &state,
+                HTTP_BATCH_OWNER,
+                action,
+                TransactionBaseMode::RetainBase,
+            )
+            .unwrap();
+            let base = DesktopProjectBase::from_transaction(closed.base.unwrap());
+            let inner = state.lock_inner();
+            let update = capture_external_project_update(
+                &inner,
+                tool,
+                HTTP_BATCH_OWNER,
+                &receipt,
+                DesktopEditBase {
+                    before: Some(&base),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let reply = json!(update);
+            assert_eq!(
+                reply["snapshot"]["edit_patch"]["base"]["revision"],
+                revision
+            );
+            assert_eq!(reply["snapshot"]["revision"], inner.revision);
+            assert_eq!(reply["snapshot"]["project"]["tracks"], json!([]));
+        }
     }
 
     #[test]

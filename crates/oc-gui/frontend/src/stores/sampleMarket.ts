@@ -8,6 +8,7 @@ import { createSignal, type Accessor } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 import type { I18nKey } from "./i18n";
 import type { ClipBase } from "./projectApi";
+import type { EditReply } from "./clipReply";
 import type { ProjectSnapshot } from "../types/project";
 import { startNativeAudio } from "./webAudioFocus";
 
@@ -183,6 +184,8 @@ export interface SampleMarketAddResult {
   provider: string;
   provider_name: string;
   track: string;
+  /** The new placement in a clip project; null for a classic score. */
+  placement_id: number | null;
   receipt: {
     id: string;
     name: string;
@@ -453,19 +456,24 @@ export interface LocalSampleSearchResult {
 export interface LocalSampleAddResult {
   status: "ok";
   track: string;
+  /** The new placement in a clip project; null for a classic score. */
+  placement_id: number | null;
   file: string;
   snapshot: ProjectSnapshot;
 }
 
 /** Search the sound folders with the panel's text, kind and duration. */
-export const localSampleSearch = (filters: SampleMarketSearchFilters) =>
+export const localSampleSearch = (filters: SampleMarketSearchFilters,
+  options?: { browse?: boolean; recentPaths?: readonly string[] }) =>
   sampleCommand(() => invoke<LocalSampleSearchResult>("local_sample_search", {
     args: {
       query: filters.query,
+      ...(options?.browse && { browse: true }),
       kind: filters.kind,
       min_seconds: filters.min_seconds,
       max_seconds: filters.max_seconds,
     },
+    ...(options?.recentPaths?.length && { recentPaths: options.recentPaths }),
   }));
 
 /** Play one local file through the audition stream. */
@@ -479,10 +487,14 @@ export const localSamplePreview = (path: string, label: string, startPaused: boo
   }>("local_sample_preview", { path, label, startPaused })));
 
 /** Copy one local file into the project and place it at the playhead. */
-export const localSampleAdd = (path: string, track: string | null, base?: ClipBase) =>
-  sampleCommand(() => invoke<SampleAddTicket>("local_sample_add", { path, track, base }));
+export const localSampleAdd = (path: string, track: string | null, base?: ClipBase,
+  placement?: { track_id?: number | null; start: string }) =>
+  sampleCommand(() => invoke<SampleAddTicket>("local_sample_add", { path, track, base, ...(placement && { placement }) }));
+
+type SampleAddReply = (Omit<SampleMarketAddResult, "snapshot"> | Omit<LocalSampleAddResult, "snapshot">) &
+  { snapshot: EditReply };
 
 export const finishSampleAdd = (ticket: string, publishSample: boolean) =>
-  sampleCommand(() => invoke<SampleMarketAddResult | LocalSampleAddResult | { status: "cancelled" }>(
+  sampleCommand(() => invoke<SampleAddReply | { status: "cancelled" }>(
     "sample_add_finish", { ticket, publishSample },
   ));

@@ -1632,7 +1632,7 @@ fn serialize_automation(
                 format_automation_position(&p.position, lane.ppq, properties)
             );
             if p.curve != Curve::Linear {
-                text.push_str(&format!(" curve={}", p.curve.keyword()));
+                write_automation_curve(&mut text, p.curve);
             }
             if let Some(curvature) = p.curvature {
                 text.push_str(&format!(" curvature={}", format_number(curvature)));
@@ -1876,7 +1876,7 @@ fn serialize_gain_automation(
                 );
                 if clip.interpolation == GainInterpolation::Segments {
                     if p.curve != Curve::Linear {
-                        text.push_str(&format!(" curve={}", p.curve.keyword()));
+                        write_automation_curve(&mut text, p.curve);
                     }
                     if let Some(k) = p.curvature {
                         text.push_str(&format!(" curvature={}", format_number(k)));
@@ -2243,6 +2243,16 @@ fn format_map_value(value: &ParamValue) -> String {
     match value {
         ParamValue::String(text) => format!("\"{}\"", text),
         _ => format_param_value(value),
+    }
+}
+
+fn write_automation_curve(text: &mut String, curve: Curve) {
+    if let Curve::Bezier(handles) = curve {
+        let [x1, y1, x2, y2] = handles.coordinates();
+        text.push_str(&format!(" curve=bezier({x1}, {y1}, {x2}, {y2})"));
+    } else {
+        text.push_str(" curve=");
+        text.push_str(curve.keyword());
     }
 }
 

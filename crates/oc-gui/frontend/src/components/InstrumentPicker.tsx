@@ -2,7 +2,7 @@ import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup,
 import { Portal } from "solid-js/web";
 import { pluginFormatLabel } from "../devices/labels";
 import { addInstrument, instrumentSources, replacePreset, type InstrumentSource, type InstrumentSources } from "../stores/clipInstruments";
-import type { ClipScope } from "../stores/projectApi";
+import { clipEditTarget, type ClipScope } from "../stores/projectApi";
 import { i18n } from "../stores/i18n";
 import { store } from "../stores/project";
 import { terminalEditing } from "../stores/externalProjectChanges";
@@ -32,31 +32,46 @@ function remember(key: string) {
   } catch { temporary = next; }
 }
 
-function locate(placement: number) {
-  for (const row of store.authoredRows()) {
-    const item = row.placements.find(p => p.id === placement);
-    if (item?.kind === "notes") return item;
+function locate(placement: number | null, clip?: number) {
+  if (placement === null) {
+    const item = clip === undefined ? undefined : store.authoredClipDefinitions().get(clip);
+    return item?.kind === "notes" ? { clip: item.id, label: item.name, shared: true, score: item.data as Score } : undefined;
   }
+  const item = store.authoredClipUses().byPlacement.get(placement)?.item;
+  return item?.kind === "notes" ? { clip: item.clipId, label: item.label, shared: item.shared, score: item.data as Score } : undefined;
 }
+
+type Target = { placement: number | null; clip: number; scope: ClipScope; replace?: Part };
+const selectedTarget = (placement: number | null, clip: number) =>
+  store.selectedPlacementId() === placement && (placement !== null || store.activeOpenedClip() === clip);
 
 // One owner per editor or timeline. The opener, target and stamp all belong
 // to the same request, even if another panel selects a placement meanwhile.
-export function createInstrumentPicker(added: (placement: number) => void) {
-  const [target, setTarget] = createSignal<{ id: number; scope: ClipScope; replace?: Part }>();
-  const blocked = () => terminalEditing() || store.documentLoadPending || !!store.dslDraft() || store.loading() || store.clipEditBlocked();
+export function createInstrumentPicker(added: (placement: number) => void, editedDefinition?: () => void) {
+  const [target, setTarget] = createSignal<Target>();
+  const blocked = () => terminalEditing() || store.documentLoadPending || store.documentDecisionActive() ||
+    !!store.dslDraft() || store.loading() || store.clipEditBlocked();
   function open(id: number, scope?: ClipScope, replace?: Part) {
     if (blocked() || dialogOpen() || store.selectedPlacementId() !== id) return false;
     const item = locate(id);
     if (!item) return false;
-    setTarget({ id, replace, scope: scope ?? (item.shared ? "linked" : "occurrence") });
+    setTarget({ placement: id, clip: item.clip, replace, scope: scope ?? (item.shared ? "linked" : "occurrence") });
+    return true;
+  }
+  function openDefinition(clip: number, replace?: Part) {
+    if (blocked() || dialogOpen() || !selectedTarget(null, clip) || !locate(null, clip)) return false;
+    setTarget({ placement: null, clip, replace, scope: "linked" });
     return true;
   }
   function View() {
     return <Show when={target()} keyed>{entry =>
-      <Picker placement={entry.id} scope={entry.scope} replace={entry.replace} close={() => setTarget(undefined)} added={added} />
+      <Picker target={entry} close={() => setTarget(undefined)} added={() => {
+        if (entry.placement === null) editedDefinition?.();
+        else added(entry.placement);
+      }} />
     }</Show>;
   }
-  return { open, View, blocked, target };
+  return { open, openDefinition, View, blocked, target };
 }
 
 type Choice = { key: string; name: string; detail: string; source: InstrumentSource };
@@ -74,25 +89,25 @@ function sameLayout(from: Preset, to: Preset) {
   return a.every(pad => notes.get(pad.name) === pitchToMidi(pad.note));
 }
 
-function Picker(props: { placement: number; scope: ClipScope; replace?: Part; close: () => void; added: (id: number) => void }) {
+function Picker(props: { target: Target; close: () => void; added: () => void }) {
   const id = createUniqueId();
   const stamp = store.clockTarget();
   const { generation: documentId, revision } = stamp;
   const source = store.authored();
   const path = store.filePath();
-  const placement = locate(props.placement)!;
-  const count = (placement.data as Score).instruments.length;
-  const uses = store.authoredRows().reduce((n, row) => n + row.placements.filter(p => p.clipId === placement.clipId).length, 0);
+  const { placement, clip, scope, replace: replacing } = props.target;
+  const sourceClip = locate(placement, clip)!;
+  const count = sourceClip.score.instruments.length;
+  const uses = store.authoredClipUses().byClip.count(clip) ?? 0;
   const namespace = path ? "project:" + path : "session:" + documentId;
   const project = source?.project as { name?: string; presets?: (Preset & { id: number })[] };
-  const replacing = props.replace;
   const selectedPart = store.selectedClipPart();
   const previous = replacing && project.presets?.find(p => p.name === replacing.preset);
   const title = () => t(replacing ? "clipEditor.changePreset" : "clipEditor.addInstrument");
   const [catalog, setCatalog] = createSignal<InstrumentSources>({ plugins: [], programs: [], inventory_stamp: null, plugin_inventory: "ready" });
   const [query, setQuery] = createSignal("");
   const [selected, select] = createSignal<string>();
-  const initiallyLinked = placement.shared && props.scope === "linked";
+  const initiallyLinked = sourceClip.shared && scope === "linked";
   const [linked, setLinked] = createSignal(initiallyLinked);
   useDocumentDraft(createMemo(() => query() || selected() || linked() !== initiallyLinked
     ? [query(), selected(), linked()] : undefined));
@@ -104,7 +119,7 @@ function Picker(props: { placement: number; scope: ClipScope; replace?: Part; cl
   const active = useTopmostEscape(props.close, () => !pending());
   useDialogFocus(() => root, active);
   onCleanup(() => { mounted = false; });
-  const same = () => store.documentIdentity().generation === documentId && store.selectedPlacementId() === props.placement
+  const same = () => store.documentIdentity().generation === documentId && selectedTarget(placement, clip)
     && store.filePath() === path && !store.documentLoadPending && !store.dslDraft();
   const samePart = () => !replacing || store.selectedClipPart() === selectedPart;
   const current = () => {
@@ -139,13 +154,13 @@ function Picker(props: { placement: number; scope: ClipScope; replace?: Part; cl
     }
     for (const { name, program } of catalog().programs) {
       create.push({ key: "sf:" + program, name: name || presetProgramLabel(program),
-        detail: "SoundFont · #" + program, source: { kind: "soundfont", program } });
+        detail: t("clipEditor.soundfontProgram", { program }), source: { kind: "soundfont", program } });
     }
     const origin = project.name || path?.split(/[\\/]/).pop() || t("status.untitled");
     const presets = project.presets ?? [];
     let candidates = presets;
     if (replacing) {
-      const ports = outputs(placement.data as Score, replacing);
+      const ports = outputs(sourceClip.score, replacing);
       candidates = previous && mainOutputOnly(previous) && ports.every(o => portKey(o.selector) === "out1")
         ? presets.filter(p => p.id !== previous.id && sameLayout(previous, p)) : [];
     }
@@ -153,7 +168,7 @@ function Picker(props: { placement: number; scope: ClipScope; replace?: Part; cl
       const device = p.source.Device;
       const fx = p.effects?.flatMap(output => output.chain).length ?? 0;
       const type = p.source.Kit ? t("preset.drumkit") : device?.plugin || device?.file || device?.kind;
-      return { key: namespace + ":" + p.name, name: p.name, detail: [origin, type, fx && "FX " + fx].filter(Boolean).join(" · "),
+      return { key: namespace + ":" + p.name, name: p.name, detail: [origin, type, fx && t("clipEditor.effectCount", { n: fx })].filter(Boolean).join(" · "),
         source: { kind: "reuse", preset_id: p.id } };
     });
     const groups = [{ label: t("clipEditor.reuse"), items: reuse }];
@@ -180,16 +195,16 @@ function Picker(props: { placement: number; scope: ClipScope; replace?: Part; cl
     setPending(true);
     setError("");
     try {
+      const target = clipEditTarget(clip, placement, linked() ? "linked" : "occurrence");
       if (replacing) {
         const chosen = choice.source;
         if (!previous || chosen.kind !== "reuse") { setError(t("dsl.stale")); return; }
         const ok = await store.scopedEdit(revision, base => replacePreset(base, {
-          placement_id: props.placement, clip_id: placement.clipId, instrument_id: replacing.id,
-          from_preset_id: previous.id, preset_id: chosen.preset_id, scope: linked() ? "linked" : "occurrence",
+          ...target, instrument_id: replacing.id, from_preset_id: previous.id, preset_id: chosen.preset_id,
         }));
         if (!mounted || !same()) return;
-        const updated = locate(props.placement);
-        const parts = (updated?.data as Score | undefined)?.instruments;
+        const updated = locate(placement, clip);
+        const parts = updated?.score.instruments;
         const part = parts?.find(p => p.name === replacing.name && p.preset === choice.name);
         if (!ok || !updated || parts?.length !== count || !part) {
           setError(t("dsl.stale"));
@@ -197,32 +212,31 @@ function Picker(props: { placement: number; scope: ClipScope; replace?: Part; cl
         }
         remember(choice.key);
         const pick = store.selectedClipPart();
-        const stillSelected = samePart() || (pick?.placement === props.placement && pick.clip === updated.clipId &&
+        const stillSelected = samePart() || (pick?.placement === placement && pick.clip === updated.clip &&
           pick.part === part.id && pick.name === part.name);
         const restore = active() && stillSelected &&
           (root.contains(document.activeElement) || document.activeElement === document.body);
         if (stillSelected) {
-          store.setSelectedClipPart({ clip: updated.clipId, placement: props.placement, part: part.id,
+          store.setSelectedClipPart({ clip: updated.clip, placement, part: part.id,
             name: part.name, output: pick?.output });
         }
         props.close();
-        if (restore) props.added(props.placement);
+        if (restore) props.added();
         return;
       }
-      const ok = await store.scopedEdit(revision, base =>
-        addInstrument(base, props.placement, placement.clipId, linked() ? "linked" : "occurrence", choice.source));
+      const ok = await store.scopedEdit(revision, base => addInstrument(base, target, choice.source));
       if (!mounted || !same()) return;
-      const updated = locate(props.placement);
-      const parts = (updated?.data as Score | undefined)?.instruments;
+      const updated = locate(placement, clip);
+      const parts = updated?.score.instruments;
       if (!ok || !updated || parts?.length !== count + 1) {
         setError(t("dsl.stale"));
         return;
       }
       const part = parts[count];
       remember(choice.key);
-      store.setSelectedClipPart({ clip: updated.clipId, placement: props.placement, part: part.id, name: part.name });
+      store.setSelectedClipPart({ clip: updated.clip, placement, part: part.id, name: part.name });
       props.close();
-      props.added(props.placement);
+      props.added();
     } catch (cause) {
       if (mounted && current()) {
         const refusal = cause as { code?: string; message?: string };
@@ -292,7 +306,7 @@ function Picker(props: { placement: number; scope: ClipScope; replace?: Part; cl
                   const position = () => indices().get(choice.key);
                   return <button type="button" role="option" tabIndex={-1} disabled={pending()} id={id + "-" + position()}
                     aria-selected={position() === index()} title={choice.name + "\n" + choice.detail}
-                    onPointerMove={() => select(choice.key)} onClick={() => void choose(choice)}>
+                    onClick={() => { select(choice.key); void choose(choice); }}>
                     <strong>{choice.name}</strong><small>{choice.detail}</small>
                   </button>;
                 }}</For>
@@ -302,8 +316,8 @@ function Picker(props: { placement: number; scope: ClipScope; replace?: Part; cl
         </div>
         <Show when={error()}><p role="alert">{error()}</p></Show>
         <footer>
-          <span>{placement.label}</span>
-          <Show when={uses > 1} fallback={<span>{placement.shared ? t("clipEditor.shared") : t("clipEditor.single")}</span>}>
+          <span>{sourceClip.label}</span>
+          <Show when={placement !== null && uses > 1} fallback={<span>{t(sourceClip.shared ? "clipEditor.shared" : "clipEditor.single")}</span>}>
             <label><input type="checkbox" checked={linked()} disabled={pending()} onChange={e => setLinked(e.currentTarget.checked)} />
               {t(replacing ? "clipEditor.linked" : "clipEditor.linkedAdd", { n: uses })}</label>
             <Show when={!linked()}><span>{t("clipEditor.single")}</span></Show>

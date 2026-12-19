@@ -138,7 +138,7 @@ describe("tempo and meter lane", () => {
     const points = (getLastCallArgs("set_tempo_map") as { points: TempoPoint[] }).points;
     expect(points.map((point) => point.position.bar)).toEqual([1, 2, 3]);
     expect(points[1].bpm).toBe(120);
-    expect(store.project.properties.tempo_map.map((point) => point.position.bar)).toEqual([1, 2, 3]);
+    await waitFor(() => expect(store.project.properties.tempo_map.map((point) => point.position.bar)).toEqual([1, 2, 3]));
   });
 
   it("drops a point drag the window lost focus on, without writing a map", async () => {

@@ -1,9 +1,6 @@
 //! Edit sampled audio at the placement the user selected. A repeated
 //! occurrence is isolated only when the edit actually changes its sound.
-use super::{
-    clip_scoped::{self, Base, Scope, definition, target},
-    shared::ProjectSnapshot,
-};
+use super::clip_scoped::{self, Base, Scope, target};
 use crate::state::{AppState, clip_document::Issue};
 use oc_dsl::authored::{ClipContent, ClipId, Interval, Level, PlacementId, SampleClip};
 use serde::Deserialize;
@@ -12,7 +9,7 @@ use serde::Deserialize;
 #[serde(deny_unknown_fields)]
 pub(crate) struct SampleSettings {
     base: Base,
-    placement_id: PlacementId,
+    placement_id: Option<PlacementId>,
     clip_id: ClipId,
     scope: Scope,
     changes: Changes,
@@ -28,11 +25,17 @@ struct Changes {
     invert: Option<bool>,
     pitch_st: Option<f64>,
     keep_pitch: Option<bool>,
-    source_tempo: Option<f64>,
+    /// Absent keeps the authored tempo; `null` clears it back to unset.
+    #[serde(default, deserialize_with = "present")]
+    source_tempo: Option<Option<f64>>,
     tempo_follow: Option<bool>,
     formant: Option<f64>,
     preserve_formants: Option<bool>,
     bypass_processing: Option<bool>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<f64>>, D::Error> {
+    Option::<f64>::deserialize(d).map(Some)
 }
 
 impl Changes {
@@ -51,7 +54,9 @@ impl Changes {
         sample.reverse = self.reverse.or(sample.reverse);
         sample.invert = self.invert.or(sample.invert);
         sample.keep_pitch = self.keep_pitch.or(sample.keep_pitch);
-        sample.source_tempo = self.source_tempo.or(sample.source_tempo);
+        if let Some(tempo) = self.source_tempo {
+            sample.source_tempo = tempo;
+        }
         sample.tempo_follow = self.tempo_follow.or(sample.tempo_follow);
         sample.formant = self.formant.or(sample.formant);
         sample.preserve_formants = self.preserve_formants.or(sample.preserve_formants);
@@ -63,22 +68,23 @@ impl Changes {
 pub(crate) async fn clip_sample_settings(
     request: SampleSettings,
     state: tauri::State<'_, AppState>,
-) -> Result<ProjectSnapshot, Issue> {
+) -> Result<super::clip_reply::EditReply, Issue> {
     apply(&state, request).await
 }
 
-async fn apply(state: &AppState, request: SampleSettings) -> Result<ProjectSnapshot, Issue> {
+pub(super) async fn apply(
+    state: &AppState,
+    request: SampleSettings,
+) -> Result<super::clip_reply::EditReply, Issue> {
     clip_scoped::edit(
         state,
         request.base,
-        request.placement_id,
-        request.scope,
+        clip_scoped::Target::request(request.placement_id, Some(request.clip_id), request.scope)?,
         "Edit sample settings",
         move |project, id, ids, _| {
-            if ids.original != request.clip_id {
-                return Err(target());
-            }
-            let ClipContent::Sample(sample) = &mut definition(project, id)?.content else {
+            let ClipContent::Sample(sample) =
+                &mut ids.selected_definition_mut(project, id)?.content
+            else {
                 return Err(target());
             };
             request.changes.update(sample);

@@ -1572,7 +1572,7 @@ function NotePianoRoll() {
     stopErase = null;
   });
   const handleRulerPointerDown = (e: PointerEvent) => {
-    if (isSecondaryClick(e)) return;
+    if (e.button !== 0 || isSecondaryClick(e)) return;
     if (recordStore.recording()) {
       store.setError(i18n.t("toolbar.recordingPlaybackLocked"));
       return;
@@ -1785,6 +1785,7 @@ function NotePianoRoll() {
    * whole bars. The roll is where the writing happens, so its end is a handle.
    */
   const beginResizeEnd = (event: PointerEvent) => {
+    if (event.button !== 0 || isSecondaryClick(event)) return;
     const block = openedBlock();
     const trackIndex = trackIdx();
     const pattern = selPattern();
@@ -1806,9 +1807,9 @@ function NotePianoRoll() {
         lastX = x;
         setResizeEndPreview(endAt(x));
       },
-      onEnd: () => {
+      onEnd: (committed) => {
         setResizeEndPreview(null);
-        if (!moved) return;
+        if (!committed || !moved) return;
         const end = endAt(lastX);
         if (block) {
           const clipIndex = (track()?.clips ?? []).findIndex((clip) =>

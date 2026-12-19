@@ -23,6 +23,12 @@ tool_registry::catalog  ──►  /tools, /mcp tools/list, /ai/tools
 agent_api::dispatch  ◄──  POST /call, POST /mcp tools/call, panel calls
 ```
 
+## 编辑回执 {#edit-receipts}
+
+AI 助手、`/call` 和 MCP 共用同一套编辑回执。提交后可用顶层的 `revision` 确认修订号。同一事务中的多次操作可能共用一个修订号。回执提供 `content_epoch` 时，可用它区分各次操作的临时状态。确认编辑已保存前，请检查操作是否被拒绝、保存是否出现警告。
+
+以前从乐谱编辑、撤销或重做的结果中读取 `project`、`snapshot` 或 `diff` 的客户端，请改用 `project_extract` 刷新相关子树。需要完整快照时，显式调用 `project_get`。新建和打开工程会返回路径和修订号。编辑段落后请通过 `sections_list` 获取更新后的编排。插件编辑会保留音色或状态的相关信息。连接到同一文档的桌面界面另行接收基于当前版本的增量更新，避免工具结果和对话记录反复携带整份工程。
+
 ## 工具目录 {#the-catalog}
 
 <!-- tool-registry: mcp=128 panel=100 -->
@@ -61,6 +67,8 @@ AI 助手排除以下工具：
 
 使用 `project_edit` 替换片段中的一个子树时，传入路径、替换文本、当前修订号，以及 `project_extract`、`project_context`、`project_get` 或 `project_dsl` 返回的 `base`。也可以传入完整的当前源码 `expected_dsl`，每次调用只选一种形式。检查修改回执。需要刷新目标列表时，请重新读取摘要。
 
+编辑回执和校验结果每页最多提供 8 条警告，警告数组上限为 3 KiB。若还有下一页，请将 `next_warning_offset` 作为 `warning_offset`，用相同的路径和替换内容再次调用 `project_validate`。分页时 `warning_count` 表示总数。若修订号变化，请从头读取。单条片段警告过大时会标记 `oversized: true`，并保留诊断代码和源码位置，供定位原文。校验错误仍会阻止编辑。乐谱模式只报告本次修改新增的警告，请在提交前通过校验逐页查看。提交后比较基准已变化，回执不再提供后续页码。
+
 编辑已获取的托管乐器自动化片段时，请保留原生参数编号和 `receiver:` 插件选择器。更改显示名称会保留同一个目标。如果接收插件已更换，`project_validate` 会返回 `authored.hosted_receiver_changed` 警告，`project_get.authored.dormant_hosted_automation` 会列出未生效的片段编号。仍可编辑源码，未生效的片段会暂停参数写入。
 
 ## 工具集 {#toolsets}
@@ -81,10 +89,12 @@ AI 助手排除以下工具：
 
 - `transaction_begin` 为工程、DSL 文本、未保存标志、文件路径和撤销标记创建快照，并返回基准修订号。
 - 在打开的批处理中，修改不会逐个发布修订号，批处理内的每次调用 `expected_revision` 都接受基准修订号。
-- `transaction_commit` 发布一个修订号，并把整个批处理合并为一条撤销记录。
-- `transaction_rollback` 逐字节恢复快照，丢弃批处理的撤销和重做记录，并把修订号向前推进，让过期的校验失败。
+- `transaction_commit` 将有更改的批次发布为一个修订号和一条撤销记录。片段工程的批次恢复到起始源码时，`content_epoch` 仍可能更新，修订号和撤销记录保持原样。
+- `transaction_rollback` 恢复批次开始时的文档和历史。回滚已做出的改动时，修订号可能向前推进，让过期的校验失败。
 - 失败的修改不会改变任何东西，批处理保持打开。`dispatch` 把错误作为调用结果返回，之前的编辑仍留在批处理中。客户端直接持有的批处理只会被显式的 `transaction_rollback` 丢弃；提交失败时批处理仍为持有者保持打开。AI 助手或无人值守的一轮在任何结束方式下（包括取消和停止）都会提交它自己的批处理。
-- 批处理打开期间，保存、撤销和重做都会被拒绝。
+- 批次结束后，可使用保存、重做和桌面的历史控件。批次所有者可以用 `undo` 撤回批次内的编辑。
+
+客户端连接到桌面时，事务关闭后会向编辑器发布文档更改。事件遵循桌面的编辑发布约定。HTTP 和 MCP 工具响应各自保留原有格式。
 
 完整的约定，包括智能体对编辑之后才完成的渲染可以作何假设，见 [Agent feedback loop](../agent-loop.html)（英文）。
 

@@ -9,7 +9,7 @@ use tauri::State;
 
 use super::project_query::validation_value;
 use crate::commands;
-use crate::state::AppState;
+use crate::state::{AppState, AppStateInner};
 use crate::tool_registry::ToolId;
 use crate::tool_registry::arguments::{
     ArgumentError, ProjectRevision, ToolArguments, empty_arguments, typed_arguments,
@@ -59,7 +59,7 @@ typed_arguments! {
         /// Current project revision from project_get
         pub expected_revision: ProjectRevision,
     }
-    /// Apply one complete DSL subtree replacement. Clip projects return a compact receipt. Score projects return a snapshot and diff. See `read_skill dsl-subtree-paths` for path grammar.
+    /// Apply one complete DSL subtree replacement. Returns a compact receipt. See `read_skill dsl-subtree-paths` for path grammar.
     pub struct EditArgs => ProjectEdit {
         #[schemars(schema_with = "crate::tool_registry::arguments::subtree_path_schema")]
         pub path: String,
@@ -157,34 +157,52 @@ impl Request {
 
 /// The dispatcher enforces preview, batch ownership and the revision envelope
 /// before entering the command owner, as it does for other project mutations.
-pub fn execute(state: State<'_, AppState>, request: Request) -> Result<Value, String> {
-    let snapshot = match request {
-        Request::SetTempo(args) => commands::set_tempo(args.tempo, state)?,
-        Request::SetName(args) => commands::set_project_name(args.name, state)?,
-        Request::Undo(_) => commands::undo(state)?,
-        Request::Redo(_) => commands::redo(state)?,
-        Request::Edit(args) => {
-            if args.base.is_some() {
-                return Ok(json!({"ok":false,"code":"clip.base_unavailable"}));
-            }
-            let before = commands::get_dsl_source(state.clone())?;
-            let expected = args.expected_dsl.unwrap_or_else(|| before.clone());
-            let check =
-                commands::ai_validate_edit(args.dsl.clone(), args.path.clone(), state.clone())?;
-            if !check.valid {
-                return Ok(validation_value(check));
-            }
-            let warnings = check.warnings.clone();
-            let snapshot = commands::ai_apply_edit(args.dsl, args.path, expected, state)?;
-            let diff = commands::diff_dsl(before, snapshot.dsl_source.clone());
-            let mut payload = json!({"snapshot":snapshot, "diff":diff});
-            if !warnings.is_empty() {
-                payload["warnings"] = json!(warnings);
-            }
-            return Ok(payload);
-        }
+pub(crate) fn execute(state: State<'_, AppState>, request: Request) -> Result<Value, String> {
+    if let Request::Edit(args) = request {
+        return execute_edit(state, args);
+    }
+    let mut inner = state.lock_inner();
+    match request {
+        Request::SetTempo(args) => commands::set_tempo_inner(&mut inner, args.tempo)?,
+        Request::SetName(args) => commands::set_project_name_inner(&mut inner, args.name)?,
+        Request::Undo(_) => commands::step_agent_history(&mut inner, true)?,
+        Request::Redo(_) => commands::step_agent_history(&mut inner, false)?,
+        Request::Edit(_) => unreachable!(),
+    }
+    Ok(receipt(&inner))
+}
+
+fn receipt(inner: &AppStateInner) -> Value {
+    json!({
+        "ok": true,
+        "revision": inner.revision,
+        "content_epoch": inner.content_epoch,
+        "dirty": inner.dirty,
+        "track_count": inner.track_count(),
+        "name": inner.project.name,
+        "tempo": inner.project.properties.tempo,
+    })
+}
+
+fn execute_edit(state: State<'_, AppState>, args: EditArgs) -> Result<Value, String> {
+    if args.base.is_some() {
+        return Ok(json!({"ok":false,"code":"clip.base_unavailable"}));
+    }
+    let expected = match args.expected_dsl {
+        Some(expected) => expected.into(),
+        None => state.lock_inner().dsl_source.clone(),
     };
-    serde_json::to_value(snapshot).map_err(|error| error.to_string())
+    let check = commands::ai_validate_edit(args.dsl.clone(), args.path.clone(), state.clone())?;
+    if !check.valid {
+        return Ok(validation_value(check));
+    }
+    let mut payload = {
+        let mut inner = state.lock_inner();
+        commands::apply_agent_score_edit(&mut inner, args.dsl, args.path, expected)?;
+        receipt(&inner)
+    };
+    super::warnings::WarningPage::score_edit(&check.warnings).attach(&mut payload);
+    Ok(payload)
 }
 
 #[cfg(test)]
@@ -235,7 +253,8 @@ mod tests {
             json!({"tempo":999, "legacy_extension":true}),
         )
         .unwrap();
-        assert_eq!(changed["project"]["properties"]["tempo"], 999.0);
+        assert_eq!(changed["tempo"], 999.0);
+        let changed_project = snapshot(&app)["project"].clone();
         assert!(changed["revision"].as_u64().unwrap() > before["revision"].as_u64().unwrap());
         assert_eq!(
             app.state::<AppState>()
@@ -246,11 +265,13 @@ mod tests {
             1
         );
         let undone = run(&app, ToolId::Undo, Value::Null).unwrap();
-        assert_eq!(undone["project"], before["project"]);
+        assert_eq!(undone["tempo"], before["project"]["properties"]["tempo"]);
+        assert_eq!(snapshot(&app)["project"], before["project"]);
         let redone = run(&app, ToolId::Redo, json!({"ignored":true})).unwrap();
-        assert_eq!(redone["project"], changed["project"]);
+        assert_eq!(redone["tempo"], 999.0);
+        assert_eq!(snapshot(&app)["project"], changed_project);
         let named = run(&app, ToolId::ProjectSetName, json!({"name":"Typed edit"})).unwrap();
-        assert_eq!(named["project"]["name"], "Typed edit");
+        assert_eq!(named["name"], "Typed edit");
         assert_eq!(
             app.state::<AppState>()
                 .lock_inner()
@@ -264,6 +285,45 @@ mod tests {
             assert!(run(&app, ToolId::ProjectSetTempo, json!({"tempo": tempo})).is_err());
         }
         assert_eq!(snapshot(&app), stable);
+    }
+
+    #[test]
+    fn compact_score_edits_return_only_the_publication_stamp_and_edit_facts() {
+        let app = app();
+        let initial_name = snapshot(&app)["project"]["name"].clone();
+        let check = |id, args, tempo, name| {
+            let request = Request::decode(id, &args).unwrap();
+            let reply = execute(app.state::<AppState>(), request).unwrap();
+            let state = app.state::<AppState>();
+            let inner = state.lock_inner();
+            assert_eq!(reply["revision"], inner.revision);
+            assert_eq!(reply["content_epoch"], inner.content_epoch);
+            assert_eq!(reply["tempo"], tempo);
+            assert_eq!(reply["name"], name);
+            for field in ["snapshot", "project", "dsl_source", "diff"] {
+                assert!(reply.get(field).is_none(), "{reply}");
+            }
+        };
+        check(
+            ToolId::ProjectSetTempo,
+            json!({"tempo":132}),
+            132.0,
+            initial_name.clone(),
+        );
+        check(
+            ToolId::ProjectSetName,
+            json!({"name":"Score"}),
+            132.0,
+            json!("Score"),
+        );
+        check(ToolId::Undo, json!({}), 132.0, initial_name);
+        check(ToolId::Redo, json!({}), 132.0, json!("Score"));
+        check(
+            ToolId::ProjectEdit,
+            json!({"path":"project.properties", "dsl":"tempo: 148"}),
+            148.0,
+            json!("Score"),
+        );
     }
 
     #[test]
@@ -301,8 +361,10 @@ mod tests {
             json!({"path":"project.properties", "dsl":"tempo: 132", "expected_dsl":null}),
         )
         .unwrap();
-        assert_eq!(applied["snapshot"]["project"]["properties"]["tempo"], 132.0);
-        assert!(!applied["diff"]["hunks"].as_array().unwrap().is_empty());
+        assert_eq!(applied["tempo"], 132.0);
+        assert_eq!(snapshot(&app)["project"]["properties"]["tempo"], 132.0);
+        assert!(applied.get("snapshot").is_none());
+        assert!(applied.get("diff").is_none());
         assert_eq!(
             app.state::<AppState>()
                 .lock_inner()
@@ -312,7 +374,8 @@ mod tests {
             1
         );
         let undone = run(&app, ToolId::Undo, json!({})).unwrap();
-        assert_eq!(undone["project"], before["project"]);
+        assert_eq!(undone["tempo"], before["project"]["properties"]["tempo"]);
+        assert_eq!(snapshot(&app)["project"], before["project"]);
     }
 
     #[test]
@@ -344,7 +407,8 @@ mod tests {
             .begin_transaction("Open batch".into(), "owner".into())
             .unwrap();
         let undone = run(&app, ToolId::Undo, json!({})).unwrap();
-        assert_eq!(undone["project"], initial["project"]);
+        assert_eq!(undone["tempo"], initial["project"]["properties"]["tempo"]);
+        assert_eq!(snapshot(&app)["project"], initial["project"]);
         assert_eq!(
             app.state::<AppState>().batch_owner().as_deref(),
             Some("owner")

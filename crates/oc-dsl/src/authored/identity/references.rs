@@ -36,9 +36,13 @@ impl<'a> Index<'a> {
             presets: project
                 .presets
                 .iter()
-                .map(|p| (p.name.as_str(), p))
+                .map(|p| (p.name.as_str(), &**p))
                 .collect(),
-            buses: project.buses.iter().map(|b| (b.name.as_str(), b)).collect(),
+            buses: project
+                .buses
+                .iter()
+                .map(|b| (b.name.as_str(), &**b))
+                .collect(),
             clips: project
                 .definitions()
                 .map(|c| (c.name.as_str(), c))
@@ -144,7 +148,59 @@ impl<'a> Index<'a> {
     }
 }
 
+// Event values and playback settings cannot rebind an existing selector.
+// Use this check only when the reader proves every other owner is retained.
+// Changes to a port, name, preset or placement scope require full resolution.
+pub(super) fn retained(previous: &Project, next: &Project, owner: EditOwner) -> bool {
+    match owner {
+        EditOwner::Bus(_) => true, // reconcile_owner already checked the bus signature.
+        EditOwner::Clip(index) => same_receivers(&previous.clips[index], &next.clips[index]),
+        EditOwner::Track(index) => {
+            let (old, new) = (&previous.tracks[index], &next.tracks[index]);
+            old.id == new.id
+                && old.name == new.name
+                && old.placements.len() == new.placements.len()
+                && old.placements.iter().zip(&new.placements).all(|(a, b)| {
+                    a.id == b.id
+                        && a.name == b.name
+                        && match (&a.content, &b.content) {
+                            (PlacedContent::Inline(a), PlacedContent::Inline(b)) => {
+                                same_receivers(a, b)
+                            }
+                            (PlacedContent::Shared(a), PlacedContent::Shared(b)) => a == b,
+                            _ => false,
+                        }
+                })
+        }
+        EditOwner::Tracks(..) => false,
+    }
+}
+
+fn same_receivers(a: &ClipDefinition, b: &ClipDefinition) -> bool {
+    if a.id != b.id || a.name != b.name {
+        return false;
+    }
+    match (&a.content, &b.content) {
+        (ClipContent::Sample(a), ClipContent::Sample(b)) => a.mix.routes == b.mix.routes,
+        (ClipContent::Automation(a), ClipContent::Automation(b)) => {
+            a.target == b.target && a.receiver == b.receiver
+        }
+        (ClipContent::Instrument(a), ClipContent::Instrument(b)) => {
+            a.outputs == b.outputs
+                && a.instruments.len() == b.instruments.len()
+                && a.instruments.iter().zip(&b.instruments).all(|(a, b)| {
+                    a.id == b.id
+                        && a.name == b.name
+                        && a.preset == b.preset
+                        && a.main_mix == b.main_mix
+                })
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn check(previous: &Project, next: &Project) -> Result<(), IdentityError> {
+    crate::probe::record(crate::probe::Stage::DocumentIndex);
     let caps = validation::Capabilities::default();
     let old_catalog = PortCatalog::new(previous, &caps);
     let new_catalog = PortCatalog::new(next, &caps);

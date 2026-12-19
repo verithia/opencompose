@@ -50,8 +50,122 @@ fn request_at(state: &AppState, scope: &str, changes: Value, index: usize) -> Sa
     .unwrap()
 }
 
-fn submit(state: &AppState, request: SampleSettings) -> Result<ProjectSnapshot, Issue> {
-    tauri::async_runtime::block_on(apply(state, request))
+fn submit(
+    state: &AppState,
+    request: SampleSettings,
+) -> Result<crate::commands::shared::ProjectSnapshot, Issue> {
+    tauri::async_runtime::block_on(apply(state, request))?;
+    Ok(crate::commands::snapshot(&state.lock_inner()))
+}
+
+#[test]
+fn definition_sample_settings_preserve_placement_count_and_undo() {
+    let source = SONG.split("@track").next().unwrap();
+    let (_dir, state) = opened(source);
+    let change = {
+        let inner = state.lock_inner();
+        let clip = &inner.authored.as_ref().unwrap().project.clips[0];
+        serde_json::from_value(json!({
+            "base": {"document_start":inner.document_start, "revision":inner.revision,
+                "content_epoch":inner.content_epoch, "save_epoch":inner.save_epoch},
+            "clip_id":clip.id, "scope":"definition", "changes":{"speed":1.5,"reverse":true}
+        }))
+        .unwrap()
+    };
+    let project = submit(&state, change).unwrap().authored.unwrap().project;
+    assert!(project.tracks.is_empty());
+    assert_eq!(project.clips.len(), 1);
+    let mut inner = state.lock_inner();
+    let edited = inner.dsl_source.clone();
+    assert!(edited.contains("speed: 1.5 // time"));
+    assert!(edited.contains("gain: 80% // level"));
+    assert!(edited.contains("reverse: true"));
+    assert_eq!(inner.undo.applied_level(), 1);
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, source);
+    inner.redo_step().unwrap();
+    assert_eq!(inner.dsl_source, edited);
+}
+
+#[test]
+fn signed_sample_gain_survives_publication_and_history() {
+    use crate::{commands::clip_reply::EditReply, state::AppStateInner};
+
+    let definition = "@clip hit | sample: \"beat.wav\", gain: -0dB\n";
+    let linked = format!("{definition}@track drums\n  clip: hit [0 - 2], trim: -0dB\n");
+    let inline =
+        "@track drums\n  @clip hit [0 - 2], trim: -0dB | sample: \"beat.wav\", gain: -0dB\n";
+    for (scope, source) in [
+        ("definition", definition),
+        ("linked", linked.as_str()),
+        ("occurrence", inline),
+    ] {
+        let (_dir, state) = opened(source);
+        let edit = if scope == "definition" {
+            let inner = state.lock_inner();
+            serde_json::from_value(json!({
+                "base": Base::capture(&inner),
+                "clip_id": inner.authored.as_ref().unwrap().project.clips[0].id,
+                "scope": scope,
+                "changes": {"gain_db": 0.0}
+            }))
+            .unwrap()
+        } else {
+            request(&state, scope, json!({"gain_db": 0.0}))
+        };
+        let check = |inner: &AppStateInner, reply: EditReply, gain: f64| {
+            let project = &inner.authored.as_ref().unwrap().project;
+            let clip = project.definitions().next().unwrap();
+            let ClipContent::Sample(sample) = &clip.content else {
+                panic!("expected an authored sample");
+            };
+            let Some(Level::Db(level)) = sample.gain else {
+                panic!("expected gain in decibels");
+            };
+            assert_eq!(level.to_bits(), gain.to_bits());
+            assert!(inner.dsl_source.contains(&format!("gain: {gain}dB")));
+            let wire = serde_json::to_value(reply).unwrap();
+            let patch = &wire["edit_patch"];
+            let number = serde_json::to_string(&gain).unwrap();
+            assert!(
+                patch
+                    .to_string()
+                    .contains(&format!(r#"["Db",{{"Set":{number}}}]"#)),
+                "{scope}: {wire}"
+            );
+            if scope != "definition" {
+                assert_eq!(
+                    inner.project.audio_clip(0).unwrap().gain_db.to_bits(),
+                    gain.to_bits()
+                );
+                assert!(
+                    patch["audio"]["edits"]
+                        .to_string()
+                        .contains(&format!(r#"["gain_db",{{"Set":{number}}}]"#)),
+                    "{scope}: {wire}"
+                );
+            }
+        };
+        let reply = tauri::async_runtime::block_on(apply(&state, edit)).unwrap();
+        let mut inner = state.lock_inner();
+        check(&inner, reply, 0.0);
+        assert_eq!(inner.undo.applied_level(), 1);
+        let base = Base::capture(&inner);
+        let (_, previous) = inner.undo_with_previous().unwrap();
+        check(
+            &inner,
+            EditReply::published(base, Some(&previous), &inner),
+            -0.0,
+        );
+        assert_eq!(inner.dsl_source, source);
+        let base = Base::capture(&inner);
+        let (_, previous) = inner.redo_with_previous().unwrap();
+        check(
+            &inner,
+            EditReply::published(base, Some(&previous), &inner),
+            0.0,
+        );
+    }
 }
 
 #[test]
@@ -78,7 +192,7 @@ fn linked_settings_preserve_comments_and_unedited_units_through_undo_and_reopen(
     ] {
         assert!(source.contains(token), "{source}");
     }
-    let reopened = Candidate::parse(source.clone()).unwrap();
+    let reopened = Candidate::parse(source.to_string()).unwrap();
     assert_eq!(reopened.document.project.clips.len(), 1);
     assert!(reopened.document.playback_gap.is_none());
     assert_eq!(inner.undo.applied_level(), 1);
@@ -191,4 +305,55 @@ fn separate_unplayable_samples_can_be_repaired_one_at_a_time() {
         submit(&state, patch(1.0)).unwrap();
     }
     assert_eq!(state.lock_inner().undo.applied_level(), 2);
+}
+
+#[test]
+fn a_set_source_tempo_clears_back_to_unset_on_its_own_line_or_header() {
+    let tempo = |state: &AppState| {
+        let inner = state.lock_inner();
+        match &inner.authored.as_ref().unwrap().project.clips[0].content {
+            ClipContent::Sample(sample) => sample.source_tempo,
+            _ => panic!("expected a sample"),
+        }
+    };
+    for text in [
+        SONG.replace(
+            "  pitch: 1st+25ct\n",
+            "  source_tempo: 96\n  pitch: 1st+25ct\n",
+        ),
+        SONG.replace("speed: 1.25 //", "source_tempo: 96, speed: 1.25 //"),
+        SONG.replace("speed: 1.25 //", "speed: 1.25, source_tempo: 96 //"),
+    ] {
+        let (_dir, state) = opened(&text);
+        assert_eq!(tempo(&state), Some(96.0));
+        // An absent field keeps the tempo; null clears it.
+        submit(&state, request(&state, "linked", json!({"speed": 1.5}))).unwrap();
+        assert_eq!(tempo(&state), Some(96.0));
+        submit(
+            &state,
+            request(&state, "linked", json!({"source_tempo": null})),
+        )
+        .unwrap();
+        assert_eq!(tempo(&state), None);
+        let mut inner = state.lock_inner();
+        let cleared = inner.dsl_source.clone();
+        assert!(!cleared.contains("source_tempo"), "{cleared}");
+        for token in [
+            "speed: 1.5",
+            "// time",
+            "gain: 80% // level",
+            "pitch: 1st+25ct",
+        ] {
+            assert!(cleared.contains(token), "{cleared}");
+        }
+        let reopened = Candidate::parse(cleared.to_string()).unwrap();
+        let ClipContent::Sample(sample) = &reopened.document.project.clips[0].content else {
+            panic!("expected a sample")
+        };
+        assert_eq!(sample.source_tempo, None);
+        inner.undo_step().unwrap();
+        assert!(inner.dsl_source.contains("source_tempo: 96"));
+        inner.redo_step().unwrap();
+        assert_eq!(inner.dsl_source, cleared);
+    }
 }

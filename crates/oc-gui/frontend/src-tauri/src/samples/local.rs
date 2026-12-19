@@ -26,6 +26,8 @@ pub const MAX_LIMIT: usize = 200;
 const MAX_WORDS: usize = 8;
 /// Bound disk work after ranking, including busy folders and duration probes.
 const MAX_SEARCH_PROBES: usize = 400;
+const MAX_RECENT_PATHS: usize = 64;
+const MAX_RECENT_PATH_BYTES: usize = 16 * 1024;
 /// How long a walk of the sound folders answers repeated searches.
 const CATALOGUE_TTL: Duration = Duration::from_secs(30);
 /// Largest file an add copies into the project.
@@ -132,6 +134,8 @@ impl LocalSampleError {
 pub struct LocalSearchArgs {
     pub query: String,
     #[serde(default)]
+    pub browse: bool,
+    #[serde(default)]
     pub kind: Option<String>,
     #[serde(default)]
     pub min_seconds: Option<f64>,
@@ -145,6 +149,7 @@ pub struct LocalSearchArgs {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LocalQuery {
     words: Vec<String>,
+    browse: bool,
     kind: Option<SampleKind>,
     min_seconds: Option<f64>,
     max_seconds: Option<f64>,
@@ -180,6 +185,7 @@ impl LocalQuery {
             |value: Option<f64>| value.filter(|seconds| seconds.is_finite() && *seconds >= 0.0);
         Ok(Self {
             words,
+            browse: args.browse && text.trim().is_empty(),
             kind,
             min_seconds: bound(args.min_seconds),
             max_seconds: bound(args.max_seconds),
@@ -256,6 +262,7 @@ struct Entry {
 pub struct Catalogue {
     roots: Vec<PathBuf>,
     entries: Vec<Entry>,
+    by_path: Vec<usize>,
 }
 
 impl Catalogue {
@@ -302,9 +309,18 @@ impl Catalogue {
                 });
             }
         }
+        // Browsing reads a bounded prefix in stable name order without ranking every file.
+        entries.sort_unstable_by(|a, b| {
+            a.name_words
+                .cmp(&b.name_words)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        let mut by_path: Vec<_> = (0..entries.len()).collect();
+        by_path.sort_unstable_by(|&a, &b| entries[a].path.cmp(&entries[b].path));
         Self {
             roots: canonical_roots,
             entries,
+            by_path,
         }
     }
 
@@ -312,21 +328,49 @@ impl Catalogue {
     /// all ranks before one that matches only through its folders; shorter
     /// names rank first within each group, then the path breaks ties.
     pub fn search(&self, query: &LocalQuery) -> LocalSearchResult {
-        let mut matches: Vec<(bool, &Entry)> = self
-            .entries
-            .iter()
-            .filter(|entry| {
-                !query.words.is_empty()
-                    && query
-                        .words
-                        .iter()
-                        .all(|word| entry.haystack.contains(word.as_str()))
-            })
-            .filter(|entry| {
-                query
+        self.search_with_recents(query, &[])
+    }
+
+    /// Browse a bounded page with eligible recent catalogue entries first.
+    /// The supplied paths only rank files already known to this catalogue.
+    pub fn search_with_recents(&self, query: &LocalQuery, recent: &[PathBuf]) -> LocalSearchResult {
+        let eligible = |entry: &&Entry| {
+            query
+                .words
+                .iter()
+                .all(|word| entry.haystack.contains(word.as_str()))
+                && query
                     .kind
                     .is_none_or(|kind| classify(&entry.relative, &[]) == kind)
-            })
+        };
+        let matching = self.entries.iter().filter(eligible);
+        if query.words.is_empty() {
+            if !query.browse {
+                return self.visible(query, std::iter::empty());
+            }
+            let mut promoted = HashSet::new();
+            let front: Vec<_> = recent
+                .iter()
+                .take(MAX_RECENT_PATHS)
+                .filter(|path| path.as_os_str().len() <= MAX_RECENT_PATH_BYTES)
+                .filter_map(|path| {
+                    let found = self
+                        .by_path
+                        .binary_search_by(|&i| self.entries[i].path.cmp(path))
+                        .ok()?;
+                    self.entries.get(self.by_path[found])
+                })
+                .filter(eligible)
+                .filter(|entry| promoted.insert(&entry.path))
+                .collect();
+            return self.visible(
+                query,
+                front
+                    .into_iter()
+                    .chain(matching.filter(|entry| !promoted.contains(&entry.path))),
+            );
+        }
+        let mut matches: Vec<(bool, &Entry)> = matching
             .map(|entry| {
                 let in_name = query
                     .words
@@ -347,13 +391,21 @@ impl Catalogue {
                 .then_with(|| left.path.cmp(&right.path))
         });
 
+        self.visible(query, matches.into_iter().map(|(_, entry)| entry))
+    }
+
+    fn visible<'a>(
+        &self,
+        query: &LocalQuery,
+        candidates: impl Iterator<Item = &'a Entry>,
+    ) -> LocalSearchResult {
         let mut items = Vec::new();
         let mut truncated = false;
         // Cache visibility for this query only. A walk can include provisional
         // files, and the same walk must observe both acceptance and rollback.
         // Inspect a reservation once per directory, never once per entry.
         let mut directories = HashMap::new();
-        for (index, (_, entry)) in matches.into_iter().enumerate() {
+        for (index, entry) in candidates.enumerate() {
             if items.len() == query.limit || index == MAX_SEARCH_PROBES {
                 truncated = true;
                 break;
@@ -1072,6 +1124,38 @@ mod tests {
 
         assert!(catalogue.search(&query("")).items.is_empty());
         assert!(catalogue.search(&query("cowbell")).items.is_empty());
+    }
+
+    #[test]
+    fn browsing_an_empty_search_returns_a_bounded_name_ordered_page() {
+        let root = tempfile::tempdir().unwrap();
+        for file in ["snare.wav", "kick.wav", "hat.wav"] {
+            wav(&root.path().join(file), 0.1);
+        }
+        let catalogue = Catalogue::build(&[root.path().to_path_buf()], &walk);
+        let browse = LocalSearchArgs {
+            query: " ".into(),
+            browse: true,
+            limit: Some(2),
+            ..Default::default()
+        };
+        let page = catalogue.search(&LocalQuery::from_args(&browse).unwrap());
+        assert_eq!(names(&page), ["hat.wav", "kick.wav"]);
+        assert!(page.truncated);
+        assert_eq!(page.folders, 1);
+        let recent = root.path().canonicalize().unwrap().join("snare.wav");
+        let recent_paths = [recent.clone(), recent, root.path().join("missing.wav")];
+        let page =
+            catalogue.search_with_recents(&LocalQuery::from_args(&browse).unwrap(), &recent_paths);
+        assert_eq!(names(&page), ["snare.wav", "hat.wav"]);
+        assert!(page.truncated);
+        let search = LocalSearchArgs {
+            query: "snare".into(),
+            ..browse
+        };
+        let page = catalogue.search(&LocalQuery::from_args(&search).unwrap());
+        assert_eq!(names(&page), ["snare.wav"]);
+        assert!(!page.truncated);
     }
 
     #[test]

@@ -120,7 +120,11 @@ impl std::io::Write for BoundedBytes {
     }
 }
 
-fn encode_value(value: &impl serde::Serialize, limits: CodecLimits) -> Result<Vec<u8>, CodecError> {
+/// Encode a typed value in the bounded OCPC container.
+pub fn encode_value(
+    value: &impl serde::Serialize,
+    limits: CodecLimits,
+) -> Result<Vec<u8>, CodecError> {
     use std::io::Write;
     let mut json = BoundedBytes {
         bytes: Vec::new(),
@@ -170,6 +174,14 @@ fn encode_value(value: &impl serde::Serialize, limits: CodecLimits) -> Result<Ve
     output.extend_from_slice(&(json.bytes.len() as u32).to_le_bytes());
     output.extend_from_slice(&compressed.bytes);
     Ok(output)
+}
+
+/// Decode a typed value from the bounded OCPC container.
+pub fn decode_value<T: serde::de::DeserializeOwned>(
+    data: &[u8],
+    limits: CodecLimits,
+) -> Result<T, CodecError> {
+    serde_json::from_slice(&decode_payload(data, limits)?).map_err(CodecError::Json)
 }
 
 fn decode_payload(data: &[u8], limits: CodecLimits) -> Result<Vec<u8>, CodecError> {

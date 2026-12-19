@@ -9,7 +9,7 @@ use super::support::{TempDir, state_with_project};
 
 use crate::commands::project::{
     SaveSource, needs_repoint, publish_save, save_captured, save_document, save_file_inner,
-    snapshot_for_save, warm_preload_if_current, write_save, write_save_with_library,
+    save_with_retirement, snapshot_for_save, warm_preload_if_current, write_save,
 };
 
 const SONG: &str = "@project \"Save\"\n  tempo: 120\n";
@@ -64,7 +64,7 @@ fn history_relocation_blocks_replacement_and_both_phases_of_save() {
     {
         let mut inner = state.lock_inner();
         inner.project.name = Some("Unsaved".into());
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         inner.dirty = true;
         assert!(crate::project_persist::flush(&mut inner).is_err());
     }
@@ -88,7 +88,7 @@ fn a_save_refuses_a_project_file_changed_outside_the_app() {
     {
         let mut inner = state.lock_inner();
         inner.project.name = Some("Local edit".into());
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
     }
     let error = save_document(None, &state, None)
         .err()
@@ -133,7 +133,7 @@ fn score_save_as_recovers_after_its_original_folder_moves() {
         inner.audio.set_automatic_preload(false);
         crate::commands::open_project(&mut inner, SONG, Some(original.clone())).unwrap();
         inner.project.properties.tempo = 130.0;
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         inner.bump_revision();
         inner.dirty = true;
     }
@@ -345,7 +345,7 @@ fn an_agent_flush_supplies_the_next_desktop_save_with_the_current_file_base() {
     let revision = {
         let mut inner = state.lock_inner();
         inner.project.properties.tempo = 130.0;
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         inner.dirty = true;
         inner.bump_revision();
         inner.revision
@@ -358,7 +358,7 @@ fn an_agent_flush_supplies_the_next_desktop_save_with_the_current_file_base() {
     {
         let mut inner = state.lock_inner();
         inner.project.properties.tempo = 140.0;
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         inner.dirty = true;
         inner.bump_revision();
     }
@@ -453,16 +453,27 @@ fn save_as_adopts_library_patch_paths_and_keeps_them_on_the_next_save() {
     let reference = {
         let mut inner = state.lock_inner();
         inner.project = oc_dsl::parse(&source).unwrap();
-        inner.dsl_source = source;
+        inner.dsl_source = source.into();
         render(&inner.project, dir.path())
     };
 
     let moved = dir.path().join("portable");
     std::fs::create_dir(&moved).unwrap();
     let target = moved.join("song.ocp");
-    let mut request = snapshot_for_save(Some(target.display().to_string()), &state).unwrap();
-    write_save_with_library(&mut request, library.path()).unwrap();
-    assert_eq!(publish_save(&state, &mut request), Some(true));
+    let request = snapshot_for_save(Some(target.display().to_string()), &state).unwrap();
+    let base = crate::commands::shared::DocumentBase::capture(&state.lock_inner());
+    let written = save_with_retirement(request, &state, library.path(), || {}).unwrap();
+    assert!(written.published && written.repointed);
+    let wire = serde_json::to_value(&written).unwrap();
+    let receipt = &wire["snapshot"];
+    assert_eq!(
+        receipt["edit_patch"]["base"],
+        serde_json::to_value(base).unwrap()
+    );
+    assert_eq!(receipt["save_epoch"], written.save_epoch);
+    assert_eq!(receipt["revision"], written.revision);
+    assert!(!receipt["dsl_source"].as_str().unwrap().contains("@project"));
+    assert!(receipt["edit_patch"]["score"]["presets"]["edits"].is_array());
     drop(library);
     let save_again = save_document(None, &state, None).unwrap();
     assert_eq!(save_again.path, target.display().to_string());
@@ -783,7 +794,7 @@ fn stale_in_place_score_cannot_replace_a_newer_save() {
     let expected = {
         let mut inner = state.lock_inner();
         inner.project.properties.tempo = 141.0;
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         inner.bump_revision();
         inner.dirty = true;
         inner.dsl_source.clone()
@@ -836,7 +847,7 @@ fn check_overlapping_copies(older_name: &str, newer_name: &str) {
         let edit = |tempo| {
             let mut inner = state.lock_inner();
             inner.project.properties.tempo = tempo;
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             inner.bump_revision();
             inner.dirty = true;
         };
@@ -954,8 +965,12 @@ fn stale_copy_after_same_directory_move_cannot_replace_the_moved_file() {
     let target = dir.path().join("moved.ocp");
     let old = snapshot_for_save(Some(target.display().to_string()), &state).unwrap();
     let (moved, _) = crate::commands::move_project_inner(&state, target.clone()).unwrap();
-    assert_eq!(moved.revision, old.revision);
-    assert_eq!(moved.save_epoch, 1);
+    let reply = serde_json::to_value(moved).unwrap();
+    assert_eq!(reply["revision"], old.revision);
+    assert_eq!(reply["save_epoch"], 1);
+    assert_eq!(reply["edit_patch"]["base"]["save_epoch"], 0);
+    assert_eq!(reply["dsl_source"], "");
+    assert_eq!(reply["project"]["tracks"], serde_json::json!([]));
     let next = dir.path().join("next.ocp");
     std::fs::write(&next, SONG).unwrap();
     crate::commands::open_project(&mut state.lock_inner(), SONG, Some(next.clone())).unwrap();
@@ -976,7 +991,7 @@ fn stale_copy_cannot_replace_a_newer_save_after_opening_another_project() {
     let expected = {
         let mut inner = state.lock_inner();
         inner.project.properties.tempo = 141.0;
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         inner.bump_revision();
         inner.dirty = true;
         inner.dsl_source.clone()
@@ -1177,7 +1192,7 @@ fn an_edit_during_the_write_keeps_the_newer_document_dirty() {
     {
         let mut inner = state.lock_inner();
         inner.project.properties.tempo = 141.0;
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         inner.dirty = true;
         inner.bump_revision();
     }
@@ -1250,7 +1265,7 @@ fn an_agent_batch_opened_during_the_write_keeps_the_document_dirty() {
             .begin_transaction("turn".into(), "panel:t".into())
             .unwrap();
         inner.project.properties.tempo = 142.0;
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         inner.dirty = true;
         // The batch owns the bump: the revision stays at the captured one.
         inner.bump_revision();

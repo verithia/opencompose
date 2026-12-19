@@ -189,6 +189,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 mod report;
 use report::{Check, Report, Site};
 mod check;
+mod placement;
+pub use placement::{PlacementValidation, ScopedCanonicalEdit, diagnostics_for_placement_edits};
 mod routes;
 pub use routes::{
     BusRouteEditError, BusRouteOption, BusRouteTarget, DetectorRouteOption, DetectorRouteReceiver,
@@ -215,6 +217,26 @@ pub struct Capabilities {
     pub native_outputs: BTreeMap<PresetId, Vec<crate::authored::routing::NativeOutputPort>>,
     pub hosted_parameters: BTreeMap<Device, BTreeSet<u32>>,
     pub sidechain_inputs: BTreeMap<EffectId, u32>,
+}
+
+impl Capabilities {
+    /// No caller facts: the capabilities that source validation assumes.
+    pub fn is_unknown(&self) -> bool {
+        let Self {
+            max_expansion_bytes,
+            song_end,
+            outputs,
+            native_outputs,
+            hosted_parameters,
+            sidechain_inputs,
+        } = self;
+        max_expansion_bytes.is_none()
+            && song_end.is_none()
+            && outputs.is_empty()
+            && native_outputs.is_empty()
+            && hosted_parameters.is_empty()
+            && sidechain_inputs.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -539,11 +561,16 @@ pub struct Diagnostics<'a> {
 /// Use a shorter precision prefix when canonical spelling introduces more
 /// hints than will fit alongside a valid document's semantic warnings.
 pub fn diagnostics<'a>(document: &'a Document<'_>) -> Diagnostics<'a> {
+    combine_diagnostics(&document.warnings, validate(document))
+}
+
+fn combine_diagnostics(
+    hints: &[crate::ParseWarning],
+    mut findings: Vec<Finding>,
+) -> Diagnostics<'_> {
     use crate::ParseWarningKind::Omitted;
     use std::borrow::Cow;
 
-    let mut findings = validate(document);
-    let hints = &document.warnings;
     let free = MAX_DIAGNOSTICS - findings.len();
     // The validator has already located any forged over-budget vector.
     if hints.len() <= free || hints.len() > MAX_DIAGNOSTICS {
@@ -633,11 +660,11 @@ struct Context<'a> {
     clips: HashMap<&'a str, &'a ClipDefinition>,
     entries: HashMap<Key<'a>, &'a InstrumentDefinition>,
     pad_notes: HashMap<PresetId, HashMap<&'a str, &'a Pitch>>,
-    placements: HashMap<&'a str, &'a Placement>,
     buses: HashMap<&'a str, &'a Bus>,
     ports: routing::PortCatalog,
     active: HashSet<ClipId>,
-    windows: HashMap<PlacementId, (Rational, Rational)>,
+    automation_lanes: Vec<(&'a ClipDefinition, &'a AutomationClip)>,
+    automation_placements: Vec<targets::AutomationPlacement<'a>>,
     local: HashSet<Key<'a>>,
     mixes: HashMap<(InstrumentId, CanonicalOutput), Option<&'a OutputMix>>,
 }
@@ -650,20 +677,24 @@ impl<'a> Context<'a> {
             presets: project
                 .presets
                 .iter()
-                .map(|p| (p.name.as_str(), p))
+                .map(|p| (p.name.as_str(), &**p))
                 .collect(),
             clips: project
                 .definitions()
                 .map(|c| (c.name.as_str(), c))
                 .collect(),
-            buses: project.buses.iter().map(|b| (b.name.as_str(), b)).collect(),
+            buses: project
+                .buses
+                .iter()
+                .map(|b| (b.name.as_str(), &**b))
+                .collect(),
             ports: routing::PortCatalog::new(project, caps),
-            windows: HashMap::new(),
+            automation_lanes: Vec::new(),
+            automation_placements: Vec::new(),
             active: HashSet::new(),
             local: HashSet::new(),
             entries: HashMap::new(),
             pad_notes: HashMap::new(),
-            placements: HashMap::new(),
             mixes: HashMap::new(),
         }
     }
@@ -675,15 +706,25 @@ fn run(
     document: Option<&Document>,
 ) -> (Vec<Finding>, bool) {
     let mut report = Report::new(document, caps);
-    if let Some(warning) = document.and_then(|d| d.warnings.get(MAX_DIAGNOSTICS)) {
-        return (report.finish(Err(Some(warning.span))), false);
-    }
-    let result = check(project, caps, &mut report);
+    let result = check_document(project, caps, document, &mut report);
     let needs_output_facts = result == Ok(true);
     (report.finish(result.map(|_| ())), needs_output_facts)
 }
 
+fn check_document(
+    project: &Project,
+    caps: &Capabilities,
+    document: Option<&Document<'_>>,
+    report: &mut Report<'_>,
+) -> Check<bool> {
+    if let Some(warning) = document.and_then(|d| d.warnings.get(MAX_DIAGNOSTICS)) {
+        return Err(Some(warning.span));
+    }
+    check(project, caps, report)
+}
+
 fn check(project: &Project, caps: &Capabilities, report: &mut Report) -> Check<bool> {
+    crate::probe::record(crate::probe::Stage::Validation);
     let mut context = Context::new(project, caps);
     context
         .check(report)

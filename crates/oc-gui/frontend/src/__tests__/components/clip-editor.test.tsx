@@ -1,17 +1,21 @@
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { ClipEditor } from "../../components/ClipEditor";
+import { ContextMenuLayer, closeContextMenu } from "../../components/ContextMenu";
 import { ClipTimeline } from "../../components/ClipTimeline";
 import { DslEditor } from "../../components/DslEditor";
 import { Toolbar } from "../../components/Toolbar";
 import { TooltipLayer } from "../../components/Tooltip";
 import { i18n, LOCALES } from "../../stores/i18n";
+import { openResourceClip } from "../../stores/clipResources";
 import { panelStore } from "../../stores/panels";
 import { dispatchKeydown } from "../../stores/keymap";
 import { setGridDivision } from "../../stores/grid";
 import { store } from "../../stores/project";
 import { hasClipDraft, holdDocumentWrite } from "../../stores/documentAdmission";
 import { mountExternalProjectChanges, terminalEditing } from "../../stores/externalProjectChanges";
+import * as clipMusic from "../../utils/clipMusic";
+import { synthPointer as pointer } from "../helpers/synthRange";
 import { invokeMock, listenMock, makeSnapshot, saveDialogMock } from "../setup";
 
 const at = (bar: number) => ({ bar, beat: 1, subdivision: 0 });
@@ -92,6 +96,7 @@ beforeEach(async () => {
   await store.initProject();
 });
 afterEach(() => {
+  closeContextMenu();
   cleanup();
   setGridDivision(4);
   panelStore.closeSidebar();
@@ -100,6 +105,49 @@ afterEach(() => {
 });
 
 const button = (name: RegExp) => screen.getByRole("button", { name });
+const sampleDial = (name: string) => screen.getByRole("button", { name });
+function sampleNumber(name: string) {
+  fireEvent.doubleClick(sampleDial(name));
+  return screen.getByRole<HTMLInputElement>("spinbutton", { name });
+}
+/** Type into exact entry and confirm it, as an operator does. */
+function enterSample(name: string, value: string) {
+  const field = sampleNumber(name);
+  fireEvent.input(field, { target: { value } });
+  fireEvent.keyDown(field, { key: "Enter" });
+}
+
+it("keeps the open roll's note projection when only instrument gain changes", () => {
+  const initial = fixture();
+  store.applyPreviewSnapshot(initial);
+  store.setSelectedPlacementId(3);
+  const timing = vi.spyOn(clipMusic, "rollTiming");
+  onTestFinished(() => timing.mockRestore());
+  render(() => <ClipEditor />);
+  expect(timing).toHaveBeenCalled();
+  timing.mockClear();
+
+  const { project } = initial.authored;
+  const [clip] = project.clips;
+  const score = clip.content.Instrument;
+  const [part, ...otherParts] = score.instruments;
+  if (!part.main_mix) throw new Error("Expected an instrument with a main mix");
+  const gainEdit = { ...part, main_mix: { ...part.main_mix, gain: { Db: -6 } } };
+  const publish = (revision: number, instrument: typeof part) => {
+    const snapshot = {
+      ...initial, revision, content_epoch: revision,
+      authored: { ...initial.authored, project: { ...project, clips: [{
+        ...clip, content: { Instrument: { ...score, instruments: [instrument, ...otherParts] } },
+      }] } },
+    };
+    return store.applyPreviewSnapshot(snapshot);
+  };
+  expect(publish(2, gainEdit)).toBe(true);
+  expect(timing).not.toHaveBeenCalled();
+
+  expect(publish(3, { ...gainEdit, events: gainEdit.events.slice(0, 1) })).toBe(true);
+  expect(timing).toHaveBeenCalledTimes(1);
+});
 
 it("applies a sparse sample patch with the chosen occurrence scope and original precision", async () => {
   store.applyPreviewSnapshot(repeatedSampleFixture(2));
@@ -110,15 +158,15 @@ it("applies a sparse sample patch with the chosen occurrence scope and original 
   render(() => <ClipEditor />);
   const scope = screen.getByRole("combobox", { name: "Edit scope" });
   expect(scope).toHaveValue("linked");
-  expect(screen.getByRole("spinbutton", { name: "Gain (dB)" })).toHaveValue(-6.123456);
-  expect(screen.getByRole("spinbutton", { name: "Pitch (semitones)" })).toHaveValue(2.37125);
-  expect(screen.getByRole("checkbox", { name: "Keep Pitch" })).toBeChecked();
+  expect(sampleNumber("Gain (dB)")).toHaveValue(-6.123456);
+  expect(sampleNumber("Pitch (semitones)")).toHaveValue(2.37125);
+  expect(screen.getByRole("switch", { name: "Keep Pitch" })).toBeChecked();
   expect(screen.getByText("audio/sweep.wav")).toBeVisible();
   expect(button(/^Apply$/)).toBeDisabled();
 
   fireEvent.change(scope, { target: { value: "occurrence" } });
-  fireEvent.input(screen.getByRole("spinbutton", { name: "Speed (×)" }), { target: { value: "1.234567" } });
-  fireEvent.click(screen.getByRole("checkbox", { name: "Reverse playback" }));
+  enterSample("Speed (×)", "1.234567");
+  fireEvent.click(screen.getByRole("switch", { name: "Reverse playback" }));
   expect(invokeMock.mock.calls.filter(([command]) => command === "clip_sample_settings")).toHaveLength(0);
   fireEvent.click(button(/^Apply$/));
   await waitFor(() => expect(store.documentRevision()).toBe(3));
@@ -130,18 +178,61 @@ it("applies a sparse sample patch with the chosen occurrence scope and original 
   ]);
 });
 
+it("stages wheel, relative drag and exact sample settings until Apply", async () => {
+  store.setSelectedPlacementId(8);
+  const fallback = invokeMock.getMockImplementation();
+  invokeMock.mockImplementation(async (command, args) => command === "clip_sample_settings"
+    ? fixture(2) : fallback?.(command, args));
+  render(() => <ClipEditor />);
+  for (const name of ["Gain (dB)", "Speed (×)", "Stretch (×)", "Pitch (semitones)", "Source tempo (BPM)",
+    "Formant shift (semitones)"]) {
+    expect(sampleDial(name)).toBeEnabled();
+  }
+  expect(screen.queryByRole("spinbutton")).toBeNull();
+  const speed = sampleDial("Speed (×)");
+  expect(fireEvent.wheel(speed, { deltaY: -40 })).toBe(false);
+  expect(speed).toHaveAccessibleDescription("1.01 ×");
+  pointer(speed, "pointerdown", 1, 100);
+  pointer(window, "pointermove", 1, 96);
+  expect(speed).toHaveAccessibleDescription("1.08 ×");
+  pointer(window, "pointercancel", 1, 96);
+  expect(speed).toHaveAccessibleDescription("1.01 ×");
+
+  const formant = sampleDial("Formant shift (semitones)");
+  pointer(formant, "pointerdown", 2, 100);
+  pointer(window, "pointermove", 2, 80);
+  pointer(window, "pointerup", 2, 80);
+  expect(formant).toHaveAccessibleDescription("3 st");
+
+  const tempoLabel = "Source tempo (BPM)";
+  expect(sampleDial(tempoLabel)).toHaveAccessibleDescription("—");
+  fireEvent.keyDown(sampleDial(tempoLabel), { key: "F2" });
+  const tempo = screen.getByRole("spinbutton", { name: tempoLabel });
+  await waitFor(() => expect(tempo).toHaveFocus());
+  expect(tempo).toHaveValue(null);
+  fireEvent.input(tempo, { target: { value: "132.1234567" } });
+  fireEvent.keyDown(tempo, { key: "Enter" });
+  expect(invokeMock.mock.calls.some(([command]) => command === "clip_sample_settings")).toBe(false);
+  fireEvent.click(button(/^Apply$/));
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+  expect(invokeMock.mock.calls.find(([command]) => command === "clip_sample_settings")?.[1])
+    .toMatchObject({ request: { changes: { speed: 1.01, formant: 3, source_tempo: 132.1234567 } } });
+});
+
 it("protects a sample draft when changing placement, clip, or panel", () => {
   store.applyPreviewSnapshot(repeatedSampleFixture(2));
+  store.selectPlacement(3);
   store.setSelectedPlacementId(8);
   panelStore.openBottom("clips");
   render(() => <ClipEditor />);
-  const speed = () => screen.getByRole("spinbutton", { name: "Speed (×)" });
+  const speed = () => sampleNumber("Speed (×)");
   const placement = screen.getByRole("combobox", { name: "Placement" });
   const other = button(/^Theme$/);
 
-  fireEvent.input(speed(), { target: { value: "1.75" } });
+  enterSample("Speed (×)", "1.75");
   expect(placement).toBeDisabled();
   expect(other).toBeDisabled();
+  expect(button(/^Close Sweep$/)).toBeDisabled();
   fireEvent.change(placement, { target: { value: "7" } });
   fireEvent.click(other);
   expect(store.selectedPlacementId()).toBe(8);
@@ -156,7 +247,9 @@ it("protects a sample draft when changing placement, clip, or panel", () => {
   expect(panelStore.getFloating("clips")).toBeUndefined();
   expect(speed()).toHaveValue(1.75);
 
+  // Escape first leaves exact entry, then cancels the staged draft.
   fireEvent.keyDown(speed(), { key: "Escape" });
+  fireEvent.keyDown(sampleDial("Speed (×)"), { key: "Escape" });
   expect(hasClipDraft()).toBe(false);
   expect(speed()).toHaveValue(1);
   expect(placement).toBeEnabled();
@@ -172,11 +265,11 @@ it("protects a sample draft from the DSL selector and timeline during a pending 
   store.applyPreviewSnapshot(repeatedSampleFixture(2));
   store.setSelectedPlacementId(8);
   const { container } = render(() => <><ClipEditor /><DslEditor /><ClipTimeline /></>);
-  const speed = screen.getByRole("spinbutton", { name: "Speed (×)" });
   const source = within(container.querySelector<HTMLElement>(".dsl-editor-panel")!);
   const placement = source.getByRole("combobox", { name: "Placement" });
   const other = container.querySelector<HTMLButtonElement>('[data-placement="7"]')!;
-  fireEvent.input(speed, { target: { value: "1.75" } });
+  enterSample("Speed (×)", "1.75");
+  const speed = sampleNumber("Speed (×)");
   expect(placement).toBeDisabled();
   fireEvent.change(placement, { target: { value: "7" } });
   expect(placement).toHaveValue("8");
@@ -197,15 +290,69 @@ it("protects a sample draft from the DSL selector and timeline during a pending 
   expect(placement).toBeEnabled();
   fireEvent.change(placement, { target: { value: "7" } });
   expect(store.selectedPlacementId()).toBe(7);
-  expect(screen.getByRole("spinbutton", { name: "Speed (×)" })).toHaveValue(1);
+  expect(sampleNumber("Speed (×)")).toHaveValue(1);
+});
+
+it.each(["note", "DSL position"])("keeps a %s draft when changing shared placements", draft => {
+  store.selectPlacement(3);
+  const { container } = render(() => <><ClipEditor /><DslEditor /></>);
+  const placements = screen.getAllByRole("combobox", { name: "Placement" });
+  expect(placements).toHaveLength(2);
+  if (draft === "note") showNoteDetails();
+  const field = draft === "note" ? screen.getByLabelText("Velocity")
+    : within(container.querySelector<HTMLElement>(".dsl-editor-panel")!).getByLabelText("New position");
+  const value = draft === "note" ? 99 : "4:1";
+  fireEvent.input(field, { target: { value: String(value) } });
+  expect(hasClipDraft()).toBe(true);
+
+  for (const placement of placements) {
+    expect(placement).toBeDisabled();
+    fireEvent.change(placement, { target: { value: "4" } });
+    expect(placement).toHaveValue("3");
+    expect(store.selectedPlacementId()).toBe(3);
+    expect(field).toHaveValue(value);
+  }
+
+  fireEvent.keyDown(field, { key: "Escape" });
+  expect(hasClipDraft()).toBe(false);
+  for (const placement of placements) expect(placement).toBeEnabled();
+  fireEvent.change(placements[0], { target: { value: "4" } });
+  expect(store.selectedPlacementId()).toBe(4);
+});
+
+it("keeps a submitted note form on its placement when the edit is refused", async () => {
+  store.selectPlacement(3);
+  render(() => <ClipEditor />);
+  enter("Velocity", "99");
+  const field = screen.getByLabelText("Velocity");
+  const placement = screen.getByRole("combobox", { name: "Placement" });
+  let refuse!: (error: Error) => void;
+  invokeMock.mockImplementationOnce(() => new Promise((_resolve, reject) => { refuse = reject; }));
+  fireEvent.click(button(/^Apply$/));
+  expect(store.clipMenuPending()).toBe(true);
+  expect(placement).toBeDisabled();
+  fireEvent.change(placement, { target: { value: "4" } });
+  expect(store.selectedPlacementId()).toBe(3);
+  expect(placement).toHaveValue("3");
+
+  refuse(new Error("Note edit refused"));
+  await waitFor(() => expect(store.error()).toBe("Note edit refused"));
+  expect(button(/^Apply$/)).toBeEnabled();
+  expect(field).toHaveValue(99);
+  expect(placement).toBeDisabled();
+
+  fireEvent.click(button(/^Apply$/));
+  await waitFor(() => expect(placement).toBeEnabled());
+  fireEvent.change(placement, { target: { value: "4" } });
+  expect(store.selectedPlacementId()).toBe(4);
 });
 
 it("protects a sample draft while its editor floats", () => {
   store.setSelectedPlacementId(8);
   panelStore.detachPanel("clips");
   render(() => <ClipEditor />);
-  const speed = screen.getByRole("spinbutton", { name: "Speed (×)" });
-  fireEvent.input(speed, { target: { value: "2" } });
+  enterSample("Speed (×)", "2");
+  const speed = sampleNumber("Speed (×)");
   panelStore.toggleMinimize("clips");
   panelStore.dockPanel("clips");
   panelStore.closePanel("clips");
@@ -224,8 +371,9 @@ it("does not submit a sample draft to a newer external snapshot", () => {
   store.applyPreviewSnapshot(repeatedSampleFixture(2));
   store.setSelectedPlacementId(8);
   render(() => <ClipEditor />);
-  const speed = () => screen.getByRole("spinbutton", { name: "Speed (×)" });
-  fireEvent.input(speed(), { target: { value: "2" } });
+  const speed = () => sampleNumber("Speed (×)");
+  enterSample("Speed (×)", "2");
+  expect(button(/^Apply$/)).toBeEnabled();
   store.applyPreviewSnapshot(repeatedSampleFixture(3));
   expect(speed()).toHaveValue(1);
   expect(button(/^Apply$/)).toBeDisabled();
@@ -241,47 +389,85 @@ it("keeps a rejected sample draft, displays its issue, and releases the edit cla
     return fallback?.(command, args);
   });
   render(() => <ClipEditor />);
-  const speed = screen.getByRole("spinbutton", { name: "Speed (×)" });
-  const follow = screen.getByRole("checkbox", { name: "Follow project tempo" });
-  fireEvent.input(speed, { target: { value: "1.25" } });
+  const follow = screen.getByRole("switch", { name: "Follow project tempo" });
+  enterSample("Speed (×)", "1.25");
   fireEvent.click(follow);
   expect(hasClipDraft()).toBe(true);
   expect(button(/^Apply$/)).toBeEnabled();
   fireEvent.click(button(/^Apply$/));
 
   expect(await screen.findByRole("status")).toHaveTextContent("Source tempo is required for tempo following.");
-  expect(speed).toHaveValue(1.25);
+  expect(sampleNumber("Speed (×)")).toHaveValue(1.25);
   expect(follow).toBeChecked();
   expect(hasClipDraft()).toBe(true);
   fireEvent.click(button(/^Cancel$/));
-  expect(speed).toHaveValue(1);
+  expect(sampleNumber("Speed (×)")).toHaveValue(1);
   expect(follow).not.toBeChecked();
   expect(hasClipDraft()).toBe(false);
-  expect(screen.queryByRole("status")).toBeNull();
+  expect(within(follow.closest("form")!).queryByRole("status")).toBeNull();
   expect(button(/^Apply$/)).toBeDisabled();
 });
 
-it("does not submit changes alongside a blank or partial sample number", () => {
+it("holds exact sample entry locally, keeps authored values outside the dial and clears a set tempo", async () => {
+  const snapshot = fixture(2);
+  const placement = snapshot.authored.project.tracks[1].placements[0];
+  if (!("Inline" in placement.content) || !placement.content.Inline) throw new Error("Expected a sample clip");
+  const sample = placement.content.Inline as unknown as { content: { Sample: Record<string, unknown> } };
+  Object.assign(sample.content.Sample, { stretch: 8, source_tempo: 96 });
+  store.applyPreviewSnapshot(snapshot);
   store.setSelectedPlacementId(8);
+  const fallback = invokeMock.getMockImplementation();
+  invokeMock.mockImplementation(async (command, args) => command === "clip_sample_settings"
+    ? fixture(3) : fallback?.(command, args));
   render(() => <ClipEditor />);
   const group = screen.getByRole("group", { name: "Sample playback" });
-  const speed = within(group).getByRole("spinbutton", { name: "Speed (×)" });
-  const tempo = within(group).getByRole("spinbutton", { name: "Source tempo (BPM)" }) as HTMLInputElement;
-  fireEvent.click(within(group).getByRole("checkbox", { name: "Keep Pitch" }));
-  fireEvent.input(speed, { target: { value: "" } });
-  expect(speed).toHaveAttribute("aria-invalid", "true");
-  expect(button(/^Apply$/)).toBeDisabled();
+  const flags = within(group).getAllByRole("switch");
+  expect(flags.map(flag => flag.getAttribute("aria-label") ?? flag.closest("label")!.textContent)).toHaveLength(6);
+  expect(within(group).queryAllByRole("checkbox")).toEqual([]);
 
-  fireEvent.input(speed, { target: { value: "1" } });
-  expect(button(/^Apply$/)).toBeEnabled();
-  // Browsers report a partial number with an empty value and badInput set.
-  const validity = Object.create(tempo.validity, { badInput: { value: true } });
-  Object.defineProperty(tempo, "validity", { configurable: true, value: validity });
-  fireEvent.input(tempo);
-  expect(tempo).toHaveAttribute("aria-invalid", "true");
+  // An authored stretch beyond the dial is shown as written and never pushed further out.
+  const stretch = sampleDial("Stretch (×)");
+  expect(stretch).toHaveAccessibleDescription("8 ×");
+  fireEvent.keyDown(stretch, { key: "ArrowUp" });
+  fireEvent.wheel(stretch, { deltaY: -40 });
+  expect(stretch).toHaveAccessibleDescription("8 ×");
   expect(button(/^Apply$/)).toBeDisabled();
-  fireEvent.submit(group.closest("form")!);
-  expect(invokeMock.mock.calls.some(([command]) => command === "clip_sample_settings")).toBe(false);
+  expect(sampleNumber("Stretch (×)")).toHaveValue(8);
+  fireEvent.keyDown(screen.getByRole("spinbutton", { name: "Stretch (×)" }), { key: "Escape" });
+
+  // Typing stays in the field: blanks and values outside the accepted domain never stage.
+  for (const value of ["", "0", "-1"]) {
+    const speed = sampleNumber("Speed (×)");
+    fireEvent.input(speed, { target: { value } });
+    expect(button(/^Apply$/)).toBeDisabled();
+    fireEvent.keyDown(speed, { key: "Enter" });
+    expect(speed).toHaveAttribute("aria-invalid", "true");
+    expect(button(/^Apply$/)).toBeDisabled();
+    fireEvent.keyDown(speed, { key: "Escape" });
+  }
+  const pitch = sampleNumber("Pitch (semitones)");
+  fireEvent.input(pitch, { target: { value: "30" } });
+  fireEvent.keyDown(pitch, { key: "Enter" });
+  expect(pitch).toHaveAttribute("aria-invalid", "true");
+  // Escape restores the staged value and keeps the draft untouched.
+  fireEvent.keyDown(pitch, { key: "Escape" });
+  expect(screen.queryByRole("spinbutton")).toBeNull();
+  expect(sampleDial("Pitch (semitones)")).toHaveAccessibleDescription("2.37125 st");
+  expect(hasClipDraft()).toBe(false);
+
+  // A value beyond the dial is still a valid authored stretch.
+  enterSample("Speed (×)", "6");
+  expect(sampleDial("Speed (×)")).toHaveAccessibleDescription("6 ×");
+  expect(screen.queryByRole("spinbutton")).toBeNull();
+  expect(sampleDial("Speed (×)")).toHaveFocus();
+  const tempo = sampleDial("Source tempo (BPM)");
+  expect(tempo).toHaveAccessibleDescription("96 BPM");
+  enterSample("Source tempo (BPM)", "");
+  expect(tempo).toHaveAccessibleDescription("—");
+  fireEvent.click(button(/^Apply$/));
+  await waitFor(() => expect(store.documentRevision()).toBe(3));
+  expect(invokeMock.mock.calls.find(([command]) => command === "clip_sample_settings")?.[1])
+    .toMatchObject({ request: { changes: { speed: 6, source_tempo: null } } });
 });
 
 it("captures the selected hosted instrument and parameter on the captured document", async () => {
@@ -290,7 +476,26 @@ it("captures the selected hosted instrument and parameter on the captured docume
     if (command === "clip_hosted_automation_controls") {
       return { preset: "clip.Theme.Upper@3", controls: [{ id: 0, label: "Cutoff" }, { id: 43, label: "Cutoff" }] };
     }
-    if (command === "create_clip_hosted_automation") return fixture(2);
+    if (command === "create_clip_hosted_automation") {
+      const next = fixture(2);
+      const retain = (length: number) => ({ length, changed: [] });
+      const empty = retain(0);
+      return {
+        ...next,
+        dsl_source: "\n// automation",
+        project: { ...next.project, presets: [] },
+        authored: { ...next.authored, project: { tracks: [{ id: 30, name: "Cutoff", placements: [] }],
+          clips: [], buses: [], presets: [] } },
+        edit_patch: {
+          base: { document_start: 3, revision: 1, content_epoch: 1, save_epoch: 5 },
+          prefix: store.dslSource().length, suffix: 0, audio: empty, audio_clips: [],
+          authored: {
+            tracks: { length: 3, changed: [2] }, definitions: retain(1), presets: retain(2), buses: retain(1),
+          },
+          score: { tracks: empty, definitions: empty, presets: retain(1), buses: empty },
+        },
+      };
+    }
     return fallback?.(command, args);
   });
   render(() => <ClipEditor />);
@@ -300,6 +505,8 @@ it("captures the selected hosted instrument and parameter on the captured docume
   fireEvent.change(screen.getByRole("combobox", { name: "Parameter" }), { target: { value: "0" } });
   fireEvent.click(button(/^Create automation clip$/));
   await waitFor(() => expect(store.documentRevision()).toBe(2));
+  expect(store.authoredRows().map(row => row.name)).toEqual(["Phrases", "FX", "Cutoff"]);
+  expect(store.dslSource()).toContain("// automation");
   const target = { placement_id: 3, clip_id: 2, instrument_id: 10,
     base: { document_start: 3, revision: 1, content_epoch: 1, save_epoch: 5 } };
   expect(invokeMock.mock.calls.find(([command]) => command === "clip_hosted_automation_controls")?.[1])
@@ -419,7 +626,7 @@ it("explains why a captured placement is inactive after its hosted source change
 it("keeps one local performance and its note selection across audio outputs", () => {
   render(() => <><ClipEditor /><TooltipLayer /></>);
   const roll = screen.getByRole("group", { name: "Piano roll" });
-  expect(within(roll).getByLabelText("MIDI channel")).toHaveValue("6");
+  expect(screen.getByLabelText("MIDI channel")).toHaveValue("6");
   expect(within(roll).getAllByRole("button", { name: / · Clip position / })).toHaveLength(3);
   expect(button(/^D4 · Clip position 1q · 0.5q · MIDI channel 7/)).toBeVisible();
   fireEvent.keyDown(button(/^C4 ·/), { key: "ArrowRight" });
@@ -433,9 +640,9 @@ it("keeps one local performance and its note selection across audio outputs", ()
   expect(output).toHaveTextContent("Reverb → Trim");
   expect(output).toHaveTextContent("Room · 80% · PRE FX");
   expect(output).toHaveTextContent("Pan 0.25");
-  expect(within(roll).getByLabelText("MIDI channel")).toHaveValue("6");
+  expect(screen.getByLabelText("MIDI channel")).toHaveValue("6");
   expect(key).toHaveAttribute("aria-pressed", "true");
-  expect(screen.getAllByRole("group")).toHaveLength(1);
+  expect(screen.getAllByRole("group", { name: "Piano roll" })).toHaveLength(1);
 });
 
 it("uses real kit lanes and keeps the chosen named port across refresh, remount and isolation", async () => {
@@ -465,9 +672,12 @@ it("uses real kit lanes and keeps the chosen named port across refresh, remount 
 
 it("navigates definitions and individual occurrences without an edit, and retains source access", () => {
   render(() => <ClipEditor />);
-  expect(screen.getByText(/Shared clip · Placements · 2/)).toBeVisible();
-  const clips = screen.getByRole("region", { name: "Placed clips" });
-  expect(within(clips).getAllByRole("button")).toHaveLength(2);
+  expect(screen.queryByText(/Shared clip · Placements · 2/)).toBeNull();
+  expect(screen.getByLabelText("Edit scope")).toHaveDisplayValue("All 2 placements");
+  const clips = screen.getByRole("region", { name: "Opened clips" });
+  expect(within(clips).queryByRole("button", { name: "Sweep" })).toBeNull();
+  store.selectPlacement(8);
+  store.selectPlacement(3);
   fireEvent.change(screen.getByLabelText("Placement"), { target: { value: "4" } });
   fireEvent.click(button(/^Theme$/));
   expect(store.selectedPlacementId()).toBe(4);
@@ -484,6 +694,186 @@ it("navigates definitions and individual occurrences without an edit, and retain
   expect(store.documentRevision()).toBe(1);
 });
 
+it("edits an unplaced instrument resource and keeps its definition active through undo", async () => {
+  const unplaced = (revision: number, changed = false) => {
+    const snapshot = fixture(revision);
+    const { clips } = snapshot.authored.project;
+    const clip = clips[0];
+    clip.id = 90;
+    clip.name = "Unplaced melody";
+    if (changed) {
+      const kind = clip.content.Instrument.instruments[0].events[0].kind;
+      if (!("Notes" in kind) || !kind.Notes) throw new Error("Expected chord");
+      kind.Notes.pitches[0] = { ...pitch("C"), accidental: "Sharp" };
+    }
+    snapshot.authored.project.tracks[0].placements.length = 0;
+    return snapshot;
+  };
+  store.applyPreviewSnapshot(unplaced(2));
+  const fallback = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "clip_notes") return unplaced(3, true);
+    if (command === "history_undo") return { status: "applied", snapshot: unplaced(4) };
+    return fallback(command, args);
+  });
+  render(() => <ClipEditor />);
+
+  openResourceClip(90);
+
+  const opened = screen.getByRole("region", { name: "Opened clips" });
+  expect(within(opened).getByRole("button", { name: "Unplaced melody" })).toHaveAttribute("draggable", "true");
+  expect(screen.getByRole("group", { name: "Piano roll" })).toBeVisible();
+  expect(screen.queryByLabelText("Placement")).toBeNull();
+  expect(store.selectedPlacementId()).toBeNull();
+  fireEvent.keyDown(button(/^C4 ·/), { key: "ArrowUp" });
+  expect(edits()[0].request).toEqual({ clip_id: 90, instrument_id: 10, scope: "definition",
+    change: { action: "update", event_id: 20, member: 0, pitch: 61 } });
+  await waitFor(() => expect(store.documentRevision()).toBe(3));
+  expect(button(/^C[#♯]4 · Clip position 0q/)).toHaveAttribute("aria-pressed", "true");
+  expect(store.authoredClipUses().byClip.get(90)).toBeUndefined();
+  expect(invokeMock.mock.calls.some(([command]) => command === "clip_create")).toBe(false);
+  await store.undo();
+  expect(store.activeOpenedClip()).toBe(90);
+  expect(store.selectedPlacementId()).toBeNull();
+  expect(button(/^C4 ·/)).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(button(/^Edit clip source$/));
+  expect(panelStore.sidebarTab()).toBe("dsl");
+  expect(panelStore.sidebarOpen()).toBe(true);
+});
+
+it("edits the source of a placed sample opened from Resources", async () => {
+  store.applyPreviewSnapshot(repeatedSampleFixture(2));
+  const fallback = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command !== "clip_sample_settings") return fallback(command, args);
+    const snapshot = repeatedSampleFixture(3);
+    const clip = snapshot.authored.project.clips.find(clip => clip.id === 6)!;
+    if (!("Sample" in clip.content)) throw new Error("Expected sample clip");
+    Object.assign(clip.content.Sample, { speed: 1.25 });
+    return snapshot;
+  });
+  render(() => <ClipEditor />);
+  openResourceClip(6);
+  expect(store.activeOpenedClip()).toBe(6);
+  expect(store.selectedPlacementId()).toBeNull();
+  expect(screen.queryByLabelText("Placement")).toBeNull();
+  expect(screen.queryByLabelText("Edit scope")).toBeNull();
+  enterSample("Speed (×)", "1.25");
+  expect(store.selectPlacement(8)).toBe(false);
+  fireEvent.click(button(/^Apply$/));
+  await waitFor(() => expect(store.documentRevision()).toBe(3));
+  expect(invokeMock.mock.calls.find(([command]) => command === "clip_sample_settings")?.[1].request)
+    .toEqual({ base: { document_start: 3, revision: 2, content_epoch: 2, save_epoch: 5 },
+      clip_id: 6, scope: "definition", changes: { speed: 1.25 } });
+  expect(store.selectedPlacementId()).toBeNull();
+  expect(store.authoredClipUses().byClip.get(6)?.map(use => use.item.id)).toEqual([8, 7]);
+  expect(sampleDial("Speed (×)")).toHaveAccessibleDescription("1.25 ×");
+});
+
+it("edits automation anchors on an unplaced definition", async () => {
+  const automate = (revision: number, next = false) => {
+    const snapshot = fixture(revision);
+    const clip = { id: 91, name: "Envelope", content: {
+      Automation: { target: { MasterMix: { control: "Vol" } },
+        points: [{ id: 92, position: { ...at(1), authored: "0q" }, value: { Level: { Db: next ? -3 : -1 } } }] },
+    } };
+    const project = { ...snapshot.authored.project, clips: [...snapshot.authored.project.clips, clip] };
+    return { ...snapshot, authored: { ...snapshot.authored, project } };
+  };
+  store.applyPreviewSnapshot(automate(2));
+  const fallback = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (command, args) => command === "clip_automation_points" ? automate(3, true)
+    : fallback(command, args));
+  render(() => <ClipEditor />);
+  openResourceClip(91);
+  const value = () => screen.getByRole("spinbutton", { name: /Anchor value/ });
+  expect(value()).toHaveValue(-1);
+  fireEvent.input(value(), { target: { value: "-3" } });
+  fireEvent.click(button(/^Apply$/));
+  await waitFor(() => expect(store.documentRevision()).toBe(3));
+  expect(invokeMock.mock.calls.find(([command]) => command === "clip_automation_points")?.[1].request)
+    .toEqual({ base: { document_start: 3, revision: 2, content_epoch: 2, save_epoch: 5 },
+      clip_id: 91, scope: "definition", change: { action: "update", point_id: 92, value: { Level: { Db: -3 } } } });
+  expect(store.selectedPlacementId()).toBeNull();
+  expect(value()).toHaveValue(-3);
+});
+
+it("uses the preferred placement clock for automation without opening an occurrence", async () => {
+  const automation = (revision: number, inserted = false) => {
+    const snapshot = fixture(revision);
+    const project = snapshot.authored.project;
+    snapshot.project.properties.tempo = 120;
+    snapshot.project.properties.tempo_map = [{ position: at(2), bpm: 70 }, { position: at(3), bpm: 60 }];
+    const point = (id: number, authored: string, num: number, den: number, elapsed: number) => ({ id,
+      position: { ...at(1), authored, exact: { anchored: false, musical: { num, den },
+        time: { mantissa: elapsed, scale: 0 }, has_time: elapsed !== 0 } }, value: { Number: 0.5 } });
+    const points = [point(92, "1s", 0, 1, 1), point(93, "1.5q", 3, 2, 0)];
+    if (inserted) points.splice(1, 0, point(94, "5/4q", 5, 4, 0));
+    const clip = { id: 91, name: "Envelope", content: { Automation: { target: { MasterMix: { control: "Vol" } }, points } } };
+    const placement = (id: number, bar: number) => ({ id, pass: { start: at(bar), end: at(bar + 1) },
+      content: { Shared: { name: clip.name, id: clip.id } } });
+    return { ...snapshot, authored: { ...snapshot.authored, project: { ...project,
+      clips: [...project.clips, clip], tracks: [...project.tracks,
+        { id: 95, name: "Controls", placements: [placement(96, 2), placement(97, 3)] }],
+    } } };
+  };
+  store.applyPreviewSnapshot(automation(2));
+  store.selectPlacement(97);
+  const fallback = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (command, args) => command === "clip_automation_points" ? automation(3, true)
+    : fallback(command, args));
+  render(() => <ClipEditor />);
+  openResourceClip(91);
+
+  expect(button(/^Anchor at 1s$/)).toHaveStyle({ left: "25%" });
+  expect(screen.queryByLabelText("Placement")).toBeNull();
+  expect(screen.queryByLabelText("Edit scope")).toBeNull();
+  fireEvent.click(button(/Add anchor/));
+  fireEvent.input(screen.getByRole("textbox", { name: "Clip position" }), { target: { value: "5/4q" } });
+  fireEvent.click(button(/^Apply$/));
+  await waitFor(() => expect(button(/^Anchor at 5\/4q$/)).toBeVisible());
+  expect(invokeMock.mock.calls.find(([command]) => command === "clip_automation_points")?.[1].request)
+    .toMatchObject({ clip_id: 91, scope: "definition", timing_placement_id: 97,
+      change: { action: "insert", position: "5/4q" } });
+  expect(invokeMock.mock.calls.find(([command]) => command === "clip_automation_points")?.[1].request)
+    .not.toHaveProperty("placement_id");
+  expect(store.selectedPlacementId()).toBeNull();
+});
+
+it("opens hosted instrument and insert controls on the preferred placement of a definition", async () => {
+  const snapshot = fixture(2);
+  const { project } = snapshot.authored;
+  const [keys, kit] = project.presets;
+  const hostedProject = { ...project, presets: [
+    { ...keys, effects: [{ selector: "Main", chain: [{ id: 1003, label: "Shape", device: { Plugin: "clap:shape" } }] }] }, kit,
+  ] };
+  store.applyPreviewSnapshot({ ...snapshot, authored: { ...snapshot.authored, project: hostedProject } });
+  store.selectPlacement(4);
+  const fallback = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "clip_hosted_automation_controls") return { preset: "clip.Theme.Upper@4", controls: [] };
+    if (command === "open_insert_automation_controls") return { session: 22, controls: [], editor_open: false, has_editor: false };
+    if (command === "close_insert_automation_editor") return;
+    return fallback(command, args);
+  });
+  render(() => <ClipEditor />);
+  openResourceClip(2);
+  fireEvent.click(button(/^Pick parameter$/));
+  await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("clip_hosted_automation_controls", {
+    target: expect.objectContaining({ placement_id: 4, clip_id: 2, instrument_id: 10 }),
+  }));
+  const insert = screen.getByText("Shape · 1").closest("details")!;
+  insert.open = true;
+  fireEvent.click(within(insert).getByRole("button", { name: "List automation parameters" }));
+  await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("open_insert_automation_controls", {
+    editor: false, authored: { kind: "clip", preset_id: 1001, effect_id: 1003,
+      target: expect.objectContaining({ placement_id: 4, clip_id: 2, instrument_id: 10 }) },
+  }));
+  expect(store.selectedPlacementId()).toBeNull();
+  expect(screen.queryByLabelText("Placement")).toBeNull();
+  expect(screen.queryByLabelText("Edit scope")).toBeNull();
+});
+
 it("advances fixed steps over controllers and retains the cropped head in clip-local time", () => {
   const snap = fixture(2);
   const project = snap.authored.project;
@@ -497,6 +887,87 @@ it("advances fixed steps over controllers and retains the cropped head in clip-l
   expect(button(/^D4 · Clip position 4.5q/)).toBeVisible();
 });
 
+function largePlacedClips() {
+  const snapshot = fixture(2);
+  const clips = Array.from({ length: 393 }, (_, i) => ({
+    id: 1000 + i, name: "Extended clip variation " + String(i).padStart(4, "0"),
+    content: { Instrument: { ...snapshot.authored.project.clips[0].content.Instrument, instruments: [], outputs: [] } },
+  }));
+  const tracks = Array.from({ length: 27 }, (_, track) => ({
+    id: 10000 + track, name: "Track " + track,
+    placements: Array.from({ length: track < 15 ? 68 : 67 }, (_, row) => {
+      const index = track * 68 - Math.max(0, track - 15) + row;
+      const { id, name } = clips[index % clips.length];
+      return { id: 20000 + index, pass: { start: at(row + 1), end: at(row + 2) }, content: { Shared: { id, name } } };
+    }),
+  }));
+  return { ...snapshot, authored: { ...snapshot.authored, project: { ...snapshot.authored.project, clips, tracks } } };
+}
+
+it("bounds mounted tabs even after opening hundreds by hand and reaches offscreen clips by keyboard", () => {
+  store.applyPreviewSnapshot(largePlacedClips());
+  for (let i = 0; i < 393; i++) store.selectPlacement(20000 + i);
+  store.setSelectedPlacementId(20000);
+  const { container } = render(() => <ClipEditor />);
+  const clips = screen.getByRole("region", { name: "Opened clips" });
+  const rows = () => clips.querySelectorAll("[data-clip-id]");
+  const list = container.querySelector<HTMLDivElement>(".ce-open-list")!;
+  expect(rows().length).toBeLessThanOrEqual(20);
+  for (const index of [70, 200, 390, 40]) {
+    list.scrollTop = index * 23;
+    fireEvent.scroll(list);
+    expect(within(clips).getByRole("button", { name: "Extended clip variation " + String(index).padStart(4, "0") })).toBeInTheDocument();
+    expect(rows().length).toBeLessThanOrEqual(20);
+  }
+  const first = within(clips).getByRole("button", { name: /^Extended.*0000$/ });
+  first.focus();
+  fireEvent.keyDown(first, { key: "End" });
+  const last = within(clips).getByRole("button", { name: /^Extended.*0392$/ });
+  expect(last).toHaveFocus();
+  expect(last).toHaveAttribute("aria-pressed", "true");
+  expect(store.selectedPlacementId()).toBe(20392);
+  fireEvent.keyDown(last, { key: "ArrowUp" });
+  expect(within(clips).getByRole("button", { name: /^Extended.*0391$/ })).toHaveFocus();
+  expect(store.selectedPlacementId()).toBe(20391);
+});
+
+it("keeps only opened clips in stable order, remembers a shared occurrence and closes without editing", async () => {
+  store.applyPreviewSnapshot(largePlacedClips());
+  store.selectPlacement(20000);
+  store.selectPlacement(20392);
+  store.selectPlacement(20021);
+  store.selectPlacement(20785);
+  render(() => <ClipEditor />);
+  const clips = screen.getByRole("region", { name: "Opened clips" });
+  const names = () => [...clips.querySelectorAll("[data-clip-id]")].map(el => el.getAttribute("aria-label")?.slice(-4));
+  expect(names()).toEqual(["0000", "0392", "0021"]);
+  expect(clips.querySelector("input,header")).toBeNull();
+  expect(clips.querySelectorAll('[data-clip-kind="notes"]')).toHaveLength(3);
+  const revision = store.documentRevision();
+  fireEvent.click(within(clips).getByRole("button", { name: /^Extended.*0021$/ }));
+  fireEvent.click(within(clips).getByRole("button", { name: /^Extended.*0392$/ }));
+  expect(names()).toEqual(["0000", "0392", "0021"]);
+  expect(store.selectedPlacementId()).toBe(20785);
+  const close = (suffix: string) => fireEvent.click(within(clips).getByRole("button", { name: new RegExp("^Close .*" + suffix + "$") }));
+  close("0000");
+  expect(store.selectedPlacementId()).toBe(20785);
+  close("0392");
+  expect(names()).toEqual(["0021"]);
+  expect(store.selectedPlacementId()).toBe(20021);
+  close("0021");
+  expect(names()).toEqual([]);
+  expect(store.selectedPlacementId()).toBeNull();
+  expect(screen.getByText("Select a clip on the timeline.")).toBeVisible();
+  expect(store.documentRevision()).toBe(revision);
+  store.selectPlacement(20021);
+  expect(names()).toEqual(["0021"]);
+  await store.initProject();
+  expect(store.recentClipUses()).toEqual([]);
+  expect(store.selectedPlacementId()).toBe(3);
+  expect(clips.querySelectorAll("[data-clip-id]")).toHaveLength(1);
+  expect(within(clips).getByRole("button", { name: "Theme" })).toBeVisible();
+});
+
 it("updates navigation labels in every locale without changing selections", () => {
   render(() => <ClipEditor />);
   fireEvent.click(button(/^Groove/));
@@ -504,6 +975,7 @@ it("updates navigation labels in every locale without changing selections", () =
     i18n.setLocale(locale);
     expect(screen.getByRole("region", { name: i18n.t("clipEditor.title") })).toBeVisible();
     expect(screen.getByRole("group", { name: i18n.t("clipEditor.drums") })).toHaveTextContent("Hat");
+    expect(screen.getByRole("button", { name: i18n.t("clipEditor.rollOptions") })).toHaveAttribute("aria-expanded", "false");
     expect(button(/^Groove/)).toHaveAttribute("aria-pressed", "true");
   }
 });
@@ -535,6 +1007,7 @@ it("keeps the shared placement picker on the selected occurrence after a snapsho
   expect(store.selectedPlacementId()).toBe(4);
   expect(placement()).toHaveValue("4");
   expect(placement()).toHaveDisplayValue(/Second pass/);
+  expect(placement()).toHaveAttribute("title", expect.stringContaining("Second pass"));
 
   store.applyPreviewSnapshot({ ...fixture(3), dsl_source: "undone" });
   expect(store.selectedPlacementId()).toBe(4);
@@ -555,7 +1028,7 @@ it("holds the output column when WebKit focuses the editor before a button click
 });
 
 it.each(["C:\\Instruments\\Bright Keys.clap", "/Instruments/Bright Keys.clap"])(
-  "keeps the folder of %s in the instrument tooltip only", async path => {
+  "shows only the preset name below the instrument and keeps %s in the tooltip", async path => {
     const snap = fixture();
     snap.authored.project.presets[0].source.Device!.plugin = path;
     invokeMock.mockImplementation(async cmd => {
@@ -566,12 +1039,136 @@ it.each(["C:\\Instruments\\Bright Keys.clap", "/Instruments/Bright Keys.clap"])(
     await store.initProject();
     render(() => <><ClipEditor /><TooltipLayer /></>);
     const part = button(/^Upper/);
-    expect(part).toHaveTextContent("Bright Keys.clap");
-    expect(part).not.toHaveTextContent("Instruments");
+    expect(part.querySelector(":scope > span")).toHaveTextContent(/^Keys$/);
+    expect(part).not.toHaveTextContent(/CLAP|Bright Keys|Instruments/);
     fireEvent.focusIn(part);
     expect(screen.getByRole("tooltip")).toHaveTextContent(path);
   },
 );
+
+it("renders a matching instrument and preset name once while preserving the source tooltip", () => {
+  const snap = fixture(2);
+  snap.authored.project.clips[0].content.Instrument.instruments[0].name = "Keys";
+  expect(store.applyPreviewSnapshot(snap)).toBe(true);
+  render(() => <><ClipEditor /><TooltipLayer /></>);
+  const part = button(/^Keys/);
+  expect(part).toHaveTextContent(/^Keys2 outputs$/);
+  fireEvent.focusIn(part);
+  expect(part).toHaveAccessibleDescription(/CLAP · Bright Keys/);
+});
+
+it("shows a built-in preset without inline attribution and keeps its source in the tooltip", () => {
+  const snap = fixture(2);
+  Object.assign(snap.authored.project.presets[0].source.Device!, {
+    kind: "Builtin",
+    plugin: "builtin.open_synth",
+  });
+  expect(store.applyPreviewSnapshot(snap)).toBe(true);
+  render(() => <><ClipEditor /><TooltipLayer /></>);
+  const part = button(/^Upper/);
+  expect(within(part).getByText("Keys", { exact: true })).toBeVisible();
+  expect(part).not.toHaveTextContent(/Built-in|OpenSynth/);
+  fireEvent.focusIn(part);
+  expect(screen.getByRole("tooltip")).toHaveTextContent(/Keys · Built-in · OpenSynth/i);
+});
+
+it("opens an unselected instrument menu without changing the roll and directs each action to that instrument", async () => {
+  const fallback = invokeMock.getMockImplementation();
+  invokeMock.mockImplementation(async (command, args) => command === "clip_instrument_sources"
+    ? { plugins: [], programs: [], inventory_stamp: null, plugin_inventory: "ready" } : fallback?.(command, args));
+  const { container } = render(() => <><ClipEditor /><ContextMenuLayer /></>);
+  const upper = button(/^Upper/);
+  const groove = button(/^Groove/);
+  const menu = () => screen.getByRole("menu", { name: "Instrument options for Groove" });
+  upper.focus();
+  fireEvent.contextMenu(within(groove).getByText("Kit", { exact: true }), { clientX: 99, clientY: 70, button: 2 });
+  expect(upper).toHaveAttribute("aria-pressed", "true");
+  await waitFor(() => expect(menu()).toHaveFocus());
+  fireEvent.keyDown(menu(), { key: "Escape" });
+  expect(groove).toHaveFocus();
+  expect(store.selectedClipPart()?.part).toBe(10);
+
+  fireEvent.keyDown(groove, { key: "F10", shiftKey: true });
+  fireEvent.click(within(menu()).getByRole("menuitem", { name: "Show audio outputs" }));
+  expect(groove).toHaveAttribute("aria-pressed", "true");
+  expect(button(/^Shells/)).toBeVisible();
+  expect(container.querySelector(".clip-editor")).toHaveAttribute("data-column", "outputs");
+
+  fireEvent.click(upper);
+  const secondaryLabel = within(groove).getByText(/outputs/);
+  const platform = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Macintosh");
+  try {
+    fireEvent.click(secondaryLabel, { button: 0, ctrlKey: true });
+    fireEvent.contextMenu(secondaryLabel, { button: 0, ctrlKey: true });
+    expect(upper).toHaveAttribute("aria-pressed", "true");
+  } finally { platform.mockRestore(); }
+  fireEvent.click(within(menu()).getByRole("menuitem", { name: "Change preset" }));
+  expect(screen.getByRole("dialog", { name: "Change preset" })).toHaveTextContent("Groove · Kit");
+  expect(store.selectedClipPart()?.part).toBe(11);
+});
+
+it("refuses an instrument menu during a note draft and ignores an action from the previous placement", () => {
+  render(() => <><ClipEditor /><ContextMenuLayer /></>);
+  const groove = button(/^Groove/);
+  fireEvent.contextMenu(groove);
+  const outputs = screen.getByRole("menuitem", { name: "Show audio outputs" });
+  expect(store.selectPlacement(4)).toBe(true);
+  expect(screen.queryByRole("menu")).toBeNull();
+  fireEvent.click(outputs);
+  expect(store.selectedClipPart()).toMatchObject({ placement: 4, part: 10 });
+
+  showNoteDetails();
+  enter("Gate", "1/3q");
+  const gate = screen.getByLabelText("Gate");
+  expect(hasClipDraft()).toBe(true);
+  gate.focus();
+  expect(fireEvent.pointerDown(groove, { button: 2 })).toBe(false);
+  fireEvent.contextMenu(groove);
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(gate).toHaveFocus();
+  expect(gate).toHaveValue("1/3q");
+  expect(store.selectedClipPart()?.part).toBe(10);
+});
+
+it("retires an instrument menu when a save publishes without changing the document revision", () => {
+  const snap = fixture();
+  render(() => <><ClipEditor /><ContextMenuLayer /></>);
+  const groove = button(/^Groove/);
+  fireEvent.contextMenu(groove);
+  const change = screen.getByRole("menuitem", { name: "Change preset" });
+  expect(store.applyExternalSnapshot({ ...snap, save_epoch: snap.save_epoch + 1 })).toBe(true);
+  expect(store.documentRevision()).toBe(snap.revision);
+  expect(screen.queryByRole("menu")).toBeNull();
+  fireEvent.click(change);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(store.selectedClipPart()?.part).toBe(10);
+});
+
+it("keeps an exact output gain draft through right pointerdown and contextmenu on another route", async () => {
+  render(() => <><ClipEditor /><ContextMenuLayer /></>);
+  fireEvent.keyDown(button(/^Level · out1$/), { key: "F2" });
+  const gain = await screen.findByRole("spinbutton", { name: "Level · out1" });
+  await waitFor(() => expect(gain).toHaveFocus());
+  fireEvent.input(gain, { target: { value: "-19.25" } });
+  expect(hasClipDraft()).toBe(true);
+  const route = button(/^Send level to Master$/);
+  const revision = store.documentRevision();
+  invokeMock.mockClear();
+  expect(fireEvent.pointerDown(route, { button: 2, clientX: 60, clientY: 70 })).toBe(false);
+  fireEvent.contextMenu(route, { button: 2, clientX: 60, clientY: 70 });
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(gain).toHaveFocus();
+  expect(gain).toHaveValue(-19.25);
+  expect(hasClipDraft()).toBe(true);
+  expect(store.documentRevision()).toBe(revision);
+  expect(invokeMock).not.toHaveBeenCalled();
+
+  fireEvent.keyDown(gain, { key: "Escape" });
+  expect(hasClipDraft()).toBe(false);
+  fireEvent.pointerDown(route, { button: 2 });
+  fireEvent.contextMenu(route, { button: 2 });
+  expect(screen.getByRole("menu", { name: "Master" })).toBeVisible();
+});
 
 it("keeps a named output on the second use across an attached edit, undo and redo", async () => {
   render(() => <ClipEditor />);
@@ -608,8 +1205,14 @@ it("keeps a named output on the second use across an attached edit, undo and red
   const removed = fixture(5);
   removed.authored.project.tracks[0].placements.pop();
   expect(store.applyExternalSnapshot(removed)).toBe(true);
+  // The definition is still open. Its other placement has a fresh instrument selection.
+  expect(store.selectedPlacementId()).toBe(3);
+  expect(store.selectedClipPart()).toMatchObject({ placement: 3, part: 10 });
+  const deleted = fixture(6);
+  deleted.authored.project.tracks[0].placements.length = 0;
+  expect(store.applyExternalSnapshot(deleted)).toBe(true);
   expect(store.selectedPlacementId()).toBeNull();
-  expect(store.selectedClipPart()).toBeUndefined();
+  expect(store.selectedClipPart()).toMatchObject({ clip: 2, placement: null, part: 10 });
 });
 
 it("keeps routing accessible and preserves only surviving picks after a source edit", () => {
@@ -619,7 +1222,7 @@ it("keeps routing accessible and preserves only surviving picks after a source e
   render(() => <ClipEditor />);
   const output = screen.getByRole("region", { name: "Audio output" });
   expect(output).toHaveTextContent("Main · -3 dB");
-  expect(within(output).queryByRole("button", { name: /^Main/ })).toBeNull();
+  expect(within(output).getByRole("button", { name: /^Main/ })).toHaveAttribute("aria-haspopup", "menu");
   expect(within(output).getByRole("button", { name: /^Add send target/ })).toBeEnabled();
   fireEvent.click(button(/^Groove/));
   fireEvent.click(button(/^Hats/));
@@ -632,13 +1235,27 @@ it("keeps routing accessible and preserves only surviving picks after a source e
   const removed = { ...fixture(4), dsl_source: "removed" };
   removed.authored.project.tracks[0].placements.shift();
   store.applyPreviewSnapshot(removed);
-  expect(screen.queryByRole("group")).toBeNull();
-  fireEvent.click(button(/^Theme$/));
+  expect(store.selectedPlacementId()).toBe(4);
+  expect(screen.getByRole("group", { name: "Piano roll" })).toBeVisible();
   expect(button(/^Upper/)).toHaveAttribute("aria-pressed", "true");
 });
 
 const edits = () => invokeMock.mock.calls.filter(([command]) => command === "clip_notes").map(([, args]) => args);
-const enter = (name: string, value: string) => fireEvent.input(screen.getByLabelText(name), { target: { value } });
+function showNoteDetails() {
+  // Exact fields describe an explicit selection. Pick the first note as a
+  // keyboard user would when nothing is chosen yet.
+  const roll = document.querySelector(".ce-grid");
+  if (roll && !roll.querySelector(".ce-key[aria-pressed=true]")) {
+    const first = roll.querySelector<HTMLButtonElement>(".ce-key");
+    if (first) fireEvent.click(first);
+  }
+  const toggle = button(/^Note details$/);
+  if (toggle.getAttribute("aria-pressed") !== "true") fireEvent.click(toggle);
+}
+function enter(name: string, value: string) {
+  showNoteDetails();
+  fireEvent.input(screen.getByLabelText(name), { target: { value } });
+}
 
 const localScope = () => fireEvent.change(screen.getByLabelText("Edit scope"), { target: { value: "occurrence" } });
 
@@ -675,6 +1292,7 @@ it("keeps an inline placement local and a sole reference attached to its named d
   store.setSelectedPlacementId(4);
   expect(screen.queryByLabelText("Edit scope")).toBeNull();
   fireEvent.keyDown(button(/^C4 ·/), { key: "ArrowUp" });
+  await waitFor(() => expect(edits()).toHaveLength(2));
   expect(edits()[1].request).toMatchObject({ placement_id: 4, instrument_id: 10, scope: "linked" });
   await waitFor(() => expect(store.documentRevision()).toBe(5));
 });
@@ -682,6 +1300,7 @@ it("keeps an inline placement local and a sole reference attached to its named d
 it("publishes one scoped chord edit and restores the selected member after isolation", async () => {
   render(() => <ClipEditor />);
   fireEvent.keyDown(button(/^C4 ·/), { key: "ArrowRight" });
+  showNoteDetails();
   expect(screen.getByText(/deletion affect all 2/)).toBeVisible();
   localScope();
   expect(screen.getByLabelText("Edit scope")).toHaveValue("occurrence");
@@ -706,14 +1325,15 @@ it("publishes one scoped chord edit and restores the selected member after isola
   expect(screen.queryByLabelText("Edit scope")).toBeNull();
   fireEvent.keyDown(button(/^F4 ·/), { key: "Delete" });
   expect(edits()[1].request).toEqual({ placement_id: 3, instrument_id: 110, scope: "occurrence",
-    change: { action: "delete", event_id: 120 } });
+    change: { action: "batch", changes: [{ action: "delete", event_id: 120, member: 1 }] } });
   await waitFor(() => expect(store.documentRevision()).toBe(3));
 });
 
 function delayNoteEdit() {
-  let finish!: (snap: ReturnType<typeof fixture>) => void;
+  type NoteReply = ReturnType<typeof fixture> & { retired_event_slots?: number[] };
+  let finish!: (snap: NoteReply) => void;
   invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
-  return async (next = fixture(2, true)) => {
+  return async (next: NoteReply = fixture(2, true)) => {
     finish(next);
     await waitFor(() => {
       expect(store.documentRevision()).toBe(2);
@@ -750,9 +1370,12 @@ it.each([false, true])("drops reused note IDs on direct project replacement (pen
   expect(screen.getByLabelText("MIDI channel")).toBeEnabled();
   expect(store.acceptsTerminalEdit(1)).toBe(true);
   if (pending) reply(fixture(2, true));
-  expect(button(/^C4 ·/)).toHaveAttribute("aria-pressed", "true");
+  // A replaced document keeps no selection, so no event action can guess one.
+  expect(button(/^C4 ·/)).toHaveAttribute("aria-pressed", "false");
   expect(button(/^D4 ·/)).toHaveAttribute("aria-pressed", "false");
+  expect(screen.queryByRole("button", { name: /^Delete event$/ })).toBeNull();
   expect(store.documentRevision()).toBe(1);
+  fireEvent.click(button(/^C4 ·/));
   fireEvent.click(button(/^Delete event$/));
   expect(edits().at(-1).request.change).toEqual({ action: "delete", event_id: 20 });
   await waitFor(() => expect(store.documentRevision()).toBe(2));
@@ -768,6 +1391,7 @@ it.each([false, true])("keeps later note navigation and Delete on the focused ev
   expect(button(/^D4 ·/)).toHaveAttribute("aria-pressed", "true");
   expect(button(/^D4 ·/)).toHaveFocus();
   fireEvent.keyDown(document.activeElement!, { key: "Delete" });
+  await waitFor(() => expect(edits()).toHaveLength(2));
   expect(edits()[1].request).toEqual({ placement_id: 3, instrument_id: copy ? 110 : 10,
     scope: copy ? "occurrence" : "linked", change: { action: "delete", event_id: copy ? 122 : 22 } });
   await waitFor(() => expect(store.documentRevision()).toBe(3));
@@ -778,8 +1402,10 @@ it.each([true, false])("keeps later navigation when a pending deletion retains a
   localScope();
   const key = button(/^C4 ·/);
   key.focus();
+  fireEvent.click(key);
   const finish = delayNoteEdit();
-  fireEvent.keyDown(key, { key: "Delete" });
+  fireEvent.click(button(/^Delete event$/));
+  expect(edits()[0].request.change).toEqual({ action: "delete", event_id: 20 });
   fireEvent.keyDown(key, { key: "End" });
   expect(button(/^D4 ·/)).toHaveFocus();
   const next = fixture(2, true);
@@ -788,11 +1414,76 @@ it.each([true, false])("keeps later navigation when a pending deletion retains a
   const events = content.Inline.content.Instrument.instruments[0].events;
   if (keepRest) Object.assign(events[0], { kind: { Rest: { duration: half } } });
   else events.shift();
-  await finish(next);
+  await finish({ ...next, retired_event_slots: keepRest ? undefined : [0] });
   expect(button(/^D4 ·/)).toHaveFocus();
   fireEvent.keyDown(document.activeElement!, { key: "Delete" });
   expect(edits()[1].request.change).toEqual({ action: "delete", event_id: 122 });
   await waitFor(() => expect(store.documentRevision()).toBe(3));
+});
+
+it.each([false, true])("keeps the surviving note after mixed erase and occurrence isolation (queued=%s)", async queued => {
+  const initial = fixture();
+  const anchor = (num: number) => ({ bar: 1, beat: 1, subdivision: 0,
+    exact: { anchored: false, has_time: false, musical: { num, den: 2 }, time: { mantissa: 0, scale: 0 } } });
+  const addedNote = (id: number, note: "F" | "G", num: number): clipMusic.Part["events"][number] =>
+    ({ id, position: anchor(num), kind: { Notes: { pitches: [{ note, accidental: "Natural", octave: 4 }], performance } } });
+  const source = initial.authored.project.clips[0].content.Instrument.instruments[0].events as clipMusic.Part["events"];
+  source[1].position = anchor(1);
+  source.push(addedNote(24, "F", 3), addedNote(25, "G", 4));
+  store.applyPreviewSnapshot(initial);
+  const { grid, at } = noteBoard();
+  localScope();
+  for (const [name, q, midi] of [["C", 0.1, 60], ["E", 0.1, 64], ["G", 2.1, 67]] as const)
+    fireEvent.pointerDown(button(new RegExp("^" + name + "4 ·")), { button: 0, ctrlKey: true, ...at(q, midi) });
+  expect(grid.querySelectorAll(".ce-key[aria-pressed=true]")).toHaveLength(3);
+  type Reply = ReturnType<typeof fixture> & { retired_event_slots?: number[] };
+  let finish!: (next: Reply) => void;
+  let finishQueued!: (next: Reply) => void;
+  const fallback = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (cmd, args) => {
+    if (cmd !== "clip_notes") return fallback(cmd, args);
+    if (!finish) return new Promise(resolve => { finish = resolve; });
+    return new Promise(resolve => { finishQueued = resolve; });
+  });
+  fireEvent.keyDown(grid, { key: "Delete" });
+  expect(edits()[0].request.change).toMatchObject({ action: "batch", changes: [
+    { action: "delete", event_id: 20, member: 0 }, { action: "delete", event_id: 20, member: 1 },
+    { action: "delete", event_id: 25, member: 0 },
+  ] });
+  const survivor = button(/^D4 ·/);
+  fireEvent.click(survivor);
+  survivor.focus();
+  if (queued) {
+    fireEvent.pointerDown(survivor, { button: 2, ...at(1.1, 62) });
+    fireEvent.pointerUp(window, at(1.1, 62));
+  }
+  expect(edits()).toHaveLength(1);
+
+  const next = fixture(2, true);
+  const content = next.authored.project.tracks[0].placements[0].content;
+  if (!("Inline" in content && "Instrument" in content.Inline.content)) throw new Error("Expected instrument fixture");
+  const copied = content.Inline.content.Instrument.instruments[0].events as clipMusic.Part["events"];
+  copied.shift();
+  copied[0].position = anchor(1);
+  copied.push(addedNote(124, "F", 3), { id: 125, position: anchor(4), kind: { Rest: { duration: half } } });
+  finish({ ...next, retired_event_slots: [0] });
+  await waitFor(() => expect(button(/^D4 ·/)).toHaveFocus());
+  expect(button(/^D4 ·/)).toHaveAttribute("aria-pressed", "true");
+  expect(button(/^F4 ·/)).toHaveAttribute("aria-pressed", "false");
+  if (queued) {
+    await waitFor(() => expect(edits()).toHaveLength(2));
+    expect(edits()[1].request).toMatchObject({ instrument_id: 110,
+      change: { action: "delete", event_id: 122 } });
+    const final = structuredClone(next);
+    const target = final.authored.project.tracks[0].placements[0].content;
+    if (!("Inline" in target && "Instrument" in target.Inline.content)) throw new Error("Expected instrument fixture");
+    target.Inline.content.Instrument.instruments[0].events.splice(1, 1);
+    finishQueued({ ...final, revision: 3, content_epoch: 3, retired_event_slots: [1] });
+    await waitFor(() => expect(store.documentRevision()).toBe(3));
+    expect(screen.queryByRole("button", { name: /^D4 ·/ })).toBeNull();
+  } else {
+    expect(edits()).toHaveLength(1);
+  }
 });
 
 it("returns focus to Insert after deleting the last drum event", async () => {
@@ -818,7 +1509,7 @@ it("keeps keyboard focus on a newly chosen instrument while an earlier note edit
   expect(button(/^Groove/)).toHaveFocus();
   await finish();
   expect(button(/^Groove/)).toHaveAttribute("aria-pressed", "true");
-  expect(button(/^Rim ·/)).toHaveAttribute("aria-pressed", "true");
+  expect(button(/^Rim ·/)).toHaveAttribute("aria-pressed", "false");
   expect(button(/^Groove/)).toHaveFocus();
 });
 
@@ -837,6 +1528,7 @@ it("remaps a note chosen on a different instrument before the placement becomes 
   await finish();
   expect(button(/^D4 ·/)).toHaveFocus();
   fireEvent.keyDown(document.activeElement!, { key: "Delete" });
+  await waitFor(() => expect(edits()).toHaveLength(2));
   expect(edits()[1].request).toMatchObject({ instrument_id: 110, change: { action: "delete", event_id: 122 } });
   await waitFor(() => expect(store.documentRevision()).toBe(3));
 });
@@ -866,6 +1558,7 @@ it("links drum edits by default and separates a drum hit from its instrument cha
   render(() => <ClipEditor />);
   fireEvent.click(button(/^Groove/));
   expect(screen.getByLabelText("Edit scope")).toHaveValue("linked");
+  showNoteDetails();
   fireEvent.change(screen.getByLabelText("Pad"), { target: { value: "Hat" } });
   fireEvent.click(button(/^Apply$/));
   await waitFor(() => expect(screen.getByLabelText("MIDI channel")).toBeEnabled());
@@ -879,6 +1572,7 @@ it("links drum edits by default and separates a drum hit from its instrument cha
   expect(screen.getByLabelText("Edit scope")).toHaveValue("linked");
   localScope();
   fireEvent.keyDown(button(/^Rim ·/), { key: "Insert" });
+  showNoteDetails();
   fireEvent.change(screen.getByLabelText("Pad"), { target: { value: "Hat" } });
   fireEvent.click(button(/^Insert note$/));
   expect(edits()[2].request).toEqual({ placement_id: 4, instrument_id: 11, scope: "occurrence",
@@ -903,8 +1597,10 @@ it("keeps triplet grid timing exact and keyboard edits local to the intended fie
   fireEvent.keyDown(button(/^C4 ·/), { key: "ArrowDown", shiftKey: true });
   await waitFor(() => expect(store.documentRevision()).toBe(4));
   const target = { action: "update", event_id: 20, member: 0 };
+  // Onset and velocity belong to the whole chord, so editing one member splits it.
   expect(edits().map(args => args.request.change)).toEqual([
-    { ...target, start: "1/3q" }, { ...target, pitch: 61 }, { ...target, velocity: 74 },
+    { action: "batch", changes: [{ ...target, start: "1/3q" }] }, { ...target, pitch: 61 },
+    { action: "batch", changes: [{ ...target, velocity: 74 }] },
   ]);
 });
 
@@ -923,6 +1619,7 @@ it("refuses terminal edits for unsent, rejected and seeded note or drum changes"
     await waitFor(() => expect(terminalEditing()).toBe(false));
   };
   const root = render(() => <ClipEditor />);
+  fireEvent.click(button(/^C4 ·/));
   screen.getByLabelText("Velocity").focus();
   await probe(true);
   enter("Velocity", "128");
@@ -942,6 +1639,7 @@ it("refuses terminal edits for unsent, rejected and seeded note or drum changes"
   await probe(false);
   fireEvent.click(button(/^Groove/));
   await probe(true);
+  showNoteDetails();
   fireEvent.change(screen.getByLabelText("Pad"), { target: { value: "Hat" } });
   await probe(false);
   fireEvent.click(button(/^Cancel$/));
@@ -955,6 +1653,7 @@ it("refuses terminal edits for unsent, rejected and seeded note or drum changes"
 
 it("keeps invalid pitch drafts editable without showing a misleading note name", () => {
   render(() => <ClipEditor />);
+  fireEvent.click(button(/^C4 ·/));
   const field = screen.getByLabelText("MIDI pitch");
   const label = field.closest("label")!;
   expect(label).toHaveTextContent("C4");
@@ -1004,6 +1703,7 @@ it.each(["Escape", "Cancel", "correction"])("releases an incomplete optional vel
   Reflect.deleteProperty(kind.Notes.performance, "velocity");
   store.applyPreviewSnapshot(next);
   render(() => <ClipEditor />);
+  showNoteDetails();
   const field = screen.getByLabelText("Velocity") as HTMLInputElement;
   expect(field.value).toBe("");
   expect(store.acceptsTerminalEdit(2)).toBe(true);
@@ -1054,6 +1754,7 @@ it("cancels inserts and unsent fields when the edit target, scope, draft or revi
   fireEvent.click(button(/^Insert note$/));
   fireEvent.click(button(/^Groove/));
   expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  fireEvent.click(button(/^Rim ·/));
   store.editDraft("work in progress");
   expect(button(/^Delete event$/)).toBeDisabled();
   fireEvent.keyDown(button(/^Rim ·/), { key: "Backspace" });
@@ -1100,6 +1801,7 @@ async function reserveEditor() {
 it("protects the pitch field before answering a terminal request through publication", async () => {
   render(() => <ClipEditor />);
   fireEvent.keyDown(button(/^C4 ·/), { key: "ArrowRight" });
+  showNoteDetails();
   const pitch = screen.getByLabelText("MIDI pitch");
   pitch.focus();
   expect(pitch).toHaveValue(64);
@@ -1125,6 +1827,7 @@ it("prevents fresh pad drags until a cancelled terminal edit releases", async ()
   const down = { button: 0, pointerId: 7, clientX: 10, clientY: 10 };
   const move = { pointerId: 7, clientX: 110, clientY: 30 };
   const { release } = await reserveEditor();
+  fireEvent.click(key);
   fireEvent.pointerDown(key, down);
   fireEvent.pointerMove(window, move);
   expect(grid.querySelector(".ce-ghost")).toBeNull();
@@ -1180,6 +1883,7 @@ it.each(["save_file", "move_project"])("reserves note editing throughout %s and 
   invokeMock.mockResolvedValueOnce({ ...fixture(), file_path: "/original.ocp" });
   await store.initProject();
   render(() => <ClipEditor />);
+  fireEvent.click(button(/^C4 ·/));
   let refuse!: (error: Error) => void;
   invokeMock.mockImplementationOnce(() => new Promise((_resolve, reject) => { refuse = reject; }));
   const saving = command === "save_file" ? store.saveFile("/copy.ocp") : store.moveProject("/copy.ocp");
@@ -1327,6 +2031,70 @@ it("discards stale drags and resizes the gate without changing onset or pitch", 
   await waitFor(() => expect(store.documentRevision()).toBe(3));
 });
 
+it.each(["move", "resize"] as const)("avoids a layout read when an in-view pointer %s settles", async change => {
+  render(() => <ClipEditor />);
+  const { key } = drumsBoard();
+  const viewport = key.closest<HTMLElement>(".ce-roll")!;
+  const height = vi.fn(() => 100);
+  Object.defineProperties(viewport, { clientHeight: { get: height }, clientWidth: { value: 400 } });
+  fireEvent.click(key);
+  expect(height).toHaveBeenCalledTimes(1);
+  height.mockClear();
+
+  const reply = fixture(2);
+  const hit = reply.authored.project.clips[0].content.Instrument.instruments[1].events[0];
+  if (!("Hits" in hit.kind)) throw new Error("Expected a kit hit");
+  if (change === "move") Object.assign(hit, {
+    position: { exact: { musical: { num: 1, den: 2 } } },
+  });
+  else hit.kind.Hits.performance = { ...hit.kind.Hits.performance, duration: { num: 1, den: 1 } };
+  invokeMock.mockResolvedValueOnce(reply);
+  const down = { pointerId: 1, button: 0, clientX: 46, clientY: 10 };
+  const release = { pointerId: 1, clientX: 96, clientY: 10 };
+  fireEvent.pointerDown(change === "resize" ? key.querySelector(".ce-resize")! : key, down);
+  fireEvent.pointerMove(window, release);
+  fireEvent.pointerUp(window, release);
+  expect(edits()).toHaveLength(1);
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+  expect(key).toHaveAttribute("aria-pressed", "true");
+  expect(height).not.toHaveBeenCalled();
+
+  viewport.scrollTop = 120;
+  fireEvent.keyDown(key, { key: "Home" });
+  expect(height).toHaveBeenCalledTimes(1);
+  expect(viewport.scrollTop).toBe(0);
+});
+
+it.each(["key", "time"] as const)("reveals an off-screen same-ID note after an accepted keyboard %s shift", async kind => {
+  render(() => <ClipEditor />);
+  const { key } = drumsBoard();
+  const viewport = key.closest<HTMLElement>(".ce-roll")!;
+  const height = vi.fn(() => 100);
+  Object.defineProperties(viewport, { clientHeight: { get: height }, clientWidth: { value: 100 } });
+  Object.defineProperties(key, {
+    offsetTop: { get: () => store.documentRevision() === 2 && kind === "key" ? 180 : 0 },
+    offsetLeft: { get: () => store.documentRevision() === 2 && kind === "time" ? 180 : 0 },
+    offsetHeight: { value: 20 }, offsetWidth: { value: 20 },
+  });
+  fireEvent.click(key);
+  height.mockClear();
+
+  const reply = fixture(2);
+  const hit = reply.authored.project.clips[0].content.Instrument.instruments[1].events[0];
+  if (!("Hits" in hit.kind)) throw new Error("Expected a kit hit");
+  if (kind === "key") hit.kind.Hits.pads = ["Hat"];
+  else Object.assign(hit, { position: { exact: { musical: { num: 1, den: 4 } } } });
+  let publish!: (snapshot: ReturnType<typeof fixture>) => void;
+  invokeMock.mockImplementationOnce(() => new Promise(resolve => { publish = resolve; }));
+  fireEvent.keyDown(key, { key: kind === "key" ? "ArrowDown" : "ArrowRight", shiftKey: kind === "time" });
+  expect(edits()).toHaveLength(1);
+  expect(height).not.toHaveBeenCalled();
+  publish(reply);
+  await waitFor(() => expect(height).toHaveBeenCalledTimes(1));
+  expect(key).toHaveAttribute("aria-pressed", "true");
+  expect(kind === "key" ? viewport.scrollTop : viewport.scrollLeft).toBeGreaterThan(100);
+});
+
 it("inserts mapped kit notes as pitches and keeps pad names on the grid", async () => {
   const snap = fixture(2);
   const drums = snap.authored.project.clips[0].content.Instrument.instruments[1];
@@ -1394,6 +2162,7 @@ it("reveals the latest instrument's note when its hidden column opens, then resp
     fireEvent.click(button(/^Groove/));
     fireEvent.click(button(/^Upper/));
     const key = button(/^C4 ·/);
+    fireEvent.click(key);
     const viewport = show(key);
     expect(key).toHaveAttribute("aria-pressed", "true");
     expect(viewport.scrollLeft).toBeLessThanOrEqual(950);
@@ -1442,7 +2211,7 @@ it("keeps a short roll zoomable after shrinking a long definition", async () => 
   expect(long()).toBe(51200);
   for (let i = 0; i < 30; i++) zoom("time-out");
   expect(long()).toBe(96);
-  fireEvent.click(button(/^Theme$/));
+  store.selectPlacement(4);
   expect(store.selectedPlacementId()).toBe(4);
   const short = layout();
   const before = short();
@@ -1527,9 +2296,9 @@ it("offers keyboard-accessible time and row controls on both rolls without writi
   const { container } = render(() => <ClipEditor />);
   for (const drums of [false, true]) {
     if (drums) fireEvent.click(button(/^Groove/));
-    const panel = screen.getByRole("group", { name: drums ? "Drum roll" : "Piano roll" });
+    const heading = container.querySelector(".ce-heading")!;
     const zoom = (action: string) => {
-      const control = panel.querySelector<HTMLButtonElement>('[data-zoom="' + action + '"]')!;
+      const control = heading.querySelector<HTMLButtonElement>('[data-zoom="' + action + '"]')!;
       expect(control).toHaveAccessibleName();
       control.focus();
       fireEvent.click(control, { detail: 1 });
@@ -1559,7 +2328,7 @@ it("offers keyboard-accessible time and row controls on both rolls without writi
     expect(note).toHaveFocus();
     expect(dispatchKeydown(new KeyboardEvent("keydown", { key: " ", code: "Space" }))).toBe(true);
     zoom("fit");
-    const fit = panel.querySelector<HTMLButtonElement>('[data-zoom="fit"]')!;
+    const fit = heading.querySelector<HTMLButtonElement>('[data-zoom="fit"]')!;
     fit.focus();
     fireEvent.click(fit);
     expect(fit).toHaveFocus();
@@ -1632,8 +2401,10 @@ it("does not guess a member by ordinal after an unrelated replacement with match
   render(() => <ClipEditor />);
   fireEvent.click(button(/^E4 ·/));
   store.applyPreviewSnapshot(isolatedOutput());
-  expect(button(/^C4 ·/)).toHaveAttribute("aria-pressed", "true");
+  // Nothing is selected rather than a guessed or default note.
+  expect(button(/^C4 ·/)).toHaveAttribute("aria-pressed", "false");
   expect(button(/^E4 ·/)).toHaveAttribute("aria-pressed", "false");
+  expect(screen.queryByRole("button", { name: /^Delete event$/ })).toBeNull();
   expect(edits()).toHaveLength(0);
 });
 
@@ -1683,6 +2454,7 @@ it("finishes a spelling-only note correction locally so it cannot hold routing",
 
 it("allows note navigation but no new edits while a routing request is pending", async () => {
   render(() => <ClipEditor />);
+  fireEvent.click(button(/^C4 ·/));
   const finish = delayNoteEdit();
   fireEvent.click(button(/^Remove send to Master/));
   expect(screen.getByLabelText("MIDI pitch")).toBeDisabled();
@@ -1693,6 +2465,7 @@ it("allows note navigation but no new edits while a routing request is pending",
   fireEvent.keyDown(button(/^E4 ·/), { key: "ArrowUp" });
   expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
   fireEvent.click(button(/^Groove/));
+  fireEvent.click(button(/^Rim ·/));
   expect(screen.getByLabelText("Pad")).toBeDisabled();
   expect(button(/^Delete event$/)).toBeDisabled();
   await finish(fixture(2));
@@ -1721,6 +2494,7 @@ it("protects an incomplete optional velocity even when the input still reports a
   Object.assign(event.kind, { Notes: { pitches: [pitch("C")], performance: { duration: half } } });
   store.applyPreviewSnapshot(doc);
   render(() => <ClipEditor />);
+  showNoteDetails();
   const velocity = screen.getByLabelText<HTMLInputElement>("Velocity");
   expect(velocity.value).toBe("");
   Object.defineProperty(velocity, "validity", { value: { badInput: true } });
@@ -1768,7 +2542,8 @@ it.each([0.8, 1.25].flatMap(scale => [false, true].map(drums => ({ scale, drums 
     expect(edits()).toEqual([]);
     drag(edge + 30 * scale);
     await waitFor(() => expect(edits()).toHaveLength(1));
-    expect(edits()[0].request.change).toMatchObject({ action: "update", start: "1/4q" });
+    const change = { action: "update", start: "1/4q" };
+    expect(edits()[0].request.change).toMatchObject(drums ? change : { action: "batch", changes: [change] });
   },
 );
 
@@ -1781,6 +2556,7 @@ it("renders A5 at MIDI 81 and keeps authored pitch spellings in the roll and edi
   store.applyExternalSnapshot(snapshot, true);
   const { container } = render(() => <ClipEditor />);
 
+  showNoteDetails();
   const pitchInput = () => screen.getByRole("spinbutton", { name: "MIDI pitch" });
   const readout = () => pitchInput().closest("label");
   fireEvent.click(button(/^A5 ·/));
@@ -1827,6 +2603,16 @@ it("uses the MIDI lane name when written pitch spellings differ and leaves pad n
   expect(button(/^b# Pad ·/)).toHaveTextContent("b# Pad");
 });
 
+it("labels the instrument column exactly Inst in English with a visible count and full accessible name", () => {
+  i18n.setLocale("en");
+  render(() => <ClipEditor />);
+  const parts = screen.getByRole("region", { name: "Instruments · 2" });
+  const count = parts.querySelector<HTMLElement>(".ce-part-count")!;
+  expect(count.querySelector("span")!.textContent).toBe("Inst");
+  expect(count.querySelector("b")!.textContent).toBe("2");
+  expect(count).toHaveAttribute("title", "Instruments · 2");
+});
+
 it("keeps a localized instrument count beside both preset actions", () => {
   i18n.setLocale("zh-Hans");
   render(() => <ClipEditor />);
@@ -1861,4 +2647,125 @@ it("exposes untruncated clip, instrument and output details on focus and hover",
   } finally {
     vi.useRealTimers();
   }
+});
+
+function noteBoard() {
+  const { container } = render(() => <ClipEditor />);
+  const viewport = container.querySelector<HTMLElement>(".ce-roll")!;
+  const grid = container.querySelector<HTMLElement>(".ce-grid")!;
+  const keyboard = container.querySelector<HTMLElement>(".ce-lanes")!;
+  viewport.getBoundingClientRect = () => new DOMRect(0, 0, 452, 240);
+  keyboard.getBoundingClientRect = () => new DOMRect(0, -1200, 52, 2560);
+  keyboard.firstElementChild!.getBoundingClientRect = () => new DOMRect(0, -1200, 52, 20);
+  grid.getBoundingClientRect = () => new DOMRect(52, -1200, 400, 2560);
+  const at = (q: number, midi: number) => ({
+    pointerId: 31, clientX: 52 + q * 100, clientY: (127 - midi) * 20 - 1190,
+  });
+  return { viewport, grid, at };
+}
+
+it("draws from a single press, moves before release and keeps precise entry optional", async () => {
+  const { grid, at, viewport } = noteBoard();
+  expect(viewport.querySelector(".ce-ruler")).toHaveTextContent("1");
+  expect(screen.queryByRole("spinbutton", { name: "MIDI pitch" })).toBeNull();
+  fireEvent.pointerDown(grid, { button: 0, ...at(2, 61) });
+  expect(grid.querySelector(".ce-ghost")).toBeTruthy();
+  fireEvent.pointerMove(window, at(2.24, 63));
+  expect(edits()).toHaveLength(0);
+  fireEvent.pointerUp(window, at(2.24, 63));
+  expect(edits()[0].request.change).toEqual({ action: "insert", pitch: 63, velocity: 96, start: "2q", duration: "1/4q" });
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+  fireEvent.doubleClick(button(/^D4 ·/));
+  expect(screen.getByRole("spinbutton", { name: "MIDI pitch" })).toHaveValue(62);
+});
+
+it("marquees chord members, moves as one batch and erases the selected group only", async () => {
+  const { grid, at } = noteBoard();
+  fireEvent.click(button(/^Select tool$/));
+  fireEvent.pointerDown(grid, { button: 0, ...at(0.75, 65) });
+  fireEvent.pointerMove(window, at(0, 59));
+  expect(grid.querySelector(".ce-marquee")).toBeTruthy();
+  fireEvent.pointerUp(window, at(0, 59));
+  expect(grid.querySelectorAll(".ce-key[aria-pressed=true]")).toHaveLength(2);
+  fireEvent.pointerDown(button(/^C4 ·/), { button: 0, ...at(0.1, 60) });
+  fireEvent.pointerMove(window, at(0.6, 61));
+  expect(grid.querySelectorAll(".ce-ghost")).toHaveLength(2);
+  expect(edits()).toHaveLength(0);
+  fireEvent.pointerUp(window, at(0.6, 61));
+  expect(edits()[0].request.change).toEqual({ action: "batch", changes: [
+    { action: "update", event_id: 20, member: 0, pitch: 61, start: "2/4q" },
+    { action: "update", event_id: 20, member: 1, pitch: 65, start: "2/4q" },
+  ] });
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+  await waitFor(() => expect(grid.querySelectorAll(".ce-key[aria-pressed=true]")).toHaveLength(2));
+  fireEvent.keyDown(grid, { key: "Backspace" });
+  await waitFor(() => expect(edits()).toHaveLength(2));
+  expect(edits()[1].request.change).toEqual({ action: "batch", changes: [
+    { action: "delete", event_id: 20, member: 0 }, { action: "delete", event_id: 20, member: 1 },
+  ] });
+});
+
+it("selects all, cancels a group resize and erases one member with the secondary button", async () => {
+  const { grid, at } = noteBoard();
+  fireEvent.keyDown(grid, { key: "a", metaKey: true });
+  expect(grid.querySelectorAll(".ce-key[aria-pressed=true]")).toHaveLength(3);
+  fireEvent.pointerDown(button(/^E4 ·/).querySelector(".ce-resize")!, { button: 0, ...at(.48, 64) });
+  fireEvent.pointerMove(window, at(.98, 64));
+  expect(grid.querySelectorAll(".ce-ghost")).toHaveLength(3);
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(grid.querySelector(".ce-ghost")).toBeNull();
+  expect(edits()).toHaveLength(0);
+  fireEvent.pointerDown(button(/^E4 ·/), { button: 2, ...at(.1, 64) });
+  fireEvent.pointerUp(window, { button: 2, ...at(.1, 64) });
+  expect(edits()[0].request.change).toEqual({ action: "batch", changes: [{ action: "delete", event_id: 20, member: 1 }] });
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+});
+
+it.each(["start", "duration"] as const)("keeps exact off-grid group %s offsets and reuses the ghost nodes", async field => {
+  const snapshot = fixture(2);
+  const events = snapshot.authored.project.clips[0].content.Instrument.instruments[0].events;
+  const third = { num: 1, den: 3 };
+  Object.assign(events[1], { kind: { Rest: { duration: third } } });
+  Object.assign(events[2], { kind: { Notes: { pitches: [pitch("D")], performance: { velocity: 75, duration: third } } } });
+  store.applyPreviewSnapshot(snapshot);
+  const { grid, at } = noteBoard();
+  fireEvent.keyDown(grid, { key: "a", metaKey: true });
+  const key = button(/^C4 ·/);
+  const press = field === "start" ? .1 : .48;
+  fireEvent.pointerDown(field === "start" ? key : key.querySelector(".ce-resize")!, { button: 0, ...at(press, 60) });
+  fireEvent.pointerMove(window, at(press + .25, 60));
+  const ghosts = Array.from(grid.querySelectorAll<HTMLElement>(".ce-ghost"));
+  expect(ghosts).toHaveLength(3);
+  fireEvent.pointerMove(window, at(press + .5, 60));
+  for (const [index, ghost] of grid.querySelectorAll(".ce-ghost").entries()) expect(ghost).toBe(ghosts[index]);
+  const style = field === "start" ? ghosts[2].style.left : ghosts[2].style.width;
+  expect(parseFloat(style)).toBeCloseTo((field === "start" ? 4 / 3 : 5 / 6) * 25);
+  expect(edits()).toHaveLength(0);
+  fireEvent.pointerUp(window, at(press + .5, 60));
+  expect(edits()[0].request.change).toEqual({ action: "batch", changes: [
+    { action: "update", event_id: 20, member: 0, [field]: field === "start" ? "2/4q" : "1q" },
+    { action: "update", event_id: 20, member: 1, [field]: field === "start" ? "2/4q" : "1q" },
+    { action: "update", event_id: 22, member: 0, [field]: field === "start" ? "4/3q" : "5/6q" },
+  ] });
+  await waitFor(() => expect(store.documentRevision()).toBe(3));
+});
+
+it("moves an elapsed-time note with a musical selection using a parseable quarter position", async () => {
+  const snapshot = fixture(2);
+  const events = snapshot.authored.project.clips[0].content.Instrument.instruments[0].events;
+  Object.assign(events[2], { position: { authored: "1.234s", exact: {
+    anchored: false, musical: { num: 0, den: 1 }, has_time: true, time: { mantissa: 1234, scale: 3 },
+  } } });
+  store.applyPreviewSnapshot(snapshot);
+  const { grid, at } = noteBoard();
+  fireEvent.keyDown(grid, { key: "a", metaKey: true });
+  fireEvent.pointerDown(button(/^C4 ·/), { button: 0, ...at(.1, 60) });
+  fireEvent.pointerMove(window, at(1.1, 60));
+  fireEvent.pointerUp(window, at(1.1, 60));
+  expect(edits()[0].request.change).toEqual({ action: "batch", changes: [
+    { action: "update", event_id: 20, member: 0, start: "1q" },
+    { action: "update", event_id: 20, member: 1, start: "1q" },
+    { action: "update", event_id: 22, member: 0, start: "3.632533q" },
+  ] });
+  await waitFor(() => expect(store.documentRevision()).toBe(3));
 });

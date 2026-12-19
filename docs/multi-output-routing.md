@@ -47,7 +47,7 @@ Write main mix fields on the declaration itself. A qualified entry references an
 
 The event `kick` selects a pad. The entry `kit.kick` selects an audio port with that name. An address spells the same port `clip(split).kit.out(kick)`. Name a quoted port with `out("Snare Top")`. A bare insert list in `effects:` applies to main. Do not also write `out(main):` for the same chain.
 
-Named ports are editable syntax. Playback preparation requires numbered auxiliary outputs from a supported CLAP, VST3 or VST2 instrument. It rejects named selectors and auxiliary automation. See [Mixer routing](mixer-routing.md) for sends and tap points.
+For a supported multi-output instrument, use a numbered port such as `out2` when creating automation in the mixer. The lane identifies both the output and the labelled insert. If the plug-in on that output changes, check the receiver before playing. A named port needs the instrument's output layout before the host can resolve it. See [Mixer routing](mixer-routing.md) for sends and tap points.
 
 ## Diagnose a silent return
 

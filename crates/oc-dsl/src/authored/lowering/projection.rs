@@ -245,6 +245,7 @@ impl<'a> ResolvedPreview<'a> {
         project.controls = ControlDefinitions::default();
         let mut disconnected = BTreeSet::new();
         for bus in &mut project.buses {
+            let bus = bus.make_mut();
             match masks.get(&Node::Bus(bus.id)) {
                 Some(mask) => mask.apply(&mut bus.mix, None, None),
                 None => {
@@ -283,8 +284,11 @@ impl<'a> ResolvedPreview<'a> {
         let clock = Clock::new(&self.project.properties()).map_err(LowerError::from)?;
         let mut clips = BTreeMap::new();
         for row in &mut project.tracks {
-            for placement in &mut row.placements {
-                if row.muted || placement.muted {
+            if row.muted {
+                continue;
+            }
+            for placement in &mut row.make_mut().placements {
+                if placement.muted {
                     continue;
                 }
                 let id = match &placement.content {
@@ -316,10 +320,10 @@ impl<'a> ResolvedPreview<'a> {
         }
         for clip in project.definitions_mut() {
             if let Some(mask) = clips.get(&clip.id) {
-                mask.clip(clip, &mut scope.excluded);
+                mask.clip(clip.make_mut(), &mut scope.excluded);
             }
         }
-        Ok(project.project_score(
+        Ok(project.checked_for_lowering()?.project_score(
             ScorePurpose::Playback,
             &self.capabilities,
             None,

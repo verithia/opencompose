@@ -58,7 +58,7 @@ where
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-/// Add a section: a named span of the arrangement, plus an optional repeat. Returns the updated section list and rendered end. Spans must not overlap; the list stays in written order and the arrangement must fit the 600-second project extent.
+/// Add a section: a named span of the arrangement, plus an optional repeat. Returns a receipt. Use sections_list for the updated list and rendered end. Spans must not overlap; the list stays in written order and the arrangement must fit the 600-second project extent.
 pub struct SectionsAddArgs {
     #[schemars(description = "Section name, e.g. verse")]
     pub name: String,
@@ -81,7 +81,7 @@ impl ToolArguments for SectionsAddArgs {
 // Distinguishes an absent edit from an explicit null without advertising a
 // default, which would tell a caller that omission clears the value.
 #[derive(Debug, JsonSchema)]
-/// Move or resize a section, set its repeat, rename it or change its label — use it when a part should repeat, last longer or move. Omitted fields keep their value; `repeat: null` or 1 clears a repeat and `label: null` or an empty string clears the label. Returns the updated section list and rendered end.
+/// Move or resize a section, set its repeat, rename it or change its label — use it when a part should repeat, last longer or move. Omitted fields keep their value; `repeat: null` or 1 clears a repeat and `label: null` or an empty string clears the label. Returns a receipt. Use sections_list for the updated list and rendered end.
 pub struct SectionsSetArgs {
     #[schemars(description = "Current section name")]
     pub name: String,
@@ -143,7 +143,7 @@ impl ToolArguments for SectionsSetArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-/// Remove a section by name. Returns the updated section list and rendered end.
+/// Remove a section by name. Returns a receipt. Use sections_list for the updated list and rendered end.
 pub struct SectionsRemoveArgs {
     #[schemars(description = "Section name")]
     pub name: String,

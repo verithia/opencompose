@@ -170,7 +170,8 @@ impl SourceLimits {
             .then(|| &source[source.floor_char_boundary(cap)..source.ceil_char_boundary(cap + 1)])
     }
 
-    pub(crate) fn max_source_bytes(self) -> usize {
+    /// Maximum bytes accepted for both a source and its canonical rendering.
+    pub fn max_source_bytes(self) -> usize {
         self.document
             .max_encoded_bytes
             .min(self.document.max_decoded_bytes)
@@ -211,6 +212,8 @@ pub enum DocumentParseError {
 }
 
 mod edit;
+mod sections;
+pub(crate) use sections::Sections;
 
 #[derive(Clone, Copy, Debug)]
 struct Checkpoint {
@@ -219,7 +222,7 @@ struct Checkpoint {
 }
 
 /// Sparse checkpoints bound each conversion to at most 64 Unicode scalars.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SourceMap {
     entries: Vec<(SourceSubject, ByteSpan)>,
     checkpoints: Vec<Checkpoint>,

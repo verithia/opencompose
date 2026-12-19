@@ -113,7 +113,7 @@ pub fn authored_import_with_channels(
         // leaving the receiver's MIDI program unconfigured.
         let preset = format!("sound_{}", index + 1);
         let mut params = vec![];
-        project.presets.push(PresetDefinition {
+        project.presets.push(Shared::new(PresetDefinition {
             id: PresetId(id()),
             name: preset.clone(),
             source: if drum {
@@ -159,7 +159,7 @@ pub fn authored_import_with_channels(
             state: None,
             params,
             effects: vec![],
-        });
+        }));
         tracks.push(Part {
             source: unit.source_track,
             unit: unit_index,
@@ -214,7 +214,7 @@ pub fn authored_import_with_channels(
                 start: Position::from_quarters(Rational::zero()),
                 end: Position::from_quarters(definition.authored_length.unwrap()),
             },
-            content: PlacedContent::Inline(Box::new(definition)),
+            content: PlacedContent::Inline(Shared::new(definition)),
             offset: None,
             loop_length: None,
             fades: BoundaryFades {
@@ -231,7 +231,7 @@ pub fn authored_import_with_channels(
             muted: false,
         });
         row.id = TrackId(id());
-        project.tracks.push(row);
+        project.tracks.push(row.into());
     }
     let (text, reopened) =
         serialize_and_reopen(&project, Default::default()).map_err(|e| e.to_string())?;

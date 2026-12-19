@@ -64,6 +64,23 @@ phrase, it searches with the words it knows. It gets back a bounded list of hits
 each with an addressable `path`; for sections and markers the `path` points
 into `sections`.
 
+## Edit receipts
+
+The panel, `/call` and MCP share the same edit replies. Use the top-level
+`revision` to identify a committed change. Inside a transaction several
+operations can share a revision. Use `content_epoch` when supplied to
+distinguish their provisional states. Check for a refusal or a save warning
+before treating an edit as durable.
+
+Clients that read `project`, `snapshot` or `diff` from a score edit, undo
+or redo must refresh the relevant subtree with `project_extract`. Use
+`project_get` for an explicit snapshot. New and Open return the file path
+and revision. Use `sections_list` for the arrangement after editing a section.
+Plug-in edits keep their program or state metadata. A desktop
+connected to the same document receives a separate update against its base.
+This lets the client confirm an edit without copying the project into every
+tool result and conversation turn.
+
 ## Clip projects
 
 Both readers use `.ocp`. Desktop New and Open use the clip reader. Choose
@@ -105,6 +122,17 @@ open document.
    Compare the same window before and after the edit using distinct paths.
    Save the returned paths and `clip_evidence`. Check levels with
    `audio_analyze` and use `audition_range` for a listening excerpt.
+
+Edit acknowledgements and validation return at most eight warnings within
+a 3 KiB array. For more, pass `next_warning_offset` as `warning_offset`
+to `project_validate` with the same path and replacement. Compare revisions
+between pages and restart after any change. The total is `warning_count`
+when paged. A single oversized clip warning keeps its code and source span
+with `oversized: true`. Use the span to inspect the source. Errors still
+refuse the edit. Score warnings count only issues introduced by a
+proposal. Page them during validation, before committing a score edit.
+A committed score receipt omits the continuation because the comparison
+baseline has changed.
 
 For hosted instrument automation, keep the native parameter ID and
 `receiver:` class selector when editing a captured clip. Changing the label
@@ -202,17 +230,24 @@ and newer work is left in place.
   file path and the undo mark, and returns the base revision.
 - Inside an open batch, mutations do not publish revisions one by one, and
   `expected_revision` accepts the base revision for every call in the batch.
-- `transaction_commit` publishes one revision and squashes the batch into one
-  undo entry.
-- `transaction_rollback` restores the snapshot byte for byte, drops the batch's
-  undo and redo entries, and moves the revision forward so stale guards fail.
+- `transaction_commit` publishes a changed batch as one revision and one undo
+  entry. A clip batch that returns to the starting source can still advance
+  `content_epoch` with the same revision and no new undo entry.
+- `transaction_rollback` restores the starting document and history. Rolling
+  back changes can advance the revision so stale guards fail.
 - A failed mutation changes nothing and keeps the batch open. `dispatch`
   returns the error as the call's result, and the edits before it stay in the
   batch. A batch that a client owns directly is discarded only by an explicit
   `transaction_rollback`; a failed commit leaves the batch open for its owner.
   A panel or headless turn commits its own batch on every ending, including a
   cancel or a stop.
-- While a batch is open, save, undo and redo are refused.
+- Saving, redo and desktop history controls are available after the batch
+  closes. The batch owner can use `undo` to rewind a working edit.
+
+For clients attached to the desktop, closing a transaction publishes the
+document change to the editor. These events use the
+[desktop edit publication contract](components/oc-gui.md#desktop-edit-publications).
+The HTTP and MCP tool responses keep their own schemas.
 
 The full contract, including what an agent may assume about a render that
 finishes after an edit, is in [Agent feedback loop](agent-loop.md).

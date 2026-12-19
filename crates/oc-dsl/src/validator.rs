@@ -18,16 +18,18 @@ use crate::error::{
 use crate::source_map::{EventContainer, ReferenceKind, SourceOwner, SourcePart, SourceSubject};
 use crate::timing::PROJECT_TEMPO_BPM;
 mod diagnostics;
+mod scoped;
 use diagnostics::Emissions;
+pub use scoped::ScoreValidation;
 use std::collections::{HashMap, HashSet};
 
 /// Validate a project, returning every error.
 pub fn validate(project: &Project) -> Result<(), Vec<ValidationError>> {
-    let report = validate_report(project);
-    if report.errors.is_empty() {
+    let errors = validate_inner(project, &mut Emissions::default(), None, None);
+    if errors.is_empty() {
         Ok(())
     } else {
-        Err(report.errors)
+        Err(errors)
     }
 }
 
@@ -46,21 +48,26 @@ pub fn validate_with_warnings(
 /// Validate a project and keep both errors and warnings.
 pub fn validate_report(project: &Project) -> ValidationReport {
     let mut warnings = Vec::new();
-    let errors = validate_inner(project, &mut Emissions::default(), &mut warnings);
+    let errors = validate_inner(
+        project,
+        &mut Emissions::default(),
+        Some(&mut warnings),
+        None,
+    );
     ValidationReport { errors, warnings }
 }
 
 pub(crate) fn validate_diagnostics(project: &Project) -> Vec<ValidationDiagnostic> {
     let mut emissions = Emissions::enabled();
-    let mut warnings = Vec::new();
-    let errors = validate_inner(project, &mut emissions, &mut warnings);
+    let errors = validate_inner(project, &mut emissions, None, None);
     emissions.finish(errors)
 }
 
 fn validate_inner(
     project: &Project,
     emissions: &mut Emissions,
-    warnings: &mut Vec<ValidationWarning>,
+    warnings: Option<&mut Vec<ValidationWarning>>,
+    mut units: Option<&mut scoped::Units<'_>>,
 ) -> Vec<ValidationError> {
     let mut errors = Vec::new();
 
@@ -73,7 +80,17 @@ fn validate_inner(
     }
 
     let mut preset_names = HashSet::new();
-    if let Err(error) = crate::preset::resolve_checked(project) {
+    // Inheritance reads only the preset catalogue. Flat catalogues have no
+    // parent edges to resolve, even when a performance comes or goes.
+    if !units
+        .as_ref()
+        .is_some_and(|units| units.retains_preset_inheritance())
+        && project
+            .presets
+            .iter()
+            .any(|preset| preset.extends.is_some())
+        && let Err(error) = crate::preset::resolve_checked(project)
+    {
         let validation = ValidationError::InvalidValue {
             field: "preset.extends".into(),
             value: error.to_string(),
@@ -263,6 +280,11 @@ fn validate_inner(
         bus_names: &bus_names,
     };
     for (index, track) in project.tracks.iter().enumerate() {
+        if units.as_deref_mut().is_some_and(|units| units.reuse(index)) {
+            continue;
+        }
+        crate::probe::record(crate::probe::Stage::ScoreUnit);
+        let start = errors.len();
         validate_track(
             track,
             SourceOwner::Track(index),
@@ -270,6 +292,9 @@ fn validate_inner(
             &mut errors,
             emissions,
         );
+        if let Some(units) = units.as_deref_mut() {
+            units.validated(index, errors.len() == start);
+        }
     }
 
     let mut audio_clip_names = HashSet::new();
@@ -3001,7 +3026,7 @@ fn validate_automation_lanes<'a>(
         let compact_curve = lane
             .points
             .iter()
-            .any(|point| point.curve == Curve::Exponential || point.curvature.is_some());
+            .any(|point| point.curve.needs_segments() || point.curvature.is_some());
         let effect_target = if typed_address {
             lane.address
                 .as_ref()
@@ -3158,6 +3183,13 @@ fn validate_automation_lanes<'a>(
                 validate_bar_beat(&point.position, &field, Some(properties), errors);
             }
             validate_param_value(&field, &point.value, errors);
+            if matches!(point.curve, Curve::Bezier(_)) && point.value.as_f64().is_none() {
+                errors.push(ValidationError::InvalidAutomationLane {
+                    owner: owner.to_string(),
+                    lane: lane.param.clone(),
+                    reason: "Bézier interpolation requires numeric anchors".into(),
+                });
+            }
             if let Some(curvature) = point.curvature
                 && (point.curve != Curve::Exponential
                     || !oc_device_schema::automation_curves::valid_curvature(curvature))
@@ -3407,7 +3439,22 @@ fn validate_effect_lane(
                         None
                     }
                     None => {
-                        crate::automation::validate_device_param(&effects[index], parameter).err()
+                        let effect = &effects[index];
+                        if !crate::automation::supports_bezier_effect(
+                            &effect.effect_type,
+                            parameter,
+                        ) && lane
+                            .points
+                            .iter()
+                            .any(|point| matches!(point.curve, Curve::Bezier(_)))
+                        {
+                            Some(
+                                "Bézier interpolation requires a continuous effect parameter"
+                                    .into(),
+                            )
+                        } else {
+                            crate::automation::validate_device_param(effect, parameter).err()
+                        }
                     }
                 },
                 Err(reason) => Some(reason),
@@ -3511,10 +3558,10 @@ fn validate_gain_automation(
         last_end = Some(end);
         let mut previous = None;
         for p in &clip.points {
-            if !segments && (p.curve == Curve::Exponential || p.curvature.is_some()) {
+            if !segments && (p.curve.needs_segments() || p.curvature.is_some()) {
                 errors.push(ValidationError::InvalidValue {
                     field: format!("{owner}.gain_automation.points"),
-                    value: "compact exponential gain points require interpolation=Segments".into(),
+                    value: "compact gain points require interpolation=Segments".into(),
                 });
             }
             validate_bar_beat(&p.position, owner, Some(properties), errors);
@@ -4045,35 +4092,39 @@ fn validate_routing_cycles(
     errors: &mut Vec<ValidationError>,
     emissions: &mut Emissions,
 ) {
-    let routes: HashMap<&str, Vec<&str>> = buses
+    // Peel the acyclic part once. A bus feeding two branches that rejoin
+    // must not multiply the cost of checking every downstream path.
+    let names: HashMap<_, _> = buses
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.name.as_str(), i))
+        .collect();
+    let edges: Vec<Vec<_>> = buses
         .iter()
         .map(|bus| {
-            let targets: Vec<&str> = bus
-                .route_entries
+            bus.route_entries
                 .iter()
-                .filter_map(|entry| match &entry.destination {
-                    RouteDestination::Bus(name) => Some(name.as_str()),
+                .filter_map(|route| match &route.destination {
+                    RouteDestination::Bus(name) => names.get(name.as_str()).copied(),
                     _ => None,
                 })
-                .collect();
-            (bus.name.as_str(), targets)
+                .collect()
         })
         .collect();
+    let residual = cyclic_nodes(&edges);
     for (index, bus) in buses.iter().enumerate() {
+        let root = names[bus.name.as_str()];
+        if !residual[root] {
+            continue;
+        }
         let start = errors.len();
-        let mut stack = Vec::new();
-        let mut visiting = HashSet::new();
-        if has_cycle(
-            bus.name.as_str(),
-            bus.name.as_str(),
-            &routes,
-            &mut stack,
-            &mut visiting,
-        ) {
-            stack.push(bus.name.as_str());
-            errors.push(ValidationError::RoutingCycle {
-                cycle: stack.join(" -> "),
-            });
+        if let Some(path) = routing_cycle_at(root, &edges, &residual) {
+            let cycle = path
+                .into_iter()
+                .map(|i| buses[i].name.as_str())
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            errors.push(ValidationError::RoutingCycle { cycle });
         }
         emissions.attribute(
             start,
@@ -4086,30 +4137,27 @@ fn validate_routing_cycles(
     }
 }
 
-fn has_cycle<'a>(
-    start: &'a str,
-    current: &'a str,
-    routes: &HashMap<&'a str, Vec<&'a str>>,
-    stack: &mut Vec<&'a str>,
-    visiting: &mut HashSet<&'a str>,
-) -> bool {
-    if !visiting.insert(current) {
-        return false;
-    }
-    if let Some(next) = routes.get(current) {
-        for route in next {
-            if *route == start {
-                stack.push(current);
-                return true;
-            }
-            if routes.contains_key(route) && has_cycle(start, route, routes, stack, visiting) {
-                stack.push(current);
-                return true;
-            }
+// Unlike a signal-cycle summary, a routing diagnostic belongs to every
+// bus on the cycle. A residual node can also be downstream of a cycle.
+// Search for a return to this specific root in declaration order.
+fn routing_cycle_at(start: usize, edges: &[Vec<usize>], residual: &[bool]) -> Option<Vec<usize>> {
+    let mut seen = vec![false; edges.len()];
+    let mut stack = vec![(start, edges[start].iter())];
+    seen[start] = true;
+    while let Some((_, targets)) = stack.last_mut() {
+        let Some(&next) = targets.next() else {
+            stack.pop();
+            continue;
+        };
+        if next == start {
+            return Some(stack.into_iter().map(|(i, _)| i).chain([start]).collect());
+        }
+        if residual[next] && !seen[next] {
+            seen[next] = true;
+            stack.push((next, edges[next].iter()));
         }
     }
-    visiting.remove(current);
-    false
+    None
 }
 
 fn validate_mix(
@@ -6197,7 +6245,7 @@ fn preset_has_inheriting_instrument(project: &Project, preset: &str) -> bool {
 fn validate_address_targets_and_spans(
     project: &Project,
     errors: &mut Vec<ValidationError>,
-    warnings: &mut Vec<ValidationWarning>,
+    mut warnings: Option<&mut Vec<ValidationWarning>>,
     emissions: &mut Emissions,
 ) {
     let properties = &project.properties;
@@ -6300,7 +6348,9 @@ fn validate_address_targets_and_spans(
                         lane_subject,
                     );
                 }
-                if let Some(preset) = address.preset_name() {
+                if let Some(warnings) = warnings.as_deref_mut()
+                    && let Some(preset) = address.preset_name()
+                {
                     shared_preset_targets
                         .entry(preset.to_string())
                         .or_default()
@@ -6370,13 +6420,30 @@ fn validate_address_targets_and_spans(
                 groups.push(vec![index]);
             }
         }
+        // Compute each bound once. Error-only consumers can discard a
+        // disjoint group in time order. Overlapping groups still produce
+        // every diagnostic in the original declaration order.
+        let bounds: Vec<_> = entries
+            .iter()
+            .map(|entry| lane_bounds(entry.lane))
+            .collect();
         for group in groups {
+            if group.len() < 2 {
+                continue;
+            }
+            if warnings.is_none() {
+                let mut spans: Vec<_> = group.iter().filter_map(|&index| bounds[index]).collect();
+                spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                if spans.iter().all(|(a, b)| a <= b) && spans.windows(2).all(|w| w[0].1 <= w[1].0) {
+                    continue;
+                }
+            }
             for (left_pos, &left_index) in group.iter().enumerate() {
                 for &right_index in &group[left_pos + 1..] {
                     let left = &entries[left_index];
                     let right = &entries[right_index];
                     let (Some((left_start, left_end)), Some((right_start, right_end))) =
-                        (lane_bounds(left.lane), lane_bounds(right.lane))
+                        (bounds[left_index], bounds[right_index])
                     else {
                         continue;
                     };
@@ -6405,7 +6472,9 @@ fn validate_address_targets_and_spans(
                             left.subject,
                         );
                     }
-                    if left.lane.hold || right.lane.hold {
+                    if let Some(warnings) = warnings.as_deref_mut()
+                        && (left.lane.hold || right.lane.hold)
+                    {
                         let (hold, other) = if left.lane.hold && !right.lane.hold {
                             (left, right)
                         } else if right.lane.hold && !left.lane.hold {
@@ -6447,6 +6516,7 @@ fn validate_address_targets_and_spans(
         }
     }
 
+    let Some(warnings) = warnings else { return };
     // Shared-preset target warnings also apply to control-link targets.
     for (index, link) in project.properties.control_links.iter().enumerate() {
         for (target_index, target) in link.targets.iter().enumerate() {
@@ -7219,6 +7289,27 @@ mod tests {
         assert!(
             messages.contains("track 't'.pan: 18 (valid range -1..=1)"),
             "{messages}"
+        );
+    }
+
+    #[test]
+    fn route_walk_excludes_acyclic_fanout_and_reports_only_true_cycle_members() {
+        // A chain of diamonds has exponentially many paths but few edges.
+        let mut edges = vec![Vec::new(); 301];
+        for base in (0..300).step_by(3) {
+            edges[base].extend([base + 1, base + 2]);
+            edges[base + 1].push(base + 3);
+            edges[base + 2].push(base + 3);
+        }
+        assert!(!cyclic_nodes(&edges).into_iter().any(|active| active));
+        edges[5].push(3);
+        edges[300].push(300);
+        let residual = cyclic_nodes(&edges);
+        assert_eq!(routing_cycle_at(3, &edges, &residual), Some(vec![3, 5, 3]));
+        assert_eq!(routing_cycle_at(6, &edges, &residual), None);
+        assert_eq!(
+            routing_cycle_at(300, &edges, &residual),
+            Some(vec![300, 300])
         );
     }
 

@@ -33,7 +33,7 @@ show what each item belongs to.
     project.json                marker: version, canonical path, content SHA-256
     entries.jsonl               one stored entry per line
     index.bin                   fixed-size rows: the live linear history
-    state.json                  cursor and the document at the cursor
+    state.json                  cursor and restorable document state
   recovery/
     <key>/
       <stamp>-<key>.ocp         one whole project document
@@ -149,7 +149,29 @@ removing files it created. See
 | `project.json` | The marker `{version: 1, path, sha256}`: the canonical project path, and the SHA-256 of the file's content as the app last read or wrote it. Every successful write of the project updates it, including an agent publish, the flush at exit and a project created with **New**. |
 | `entries.jsonl` | One stored entry per line, with its compressed forward and inverse patches, author and scope. The optional `cause` is left out for an ordinary edit, and a cause this build does not know loads as an ordinary edit. Display text is not stored. The file only grows: a line replaced by a redo branch stays until the history is rewritten. |
 | `index.bin` | Fixed-size rows for the live linear history, oldest first. Dropping a redo branch truncates it. |
-| `state.json` | The cursor, the id of the entry it rests on, and the document text at the cursor, written in one atomic replace. If a shorter index moved that entry's row, opening the history follows the id. Only an id the index no longer has discards the head, so a half-written file never pairs a cursor with the wrong document. |
+| `state.json` | The cursor, the ID of its applied entry and its restorable state, written in one atomic replace. A score head can hold document text. A clip head can refer to a checkpoint in the journal. If a shorter index moved an entry's row, opening history follows its ID. |
+
+The size the History tab shows is the sum of these four files. The open journal
+keeps their lengths as it writes them, so showing the size never reads the
+folder.
+
+Clip history records forward and inverse changes to the authored document and
+its source. When you edit, the undo stack keeps the changes. When history
+syncs to disk, the journal writer adds periodic checkpoints to the rows it
+writes. A checkpoint contains the complete authored state and source for
+recovery and distant jumps. Reloading a row into the undo stack keeps its
+patch and leaves the checkpoint on disk. The app restores a cursor
+by applying the required changes to the current state or a nearby checkpoint,
+then validates the reconstructed document before publishing it. History also
+reads entries stored as complete clip snapshots.
+
+History verifies a changed track, a shared clip or both rows of a placement
+transfer using cached fingerprints for the rest of the document. The live
+undo window counts the retained changes. Checkpoints stored only on disk
+do not evict recent edits from memory. Reopening a project
+rebuilds this index. The journal also accepts older whole-document patches.
+These fingerprints are internal to History. File conflict checks still use
+the file's SHA-256.
 
 The app looks up a history by path first. If the path has no history, it
 compares the file's content SHA-256 with the marker of every history. A

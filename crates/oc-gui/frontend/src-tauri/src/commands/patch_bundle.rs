@@ -277,7 +277,7 @@ mod tests {
         {
             let mut inner = sender.lock_inner();
             inner.project = project.clone();
-            inner.dsl_source = oc_dsl::serialize(&project);
+            inner.dsl_source = oc_dsl::serialize(&project).into();
             inner.file_path = Some(source.path().join("sender.ocp"));
         }
         let shared = export_bundle_for_agent(&sender, "Shared", 0).unwrap();
@@ -307,7 +307,7 @@ mod tests {
         {
             let mut inner = receiver.lock_inner();
             inner.project = old.clone();
-            inner.dsl_source = oc_dsl::serialize(&old);
+            inner.dsl_source = oc_dsl::serialize(&old).into();
             inner.file_path = Some(exchange.path().join("receiver.ocp"));
         }
         import_bundle_for_agent(

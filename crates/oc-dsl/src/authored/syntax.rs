@@ -10,6 +10,7 @@ pub struct Document<'a> {
     pub warnings: Vec<crate::ParseWarning>,
     pub source: SourceTree<'a>,
     /// Indexed by parser-assigned identity, independent of declaration order.
+    /// Vacant locations in an owned edit session have an empty span.
     pub lines: Vec<ByteSpan>,
 }
 

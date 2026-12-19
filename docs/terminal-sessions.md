@@ -226,6 +226,11 @@ call `project_get` explicitly. If the full inspection exceeds the result
 limit, use `project_search` to find a target and `project_extract` to read
 its declaration.
 
+When the edit result includes `next_warning_offset`, request more diagnostics
+with `project_validate` on that replacement. Pass the offset as
+`warning_offset`. This read never repeats the edit. See
+[warning pages](agent-surface.md) for the bounds.
+
 For placement edits pass the current `expected_content_epoch` and IDs from `project_get`.
 For one undo boundary use `batch --id ID` with up to 16 edit objects in a
 JSON array, each shaped like `{"tool":"project_set_name","args":{"name":"Sketch","expected_revision":1}}`.
@@ -330,7 +335,7 @@ that process.
 | Surface | Authority |
 |---|---|
 | Desktop panel | Offers workspace and tool set selections. Can ask for approval or review an edit. |
-| Attached terminal | Requires desktop opt-in, an exact open binding, and a ready editor for changes. The desktop receives one snapshot per changed commit. |
+| Attached terminal | Requires desktop opt-in, an exact open binding, and a ready editor for changes. The desktop receives one edit publication per changed commit or content epoch refresh. |
 | Standalone terminal | Pins one project until shutdown. Writes successful edits through the project save path when launched with edit access. |
 | Direct HTTP and MCP | Use the [agent surface](agent-surface.md) on an ordinary host. Their broader authority is unavailable on a terminal-only launch. |
 
@@ -364,6 +369,8 @@ preserve the original host and revision and require current access.
   reply. `session cancel ID` requests cancellation before finalization.
   Check progress for the outcome. `too_late` leaves the result in place.
 - On `busy`, wait for the other request, gesture, preview or transaction.
+  The standalone host can wait briefly for background maintenance before
+  dispatch.
   On `pending_draft`, check the desktop editor. On `stale`, read the project
   again and plan a fresh edit. On `binding` or `wrong_host`, verify the open
   project and conversation again. There is no automatic fallback.

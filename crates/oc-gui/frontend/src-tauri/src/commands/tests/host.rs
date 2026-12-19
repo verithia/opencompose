@@ -736,10 +736,10 @@ fn move_phrase_between_tracks_keeps_duration_and_events() {
             start: ast::BarBeat::new(1, 1, 0),
             end: ast::BarBeat::new(3, 1, 0),
         }),
-        events: vec![],
+        events: Default::default(),
         pedals: vec![],
         hairpins: Vec::new(),
-        controllers: Vec::new(),
+        controllers: Default::default(),
         channel: None,
     });
     project.tracks.push(from);
@@ -777,10 +777,10 @@ fn move_phrase_between_tracks_rejects_an_unknown_track() {
             start: ast::BarBeat::new(1, 1, 0),
             end: ast::BarBeat::new(3, 1, 0),
         }),
-        events: vec![],
+        events: Default::default(),
         pedals: vec![],
         hairpins: Vec::new(),
-        controllers: Vec::new(),
+        controllers: Default::default(),
         channel: None,
     });
     project.tracks.push(track);

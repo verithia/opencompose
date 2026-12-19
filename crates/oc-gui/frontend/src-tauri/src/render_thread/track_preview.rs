@@ -1,4 +1,4 @@
-use super::{Path, PathBuf, Project, RenderState};
+use super::{Cow, Path, PathBuf, Project, RenderState};
 use oc_dsl::ast::RouteKind;
 use std::sync::Arc;
 
@@ -32,12 +32,12 @@ impl RenderState {
 
     pub(super) fn load_track_preview(
         &mut self,
-        project: &Project,
+        project: Cow<'_, Project>,
         soundfont_path: PathBuf,
         root: Option<PathBuf>,
         start_frame: u64,
     ) -> Result<(), String> {
-        let prepared = self.preview_source_timing(project, &soundfont_path, root.as_deref());
+        let prepared = self.preview_source_timing(&project, &soundfont_path, root.as_deref());
         if let Some(timing) = &prepared
             && self.can_use_prepared_mix(timing.track_mask().iter().copied())
         {
@@ -45,7 +45,7 @@ impl RenderState {
             return Ok(());
         }
         let timing = prepared.unwrap_or_else(|| PreviewTiming {
-            keep: source_selection_for(project),
+            keep: source_selection_for(&project),
             source_latencies: vec![0; project.tracks.len()],
         });
         let previous_root = std::mem::replace(&mut self.root, root);
@@ -56,21 +56,15 @@ impl RenderState {
         result
     }
 
-    pub(super) fn try_restore_prepared_arrangement(
-        &mut self,
+    pub(super) fn can_restore_prepared_arrangement(
+        &self,
         project: &Project,
         soundfont_path: &Path,
         root: Option<&Path>,
-        cursor: u64,
     ) -> bool {
-        if self.preview_timing.is_none()
-            || !self.can_use_prepared_mix(source_selection_for(project).iter().copied())
-            || !self.matches_prepared_mix(project, soundfont_path, root)
-        {
-            return false;
-        }
-        self.install_prepared_mix(project, None, cursor);
-        true
+        self.preview_timing.is_some()
+            && self.can_use_prepared_mix(source_selection_for(project).iter().copied())
+            && self.matches_prepared_mix(project, soundfont_path, root)
     }
 
     fn can_use_prepared_mix(&self, required: impl Iterator<Item = bool>) -> bool {
@@ -88,19 +82,19 @@ impl RenderState {
                 .all(|(index, needed)| !needed || self.source_tracks.contains(&index))
     }
 
-    fn install_prepared_mix(
+    pub(super) fn install_prepared_mix(
         &mut self,
-        project: &Project,
+        project: Cow<'_, Project>,
         timing: Option<PreviewTiming>,
         cursor: u64,
     ) {
         if let Some(graph) = &mut self.graph {
-            graph.apply_mixer_state_at_origin(project);
+            graph.apply_mixer_state_at_origin(&project);
         }
         self.clip_lanes
             .set_track_mask(timing.as_ref().map(PreviewTiming::track_mask), cursor);
         self.preview_timing = timing;
-        self.project = Some(project.clone());
+        self.project = Some(project.into_owned());
         self.source_epoch = self.source_epoch.wrapping_add(1);
         self.play_end_frame = None;
         self.seek_target = None;
@@ -270,7 +264,7 @@ mod tests {
         let builds = active.instrument_instantiations.load(Ordering::Relaxed);
 
         active
-            .load_track_preview(&solo, PathBuf::new(), None, 0)
+            .load_track_preview(Cow::Borrowed(&solo), PathBuf::new(), None, 0)
             .unwrap();
         assert_eq!(
             active.instrument_instantiations.load(Ordering::Relaxed),
@@ -281,7 +275,7 @@ mod tests {
         assert!(!active.preview_keeps_lane(2));
         // Cancelling before rendering can reopen the same fully prepared mix.
         active
-            .load_project_from(&project, PathBuf::new(), None, 0)
+            .load_project_from(Cow::Borrowed(&project), PathBuf::new(), None, 0)
             .unwrap();
         assert_eq!(
             active.instrument_instantiations.load(Ordering::Relaxed),
@@ -296,16 +290,16 @@ mod tests {
             .load_project(&solo, PathBuf::new())
             .unwrap();
         active
-            .load_track_preview(&solo, PathBuf::new(), None, 0)
+            .load_track_preview(Cow::Borrowed(&solo), PathBuf::new(), None, 0)
             .unwrap();
         let pcm = active.render_chunk(512);
         assert_eq!(pcm, expected_preview.render_chunk(512));
         assert!(pcm.iter().any(|sample| sample.abs() > 1e-5));
         assert_eq!(active.track_event_cursors[2], 0);
         active.seek_to(0).unwrap();
-        assert!(!active.try_restore_prepared_arrangement(&project, Path::new(""), None, 0));
+        assert!(!active.can_restore_prepared_arrangement(&project, Path::new(""), None));
         active
-            .load_project_from(&project, PathBuf::new(), None, 0)
+            .load_project_from(Cow::Borrowed(&project), PathBuf::new(), None, 0)
             .unwrap();
         assert_eq!(active.render_chunk(512), full.render_chunk(512));
         assert!(active.track_event_cursors[2] > 0);
@@ -318,7 +312,7 @@ mod tests {
         active.load_project(&project, PathBuf::new()).unwrap();
         let solo = solo_preview_project(&project, 0).unwrap();
         active
-            .load_track_preview(&solo, PathBuf::new(), None, 0)
+            .load_track_preview(Cow::Borrowed(&solo), PathBuf::new(), None, 0)
             .unwrap();
         assert!(!active.render_chunk(512).is_empty());
         active.seek_to(0).unwrap();
@@ -326,7 +320,7 @@ mod tests {
         let builds = active.instrument_instantiations.load(Ordering::Relaxed);
 
         active
-            .load_project_from(&project, PathBuf::new(), None, 0)
+            .load_project_from(Cow::Borrowed(&project), PathBuf::new(), None, 0)
             .unwrap();
         assert_eq!(
             active.instrument_instantiations.load(Ordering::Relaxed) - builds,
@@ -361,13 +355,18 @@ mod tests {
             .unwrap();
         let mut active = RenderState::new(8_000);
         active
-            .load_project_from(&project, PathBuf::new(), directory.clone(), 0)
+            .load_project_from(
+                Cow::Borrowed(&project),
+                PathBuf::new(),
+                directory.clone(),
+                0,
+            )
             .unwrap();
         let project =
             oc_engine::block_source::prepare_project(&project, Some(root.path())).unwrap();
         let solo = solo_preview_project(&project, 0).unwrap();
         active
-            .load_track_preview(&solo, PathBuf::new(), directory, 0)
+            .load_track_preview(Cow::Borrowed(&solo), PathBuf::new(), directory, 0)
             .unwrap();
         assert!(!active.render_chunk(512).is_empty());
         let ports = active.renderers[2].output_ports();
@@ -436,7 +435,7 @@ mod tests {
         reference.load_project(&solo, PathBuf::new()).unwrap();
         let before = active.instrument_instantiations.load(Ordering::Relaxed);
         active
-            .load_track_preview(&solo, PathBuf::new(), None, 0)
+            .load_track_preview(Cow::Borrowed(&solo), PathBuf::new(), None, 0)
             .unwrap();
         assert_eq!(active.source_tracks, [0, 1]);
         assert_eq!(
@@ -474,7 +473,7 @@ mod tests {
         let mut edited = solo;
         edited.presets[1].effects.clear();
         active
-            .load_track_preview(&edited, PathBuf::new(), None, 0)
+            .load_track_preview(Cow::Borrowed(&edited), PathBuf::new(), None, 0)
             .unwrap();
         assert_eq!(active.source_tracks, [0, 1, 2]);
         assert_eq!(active.graph.as_ref().unwrap().source_latencies()[2], 0);
@@ -487,7 +486,7 @@ mod tests {
         let solo = solo_preview_project(&project, 0).unwrap();
         let mut preview = RenderState::new(8_000);
         preview
-            .load_track_preview(&solo, PathBuf::new(), None, 0)
+            .load_track_preview(Cow::Borrowed(&solo), PathBuf::new(), None, 0)
             .unwrap();
         assert_eq!(preview.source_tracks, [0, 1]);
 
@@ -495,7 +494,7 @@ mod tests {
         no_key.buses[1].input_routes.clear();
         let mut reference = RenderState::new(8_000);
         reference
-            .load_track_preview(&no_key, PathBuf::new(), None, 0)
+            .load_track_preview(Cow::Borrowed(&no_key), PathBuf::new(), None, 0)
             .unwrap();
         assert_eq!(reference.source_tracks, [0]);
         let keyed = preview.render_chunk(4096);

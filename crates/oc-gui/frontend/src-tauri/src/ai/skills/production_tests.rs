@@ -171,7 +171,7 @@ fn the_routing_example_keeps_the_kick_out_of_the_bass_sum() {
     use oc_dsl::{address::RouteEntry, authored::lowering::instance_key};
 
     let exercise = super::tests::authored_example(&read("route-groups-and-returns").unwrap().body);
-    let score = &exercise.score;
+    let score = exercise.prepared_score();
     let bus = |name: &str| score.buses.iter().find(|b| b.name == name).unwrap();
     let mix = |name: &str| {
         let prefix = format!("{}@", instance_key("groove", name));

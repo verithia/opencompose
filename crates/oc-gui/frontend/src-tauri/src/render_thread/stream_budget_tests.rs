@@ -136,7 +136,12 @@ fn review_stream_chunk_budget() {
     state.block_workers = spawn_block_workers();
     let prepare_started = Instant::now();
     state
-        .load_project_from(&project, soundfont, path.parent().map(Path::to_path_buf), 0)
+        .load_project_from(
+            Cow::Borrowed(&project),
+            soundfont,
+            path.parent().map(Path::to_path_buf),
+            0,
+        )
         .unwrap();
     state.prepare_streaming().unwrap();
     let prepare = prepare_started.elapsed();

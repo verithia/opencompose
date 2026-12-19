@@ -44,7 +44,7 @@ fn state_with_preset_chain() -> AppStateInner {
     let mut inner = test_state();
     inner.project = oc_dsl::parse(PRESET_CHAIN).unwrap();
     oc_dsl::validate(&inner.project).unwrap();
-    inner.dsl_source = oc_dsl::serialize(&inner.project);
+    inner.dsl_source = oc_dsl::serialize(&inner.project).into();
     inner
 }
 
@@ -195,7 +195,7 @@ fn a_preset_mutation_invalidates_the_rendered_audio() {
     // The renderer refuses an external effect it cannot load, so drop the
     // plugin before asking for a clean render.
     inner.project.presets[0].effects.pop();
-    inner.dsl_source = oc_dsl::serialize(&inner.project);
+    inner.dsl_source = oc_dsl::serialize(&inner.project).into();
     inner.audio.render_cache = Some(render_cache(&inner.project));
 
     add_effect_inner(&mut inner, "preset:lead", "delay").unwrap();

@@ -2,6 +2,7 @@
  * Context-usage estimate for models with no tokenizer: a heuristic floor, a
  * provider anchor, and a calibration ratio learned from reported usage.
  */
+import { sourceCounter, tokenUnits } from "../utils/tokenEstimate";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   contextUsed,
@@ -74,4 +75,28 @@ describe("the context meter", () => {
     expect(contextMeter.ratio()).toBeGreaterThanOrEqual(0.6);
     expect(contextMeter.ratio()).toBeLessThanOrEqual(1.8);
   });
+});
+
+it("charges only replaced Unicode spans and never admits an abandoned source count", () => {
+  const seen: string[] = [];
+  const counter = sourceCounter(text => {
+    seen.push(text);
+    return tokenUnits(text);
+  });
+  const gap = "notes".repeat(5000);
+  const before = "A🎵" + gap + "琴";
+  const after = "A曲" + gap + "ab";
+  const discarded = {}, accepted = {};
+  counter.prepare(discarded, before, [[0, before.length, ""]]);
+  expect(seen).toEqual([]);
+  expect(counter.read(before)).toBe(tokenUnits(before));
+  seen.length = 0;
+  counter.prepare(discarded, before, [[0, 1, "ZZZ"]]);
+  counter.prepare(accepted, before, [[1, 2, "曲"], [gap.length, 1, "ab"]]);
+  expect(counter.read(before)).toBe(tokenUnits(before));
+  counter.install(accepted, after);
+  expect(counter.read(after)).toBe(tokenUnits(after));
+  expect(seen).toEqual(["ZZZ", "A", "曲", "🎵", "ab", "琴"]);
+  counter.install({}, "new project");
+  expect(counter.read("new project")).toBe(tokenUnits("new project"));
 });

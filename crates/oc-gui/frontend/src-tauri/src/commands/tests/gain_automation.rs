@@ -78,14 +78,14 @@ fn gain_envelope_stale_revision_and_invalid_replacement_are_atomic() {
 #[test]
 fn gain_envelope_preview_refusal_leaves_shown_document_revision_dirty_and_undo_unchanged() {
     let mut inner = state();
-    inner.dsl_source = oc_dsl::serialize(&inner.project);
+    inner.dsl_source = oc_dsl::serialize(&inner.project).into();
     let edit = request(&inner, "bus:b");
     let before_dsl = inner.dsl_source.clone();
     crate::commands::preview::begin_inner(
         &mut inner,
         "@bus b\n  gain_automation: linear ppq=4 [1:1 - 2:1] {1:1=0.75,2:1=0.5}\n".into(),
         "bus:b".into(),
-        before_dsl,
+        before_dsl.into_inner(),
     )
     .unwrap();
     let shown = inner.project.clone();

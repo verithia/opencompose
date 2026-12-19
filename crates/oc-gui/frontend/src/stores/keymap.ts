@@ -113,6 +113,15 @@ export function commandBindingLabel(commandId: string): string | null {
   return binding ? formatBinding(binding) : null;
 }
 
+/** `aria-keyshortcuts` for a command; the mod token answers to Meta or Control. */
+export function commandAriaKeyShortcuts(commandId: string): string | undefined {
+  const binding = effectiveBinding(commandId);
+  if (!binding) return undefined;
+  // The storage form already uses the ARIA key names.
+  const text = bindingToString(binding);
+  return binding.mod ? ["Meta", "Control"].map(mod => text.replace(/^Mod/, mod)).join(" ") : text;
+}
+
 /** Whether a binding is fixed by the app and cannot be assigned to a command. */
 export function isReservedBinding(binding: Binding): boolean {
   if (RESERVED_KEYS.has(binding.key)) return true;
@@ -242,7 +251,7 @@ export function keyContext(): KeyContext {
   const bottom = panelStore.bottomMode();
   return {
     inInput,
-    inEditable: inInput || active?.isContentEditable === true,
+    inEditable: inInput || isTextEditingTarget(active),
     pianoRollActive: bottom === "pianoroll" || bottom === "detail",
     pianoRollGridFocused: active?.hasAttribute("data-pianoroll-grid") ?? false,
   };

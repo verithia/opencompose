@@ -38,7 +38,7 @@ Use a `mapping(...)` on an envelope to convert a raw control signal into the uni
 2. With `input_quantization_steps=N`, the mapping uses `z = floor(x * N) / N`. Otherwise `z = x`. N must be an integer from 1 through 1,000,000.
 3. A linear mapping returns `offset + scale * z`. An exponential mapping with curvature k replaces z in that expression with `expm1(k * z) / expm1(k)`. Zero curvature gives the linear response. Scale defaults to 1 and offset to 0.
 
-For example, `mapping(linear, scale=19980, offset=20, input_quantization_steps=8)` converts a 0–1 input to 20–20,000 Hz in eight equal intervals. The entire output must fit the parameter's range. Use a built-in continuous parameter or the slot wet fraction on a bus, master or main instrument output. Mapped envelopes reject unit-bearing points, Bézier handles, discrete parameters, faders, hosted parameter IDs and auxiliary outputs. LFO and recorded lanes do not accept this mapping.
+For example, `mapping(linear, scale=19980, offset=20, input_quantization_steps=8)` converts a 0–1 input to 20–20,000 Hz in eight equal intervals. The entire output must fit the parameter's range. Use a built-in continuous parameter or the slot wet fraction on a bus, master or main instrument output. Mapped envelopes reject unit-bearing points, discrete parameters, faders, hosted parameter IDs and auxiliary outputs. LFO and recorded lanes do not accept this mapping.
 
 ## Point timing and ownership
 
@@ -386,8 +386,11 @@ For a segment from `a` to `b`, compute normalized progress `u` and interpolate `
 | `half_sine` | `(1 − cos(πu)) / 2` | Flat ends |
 | `smooth` | Smoothstep with `tension` | Rounded approach |
 | `exponential` | `E(k,u)` above | Early or late transition |
+| `bezier(x1, y1, x2, y2)` | Cubic easing with two control points | Custom transition |
 
-The default `mode: envelope` describes a single curve. A `recorded` clip represents captured values. A repeating `lfo` uses `amount:` for depth. For playback, use an insert parameter that supports the curve. A fader cannot play a repeating oscillator or a smoothed envelope. Bézier points are stored but cannot be prepared for playback.
+The default `mode: envelope` describes a single curve. A `recorded` clip represents captured values. A repeating `lfo` uses `amount:` for depth. For playback, use a continuous parameter that supports the curve. A fader cannot play a repeating oscillator or a smoothed envelope. Write `curve=bezier(0.25, 0, 0.75, 0)` on a point to shape the segment leaving it. Each coordinate must be between 0 and 1, inclusive. In a mapped envelope, interpolation precedes the mapping. On a fader, the curve interpolates the converted linear gain.
+
+In the clip editor, select the anchor at the start of a segment and choose **Bézier** from **Curve**. Drag either handle or enter its exact time and value coordinates, then select **Apply**. The coordinates are relative to the segment, with its start at `(0, 0)` and its end at `(1, 1)`. When you drag a handle on an existing curve with no other changes in progress, the editor applies the shape on release. Press **Escape** during a drag to discard the preview.
 
 ```ocp
 @bus sound

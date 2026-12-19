@@ -7,9 +7,9 @@ use contributions::{PassId, Performance, Source};
 pub(super) fn samples<'a>(
     plan: &mut Schedule<'a>,
     output: &mut score::Project,
+    clock: &Clock,
     mut contributions: Option<&mut ContributionMap>,
 ) -> Result<BTreeMap<String, &'a OutputMix>> {
-    let clock = Clock::new(&output.properties)?;
     let mut tracks = BTreeMap::<ClipId, usize>::new();
     let mut mixes = BTreeMap::new();
     let mut order = 0;

@@ -13,6 +13,28 @@ fn q(i: i128) -> Rational {
 }
 
 #[test]
+fn editor_preparation_keeps_the_checked_watermark_across_playback_gaps() {
+    let mut doc = fixture("C4 q", "[0 - 1]");
+    doc.tracks[0].make_mut().id = TrackId(900);
+    assert_eq!(doc.prepare_playback().unwrap(), doc.lower().unwrap());
+    assert_eq!(doc.identity_high_water, 900);
+    doc.tracks[0].make_mut().id = TrackId(800);
+    doc.prepare_playback().unwrap();
+    assert_eq!(doc.identity_high_water, 900);
+    doc.tracks[0].make_mut().id = TrackId(doc.tracks[0].placements[0].id.0);
+    assert!(matches!(
+        doc.prepare_playback(),
+        Err(LowerError::InvalidProject)
+    ));
+    assert_eq!(doc.identity_high_water, 900);
+
+    let mut blocked = fixture("C4 q", "[0 - 1], loop: 1000000q");
+    blocked.tracks[0].make_mut().id = TrackId(901);
+    assert!(matches!(blocked.prepare_playback(), Err(LowerError::Limit)));
+    assert_eq!(blocked.identity_high_water, 901);
+}
+
+#[test]
 fn windows_intersect_crossing_notes_and_shorten_only_the_final_pass() {
     let doc = fixture(
         "@0 D4 q\n    @2 C4 w\n    @8 G4 h",
@@ -164,7 +186,7 @@ fn omitted_pedal_history_cannot_turn_into_a_plain_note() {
                 })
             ));
         }
-        doc.tracks[0].muted = true;
+        doc.tracks[0].make_mut().muted = true;
         assert!(doc.lower().unwrap().tracks.is_empty());
         doc.tracks.clear();
         assert!(doc.lower().unwrap().tracks.is_empty());
@@ -708,12 +730,19 @@ fn repeated_passes_stay_on_one_performance() {
 
 #[test]
 fn separate_controlled_placements_keep_independent_sustain_streams() {
-    let doc = fixture("@0 cc64 127\n    @0 C4 q", "[0 - 2]\n  clip: a [3 - 5]");
-    let score = doc.lower().unwrap();
-    assert_eq!(score.tracks.len(), 2);
-    for track in &score.tracks {
-        assert_eq!(track.phrases[0].controllers.len(), 2);
-    }
+    let doc = fixture(
+        "@0 cc64 127\n    @1 C4 q",
+        "[3 - 5], offset: 1q, loop: 5q\n  clip: a [0 - 2], offset: 1q",
+    );
+    let mut streams = sustain_streams(&doc);
+    streams.sort_by(|a, b| a[0].0.total_cmp(&b[0].0));
+    assert_eq!(
+        streams,
+        [
+            vec![(0.0, 1, 127), (2.0, 1, 0)],
+            vec![(3.0, 1, 127), (8.0, 1, 0)]
+        ]
+    );
     // The refusal remains for a receiver whose controller behavior is not
     // representable, not because another placement uses the same clip.
     let hosted = parse("@preset p | source: clap, plugin: \"instrument\"\n@clip a\n  - x | preset: p\n    @0 cc64 127\n    @0 C4 q\n@track t\n  clip: a [0 - 1]\n  clip: a [3 - 4]").unwrap();

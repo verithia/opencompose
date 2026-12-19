@@ -7,6 +7,7 @@
  */
 import { createMemo, createSignal } from "solid-js";
 import * as api from "./networkApi";
+import { createStoreScope } from "./storeScope";
 import type {
   NetworkDiagnosis,
   NetworkSettings,
@@ -41,30 +42,31 @@ const [diagnosis, setDiagnosis] = createSignal<NetworkDiagnosis | null>(null);
 const [diagnosing, setDiagnosing] = createSignal(false);
 const [diagnoseError, setDiagnoseError] = createSignal<string | null>(null);
 
-/**
- * The route to offer, or `null` when the saved route already works.
- *
- * A working local proxy comes first: where a proxy runs, the other hosts the
- * app reaches (plugin downloads, sample markets, AI providers) usually need it
- * too, while the index alone may answer directly. A direct connection is the
- * fallback.
- */
-const offer = createMemo<RouteOffer | null>(() => {
-  const current = diagnosis();
-  if (!current || current.current.ok) return null;
-  const working = current.routes.filter((route) => route.ok);
-  const proxy = working
-    .filter((route) => route.kind === "proxy" && route.url)
-    .sort((left, right) => left.ms - right.ms)[0];
-  if (proxy?.url) return { kind: "proxy", url: proxy.url, ms: proxy.ms };
-  const direct = working.find((route) => route.kind === "direct");
-  return direct ? { kind: "direct", url: null, ms: direct.ms } : null;
-});
-
-/** Proxies that answered CONNECT but could not reach the index. */
-const failingProxies = createMemo(() =>
-  (diagnosis()?.routes ?? []).filter((route) => route.kind === "proxy" && !route.ok),
-);
+const { offer, failingProxies } = createStoreScope(import.meta.hot)(() => ({
+  /**
+   * The route to offer, or `null` when the saved route already works.
+   *
+   * A working local proxy comes first: where a proxy runs, the other hosts the
+   * app reaches (plugin downloads, sample markets, AI providers) usually need it
+   * too, while the index alone may answer directly. A direct connection is the
+   * fallback.
+   */
+  offer: createMemo<RouteOffer | null>(() => {
+    const current = diagnosis();
+    if (!current || current.current.ok) return null;
+    const working = current.routes.filter((route) => route.ok);
+    const proxy = working
+      .filter((route) => route.kind === "proxy" && route.url)
+      .sort((left, right) => left.ms - right.ms)[0];
+    if (proxy?.url) return { kind: "proxy", url: proxy.url, ms: proxy.ms };
+    const direct = working.find((route) => route.kind === "direct");
+    return direct ? { kind: "direct", url: null, ms: direct.ms } : null;
+  }),
+  /** Proxies that answered CONNECT but could not reach the index. */
+  failingProxies: createMemo(() =>
+    (diagnosis()?.routes ?? []).filter((route) => route.kind === "proxy" && !route.ok),
+  ),
+}));
 
 async function load(): Promise<void> {
   try {

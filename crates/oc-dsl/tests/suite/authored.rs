@@ -542,9 +542,13 @@ fn rename_by_identity_updates_references_and_rejects_atomically() {
     C4
 @clip fader | automation: clip(motif).i.mix.vol
   @1 -2dB
+@clip senders
+  - s | preset: p, routes: [clip(motif).i.out(main).fx1.sidechain1: {scope: placement(first)}]
+    G4 q
+  - s.out2 | routes: [clip(motif).i.out(main).fx1.sidechain1: {scope: placement(first)}]
 @track t
   clip: motif [1:1 - 2:1], name: first
-  @clip inline [2:1 - 3:1], name: second | sample: "t.wav"
+  @clip inline [2:1 - 3:1], name: second | sample: "t.wav", routes: [clip(motif).i.out(main).fx1.sidechain1: {scope: placement(first)}]
     tune: | reference: motif
 @group g | members: [first, second]
 @bus b | routes: [clip(motif).i.out(main).fx1.sidechain1: {scope: placement(first)}]
@@ -574,13 +578,59 @@ fn rename_by_identity_updates_references_and_rejects_atomically() {
     assert_eq!(p.placement_groups[0].members[0], id);
     let text = serialize(&p);
     assert!(!text.contains("motif"));
-    assert!(text.contains("placement(\"first, 🌃\")"));
+    assert_eq!(text.matches("placement(\"first, 🌃\")").count(), 4);
     let (fresh, _) = cycle(&text);
     assert_eq!(fresh.placement_groups, p.placement_groups);
     assert_eq!(fresh.controls, p.controls);
     assert_eq!(fresh.tracks, p.tracks);
     let json = serde_json::to_string(&p).unwrap();
     assert_eq!(serde_json::from_str::<Project>(&json).unwrap(), p);
+}
+
+#[test]
+fn placement_rename_only_copies_its_row_and_bound_route_owners() {
+    let (mut project, _) = cycle(
+        r#"@clip line | length: 1q
+@track target
+  clip: line [0 - 1], name: first
+  @clip same_row [1 - 2] | sample: "one.wav"
+@track untouched
+  clip: line [0 - 1], name: second
+  @clip other_row [1 - 2] | sample: "two.wav"
+@bus bound | routes: [receiver.fx1.sidechain1: {scope: placement(first)}]
+@bus reserved | routes: [receiver.fx1.sidechain1: {scope: placement(unresolved)}]
+@bus untouched | routes: [receiver.fx1.sidechain1: {scope: placement(second)}]
+"#,
+    );
+    let before = project.clone();
+    let id = project.tracks[0].placements[0].id;
+    assert_eq!(
+        project.rename_placement(id, "unresolved"),
+        Err(RenameError::Duplicate)
+    );
+    assert_eq!(project, before);
+    assert!(Shared::ptr_eq(&project.tracks[0], &before.tracks[0]));
+    assert!(Shared::ptr_eq(&project.buses[0], &before.buses[0]));
+    assert!(Shared::ptr_eq(&project.buses[1], &before.buses[1]));
+    project.rename_placement(id, "first").unwrap();
+    assert_eq!(project, before);
+    project.rename_placement(id, "selected 🌃").unwrap();
+    assert!(!Shared::ptr_eq(&project.tracks[0], &before.tracks[0]));
+    assert!(Shared::ptr_eq(&project.tracks[1], &before.tracks[1]));
+    assert!(Shared::ptr_eq(&project.clips[0], &before.clips[0]));
+    assert!(!Shared::ptr_eq(&project.buses[0], &before.buses[0]));
+    assert!(Shared::ptr_eq(&project.buses[1], &before.buses[1]));
+    assert!(Shared::ptr_eq(&project.buses[2], &before.buses[2]));
+    let inline = |project: &Project| match &project.tracks[0].placements[1].content {
+        PlacedContent::Inline(clip) => clip.clone(),
+        _ => panic!("expected the inline clip"),
+    };
+    assert!(Shared::ptr_eq(&inline(&project), &inline(&before)));
+    let text = serialize(&project);
+    assert!(text.contains("scope: placement(\"selected 🌃\")"));
+    assert!(text.contains("scope: placement(second)"));
+    assert!(text.contains("scope: placement(unresolved)"));
+    cycle(&text);
 }
 
 #[test]
@@ -659,4 +709,74 @@ fn rename_cannot_capture_an_unresolved_shared_reference() {
         panic!()
     };
     assert_eq!(unresolved.id, None);
+}
+
+#[test]
+fn clip_rename_only_copies_owners_that_change_and_matches_cold_lowering() {
+    let (mut project, _) = cycle(
+        r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip motif
+  - i | preset: p
+    C4 q
+@clip untouched
+  - i | preset: p
+    E4 q
+@track first
+  clip: motif [0 - 1]
+  @clip in_row [1 - 2]
+    - i | preset: p
+      F4 q
+@track second
+  clip: untouched [0 - 1]
+  @clip elsewhere [1 - 2]
+    - i | preset: p
+      G4 q
+@bus reverb
+"#,
+    );
+    let before = project.clone();
+    let id = project.clips[0].id;
+    project.rename_clip(id, "refrain 🎹").unwrap();
+    assert!(!Shared::ptr_eq(&project.clips[0], &before.clips[0]));
+    assert!(Shared::ptr_eq(&project.clips[1], &before.clips[1]));
+    assert!(!Shared::ptr_eq(&project.tracks[0], &before.tracks[0]));
+    assert!(Shared::ptr_eq(&project.tracks[1], &before.tracks[1]));
+    assert!(Shared::ptr_eq(&project.buses[0], &before.buses[0]));
+    let inline = |project: &Project| match &project.tracks[0].placements[1].content {
+        PlacedContent::Inline(clip) => clip.clone(),
+        _ => panic!("expected the inline clip"),
+    };
+    assert!(Shared::ptr_eq(&inline(&project), &inline(&before)));
+    assert_eq!(project.clips[0].id, id);
+    let text = serialize(&project);
+    assert!(text.contains("clip: \"refrain 🎹\""));
+    let (cold, _) = cycle(&text);
+    assert_eq!(project.lower().unwrap(), cold.lower().unwrap());
+}
+
+#[test]
+fn refused_clip_rename_keeps_shared_owners_even_after_reference_discovery() {
+    let (mut project, _) = cycle(
+        r#"@clip motif | length: 1q
+@clip sample | sample: "voice.wav"
+  tune: | reference: unresolved
+@track t
+  clip: motif [0 - 1]
+@bus b
+"#,
+    );
+    let before = project.clone();
+    assert_eq!(
+        project.rename_clip(project.clips[0].id, "unresolved"),
+        Err(RenameError::Duplicate)
+    );
+    assert_eq!(project, before);
+    assert!(
+        project
+            .clips
+            .iter()
+            .zip(&before.clips)
+            .all(|(a, b)| Shared::ptr_eq(a, b))
+    );
+    assert!(Shared::ptr_eq(&project.buses[0], &before.buses[0]));
 }

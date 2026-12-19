@@ -192,10 +192,12 @@ impl AppStateInner {
             return Err("Automation target changed before the prepared point was published".into());
         }
         self.undo.commit_staged_push(staged)?;
-        self.project = candidate;
-        self.dsl_source = oc_dsl::serialize(&self.project);
+        let old = std::mem::replace(&mut self.project, candidate);
+        let source = oc_dsl::serialize(&self.project);
+        let staged = crate::commands::shared::replace_score_edit_source(self, &old, source);
         self.dirty = true;
         self.bump_revision();
+        crate::commands::shared::finish_score_edit_reply(self, staged);
         Ok(())
     }
 }
@@ -440,7 +442,7 @@ mod tests {
                 "restore" => stack.restore(mark),
                 "squash" => stack.squash_since(
                     mark,
-                    original,
+                    std::borrow::Cow::Owned(original),
                     &project,
                     UndoEdit::new("batch", UndoScope::Project),
                 ),

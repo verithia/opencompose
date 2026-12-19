@@ -1,24 +1,43 @@
 //! A clip workspace owns its source and identities. Only a checked, disposable
-//! playback projection reaches the engine. History stores the typed document
-//! alongside the exact source because parsing fresh text assigns fresh IDs.
-use super::{AppStateInner, UndoEdit, UndoEntry, UndoStack, fresh_entry_id};
+//! playback projection reaches the engine. History pairs authored changes
+//! with exact source changes so reopening keeps session identities.
+use super::{AppState, AppStateInner};
 use crate::commands::DocumentBase;
 use oc_dsl::{
     ast,
     authored::{
-        self,
-        lowering::LowerError,
+        self, SessionProof,
+        lowering::{Checked, LowerError},
         validation::{Capabilities, Finding, Severity},
     },
     source_map::{ByteSpan, SourceLimits},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
-    io::{Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
-    time::SystemTime,
 };
+
+mod delta;
+mod history;
+pub(crate) mod inspection;
+mod local;
+pub(crate) mod placement;
+mod publication;
+pub(crate) mod splice;
+pub(crate) use delta::{MAX_TEXT_EDITS, same_clip, same_placement, same_position, source_edits};
+#[cfg(test)]
+use history::apply_history;
+pub(super) use history::checkpoints::Checkpoints;
+use history::decode;
+pub(super) use history::{
+    entry_changes, journal_head, protect_clip_branch, recoverable_branch_head, typed_head,
+    window_patch,
+};
+pub(crate) use local::{ClipSession, EditSource};
+pub(crate) use oc_dsl::change::describe_authored as changes;
+pub(crate) use splice::SourcePatch;
 
 pub(crate) const SCORE_ONLY: &str =
     "This operation edits a score. Use a clip document edit instead.";
@@ -26,13 +45,22 @@ pub(crate) const SCORE_ONLY: &str =
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClipDocument {
     pub project: authored::Project,
+    /// Available when the typed editor already wrote the complete canonical text.
+    /// A wire projection or a plain source read has no such receipt.
     #[serde(skip)]
-    pub(crate) inspection_targets: crate::agent_tools::clips::TargetIndex,
+    pub(crate) canonical_digest: Option<[u8; 32]>,
+    /// Shared by snapshots of this document, and built only for inspection.
+    #[serde(skip)]
+    pub(crate) inspection_targets: Arc<std::sync::OnceLock<inspection::TargetIndex>>,
     /// None means the engine can attempt preparation. Resource loading and
     /// rendering are separate checks and can still fail.
     pub playback_gap: Option<PlaybackGap>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dormant_hosted_automation: Vec<authored::ClipId>,
+    /// The identity walk from preparation, reused by the next edit while it
+    /// still covers the project's declarations.
+    #[serde(skip)]
+    pub(crate) session: Option<ClipSession>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,21 +77,69 @@ impl RouteFactsStamp {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn publish(
         self,
         inner: &mut AppStateInner,
         sample_rate: u32,
         capabilities: &Arc<Capabilities>,
     ) {
+        self.publish_receipt(inner, sample_rate, capabilities, false);
+    }
+
+    fn publish_receipt(
+        self,
+        inner: &mut AppStateInner,
+        sample_rate: u32,
+        capabilities: &Arc<Capabilities>,
+        validated: bool,
+    ) {
         if self.sample_rate == sample_rate
             && self == Self::capture(inner)
             && !capabilities.native_outputs.is_empty()
         {
-            inner.route_facts = Some(PreparedRouteFacts {
+            inner.route_facts = Some(Arc::new(PreparedRouteFacts {
                 stamp: self,
                 capabilities: Arc::clone(capabilities),
-            });
+                validated,
+            }));
         }
+    }
+}
+
+/// Pair the prepared project with its stamp in the same state capture.
+pub(crate) struct RouteFactsSource {
+    stamp: RouteFactsStamp,
+    project: authored::Project,
+}
+
+impl RouteFactsSource {
+    pub(crate) fn capture(inner: &AppStateInner) -> Option<Self> {
+        Some(Self {
+            stamp: RouteFactsStamp::capture(inner),
+            project: inner.authored.as_ref()?.project.clone(),
+        })
+    }
+
+    pub(crate) fn project(&self) -> &authored::Project {
+        &self.project
+    }
+
+    pub(crate) fn prepare(
+        &self,
+        state: &AppState,
+        sample_rate: u32,
+        root: Option<&Path>,
+    ) -> Result<Arc<Capabilities>, String> {
+        let capabilities = Arc::new(oc_engine::authored_routes::capabilities(
+            &self.project,
+            sample_rate,
+            root,
+        )?);
+        oc_engine::authored_routes::validate_captured(&self.project, &capabilities)?;
+        self.stamp
+            .publish_receipt(&mut state.lock_inner(), sample_rate, &capabilities, true);
+        Ok(capabilities)
     }
 }
 
@@ -72,15 +148,15 @@ impl RouteFactsStamp {
 pub(crate) struct PreparedRouteFacts {
     stamp: RouteFactsStamp,
     capabilities: Arc<Capabilities>,
+    validated: bool,
 }
 
 impl PreparedRouteFacts {
-    fn for_current(inner: &AppStateInner, stamp: RouteFactsStamp) -> Option<&Arc<Capabilities>> {
+    fn for_current(inner: &AppStateInner, stamp: RouteFactsStamp) -> Option<&Arc<Self>> {
         inner
             .route_facts
             .as_ref()
             .filter(|facts| facts.stamp == stamp)
-            .map(|facts| &facts.capabilities)
     }
 }
 
@@ -88,7 +164,7 @@ impl PreparedRouteFacts {
 #[derive(Clone)]
 pub(crate) struct RouteFactsRead {
     stamp: RouteFactsStamp,
-    capabilities: Option<Arc<Capabilities>>,
+    receipt: Option<Arc<PreparedRouteFacts>>,
 }
 
 impl RouteFactsRead {
@@ -96,21 +172,35 @@ impl RouteFactsRead {
         let stamp = RouteFactsStamp::capture(inner);
         Self {
             stamp,
-            capabilities: PreparedRouteFacts::for_current(inner, stamp).cloned(),
+            receipt: PreparedRouteFacts::for_current(inner, stamp).cloned(),
         }
     }
 
     pub(crate) fn capabilities(&self) -> &Capabilities {
         static UNKNOWN: LazyLock<Capabilities> = LazyLock::new(Capabilities::default);
-        self.capabilities.as_deref().unwrap_or(&UNKNOWN)
+        self.receipt
+            .as_ref()
+            .map(|receipt| receipt.capabilities.as_ref())
+            .unwrap_or(&UNKNOWN)
+    }
+
+    /// Reuse native validation for a gain or level change on the same output.
+    /// The caller must keep the owner and output selector and recheck this
+    /// receipt at publication.
+    pub(crate) fn covers_mix_edit(
+        &self,
+        before: &authored::OutputMix,
+        after: &authored::OutputMix,
+    ) -> bool {
+        self.receipt
+            .as_ref()
+            .is_some_and(|receipt| receipt.validated)
+            && before.same_dependencies(after)
     }
 
     pub(crate) fn check(&self, inner: &AppStateInner) -> Result<(), Issue> {
         let stamp = RouteFactsStamp::capture(inner);
-        let same_facts = match (
-            &self.capabilities,
-            PreparedRouteFacts::for_current(inner, stamp),
-        ) {
+        let same_facts = match (&self.receipt, PreparedRouteFacts::for_current(inner, stamp)) {
             (Some(before), Some(now)) => Arc::ptr_eq(before, now),
             (None, None) => true,
             _ => false,
@@ -130,6 +220,9 @@ impl RouteFactsRead {
 #[derive(Default)]
 pub(crate) struct SavedClip {
     file: Option<(PathBuf, String)>,
+    // Independent of session IDs. Compare this cheap root only for snapshots
+    // whose source was verified at installation or save.
+    source_key: Option<[u8; 32]>,
     pending: usize,
     overlapped: bool,
 }
@@ -140,6 +233,12 @@ impl SavedClip {
             self.overlapped = true;
         }
         self.file = file;
+        self.source_key = None;
+    }
+
+    pub(crate) fn record(&mut self, file: Option<(PathBuf, String)>, key: Option<[u8; 32]>) {
+        self.replace(file);
+        self.source_key = key;
     }
 
     pub(crate) fn renamed(&mut self, from: &Path, to: &Path, digest: Option<&str>) {
@@ -148,7 +247,10 @@ impl SavedClip {
             .file
             .take()
             .filter(|(path, hash)| path == from && Some(hash.as_str()) == digest);
-        self.replace(prior.map(|(_, hash)| (to.to_owned(), hash)));
+        self.record(
+            prior.map(|(_, hash)| (to.to_owned(), hash)),
+            self.source_key,
+        );
     }
 
     // The exit writer releases the document mutex around disk I/O. A save,
@@ -160,15 +262,24 @@ impl SavedClip {
     }
 
     pub(crate) fn finish_write(&mut self, file: Option<(PathBuf, String)>) {
+        self.finish_snapshot(file, None);
+    }
+
+    pub(crate) fn finish_snapshot(
+        &mut self,
+        file: Option<(PathBuf, String)>,
+        key: Option<[u8; 32]>,
+    ) {
         self.pending -= 1;
         if self.overlapped {
             self.file = None;
         } else if file.is_some() {
             self.file = file;
+            self.source_key = key;
         }
     }
 
-    fn matches(&self, path: Option<&Path>, text: &str) -> bool {
+    fn matches(&self, path: Option<&Path>, text: &str, key: Option<[u8; 32]>) -> bool {
         let Some((saved, hash)) = &self.file else {
             return false;
         };
@@ -177,7 +288,13 @@ impl SavedClip {
         // that it is safe to close the restored document without saving.
         self.pending == 0
             && Some(saved.as_path()) == path
-            && crate::project_data::content_sha256_bytes(text.as_bytes()).as_ref() == Some(hash)
+            && self.source_key.zip(key).map_or_else(
+                || {
+                    crate::project_data::content_sha256_bytes(text.as_bytes()).as_ref()
+                        == Some(hash)
+                },
+                |(a, b)| a == b,
+            )
             && saved
                 .symlink_metadata()
                 .is_ok_and(|m| m.is_file() && m.len() == text.len() as u64)
@@ -186,6 +303,48 @@ impl SavedClip {
 }
 
 impl ClipDocument {
+    fn new(
+        project: authored::Project,
+        playback_gap: Option<PlaybackGap>,
+        warnings: &[Issue],
+    ) -> Self {
+        let dormant_hosted_automation = Candidate::reported_dormant(&project, warnings);
+        Self {
+            project,
+            canonical_digest: None,
+            inspection_targets: Default::default(),
+            session: None,
+            playback_gap,
+            dormant_hosted_automation,
+        }
+    }
+
+    // A mismatch rules out a formatting-only edit without writing both
+    // documents under the workspace lock. A match never establishes equality.
+    fn same_content(&self, other: &Self) -> bool {
+        if let (Some(previous), Some(next)) = (&self.session, &other.session)
+            && let Some(unchanged) = next.same_content_from(previous)
+        {
+            return unchanged;
+        }
+        if let (Some(a), Some(b)) = (self.canonical_digest, other.canonical_digest) {
+            if a != b {
+                return false;
+            }
+            // Float equality alone cannot distinguish signed zeros in an
+            // edited source. Use the fast path only with both writer stamps.
+            if self.project.same_declarations(&other.project) {
+                return true;
+            }
+        }
+        authored::serialize(&self.project) == authored::serialize(&other.project)
+    }
+
+    pub(crate) fn inspection_targets(&self) -> &inspection::TargetIndex {
+        self.inspection_targets
+            .get_or_init(|| inspection::TargetIndex::new(&self.project))
+    }
+
     /// Resolve the UI's media reference against the authored score, even when
     /// a different feature has prevented this document from being lowered.
     pub(crate) fn references_sample(&self, file: &str) -> bool {
@@ -252,6 +411,16 @@ impl From<authored::Diagnostic> for Issue {
         }
     }
 }
+impl From<authored::ops::EditError> for Issue {
+    fn from(error: authored::ops::EditError) -> Self {
+        match error {
+            authored::ops::EditError::Validation(f) => Self::from(*f),
+            authored::ops::EditError::Source(d) => Self::from(*d),
+            other => Self::refusal("clip.operation", other.to_string()),
+        }
+    }
+}
+
 impl From<Finding> for Issue {
     fn from(value: Finding) -> Self {
         Self {
@@ -268,15 +437,87 @@ impl From<Finding> for Issue {
 #[derive(Debug)]
 pub(crate) struct Candidate {
     pub document: ClipDocument,
-    pub score: ast::Project,
-    pub source: String,
+    /// A scoped edit may prove that it retains the installed score.
+    /// Its session must still identify the live predecessor at publication.
+    score: Option<ast::Project>,
+    pub source: authored::Shared<String>,
     pub warnings: Vec<Issue>,
 }
 
+pub(crate) struct PreparedClip {
+    pub document: ClipDocument,
+    pub score: ast::Project,
+    pub source: authored::Shared<String>,
+}
+
+struct VerifiedSource {
+    source: authored::Shared<String>,
+    warnings: Vec<Issue>,
+    canonical_digest: [u8; 32],
+    snapshot: Option<local::Snapshot>,
+}
+
+enum PreviewSource<'a> {
+    Indexed(authored::EditSession<'a>),
+    #[cfg(test)]
+    Reference(authored::Document<'a>),
+}
+
+impl VerifiedSource {
+    /// The source validated without error and reopens to the same canonical
+    /// text as the project, so lowering need not validate it again.
+    fn prepare(self, project: authored::Project, previous: Option<&SessionProof>) -> Candidate {
+        self.prepare_checked(
+            Checked::new(project).map(|checked| checked.validated().reusing(previous)),
+        )
+    }
+
+    fn prepare_checked(self, checked: Session) -> Candidate {
+        let mut candidate = Candidate::prepare_checked(checked, self.source, self.warnings);
+        candidate.document.canonical_digest = Some(self.canonical_digest);
+        candidate.retain_snapshot(self.snapshot);
+        candidate
+    }
+}
+
+/// A candidate after its single identity walk, or the project that failed it.
+type Session = Result<Checked, Box<authored::Project>>;
+
 impl Candidate {
+    pub(crate) fn into_prepared(self) -> Result<PreparedClip, &'static str> {
+        let score = self
+            .score
+            .ok_or("Expected a prepared clip playback score")?;
+        Ok(PreparedClip {
+            document: self.document,
+            score,
+            source: self.source,
+        })
+    }
+
+    fn check_retained_score(&self, current: &ClipDocument) -> Result<bool, &'static str> {
+        let retained = self.score.is_none();
+        if retained && !self.document.retains_playback_from(current) {
+            return Err("Document revision changed");
+        }
+        Ok(retained)
+    }
+
     pub fn parse(source: String) -> Result<Self, Issue> {
-        let (project, warnings) = Self::read(&source)?;
-        Ok(Self::prepare(project, source, warnings))
+        let snapshot = Self::open_snapshot(source)?;
+        let document = snapshot.document(snapshot.text()).expect("opened source");
+        let (warnings, validation) = Self::validated_reader(&document)?;
+        let project = document.project;
+        let canonical = authored::serialize(&project);
+        let digest = Sha256::digest(&canonical).into();
+        let mut candidate = Self::prepare_validated(project, snapshot.shared_text(), warnings);
+        candidate.document.canonical_digest = Some(digest);
+        candidate.retain_snapshot(Some(local::Snapshot::new(
+            snapshot,
+            canonical.len(),
+            validation,
+        )));
+        Ok(candidate)
     }
 
     /// Restore identities when the copy exactly matches a typed predecessor.
@@ -291,10 +532,15 @@ impl Candidate {
         Self::parse(source)
     }
 
-    fn read(source: &str) -> Result<(authored::Project, Vec<Issue>), Issue> {
-        let input = authored::parse_bytes(source.as_bytes(), Default::default())
-            .map_err(|error| Issue::from(error).located(source))?;
-        let report = authored::validation::diagnostics(&input);
+    fn validated_reader(input: &authored::Document<'_>) -> Result<local::Readback, Issue> {
+        let (report, proof) = authored::validation::diagnostics_for_placement_edits(input);
+        Ok((Self::report_warnings(report, input.source.text)?, proof))
+    }
+
+    fn report_warnings(
+        report: authored::validation::Diagnostics<'_>,
+        source: &str,
+    ) -> Result<Vec<Issue>, Issue> {
         let mut warnings: Vec<_> = report
             .hints
             .iter()
@@ -313,61 +559,303 @@ impl Candidate {
             }
             warnings.push(finding.into());
         }
-        Ok((input.project, warnings))
+        Ok(warnings)
     }
 
     pub(crate) fn parse_edit(source: String, previous: &authored::Project) -> Result<Self, Issue> {
-        Self::parse_edit_with_anchor(source, previous, None)
+        Self::read_replacement(Self::open_snapshot(source)?, previous, |_| Ok(None))
     }
 
-    pub(crate) fn parse_edit_with_anchor(
-        source: String,
-        previous: &authored::Project,
-        anchor: Option<authored::IdentityAnchor>,
+    /// Reuse the installed reader only for the exact source and project it
+    /// describes. Structural replacements still take the full parse path.
+    pub(crate) fn parse_edit_in_session(
+        patch: SourcePatch,
+        previous: &ClipDocument,
+        original: &str,
+        identify: impl FnOnce(
+            &authored::OwnedEditSession,
+            authored::EditOwner,
+        ) -> Option<(authored::IdentityAnchor, Option<usize>)>,
+        locate: impl FnOnce(&authored::Document<'_>) -> Result<Option<authored::IdentityAnchor>, Issue>,
     ) -> Result<Self, Issue> {
-        let (parsed, warnings) = Self::read(&source)?;
-        let project = authored::reconcile_identity_with_anchor(previous, &parsed, anchor)
+        let session = previous.session.as_ref();
+        let prior = session.and_then(|s| s.readback(original));
+        let snapshot = prior.and_then(|reader| patch.refresh(reader));
+        if let (Some(reader), Some(prior), Some(session)) = (&snapshot, prior, session)
+            && !patch.ranges.is_empty()
+            && let Some(owner) = reader.refreshed_owner()
+            && let Some((anchor, slot)) = identify(reader, owner)
+            && let Some(checked) = authored::reconcile_local_checked(
+                &previous.project,
+                prior,
+                reader,
+                anchor,
+                owner,
+                session,
+            )
+            && let Some(local) = Self::finish_local(
+                local::StagedEdit::Source {
+                    checked,
+                    document: Some(previous),
+                },
+                session,
+                reader.clone(),
+                owner,
+                slot,
+                Some(&patch.ranges),
+            )
+        {
+            return local;
+        }
+        let snapshot = match snapshot {
+            Some(snapshot) => snapshot,
+            None => Self::open_snapshot(patch.render(original))?,
+        };
+        Self::read_replacement(snapshot, &previous.project, locate)
+    }
+
+    fn read_replacement(
+        snapshot: authored::OwnedEditSession,
+        previous: &authored::Project,
+        locate: impl FnOnce(&authored::Document<'_>) -> Result<Option<authored::IdentityAnchor>, Issue>,
+    ) -> Result<Self, Issue> {
+        let (snapshot, checked) = snapshot.with_document(|input| {
+            Ok::<_, Issue>((locate(input)?, Self::validated_reader(input)?))
+        });
+        let (anchor, (warnings, validation)) = checked?;
+        let (checked, canonical) = snapshot
+            .reconcile_checked_with_anchor(previous, anchor)
             .map_err(|error| Issue::refusal("authored.identity", error.to_string()))?;
-        Ok(Self::prepare(project, source, warnings))
+        let mut next =
+            Self::prepare_checked(Ok(checked.validated()), snapshot.shared_text(), warnings);
+        next.document.canonical_digest = Some(Sha256::digest(&canonical).into());
+        next.retain_snapshot(Some(local::Snapshot::new(
+            snapshot,
+            canonical.len(),
+            validation,
+        )));
+        Ok(next)
     }
 
     pub fn from_project(project: authored::Project) -> Result<Self, Issue> {
-        Self::from_edit(project, Ok)
+        Self::from_edit(project, |document| Ok(document.source.text.to_owned()))
     }
 
     /// Accept an editor's source-preserving change only if reopening produces
     /// the same canonical document as the typed edit with its session IDs.
     pub(crate) fn from_edit(
         project: authored::Project,
-        edit: impl FnOnce(String) -> Result<String, Issue>,
+        edit: impl FnOnce(&authored::Document<'_>) -> Result<String, Issue>,
     ) -> Result<Self, Issue> {
-        let canonical = authored::serialize_checked(&project)?;
-        let source = edit(canonical.clone())?;
-        let (parsed, warnings) = Self::read(&source)?;
-        if authored::serialize(&parsed) != canonical {
+        Self::from_edit_reusing(project, None, edit)
+    }
+
+    /// As [`Self::from_edit`], reusing what preparing the previous document built.
+    pub(crate) fn from_edit_reusing(
+        project: authored::Project,
+        previous: Option<&SessionProof>,
+        edit: impl FnOnce(&authored::Document<'_>) -> Result<String, Issue>,
+    ) -> Result<Self, Issue> {
+        let verified =
+            authored::with_serialized_edit_session(&project, Default::default(), |session| {
+                Self::verify_edit(PreviewSource::Indexed(session), edit)
+            })??;
+        Ok(verified.prepare(project, previous))
+    }
+
+    /// A source splice has already used the bounded writer for its owner.
+    /// Reopen the final text exactly once and check the complete readback
+    /// before preserving identities from the edited tree.
+    pub(crate) fn from_splice(project: authored::Project, source: String) -> Result<Self, Issue> {
+        Self::from_splice_reusing(project, None, source)
+    }
+
+    pub(crate) fn from_splice_reusing(
+        project: authored::Project,
+        previous: Option<&SessionProof>,
+        source: String,
+    ) -> Result<Self, Issue> {
+        let verified = Self::verify_splice(source, &authored::serialize(&project))?;
+        Ok(verified.prepare(project, previous))
+    }
+
+    /// Validate the reopened edit once. The editor's own validation runs
+    /// only when this fails, so its refusal keeps precedence.
+    pub(crate) fn from_preview(
+        editor: &authored::ops::Editor,
+        gesture: &authored::ops::Gesture,
+        previous: Option<&SessionProof>,
+        edit: impl FnOnce(&authored::Project, &authored::Document<'_>) -> Result<String, Issue>,
+    ) -> Result<Self, Issue> {
+        let (staged, result) = editor
+            .with_deferred_preview_session(gesture, |project, session| {
+                Self::verify_edit(PreviewSource::Indexed(session), |doc| edit(project, doc))
+            })
+            .map_err(Issue::from)?;
+        match result {
+            Ok(verified) => {
+                Ok(verified.prepare_checked(Ok(staged.into_validated().reusing(previous))))
+            }
+            Err(issue) => {
+                staged.validate().map_err(Issue::from)?;
+                Err(issue)
+            }
+        }
+    }
+
+    /// The editor path before deferred validation, kept as the reference
+    /// for differential tests.
+    #[cfg(test)]
+    pub(crate) fn from_preview_reference(
+        editor: &authored::ops::Editor,
+        gesture: &authored::ops::Gesture,
+        edit: impl FnOnce(&authored::Project, &authored::Document<'_>) -> Result<String, Issue>,
+    ) -> Result<Self, Issue> {
+        let (project, result) = editor
+            .with_preview_document(gesture, |project, document| {
+                Self::verify_edit(PreviewSource::Reference(document), |doc| edit(project, doc))
+            })
+            .map_err(Issue::from)?;
+        let verified = result?;
+        let mut candidate =
+            Self::prepare_reference(project, verified.source.into_inner(), verified.warnings);
+        candidate.document.canonical_digest = Some(verified.canonical_digest);
+        Ok(candidate)
+    }
+
+    fn verify_edit(
+        preview: PreviewSource<'_>,
+        edit: impl FnOnce(&authored::Document<'_>) -> Result<String, Issue>,
+    ) -> Result<VerifiedSource, Issue> {
+        let document = match &preview {
+            PreviewSource::Indexed(session) => session.document(),
+            #[cfg(test)]
+            PreviewSource::Reference(document) => document,
+        };
+        let source = edit(document)?;
+        let canonical = document.source.text;
+        if source != canonical {
+            drop(preview);
+            return Self::verify_splice(source, canonical);
+        }
+        let (warnings, validation) = Self::validated_reader(document)?;
+        let mut verified =
+            Self::check_roundtrip(source.into(), warnings, &document.project, canonical, None)?;
+        verified.snapshot = match preview {
+            PreviewSource::Indexed(session) => {
+                let reader = authored::OwnedEditSession::from_session(session);
+                verified.source = reader.shared_text();
+                Some(local::Snapshot::new(reader, canonical.len(), validation))
+            }
+            #[cfg(test)]
+            PreviewSource::Reference(_) => None,
+        };
+        Ok(verified)
+    }
+
+    fn verify_splice(source: String, canonical: &str) -> Result<VerifiedSource, Issue> {
+        let (snapshot, result) = Self::open_snapshot(source)?.with_document(Self::validated_reader);
+        let (warnings, validation) = result?;
+        Self::check_roundtrip(
+            snapshot.shared_text(),
+            warnings,
+            snapshot.project(),
+            canonical,
+            Some(local::Snapshot::new(
+                snapshot.clone(),
+                canonical.len(),
+                validation,
+            )),
+        )
+    }
+
+    fn check_roundtrip(
+        source: authored::Shared<String>,
+        warnings: Vec<Issue>,
+        parsed: &authored::Project,
+        canonical: &str,
+        snapshot: Option<local::Snapshot>,
+    ) -> Result<VerifiedSource, Issue> {
+        if authored::serialize(parsed) != canonical {
             return Err(Issue::refusal(
                 "authored.roundtrip",
                 "Cannot reopen this edit without changing the document",
             ));
         }
-        Ok(Self::prepare(project, source, warnings))
+        Ok(VerifiedSource {
+            source,
+            warnings,
+            canonical_digest: Sha256::digest(canonical).into(),
+            snapshot,
+        })
     }
 
-    fn prepare(mut project: authored::Project, source: String, warnings: Vec<Issue>) -> Self {
-        if let Ok(high_water) = project.checked_last_id() {
-            project.identity_high_water = high_water;
-        }
+    /// The source itself, or a copy that reopens to the same canonical
+    /// text, passed semantic validation without error.
+    fn prepare_validated(
+        project: authored::Project,
+        source: authored::Shared<String>,
+        warnings: Vec<Issue>,
+    ) -> Self {
+        Self::prepare_checked(
+            Checked::new(project).map(Checked::validated),
+            source,
+            warnings,
+        )
+    }
+
+    /// Lower with a fresh identity walk and lowering's own validation.
+    #[cfg(test)]
+    pub(crate) fn prepare_reference(
+        mut project: authored::Project,
+        source: String,
+        warnings: Vec<Issue>,
+    ) -> Self {
+        let lowered = project.prepare_playback();
+        Self::prepare_lowered(project, lowered, source.into(), warnings)
+    }
+
+    fn prepare_checked(
+        checked: Session,
+        source: authored::Shared<String>,
+        warnings: Vec<Issue>,
+    ) -> Self {
+        let (project, lowered, session) = match checked {
+            Ok(checked) => {
+                let prepared = checked.prepare();
+                (prepared.project, prepared.score, Some(prepared.proof))
+            }
+            Err(project) => (*project, Err(LowerError::InvalidProject), None),
+        };
+        let mut candidate = Self::prepare_lowered(project, lowered, source, warnings);
+        candidate.document.session = session.map(Into::into);
+        candidate
+    }
+
+    fn reported_dormant(project: &authored::Project, warnings: &[Issue]) -> Vec<authored::ClipId> {
         let dormant: std::collections::HashSet<_> = warnings
             .iter()
             .filter(|issue| issue.code == "authored.hosted_receiver_changed")
             .filter_map(|issue| issue.owner.as_deref())
             .collect();
-        let dormant_hosted_automation = project
-            .definitions()
-            .filter(|clip| dormant.contains(clip.name.as_str()))
-            .map(|clip| clip.id)
-            .collect();
-        let (score, playback_gap) = match project.lower() {
+        if dormant.is_empty() {
+            Vec::new()
+        } else {
+            project
+                .definitions()
+                .filter(|clip| dormant.contains(clip.name.as_str()))
+                .map(|clip| clip.id)
+                .collect()
+        }
+    }
+
+    fn prepare_lowered(
+        project: authored::Project,
+        lowered: Result<ast::Project, LowerError>,
+        source: authored::Shared<String>,
+        warnings: Vec<Issue>,
+    ) -> Self {
+        let (score, playback_gap) = match lowered {
             Ok(score) => (score, None),
             Err(error) => {
                 let (code, owner, form) = match &error {
@@ -393,252 +881,18 @@ impl Candidate {
             }
         };
         Self {
-            document: ClipDocument {
-                inspection_targets: crate::agent_tools::clips::TargetIndex::new(&project),
-                project,
-                playback_gap,
-                dormant_hosted_automation,
-            },
-            score,
+            document: ClipDocument::new(project, playback_gap, &warnings),
+            score: Some(score),
             source,
             warnings,
         }
     }
-}
 
-const HEADER: &[u8] = b"OC-CLIP\x01";
-
-fn encode(project: &authored::Project, source: &str) -> Result<Vec<u8>, String> {
-    let mut output = flate2::write::ZlibEncoder::new(HEADER.to_vec(), flate2::Compression::fast());
-    let bytes = serde_json::to_vec(&(project, source)).map_err(|e| e.to_string())?;
-    let limits = SourceLimits::default().document;
-    if bytes.len() > limits.max_decoded_bytes {
-        return Err("Clip history entry exceeds the document limit".into());
-    }
-    output.write_all(&bytes).map_err(|e| e.to_string())?;
-    let result = output.finish().map_err(|e| e.to_string())?;
-    if result.len() > limits.max_encoded_bytes {
-        return Err("Compressed history entry exceeds the document limit".into());
-    }
-    Ok(result)
-}
-
-pub(super) const HEAD_PREFIX: &str = "oc-clip-history-v1:";
-pub(super) fn encode_head(doc: &ClipDocument, source: &str) -> Result<String, String> {
-    use base64::Engine;
-    let data = encode(&doc.project, source)?;
-    Ok(format!(
-        "{HEAD_PREFIX}{}",
-        base64::engine::general_purpose::STANDARD.encode(data)
-    ))
-}
-
-pub(super) fn decode_head(head: &str) -> Result<Candidate, String> {
-    use base64::Engine;
-    let raw = head
-        .strip_prefix(HEAD_PREFIX)
-        .ok_or("Incompatible history")?;
-    if raw.len() > SourceLimits::default().document.max_encoded_bytes * 2 {
-        return Err("Clip history exceeds size limit".into());
-    }
-    let data = base64::engine::general_purpose::STANDARD
-        .decode(raw)
-        .map_err(|error| error.to_string())?;
-    decode(&data)
-}
-
-fn decode(bytes: &[u8]) -> Result<Candidate, String> {
-    let limits = SourceLimits::default().document;
-    let data = bytes
-        .strip_prefix(HEADER)
-        .ok_or("Expected a clip history entry")?;
-    if bytes.len() > limits.max_encoded_bytes {
-        return Err("Clip history entry is too large".into());
-    }
-    let mut plain = vec![];
-    flate2::read::ZlibDecoder::new(data)
-        .take(limits.max_decoded_bytes as u64 + 1)
-        .read_to_end(&mut plain)
-        .map_err(|e| e.to_string())?;
-    if plain.len() > limits.max_decoded_bytes {
-        return Err("Clip history entry is too large".into());
-    }
-    let (project, source): (authored::Project, String) =
-        serde_json::from_slice(&plain).map_err(|e| e.to_string())?;
-    let (parsed, warnings) = Candidate::read(&source).map_err(|e| e.message)?;
-    if authored::serialize_checked(&project).map_err(|e| e.to_string())?
-        != authored::serialize(&parsed)
-    {
-        return Err("Clip history source and document disagree".into());
-    }
-    Ok(Candidate::prepare(project, source, warnings))
-}
-
-pub(super) fn entry_changes(forward: &[u8], inverse: &[u8]) -> Option<oc_dsl::change::ChangeSet> {
-    if !forward.starts_with(HEADER) {
-        return None;
-    }
-    let after = decode(forward).ok()?;
-    let before = decode(inverse).ok()?;
-    Some(changes(&before.document.project, &after.document.project))
-}
-
-/// Use authored owners for history, including projects that cannot lower.
-/// A shared definition can affect several tracks. Report each one once.
-pub(crate) fn changes(
-    before: &authored::Project,
-    after: &authored::Project,
-) -> oc_dsl::change::ChangeSet {
-    use oc_dsl::change::{Change, ChangeSet, MAX_CHANGES};
-    use std::collections::{BTreeMap, BTreeSet};
-    let old: BTreeMap<_, _> = before.tracks.iter().map(|row| (&row.name, row)).collect();
-    let new: BTreeMap<_, _> = after.tracks.iter().map(|row| (&row.name, row)).collect();
-    let old_clips: BTreeMap<_, _> = before.clips.iter().map(|clip| (&clip.name, clip)).collect();
-    let changed: BTreeSet<_> = after
-        .clips
-        .iter()
-        .filter(|clip| old_clips.get(&clip.name).copied() != Some(*clip))
-        .map(|clip| &clip.name)
-        .collect();
-    let mut changes = vec![];
-    for row in &before.tracks {
-        if !new.contains_key(&row.name) {
-            changes.push(Change::TrackRemoved {
-                track: row.name.clone(),
-            });
-        }
-    }
-    for row in &after.tracks {
-        let track = row.name.clone();
-        let Some(prior) = old.get(&track) else {
-            changes.push(Change::TrackAdded { track });
-            continue;
-        };
-        let uses_changed=row.placements.iter().any(|p|matches!(&p.content,authored::PlacedContent::Shared(r) if changed.contains(&r.name)));
-        if prior.placements != row.placements || uses_changed {
-            changes.push(Change::ClipsEdited { track, span: None });
-        } else if *prior != row {
-            changes.push(Change::TrackChanged { track });
-        }
-    }
-    if before.clock != after.clock || before.export != after.export {
-        changes.push(Change::ProjectSettings);
-    }
-    if before.name != after.name {
-        changes.push(Change::ProjectRenamed {
-            from: before.name.clone(),
-            to: after.name.clone(),
-        });
-    }
-    if before.master != after.master {
-        changes.push(Change::MasterChanged);
-    }
-    for bus in &after.buses {
-        if before
-            .buses
-            .iter()
-            .any(|prior| prior.name == bus.name && prior != bus)
-        {
-            changes.push(Change::BusChanged {
-                bus: bus.name.clone(),
-            });
-        }
-    }
-    for preset in &after.presets {
-        if before
-            .presets
-            .iter()
-            .any(|prior| prior.name == preset.name && prior != preset)
-        {
-            changes.push(Change::PresetChanged {
-                preset: preset.name.clone(),
-            });
-        }
-    }
-    let more = changes.len().saturating_sub(MAX_CHANGES) as u32;
-    changes.truncate(MAX_CHANGES);
-    ChangeSet { changes, more }
-}
-
-impl UndoStack {
-    pub(super) fn clip_entry(
-        &self,
-        before: (&ClipDocument, &str),
-        after: (&ClipDocument, &str),
-        edit: UndoEdit,
-    ) -> Result<UndoEntry, String> {
-        #[cfg(test)]
-        if self.fail_encode {
-            return Err("History encoding failed".into());
-        }
-        let forward = encode(&after.0.project, after.1)?;
-        let inverse = encode(&before.0.project, before.1)?;
-        Ok(UndoEntry {
-            id: fresh_entry_id(),
-            author: edit.author.unwrap_or_else(crate::edit_history::acting),
-            cause: edit.cause,
-            forward,
-            inverse,
-            tag: edit.tag,
-            scopes: edit.scopes,
-            timestamp: SystemTime::now(),
-        })
-    }
-
-    pub(super) fn push_clip_entry(&mut self, entry: UndoEntry) {
-        self.invalidate_gestures();
-        self.merge_base = None;
-        self.undo.push(entry);
-        self.cap_unjournaled();
-        self.drop_redo();
-    }
-
-    pub(crate) fn clip_predecessor(&self) -> Option<Vec<u8>> {
-        self.undo.last().map(|entry| entry.inverse.clone())
-    }
-
-    pub(super) fn clip_head(&self) -> Result<Option<Candidate>, String> {
-        self.undo
-            .last()
-            .or_else(|| self.redo.last())
-            .map(|entry| decode(&entry.forward))
-            .transpose()
-    }
-
-    fn clip_level(&mut self, level: usize) -> Result<Candidate, String> {
-        if level > self.total_levels() || level == self.applied_level() {
-            return Err("No such history step".into());
-        }
-        let end = self.below + self.undo.len() + self.redo.len();
-        if level < self.below || level > end {
-            if self.is_dirty() {
-                return Err("History is not synchronized".into());
-            }
-            let journal = self.journal.as_ref().ok_or("No history journal")?;
-            let index = level.saturating_sub(1);
-            let row = journal
-                .read_range(index..index + 1)
-                .map_err(|e| e.to_string())?
-                .pop()
-                .ok_or("Missing history entry")?;
-            let candidate = decode(if level == 0 {
-                &row.inverse
-            } else {
-                &row.forward
-            })?;
-            self.reload_window(level).map_err(|e| e.to_string())?;
-            self.dirty = true;
-            return Ok(candidate);
-        }
-        let local = level - self.below;
-        let entry = if local < self.undo.len() {
-            &self.undo[local]
-        } else {
-            &self.redo[self.redo.len() - (local - self.undo.len())]
-        };
-        let candidate = decode(&entry.inverse)?;
-        self.move_cursor(local);
-        Ok(candidate)
+    #[cfg(test)]
+    pub(crate) fn prepared_score(&self) -> &ast::Project {
+        self.score
+            .as_ref()
+            .expect("the test needs a prepared playback score")
     }
 }
 
@@ -654,178 +908,6 @@ impl AppStateInner {
         if let Some(gap) = self.authored.as_ref().and_then(|d| d.playback_gap.as_ref()) {
             return Err(gap.message.clone());
         }
-        Ok(())
-    }
-    /// Returning to the base cancels publication, but a previous preparation
-    /// is still stale even though the source and revision match again.
-    pub(crate) fn clip_batch_edited(&self) -> bool {
-        self.transaction
-            .as_ref()
-            .is_some_and(|batch| batch.base_epoch != self.content_epoch)
-    }
-
-    /// Publish a structured action only when it introduces no playback gap.
-    /// Source edits and recovery can keep unplayable text available for repair.
-    pub(crate) fn commit_playable_clip(
-        &mut self,
-        next: Candidate,
-        edit: UndoEdit,
-        expected: u64,
-        owner: Option<&str>,
-        same_gap: impl FnOnce(&PlaybackGap, &PlaybackGap) -> bool,
-    ) -> Result<(), Issue> {
-        let current = self
-            .authored
-            .as_ref()
-            .ok_or_else(|| Issue::refusal("clip.publication", "Expected a clip document"))?;
-        if let Some(gap) = &next.document.playback_gap
-            && !current
-                .playback_gap
-                .as_ref()
-                .is_some_and(|old| same_gap(old, gap))
-        {
-            return Err(Issue::refusal("clip.playback", gap.message.clone()));
-        }
-        oc_engine::stretch::check_transposition_changes(
-            &self.project,
-            &next.score,
-            self.audio.sample_rate,
-        )
-        .map_err(|message| Issue::refusal("clip.playback", message))?;
-        self.commit_clip(next, edit, expected, owner)
-            .map_err(|message| Issue::refusal("clip.publication", message))
-    }
-
-    pub(crate) fn commit_clip(
-        &mut self,
-        mut next: Candidate,
-        edit: UndoEdit,
-        expected: u64,
-        owner: Option<&str>,
-    ) -> Result<(), String> {
-        self.refuse_in_preview()?;
-        let current = self.authored.as_ref().ok_or("Expected a clip document")?;
-        if expected != self.revision {
-            return Err("Document revision changed".into());
-        }
-        if let Some(batch) = &self.transaction
-            && Some(batch.owner.as_str()) != owner
-        {
-            return Err("Another editor owns the active transaction".into());
-        }
-        if self.dsl_source == next.source {
-            return Ok(());
-        }
-        // Comments and formatting never replace the established identities.
-        if authored::serialize(&current.project) == authored::serialize(&next.document.project) {
-            next.document = current.clone();
-            next.score = self.project.clone();
-        }
-        next.document.project.identity_high_water = next
-            .document
-            .project
-            .identity_high_water
-            .max(current.project.identity_high_water);
-        let before = match &self.transaction {
-            Some(batch) => (
-                batch.authored.as_ref().ok_or("Workspace changed")?,
-                batch.dsl_source.as_str(),
-            ),
-            None => (current, self.dsl_source.as_str()),
-        };
-        // Encode both sides first. Even inside a turn the latest candidate
-        // always has a complete, publishable undo entry.
-        let entry = self
-            .undo
-            .clip_entry(before, (&next.document, &next.source), edit)?;
-        if let Some(batch) = &mut self.transaction {
-            let step = batch.clip_entry.as_ref().map_or_else(
-                || entry.inverse.clone(),
-                |previous| previous.forward.clone(),
-            );
-            let budget = SourceLimits::default().document.max_decoded_bytes;
-            if step.len() + batch.clip_steps.iter().map(Vec::len).sum::<usize>() > budget {
-                return Err("Finish this transaction before making more edits.".into());
-            }
-            batch.clip_steps.push(step);
-            batch.clip_entry = Some(entry);
-        } else {
-            self.undo.push_clip_entry(entry);
-        }
-        self.install_clip(next);
-        Ok(())
-    }
-    pub(super) fn undo_clip_step(&mut self) -> Result<String, String> {
-        let batch = self.transaction.as_mut().ok_or("no active transaction")?;
-        let previous = batch.clip_steps.last();
-        let index = self.undo.undo.len().checked_sub(batch.clip_undos + 1);
-        let base = index.and_then(|index| self.undo.undo.get(index));
-        let bytes = previous
-            .or_else(|| base.map(|entry| &entry.inverse))
-            .ok_or("Nothing to undo")?;
-        let candidate = decode(bytes)?;
-        let entry = self.undo.clip_entry(
-            (
-                batch.authored.as_ref().ok_or("Workspace changed")?,
-                &batch.dsl_source,
-            ),
-            (&candidate.document, &candidate.source),
-            UndoEdit::new(batch.label.clone(), super::UndoScope::Project)
-                .by(crate::edit_history::Author::from_caller(&batch.owner)),
-        )?;
-        if batch.clip_steps.pop().is_none() {
-            batch.clip_undos += 1;
-        }
-        batch.clip_entry = Some(entry);
-        let label = batch.label.clone();
-        self.install_clip(candidate);
-        Ok(label)
-    }
-
-    pub(super) fn install_clip(&mut self, next: Candidate) {
-        let high_water = self
-            .authored
-            .as_ref()
-            .map_or(0, |previous| previous.project.identity_high_water)
-            .max(next.document.project.identity_high_water);
-        // An inverse proposal and an undo can both return to the base. Preserve
-        // its identities and leave earlier provisional steps available to undo.
-        if let Some(batch) = &mut self.transaction
-            && next.source == batch.dsl_source
-        {
-            self.authored = batch.authored.clone();
-            self.project = batch.project.clone();
-            batch.clip_entry = None;
-        } else {
-            self.authored = Some(next.document);
-            self.project = next.score;
-        }
-        if let Some(document) = &mut self.authored {
-            document.project.identity_high_water = high_water;
-        }
-        self.dsl_source = next.source;
-        self.resync_after_history();
-        if let Some(batch) = &mut self.transaction
-            && batch.clip_entry.is_none()
-        {
-            batch.changed = false;
-            self.dirty = batch.dirty;
-        }
-    }
-    pub(super) fn restore_clip_level(&mut self, level: usize) -> Result<(), String> {
-        if self.transaction.is_some() {
-            return Err("Finish the clip transaction before moving history".into());
-        }
-        if level == self.undo.applied_level() {
-            return Ok(());
-        }
-        let candidate = self.undo.clip_level(level)?;
-        self.install_clip(candidate);
-        // Only committed history restores may clear the edit's dirty flag.
-        // Transactions, recovery and discard have their own policy.
-        self.dirty = !self
-            .saved_clip
-            .matches(self.file_path.as_deref(), &self.dsl_source);
         Ok(())
     }
 }
@@ -897,9 +979,12 @@ fn clip_command(name: &str) -> bool {
                 | "update_clip_source"
                 | "clip_operation"
                 | "clip_clock"
+                | "clip_create"
                 | "clip_label"
                 | "clip_notes"
                 | "clip_edit_output"
+                | "clip_edit_mixer_node"
+                | "clip_read_output_ports"
                 | "clip_route_options"
                 | "clip_detector_ports"
                 | "clip_hosted_automation_controls"
@@ -910,6 +995,7 @@ fn clip_command(name: &str) -> bool {
                 | "poll_insert_automation_editor"
                 | "close_insert_automation_editor"
                 | "create_insert_automation_clip"
+                | "clip_automation_points"
                 | "clip_sample_settings"
                 | "clip_instrument_sources"
                 | "clip_add_instrument"
@@ -949,6 +1035,7 @@ fn clip_command(name: &str) -> bool {
                 | "audio_clip_peaks"
                 | "audio_file_preview"
                 | "preview_authored"
+                | "clip_track_solo"
                 | "preview_saved_audition"
                 | "open_saved_audition_render"
                 | "stop_audition"

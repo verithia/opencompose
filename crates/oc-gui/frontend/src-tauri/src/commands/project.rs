@@ -19,7 +19,13 @@ use oc_audio::bounded_file::ReadError;
 
 use super::patch::clone_track_preset;
 use super::plugin_host::warm_transport_plugins;
-use super::shared::{ProjectSnapshot, project_root, resync_with_undo, run_blocking, snapshot};
+use super::shared::{
+    DocumentBase, ProjectSnapshot, project_root, resync_with_undo, run_blocking, snapshot,
+};
+use super::{clip_operation::ClipOperation, clip_reply::EditReply};
+
+mod source_edit;
+use source_edit::SourcePatch;
 
 fn has_active_take(inner: &AppStateInner) -> bool {
     inner.audio.recorder.recording() || inner.audio.midi_recorder.recording()
@@ -192,7 +198,7 @@ pub(crate) fn create_project_in(
         let source = oc_dsl::serialize(&project);
         create_project_file(lease, &source)?;
         Some(ProjectText {
-            source,
+            source: source.into(),
             parsed: project.clone(),
             authored: None,
         })
@@ -242,7 +248,7 @@ pub(crate) fn create_starter_project_in(
     create_project_file(&mut lease, &source)
         .map_err(|error| ProjectError::other(format!("Cannot create starter. {error}")))?;
     let text = Some(ProjectText {
-        source,
+        source: source.into(),
         parsed: project.clone(),
         authored: None,
     });
@@ -402,17 +408,18 @@ pub(crate) fn install_clip_project_leased(
 ) -> Result<ProjectSnapshot, ProjectError> {
     inner.refuse_in_preview().map_err(ProjectError::other)?;
     refuse_project_change(inner).map_err(ProjectError::other)?;
+    let prepared = candidate.into_prepared().map_err(ProjectError::other)?;
     if create {
-        create_project_file(&mut lease, &candidate.source)?;
+        create_project_file(&mut lease, &prepared.source)?;
     }
     let text = ProjectText {
-        source: candidate.source,
-        parsed: candidate.score.clone(),
-        authored: Some(candidate.document),
+        source: prepared.source,
+        parsed: prepared.score.clone(),
+        authored: Some(prepared.document),
     };
     let result = replace_project_unchecked_with_lease(
         inner,
-        candidate.score,
+        prepared.score,
         Some(path.clone()),
         false,
         Some(text),
@@ -427,58 +434,100 @@ pub(crate) fn install_clip_project_leased(
 
 #[tauri::command]
 pub async fn update_clip_source(
-    source: String,
+    source: Option<String>,
+    source_patch: Option<SourcePatch>,
     expected_revision: u64,
     state: State<'_, AppState>,
-) -> Result<ProjectSnapshot, String> {
-    let previous = {
+) -> Result<EditReply, String> {
+    apply_clip_source(source, source_patch, expected_revision, &state).await
+}
+
+async fn apply_clip_source(
+    source: Option<String>,
+    source_patch: Option<SourcePatch>,
+    expected_revision: u64,
+    state: &AppState,
+) -> Result<EditReply, String> {
+    let (base, previous, input) = {
         let inner = state.lock_inner();
         inner.refuse_in_transaction()?;
         if inner.revision != expected_revision {
-            return Err("The document changed. Reload before applying.".into());
+            return Err(source_edit::STALE.into());
         }
-        inner
+        let previous = inner
             .authored
             .as_ref()
-            .ok_or("Open a clip project first.")?
-            .project
-            .clone()
+            .ok_or("Open a clip project first.")?;
+        let input = source_edit::ClipInput::capture(&inner, source, source_patch)?;
+        (DocumentBase::capture(&inner), previous.clone(), input)
     };
-    let next = run_blocking(move || {
-        crate::state::clip_document::Candidate::parse_edit(source, &previous).map_err(|e| e.message)
-    })
-    .await?;
+    let next = run_blocking(move || input.prepare(&previous)).await?;
     let mut inner = state.lock_inner();
-    inner.commit_clip(
+    if !base.matches(&inner) {
+        return Err(source_edit::STALE.into());
+    }
+    let Some(next) = next else {
+        inner.refuse_in_transaction()?;
+        inner.refuse_in_preview()?;
+        return Ok(EditReply::published(base, None, &inner));
+    };
+    let previous = inner.commit_clip(
         next,
         UndoEdit::new("Clip source", UndoScope::Project),
         expected_revision,
         None,
     )?;
-    Ok(snapshot(&inner))
+    Ok(EditReply::published(base, previous.as_ref(), &inner))
 }
 
 #[tauri::command]
 pub async fn clip_operation(
-    request: crate::agent_tools::clips::ClipOperation,
+    request: ClipOperation,
     state: State<'_, AppState>,
-) -> Result<ProjectSnapshot, String> {
+) -> Result<super::clip_reply::EditReply, String> {
+    apply_clip_operation(&state, request).await
+}
+
+pub(crate) async fn apply_clip_operation(
+    state: &AppState,
+    request: ClipOperation,
+) -> Result<super::clip_reply::EditReply, String> {
     let revision = request.expected_revision.0;
-    let ((project, source), epoch) = {
+    let ((project, source), session, epoch) = {
         let inner = state.lock_inner();
         inner.refuse_in_transaction()?;
         (
             request.capture(&inner).map_err(|error| error.message)?,
+            inner.authored.as_ref().and_then(|doc| doc.session.clone()),
             inner.content_epoch,
         )
     };
     let next = run_blocking(move || {
-        request
-            .stage(project, &source)
+        let operation = request
+            .placement_operation(&project)
+            .map_err(|error| error.message)?;
+        operation
+            .stage(project, session.as_ref(), &source)
             .map_err(|error| error.message)
     })
     .await?;
-    publish_clip_operation(&mut state.lock_inner(), next, revision, epoch)
+    use crate::state::clip_document::placement::PlacementEdit;
+    let mut inner = state.lock_inner();
+    match next {
+        PlacementEdit::Prepared(next) => publish_clip_operation(&mut inner, *next, revision, epoch),
+        PlacementEdit::Unchanged(_) => {
+            inner.refuse_in_transaction()?;
+            inner.refuse_in_preview()?;
+            if inner.revision != revision || inner.content_epoch != epoch {
+                return Err(source_edit::STALE.into());
+            }
+            Ok(EditReply::published(
+                DocumentBase::capture(&inner),
+                None,
+                &inner,
+            ))
+        }
+    }
 }
 
 pub(crate) fn publish_clip_operation(
@@ -486,11 +535,12 @@ pub(crate) fn publish_clip_operation(
     next: crate::state::clip_document::Candidate,
     revision: u64,
     epoch: u64,
-) -> Result<ProjectSnapshot, String> {
+) -> Result<EditReply, String> {
     if epoch != inner.content_epoch {
         return Err("The document changed. Reload before applying.".into());
     }
-    inner
+    let base = DocumentBase::capture(inner);
+    let previous = inner
         .commit_playable_clip(
             next,
             UndoEdit::new("Placement edit", UndoScope::Project),
@@ -499,7 +549,7 @@ pub(crate) fn publish_clip_operation(
             PartialEq::eq,
         )
         .map_err(|issue| issue.message)?;
-    Ok(snapshot(inner))
+    Ok(EditReply::published(base, previous.as_ref(), inner))
 }
 
 /// Open a project file.
@@ -613,7 +663,7 @@ pub(crate) fn install_requested_score_leased(
 /// The text travels beside its parse so the installer can tell whether the
 /// document it installs still describes the file.
 pub(crate) struct ProjectText {
-    pub(crate) source: String,
+    pub(crate) source: oc_dsl::authored::Shared<String>,
     pub(crate) parsed: Project,
     pub(crate) authored: Option<crate::state::clip_document::ClipDocument>,
 }
@@ -632,7 +682,7 @@ pub(crate) fn parse_project_source(source: String) -> Result<(Project, ProjectTe
     Ok((
         project,
         ProjectText {
-            source,
+            source: source.into(),
             parsed,
             authored: None,
         },
@@ -978,6 +1028,7 @@ fn replace_project_unchecked_with_lease(
     // A graph reset can also happen within a document. Only a replacement
     // retires the solo, even if the incoming track and take names match.
     inner.audio.take_solo = None;
+    inner.audio.clip_track_solo = None;
     inner.audio.recorder.armed = None;
     crate::record::say(inner, None);
     inner.vst3_plugin_instances.clear();
@@ -1002,7 +1053,7 @@ fn replace_project_unchecked_with_lease(
     // the AST and the file stays valid.
     let dsl_source = match text {
         Some(text) if text.authored.is_some() || text.parsed == project => text.source,
-        _ => oc_dsl::serialize(&project),
+        _ => oc_dsl::serialize(&project).into(),
     };
     // Restoring a recovery copy supplies document text, not new evidence
     // about the file on disk. Preserve the observed base for that path.
@@ -1068,7 +1119,7 @@ pub(crate) fn install_document(
     project: Project,
     dsl_source: String,
 ) {
-    install_document_with(inner, project, dsl_source, true);
+    install_document_with(inner, project, dsl_source.into(), true);
 }
 
 /// Install a document, optionally leaving the warm-up to the caller.
@@ -1079,7 +1130,7 @@ pub(crate) fn install_document(
 pub(crate) fn install_document_with(
     inner: &mut crate::state::AppStateInner,
     project: Project,
-    dsl_source: String,
+    dsl_source: oc_dsl::authored::Shared<String>,
     preload: bool,
 ) {
     inner.audio.retire_owned_effect_touches();
@@ -1158,9 +1209,8 @@ pub fn save_file_inner(path: Option<String>, state: &AppState) -> Result<String,
 
 /// A save captured under the document lock, written without it.
 pub(crate) struct SaveRequest {
-    authored: Option<oc_dsl::authored::Project>,
-    pub(crate) project: Project,
-    pub(crate) dsl_source: String,
+    document: SaveDocument,
+    pub(crate) dsl_source: oc_dsl::authored::Shared<String>,
     /// The path the document had when it was captured; `None` for an untitled
     /// project, whose recovery copies are keyed by absence of a path.
     pub(crate) old_path: Option<PathBuf>,
@@ -1171,7 +1221,6 @@ pub(crate) struct SaveRequest {
     save_epoch: u64,
     discard_epoch: u64,
     pub(crate) revision: u64,
-    relocated: bool,
     /// How the project's stores follow the file when the save gives it a new
     /// path. Save As copies; Move Project moves.
     relocation: crate::project_data::Relocation,
@@ -1193,7 +1242,29 @@ pub(crate) struct SaveRequest {
     published_fingerprint: Option<crate::project_ownership::FileFingerprint>,
 }
 
+enum SaveDocument {
+    Clips(Box<oc_dsl::authored::Project>),
+    Score {
+        project: Box<Project>,
+        relocated: bool,
+    },
+}
+
 impl SaveRequest {
+    fn is_authored(&self) -> bool {
+        matches!(self.document, SaveDocument::Clips(_))
+    }
+
+    fn relocated_score(&self) -> Option<&Project> {
+        match &self.document {
+            SaveDocument::Score {
+                project,
+                relocated: true,
+            } => Some(project),
+            _ => None,
+        }
+    }
+
     /// Whether the save gives the project another file.
     fn changes_path(&self) -> bool {
         self.old_path.as_deref() != Some(self.save_path.as_path())
@@ -1231,7 +1302,7 @@ pub struct SavedFile {
     #[serde(skip)]
     pub(crate) repointed: bool,
     pub(crate) revision: u64,
-    snapshot: Option<ProjectSnapshot>,
+    snapshot: Option<EditReply>,
 }
 
 /// Take everything a save needs from the document in one lock scope.
@@ -1315,8 +1386,13 @@ fn capture_save(
     // A Save As copies the history from disk, so the disk must be current.
     inner.sync_history();
     Ok(SaveRequest {
-        authored: inner.authored.as_ref().map(|d| d.project.clone()),
-        project: inner.project.clone(),
+        document: match &inner.authored {
+            Some(document) => SaveDocument::Clips(Box::new(document.project.clone())),
+            None => SaveDocument::Score {
+                project: Box::new(inner.project.clone()),
+                relocated: false,
+            },
+        },
         dsl_source: inner.dsl_source.clone(),
         old_path: inner.file_path.clone(),
         origin: inner.project_origin.clone(),
@@ -1326,7 +1402,6 @@ fn capture_save(
         written_revision: inner.track_save_target(&save_path),
         save_path,
         revision: inner.revision,
-        relocated: false,
         relocation: crate::project_data::Relocation::Copy,
         move_base: None,
         pending: None,
@@ -1371,45 +1446,36 @@ fn stage_save(
     library: &Path,
 ) -> Result<crate::project_resources::StagedFile, String> {
     let expected = ensure_expected_target(request)?;
-    let file = if let Some(document) = &request.authored {
-        let file = crate::project_resources::stage_clips_with_expectation(
+    let file = match &mut request.document {
+        SaveDocument::Clips(document) => crate::project_resources::stage_clips_with_expectation(
             document,
             &request.dsl_source,
             request.old_path.as_deref(),
             &request.save_path,
             expected,
             request.origin.as_ref(),
-        )?;
-        request.file_sha = crate::project_data::content_sha256_bytes(request.dsl_source.as_bytes());
-        file
-    } else {
-        stage_score(request, library)?
+        )?,
+        SaveDocument::Score { project, relocated } => {
+            let prepared = crate::project_resources::stage_score_with_expectation(
+                project,
+                &request.dsl_source,
+                request.old_path.as_deref(),
+                &request.save_path,
+                Some(library),
+                expected,
+                request.origin.as_ref(),
+            )?;
+            if let Some((rewritten, source)) = prepared.rewritten {
+                **project = rewritten;
+                request.dsl_source = source.into();
+                *relocated = true;
+            }
+            prepared.file
+        }
     };
+    request.file_sha = crate::project_data::content_sha256_bytes(request.dsl_source.as_bytes());
     request.destination_origin = Some(file.destination_origin.clone());
     Ok(file)
-}
-
-fn stage_score(
-    request: &mut SaveRequest,
-    library: &Path,
-) -> Result<crate::project_resources::StagedFile, String> {
-    let expected = ensure_expected_target(request)?;
-    let prepared = crate::project_resources::stage_score_with_expectation(
-        &request.project,
-        &request.dsl_source,
-        request.old_path.as_deref(),
-        &request.save_path,
-        Some(library),
-        expected,
-        request.origin.as_ref(),
-    )?;
-    if let Some((project, source)) = prepared.rewritten {
-        request.project = project;
-        request.dsl_source = source;
-        request.relocated = true;
-    }
-    request.file_sha = crate::project_data::content_sha256_bytes(request.dsl_source.as_bytes());
-    Ok(prepared.file)
 }
 
 /// Publish a written save onto the live document.
@@ -1426,7 +1492,7 @@ pub(crate) fn publish_save(state: &AppState, request: &mut SaveRequest) -> Optio
     if !can_publish(&inner, request) || inner.pending_flush.retire().is_err() {
         return None;
     }
-    let result = publish_locked(&mut inner, request);
+    let result = publish_locked(&mut inner, request).map(|(repointed, _)| repointed);
     drop(inner);
     finish_relocation(request, state, || {});
     result
@@ -1445,14 +1511,27 @@ fn can_publish(inner: &AppStateInner, request: &SaveRequest) -> bool {
             || inner.file_path.as_deref().and_then(Path::parent) == request.save_path.parent())
 }
 
-fn publish_locked(inner: &mut AppStateInner, request: &mut SaveRequest) -> Option<bool> {
+fn publish_locked(
+    inner: &mut AppStateInner,
+    request: &mut SaveRequest,
+) -> Option<(bool, Option<EditReply>)> {
     if !can_publish(inner, request) {
         return None;
     }
+    let base = DocumentBase::capture(inner);
     inner.save_epoch = inner.save_epoch.saturating_add(1);
-    if request.relocated {
-        inner.project = request.project.clone();
-        inner.dsl_source = request.dsl_source.clone();
+    if let SaveDocument::Score {
+        project,
+        relocated: true,
+    } = &mut request.document
+    {
+        // The staged save now owns the displaced publication. Keep the last
+        // published mixer state as the diff base, never a pending touch.
+        std::mem::swap(&mut inner.project, project.as_mut());
+        std::mem::swap(&mut inner.dsl_source, &mut request.dsl_source);
+        if let Some(touch) = inner.mixer_touch.take() {
+            **project = touch.old_project;
+        }
         inner.bump_revision();
     }
     if request.changes_path() || inner.project_origin.is_none() {
@@ -1461,12 +1540,13 @@ fn publish_locked(inner: &mut AppStateInner, request: &mut SaveRequest) -> Optio
     inner.file_path = Some(request.save_path.clone());
     inner.audio.project_media = Some(super::shared::ProjectMedia::capture(inner));
     inner.project_file = request.published_fingerprint.clone();
-    if request.authored.is_some() {
-        inner.saved_clip.replace(
+    if request.is_authored() {
+        inner.saved_clip.record(
             request
                 .file_sha
                 .clone()
                 .map(|hash| (request.save_path.clone(), hash)),
+            inner.authored.as_ref().and_then(|doc| doc.source_key()),
         );
     }
     if let Some(lock) = request.target_lock.take() {
@@ -1496,15 +1576,30 @@ fn publish_locked(inner: &mut AppStateInner, request: &mut SaveRequest) -> Optio
         inner.record_written(&path, request.file_sha.clone());
     }
     let root = request.save_path.parent().map(Path::to_path_buf);
+    let relocated = request.relocated_score();
     let repointed =
-        request.relocated || needs_repoint(inner.audio.resource_root.as_deref(), root.as_deref());
+        relocated.is_some() || needs_repoint(inner.audio.resource_root.as_deref(), root.as_deref());
     if repointed {
         inner.audio.resource_root = root;
         // Play can win the lock before the deferred warm-up. Its load must
         // already target the copied media, even with a graph ready to resume.
         inner.audio.mark_dirty();
     }
-    Some(repointed)
+    // Capture the exact publication before unlocking for history retirement.
+    // A later edit must never be described as part of this move.
+    let receipt = if let Some(score) = relocated {
+        Some(EditReply::relocated_score(
+            base,
+            score,
+            &request.dsl_source,
+            inner,
+        ))
+    } else {
+        request
+            .move_base
+            .map(|_| EditReply::published(base, None, inner))
+    };
+    Some((repointed, receipt))
 }
 
 /// Whether playback has to follow a save into another resource directory.
@@ -1528,7 +1623,7 @@ pub(crate) fn save_captured(
     request: SaveRequest,
     state: &AppState,
 ) -> Result<SavedFile, ProjectError> {
-    save_with_retirement(request, state, || {})
+    save_with_retirement(request, state, super::patch::preset_library().dir(), || {})
 }
 
 fn finish_relocation(request: &mut SaveRequest, state: &AppState, finish_move: impl FnOnce()) {
@@ -1542,17 +1637,17 @@ fn finish_relocation(request: &mut SaveRequest, state: &AppState, finish_move: i
     }
 }
 
-fn save_with_retirement(
+pub(super) fn save_with_retirement(
     mut request: SaveRequest,
     state: &AppState,
+    library: &Path,
     finish_move: impl FnOnce(),
 ) -> Result<SavedFile, ProjectError> {
     let (published, save_epoch) = {
         // Prepare and sync the project and its media off-lock. Only the
         // atomic replacement shares the publication check with the live
         // document.
-        let staged = stage_save(&mut request, super::patch::preset_library().dir())
-            .map_err(ProjectError::other)?;
+        let staged = stage_save(&mut request, library).map_err(ProjectError::other)?;
         let mut inner = state.lock_inner();
         // Even a distinct stale copy must respect a later Don't Save.
         if inner.history_move.is_some()
@@ -1567,7 +1662,7 @@ fn save_with_retirement(
         // might hold a newer save even if it is no longer open.
         let current = can_publish(&inner, &request);
         if !current
-            && (request.authored.is_some()
+            && (request.is_authored()
                 || matches!(request.relocation, crate::project_data::Relocation::Move)
                 || request.targets(request.old_path.as_deref())
                 || request.targets(inner.file_path.as_deref())
@@ -1600,35 +1695,26 @@ fn save_with_retirement(
         {
             log::warn!("autosave: {error}");
         }
-        (
-            published,
-            if published.is_some() {
-                inner.save_epoch
-            } else {
-                request.save_epoch
-            },
-        )
+        let epoch = if published.is_some() {
+            inner.save_epoch
+        } else {
+            request.save_epoch
+        };
+        (published, epoch)
     };
     finish_relocation(&mut request, state, finish_move);
-    let revision = request
-        .revision
-        .saturating_add(u64::from(request.relocated && published.is_some()));
-    let saved_snapshot = if request.relocated && published.is_some() {
-        let inner = state.lock_inner();
-        (inner.revision == revision
-            && inner.save_epoch == save_epoch
-            && inner.file_path.as_ref() == Some(&request.save_path))
-        .then(|| snapshot(&inner))
-    } else {
-        None
-    };
+    let revision = request.revision.saturating_add(u64::from(
+        request.relocated_score().is_some() && published.is_some(),
+    ));
+    let accepted = published.is_some();
+    let (repointed, saved_snapshot) = published.unwrap_or_default();
     // The file is on disk either way; an edit that landed meanwhile only keeps
     // its own dirty flag, never a lower revision marked clean.
     Ok(SavedFile {
         path: request.save_path.display().to_string(),
-        published: published.is_some(),
+        published: accepted,
         save_epoch,
-        repointed: published.unwrap_or(false),
+        repointed,
         revision,
         snapshot: saved_snapshot,
     })
@@ -1661,7 +1747,7 @@ pub async fn move_project(
     to: String,
     base: super::shared::DocumentBase,
     app: tauri::AppHandle,
-) -> Result<ProjectSnapshot, ProjectError> {
+) -> Result<EditReply, ProjectError> {
     let handle = app.clone();
     let (snapshot, repointed) = tauri::async_runtime::spawn_blocking(move || {
         let state = handle.state::<AppState>();
@@ -1670,18 +1756,18 @@ pub async fn move_project(
     .await
     .map_err(|error| ProjectError::other(format!("Background task failed: {error}")))??;
     if repointed {
-        warm_preload_later(&app, snapshot.revision);
+        warm_preload_later(&app, snapshot.revision());
     }
     Ok(snapshot)
 }
 
-/// The move without the app handle; returns the snapshot and whether
+/// The move without the app handle; returns the edit and whether
 /// playback has to follow the media to another folder.
 #[cfg(test)]
 pub(crate) fn move_project_inner(
     state: &AppState,
     to: PathBuf,
-) -> Result<(ProjectSnapshot, bool), ProjectError> {
+) -> Result<(EditReply, bool), ProjectError> {
     let base = super::shared::DocumentBase::capture(&state.lock_inner());
     move_project_at(state, to, base)
 }
@@ -1690,7 +1776,7 @@ pub(crate) fn move_project_at(
     state: &AppState,
     to: PathBuf,
     base: super::shared::DocumentBase,
-) -> Result<(ProjectSnapshot, bool), ProjectError> {
+) -> Result<(EditReply, bool), ProjectError> {
     use crate::project_ownership::{FileExpectation, capture_expectation, withdraw_owned_file};
     let check_source = |inner: &AppStateInner| {
         if !base.matches(inner) || inner.discard_pending || inner.history_move.is_some() {
@@ -1716,11 +1802,11 @@ pub(crate) fn move_project_at(
             .file_path
             .clone()
             .ok_or_else(|| ProjectError::other("Save the project before moving it."))?;
+        if to == path {
+            return Ok((EditReply::published(base, None, &inner), false));
+        }
         (path, inner.project_origin.clone())
     };
-    if to == from {
-        return Ok((snapshot(&state.lock_inner()), false));
-    }
     if !crate::project_data::is_gone(&to) {
         return Err(ProjectError::other(format!(
             "{} already exists; choose a name that is free.",
@@ -1775,7 +1861,7 @@ pub(crate) fn move_project_at(
         // process holds leaves the project where it is.
         let next_lock = acquire_project_lock(&to)?;
         let next_origin = crate::project_ownership::ProjectOrigin::capture(&to);
-        let pending = {
+        let (pending, receipt) = {
             let mut inner = state.lock_inner();
             check_move(&inner)?;
             // A rename moves the saved bytes only. Retiring a dirty Exit
@@ -1808,12 +1894,12 @@ pub(crate) fn move_project_at(
                 how: crate::project_data::Relocation::Move,
             };
             inner.begin_history_move(pending.clone());
-            pending
+            (pending, EditReply::published(base, None, &inner))
         };
         let report = pending.run();
         move_backup();
         state.lock_inner().finish_history_move(report, file_sha);
-        return Ok((snapshot(&state.lock_inner()), false));
+        return Ok((receipt, false));
     }
     let mut request = {
         let mut inner = state.lock_inner();
@@ -1825,27 +1911,39 @@ pub(crate) fn move_project_at(
     };
     request.relocation = crate::project_data::Relocation::Move;
     request.expected_target = Some(crate::project_ownership::FileExpectation::Absent);
-    let saved = save_with_retirement(request, state, || {
+    let saved = save_with_retirement(request, state, super::patch::preset_library().dir(), || {
         retire(&from, &source);
         move_backup();
     })?;
-    if !saved.published {
-        return Err(ProjectError::save_changed());
-    }
-    let inner = state.lock_inner();
-    Ok((snapshot(&inner), saved.repointed))
+    let reply = saved.snapshot.ok_or_else(ProjectError::save_changed)?;
+    Ok((reply, saved.repointed))
 }
 
 #[tauri::command]
-pub fn get_project(state: State<AppState>) -> Result<ProjectSnapshot, String> {
-    let inner = state.lock_inner();
-    Ok(snapshot(&inner))
+pub fn get_project(
+    state: State<AppState>,
+    if_changed_since: Option<DocumentBase>,
+) -> Option<ProjectSnapshot> {
+    project_if_changed(&state.lock_inner(), if_changed_since)
+}
+
+/// A reattached view may already have applied every publication. Compare the
+/// entire stamp before cloning either tree. A read never consumes a pending
+/// command's patch, even when recovering a missed publication.
+fn project_if_changed(
+    inner: &AppStateInner,
+    base: Option<DocumentBase>,
+) -> Option<ProjectSnapshot> {
+    if inner.transaction.is_none() && base == Some(DocumentBase::capture(inner)) {
+        return None;
+    }
+    Some(super::shared::snapshot_for_publication(inner))
 }
 
 #[tauri::command]
 pub fn get_dsl_source(state: State<AppState>) -> Result<String, String> {
     let inner = state.lock_inner();
-    Ok(inner.dsl_source.clone())
+    Ok(inner.dsl_source.to_string())
 }
 
 #[tauri::command]
@@ -1854,10 +1952,14 @@ pub fn parse_dsl(source: String) -> Result<ast::Project, String> {
 }
 
 #[tauri::command]
-pub fn update_dsl(source: String, state: State<AppState>) -> Result<ProjectSnapshot, String> {
+pub fn update_dsl(
+    source: Option<String>,
+    source_patch: Option<SourcePatch>,
+    state: State<AppState>,
+) -> Result<EditReply, String> {
     let mut inner = state.lock_inner();
-    let (snapshot, _) = update_dsl_inner(source, &mut inner)?;
-    Ok(snapshot)
+    let source = source_edit::resolve(&inner, source, source_patch)?;
+    update_dsl_inner(source, &mut inner).map(|(after, _)| after.into())
 }
 
 /// Replaces the whole document with saved DSL as one labelled undo entry,
@@ -1884,7 +1986,7 @@ pub(crate) fn restore_dsl_with_undo(
         inner.project = old_project;
         return Err(error);
     }
-    inner.dsl_source = source;
+    inner.dsl_source = source.into();
     Ok(snapshot(&*inner))
 }
 
@@ -1908,23 +2010,20 @@ pub(crate) fn update_dsl_inner(
     inner.require_score()?;
     let mut new_project = oc_dsl::parse(&source).map_err(|e| format!("{}", e))?;
     oc_dsl::instruments::apply_defaults(&mut new_project);
-    let old_project = std::mem::replace(&mut inner.project, new_project);
-    // resync_with_undo will re-serialize, but we want the user's exact source text
-    resync_with_undo(
-        inner,
-        old_project,
-        UndoEdit::new("DSL edit", UndoScope::Project),
-    )?;
-    // Override the serialized DSL with the user's exact input (preserves
+    // Keep the user's exact input (preserves
     // formatting), unless parsing injected a default instrument preset: that
     // choice must stay visible in the DSL the user and the model read back.
-    let injected = inner.project.presets.iter().any(|preset| {
+    let injected = new_project.presets.iter().any(|preset| {
         !source.contains(&format!("@preset {}", preset.name))
             && !source.contains(&format!("@kit {}", preset.name))
     });
-    if !injected {
-        inner.dsl_source = source;
-    }
+    let old_project = std::mem::replace(&mut inner.project, new_project);
+    super::shared::resync_score_source_with_undo(
+        inner,
+        old_project,
+        (!injected).then_some(source),
+        UndoEdit::new("DSL edit", UndoScope::Project),
+    )?;
     let root = inner
         .file_path
         .as_deref()
@@ -1933,7 +2032,7 @@ pub(crate) fn update_dsl_inner(
     let snapshot = snapshot(&*inner);
     Ok((snapshot, root))
 }
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 pub fn add_track(
     name: String,
     instrument_category: String,
@@ -1959,7 +2058,9 @@ pub fn add_track(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Add a plugin preset and the track that plays it as one document edit.
 ///
 /// Saving the preset, adding the track and assigning the preset as separate
@@ -1969,7 +2070,6 @@ pub fn add_track(
 /// The arguments mirror the panel's request fields; grouping them would change
 /// the IPC payload.
 #[allow(clippy::too_many_arguments)]
-#[tauri::command]
 pub fn add_instrument_track(
     preset_name: String,
     source: String,
@@ -1990,6 +2090,7 @@ pub fn add_instrument_track(
         instrument_category,
         instrument_name,
     )
+}
 }
 
 /// The command body without the Tauri wrapper. Shared with tests; the
@@ -2162,14 +2263,15 @@ pub fn create_track_checked(
     Ok(snapshot(inner))
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Duplicate a track; the copy gets its own preset so later edits stay local.
-#[tauri::command]
 pub fn duplicate_track(
     track_index: usize,
     name: String,
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
     duplicate_track_inner(&mut state.lock_inner(), track_index, &name)
+}
 }
 
 /// The track and its preset copy land in one undo entry.
@@ -2228,7 +2330,7 @@ pub(crate) fn duplicate_track_in_project(
     Ok(project.tracks.len() - 1)
 }
 
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 pub fn remove_track(track_index: usize, state: State<AppState>) -> Result<ProjectSnapshot, String> {
     let mut inner = state.lock_inner();
     let old_project = inner.project.clone();
@@ -2243,28 +2345,34 @@ pub fn remove_track(track_index: usize, state: State<AppState>) -> Result<Projec
     )?;
     Ok(snapshot(&inner))
 }
-#[tauri::command]
+}
+crate::commands::score_ipc::score_command! {[]
 pub fn set_tempo(tempo: f64, state: State<AppState>) -> Result<ProjectSnapshot, String> {
+    let mut inner = state.lock_inner();
+    set_tempo_inner(&mut inner, tempo)?;
+    Ok(snapshot(&inner))
+}
+}
+
+pub(crate) fn set_tempo_inner(inner: &mut AppStateInner, tempo: f64) -> Result<(), String> {
     if tempo < SCORE_TEMPO_EDIT_MIN_BPM || !valid_tempo(tempo) {
         return Err(format!(
             "Tempo must be {SCORE_TEMPO_EDIT_MIN_BPM}-{} BPM",
             PROJECT_TEMPO_BPM.end()
         ));
     }
-    let mut inner = state.lock_inner();
     let old_project = inner.project.clone();
     inner.project.properties.tempo = tempo;
     resync_with_undo(
-        &mut inner,
+        inner,
         old_project,
         UndoEdit::new("tempo", UndoScope::Transport),
-    )?;
-    Ok(snapshot(&inner))
+    )
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Replace the project's export choices as one undoable edit, so the `export:`
 /// block shows the format the dialog last wrote and a reload keeps it.
-#[tauri::command]
 pub fn set_export_settings(
     settings: ExportSettings,
     state: State<AppState>,
@@ -2300,15 +2408,17 @@ pub fn set_export_settings(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Replace the whole tempo map as one undoable edit. An empty map returns to
 /// the project BPM.
-#[tauri::command]
 pub fn set_tempo_map(
     points: Vec<TempoPoint>,
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
     set_tempo_map_inner(&mut state.lock_inner(), points)
+}
 }
 
 pub(crate) fn set_tempo_map_inner(
@@ -2339,14 +2449,15 @@ pub(crate) fn apply_tempo_map(
     Ok(())
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Replace the whole meter map as one undoable edit. Arranged content keeps
 /// its absolute musical time, as it does for a base-meter change.
-#[tauri::command]
 pub fn set_time_sig_map(
     points: Vec<TimeSigPoint>,
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
     set_time_sig_map_inner(&mut state.lock_inner(), points)
+}
 }
 
 pub(crate) fn set_time_sig_map_inner(
@@ -2378,7 +2489,7 @@ pub(crate) fn apply_time_sig_map(
     Ok(())
 }
 
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 pub fn set_time_signature(
     numerator: u8,
     denominator: u8,
@@ -2396,6 +2507,7 @@ pub fn set_time_signature(
         UndoEdit::new("time signature", UndoScope::Transport),
     )?;
     Ok(snapshot(&inner))
+}
 }
 
 /// Set the project's base meter. A bar-1 meter-map point shadows the base meter,
@@ -2529,17 +2641,25 @@ fn remap_gain_automation(
     Ok(())
 }
 
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 pub fn set_project_name(name: String, state: State<AppState>) -> Result<ProjectSnapshot, String> {
     let mut inner = state.lock_inner();
+    set_project_name_inner(&mut inner, name)?;
+    Ok(snapshot(&inner))
+}
+}
+
+pub(crate) fn set_project_name_inner(
+    inner: &mut AppStateInner,
+    name: String,
+) -> Result<(), String> {
     let old_project = inner.project.clone();
-    inner.project.name = Some(name.clone());
+    inner.project.name = Some(name);
     resync_with_undo(
-        &mut inner,
+        inner,
         old_project,
         UndoEdit::new("project name", UndoScope::Project),
-    )?;
-    Ok(snapshot(&inner))
+    )
 }
 /// Undo state sent to frontend for display.
 #[derive(Debug, Clone, Serialize)]
@@ -2548,22 +2668,17 @@ pub struct UndoState {
     pub can_redo: bool,
 }
 
-/// Undo for the agent's `undo` tool, which may step back inside its own batch.
-pub fn undo(state: State<AppState>) -> Result<ProjectSnapshot, String> {
-    let mut inner = state.lock_inner();
-    let label = inner.undo_step()?;
-    log::info!("Undo: {}", label);
+/// An agent can step back inside its own batch.
+pub(crate) fn step_agent_history(inner: &mut AppStateInner, undo: bool) -> Result<(), String> {
+    if undo {
+        let label = inner.undo_step()?;
+        log::info!("Undo: {label}");
+    } else {
+        let label = inner.redo_step()?;
+        log::info!("Redo: {label}");
+    }
     inner.sync_history();
-    Ok(snapshot(&inner))
-}
-
-/// Redo for the agent's `redo` tool.
-pub fn redo(state: State<AppState>) -> Result<ProjectSnapshot, String> {
-    let mut inner = state.lock_inner();
-    let label = inner.redo_step()?;
-    log::info!("Redo: {}", label);
-    inner.sync_history();
-    Ok(snapshot(&inner))
+    Ok(())
 }
 
 /// Why a history step from the GUI did not run.
@@ -2581,7 +2696,7 @@ pub enum HistoryRefusal {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum HistoryStep {
     Applied {
-        snapshot: Box<ProjectSnapshot>,
+        snapshot: Box<EditReply>,
         /// The entry the step undid or redid; absent for a jump.
         #[serde(skip_serializing_if = "Option::is_none")]
         brief: Option<crate::edit_history::Brief>,
@@ -2629,136 +2744,233 @@ fn history_step(
     // A queued shortcut must still target the revision the person saw.
     // The mutation and this check share the same document lock.
     inner.check_revision(Some(expected_revision))?;
-    let brief = match kind {
-        StepKind::Jump { level, total } => {
-            check_history_page(&inner, total)?;
-            inner.restore_level(level)?;
-            None
-        }
-        StepKind::Undo if !inner.undo.can_undo() => {
-            return Ok(HistoryStep::Refused {
-                reason: HistoryRefusal::NothingToUndo,
-            });
-        }
-        StepKind::Redo if !inner.undo.can_redo() => {
-            return Ok(HistoryStep::Refused {
-                reason: HistoryRefusal::NothingToRedo,
-            });
-        }
+    let refusal = match kind {
+        StepKind::Undo if !inner.undo.can_undo() => Some(HistoryRefusal::NothingToUndo),
+        StepKind::Redo if !inner.undo.can_redo() => Some(HistoryRefusal::NothingToRedo),
+        _ => None,
+    };
+    if let Some(reason) = refusal {
+        return Ok(HistoryStep::Refused { reason });
+    }
+    if let StepKind::Jump { total, .. } = kind {
+        check_history_page(&inner, total)?;
+    }
+    let base = DocumentBase::capture(&inner);
+    let (previous, brief) = match kind {
+        StepKind::Jump { level, .. } => (inner.restore_with_previous(level)?, None),
         StepKind::Undo => {
-            inner.undo_step()?;
-            inner.undo.undone_brief(&inner.project.properties)
+            let (_, previous) = inner.undo_with_previous()?;
+            (
+                Some(previous),
+                inner.undo.undone_brief(&inner.project.properties),
+            )
         }
         StepKind::Redo => {
-            inner.redo_step()?;
-            inner.undo.redone_brief(&inner.project.properties)
+            let (_, previous) = inner.redo_with_previous()?;
+            (
+                Some(previous),
+                inner.undo.redone_brief(&inner.project.properties),
+            )
         }
     };
     inner.sync_history();
+    let reply = EditReply::published(base, previous.as_ref(), &inner);
+    drop(inner);
     Ok(HistoryStep::Applied {
-        snapshot: Box::new(snapshot(&inner)),
+        snapshot: Box::new(reply),
         brief,
     })
 }
 
+async fn run_history_step<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    kind: StepKind,
+    expected_revision: u64,
+) -> Result<HistoryStep, String> {
+    // A history step can materialize checkpoints and wait for the journal.
+    run_blocking(move || {
+        history_step(
+            app.state::<AppState>().inner(),
+            app.state::<crate::ai_service::Requests>().inner(),
+            kind,
+            expected_revision,
+        )
+    })
+    .await
+}
+
 /// Ctrl/Cmd+Z from the GUI.
 #[tauri::command]
-pub fn history_undo(
+pub async fn history_undo<R: tauri::Runtime>(
     expected_revision: u64,
-    state: State<AppState>,
-    requests: State<crate::ai_service::Requests>,
+    app: tauri::AppHandle<R>,
 ) -> Result<HistoryStep, String> {
-    history_step(&state, &requests, StepKind::Undo, expected_revision)
+    run_history_step(app, StepKind::Undo, expected_revision).await
 }
 
 /// Ctrl/Cmd+Shift+Z from the GUI.
 #[tauri::command]
-pub fn history_redo(
+pub async fn history_redo<R: tauri::Runtime>(
     expected_revision: u64,
-    state: State<AppState>,
-    requests: State<crate::ai_service::Requests>,
+    app: tauri::AppHandle<R>,
 ) -> Result<HistoryStep, String> {
-    history_step(&state, &requests, StepKind::Redo, expected_revision)
+    run_history_step(app, StepKind::Redo, expected_revision).await
 }
 
 /// A click on a History entry: move the cursor so `level` entries are applied.
 #[tauri::command]
-pub fn history_jump(
+pub async fn history_jump<R: tauri::Runtime>(
     level: usize,
     expected_total: usize,
     expected_revision: u64,
-    state: State<AppState>,
-    requests: State<crate::ai_service::Requests>,
+    app: tauri::AppHandle<R>,
 ) -> Result<HistoryStep, String> {
-    history_step(
-        &state,
-        &requests,
+    run_history_step(
+        app,
         StepKind::Jump {
             level,
             total: expected_total,
         },
         expected_revision,
     )
+    .await
 }
 
 /// One page of the history, newest first: up to `limit` (at most 64) entries
 /// below level `before`, or the newest ones.
 #[tauri::command]
-pub fn history_page(
+pub async fn history_page(
     expected_revision: u64,
     before: Option<usize>,
     limit: Option<usize>,
-    state: State<AppState>,
+    app: tauri::AppHandle,
 ) -> Result<crate::state::HistoryPage, String> {
-    let mut inner = state.lock_inner();
-    inner.refuse_in_transaction()?;
-    inner.check_revision(Some(expected_revision))?;
-    // A journal read must describe the same entries as the live cursor.
-    inner.try_sync_history().map_err(String::from)?;
-    if inner.undo.journaled() && inner.undo.is_dirty() {
-        return Err("History is not synchronized".into());
-    }
-    inner
-        .undo
-        .history_page(
-            before,
-            limit.unwrap_or(crate::state::HISTORY_PAGE),
-            &inner.project.properties,
-        )
-        .map_err(String::from)
+    let limit = limit.unwrap_or(crate::state::HISTORY_PAGE);
+    read_history(app, expected_revision, move |inner| {
+        let read = inner
+            .undo
+            .capture_history_page(before, limit, &inner.project.properties)?;
+        Ok((read, ()))
+    })
+    .await
+    .map(|(page, ())| page)
 }
 
-/// Where the history is kept and the space it occupies.
+/// The levels of the history a History view holds are not current: `known`
+/// lists the entry ids it holds from level `from` upward. The reply keeps the
+/// view's first `kept` levels and carries every newer one, newest first, so an
+/// edit, merge, undo or redo sends only what changed.
 #[tauri::command]
-pub fn history_info(state: State<AppState>) -> crate::state::HistoryInfo {
-    let mut inner = state.lock_inner();
-    inner.sync_history();
-    inner.undo.history_info()
+pub async fn history_since(
+    expected_revision: u64,
+    from: usize,
+    known: Vec<u64>,
+    app: tauri::AppHandle,
+) -> Result<HistoryUpdate, String> {
+    read_history(app, expected_revision, move |inner| {
+        inner
+            .undo
+            .capture_history_since(from, &known, &inner.project.properties)
+    })
+    .await
+    .map(|(page, kept)| HistoryUpdate { page, kept })
+}
+
+/// The newest levels of the history above those a view keeps.
+#[derive(Debug, Clone, Serialize)]
+pub struct HistoryUpdate {
+    #[serde(flatten)]
+    pub page: crate::state::HistoryPage,
+    /// Levels `1..=kept` the view holds are unchanged.
+    pub kept: usize,
+}
+
+/// Capture under the lock, read the journal without it, then check that the
+/// history the capture saw is still the current one.
+async fn read_history<T: std::marker::Send + 'static>(
+    app: tauri::AppHandle,
+    expected_revision: u64,
+    capture: impl FnOnce(
+        &AppStateInner,
+    ) -> Result<(crate::state::HistoryPageRead, T), crate::state::HistoryError>
+    + std::marker::Send
+    + 'static,
+) -> Result<(crate::state::HistoryPage, T), String> {
+    let queued = std::time::Instant::now();
+    run_blocking(move || {
+        let started = std::time::Instant::now();
+        let state = app.state::<AppState>();
+        let (read, extra) = {
+            let inner = state.lock_inner();
+            inner.refuse_in_transaction()?;
+            inner.check_revision(Some(expected_revision))?;
+            check_history_page(&inner, inner.undo.total_levels())?;
+            capture(&inner)?
+        };
+        let captured = std::time::Instant::now();
+        let page = read.read()?;
+        log::debug!(
+            "gui: history page entries={} queue={:?} capture={:?} read={:?}",
+            page.entries.len(),
+            started - queued,
+            captured - started,
+            captured.elapsed()
+        );
+        let inner = state.lock_inner();
+        inner.refuse_in_transaction()?;
+        inner.check_revision(Some(expected_revision))?;
+        check_history_page(&inner, page.total)?;
+        Ok((page, extra))
+    })
+    .await
+}
+
+/// Where the history is kept and the space it occupies. The size is the
+/// journal's own count of the bytes it wrote, so this never walks the
+/// history directory and stays cheap on every revision.
+#[tauri::command]
+pub async fn history_info(
+    expected_revision: u64,
+    app: tauri::AppHandle,
+) -> Result<crate::state::HistoryInfo, String> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let inner = state.lock_inner();
+        inner.check_revision(Some(expected_revision))?;
+        // A relocation in flight has no settled home to report yet.
+        check_history_page(&inner, inner.undo.total_levels())?;
+        Ok(inner.undo.history_info())
+    })
+    .await
 }
 
 /// Drop all but the newest `keep` entries (never one that is undone).
 #[tauri::command]
-pub fn history_clear_older(
+pub async fn history_clear_older<R: tauri::Runtime>(
     keep: usize,
     expected_revision: u64,
     expected_total: usize,
     expected_applied: usize,
-    state: State<AppState>,
-    requests: State<crate::ai_service::Requests>,
+    app: tauri::AppHandle<R>,
 ) -> Result<HistoryClearOutcome, String> {
-    let mut inner = state.lock_inner();
-    if agent_editing(&inner, &requests) {
-        return Ok(HistoryClearOutcome::Refused {
-            reason: HistoryRefusal::AgentEditing,
-        });
-    }
-    clear_confirmed_history(
-        &mut inner,
-        keep,
-        expected_revision,
-        expected_total,
-        expected_applied,
-    )
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let requests = app.state::<crate::ai_service::Requests>();
+        let mut inner = state.lock_inner();
+        if agent_editing(&inner, &requests) {
+            return Ok(HistoryClearOutcome::Refused {
+                reason: HistoryRefusal::AgentEditing,
+            });
+        }
+        clear_confirmed_history(
+            &mut inner,
+            keep,
+            expected_revision,
+            expected_total,
+            expected_applied,
+        )
+    })
+    .await
 }
 
 fn clear_confirmed_history(
@@ -2829,7 +3041,8 @@ impl HistoryClearOutcome {
     }
 }
 
-#[tauri::command]
+// Off the main thread: see `crate::status_polls`.
+#[tauri::command(async)]
 pub fn get_undo_state(state: State<AppState>) -> UndoState {
     let inner = state.lock_inner();
     UndoState {
@@ -2890,6 +3103,39 @@ pub fn end_owned_undo_gesture(
 }
 
 #[cfg(test)]
+mod save_capture_tests {
+    use super::*;
+
+    #[test]
+    fn clip_save_captures_authored_data_and_publishes_the_original_text() {
+        let source = "@project \"Example\"\n@clip unplaced | length: 1q\n";
+        let temporary = tempfile::tempdir().unwrap();
+        let state = AppState::new();
+        {
+            let mut inner = state.lock_inner();
+            inner.audio.set_automatic_preload(false);
+            install_clip_project(
+                &mut inner,
+                temporary.path().join("Source.ocp"),
+                crate::state::clip_document::Candidate::parse(source.into()).unwrap(),
+                true,
+            )
+            .unwrap();
+        }
+        let target = temporary.path().join("Copy.ocp");
+        let request = snapshot_for_save(Some(target.display().to_string()), &state).unwrap();
+        let SaveDocument::Clips(document) = &request.document else {
+            panic!("a clip save must capture its authored document");
+        };
+        assert_eq!(document.clips[0].name, "unplaced");
+        let published = save_captured(request, &state).unwrap();
+        assert!(published.published);
+        assert!(published.snapshot.is_none());
+        assert_eq!(std::fs::read_to_string(target).unwrap(), source);
+    }
+}
+
+#[cfg(test)]
 mod history_step_tests {
     use super::*;
 
@@ -2926,6 +3172,193 @@ mod history_step_tests {
     }
 
     #[test]
+    fn background_read_skips_only_the_exact_desktop_publication() {
+        let state = AppState::new();
+        let mut inner = state.lock_inner();
+        let base = DocumentBase::capture(&inner);
+        assert!(project_if_changed(&inner, None).is_some());
+        assert!(project_if_changed(&inner, Some(base)).is_none());
+        inner.workspace_epoch += 1;
+        assert!(project_if_changed(&inner, Some(base)).is_some());
+        let saved = DocumentBase::capture(&inner);
+        inner.save_epoch += 1;
+        assert!(project_if_changed(&inner, Some(saved)).is_some());
+        let inverse = DocumentBase::capture(&inner);
+        inner.content_epoch += 1;
+        let recovery = project_if_changed(&inner, Some(inverse)).unwrap();
+        assert_eq!(recovery.revision, inverse.revision);
+        assert_eq!(recovery.content_epoch, inner.content_epoch);
+        assert!(recovery.edit_patch.is_none());
+    }
+
+    #[test]
+    fn clip_source_and_history_send_sparse_publications_with_the_previous_base() {
+        let source = r#"// 🎛 Opening
+@clip a | length: 1q
+@clip b | length: 1q
+@track row
+  clip: a [0 - 1]
+  clip: b [1 - 2]
+"#;
+        let edited = source.replace("Opening", "Closing");
+        let temporary = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_builder()
+            .manage(AppState::new())
+            .manage(crate::ai_service::Requests::default())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let state = app.state::<AppState>();
+        {
+            let mut inner = state.lock_inner();
+            inner.audio.set_automatic_preload(false);
+            install_clip_project(
+                &mut inner,
+                temporary.path().join("History.ocp"),
+                crate::state::clip_document::Candidate::parse(source.into()).unwrap(),
+                true,
+            )
+            .unwrap();
+        }
+        let base = DocumentBase::capture(&state.lock_inner());
+        let patch = serde_json::from_value(serde_json::json!({
+            "base": base,
+            "source_units": source.encode_utf16().count(),
+            "edits": [["// 🎛 ".encode_utf16().count(), 4, "Clos"]],
+        }))
+        .unwrap();
+        let publication = tauri::async_runtime::block_on(apply_clip_source(
+            None,
+            Some(patch),
+            base.revision,
+            &state,
+        ))
+        .unwrap();
+        let wire = serde_json::to_value(publication).unwrap();
+        assert_eq!(
+            wire["edit_patch"]["base"],
+            serde_json::to_value(base).unwrap()
+        );
+        assert_eq!(wire["authored"]["project"]["clips"], serde_json::json!([]));
+        assert_eq!(wire["authored"]["project"]["tracks"], serde_json::json!([]));
+        assert_eq!(wire["edit_patch"]["prefix"], "// 🎛 ".encode_utf16().count());
+        assert_eq!(wire["dsl_source"], "Clos");
+        for (kind, expected) in [
+            (StepKind::Undo, source),
+            (StepKind::Redo, edited.as_str()),
+            (StepKind::Jump { level: 0, total: 1 }, source),
+        ] {
+            let base = DocumentBase::capture(&state.lock_inner());
+            let handle = app.handle().clone();
+            let reply = tauri::async_runtime::block_on(async {
+                match kind {
+                    StepKind::Undo => history_undo(base.revision, handle).await,
+                    StepKind::Redo => history_redo(base.revision, handle).await,
+                    StepKind::Jump { level, total } => {
+                        history_jump(level, total, base.revision, handle).await
+                    }
+                }
+            })
+            .unwrap();
+            let wire = serde_json::to_value(reply).unwrap();
+            assert_eq!(wire["status"], "applied");
+            let after = &wire["snapshot"];
+            assert_eq!(
+                after["edit_patch"]["base"],
+                serde_json::to_value(base).unwrap()
+            );
+            assert_eq!(after["authored"]["project"]["clips"], serde_json::json!([]));
+            assert_eq!(
+                after["authored"]["project"]["tracks"],
+                serde_json::json!([])
+            );
+            assert_eq!(state.lock_inner().dsl_source, expected);
+        }
+    }
+
+    #[test]
+    fn score_source_and_history_omit_the_unchanged_score_columns() {
+        let state = AppState::new();
+        let source = r#"@project "Tempo"
+  tempo: 131
+@preset keys
+  source: soundfont
+  program: 0
+@track keys | preset: keys, instrument: piano/acoustic_grand
+"#;
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        update_dsl_inner(source.into(), &mut inner).unwrap();
+        let before = DocumentBase::capture(&inner);
+        let edited = source.replace("131", "132");
+        let (after, _) = update_dsl_inner(edited.clone(), &mut inner).unwrap();
+        assert_eq!(inner.dsl_source, edited);
+        let wire = serde_json::to_value(EditReply::from(after)).unwrap();
+        assert!(wire.get("authored").is_none());
+        assert_eq!(
+            wire["edit_patch"]["base"],
+            serde_json::to_value(before).unwrap()
+        );
+        let check_tempo = |wire: &serde_json::Value, tempo: f64| {
+            let headers = wire["edit_patch"]["score"]["headers"].as_array().unwrap();
+            let field = headers.iter().find(|pair| pair[0] == "properties").unwrap();
+            assert_eq!(
+                field[1]["Fields"]["put"],
+                serde_json::json!([["tempo", {"Set": tempo}]])
+            );
+        };
+        check_tempo(&wire, 132.0);
+        assert_eq!(wire["edit_patch"]["score"]["tracks"]["length"], 1);
+        assert_eq!(wire["project"]["tracks"], serde_json::json!([]));
+        assert_eq!(wire["project"]["presets"], serde_json::json!([]));
+        assert_eq!(wire["dsl_source"], "2");
+        let before = DocumentBase::capture(&inner);
+        drop(inner);
+        let answer = history_step(
+            &state,
+            &crate::ai_service::Requests::default(),
+            StepKind::Undo,
+            before.revision,
+        )
+        .unwrap();
+        let wire = serde_json::to_value(answer).unwrap();
+        assert_eq!(
+            wire["snapshot"]["edit_patch"]["base"],
+            serde_json::to_value(before).unwrap()
+        );
+        check_tempo(&wire["snapshot"], 131.0);
+    }
+
+    #[test]
+    fn history_uses_the_published_score_during_a_mixer_touch() {
+        let state = edited();
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        let old_project = inner.project.clone();
+        inner.project.properties.tempo = 141.0;
+        inner.mixer_touch = Some(crate::state::MixerTouch {
+            target: "channel".into(),
+            old_project,
+        });
+        let published = snapshot(&inner);
+        drop(inner);
+        let step = current_step(
+            &state,
+            &crate::ai_service::Requests::default(),
+            StepKind::Undo,
+        )
+        .unwrap();
+        let expected = EditReply::between(
+            DocumentBase::from_snapshot(&published),
+            &published,
+            snapshot(&state.lock_inner()),
+        );
+        assert_eq!(
+            serde_json::to_value(step).unwrap()["snapshot"],
+            serde_json::to_value(expected).unwrap()
+        );
+    }
+
+    #[test]
     fn a_stale_gui_step_never_moves_the_current_history_cursor() {
         let state = edited();
         let requests = crate::ai_service::Requests::default();
@@ -2954,20 +3387,44 @@ mod history_step_tests {
 
     #[test]
     fn confirmed_clear_requires_the_same_document_and_history_cursor() {
-        let state = edited();
-        let mut inner = state.lock_inner();
-        let revision = inner.revision;
-        // An external replacement can have the same number of entries.
-        inner.bump_revision();
-        assert!(clear_confirmed_history(&mut inner, 0, revision, 1, 1).is_err());
-        let current = inner.revision;
-        assert!(clear_confirmed_history(&mut inner, 0, current, 1, 0).is_err());
-        assert_eq!(inner.undo.total_levels(), 1);
-        assert_eq!(inner.undo.applied_level(), 1);
+        let app = tauri::test::mock_builder()
+            .manage(edited())
+            .manage(crate::ai_service::Requests::default())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let state = app.state::<AppState>();
+        let (revision, current) = {
+            let mut inner = state.lock_inner();
+            let revision = inner.revision;
+            // An external replacement can have the same number of entries.
+            inner.bump_revision();
+            (revision, inner.revision)
+        };
+        let clear = |revision, applied| {
+            tauri::async_runtime::block_on(history_clear_older(
+                0,
+                revision,
+                1,
+                applied,
+                app.handle().clone(),
+            ))
+        };
+        let status = || get_undo_state(app.state::<AppState>());
+        assert!(clear(revision, 1).is_err());
+        assert!(clear(current, 0).is_err());
+        {
+            let inner = state.lock_inner();
+            assert_eq!(inner.undo.total_levels(), 1);
+            assert_eq!(inner.undo.applied_level(), 1);
+        }
+        assert!(status().can_undo);
         assert!(matches!(
-            clear_confirmed_history(&mut inner, 0, current, 1, 1).unwrap(),
+            clear(current, 1).unwrap(),
             HistoryClearOutcome::Cleared { dropped: 1, .. }
         ));
+        let final_status = status();
+        assert!(!final_status.can_undo);
+        assert!(!final_status.can_redo);
     }
 
     #[test]
@@ -3027,10 +3484,10 @@ mod history_step_tests {
         assert_eq!(state.lock_inner().project.properties.tempo, 133.0);
         state.rollback_transaction().unwrap();
         let step = current_step(&state, &requests, StepKind::Undo).unwrap();
-        let HistoryStep::Applied { brief, snapshot } = step else {
+        let HistoryStep::Applied { brief, .. } = step else {
             panic!("the undo runs once the batch is gone");
         };
-        assert_eq!(snapshot.project.properties.tempo, 120.0);
+        assert_eq!(state.lock_inner().project.properties.tempo, 120.0);
         let brief = brief.unwrap();
         assert_eq!(
             brief.changes.changes,

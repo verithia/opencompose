@@ -28,7 +28,7 @@ impl Project {
     /// Build an ephemeral playback score. Never serialize this projection
     /// back into the authored document.
     pub fn lower(&self) -> Result<score::Project> {
-        self.lower_for(ScorePurpose::Playback)
+        self.checked_for_lowering()?.playback()
     }
     /// Keep disconnected voices when a consumer reads the source performance.
     pub fn lower_for(&self, purpose: ScorePurpose) -> Result<score::Project> {
@@ -40,7 +40,8 @@ impl Project {
         purpose: ScorePurpose,
         capabilities: &validation::Capabilities,
     ) -> Result<score::Project> {
-        self.project_score(purpose, capabilities, None, None, None)
+        self.checked_for_lowering()?
+            .project_score(purpose, capabilities, None, None, None)
     }
     /// Build only the native presets needed to bind authored output names.
     /// Each reusable preset is inspected once for the current projection.
@@ -182,7 +183,7 @@ impl Project {
         capabilities: &validation::Capabilities,
     ) -> Result<ExportScore> {
         let mut contributions = ContributionMap::default();
-        let score = self.project_score(
+        let score = self.checked_for_lowering()?.project_score(
             ScorePurpose::FullPerformance,
             capabilities,
             None,
@@ -196,7 +197,7 @@ impl Project {
     }
     /// Supply a prepared receiver zone when the host allocates MPE notes.
     pub fn lower_with_mpe(&self, mpe: Option<score::MpeConfig>) -> Result<score::Project> {
-        self.project_score(
+        self.checked_for_lowering()?.project_score(
             ScorePurpose::Playback,
             &validation::Capabilities::default(),
             mpe,
@@ -204,20 +205,89 @@ impl Project {
             None,
         )
     }
+
+    /// Prepare an editor candidate and retain its validated identity watermark
+    /// even when the document contains an unsupported playback feature.
+    pub fn prepare_playback(&mut self) -> Result<score::Project> {
+        let checked = self.checked_for_lowering()?;
+        let last_id = checked.last_id;
+        let score = checked.playback();
+        self.identity_high_water = last_id;
+        score
+    }
+}
+
+impl CheckedProject<'_> {
+    pub(super) fn playback(&self) -> Result<score::Project> {
+        self.playback_with(None)
+    }
+
+    pub(super) fn playback_with(
+        &self,
+        fill: Option<&mut cache::Refill<'_>>,
+    ) -> Result<score::Project> {
+        self.project_score_filling(
+            ScorePurpose::Playback,
+            &validation::Capabilities::default(),
+            None,
+            None,
+            None,
+            fill,
+        )
+    }
+
+    pub(super) fn playback_reusing(
+        &self,
+        previous: &LoweringCache,
+    ) -> (Result<score::Project>, LoweringCache) {
+        let mut fill = cache::Refill::new(previous, &self.document.clock);
+        let score = self.playback_with(Some(&mut fill));
+        (score, fill.finish())
+    }
+
     pub(super) fn project_score(
+        &self,
+        purpose: ScorePurpose,
+        capabilities: &validation::Capabilities,
+        mpe: Option<score::MpeConfig>,
+        contributions: Option<&mut ContributionMap>,
+        preview: Option<&projection::Scope<'_>>,
+    ) -> Result<score::Project> {
+        self.project_score_filling(purpose, capabilities, mpe, contributions, preview, None)
+    }
+
+    fn project_score_filling(
         &self,
         purpose: ScorePurpose,
         capabilities: &validation::Capabilities,
         mpe: Option<score::MpeConfig>,
         mut contributions: Option<&mut ContributionMap>,
         preview: Option<&projection::Scope<'_>>,
+        fill: Option<&mut cache::Refill<'_>>,
     ) -> Result<score::Project> {
-        let properties = self.properties();
+        crate::probe::record(crate::probe::Stage::Lowering);
+        let project = self.document;
+        let properties = project.properties();
+        let clock = Clock::new(&properties)?;
         let swing = swing::Grid::from_properties(&properties);
-        let mut plan = self.schedule_for(contributions.as_deref_mut(), preview, swing)?;
+        // Fragments describe ordinary playback only.
+        let mut fill = fill.filter(|_| {
+            purpose == ScorePurpose::Playback
+                && capabilities.is_unknown()
+                && mpe.is_none()
+                && contributions.is_none()
+                && preview.is_none()
+        });
+        let mut plan = project.resolve_schedule(
+            &clock,
+            contributions.as_deref_mut(),
+            preview.map(|scope| &scope.excluded),
+            swing,
+            fill.as_deref_mut(),
+        )?;
         let mut output = score::Project {
-            name: self.name.clone(),
-            ocp_version: self.version.clone(),
+            name: project.name.clone(),
+            ocp_version: project.version.clone(),
             properties,
             presets: vec![],
             tracks: vec![],
@@ -234,48 +304,49 @@ impl Project {
             output.properties.swing = None;
         }
         if purpose != ScorePurpose::Midi {
-            if let Some(s) = self.controls.sources.first() {
+            if let Some(s) = project.controls.sources.first() {
                 return Err(gap(&s.name, PlaybackGap::ClipControlTap));
             }
-            if let Some(l) = self.controls.links.first() {
+            if let Some(l) = project.controls.links.first() {
                 return Err(gap(&l.name, PlaybackGap::UnsupportedControlLinkTarget));
             }
+            if let Some(owner) = plan.placement_processing_gap {
+                return Err(gap(owner, PlaybackGap::PlacementProcessing));
+            }
         }
-        // A pass may end in rests or contain no notes after a slip. Its
-        // authored end still counts towards the arrangement's written length.
-        // Passes belong to one placement's performance. Another placement of
-        // the same clip keeps a separate window list and instrument state.
-        let mut passes = BTreeMap::<(ClipId, PlacementId), Vec<&Occurrence>>::new();
+        // Rebuilt performances need their full windows, including rests and
+        // partial passes. Cached performances already contain that timing.
+        let mut passes: BTreeMap<PlacementId, Vec<&Occurrence>> = plan
+            .instances
+            .keys()
+            .filter(|id| !plan.reused.contains_key(id))
+            .map(|id| (id.placement, Vec::new()))
+            .collect();
         for occurrence in &plan.occurrences {
-            if matches!(occurrence.clip.content, ClipContent::Sample(_)) {
+            if let Some(windows) = passes.get_mut(&occurrence.placement.id) {
+                crate::probe::record(crate::probe::Stage::InstrumentWindow);
+                windows.push(occurrence);
+            }
+        }
+        for instance in plan.instances.values() {
+            if let Some(fragment) = plan.reused.get(&instance.id) {
+                plan.budget.charge(fragment.charge.0)?;
+                plan.budget.payload(fragment.charge.1)?;
+                output.presets.push(fragment.preset_def.clone());
+                output.tracks.push(fragment.track.clone());
+                if let Some(fill) = fill.as_deref_mut() {
+                    fill.keep(instance.id, fragment);
+                }
                 continue;
             }
-            if matches!(occurrence.clip.content, ClipContent::Instrument(_)) {
-                passes
-                    .entry((occurrence.clip.id, occurrence.placement.id))
-                    .or_default()
-                    .push(occurrence);
-            }
-            let p = occurrence.placement;
-            let f = &p.fades;
-            if purpose != ScorePurpose::Midi
-                && (f.fade_in.is_some()
-                    || f.fade_out.is_some()
-                    || f.crossfade.is_some()
-                    || p.trim.is_some()
-                    || p.stereo_offset.is_some())
-            {
-                return Err(gap(&occurrence.clip.name, PlaybackGap::PlacementProcessing));
-            }
-        }
-        let mut clock = None;
-        for instance in plan.instances.values() {
+            crate::probe::record(crate::probe::Stage::Fragment);
+            let before = (plan.budget.work, plan.budget.payload);
             let key = instance.name.as_str();
             output
                 .presets
                 .push(preset(key, instance.preset, purpose, &mut plan.budget)?);
             let windows = passes
-                .get(&(instance.clip.id, instance.id.placement))
+                .get(&instance.id.placement)
                 .ok_or(LowerError::InvalidProject)?;
             let end = windows
                 .iter()
@@ -296,23 +367,35 @@ impl Project {
                 contributions.as_deref_mut(),
             )?;
             if controlled {
-                if clock.is_none() {
-                    clock = Some(Clock::new(&output.properties)?);
-                }
-                let clock = clock.as_ref().ok_or(LowerError::InvalidProject)?;
                 source.phrases[0].controllers =
-                    sustain::project(instance, windows, clock, &mut plan.budget, mpe)?;
+                    sustain::project(instance, windows, &clock, &mut plan.budget, mpe)?.into();
+            }
+            if let Some(fill) = fill.as_deref_mut() {
+                fill.store(
+                    instance,
+                    cache::Built {
+                        preset: output
+                            .presets
+                            .last()
+                            .cloned()
+                            .ok_or(LowerError::InvalidProject)?,
+                        track: source.clone(),
+                        passes: windows.len(),
+                        charge: (before.0 - plan.budget.work, before.1 - plan.budget.payload),
+                    },
+                );
             }
             output.tracks.push(source);
         }
-        let catalog = routing::PortCatalog::new(self, capabilities);
-        let lookup = routing::OutputLookup::new(self, &catalog, capabilities);
+        let catalog = routing::PortCatalog::new(project, capabilities);
+        let lookup = routing::OutputLookup::new(project, &catalog, capabilities);
         let nodes = if purpose == ScorePurpose::Midi {
             mixer::Nodes::default()
         } else {
-            let samples = media::samples(&mut plan, &mut output, contributions.as_deref_mut())?;
+            let samples =
+                media::samples(&mut plan, &mut output, &clock, contributions.as_deref_mut())?;
             mixer::project(
-                self,
+                project,
                 &mut plan,
                 &lookup,
                 &mut output,
@@ -322,23 +405,32 @@ impl Project {
             )?
         };
         lanes::project(
-            self,
+            project,
             &mut plan,
             &mut output,
+            &clock,
             lanes::Projection {
                 nodes: &nodes,
                 lookup: &lookup,
                 capabilities,
                 purpose,
                 preview,
+                validated: self.validated && capabilities.is_unknown(),
             },
         )?;
         for (i, instance) in plan.instances.values().enumerate() {
             let track = &output.tracks[i];
             sustain::check_automation(track, instance)?;
-            ownership::check(track, &output.presets[i], instance, mpe)?;
+            let fragment = fill
+                .as_ref()
+                .and_then(|f| f.next.get(&instance.id))
+                .map(AsRef::as_ref);
+            ownership::check(track, &output.presets[i], instance, mpe, fragment)?;
         }
-        crate::validate(&output).map_err(LowerError::Score)?;
+        match fill {
+            Some(fill) => fill.validate(&output)?,
+            None => crate::validate(&output).map_err(LowerError::Score)?,
+        }
         Ok(output)
     }
 }
@@ -493,10 +585,10 @@ fn track(
             start: Position::from_quarters(Rational::zero()),
             end: Position::from_quarters(end),
         }),
-        events: vec![],
+        events: Default::default(),
         pedals: vec![],
         hairpins: vec![],
-        controllers: vec![],
+        controllers: Default::default(),
         channel: None,
     };
     let mut pad_notes = BTreeMap::new();
@@ -657,3 +749,6 @@ pub(super) fn source_track(key: &str) -> score::Track {
         input_routes: vec![],
     }
 }
+
+#[cfg(test)]
+mod tests;

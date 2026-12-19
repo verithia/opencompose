@@ -34,17 +34,38 @@
   background: transparent; color: var(--text-secondary); border: 1px solid var(--border); border-radius: 3px;
 }
 .clip-gutter button:hover, .clip-gutter button[aria-pressed=true] { color: var(--text-accent); border-color: currentColor; background: var(--bg-surface); }
+.clip-track-tools {
+  display: flex; align-items: center; gap: 4px; padding-inline: 6px;
+}
+.clip-track-tools button {
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 22px; min-width: 24px; padding-inline: 6px; white-space: nowrap;
+  color: var(--text-secondary); background: transparent; cursor: pointer;
+  font: 500 var(--font-size-sm) var(--font-ui); border: none; border-radius: 3px;
+}
+.clip-track-tools button:hover { color: var(--text-primary); background: var(--bg-surface); }
+.clip-track-tools button[aria-pressed=true] { color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.clip-track-tools button:disabled { opacity: .55; cursor: default; }
+.clip-gutter button:disabled { opacity: .55; cursor: default; }
 .clip-bars, .clip-band {
   flex: 1; min-width: 0; height: 100%;
   position: relative; touch-action: none; cursor: crosshair;
 }
 .clip-ticks { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
 .clip-grid-span { position: absolute; inset: 0 auto 0 0; }
+.clip-beat-tick {
+  position: absolute; bottom: 0; height: 100%; width: 1px;
+  background: var(--border); opacity: .5; pointer-events: none;
+}
+.clip-ticks .clip-beat-tick { height: 30%; opacity: .8; }
 .clip-bars span {
   position: absolute; bottom: 0; height: 75%; font-size: 11px; padding-left: 5px;
   border-left: 1px solid var(--border); font-variant-numeric: tabular-nums; color: var(--text-secondary);
 }
-.clip-lines { position: absolute; inset: var(--ruler-height) 0 0 var(--track-header-width); pointer-events: none; }
+.clip-lines {
+  position: absolute; inset: var(--ruler-height) 0 0 var(--track-header-width);
+  pointer-events: none;
+}
 .clip-lines i, .clip-lines b { position: absolute; height: 100%; width: 1px; background: var(--border); }
 .clip-lines b {
   z-index: 11; width: 1.5px; transform: translateX(-50%); background: var(--accent);
@@ -60,33 +81,52 @@
 }
 .clip-row:nth-child(odd) .clip-band { background: color-mix(in srgb, var(--text-primary) 3%, transparent); }
 .clip-band { box-shadow: inset 0 -1px var(--border); }
-.clip-placements { position: absolute; inset: 0 auto 0 0; pointer-events: none; }
+.clip-placements {
+  --clip-caption-height: 18px; --picture-top: 1px; --picture-bottom: 3px;
+  position: absolute; inset: 0 auto 0 0; pointer-events: none;
+}
 .clip-use, .clip-drop {
   position: absolute; top: 0; height: 100%; border: 0; overflow: hidden; box-sizing: border-box;
   padding: 0; min-width: 0; border-radius: 3px; margin: 0; display: flex; flex-direction: column;
   background: color-mix(in srgb, var(--clip-ink) var(--track-wash, 32%), var(--clip-base, var(--bg-secondary)));
-  color: color-mix(in srgb, var(--clip-ink) var(--ink-level, 60%), var(--text-primary));
   /* An inset outline tracks the exact clip bounds without an expensive
      per-placement shadow repaint during horizontal scrolling. */
   outline: 1px solid color-mix(in srgb, currentColor var(--clip-edge-ink, 80%), var(--bg-primary));
   outline-offset: -1px;
   cursor: grab; touch-action: none;
 }
-.clip-use { min-width: 1px; pointer-events: auto; }
+.clip-use, .clip-automation-seam {
+  color: color-mix(in srgb, var(--clip-ink) var(--ink-level, 60%), var(--text-primary));
+}
+.clip-use { min-width: 1px; pointer-events: auto; z-index: 2; }
 .clip-use span {
-  flex: 0 0 18px; font-size: 11px; line-height: 18px; font-weight: 550; color: var(--text-primary);
+  flex: 0 0 var(--clip-caption-height); font-size: 11px; line-height: var(--clip-caption-height); font-weight: 550; color: var(--text-primary);
   padding-inline: 7px; text-align: left; max-width: 100%; box-sizing: border-box;
 }
-.clip-picture { position: relative; min-height: 0; flex: 1; width: 100%; padding: 1px 0 3px; }
-.clip-use[data-kind=automation] { border-radius: 0; background: color-mix(in srgb, var(--clip-ink) 15%, var(--bg-primary)); }
-.clip-use.inactive { opacity: .48; outline: 1px dashed currentColor; outline-offset: -2px; }
-.clip-use:hover:where(:not([aria-pressed=true])) { outline-color: currentColor; z-index: 2; }
+.clip-picture {
+  position: relative; min-height: 0; flex: 1; width: 100%;
+  padding: var(--picture-top) 0 var(--picture-bottom);
+}
+.clip-automation-anchor-layer {
+  position: absolute; left: 0; top: var(--picture-top);
+  height: calc(100% - var(--picture-top) - var(--picture-bottom));
+}
+.clip-automation-seam {
+  position: absolute; top: var(--picture-top); z-index: 5; pointer-events: none; overflow: visible;
+}
+.clip-automation-seam[data-caption] { top: calc(var(--clip-caption-height) + var(--picture-top)); }
+.clip-automation-seam[data-dimmed] { opacity: .48; }
+/* The curve clips within its own SVG. Let boundary cue dots keep their full radius. */
+.clip-use[data-kind=automation] { z-index: 1; border-radius: 0; overflow: visible; background: color-mix(in srgb, var(--clip-ink) 15%, var(--bg-primary)); }
+.clip-use[data-muted] { z-index: 0; }
+.clip-use.inactive, [data-isolation-muted] .clip-use { opacity: .48; outline: 1px dashed currentColor; outline-offset: -2px; }
+.clip-use:hover:where(:not([aria-pressed=true])) { outline-color: currentColor; z-index: 3; }
 /* Selection strengthens the same edge and reverses the title. Keep the
    thumbnail surface neutral and reserve the thicker frame for keyboard focus. */
 .clip-use[aria-pressed=true] {
   --clip-edge-ink: var(--clip-selected-edge, 80%);
   --title-fill: color-mix(in srgb, var(--clip-ink) 32%, var(--text-primary));
-  z-index: 3;
+  z-index: 4;
   background: color-mix(in srgb, var(--text-primary) 10%, var(--bg-primary));
 }
 .clip-use[aria-pressed=true] span {
@@ -102,7 +142,7 @@
 @media (forced-colors: active) {
   .clip-use[aria-pressed=true] { outline: 2px solid Highlight; outline-offset: -2px; }
 }
-.clip-drop { z-index: 5; pointer-events: none; background: color-mix(in srgb,var(--accent) 30%,transparent); outline: 1px dashed var(--accent); outline-offset: -1px; }
+.clip-drop { z-index: 6; pointer-events: none; background: color-mix(in srgb,var(--accent) 30%,transparent); outline: 1px dashed var(--accent); outline-offset: -1px; }
 .clip-arrangement.timeline-panel { padding-bottom: 0; }
 .clip-arrangement.timeline-panel::after { display: none; }
 .clip-footer {
@@ -138,13 +178,29 @@
 .clip-warning span { overflow-wrap: anywhere; flex: 1; }
 .clip-empty { position: sticky; left: 0; width: fit-content; }
 .clip-bars:focus-visible, .clip-use:focus-visible { outline: 2px solid var(--text-primary); outline-offset: -2px; }
-.clip-use:focus-visible { z-index: 4; outline-style: dashed; }
-.clip-row-button {
-  cursor: pointer; color: inherit; text-align: left; font-family: inherit;
-  border-top: 0; border-bottom: 0; border-right: 0; border-radius: 0;
+.clip-use:focus-visible { z-index: 5; outline-style: dashed; }
+.clip-track-header { gap: 3px; padding-inline: 6px; }
+.clip-track-header > .clip-row-button {
+  display: flex; align-items: center; gap: 5px; flex: 1;
+  height: 100%; min-width: 0; text-align: left; color: inherit;
+  border: 0; border-radius: 0;
 }
-.clip-row-button:hover { background: var(--bg-surface); }
-.clip-row-button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+[data-isolation-muted] .clip-row-button { color: var(--text-muted); }
+.clip-track-header [data-track-action=mute] {
+  position: relative; min-width: 27px; padding-inline-end: 4px;
+}
+.clip-track-header [data-track-action=mute]::after {
+  content: ""; position: absolute; inset: auto 2px 2px auto;
+  border: 3px solid transparent; border-right-color: currentColor; border-bottom-color: currentColor;
+}
+.clip-track-header [data-track-action=mute][aria-busy=true] {
+  border-color: currentColor; border-style: dashed; cursor: progress;
+}
+.clip-track-header [data-isolated] { box-shadow: inset 0 3px var(--text-accent); }
+@media (forced-colors: active) {
+  .clip-track-header [data-isolated] { border-top: 3px solid Highlight; }
+}
+.clip-gutter button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .timeline-label-input {
   position: fixed; z-index: 999; box-sizing: border-box; min-height: 28px;
   background: var(--bg-surface); color: var(--text-primary);
@@ -161,3 +217,15 @@
 .timeline-label-menu .context-menu-heading,
 .timeline-label-menu .context-menu-info dt { max-width: none; white-space: normal; overflow-wrap: anywhere; }
 .timeline-label-input[aria-invalid] { border-color: var(--danger); }
+
+.clip-trim {
+  position: absolute; inset-block: 0; z-index: 1; width: min(20%, 7px);
+  cursor: ew-resize; display: grid; place-items: center;
+}
+.clip-trim[data-trim=start] { left: 0; }
+.clip-trim[data-trim=end] { right: 0; }
+.clip-use:is(:hover, :focus-visible, [aria-pressed=true]) .clip-trim::after {
+  content: ""; width: 2px; height: 35%; border-radius: 1px;
+  background: currentColor; opacity: .45;
+}
+.clip-use .clip-trim:hover::after { opacity: 1; }

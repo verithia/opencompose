@@ -74,8 +74,8 @@ fn moving_between_rows_keeps_note_ownership_and_channel_setup() {
         try_interpret(&p.lower().unwrap(), &InterpretSettings::default()).unwrap()
     };
     let first = events(&doc);
-    let p = doc.tracks[0].placements.remove(0);
-    doc.tracks[1].placements.push(p);
+    let p = doc.tracks[0].make_mut().placements.remove(0);
+    doc.tracks[1].make_mut().placements.push(p);
     assert_eq!(events(&doc), first);
     let mut notes = Vec::new();
     for e in first {

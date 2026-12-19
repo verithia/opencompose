@@ -7,6 +7,8 @@ import { Show } from "solid-js";
 import { cleanup, fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
 import { askDialogMock, invokeMock, makeSavedFile, makeSnapshot, openStepGroups } from "./setup";
 import { store } from "../stores/project";
+import type { PlainEditReply } from "../stores/clipReply";
+import { mountExternalProjectChanges } from "../stores/externalProjectChanges";
 import { AiPanel } from "../components/AiPanel";
 import { WorkspaceChooserDialog } from "../components/WorkspaceChooser";
 import { TooltipLayer } from "../components/Tooltip";
@@ -126,6 +128,8 @@ const CONVERSATION: WireMessage[] = [
 ];
 
 /** Everything a test can steer; the mock below only reads it. */
+const SNAPSHOT_BASE = { document_start: 11, revision: 2, content_epoch: 7, save_epoch: 3, workspace_epoch: 9 };
+
 const backend = {
   sessions: [] as SessionMeta[],
   conversations: {} as Record<string, WireMessage[]>,
@@ -140,7 +144,7 @@ const backend = {
   newCalls: [] as Record<string, unknown>[],
   /** The recalls the panel asked for, and the document they restore. */
   recalls: [] as { sessionId: string; index: number; undoEdits: boolean; confirmed: boolean; token?: unknown }[],
-  recallSnapshot: makeSnapshot(),
+  recallSnapshot: { ...makeSnapshot(), revision: 1 } as PlainEditReply,
   /** Whether the next recall with undo asks before undoing others' edits. */
   needsConfirmation: false,
   /** The token a confirmation was shown for. */
@@ -148,6 +152,7 @@ const backend = {
   /** Saved rows whose message recorded no history position, as `session:index`. */
   missingPositions: new Set<string>(),
   snapshot: null as Promise<unknown> | null,
+  projectBase: null as typeof SNAPSHOT_BASE | null,
   /** The request and conversation of the most recent turn start. */
   lastTurn: null as { requestId: string; sessionId: string } | null,
   /** The turn the backend reports running, if any. */
@@ -187,13 +192,18 @@ function installBackend() {
       case "ai_turn_questions": return [];
       case "ai_cancel": cancelFakeTurn(String(typed.requestId ?? "")); return undefined;
       case "ai_tool_result": return null;
-      case "get_project": return { ...makeSnapshot(), file_path: backend.projectPath };
+      case "get_project":
+        if (backend.projectBase && typed.ifChangedSince && Object.entries(backend.projectBase)
+          .every(([k, value]) => (typed.ifChangedSince as Record<string, unknown>)[k] === value))
+          return null;
+        return { ...makeSnapshot(), ...backend.projectBase, file_path: backend.projectPath };
       case "workspace_current":
         return {
           path: backend.workspacePath,
           name: backend.workspacePath ? backend.workspacePath.split("/").pop() ?? null : null,
           detached: backend.workspacePath === null,
           projects: [],
+          selection_epoch: backend.projectBase?.workspace_epoch,
         };
       case "workspaces_list": return backend.recents;
       case "workspace_open": {
@@ -282,6 +292,7 @@ function installBackend() {
           return {
             status: "needs_confirmation",
             others: [{ author: { kind: "person" }, count: 3 }],
+            more_edits: 2,
             token: backend.confirmationToken,
           };
         }
@@ -394,11 +405,12 @@ beforeEach(() => {
   backend.loadedCompacted = false;
   backend.newCalls = [];
   backend.recalls = [];
-  backend.recallSnapshot = makeSnapshot();
+  backend.recallSnapshot = { ...makeSnapshot(), revision: 1 };
   backend.needsConfirmation = false;
   backend.confirmationToken = { applied: 4, newest: 99 };
   backend.missingPositions = new Set();
   backend.snapshot = null;
+  backend.projectBase = null;
   backend.lastTurn = null;
   backend.active = null;
   backend.compactedSessions = [];
@@ -1588,6 +1600,7 @@ describe("conversation switcher", () => {
 
 describe("the draft and the open conversation outlive the panel", () => {
   it("keeps text and media in the sending conversation if its snapshot arrives after a switch", async () => {
+    backend.projectBase = SNAPSHOT_BASE;
     backend.sessions.push(session({ id: "s2", title: "second" }));
     aiSession.setOpen("s1");
     await mountPanel();
@@ -1603,7 +1616,7 @@ describe("the draft and the open conversation outlive the panel", () => {
     aiSession.setAttachments(media);
     fireEvent.input(input(), { target: { value: "Use this take" } });
     fireEvent.click(sendButton());
-    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("sessions_snapshot", { id: "s1", dsl: store.dslSource() }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("sessions_snapshot", { id: "s1", base: SNAPSHOT_BASE }));
     await switchTo("second");
     expect(input().value).toBe("");
     expect(aiSession.attachments()).toEqual([]);
@@ -1619,6 +1632,7 @@ describe("the draft and the open conversation outlive the panel", () => {
   });
 
   it("guards both Send and Enter while preparing a snapshot and drops stale project sends", async () => {
+    backend.projectBase = SNAPSHOT_BASE;
     aiSession.setOpen("s1");
     await mountPanel();
     await waitFor(() => expect(openTitle()).toBe("intro idea"));
@@ -1626,12 +1640,12 @@ describe("the draft and the open conversation outlive the panel", () => {
     backend.snapshot = snapshot.promise;
     fireEvent.input(input(), { target: { value: "One instruction" } });
     fireEvent.click(sendButton());
-    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("sessions_snapshot", { id: "s1", dsl: store.dslSource() }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("sessions_snapshot", { id: "s1", base: SNAPSHOT_BASE }));
     expect(sendButton()).toBeDisabled();
     fireEvent.keyDown(input(), { key: "Enter" });
     fireEvent.click(sendButton());
     expect(invokeMock.mock.calls.filter(([command]) => command === "sessions_snapshot")).toHaveLength(1);
-    store.applyPreviewSnapshot({ ...makeSnapshot(), revision: store.projectRevision + 1 });
+    store.applyPreviewSnapshot({ ...makeSnapshot(), ...SNAPSHOT_BASE, content_epoch: SNAPSHOT_BASE.content_epoch + 1 });
     snapshot.resolve({ sha: "c".repeat(64) });
     await waitFor(() => expect(sendButton()).toBeEnabled());
     expect(backend.lastTurn).toBeNull();
@@ -1639,6 +1653,86 @@ describe("the draft and the open conversation outlive the panel", () => {
     fireEvent.click(sendButton());
     await waitFor(() => expect(backend.lastTurn?.sessionId).toBe("s1"));
     expect(invokeMock.mock.calls.filter(([command]) => command === "ai_turn_start")).toHaveLength(1);
+  });
+
+  it("leaves the draft in place when the host has a different snapshot base", async () => {
+    backend.projectBase = SNAPSHOT_BASE;
+    aiSession.setOpen("s1");
+    await mountPanel();
+    await waitFor(() => expect(openTitle()).toBe("intro idea"));
+    backend.snapshot = Promise.resolve(null);
+
+    fireEvent.input(input(), { target: { value: "Keep this instruction" } });
+    fireEvent.click(sendButton());
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("sessions_snapshot", { id: "s1", base: SNAPSHOT_BASE }));
+    await waitFor(() => expect(sendButton()).toBeEnabled());
+
+    expect(backend.lastTurn).toBeNull();
+    expect(input().value).toBe("Keep this instruction");
+  });
+
+  it("returns the draft when the project changes after preflight but before native admission", async () => {
+    backend.projectBase = SNAPSHOT_BASE;
+    aiSession.setOpen("s1");
+    await mountPanel();
+    await waitFor(() => expect(openTitle()).toBe("intro idea"));
+    backend.snapshot = Promise.resolve({ sha: "d".repeat(64) });
+    const base = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === "ai_turn_start") {
+        throw { kind: "stale_document", message: "The project changed before the turn started" };
+      }
+      return base(command, args);
+    });
+    const text = "Keep the prepared instruction";
+    fireEvent.input(input(), { target: { value: text } });
+    fireEvent.click(sendButton());
+
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("ai_turn_start", expect.objectContaining({
+      sessionId: "s1",
+      documentBase: SNAPSHOT_BASE,
+      messages: expect.arrayContaining([expect.objectContaining({ role: "user", dsl_sha: "d".repeat(64) })]),
+    })));
+    await waitFor(() => expect(sendButton()).toBeEnabled());
+    expect(input().value).toBe(text);
+    expect(backend.lastTurn).toBeNull();
+    expect(messagesOf("user").some(row => row.textContent?.includes(text))).toBe(false);
+  });
+
+  it("uses the toolsets from prompt preparation when starting a new conversation", async () => {
+    backend.projectBase = SNAPSHOT_BASE;
+    await mountPanel();
+    const tools = held();
+    const base = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === "ai_tools" && (args as { toolsets?: string[] })?.toolsets?.includes("project")) {
+        return tools.promise;
+      }
+      return base(command, args);
+    });
+    if (!aiWorkspace.selectedSets()?.includes("project")) aiWorkspace.toggleSet("project");
+    const selection = aiWorkspace.selectedSets();
+    try {
+      fireEvent.input(input(), { target: { value: "Inspect my project" } });
+      fireEvent.click(sendButton());
+      await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("ai_tools", { toolsets: selection }));
+      aiWorkspace.toggleSet("project");
+      tools.resolve([{ name: "project_get", area: "project", description: "Read project", inputSchema: {} }]);
+
+      await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("ai_turn_start", expect.objectContaining({
+        sessionId: "n2",
+        documentBase: SNAPSHOT_BASE,
+        toolsets: selection,
+        messages: expect.arrayContaining([expect.objectContaining({
+          role: "system", content: expect.stringContaining('project_get {"view":"summary"}'),
+        })]),
+      })));
+      expect(invokeMock.mock.calls.some(([command]) => command === "sessions_snapshot")).toBe(false);
+      expect(invokeMock.mock.calls.some(([command]) => command === "ai_build_context")).toBe(false);
+    } finally {
+      invokeMock.mockImplementation(base);
+      await aiWorkspace.ensureToolsets(true);
+    }
   });
 
   it("keeps the draft across an unmount and clears it when another conversation opens", async () => {
@@ -1945,6 +2039,27 @@ describe("recalling a message", () => {
     .find((item) => item.querySelector(".context-menu-label")?.textContent === label)!;
   const plainItem = () => labeledItem("Recall message");
   const undoItem = () => labeledItem("Recall message and undo edits");
+  const sparseRecall = (source: string, prefix = 0): PlainEditReply => {
+    const before = makeSnapshot();
+    const empty = { length: 0, changed: [] };
+    return {
+      ...before,
+      ...SNAPSHOT_BASE,
+      revision: SNAPSHOT_BASE.revision + 1,
+      content_epoch: SNAPSHOT_BASE.content_epoch + 1,
+      project: { ...before.project, presets: [] },
+      dsl_source: source,
+      edit_patch: {
+        base: SNAPSHOT_BASE,
+        authored: null,
+        score: { tracks: empty, buses: empty, definitions: empty, presets: { length: 1, changed: [] } },
+        audio: empty,
+        audio_clips: [],
+        prefix,
+        suffix: 0,
+      },
+    };
+  };
 
   it("offers both recall actions only on a person's row", async () => {
     backend.conversations = { s1: conversation };
@@ -2048,7 +2163,7 @@ describe("recalling a message", () => {
       { role: "assistant", content: "Done." },
     ] };
     const restored = '@project "Recalled"\n  tempo: 90\n';
-    backend.recallSnapshot = { ...makeSnapshot(), dsl_source: restored };
+    backend.recallSnapshot = { ...makeSnapshot(), dsl_source: restored, revision: 1 };
     await mountPanel();
     await openSwitcher();
     fireEvent.click(document.querySelector(".ai-session-row-title")!);
@@ -2082,12 +2197,15 @@ describe("recalling a message", () => {
 
   it("recalls and undoes edits in one command, applying the moved document", async () => {
     backend.conversations = { s1: conversation };
-    const restored = '@project "Recalled"\n  tempo: 90\n';
-    backend.recallSnapshot = { ...makeSnapshot(), dsl_source: restored };
+    backend.projectBase = SNAPSHOT_BASE;
+    const restored = makeSnapshot().dsl_source.replace("128", "90");
+    backend.recallSnapshot = sparseRecall(restored);
+    backend.recallSnapshot.project.properties.tempo = 90;
     await mountPanel();
     await openSwitcher();
     fireEvent.click(document.querySelector(".ai-session-row-title")!);
     await waitFor(() => expect(messageRows()).toHaveLength(4));
+    const reads = invokeMock.mock.calls.filter(([command]) => command === "get_project").length;
 
     fireEvent.contextMenu(messageRows()[2]);
     expect(undoItem().getAttribute("aria-disabled")).not.toBe("true");
@@ -2099,7 +2217,44 @@ describe("recalling a message", () => {
     );
     await waitFor(() => expect(store.dslSource()).toBe(restored));
     await waitFor(() => expect(input().value).toBe("second take"));
+    expect(store.project.properties.tempo).toBe(90);
+    expect(store.project.presets.map(preset => preset.name)).toEqual(["Piano 1"]);
+    expect(invokeMock.mock.calls.filter(([command]) => command === "get_project")).toHaveLength(reads);
     expect(messageRows()).toHaveLength(2);
+  });
+
+  it("adopts the rollback stamp from a failed cut without reloading the project or cutting the conversation", async () => {
+    backend.conversations = { s1: conversation };
+    backend.projectBase = SNAPSHOT_BASE;
+    const source = makeSnapshot().dsl_source;
+    const rollback = sparseRecall("", source.length);
+    const base = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === "ai_recall") {
+        for (const handler of handlers.agent_project_changed ?? []) {
+          handler({ payload: { snapshot: rollback, replaces_document: false } });
+        }
+        throw new Error("the session store refused the recall");
+      }
+      return base(command, args);
+    });
+    await mountPanel();
+    const unmount = mountExternalProjectChanges(Promise.resolve());
+    try {
+      await openSwitcher();
+      fireEvent.click(document.querySelector(".ai-session-row-title")!);
+      await waitFor(() => expect(messageRows()).toHaveLength(4));
+      const reads = invokeMock.mock.calls.filter(([command]) => command === "get_project").length;
+      fireEvent.contextMenu(messageRows()[2]);
+      fireEvent.click(undoItem());
+      await waitFor(() => expect(store.documentRevision()).toBe(rollback.revision));
+      await waitFor(() => expect(aiWorkspace.notice()?.tone).toBe("error"));
+      expect(store.dslSource()).toBe(source);
+      expect(messageRows()).toHaveLength(4);
+      expect(invokeMock.mock.calls.filter(([command]) => command === "get_project")).toHaveLength(reads);
+    } finally {
+      unmount();
+    }
   });
 
   it("asks before undoing edits by another author, and a declined ask changes nothing", async () => {
@@ -2117,10 +2272,10 @@ describe("recalling a message", () => {
     await waitFor(() => expect(askDialogMock).toHaveBeenCalledTimes(1));
     expect(askDialogMock.mock.calls[0][0]).toBe(
       i18n.t("ai.recall.confirm", {
-        edits: i18n.t("ai.recall.otherEdits", {
-          count: "3",
-          author: i18n.t("history.author.person"),
-        }),
+        edits: [
+          i18n.t("ai.recall.otherEdits", { count: "3", author: i18n.t("history.author.person") }),
+          i18n.t("ai.recall.moreEdits", { count: "2" }),
+        ].join(", "),
       }),
     );
     await waitFor(() => expect(backend.recalls).toHaveLength(1));
@@ -2339,7 +2494,7 @@ describe("recalling a message", () => {
     await workspaceStore.open("/Users/me/other");
     await waitFor(() => expect(aiSession.open()).toBeNull());
     const restored = '@project "Recalled"\n  tempo: 90\n';
-    backend.recallSnapshot = { ...makeSnapshot(), dsl_source: restored };
+    backend.recallSnapshot = { ...makeSnapshot(), dsl_source: restored, revision: 1 };
     release();
     await waitFor(() => expect(store.dslSource()).toBe(restored));
     expect(aiSession.open()).toBeNull();
@@ -2368,6 +2523,7 @@ describe("recalling a message", () => {
 
   it("withholds the recall while a turn is still writing the history", async () => {
     backend.conversations = { s1: conversation };
+    backend.projectBase = SNAPSHOT_BASE;
     // The conversation the inherited turn writes is the one on screen: while
     // the turn runs, the panel does not switch to another one.
     aiSession.setOpen("s1");
@@ -2377,6 +2533,7 @@ describe("recalling a message", () => {
     await waitFor(() => expect(messageRows()).toHaveLength(4));
     await waitFor(() => expect(document.querySelector(".ai-turn-orphan")).toBeTruthy());
 
+    expect(invokeMock).toHaveBeenCalledWith("get_project", { ifChangedSince: SNAPSHOT_BASE });
     fireEvent.contextMenu(messageRows()[2]);
     const item = plainItem();
     expect(item.getAttribute("aria-disabled")).toBe("true");

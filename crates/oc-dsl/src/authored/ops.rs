@@ -5,7 +5,7 @@ use super::*;
 use crate::{address::SidechainOwner, units::UnitError};
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 mod definitions;
 mod placement;
@@ -34,6 +34,12 @@ pub enum Repeat {
 }
 
 #[derive(Debug, Clone)]
+pub enum Boundary {
+    Start(Position),
+    End(Position),
+}
+
+#[derive(Debug, Clone)]
 pub enum Edit {
     Move {
         id: PlacementId,
@@ -50,6 +56,10 @@ pub enum Edit {
         id: PlacementId,
         start: Position,
         scope: Scope,
+    },
+    TrimBoundary {
+        id: PlacementId,
+        boundary: Boundary,
     },
     Slip {
         id: PlacementId,
@@ -134,10 +144,12 @@ pub enum EditError {
 }
 type Result<T> = std::result::Result<T, EditError>;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Snapshot {
     project: Project,
     selection: BTreeSet<PlacementId>,
+    // Only immutable declarations can keep this admission across undo.
+    bound_proof: Option<Weak<Project>>,
 }
 
 #[derive(Debug)]
@@ -158,6 +170,23 @@ pub struct Gesture {
     edits: Vec<Edit>,
 }
 
+/// The staged project and source checked together by the editor.
+#[derive(Debug)]
+pub struct CheckedPreview {
+    project: Project,
+    source: String,
+}
+
+impl CheckedPreview {
+    pub fn project(&self) -> &Project {
+        &self.project
+    }
+
+    pub fn into_parts(self) -> (Project, String) {
+        (self.project, self.source)
+    }
+}
+
 impl Editor {
     pub fn new(project: Project, history_capacity: usize) -> Result<Self> {
         Self::with_capabilities(
@@ -167,12 +196,49 @@ impl Editor {
         )
     }
 
+    /// Start from a project whose earlier identity walk may still cover it.
+    pub fn with_proof(
+        project: Project,
+        history_capacity: usize,
+        proof: Option<&SessionProof>,
+    ) -> Result<Self> {
+        let (last_id, bound_proof) = match proof.and_then(|proof| {
+            let ids = proof.editor_base_ids(&project, None)?;
+            Some((ids.max(project.identity_high_water), proof.base_handle()))
+        }) {
+            Some((last_id, bound_proof)) => (last_id, Some(bound_proof)),
+            None => (
+                project
+                    .checked_last_id_with(proof)
+                    .map_err(|_| EditError::Invalid)?,
+                None,
+            ),
+        };
+        Self::checked(
+            project,
+            history_capacity,
+            validation::Capabilities::default(),
+            last_id,
+            bound_proof,
+        )
+    }
+
     pub fn with_capabilities(
         project: Project,
         history_capacity: usize,
         capabilities: validation::Capabilities,
     ) -> Result<Self> {
         let last_id = project.checked_last_id().map_err(|_| EditError::Invalid)?;
+        Self::checked(project, history_capacity, capabilities, last_id, None)
+    }
+
+    fn checked(
+        project: Project,
+        history_capacity: usize,
+        capabilities: validation::Capabilities,
+        last_id: u64,
+        bound_proof: Option<Weak<Project>>,
+    ) -> Result<Self> {
         if history_capacity == 0 {
             return Err(EditError::Limit);
         }
@@ -182,6 +248,7 @@ impl Editor {
             active: Snapshot {
                 project,
                 selection: BTreeSet::new(),
+                bound_proof,
             },
             undo: VecDeque::new(),
             redo: Vec::new(),
@@ -219,7 +286,15 @@ impl Editor {
             .checked_add(1)
             .ok_or(EditError::Limit)
     }
-    fn stage(&self, g: &Gesture) -> Result<Candidate> {
+    fn stage(&self, g: &Gesture) -> Result<(Candidate, String)> {
+        let candidate = self.stage_typed(g)?;
+        // Enforce size and spelling constraints before publication.
+        let source = serialize_checked(&candidate.snapshot.project)
+            .map_err(|e| EditError::Source(Box::new(e)))?;
+        Ok((candidate, source))
+    }
+
+    fn stage_typed(&self, g: &Gesture) -> Result<Candidate> {
         self.stage_with_limit(
             g,
             crate::source_map::SourceLimits::default()
@@ -228,6 +303,34 @@ impl Editor {
         )
     }
     fn stage_with_limit(&self, g: &Gesture, bytes: usize) -> Result<Candidate> {
+        let (candidate, _) = self.stage_session(g, bytes)?;
+        self.check_semantics(&candidate.snapshot.project)?;
+        Ok(candidate)
+    }
+
+    /// Apply a gesture and walk the result's session identities once.
+    fn stage_session(&self, g: &Gesture, bytes: usize) -> Result<(Candidate, u64)> {
+        let candidate = self.apply_gesture(g, bytes)?;
+        let ids = candidate
+            .snapshot
+            .project
+            .walk_ids()
+            .map_err(|_| EditError::Invalid)?;
+        Ok((candidate, ids))
+    }
+
+    fn apply_gesture(&self, g: &Gesture, bytes: usize) -> Result<Candidate> {
+        let mut candidate = self.gesture_candidate(g, bytes)?;
+        let actual = candidate.snapshot.project.revision;
+        for edit in &g.edits {
+            candidate.apply(edit)?;
+            candidate.snapshot.project.revision = actual;
+        }
+        candidate.snapshot.project.identity_high_water = candidate.ids.last;
+        Ok(candidate)
+    }
+
+    fn gesture_candidate(&self, g: &Gesture, bytes: usize) -> Result<Candidate> {
         if !Arc::ptr_eq(&self.owner, &g.owner) {
             return Err(EditError::ForeignEditor);
         }
@@ -238,43 +341,189 @@ impl Editor {
                 actual,
             });
         }
-        let mut candidate = Candidate {
-            snapshot: self.active.clone(),
+        Ok(Candidate {
+            snapshot: Snapshot {
+                project: self.active.project.clone(),
+                selection: self.active.selection.clone(),
+                bound_proof: None,
+            },
             ids: Ids {
                 last: self.last_id,
                 copies: CopyBudget(bytes),
             },
             clock: Clock::new(&self.project().properties())?,
+        })
+    }
+
+    /// Stage one single-placement move or trim without reopening source or
+    /// repeating a walk of identities that this operation cannot change.
+    /// The proof must cover the exact declarations in the active snapshot.
+    /// Semantic validation remains required before publication.
+    /// Check the caller's placement slot against the gesture ID before use.
+    pub fn defer_placement(
+        &self,
+        gesture: &Gesture,
+        proof: &SessionProof,
+        row: usize,
+        slot: usize,
+    ) -> Result<Option<Deferred<'_>>> {
+        let original = self.project();
+        let Some(track) = original.tracks.get(row) else {
+            return Ok(None);
         };
-        for edit in &g.edits {
-            candidate.apply(edit)?;
-            candidate.snapshot.project.revision = actual;
+        let Some(edit) = gesture.single_edit() else {
+            return Ok(None);
+        };
+        let id = match edit {
+            Edit::Move {
+                id,
+                scope: Scope::Single,
+                ..
+            } => *id,
+            Edit::TrimBoundary { id, .. } => *id,
+            _ => return Ok(None),
+        };
+        if track
+            .placements
+            .get(slot)
+            .is_none_or(|placement| placement.id != id)
+        {
+            return Ok(None);
         }
-        candidate.snapshot.project.identity_high_water = candidate.ids.last;
-        let p = &candidate.snapshot.project;
-        p.check_session().map_err(|_| EditError::Invalid)?;
-        // Only the completed gesture is a publication candidate. Intermediate
-        // positions may overlap, and valid controller data may lack a player.
-        if let Some(issue) = p
+        let Some(ids) = proof.editor_base_ids(original, self.active.bound_proof.as_ref()) else {
+            return Ok(None);
+        };
+        let bytes = crate::source_map::SourceLimits::default()
+            .document
+            .max_decoded_bytes;
+        let mut candidate = self.gesture_candidate(gesture, bytes)?;
+        let destination = match edit {
+            Edit::Move { to, start, .. } => {
+                candidate.shift_single(row, slot, placement::Change::Move(*to), start)?
+            }
+            Edit::TrimBoundary { boundary, .. } => {
+                candidate.trim_boundary_at(row, slot, boundary)?;
+                (row, slot)
+            }
+            _ => unreachable!("only a single move or boundary trim has a placement slot"),
+        };
+        let mut project = candidate.snapshot.project;
+        project.identity_high_water = candidate.ids.last;
+        let eager = !self.capabilities.is_unknown();
+        if eager {
+            self.check_semantics(&project)?;
+        }
+        Ok(Some(Deferred {
+            editor: self,
+            checked: lowering::Checked::from_owner_walk(
+                project,
+                ids,
+                proof.placement_scope((row, slot), destination),
+            ),
+            validated: eager,
+        }))
+    }
+
+    // Only the completed gesture is a publication candidate. Intermediate
+    // positions may overlap, and valid controller data may lack a player.
+    fn check_semantics(&self, project: &Project) -> Result<()> {
+        if let Some(issue) = project
             .validate_with(&self.capabilities)
             .into_iter()
             .find(|f| f.severity() == validation::Severity::Error)
         {
             return Err(EditError::Validation(Box::new(issue)));
         }
-        // The strict reader enforces text-only size and spelling constraints
-        // before a newly generated name or position enters history.
-        serialize_checked(p).map_err(|e| EditError::Source(Box::new(e)))?;
-        Ok(candidate)
+        Ok(())
+    }
+
+    /// Stage a gesture for a source-preserving editor that validates a
+    /// reopened copy of the canonical text itself. The editor's semantic
+    /// validation runs only if that path fails, so a refusal keeps the code
+    /// and precedence of [`Self::with_preview_document`]. Editors with caller
+    /// capabilities validate eagerly, because the copy uses none.
+    pub fn with_deferred_preview<T>(
+        &self,
+        gesture: &Gesture,
+        read: impl FnOnce(&Project, Document<'_>) -> T,
+    ) -> Result<(Deferred<'_>, T)> {
+        self.with_deferred_readback(gesture, |project| {
+            with_serialized_document(project, Default::default(), |document| {
+                read(project, document)
+            })
+        })
+    }
+
+    /// As [`Self::with_deferred_preview`], retaining the declaration index
+    /// so an editor can reuse the canonical readback for later edits.
+    pub fn with_deferred_preview_session<T>(
+        &self,
+        gesture: &Gesture,
+        read: impl FnOnce(&Project, EditSession<'_>) -> T,
+    ) -> Result<(Deferred<'_>, T)> {
+        self.with_deferred_readback(gesture, |project| {
+            with_serialized_edit_session(project, Default::default(), |session| {
+                read(project, session)
+            })
+        })
+    }
+
+    fn with_deferred_readback<T>(
+        &self,
+        gesture: &Gesture,
+        read: impl FnOnce(&Project) -> std::result::Result<T, Diagnostic>,
+    ) -> Result<(Deferred<'_>, T)> {
+        let bytes = crate::source_map::SourceLimits::default()
+            .document
+            .max_decoded_bytes;
+        let (candidate, ids) = self.stage_session(gesture, bytes)?;
+        let project = candidate.snapshot.project;
+        let eager = !self.capabilities.is_unknown();
+        if eager {
+            self.check_semantics(&project)?;
+        }
+        let deferred = Deferred {
+            editor: self,
+            checked: lowering::Checked::from_walk(project, ids),
+            validated: eager,
+        };
+        let project = deferred.checked.project();
+        match read(project) {
+            Ok(result) => Ok((deferred, result)),
+            Err(error) => {
+                deferred.validate()?;
+                Err(EditError::Source(Box::new(error)))
+            }
+        }
+    }
+
+    /// Give a source-preserving editor the exact checked syntax tree. Use
+    /// session IDs from the first argument and byte ranges from the second.
+    pub fn with_preview_document<T>(
+        &self,
+        gesture: &Gesture,
+        read: impl FnOnce(&Project, Document<'_>) -> T,
+    ) -> Result<(Project, T)> {
+        let project = self.stage_typed(gesture)?.snapshot.project;
+        let result = with_serialized_document(&project, Default::default(), |document| {
+            read(&project, document)
+        })
+        .map_err(|e| EditError::Source(Box::new(e)))?;
+        Ok((project, result))
     }
     pub fn preview(&self, g: &Gesture) -> Result<Project> {
-        Ok(self.stage(g)?.snapshot.project)
+        Ok(self.preview_with_source(g)?.project)
+    }
+    pub fn preview_with_source(&self, g: &Gesture) -> Result<CheckedPreview> {
+        let (candidate, source) = self.stage(g)?;
+        Ok(CheckedPreview {
+            project: candidate.snapshot.project,
+            source,
+        })
     }
     pub fn commit(&mut self, g: Gesture) -> Result<u64> {
-        let mut c = self.stage(&g)?;
-        if c.snapshot.project == self.active.project
-            && serialize(&c.snapshot.project) == serialize(&self.active.project)
-        {
+        let (mut c, source) = self.stage(&g)?;
+        if c.snapshot.project == self.active.project && source == serialize(&self.active.project) {
             return Ok(self.project().revision);
         }
         let revision = self.next()?;
@@ -307,7 +556,56 @@ impl Editor {
     }
 }
 
+/// A staged candidate whose identities are checked and whose semantic
+/// validation is still owed to the caller.
+#[derive(Debug)]
+pub struct Deferred<'a> {
+    editor: &'a Editor,
+    checked: lowering::Checked,
+    validated: bool,
+}
+
+impl Deferred<'_> {
+    pub fn project(&self) -> &Project {
+        self.checked.project()
+    }
+
+    /// Inspect the identity proof while the source is still being verified.
+    pub fn checked(&self) -> &lowering::Checked {
+        &self.checked
+    }
+
+    /// The original and new slots of a placement that moved between rows.
+    /// Use the candidate's scope check before publishing any source change.
+    pub fn transfer_slots(&self) -> Option<((usize, usize), (usize, usize))> {
+        self.checked.transfer_slots()
+    }
+
+    /// Run the editor's own semantic validation. Call it before reporting
+    /// any failure of the deferred path so the editor's refusal wins.
+    pub fn validate(&self) -> Result<()> {
+        if self.validated {
+            return Ok(());
+        }
+        self.editor.check_semantics(self.checked.project())
+    }
+
+    /// Release the candidate after a reopened copy of its canonical text
+    /// validated without error, ready to lower without another identity walk.
+    pub fn into_validated(self) -> lowering::Checked {
+        self.checked.validated()
+    }
+}
+
 impl Gesture {
+    /// The edit for a gesture that contains exactly one operation.
+    pub fn single_edit(&self) -> Option<&Edit> {
+        let [edit] = self.edits.as_slice() else {
+            return None;
+        };
+        Some(edit)
+    }
+
     pub fn push(&mut self, edit: Edit) -> Result<()> {
         if self.edits.len() >= crate::source_map::SourceLimits::default().max_index_entries {
             return Err(EditError::Limit);
@@ -354,11 +652,7 @@ impl Ids {
 
 impl Project {
     fn locate(&self, id: PlacementId) -> Result<(usize, usize)> {
-        self.tracks
-            .iter()
-            .enumerate()
-            .find_map(|(t, r)| r.placements.iter().position(|p| p.id == id).map(|i| (t, i)))
-            .ok_or(EditError::Target)
+        self.placement_slot(id).ok_or(EditError::Target)
     }
     fn placed(&self, id: PlacementId) -> Result<&Placement> {
         let (t, i) = self.locate(id)?;
@@ -366,7 +660,7 @@ impl Project {
     }
     fn placed_mut(&mut self, id: PlacementId) -> Result<&mut Placement> {
         let (t, i) = self.locate(id)?;
-        Ok(&mut self.tracks[t].placements[i])
+        Ok(&mut self.tracks[t].make_mut().placements[i])
     }
 }
 
@@ -386,6 +680,7 @@ impl Candidate {
             Edit::Trim { id, start, scope } => {
                 self.shift(*id, placement::Change::Trim, start, *scope)?
             }
+            Edit::TrimBoundary { id, boundary } => self.trim_boundary(*id, boundary)?,
             Edit::Slip { id, offset } => p.placed_mut(*id)?.offset = *offset,
             Edit::Repeat { id, total } => self.repeat(*id, *total)?,
             Edit::Split { id, at, right_name } => self.split(*id, at, right_name.clone())?,
@@ -484,4 +779,208 @@ fn renames_charge_references_before_modifying_the_candidate() {
         assert_eq!(editor.project(), &project);
         assert_eq!(editor.undo_len(), 0);
     }
+}
+
+#[test]
+fn one_placement_stages_at_its_slot_without_changing_linked_rows() {
+    use crate::probe::{self, Stage};
+
+    let project = parse(concat!(
+        "@preset p | source: builtin\n@clip c\n  - d | preset: p\n    C4 q\n",
+        "@track a\n  clip: c [0 - 4], name: first\n",
+        "@track b\n  clip: c [8 - 12], name: second\n  clip: c [16 - 20], name: third\n",
+        "@group g | members: [first, third], link: [move, range]"
+    ))
+    .unwrap();
+    let proof = SessionProof::new(&project).unwrap();
+    let work = probe::scope();
+    let editor = Editor::with_proof(project, 1, Some(&proof)).unwrap();
+    let original = editor.project();
+    let track = &original.tracks[1];
+    let id = track.placements[1].id;
+    let at = |q| Position::from_quarters(Rational::from_i128(q));
+    let movement = |scope| Edit::Move {
+        id,
+        to: track.id,
+        start: at(17),
+        scope,
+    };
+    for edit in [
+        movement(Scope::Single),
+        Edit::TrimBoundary {
+            id,
+            boundary: Boundary::Start(at(17)),
+        },
+    ] {
+        let mut gesture = editor.begin();
+        gesture.push(edit).unwrap();
+        assert!(
+            editor
+                .defer_placement(&gesture, &proof, 0, 0)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            editor
+                .defer_placement(&gesture, &proof, 1, 0)
+                .unwrap()
+                .is_none()
+        );
+        let local = editor
+            .defer_placement(&gesture, &proof, 1, 1)
+            .unwrap()
+            .unwrap();
+        let full = editor.stage_typed(&gesture).unwrap().snapshot.project;
+        assert_eq!(local.project(), &full);
+        assert_eq!(local.project().tracks[1].placements[1].pass.start, at(17));
+        assert_eq!(local.project().tracks[1].placements[0], track.placements[0]);
+        assert!(Shared::ptr_eq(
+            &local.project().tracks[0],
+            &original.tracks[0]
+        ));
+        assert_eq!(local.project().placement_groups, original.placement_groups);
+        assert_eq!(local.transfer_slots(), None);
+        assert!(
+            local
+                .into_validated()
+                .covers_subtree(&proof, EditOwner::Track(1))
+        );
+    }
+    let mut gesture = editor.begin();
+    gesture.push(movement(Scope::Linked)).unwrap();
+    assert!(
+        editor
+            .defer_placement(&gesture, &proof, 1, 1)
+            .unwrap()
+            .is_none()
+    );
+    let linked = editor.stage_typed(&gesture).unwrap().snapshot.project;
+    assert_eq!(linked.tracks[0].placements[0].pass.start, at(1));
+    assert_eq!(linked.tracks[1].placements[1].pass.start, at(17));
+    assert_eq!(linked.placement_groups, original.placement_groups);
+    assert_eq!(work.work(Stage::SessionBase), usize::from(probe::ENABLED));
+    assert_eq!(work.work(Stage::RetainedOwners), 0);
+}
+
+#[test]
+fn deferred_track_transfer_keeps_the_verified_slots_and_rejects_a_changed_base() {
+    use crate::probe::{self, Stage};
+
+    let project = parse(concat!(
+        "@preset p | source: builtin\n@clip c\n  - d | preset: p\n    C4 q\n",
+        "@track a\n  clip: c [0 - 1]\n@track b\n  clip: c [2 - 3]\n@track spare\n",
+    ))
+    .unwrap();
+    let proof = SessionProof::new(&project).unwrap();
+    let mut changed = project.clone();
+    changed.tracks[2].make_mut().muted = true;
+    let stale = SessionProof::new(&changed).unwrap();
+    let editor = Editor::with_proof(project, 1, Some(&proof)).unwrap();
+    let before = editor.project();
+    let mut gesture = editor.begin();
+    gesture
+        .push(Edit::Move {
+            id: before.tracks[1].placements[0].id,
+            to: before.tracks[0].id,
+            start: Position::from_quarters(Rational::from_i128(4)),
+            scope: Scope::Single,
+        })
+        .unwrap();
+    assert!(
+        editor
+            .defer_placement(&gesture, &stale, 1, 0)
+            .unwrap()
+            .is_none()
+    );
+
+    let work = probe::scope();
+    let staged = editor
+        .defer_placement(&gesture, &proof, 1, 0)
+        .unwrap()
+        .unwrap();
+    let slots = Some(((1, 0), (0, 1)));
+    let owner = EditOwner::Tracks(0, 1);
+    assert_eq!(staged.transfer_slots(), slots);
+    let mut checked = staged.into_validated();
+    assert_eq!(checked.track_move_slots(&proof, 0, 1), slots);
+    assert!(checked.covers_subtree(&proof, owner));
+    assert!(!checked.covers_subtree(&stale, owner));
+    assert_eq!(checked.track_move_slots(&stale, 0, 1), None);
+    assert_eq!(work.work(Stage::SessionBase), 0);
+    assert_eq!(work.work(Stage::RetainedOwners), 0);
+    assert_eq!(work.counts().identity_walks, 0);
+    drop(work);
+
+    let full = editor.stage_typed(&gesture).unwrap().snapshot.project;
+    assert_eq!(serialize(checked.project()), serialize(&full));
+    assert_eq!(checked.project(), &full);
+    let unbound = lowering::Checked::new(full).unwrap();
+    let work = probe::scope();
+    assert!(unbound.covers_subtree(&proof, owner));
+    assert!(!unbound.covers_subtree(&stale, owner));
+    assert_eq!(
+        work.work(Stage::RetainedOwners),
+        2 * usize::from(probe::ENABLED)
+    );
+}
+
+#[test]
+fn deferred_placement_requires_proof_for_the_active_snapshot() {
+    use crate::probe::{self, Stage};
+
+    let base = parse(concat!(
+        "@project Song | swing: 0%\n@preset p | source: builtin\n",
+        "@clip c\n  - d | preset: p\n    C4 q\n",
+        "@track a\n  clip: c [0 - 1]\n",
+    ))
+    .unwrap();
+    let proof = SessionProof::new(&base).unwrap();
+    let mut changed_clock = base.clone();
+    changed_clock.clock.swing = Some(-0.0);
+    let mut changed_ids = base.clone();
+    changed_ids.tracks[0].make_mut().id = TrackId(1000);
+    let mut copied_row = base.clone();
+    copied_row.tracks[0] = base.tracks[0].as_ref().clone().into();
+    let mut editor = Editor::with_proof(base, 1, Some(&proof)).unwrap();
+    let movement = |editor: &Editor| {
+        let row = &editor.project().tracks[0];
+        let mut gesture = editor.begin();
+        gesture
+            .push(Edit::Move {
+                id: row.placements[0].id,
+                to: row.id,
+                start: Position::from_quarters(Rational::from_i128(2)),
+                scope: Scope::Single,
+            })
+            .unwrap();
+        gesture
+    };
+    let can_defer = |editor: &Editor, proof: &SessionProof| {
+        editor
+            .defer_placement(&movement(editor), proof, 0, 0)
+            .unwrap()
+            .is_some()
+    };
+
+    for other in [changed_clock, changed_ids, copied_row] {
+        let other_editor = Editor::with_proof(other, 1, Some(&proof)).unwrap();
+        let other_proof = SessionProof::new(other_editor.project()).unwrap();
+        assert!(!can_defer(&editor, &other_proof));
+        assert!(!can_defer(&other_editor, &proof));
+        assert!(can_defer(&other_editor, &other_proof));
+    }
+
+    editor.commit(movement(&editor)).unwrap();
+    assert!(!can_defer(&editor, &proof));
+    let current = SessionProof::new(editor.project()).unwrap();
+    assert!(can_defer(&editor, &current));
+
+    editor.undo().unwrap();
+    let work = probe::scope();
+    assert!(can_defer(&editor, &proof));
+    assert_eq!(work.work(Stage::SessionBase), 0);
+    drop(work);
+
+    editor.redo().unwrap();
+    assert!(!can_defer(&editor, &proof));
 }

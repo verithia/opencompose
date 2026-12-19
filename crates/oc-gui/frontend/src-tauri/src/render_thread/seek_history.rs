@@ -308,7 +308,12 @@ mod tests {
         let mut preview = project.clone();
         preview.tracks[0].mix.mute = true;
         state
-            .load_track_preview(&preview, PathBuf::new(), None, TARGET)
+            .load_track_preview(
+                std::borrow::Cow::Borrowed(&preview),
+                PathBuf::new(),
+                None,
+                TARGET,
+            )
             .unwrap();
         let dormant = state
             .source_tracks

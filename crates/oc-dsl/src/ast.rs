@@ -8,6 +8,9 @@
 //! - Interpreter transforms AST into engine commands
 //! - GUI reads/mutates AST for display/editing
 
+mod event_list;
+pub use event_list::EventList;
+
 use serde::{Deserialize, Serialize};
 
 use crate::address::{
@@ -60,6 +63,7 @@ pub const MIN_GROUP_MEMBERS: usize = 2;
 
 /// Grid the project `swing` percentage moves.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SwingSubdivision {
     /// Off-beat eighths, the historical behaviour.
@@ -714,12 +718,7 @@ fn default_stretch_ratio() -> f64 {
     1.0
 }
 
-/// Largest transposition either way, in semitones.
-pub const MAX_PITCH_SEMITONES: f64 = 24.0;
-
-/// Largest formant displacement either way, in semitones, including the
-/// compensation a clip asks for when it preserves formants while its pitch moves.
-pub const MAX_FORMANT_SEMITONES: f64 = 12.0;
+pub use oc_device_schema::clip_controls::{MAX_FORMANT_SEMITONES, MAX_PITCH_SEMITONES};
 
 /// One point of a clip's optional gain envelope. `position` is in
 /// original-file seconds; `gain_db` is relative to the clip's static `gain_db`
@@ -1499,8 +1498,8 @@ impl Default for VocalHarmony {
 }
 
 /// A track is a single instrument/voice with its content and mix settings
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(from = "TrackWire", into = "TrackWire")]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(from = "TrackWire")]
 pub struct Track {
     pub name: String,
     pub instrument: InstrumentPath,
@@ -2015,7 +2014,7 @@ pub struct Phrase {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playlist_lane: Option<std::num::NonZeroU16>,
     pub time_range: Option<TimeRange>,
-    pub events: Vec<NoteEvent>,
+    pub events: EventList<NoteEvent>,
     /// Sustain-pedal marks; a pedal spans notes, so it is not a note modifier.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pedals: Vec<PedalEvent>,
@@ -2023,8 +2022,8 @@ pub struct Phrase {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hairpins: Vec<HairpinMark>,
     /// Controller events authored in the phrase event stream.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub controllers: Vec<ControllerEvent>,
+    #[serde(default, skip_serializing_if = "EventList::is_empty")]
+    pub controllers: EventList<ControllerEvent>,
     /// MIDI channel override (1-16); None inherits the track channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<u8>,
@@ -3404,6 +3403,34 @@ fn is_one(value: &f64) -> bool {
 /// Upper bound for a lane's smoothing time; longer than any musical gesture.
 pub const MAX_SMOOTHING_MS: f64 = 60_000.0;
 
+/// Control coordinates of a unit cubic. With both axes in 0..=1,
+/// the segment remains within its two endpoint values.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(try_from = "[f64; 4]")]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct AutomationBezier([f64; 4]);
+
+impl AutomationBezier {
+    pub fn coordinates(self) -> [f64; 4] {
+        self.0
+    }
+}
+
+impl TryFrom<[f64; 4]> for AutomationBezier {
+    type Error = &'static str;
+
+    fn try_from(coordinates: [f64; 4]) -> Result<Self, Self::Error> {
+        if coordinates.iter().all(|n| (0.0..=1.0).contains(n)) {
+            Ok(Self(coordinates))
+        } else {
+            Err("Bézier coordinates must be finite and in 0..=1")
+        }
+    }
+}
+
+// All coordinates are finite, so equality is reflexive.
+impl Eq for AutomationBezier {}
+
 /// Shape between one automation point and the next.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -3420,12 +3447,18 @@ pub enum Curve {
     Smooth,
     /// Normalized exponential, shaped by the point’s signed curvature.
     Exponential,
+    /// Normalized cubic with two time and value controls.
+    Bezier(AutomationBezier),
 }
 
 impl Curve {
     /// Whether the curve is linear.
     pub fn is_linear(&self) -> bool {
         *self == Curve::Linear
+    }
+
+    pub fn needs_segments(self) -> bool {
+        matches!(self, Self::Exponential | Self::Bezier(_))
     }
 
     /// Keyword used in the DSL and by the lane editor.
@@ -3436,6 +3469,7 @@ impl Curve {
             Curve::HalfSine => "half_sine",
             Curve::Smooth => "smooth",
             Curve::Exponential => "exponential",
+            Curve::Bezier(_) => "bezier",
         }
     }
 
@@ -3974,6 +4008,13 @@ impl From<&Track> for TrackWire {
 impl From<Track> for TrackWire {
     fn from(track: Track) -> Self {
         Self::from(&track)
+    }
+}
+
+impl Serialize for Track {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // The track's audio pool belongs to the project wire representation.
+        TrackWire::from(self).serialize(serializer)
     }
 }
 

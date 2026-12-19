@@ -257,7 +257,9 @@ fn wide_rational_fields_keep_the_owner_without_panicking_or_rounding() {
     let wide = Rational::new(1, i128::from(u64::MAX) + 1).unwrap();
     {
         let mut inner = state.lock_inner();
-        let placement = &mut inner.authored.as_mut().unwrap().project.tracks[0].placements[0];
+        let placement = &mut inner.authored.as_mut().unwrap().project.tracks[0]
+            .make_mut()
+            .placements[0];
         placement.offset = Some(ClipOffset::Quarters(wide));
         placement.loop_length = Some(PlaybackLength::Quarters(wide));
     }
@@ -326,7 +328,7 @@ fn oversized_event_advances_and_multimegabyte_reads_stay_inline() {
     {
         let mut inner = state.lock_inner();
         let doc = inner.authored.as_mut().unwrap();
-        let ClipContent::Instrument(body) = &mut doc.project.clips[0].content else {
+        let ClipContent::Instrument(body) = &mut doc.project.clips[0].make_mut().content else {
             panic!()
         };
         let events = &mut body.instruments[0].events;
@@ -390,7 +392,11 @@ fn panel_inspection_schema_matches_the_active_reader() {
 
 #[test]
 fn many_one_row_pages_reuse_the_prepared_index() {
-    use crate::agent_tools::clips::targets::{INDEX_BUILDS, WALKS};
+    use crate::{
+        agent_tools::clips::WALKS,
+        state::clip_document::inspection::{BEFORE_INDEX_BUILD, INDEX_BUILDS},
+    };
+    use std::sync::Arc;
     INDEX_BUILDS.set(0);
     WALKS.set(0);
     let mut source = String::from("@track row\n");
@@ -400,7 +406,14 @@ fn many_one_row_pages_reuse_the_prepared_index() {
             i + 1
         ));
     }
-    let state = from_source(source);
+    let state = Arc::new(from_source(source));
+    let captured = Arc::clone(&state);
+    BEFORE_INDEX_BUILD.set(Some(Box::new(move || {
+        assert!(
+            captured.try_lock_inner().is_some(),
+            "index build must release the document"
+        );
+    })));
     let summary = get(&state, json!({"view":"summary"}));
     let mut args = json!({"view":"targets","limit":1,
         "expected_revision":summary["revision"],"expected_content_epoch":summary["content_epoch"]});
@@ -483,10 +496,125 @@ fn target_index_follows_edits_history_and_document_replacement() {
 }
 
 #[test]
+fn scoped_agent_edits_reuse_the_installed_source_reader() {
+    use oc_dsl::probe::{self, Stage};
+
+    let state = state();
+    let clip_id = state.lock_inner().authored.as_ref().unwrap().project.clips[0].id;
+    let path = format!("clip:{}", clip_id.0);
+    let call = |tool, args| clips::dispatch(&state, tool, &args, "agent").unwrap();
+    let extract = || call(ToolId::ProjectExtract, json!({"path": path}));
+    let untouched_definition = || {
+        let inner = state.lock_inner();
+        inner
+            .authored
+            .as_ref()
+            .unwrap()
+            .session
+            .as_ref()
+            .unwrap()
+            .readback(&inner.dsl_source)
+            .unwrap()
+            .project()
+            .clips[1]
+            .clone()
+    };
+    let untouched = untouched_definition();
+
+    let scope = oc_dsl::probe::scope();
+    let original = extract();
+    assert_eq!(scope.counts().parses, 0);
+    drop(scope);
+
+    let session = state.lock_inner().authored.as_mut().unwrap().session.take();
+    assert_eq!(extract(), original);
+    state.lock_inner().authored.as_mut().unwrap().session = session;
+
+    let scope = oc_dsl::probe::scope();
+    let unchanged = call(
+        ToolId::ProjectValidate,
+        json!({"path": path, "dsl": original["dsl_text"]}),
+    );
+    assert_eq!(unchanged["valid"], true, "{unchanged}");
+    assert_eq!(scope.counts().parses, 0);
+    drop(scope);
+
+    let updated = original["dsl_text"]
+        .as_str()
+        .unwrap()
+        .replacen("C4 q", "D4 q", 1);
+    let scope = oc_dsl::probe::scope();
+    let valid = call(
+        ToolId::ProjectValidate,
+        json!({"path": path, "dsl": updated}),
+    );
+    assert_eq!(valid["valid"], true, "{valid}");
+    assert_eq!(scope.counts().parses, usize::from(cfg!(debug_assertions)));
+    assert_eq!(
+        scope.work(Stage::RetainedOwners),
+        usize::from(probe::ENABLED)
+    );
+    drop(scope);
+
+    let scope = oc_dsl::probe::scope();
+    let edit = call(
+        ToolId::ProjectEdit,
+        json!({"path":path, "dsl":updated, "base":original["base"],
+               "expected_revision":original["revision"]}),
+    );
+    assert_eq!(edit["ok"], true, "{edit}");
+    assert_eq!(scope.counts().parses, usize::from(cfg!(debug_assertions)));
+    assert_eq!(
+        scope.work(Stage::RetainedOwners),
+        usize::from(probe::ENABLED)
+    );
+    assert!(oc_dsl::authored::Shared::ptr_eq(
+        &untouched,
+        &untouched_definition(),
+    ));
+    let after = extract();
+    assert_eq!(after["owner"]["id"], clip_id.0);
+    assert_eq!(after["dsl_text"], updated);
+}
+
+#[test]
+fn search_preflights_without_an_index_and_reuses_a_warm_index_without_cloning() {
+    use crate::state::clip_document::inspection::INDEX_BUILDS;
+
+    let state = state();
+    let search = |query| {
+        clips::dispatch(
+            &state,
+            ToolId::ProjectSearch,
+            &json!({"query":query}),
+            "agent",
+        )
+        .unwrap()
+    };
+    let before = INDEX_BUILDS.get();
+    assert_eq!(search("")["code"], "clip.search");
+    assert_eq!(INDEX_BUILDS.get(), before);
+    assert_eq!(search("Keys")["count"], 2);
+    assert_eq!(INDEX_BUILDS.get(), before + 1);
+    let probe = oc_dsl::probe::scope();
+    assert_eq!(search("Keys")["count"], 2);
+    assert_eq!(probe.counts().project_clones, 0);
+    assert_eq!(INDEX_BUILDS.get(), before + 1);
+}
+
+#[test]
 fn search_releases_the_document_lock_and_rechecks_the_working_stamp() {
+    use crate::state::clip_document::inspection::BEFORE_INDEX_BUILD;
     use std::sync::Arc;
 
     let state = Arc::new(state());
+    let captured = Arc::clone(&state);
+    BEFORE_INDEX_BUILD.set(Some(Box::new(move || {
+        assert!(
+            captured.try_lock_inner().is_some(),
+            "index build must release the document"
+        );
+    })));
     let replacement = Candidate::parse(SONG.replace("@track Keys", "@track Bass")).unwrap();
     let captured = Arc::clone(&state);
     BEFORE_SEARCH.set(Some(Box::new(move || {

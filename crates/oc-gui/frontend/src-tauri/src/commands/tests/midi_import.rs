@@ -87,7 +87,7 @@ fn inner_with_a_four_bar_clip() -> AppStateInner {
         hits: Vec::new(),
         color: None,
     });
-    inner.dsl_source = oc_dsl::serialize(&inner.project);
+    inner.dsl_source = oc_dsl::serialize(&inner.project).into();
     inner
 }
 

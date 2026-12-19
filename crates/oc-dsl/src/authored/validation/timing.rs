@@ -3,6 +3,20 @@
 use super::*;
 use window::{Clock, WindowError};
 
+pub(super) fn placement_window(
+    clock: &Clock,
+    placement: &Placement,
+    song_end: Option<Rational>,
+) -> Option<(Rational, Rational)> {
+    let (start, period, total) = clock.span(placement).ok()?;
+    let end = start.checked_add(total).ok()?;
+    let extent = start.checked_add(period).ok()?.max(end);
+    if song_end.is_some_and(|limit| extent > limit) {
+        return None;
+    }
+    Some((start, end))
+}
+
 /// Every project clock is increasing. If neither component grows, the
 /// later point cannot follow the earlier one at any tempo. Opposing changes
 /// require the actual pass clock. A fixed step after a nonzero elapsed term

@@ -64,6 +64,37 @@ fn consistent(p: &Position, parsed: &Position) -> Check {
 
 impl Project {
     pub(in crate::authored) fn check_clock(&self) -> Check {
+        let r = self.checked_clock_reader()?;
+        let clock = &self.clock;
+        for p in clock
+            .key_map
+            .iter()
+            .map(|p| &p.position)
+            .chain(self.markers.iter().map(|m| &m.position))
+        {
+            position(p, Some(&r))?;
+        }
+        for range in self.sections.iter().map(|s| &s.pass).chain(
+            self.tracks
+                .iter()
+                .flat_map(|t| t.placements.iter().map(|p| &p.pass)),
+        ) {
+            check_pass(&r, range)?;
+        }
+        Ok(())
+    }
+
+    /// A local edit can change several passes under the same clock. Build
+    /// the clock only if a pass changes and share it across those checks.
+    pub(in crate::authored) fn placement_pass_checker(&self) -> impl FnMut(&ProjectRange) -> Check {
+        let mut reader = None;
+        move |range| {
+            let clock = reader.get_or_insert_with(|| self.checked_clock_reader());
+            check_pass(clock.as_ref().map_err(|&error| error)?, range)
+        }
+    }
+
+    fn checked_clock_reader(&self) -> Result<Reader, &'static str> {
         let mut r = Reader::default();
         let clock = &self.clock;
         if let Some(bpm) = clock.tempo {
@@ -95,27 +126,18 @@ impl Project {
                 .map_err(|_| "invalid tempo change")?;
             r.clock.tempo_map.push(point.clone());
         }
-        for p in clock
-            .key_map
-            .iter()
-            .map(|p| &p.position)
-            .chain(self.markers.iter().map(|m| &m.position))
-        {
-            position(p, Some(&r))?;
-        }
-        for range in self.sections.iter().map(|s| &s.pass).chain(
-            self.tracks
-                .iter()
-                .flat_map(|t| t.placements.iter().map(|p| &p.pass)),
-        ) {
-            position(&range.start, Some(&r))?;
-            position(&range.end, Some(&r))?;
-            if !r.pass_length(range, "").is_ok_and(|q| q.is_positive()) {
-                return Err("invalid range");
-            }
-        }
-        Ok(())
+        Ok(r)
     }
+}
+
+fn check_pass(reader: &Reader, range: &ProjectRange) -> Check {
+    position(&range.start, Some(reader))?;
+    position(&range.end, Some(reader))?;
+    reader
+        .pass_length(range, "")
+        .is_ok_and(|q| q.is_positive())
+        .then_some(())
+        .ok_or("invalid range")
 }
 
 #[cfg(test)]

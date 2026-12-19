@@ -10,14 +10,14 @@
 //!   history is rewritten by [`Journal::clear_older`].
 //! - `index.bin` lists the live linear history, oldest first, as fixed-size
 //!   rows (id, offset, length). Dropping a redo branch truncates it.
-//! - `state.json` holds the cursor (how many entries are applied) and the
-//!   document text at the cursor, written together in one atomic replace, so
-//!   an open can tell whether the file still matches the history.
+//! - `state.json` holds the cursor (how many entries are applied) together
+//!   with the document text or a checkpoint reference, published atomically.
 //!
 //! Only the index rows stay in memory; entries are read on demand.
 
+use std::borrow::Borrow;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use super::{Author, EditCause};
@@ -36,6 +36,12 @@ const ROW: usize = 24;
 #[cfg(test)]
 pub(crate) const INDEX_ROW: usize = ROW;
 const STATE_VERSION: u32 = 1;
+
+fn max_row_len() -> u64 {
+    // Each row holds two bounded patches encoded as base64, plus metadata.
+    let patch_limit = oc_dsl::diff::compressed::CodecLimits::default().max_encoded_bytes;
+    (2 * (patch_limit.div_ceil(3) * 4) + 1024 * 1024) as u64
+}
 
 #[cfg(test)]
 thread_local! {
@@ -109,8 +115,8 @@ impl Marker {
         }
     }
 
-    /// Record this marker in a history directory.
-    pub fn write(&self, dir: &Path) -> io::Result<()> {
+    /// Record this marker in a history directory. Returns the bytes written.
+    pub fn write(&self, dir: &Path) -> io::Result<u64> {
         write_marker(dir, self)
     }
 }
@@ -126,17 +132,28 @@ pub(crate) fn read_marker(dir: &Path) -> Option<Marker> {
         .filter(|marker| marker.version == MARKER_VERSION)
 }
 
-fn write_marker(dir: &Path, marker: &Marker) -> io::Result<()> {
+fn write_marker(dir: &Path, marker: &Marker) -> io::Result<u64> {
     crate::private_fs::ensure_dir(dir)?;
     let bytes = serde_json::to_vec_pretty(marker).map_err(io::Error::other)?;
-    crate::private_fs::write_atomic(&dir.join(MARKER), &bytes)
+    crate::private_fs::write_atomic(&dir.join(MARKER), &bytes)?;
+    Ok(bytes.len() as u64)
+}
+
+/// The length of a file in a history directory; a missing one has none.
+fn file_len(path: &Path) -> io::Result<u64> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(meta.len()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error),
+    }
 }
 
 /// Start an empty history at `project`'s directory. The marker carries no
 /// fingerprint, so an open never adopts another project's history by content.
 pub(crate) fn reset(project: &Path) -> io::Result<()> {
     discard(project)?;
-    Marker::new(project, None).write(&dir_for(project))
+    Marker::new(project, None).write(&dir_for(project))?;
+    Ok(())
 }
 
 /// Remove `project`'s history directory.
@@ -294,7 +311,8 @@ pub fn move_dir(from: &Path, to: &Path) -> io::Result<()> {
 /// orientation (older document to newer) whatever side of the cursor the
 /// entry is on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct StoredEntry {
+#[serde(bound(serialize = "Bytes: AsRef<[u8]>", deserialize = "Bytes: From<Vec<u8>>"))]
+pub struct StoredEntry<Bytes = Vec<u8>> {
     pub id: u64,
     pub at_ms: u64,
     /// Why the entry exists when the patches cannot say it; omitted for an
@@ -304,23 +322,43 @@ pub struct StoredEntry {
     pub author: Author,
     pub scopes: UndoScopes,
     #[serde(with = "b64")]
-    pub forward: Vec<u8>,
+    pub forward: Bytes,
     #[serde(with = "b64")]
-    pub inverse: Vec<u8>,
+    pub inverse: Bytes,
+}
+
+impl StoredEntry<&[u8]> {
+    pub(crate) fn into_owned(self) -> StoredEntry {
+        StoredEntry {
+            id: self.id,
+            at_ms: self.at_ms,
+            cause: self.cause,
+            author: self.author,
+            scopes: self.scopes,
+            forward: self.forward.to_vec(),
+            inverse: self.inverse.to_vec(),
+        }
+    }
 }
 
 mod b64 {
-    use base64::Engine;
+    use base64::{Engine, display::Base64Display, engine::general_purpose::STANDARD};
     use serde::{Deserialize, Deserializer, Serializer};
 
-    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(bytes))
+    pub fn serialize<S: Serializer>(
+        bytes: &impl AsRef<[u8]>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&Base64Display::new(bytes.as_ref(), &STANDARD))
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>, Bytes: From<Vec<u8>>>(
+        deserializer: D,
+    ) -> Result<Bytes, D::Error> {
         let text = String::deserialize(deserializer)?;
-        base64::engine::general_purpose::STANDARD
+        STANDARD
             .decode(text)
+            .map(Bytes::from)
             .map_err(serde::de::Error::custom)
     }
 }
@@ -330,6 +368,67 @@ struct Row {
     id: u64,
     offset: u64,
     len: u64,
+}
+
+#[derive(Deserialize)]
+struct EntryAuthor {
+    id: u64,
+    author: Author,
+}
+
+/// Entries already indexed in an append-only file. Holding the open file
+/// keeps the range readable even if clearing history replaces the directory.
+pub(crate) struct JournalRange {
+    file: Option<File>,
+    rows: Vec<Row>,
+}
+
+struct JournalOutput<W> {
+    writer: W,
+    len: u64,
+}
+
+impl<W: Write> Write for JournalOutput<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.writer.write(bytes)?;
+        self.len += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+impl JournalRange {
+    pub(crate) fn entries(self) -> impl DoubleEndedIterator<Item = io::Result<StoredEntry>> {
+        self.read(|entry: &StoredEntry| entry.id)
+    }
+
+    pub(crate) fn authors(self) -> impl DoubleEndedIterator<Item = io::Result<Author>> {
+        self.read(|entry: &EntryAuthor| entry.id)
+            .map(|entry| entry.map(|entry| entry.author))
+    }
+
+    fn read<T: serde::de::DeserializeOwned>(
+        mut self,
+        id: impl Fn(&T) -> u64,
+    ) -> impl DoubleEndedIterator<Item = io::Result<T>> {
+        self.rows.into_iter().map(move |row| {
+            let file = self.file.as_mut().expect("a nonempty range opens the file");
+            if row.len > max_row_len() {
+                return Err(io::Error::other("history entry is too large"));
+            }
+            file.seek(SeekFrom::Start(row.offset))?;
+            let mut line = BufReader::new(file.take(row.len));
+            let entry = serde_json::from_reader(&mut line)
+                .map_err(|error| io::Error::other(format!("history entry: {error}")))?;
+            if line.get_ref().limit() != 0 || id(&entry) != row.id {
+                return Err(io::Error::other("history index does not match its entries"));
+            }
+            Ok(entry)
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -351,6 +450,10 @@ pub struct Journal {
     applied: usize,
     head: Option<String>,
     entries_len: u64,
+    /// Lengths of `state.json` and `project.json`, kept beside `entries_len`
+    /// so the space the history occupies never needs a directory walk.
+    state_len: u64,
+    marker_len: u64,
 }
 
 impl Journal {
@@ -362,6 +465,8 @@ impl Journal {
             applied: 0,
             head: None,
             entries_len: 0,
+            state_len: 0,
+            marker_len: 0,
         }
     }
 
@@ -372,14 +477,12 @@ impl Journal {
         let dir = dir_for(project);
         recover_and_sweep(&dir)?;
         crate::private_fs::ensure_dir(&dir)?;
-        if read_marker(&dir).is_none() {
-            write_marker(&dir, &Marker::new(project, None))?;
-        }
-        let entries_len = match std::fs::metadata(dir.join(ENTRIES)) {
-            Ok(meta) => meta.len(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-            Err(error) => return Err(error),
+        let marker_len = match read_marker(&dir) {
+            Some(_) => file_len(&dir.join(MARKER))?,
+            None => write_marker(&dir, &Marker::new(project, None))?,
         };
+        let entries_len = file_len(&dir.join(ENTRIES))?;
+        let state_len = file_len(&dir.join(STATE))?;
         let mut rows = Vec::new();
         match std::fs::read(dir.join(INDEX)) {
             Ok(bytes) => {
@@ -440,6 +543,8 @@ impl Journal {
             rows,
             head,
             entries_len,
+            state_len,
+            marker_len,
         })
     }
 
@@ -467,6 +572,33 @@ impl Journal {
         self.rows.get(position).map(|row| row.id)
     }
 
+    /// Select a contiguous window using encoded row sizes before allocating
+    /// payloads. An adjacent oversize edit still has to be undoable or redoable.
+    pub(crate) fn cursor_window(
+        &self,
+        applied: usize,
+        undo: usize,
+        redo: usize,
+        bytes_per_side: u64,
+    ) -> std::ops::Range<usize> {
+        fn fit<'a>(rows: impl Iterator<Item = &'a Row>, bytes: u64) -> usize {
+            let mut total = 0u64;
+            rows.enumerate()
+                .take_while(|(i, row)| {
+                    total = total.saturating_add(row.len);
+                    *i == 0 || total <= bytes
+                })
+                .count()
+        }
+
+        let applied = applied.min(self.rows.len());
+        let low = applied.saturating_sub(undo);
+        let high = applied.saturating_add(redo).min(self.rows.len());
+        let before = fit(self.rows[low..applied].iter().rev(), bytes_per_side);
+        let after = fit(self.rows[applied..high].iter(), bytes_per_side);
+        applied - before..applied + after
+    }
+
     /// The largest entry id the history holds, so new ids never repeat one.
     pub fn max_id(&self) -> u64 {
         self.rows.iter().map(|row| row.id).max().unwrap_or(0)
@@ -474,27 +606,21 @@ impl Journal {
 
     /// Read the entries at `range`, oldest first, with one open of the file.
     pub fn read_range(&self, range: std::ops::Range<usize>) -> io::Result<Vec<StoredEntry>> {
+        self.capture_range(range)?.entries().collect()
+    }
+
+    pub(crate) fn capture_range(&self, range: std::ops::Range<usize>) -> io::Result<JournalRange> {
         let rows = self
             .rows
             .get(range)
             .ok_or_else(|| io::Error::other("history position out of range"))?;
-        if rows.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut file = File::open(self.dir.join(ENTRIES))?;
-        rows.iter()
-            .map(|row| {
-                file.seek(SeekFrom::Start(row.offset))?;
-                let mut bytes = vec![0; row.len as usize];
-                file.read_exact(&mut bytes)?;
-                let entry: StoredEntry = serde_json::from_slice(&bytes)
-                    .map_err(|error| io::Error::other(format!("history entry: {error}")))?;
-                if entry.id != row.id {
-                    return Err(io::Error::other("history index does not match its entries"));
-                }
-                Ok(entry)
-            })
-            .collect()
+        let file = (!rows.is_empty())
+            .then(|| File::open(self.dir.join(ENTRIES)))
+            .transpose()?;
+        Ok(JournalRange {
+            file,
+            rows: rows.to_vec(),
+        })
     }
 
     /// Drop every entry from `len` on; their lines stay in the entries file.
@@ -509,21 +635,28 @@ impl Journal {
     }
 
     /// Append entries after the newest one, durable before this returns.
+    #[cfg(test)]
     pub fn append(&mut self, entries: &[StoredEntry]) -> io::Result<()> {
-        if entries.is_empty() {
-            return Ok(());
-        }
-        let mut lines = Vec::new();
-        let mut rows = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let mut line = serde_json::to_vec(entry).map_err(io::Error::other)?;
-            rows.push(Row {
-                id: entry.id,
-                offset: self.entries_len + lines.len() as u64,
-                len: line.len() as u64,
-            });
-            line.push(b'\n');
-            lines.extend_from_slice(&line);
+        self.append_entries(entries.iter().map(Ok))
+    }
+
+    pub(crate) fn append_entries<Bytes: AsRef<[u8]>, T: Borrow<StoredEntry<Bytes>>>(
+        &mut self,
+        entries: impl IntoIterator<Item = io::Result<T>>,
+    ) -> io::Result<()> {
+        self.append_after(entries, |_| Ok(()))
+    }
+
+    /// Finish serialization and sync the new rows before removing any redo
+    /// index entries. A failed preparation leaves the old branch reachable.
+    pub(crate) fn append_after<Bytes: AsRef<[u8]>, T: Borrow<StoredEntry<Bytes>>>(
+        &mut self,
+        entries: impl IntoIterator<Item = io::Result<T>>,
+        prepare_index: impl FnOnce(&mut Self) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut entries = entries.into_iter().peekable();
+        if entries.peek().is_none() {
+            return prepare_index(self);
         }
         let mut file = open_append_private(&self.dir.join(ENTRIES))?;
         // The rows are written against the length the file had when opened; a
@@ -531,7 +664,39 @@ impl Journal {
         if file.metadata()?.len() != self.entries_len {
             return Err(io::Error::other("history entries changed outside this app"));
         }
-        if let Err(error) = file.write_all(&lines).and_then(|()| file.sync_data()) {
+        let mut rows = Vec::new();
+        let written = (|| {
+            let mut writer = JournalOutput {
+                writer: BufWriter::new(&mut file),
+                len: self.entries_len,
+            };
+            for entry in entries {
+                let entry = entry?;
+                let entry = entry.borrow();
+                let offset = writer.len;
+                serde_json::to_writer(&mut writer, entry).map_err(io::Error::other)?;
+                let len = writer.len - offset;
+                if len > max_row_len() {
+                    return Err(io::Error::other("history entry is too large"));
+                }
+                rows.push(Row {
+                    id: entry.id,
+                    offset,
+                    len,
+                });
+                writer.write_all(b"\n")?;
+            }
+            writer.flush()?;
+            Ok(writer.len)
+        })();
+        let entries_len = match written.and_then(|len| file.sync_data().map(|()| len)) {
+            Ok(len) => len,
+            Err(error) => {
+                truncate_entries(&mut file, self.entries_len);
+                return Err(error);
+            }
+        };
+        if let Err(error) = prepare_index(self) {
             truncate_entries(&mut file, self.entries_len);
             return Err(error);
         }
@@ -557,12 +722,12 @@ impl Journal {
             truncate_entries(&mut file, self.entries_len);
             return Err(error);
         }
-        self.entries_len += lines.len() as u64;
+        self.entries_len = entries_len;
         self.rows.extend(rows);
         Ok(())
     }
 
-    /// Record the cursor and the document at it in one atomic replace.
+    /// Record the cursor and its document or checkpoint reference atomically.
     pub fn write_state(&mut self, applied: usize, head: &str) -> io::Result<()> {
         let applied = applied.min(self.rows.len());
         let cursor = applied
@@ -584,15 +749,31 @@ impl Journal {
             head: head.to_owned(),
         })
         .map_err(io::Error::other)?;
-        crate::private_fs::write_atomic(&self.dir.join(STATE), &bytes)?;
+        oc_audio::private_fs::write_atomic_with_publish(
+            &self.dir.join(STATE),
+            &bytes,
+            crate::file_rename::replace_durable,
+        )?;
         self.applied = applied;
         self.head = Some(head.to_owned());
+        self.state_len = bytes.len() as u64;
         Ok(())
     }
 
-    /// Bytes the history directory occupies.
+    /// Record `marker` in this history, keeping its length current.
+    pub(crate) fn write_marker(&mut self, marker: &Marker) -> io::Result<()> {
+        self.marker_len = write_marker(&self.dir, marker)?;
+        Ok(())
+    }
+
+    /// Bytes the history occupies, from the lengths this journal wrote: the
+    /// entries file (including lines a dropped redo branch left behind), the
+    /// index, the cursor state and the marker.
     pub fn bytes(&self) -> u64 {
-        crate::project_data::dir_bytes(&self.dir)
+        self.entries_len
+            .saturating_add((self.rows.len() * ROW) as u64)
+            .saturating_add(self.state_len)
+            .saturating_add(self.marker_len)
     }
 
     /// Keep only the newest `keep` entries, never dropping one above the
@@ -613,11 +794,11 @@ impl Journal {
             let mut at = drop;
             while at < self.rows.len() {
                 let end = (at + PAGE).min(self.rows.len());
-                fresh.append(&self.read_range(at..end)?)?;
+                fresh.append_entries(self.capture_range(at..end)?.entries())?;
                 at = end;
             }
             if let Some(marker) = read_marker(&self.dir) {
-                write_marker(&staging, &marker)?;
+                fresh.marker_len = write_marker(&staging, &marker)?;
             }
             fresh.write_state(self.applied - drop, &head)
         })();

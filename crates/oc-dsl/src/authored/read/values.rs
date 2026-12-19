@@ -159,6 +159,41 @@ pub(super) fn signed_time<'s>(lengths: &mut LengthSpellings, s: &'s str) -> Read
         seconds(lengths, s.strip_prefix('+').unwrap_or(s))
     }
 }
+// A typed time value has no placement arithmetic. Keep its decimal precision
+// without changing the denominator bounds of general position expressions.
+fn value_seconds<'s>(lengths: &mut LengthSpellings, s: &'s str) -> Read<'s, ExactDecimal> {
+    let original_error = match signed_time(lengths, s) {
+        Ok(time) => return Ok(time),
+        Err(error) => error,
+    };
+    let magnitude = s.strip_prefix(['-', '+']).unwrap_or(s);
+    let Some((number, decimal_shift)) = magnitude
+        .strip_suffix("ms")
+        .map(|number| (number, 3))
+        .or_else(|| magnitude.strip_suffix('s').map(|number| (number, 0)))
+        .filter(|(number, _)| {
+            number
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        })
+    else {
+        return Err(original_error);
+    };
+    let decimal =
+        ExactDecimal::parse_decimal(number).map_err(|e| Issue(s, D::Position(e.message)))?;
+    if !LengthSpellings::supports_exact_seconds(decimal) {
+        return Err(original_error);
+    }
+    let time = ExactDecimal::new(decimal.mantissa(), decimal.scale() + decimal_shift)
+        .ok_or_else(|| expected(s, "an elapsed time with up to 18 decimal places in seconds"))?;
+    if s.starts_with('-') {
+        time.checked_neg()
+            .map_err(|_| expected(s, "an elapsed time"))
+    } else {
+        Ok(time)
+    }
+}
+
 impl Reader {
     pub(super) fn offset<'s>(&mut self, s: &'s str) -> Read<'s, ClipOffset> {
         let p = self.timed(s, |_, hits| {
@@ -249,7 +284,7 @@ pub(super) fn value<'s>(lengths: &mut LengthSpellings, s: &'s str) -> Read<'s, V
         return Ok(Value::TruePeak(unit(s, "dBTP")?));
     }
     if s.ends_with('s') && s.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '+') {
-        return Ok(Value::Seconds(signed_time(lengths, s)?));
+        return Ok(Value::Seconds(value_seconds(lengths, s)?));
     }
     if let Ok(n) = number(s) {
         return Ok(Value::Number(n));

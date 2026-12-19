@@ -154,13 +154,13 @@ A batch of edits reaches the project as one change, or not at all.
 - Inside an open batch, edits do not publish their own revisions. The first
   mutation marks the transaction and the revision stays at the base, and
   `expected_revision` accepts that base for every call in the batch.
-- `transaction_commit` publishes exactly one revision. It squashes the batch into
-  one undo entry that records the typed changes between the batch base and its
-  final state. One undo restores the project as it was before the batch, and one
-  redo applies the whole batch again.
-- `transaction_rollback` restores the snapshot byte for byte, drops the batch's
-  undo and redo entries, and moves the revision forward so that stale
-  `expected_revision` guards fail.
+- `transaction_commit` publishes a changed batch as one revision and one undo
+  entry that records the typed changes between its base and final state. One
+  undo restores the project as it was before the batch, and one redo applies
+  the whole batch again. A clip batch that returns to its starting source can
+  advance `content_epoch` with the same revision and no new undo entry.
+- `transaction_rollback` restores the starting document and history. Rolling
+  back changes can advance the revision so that stale guards fail.
 - A failed mutation changes nothing and leaves the batch open. `dispatch`
   returns the error as the result of the call, and the earlier edits stay in the
   batch. A batch that a client owns directly is discarded only by an explicit
@@ -183,11 +183,13 @@ A batch of edits reaches the project as one change, or not at all.
   - Recall is refused while a turn runs or a batch is open. `undo_edits` is
     refused for a message sent against another project file, or one with no
     recorded position.
-- While a batch is open, save, undo and redo are refused. A crash therefore
-  cannot leave a half-applied edit on disk or rewind history under the batch.
-  `project_open` and `project_new` cancel the batch, because they replace the
-  whole session. `project_new` takes an absolute `.ocp` path and an optional
-  `starter` template, writes the file, and refuses a path that already exists.
+- Normal desktop history controls, saving and redo are available after the
+  batch closes. The batch owner can use `undo` to rewind a working edit.
+  The desktop shows a panel's working edits as they land. Updates from an
+  attached terminal or headless agent appear when the transaction closes.
+  Close the batch before you open or create another project. `project_new`
+  takes an absolute `.ocp` path and an optional `starter` template, writes the
+  file, and refuses a path that already exists.
 - `transaction_begin` counts as a mutation for `expected_revision`.
 
 On mutation tools, pass the revision you last saw as `expected_revision`. If it

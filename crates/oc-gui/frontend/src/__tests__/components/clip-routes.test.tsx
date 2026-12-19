@@ -1,10 +1,14 @@
-import { afterEach, beforeEach, expect, it, onTestFinished } from "vitest";
+import { effectChainLookup, indexEffectPorts, type Preset } from "../../utils/clipMusic";
+import { CLIP_CONTROLS } from "../../data/clipControls.gen";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { ClipEditor } from "../../components/ClipEditor";
+import { closeContextMenu, ContextMenuLayer } from "../../components/ContextMenu";
 import { i18n, LOCALES } from "../../stores/i18n";
 import type { BusRouteOption, ClipBase, DetectorReceiver, DetectorRouteOption, RouteOptionsRequest } from "../../stores/projectApi";
 import { store } from "../../stores/project";
 import { mountExternalProjectChanges, terminalEditing } from "../../stores/externalProjectChanges";
+import { synthPointer as pointer } from "../helpers/synthRange";
 import { invokeMock, listenMock, makeSnapshot } from "../setup";
 
 const at = (bar: number) => ({ bar, beat: 1, subdivision: 0 });
@@ -83,7 +87,7 @@ beforeEach(async () => {
   store.setSelectedPlacementId(2);
   render(() => <ClipEditor />);
 });
-afterEach(() => { cleanup(); store.editDraft(store.dslSource()); i18n.setLocale("en"); });
+afterEach(() => { closeContextMenu(false); cleanup(); store.editDraft(store.dslSource()); i18n.setLocale("en"); });
 
 it("shows the existing graph, skips duplicate, feedback and unsupported inputs, and restores focus", async () => {
   const opener = add();
@@ -195,9 +199,12 @@ it.each([
   } });
 });
 
-it("opens the hosted insert picker from the authored main output", async () => {
+it.each([
+  { selector: "Main", output_id: undefined },
+  { selector: { Output: 3 }, output_id: 34 },
+])("opens the hosted insert picker from authored output $selector", async ({ selector, output_id }) => {
   const update = fixture(11);
-  Object.assign(update.authored.project.presets[0], { effects: [{ selector: "Main", chain: [
+  Object.assign(update.authored.project.presets[0], { effects: [{ selector, chain: [
     { id: 45, label: "Tone filter", device: { Plugin: "clap:org.opencompose.filter" } },
   ] }] });
   store.applyPreviewSnapshot(update);
@@ -209,15 +216,17 @@ it("opens the hosted insert picker from the authored main output", async () => {
     if (command === "close_insert_automation_editor") return;
     return previous(command, args);
   });
+  if (output_id !== undefined) fireEvent.click(button(/^out3/));
   const slot = screen.getByText("Tone filter · 1").closest("details")!;
   slot.open = true;
   fireEvent.click(within(slot).getByRole("button", { name: "List automation parameters" }));
   fireEvent.change(await within(slot).findByRole("combobox", { name: "Automation parameter" }), { target: { value: "3" } });
   fireEvent.click(within(slot).getByRole("button", { name: "Create automation clip" }));
   await waitFor(() => expect(store.documentRevision()).toBe(12));
-  expect(invokeMock.mock.calls.find(([command]) => command === "open_insert_automation_controls")?.[1])
-    .toMatchObject({ authored: { kind: "clip", preset_id: 11, effect_id: 45,
-      target: { placement_id: 2, clip_id: 8, instrument_id: 21, base: { revision: 11 } } }, editor: false });
+  const open = invokeMock.mock.calls.find(([command]) => command === "open_insert_automation_controls")?.[1];
+  expect(open).toMatchObject({ authored: { kind: "clip", preset_id: 11, effect_id: 45,
+    target: { placement_id: 2, clip_id: 8, instrument_id: 21, base: { revision: 11 } } }, editor: false });
+  expect(open.authored.output_id).toBe(output_id);
   expect(invokeMock.mock.calls.find(([command]) => command === "create_insert_automation_clip")?.[1])
     .toMatchObject({ request: { session: 87, parameter: 3 } });
 });
@@ -259,6 +268,17 @@ it("reconnects a disconnected auxiliary output after switching shared placement"
     action: { kind: "add", to: { kind: "master" } } });
 });
 
+it("localizes a refused level from its code and takes the dial ranges from the schema", async () => {
+  edit = async () => { throw { code: "clip.level_range", message: "untranslated backend text" }; };
+  const output = button(/^Level · out1$/);
+  fireEvent.keyDown(output, { key: "End" });
+  expect(await screen.findByRole("alert")).toHaveTextContent("Choose a level within the fader's range.");
+  expect(requests()).toMatchObject([{ action: { kind: "gain", db: CLIP_CONTROLS.outputGainDb.max } }]);
+  fireEvent.keyDown(button(/^Send level to Master$/), { key: "End" });
+  await waitFor(() => expect(requests()).toHaveLength(2));
+  expect(requests()[1]).toMatchObject({ action: { kind: "level", index: 0, db: CLIP_CONTROLS.sendLevelDb.max } });
+});
+
 it("keeps a rejected retarget open and retries with a single send replacement", async () => {
   edit = async () => { throw { code: "authored.routing_cycle", message: "Feedback" }; };
   fireEvent.click(button(/^out3/));
@@ -283,7 +303,6 @@ it("shows and submits linked ownership after a named clip loses its other placem
   doc.authored.project.tracks[0].placements.pop();
   store.applyPreviewSnapshot(doc);
   expect(screen.queryByLabelText("Edit scope")).toBeNull();
-  expect(screen.getByText("Shared clip · 1 placement")).toBeVisible();
   fireEvent.click(add());
   expect(screen.getByRole("dialog")).toHaveAccessibleDescription("Shared clip · 1 placement");
   search("room");
@@ -295,8 +314,116 @@ it("shows and submits linked ownership after a named clip loses its other placem
 });
 
 it("removes the implicit master without submitting a replacement", () => {
-  fireEvent.click(button(/^Remove send to Master/));
+  const remove = button(/^Remove send to Master/);
+  expect(remove).toHaveAttribute("title", remove.getAttribute("aria-label"));
+  fireEvent.click(remove);
   expect(requests()[0].action).toEqual({ kind: "remove", index: 0 });
+});
+
+it("centers unity for the output and its send while wheel edits stay in dB", async () => {
+  const snapshot = fixture(11);
+  snapshot.authored.project.clips[0].content.Instrument.instruments[0].main_mix.gain.Db = 0;
+  store.applyPreviewSnapshot(snapshot);
+  const gain = button(/^Level · out1$/);
+  const send = button(/^Send level to Master$/);
+  for (const dial of [gain, send]) {
+    expect(dial).toHaveAccessibleDescription("0 dB");
+    expect(dial.parentElement?.style.getPropertyValue("--dial-position")).toBe("0.5");
+  }
+  edit = async () => fixture(12);
+  fireEvent.wheel(send, { deltaY: -1 });
+  await waitFor(() => expect(requests()).toMatchObject([
+    { action: { kind: "level", index: 0, db: CLIP_CONTROLS.sendLevelDb.step } },
+  ]));
+});
+
+it("edits the output gain separately from its implicit Master send and restores dial focus", async () => {
+  const output = button(/^Level · out1$/);
+  expect(output).toHaveAccessibleDescription("-3.142 dB");
+  expect(button(/^Send level to Master$/)).toHaveAccessibleDescription("0 dB");
+  edit = async () => {
+    const doc = fixture(11);
+    doc.authored.project.clips[0].content.Instrument.instruments[0].main_mix.gain.Db = -3.5;
+    return doc;
+  };
+  output.focus();
+  fireEvent.keyDown(output, { key: "ArrowDown" });
+  await waitFor(() => {
+    expect(output).not.toBeInTheDocument();
+    expect(button(/^Level · out1$/)).toHaveFocus();
+  });
+  expect(button(/^Level · out1$/)).toHaveAccessibleDescription("-3.5 dB");
+  expect(requests()).toMatchObject([{ placement_id: 2, instrument_id: 21, scope: "linked",
+    action: { kind: "gain", db: -3.5 } }]);
+});
+
+it("opens numeric send entry on double-click and writes only on Enter", async () => {
+  const send = button(/^Send level to Master$/);
+  const numericInput = async () => {
+    const field = screen.getByRole("spinbutton", { name: "Send level to Master" });
+    await waitFor(() => expect(field).toHaveFocus());
+    return field;
+  };
+  for (const id of [1, 2]) {
+    pointer(send, "pointerdown", id, 80);
+    pointer(window, "pointerup", id, 80);
+    fireEvent.click(send, { detail: id });
+  }
+  fireEvent.doubleClick(send);
+  const canceled = await numericInput();
+  expect(requests()).toEqual([]);
+  fireEvent.input(canceled, { target: { value: "-8.125" } });
+  fireEvent.keyDown(canceled, { key: "Escape" });
+  expect(send).toHaveFocus();
+  expect(requests()).toEqual([]);
+  expect(send).toHaveAttribute("aria-keyshortcuts", "F2");
+  fireEvent.keyDown(send, { key: "F2" });
+  const field = await numericInput();
+  expect(field).toHaveValue(0);
+  fireEvent.input(field, { target: { value: "13" } });
+  fireEvent.keyDown(field, { key: "Enter" });
+  expect(requests()).toEqual([]);
+  fireEvent.input(field, { target: { value: "-8.125" } });
+  fireEvent.keyDown(field, { key: "Enter" });
+  await waitFor(() => expect(requests()).toMatchObject([{ action: { kind: "level", index: 0, db: -8.125 } }]));
+});
+
+it("commits a bus dial once on release outside the row and discards canceled gestures", async () => {
+  fireEvent.click(button(/^out3/));
+  localScope();
+  const send = button(/^Send level to Bus · Room$/);
+  expect(send).toHaveAccessibleDescription("0 dB");
+  expect(send).toHaveAttribute("aria-expanded", "false");
+  pointer(send, "pointerdown", 4, 80);
+  pointer(window, "pointermove", 4, 100);
+  expect(send).toHaveAccessibleDescription("-15 dB");
+  pointer(window, "pointercancel", 4, 100);
+  expect(send).toHaveAccessibleDescription("0 dB");
+  expect(requests()).toEqual([]);
+
+  pointer(send, "pointerdown", 5, 80);
+  pointer(window, "pointermove", 5, 100);
+  fireEvent.keyDown(document, { key: "Escape" });
+  pointer(window, "pointerup", 5, 100);
+  expect(requests()).toEqual([]);
+
+  edit = async () => {
+    const doc = fixture(11);
+    Object.assign(doc.authored.project.clips[0].content.Instrument.outputs[1].mix.routes.Explicit[0], { level: { Db: -1.5 } });
+    return doc;
+  };
+  pointer(send, "pointerdown", 6, 80);
+  pointer(window, "pointermove", 6, 100, { shiftKey: true });
+  expect(send).toHaveAccessibleDescription("-1.5 dB");
+  expect(requests()).toEqual([]);
+  pointer(window, "pointerup", 6, 100);
+  await waitFor(() => {
+    expect(send).not.toBeInTheDocument();
+    expect(button(/^Send level to Bus · Room$/)).toHaveFocus();
+  });
+  expect(button(/^Send level to Bus · Room$/)).toHaveAccessibleDescription("-1.5 dB");
+  expect(requests()).toMatchObject([{ placement_id: 2, output_id: 34, scope: "occurrence",
+    action: { kind: "level", index: 0, db: -1.5 } }]);
 });
 
 it("keeps the submitted output reserved across port navigation and an empty dock", async () => {
@@ -364,6 +491,23 @@ it("opens destinations from the editor, keeps selectors local and returns to the
   expect(requests()).toHaveLength(0);
   key("Escape");
   expect(origin).toHaveFocus();
+});
+
+it("leaves the keyboard choice in place while the pointer moves over other destinations", async () => {
+  fireEvent.click(add());
+  await waitFor(() => expect(input()).toHaveFocus());
+  const options = await screen.findAllByRole("option");
+  expect(options.length).toBeGreaterThan(1);
+  const chosen = () => screen.getAllByRole("option").findIndex(entry => entry.getAttribute("aria-selected") === "true");
+  const before = chosen();
+  key("ArrowDown");
+  const keyboard = chosen();
+  expect(keyboard).toBe((before + 1) % options.length);
+  const other = screen.getAllByRole("option")[(keyboard + 1) % options.length];
+  for (const type of ["pointerOver", "pointerEnter", "pointerMove", "mouseOver", "mouseMove"] as const) fireEvent[type](other);
+  expect(chosen()).toBe(keyboard);
+  expect(input()).toHaveAttribute("aria-activedescendant", screen.getAllByRole("option")[keyboard].id);
+  expect(requests()).toHaveLength(0);
 });
 
 it("restores focus on the replacement route control after committing from the keyboard", async () => {
@@ -783,4 +927,508 @@ it("submits a route with the newest inverse epoch buffered at startup", async ()
   fireEvent.click(button(/^Remove send to Master/));
   await waitFor(() => expect(store.documentRevision()).toBe(11));
   expect(requests()[0].base).toMatchObject({ revision: 10, content_epoch: 13 });
+});
+
+it("opens the authored send picker without writing and resets only that send", async () => {
+  render(() => <ContextMenuLayer />);
+  const snapshot = fixture(11);
+  Object.assign(snapshot.authored.project.clips[0].content.Instrument.outputs[1].mix, {
+    routes: { Explicit: [{ destination: { Bus: "Room" }, level: { Db: -3.14159265359 }, tap: "pre" }] },
+  });
+  store.applyPreviewSnapshot(snapshot);
+  fireEvent.click(button(/^out3/));
+  const send = button(/^Connection target .*Room/);
+  fireEvent.keyDown(send, { key: "F10", shiftKey: true });
+  const menu = screen.getByRole("menu", { name: /Room/ });
+  await waitFor(() => expect(menu).toHaveFocus());
+  fireEvent.keyDown(menu, { key: "Enter" });
+  await waitFor(() => expect(input()).toHaveFocus());
+  expect(optionsRequest()).toMatchObject({ output_id: 34, replace: 0 });
+  key("Escape");
+  expect(send).toHaveFocus();
+  expect(requests()).toEqual([]);
+
+  fireEvent.contextMenu(send, { clientX: 60, clientY: 70 });
+  fireEvent.click(screen.getByRole("menuitem", { name: /Reset to default/ }));
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0]).toMatchObject({ instrument_id: 21, output_id: 34,
+    action: { kind: "level", index: 0, db: 0 } });
+});
+
+it("lets a placement-specific send be removed while keeping its destination protected", async () => {
+  render(() => <ContextMenuLayer />);
+  const snapshot = fixture(11);
+  const part = snapshot.authored.project.clips[0].content.Instrument.instruments[0];
+  Object.assign(part.main_mix, { routes: { Explicit: [
+    { destination: "Master" },
+    { destination: keyReturn, scope: { kind: "placement", name: "Verse" }, name: "Pump" },
+  ] } });
+  store.applyPreviewSnapshot(snapshot);
+  const send = button(/^Connection target · Pump .* Verse/);
+  const label = send.closest(".cr-route-target")!;
+  fireEvent.contextMenu(label);
+  expect(screen.getByRole("menuitem", { name: /^Replace · Pump/ })).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(screen.getByRole("menuitem", { name: /^Remove send to Pump/ }));
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0]).toMatchObject({ action: { kind: "remove", index: 1 } });
+});
+
+it("retires output actions after a scope change and preserves an exact output draft", async () => {
+  render(() => <ContextMenuLayer />);
+  const gain = button(/^Level · out1/);
+  fireEvent.contextMenu(gain);
+  expect(screen.getByRole("menu")).toBeVisible();
+  localScope();
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(requests()).toEqual([]);
+
+  fireEvent.keyDown(gain, { key: "F2" });
+  const exact = await screen.findByRole("spinbutton", { name: /^Level · out1/ });
+  fireEvent.input(exact, { target: { value: "-4.123456789" } });
+  const send = button(/^Connection target · Master/);
+  fireEvent.pointerDown(send, { button: 2 });
+  fireEvent.contextMenu(send, { button: 2 });
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(exact).toHaveFocus();
+  expect(exact).toHaveValue(-4.123456789);
+  fireEvent.keyDown(exact, { key: "Escape" });
+  fireEvent.contextMenu(gain);
+  fireEvent.click(screen.getByRole("menuitem", { name: /Reset to default/ }));
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0]).toMatchObject({ scope: "occurrence", action: { kind: "gain", db: 0 } });
+});
+
+it("retires a route menu and picker when the content epoch advances at the same revision", async () => {
+  render(() => <ContextMenuLayer />);
+  const authored = store.authored();
+  fireEvent.contextMenu(button(/^Connection target · Master/));
+  const staleRemove = screen.getByRole("menuitem", { name: /^Remove send to Master/ });
+  expect(store.applyExternalSnapshot({ ...fixture(), content_epoch: 12, dsl_source: store.dslSource(),
+    file_path: store.filePath() })).toBe(true);
+  expect(store.authored()).toBe(authored);
+  expect(store.documentRevision()).toBe(10);
+  expect(screen.queryByRole("menu")).toBeNull();
+  fireEvent.click(staleRemove);
+  expect(requests()).toEqual([]);
+
+  fireEvent.contextMenu(button(/^Connection target · Master/));
+  fireEvent.click(screen.getByRole("menuitem", { name: /^Replace · Master/ }));
+  const staleOption = await option(/^Bus · Room/);
+  expect(optionsRequest().base).toMatchObject({ revision: 10, content_epoch: 12 });
+  expect(store.applyExternalSnapshot({ ...fixture(), content_epoch: 13, dsl_source: store.dslSource(),
+    file_path: store.filePath() })).toBe(true);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.click(staleOption);
+  expect(requests()).toEqual([]);
+
+  fireEvent.contextMenu(button(/^Connection target · Master/));
+  fireEvent.click(screen.getByRole("menuitem", { name: /^Remove send to Master/ }));
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0]).toMatchObject({ base: { revision: 10, content_epoch: 13 }, action: { kind: "remove", index: 0 } });
+});
+
+it("does not select a Mac Ctrl-clicked inactive port until its menu action runs", async () => {
+  const platform = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Macintosh");
+  onTestFinished(() => platform.mockRestore());
+  render(() => <ContextMenuLayer />);
+  const main = button(/^Main/);
+  const aux = button(/^out2/);
+  expect(aux).toHaveAttribute("aria-haspopup", "menu");
+  const label = aux.querySelector("span")!;
+  fireEvent.click(label, { button: 0, ctrlKey: true });
+  expect(main).toHaveAttribute("aria-pressed", "true");
+  expect(aux).toHaveAttribute("aria-pressed", "false");
+  fireEvent.contextMenu(label, { button: 0, ctrlKey: true });
+  await screen.findByRole("menu", { name: /out2/ });
+  expect(main).toHaveAttribute("aria-pressed", "true");
+  expect(aux).toHaveAttribute("aria-pressed", "false");
+  expect(requests()).toEqual([]);
+  fireEvent.click(screen.getByRole("menuitem", { name: /^Add send target/ }));
+  expect(aux).toHaveAttribute("aria-pressed", "true");
+  await option(/^Bus · Room/);
+  expect(optionsRequest()).toMatchObject({ instrument_id: 21, output_id: 33 });
+  key("Escape");
+  expect(aux).toHaveFocus();
+  expect(requests()).toEqual([]);
+
+  fireEvent.contextMenu(main);
+  const stale = screen.getByRole("menuitem", { name: /^Add send target/ });
+  fireEvent.click(button(/^out3/));
+  expect(screen.queryByRole("menu")).toBeNull();
+  fireEvent.click(stale);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(requests()).toEqual([]);
+});
+
+it.each(["ContextMenu", "Enter"])("anchors the single output menu to the focused row with %s", async shortcut => {
+  render(() => <ContextMenuLayer />);
+  const snapshot = fixture(11);
+  snapshot.authored.project.clips[0].content.Instrument.outputs = [];
+  store.applyPreviewSnapshot(snapshot);
+  const main = button(/^Main/);
+  main.getBoundingClientRect = () => new DOMRect(90, 120, 64, 28);
+  main.focus();
+  fireEvent.keyDown(main, { key: shortcut });
+  // The browser dispatches a zero-coordinate click on keyboard activation.
+  if (shortcut === "Enter") fireEvent.click(main, { detail: 0 });
+  const menu = screen.getByRole("menu", { name: /out1/ });
+  await waitFor(() => expect(menu).toHaveFocus());
+  expect(menu).toHaveStyle({ left: "90px", top: "148px" });
+  fireEvent.click(screen.getByRole("menuitem", { name: /^Add send target/ }));
+  await option(/^Bus · Room/);
+  expect(optionsRequest()).toMatchObject({ instrument_id: 21 });
+  expect(optionsRequest().output_id).toBeUndefined();
+  key("Escape");
+  expect(main).toHaveFocus();
+});
+
+it("resets the exact output from the row menu without opening the destination picker", async () => {
+  render(() => <ContextMenuLayer />);
+  const snapshot = fixture(11);
+  Object.assign(snapshot.authored.project.clips[0].content.Instrument.outputs[1].mix, { gain: { Db: -4.25 } });
+  store.applyPreviewSnapshot(snapshot);
+  fireEvent.keyDown(button(/^out3/), { key: "F10", shiftKey: true });
+  fireEvent.click(screen.getByRole("menuitem", { name: /Reset to default/ }));
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0]).toMatchObject({ instrument_id: 21, output_id: 34, action: { kind: "gain", db: 0 } });
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("leaves a send intact when Mac Ctrl-click delivers a click before its context menu", () => {
+  const platform = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Macintosh");
+  onTestFinished(() => platform.mockRestore());
+  render(() => <ContextMenuLayer />);
+  const destination = button(/^Connection target · Master/);
+  const remove = button(/^Remove send to Master/);
+  for (const control of [destination, remove]) fireEvent.click(control, { button: 0, ctrlKey: true });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(requests()).toEqual([]);
+  fireEvent.contextMenu(destination, { button: 0, ctrlKey: true });
+  expect(screen.getByRole("menuitem", { name: /^Replace · Master/ })).toBeEnabled();
+});
+
+it("offers the existing append operations on the FX summary and retires them when the preset scope changes", async () => {
+  const platform = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Macintosh");
+  onTestFinished(() => platform.mockRestore());
+  render(() => <ContextMenuLayer />);
+  const summary = screen.getByLabelText(i18n.t("plugin.addEffect"));
+  fireEvent.click(summary, { button: 0, ctrlKey: true });
+  expect(summary.closest("details")).not.toHaveAttribute("open");
+  fireEvent.contextMenu(summary.querySelector("span")!, { button: 0, ctrlKey: true });
+  expect(summary.closest("details")).not.toHaveAttribute("open");
+  expect(screen.getByRole("menu", { name: i18n.t("plugin.addEffect") })).toBeVisible();
+  expect(requests()).toEqual([]);
+  fireEvent.click(summary);
+  fireEvent.change(screen.getByLabelText("Instrument Preset scope"), { target: { value: "occurrence" } });
+  expect(screen.queryByRole("menu")).toBeNull();
+  fireEvent.keyDown(summary, { key: "F10", shiftKey: true });
+  fireEvent.click(screen.getByRole("menuitem", { name: /^Add Compression/ }));
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0]).toMatchObject({ scope: "occurrence", action: { kind: "append_effect", preset_id: 11, device: "compression" } });
+});
+
+it("retires the output menu on an output switch", async () => {
+  render(() => <ContextMenuLayer />);
+  fireEvent.contextMenu(button(/^Connection target · Master/));
+  const stale = screen.getByRole("menuitem", { name: /^Remove send to Master/ });
+  fireEvent.click(button(/^out3/));
+  expect(screen.queryByRole("menu")).toBeNull();
+  fireEvent.click(stale);
+  expect(requests()).toEqual([]);
+
+  fireEvent.contextMenu(button(/^Connection target · Bus · Room/));
+  fireEvent.click(screen.getByRole("menuitem", { name: /^Remove send to .*Room/ }));
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0]).toMatchObject({ output_id: 34, action: { kind: "remove", index: 0 } });
+});
+
+it("applies an effect context toggle to the selected preset scope and exact slot", async () => {
+  render(() => <ContextMenuLayer />);
+  const snapshot = fixture(11);
+  Object.assign(snapshot.authored.project.presets[0], { effects: [{
+    selector: "Main", chain: [{ id: 71, label: "Trim", device: "Gain",
+      attributes: [[{ SchemaPath: ["factor"] }, { Number: 2.375 }]] }],
+  }] });
+  store.applyPreviewSnapshot(snapshot);
+  fireEvent.click(screen.getByLabelText(i18n.t("plugin.addEffect")));
+  const bypass = button(/^Bypass · Trim/);
+  fireEvent.contextMenu(bypass);
+  expect(screen.getByRole("menuitemcheckbox", { name: "Bypass" })).toHaveAttribute("aria-checked", "false");
+  expect(screen.getByRole("menuitem", { name: /Reset to default/ })).not.toHaveAttribute("aria-disabled");
+  fireEvent.change(screen.getByLabelText("Instrument Preset scope"), { target: { value: "occurrence" } });
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(requests()).toEqual([]);
+  fireEvent.contextMenu(bypass);
+  fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Bypass" }));
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0]).toMatchObject({ clip_id: 8, placement_id: 2, scope: "occurrence", instrument_id: 21,
+    action: { kind: "effect", preset_id: 11, effect_id: 71, setting: { kind: "bypass", value: true } } });
+});
+
+it("resets only the selected insert factor to its schema default", async () => {
+  render(() => <ContextMenuLayer />);
+  const snapshot = fixture(11);
+  Object.assign(snapshot.authored.project.presets[0], { effects: [{
+    selector: "Main", chain: [{ id: 71, label: "Trim", device: "Gain",
+      attributes: [[{ SchemaPath: ["factor"] }, { Number: 2.375 }]] }],
+  }] });
+  store.applyPreviewSnapshot(snapshot);
+  fireEvent.click(screen.getByLabelText(i18n.t("plugin.addEffect")));
+  fireEvent.keyDown(button(/^Gain factor · Trim/), { key: "ContextMenu" });
+  fireEvent.click(screen.getByRole("menuitem", { name: /Reset to default/ }));
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0]).toMatchObject({ scope: "linked", action: {
+    kind: "effect", preset_id: 11, effect_id: 71, setting: { kind: "factor", value: 1 },
+  } });
+});
+
+it("appends an insert to the explicitly selected output using the independent preset scope", async () => {
+  const out = screen.getByRole("button", { name: /^out2/ });
+  fireEvent.click(out);
+  fireEvent.click(screen.getByLabelText(i18n.t("plugin.addEffect")));
+  fireEvent.change(screen.getByLabelText("Instrument Preset scope"), { target: { value: "occurrence" } });
+  fireEvent.click(screen.getByRole("button", { name: "Add Gain" }));
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0]).toMatchObject({ base: { save_epoch: 4 }, clip_id: 8, placement_id: 2,
+    scope: "occurrence", instrument_id: 21, output_id: 33,
+    action: { kind: "append_effect", preset_id: 11, device: "gain" } });
+});
+
+it("commits a gain insert knob through the authored definition with no placement", async () => {
+  const snapshot = fixture(11);
+  snapshot.authored.project.tracks[0].placements = [];
+  Object.assign(snapshot.authored.project.presets[0], { effects: [{
+    selector: "Main", chain: [{ id: 71, label: "Trim", device: "Gain",
+      attributes: [[{ SchemaPath: ["factor"] }, { Number: 2 }]] }],
+  }] });
+  store.applyPreviewSnapshot(snapshot);
+  store.openClipDefinition(8);
+  edit = async () => { throw { code: "clip.effect", message: "Insert update refused" }; };
+  fireEvent.click(screen.getByLabelText(i18n.t("plugin.addEffect")));
+  const knob = screen.getByRole("button", { name: "Gain factor · Trim" });
+  fireEvent.keyDown(knob, { key: "F2" });
+  const exact = await screen.findByRole("spinbutton", { name: "Gain factor · Trim" });
+  fireEvent.input(exact, { target: { value: "2.375" } });
+  expect(screen.getByRole("button", { name: "Bypass · Trim" })).toBeDisabled();
+  fireEvent.keyDown(exact, { key: "Enter" });
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0]).toMatchObject({ clip_id: 8, scope: "definition", instrument_id: 21,
+    action: { kind: "effect", preset_id: 11, effect_id: 71, setting: { kind: "factor", value: 2.375 } } });
+  expect(requests()[0].placement_id).toBeUndefined();
+  expect(await screen.findByRole("alert")).toHaveTextContent("Insert update refused");
+  expect(exact).toHaveValue(2.375);
+  edit = async () => ({ ...snapshot, revision: 12 });
+  fireEvent.keyDown(exact, { key: "Enter" });
+  await waitFor(() => expect(requests()).toHaveLength(2));
+  expect(requests()[1]).toEqual(requests()[0]);
+});
+
+it("fences an exact insert gain edit across a same-path save", async () => {
+  const snapshot = { ...fixture(11), file_path: "/song.ocp" };
+  Object.assign(snapshot.authored.project.presets[0], { effects: [{
+    selector: "Main", chain: [{ id: 71, label: "Trim", device: "Gain" }],
+  }] });
+  store.applyPreviewSnapshot(snapshot);
+  fireEvent.click(screen.getByLabelText(i18n.t("plugin.addEffect")));
+  const knob = screen.getByRole("button", { name: "Gain factor · Trim" });
+  fireEvent.keyDown(knob, { key: "F2" });
+  const exact = await screen.findByRole("spinbutton", { name: "Gain factor · Trim" });
+  invokeMock.mockResolvedValueOnce({ path: snapshot.file_path, revision: 11, save_epoch: 5, snapshot: null, published: true });
+  expect(await store.saveFile()).toBe(true);
+  fireEvent.input(exact, { target: { value: "2" } });
+  fireEvent.keyDown(exact, { key: "Enter" });
+  expect(requests()).toEqual([]);
+  expect(screen.getByRole("alert")).toHaveTextContent(i18n.t("dsl.stale"));
+  fireEvent.keyDown(exact, { key: "Escape" });
+  expect(screen.getByRole("button", { name: "Bypass · Trim" })).toBeEnabled();
+  edit = async () => ({ ...snapshot, revision: 12, save_epoch: 5 });
+  fireEvent.keyDown(knob, { key: "ArrowUp" });
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0]).toMatchObject({ base: { save_epoch: 5 },
+    action: { kind: "effect", setting: { kind: "factor", value: 1.01 } } });
+});
+
+it("uses the shared preset scope when switching instruments in the same occurrence", () => {
+  const snapshot = fixture(11);
+  const score = snapshot.authored.project.clips[0].content.Instrument;
+  score.instruments.push({ ...score.instruments[0], id: 22, name: "Lead", preset: "Other" });
+  snapshot.authored.project.presets.push({ ...snapshot.authored.project.presets[0], id: 12, name: "Other" });
+  store.applyPreviewSnapshot(snapshot);
+
+  fireEvent.click(screen.getByLabelText(i18n.t("plugin.addEffect")));
+  const scope = () => screen.getByLabelText(i18n.t("clipEditor.fxScope"));
+  fireEvent.change(scope(), { target: { value: "occurrence" } });
+  expect(scope()).toHaveValue("occurrence");
+
+  fireEvent.click(button(/^Lead/));
+  fireEvent.click(screen.getByLabelText(i18n.t("plugin.addEffect")));
+  expect(scope()).toHaveValue("linked");
+});
+
+it("explains why the numbered output cannot append when another effect group uses a named port", () => {
+  const snapshot = fixture(11);
+  Object.assign(snapshot.authored.project.presets[0], { effects: [{
+    selector: { Port: "Right" }, chain: [{ id: 71, device: "Gain" }],
+  }] });
+  store.applyPreviewSnapshot(snapshot);
+
+  fireEvent.click(button(/^out2/));
+  expect(screen.queryByLabelText(i18n.t("plugin.addEffect"))).toBeNull();
+  expect(screen.getByText(i18n.t("clipEditor.fxNamedPort"))).toBeVisible();
+});
+
+it("keeps the pending exact effect value read-only and restores editing after refusal", async () => {
+  const snapshot = fixture(11);
+  Object.assign(snapshot.authored.project.presets[0], { effects: [{
+    selector: "Main", chain: [{ id: 71, label: "Trim", device: "Gain" }],
+  }] });
+  store.applyPreviewSnapshot(snapshot);
+  let refuse!: (reason: { code: string; message: string }) => void;
+  edit = () => new Promise((_, reject) => { refuse = reject; });
+
+  fireEvent.click(screen.getByLabelText(i18n.t("plugin.addEffect")));
+  fireEvent.keyDown(button(/^Gain factor · Trim$/), { key: "F2" });
+  const exact = await screen.findByRole("spinbutton", { name: "Gain factor · Trim" });
+  await waitFor(() => expect(exact).toHaveFocus());
+  fireEvent.input(exact, { target: { value: "2" } });
+  fireEvent.keyDown(exact, { key: "Enter" });
+
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(exact).toHaveAttribute("readonly");
+  expect(exact).toHaveFocus();
+  expect(requests()[0]).toMatchObject({ action: { setting: { kind: "factor", value: 2 } } });
+  refuse({ code: "clip.effect", message: "Insert update refused" });
+  expect(await screen.findByRole("alert")).toHaveTextContent("Insert update refused");
+  expect(exact).not.toHaveAttribute("readonly");
+  expect(exact).toHaveValue(2);
+});
+
+it("shows a numbered insert chain on its named output only with current port proof", async () => {
+  const snapshot = fixture(11);
+  const named = { Port: "Snare" };
+  Object.assign(snapshot.authored.project.clips[0].content.Instrument.outputs[0], { selector: named });
+  Object.assign(snapshot.authored.project.presets[0], { effects: [{
+    selector: { Output: 2 }, chain: [{ id: 70, label: "Snare trim", device: "Gain" }],
+  }] });
+  const previous = invokeMock.getMockImplementation()!;
+  let finish = () => {};
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command !== "clip_read_output_ports") return previous(command, args);
+    const { base, presets } = args.request;
+    expect(presets).toEqual([{ slot: 0, preset_id: 11, selectors: [named] }]);
+    await new Promise<void>(done => { finish = done; });
+    return { base, presets: [{ preset_id: 11, ports: [{ selector: named, number: 2 }] }] };
+  });
+  store.applyPreviewSnapshot(snapshot);
+  fireEvent.click(button(/^Snare/));
+  expect(screen.getByText("The effect chain needs verified output mapping.")).toBeInTheDocument();
+  await waitFor(() => expect(invokeMock.mock.calls.filter(([command]) => command === "clip_read_output_ports")).toHaveLength(1));
+  finish();
+  const effects = await screen.findByLabelText(i18n.t("clip.info.effects"));
+  effects.closest("details")!.open = true;
+  expect(button(/Bypass.*Snare trim/)).toBeEnabled();
+
+  store.applyPreviewSnapshot({ ...snapshot, revision: 12, content_epoch: 13, dsl_source: "// note edit" });
+  expect(screen.queryByRole("button", { name: /Bypass.*Snare trim/ })).toBeNull();
+  expect(screen.getByText("The effect chain needs verified output mapping.")).toBeInTheDocument();
+  expect(invokeMock.mock.calls.filter(([command]) => command === "clip_read_output_ports")).toHaveLength(1);
+  fireEvent.click(button(/^Refresh output mapping$/));
+  await waitFor(() => expect(invokeMock.mock.calls.filter(([command]) => command === "clip_read_output_ports")).toHaveLength(2));
+  finish();
+  expect(await screen.findByLabelText(i18n.t("clip.info.effects"))).toBeInTheDocument();
+});
+
+it("does not expose an editable effect chain when two groups resolve to the same output", () => {
+  const named = { Port: "Snare" };
+  const numbered = { Output: 2 };
+  const preset: Preset = { id: 11, name: "Kit", source: {}, effects: [
+    { selector: named, chain: [{ id: 70, device: "Gain" }] },
+    { selector: numbered, chain: [{ id: 71, device: "Compression" }] },
+  ] };
+  const ports = indexEffectPorts(preset);
+  expect(effectChainLookup(ports)(numbered)?.[0].id).toBe(71);
+  const verified = effectChainLookup(ports, () => 2);
+  expect(verified(named)).toBeUndefined();
+  expect(verified(numbered)).toBeUndefined();
+});
+
+it("toggles the audio strip without remounting its chosen output or send controls", async () => {
+  fireEvent.click(button(/^out3/));
+  const toggle = button(/^Compact audio output$/);
+  const gain = button(/^Level · out3$/);
+  const send = button(/^Send level to Bus · Room$/);
+  const output = screen.getByRole("region", { name: "Audio output" });
+  expect(toggle).toHaveAttribute("aria-pressed", "false");
+  fireEvent.click(toggle);
+  expect(toggle).toHaveAttribute("aria-pressed", "true");
+  expect(toggle).toHaveAttribute("title", "Expand audio output");
+  expect(toggle).toHaveTextContent(/^Output$/);
+  expect(output).toHaveAttribute("data-compact");
+  expect(button(/^Level · out3$/)).toBe(gain);
+  expect(button(/^Send level to Bus · Room$/)).toBe(send);
+  expect(button(/^out3/)).toHaveAttribute("aria-pressed", "true");
+  expect(requests()).toEqual([]);
+  fireEvent.click(add());
+  expect(await screen.findByRole("combobox", { name: "Connection target" })).toBeVisible();
+  key("Escape");
+  expect(toggle).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(toggle);
+  expect(toggle).toHaveAttribute("aria-pressed", "false");
+  expect(output).not.toHaveAttribute("data-compact");
+  expect(button(/^Level · out3$/)).toBe(gain);
+});
+
+it("does not discard an exact output draft when toggling the strip", async () => {
+  const toggle = button(/^Compact audio output$/);
+  const gain = button(/^Level · out1$/);
+  gain.focus();
+  fireEvent.keyDown(gain, { key: "F2" });
+  const value = await screen.findByRole("spinbutton", { name: "Level · out1" });
+  fireEvent.input(value, { target: { value: "-23.5" } });
+  expect(toggle).toHaveAttribute("aria-disabled", "true");
+  fireEvent.pointerDown(toggle);
+  fireEvent.click(toggle);
+  expect(toggle).toHaveAttribute("aria-pressed", "false");
+  expect(value).toHaveValue(-23.5);
+  expect(value).toHaveFocus();
+  expect(requests()).toEqual([]);
+  fireEvent.keyDown(value, { key: "Escape" });
+  expect(toggle).toHaveAttribute("aria-disabled", "false");
+  fireEvent.click(toggle);
+  expect(toggle).toHaveAttribute("aria-pressed", "true");
+});
+
+it("keeps an exact output gain editable after refusal and commits it on retry", async () => {
+  const toggle = button(/^Compact audio output$/);
+  fireEvent.click(toggle);
+  const gain = button(/^Level · out1$/);
+  let refuse!: (cause: { code: string; message: string }) => void;
+  edit = () => new Promise((_, reject) => { refuse = reject; });
+  gain.focus();
+  fireEvent.keyDown(gain, { key: "F2" });
+  const value = await screen.findByRole("spinbutton", { name: "Level · out1" });
+  fireEvent.input(value, { target: { value: "-19.25" } });
+  fireEvent.keyDown(value, { key: "Enter" });
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(value).toHaveAttribute("readonly");
+  refuse({ code: "clip.target", message: "Output temporarily unavailable" });
+  expect(await screen.findByRole("alert")).toHaveTextContent("Output temporarily unavailable");
+  expect(value).not.toHaveAttribute("readonly");
+  expect(value).toHaveValue(-19.25);
+  expect(value).toHaveFocus();
+  expect(toggle).toHaveAttribute("aria-disabled", "true");
+
+  edit = async () => {
+    const doc = fixture(11);
+    doc.authored.project.clips[0].content.Instrument.instruments[0].main_mix.gain.Db = -19.25;
+    return doc;
+  };
+  fireEvent.keyDown(value, { key: "Enter" });
+  await waitFor(() => expect(button(/^Level · out1$/)).toHaveAccessibleDescription("-19.25 dB"));
+  expect(requests().map(request => request.action)).toEqual([
+    { kind: "gain", db: -19.25 }, { kind: "gain", db: -19.25 },
+  ]);
+  expect(toggle).toHaveAttribute("aria-pressed", "true");
+  expect(toggle).toHaveAttribute("aria-disabled", "false");
+  expect(screen.queryByRole("spinbutton", { name: "Level · out1" })).toBeNull();
 });

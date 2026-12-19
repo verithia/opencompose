@@ -182,6 +182,11 @@ Build the GUI with `cargo build -p oc-gui --profile perf` to put it in
 artifacts only. Plain `dev` optimises nothing, which is what keeps the default
 build and test compile fast.
 
+The `perf` profile also optimises the dependencies used for project integrity
+checks and history checkpoints. It sets `opt-level = 3` for `sha2` 0.10,
+`flate2` and `miniz_oxide`. Use this profile when measuring an edit or first
+Undo that synchronises pending history.
+
 The `device_cpu` reverb harness's full/legacy ceiling is 3.5: the reverb
 measures 2.48 under release and 2.83–2.91 under `perf` (best of seven), so the
 ceiling sits above both profiles with margin. The synth harnesses also require `oc-synth-core`/`oc-synth-fx` in the profile: at dev

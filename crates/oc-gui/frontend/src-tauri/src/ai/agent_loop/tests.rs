@@ -45,6 +45,9 @@ struct World {
     /// Someone else edits the project while this tool runs.
     edit_elsewhere_on: Option<String>,
     clip_edit_during_send: Option<String>,
+    clip_review_error: bool,
+    clip_edit_during_review: Option<String>,
+    clip_reviewed: Vec<Document>,
     /// The model's input window in tokens; 0 when unknown.
     context_length: u64,
     hold_compaction: bool,
@@ -156,6 +159,8 @@ impl Fake {
 }
 
 impl Host for Fake {
+    type PreparedEdit = host::PreparedEdit;
+
     fn checkpoint_steering(&self) -> bool {
         self.clips.is_some()
     }
@@ -205,7 +210,7 @@ impl Host for Fake {
     async fn commit_batch(&self) -> Result<(), CommitError> {
         if let Some(state) = &self.clips {
             self.world().committed += 1;
-            return host::commit_batch_and_save(state, &self.owner());
+            return host::commit_batch_and_save(state, &self.owner()).outcome;
         }
         let failure = self.world().commit_failure;
         if let Some(failure) = failure {
@@ -261,6 +266,8 @@ impl Host for Fake {
             drop(world);
             return self.call_clips(state, tool, args);
         }
+        let previous = world.revision;
+        let before = world.dsl.clone();
         let result = match tool {
             "transaction_begin" => {
                 world.batch = Some(args["label"].as_str().unwrap_or_default().to_owned());
@@ -283,10 +290,7 @@ impl Host for Fake {
                     return Err(json!({"error":"outside the turn's batch"}));
                 }
                 if world.noop {
-                    return Ok(Dispatched {
-                        value: json!({"ok": true}),
-                        changes: None,
-                    });
+                    return Ok(json!({"ok": true}).into());
                 }
                 world.revision += 1;
                 world.dsl = format!("@project r{}", world.revision);
@@ -310,6 +314,19 @@ impl Host for Fake {
         Ok(Dispatched {
             value: result,
             changes,
+            written: (world.revision != previous).then(|| ReviewedWrite {
+                before: before.into(),
+                document: Document {
+                    epoch: None,
+                    transaction_id: None,
+                    dsl: world.dsl.clone().into(),
+                    revision: world.revision,
+                    track_count: 1,
+                },
+                epoch: world.revision,
+                batch: 0,
+            }),
+            clip_edit: None,
         })
     }
 
@@ -385,24 +402,37 @@ impl Host for Fake {
         Document {
             epoch: None,
             transaction_id: None,
-            dsl: world.dsl.clone(),
+            dsl: world.dsl.clone().into(),
             revision: world.revision,
             track_count: 1,
         }
     }
 
-    async fn validate_edit(&self, _path: &str, dsl: &str) -> Result<(), Vec<String>> {
+    async fn prepare_edit(
+        &self,
+        path: &str,
+        dsl: &str,
+        expected: &Document,
+    ) -> Result<Self::PreparedEdit, Vec<String>> {
         if let Some(state) = &self.clips {
-            let checked = crate::commands::validate_agent_edit(state, dsl.into(), _path.into());
-            return if checked.valid {
-                Ok(())
-            } else {
-                Err(checked.errors)
-            };
+            let prepared = crate::agent_tools::clips::prepare_proposal(
+                state,
+                path,
+                dsl,
+                expected,
+                &self.owner(),
+            )
+            .map_err(|issue| vec![crate::commands::clip_validation_message(&issue)])?;
+            return Ok(host::PreparedEdit(host::EditPreparation::Clip(Box::new(
+                prepared,
+            ))));
         }
         let errors = self.errors_of(dsl);
         if errors.is_empty() {
-            Ok(())
+            Ok(host::PreparedEdit(host::EditPreparation::Score {
+                path: path.to_owned(),
+                dsl: dsl.to_owned(),
+            }))
         } else {
             Err(errors)
         }
@@ -410,19 +440,15 @@ impl Host for Fake {
 
     async fn apply_edit(
         &self,
-        _path: &str,
-        dsl: &str,
+        prepared: Self::PreparedEdit,
         expected: &Document,
     ) -> Result<Edited, String> {
-        if let Some(state) = &self.clips {
-            return crate::agent_tools::clips::apply_proposal(
-                state,
-                _path,
-                dsl,
-                expected,
-                &self.owner(),
-            );
-        }
+        let dsl = match prepared.0 {
+            host::EditPreparation::Clip(proposal) => {
+                return proposal.apply(self.clips.as_ref().unwrap(), expected);
+            }
+            host::EditPreparation::Score { dsl, .. } => dsl,
+        };
         let mut world = self.world();
         if world.dsl != expected.dsl || world.revision != expected.revision {
             return Err("changed".into());
@@ -431,53 +457,89 @@ impl Host for Fake {
             return Err("outside the turn's batch".into());
         }
         world.revision += 1;
-        world.dsl = dsl.to_owned();
+        world.dsl = dsl;
         // A fixture document that parses is described like the app's.
-        let changes = match (oc_dsl::parse(&expected.dsl), oc_dsl::parse(dsl)) {
+        let changes = match (oc_dsl::parse(&expected.dsl), oc_dsl::parse(&world.dsl)) {
             (Ok(before), Ok(after)) => crate::agent_api::describe_edit(&before, &after),
             _ => None,
         };
-        let warnings = world.warning_once.take().into_iter().collect();
+        let warnings: Vec<_> = world.warning_once.take().into_iter().collect();
         Ok(Edited {
             document: Document {
                 epoch: None,
                 transaction_id: None,
-                dsl: world.dsl.clone(),
+                dsl: world.dsl.clone().into(),
                 revision: world.revision,
                 track_count: 1,
             },
             changes,
-            warnings,
+            warnings: crate::agent_tools::warnings::WarningPage::score_edit(&warnings),
+            playback_gap: None,
+            clip_edit: None,
         })
     }
 
-    async fn subtree(&self, _path: &str) -> String {
-        if let Some(state) = &self.clips {
-            let input = crate::agent_tools::clips::ClipInput::capture(&state.lock_inner()).unwrap();
-            return input.extract(_path).unwrap()["dsl_text"]
-                .as_str()
-                .unwrap()
-                .into();
+    fn subtree(&self, prepared: &Self::PreparedEdit) -> String {
+        match &prepared.0 {
+            host::EditPreparation::Clip(proposal) => proposal.original_text(),
+            host::EditPreparation::Score { .. } => "old".into(),
         }
-        "old".into()
     }
 
-    async fn introduced_errors(&self, before: &str, after: &str) -> Result<Vec<String>, String> {
+    async fn introduced_errors(
+        &self,
+        before: &oc_dsl::authored::Shared<String>,
+        after: &Document,
+    ) -> Result<Vec<String>, String> {
+        if let Some(state) = &self.clips {
+            let (refuse, replacement) = {
+                let mut world = self.world();
+                world.clip_reviewed.push(after.clone());
+                (
+                    world.clip_review_error,
+                    world.clip_edit_during_review.take(),
+                )
+            };
+            if let Some(source) = replacement {
+                let mut inner = state.lock_inner();
+                let revision = inner.revision;
+                inner
+                    .commit_clip(
+                        crate::state::clip_document::Candidate::parse(source).unwrap(),
+                        crate::state::UndoEdit::new(
+                            "Another batch edit",
+                            crate::state::UndoScope::Project,
+                        ),
+                        revision,
+                        Some(&self.owner()),
+                    )
+                    .unwrap();
+            }
+            if refuse {
+                return Ok(vec!["bad".into()]);
+            }
+            return crate::commands::reviewed_edit_errors(state, before, after, &self.owner());
+        }
         let errors = |dsl: &str| self.errors_of(dsl);
         let existing = errors(before);
-        Ok(errors(after)
+        Ok(errors(&after.dsl)
             .into_iter()
             .filter(|error| !existing.contains(error))
             .collect())
     }
 
-    async fn undo(&self, written: u64) -> Result<(), String> {
+    async fn undo(&self, written: ReviewedWrite) -> Result<Document, String> {
+        if let Some(state) = &self.clips {
+            return written
+                .undo(&mut state.lock_inner(), &self.owner())
+                .map(|rewound| rewound.document);
+        }
         let mut world = self.world();
-        if world.revision != written {
+        if world.revision != written.document.revision || world.dsl != written.document.dsl {
             return Err("moved".into());
         }
         world.undos += 1;
-        Ok(())
+        Ok(written.document)
     }
 }
 
@@ -1204,6 +1266,8 @@ fn a_reply_after_cancel_is_saved_and_none_of_its_calls_run() {
     let fake = Fake::new(vec![round(&[("a", "tracks_add"), ("b", "tracks_add")])]);
     struct CancelOnSend<'a>(&'a Fake);
     impl Host for CancelOnSend<'_> {
+        type PreparedEdit = <Fake as Host>::PreparedEdit;
+
         async fn send(&self, wire: &[Value], round: usize) -> Result<Value, AiError> {
             let reply = self.0.send(wire, round).await;
             self.0.cancel.cancel();
@@ -1256,28 +1320,32 @@ fn a_reply_after_cancel_is_saved_and_none_of_its_calls_run() {
         async fn refresh(&self) -> Document {
             self.0.refresh().await
         }
-        async fn validate_edit(&self, path: &str, dsl: &str) -> Result<(), Vec<String>> {
-            self.0.validate_edit(path, dsl).await
-        }
-        async fn apply_edit(
+        async fn prepare_edit(
             &self,
             path: &str,
             dsl: &str,
             expected: &Document,
-        ) -> Result<Edited, String> {
-            self.0.apply_edit(path, dsl, expected).await
+        ) -> Result<Self::PreparedEdit, Vec<String>> {
+            self.0.prepare_edit(path, dsl, expected).await
         }
-        async fn subtree(&self, path: &str) -> String {
-            self.0.subtree(path).await
+        async fn apply_edit(
+            &self,
+            prepared: Self::PreparedEdit,
+            expected: &Document,
+        ) -> Result<Edited, String> {
+            self.0.apply_edit(prepared, expected).await
+        }
+        fn subtree(&self, prepared: &Self::PreparedEdit) -> String {
+            self.0.subtree(prepared)
         }
         async fn introduced_errors(
             &self,
-            before: &str,
-            after: &str,
+            before: &oc_dsl::authored::Shared<String>,
+            after: &Document,
         ) -> Result<Vec<String>, String> {
             self.0.introduced_errors(before, after).await
         }
-        async fn undo(&self, written: u64) -> Result<(), String> {
+        async fn undo(&self, written: ReviewedWrite) -> Result<Document, String> {
             self.0.undo(written).await
         }
     }

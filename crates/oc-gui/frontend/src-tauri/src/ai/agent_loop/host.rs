@@ -16,13 +16,18 @@ pub use questions::{AnswerError, ReplyError, answer, pending_questions, reply};
 
 use super::{
     ApprovalRequest, AudioShape, Cancel, Decision, Dispatched, Document, Edited, Host, Reply,
-    TurnEvent, TurnOutcome, TurnSpec, UserQuestion,
+    ReviewedWrite, TurnEvent, TurnOutcome, TurnSpec, UserQuestion,
 };
+use crate::agent_api::{
+    DesktopProjectBase, DesktopProjectNotification, may_publish_project, publishes_to_desktop,
+};
+use crate::agent_tools::clips::{PreparedProposal, prepare_proposal};
 use crate::ai::sessions::{SessionPermission, Store};
 use crate::ai::timing::TurnStatsHandle;
 use crate::ai_service::{AiError, Requests, TurnChannels, TurnRequest};
 use crate::commands::AiProviderEntry;
-use crate::state::AppState;
+use crate::commands::clip_reply::ScopedClipEdit;
+use crate::state::{AppState, TransactionPublication};
 use questions::{PENDING, Waiting, wait_for};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -203,6 +208,9 @@ pub struct TurnStart {
     /// refuses when the open project is another one.
     #[serde(skip)]
     pub project: Option<std::path::PathBuf>,
+    /// The source a desktop window read for a fresh prompt.
+    #[serde(skip)]
+    pub document_base: Option<crate::commands::DocumentBase>,
     /// Whether the system prompt asks for tool calls written as text. The
     /// window that built the prompt says so, so the prompt and the parser
     /// never disagree; absent, the provider's saved capability decides.
@@ -236,6 +244,7 @@ pub struct AppHost {
     channels: TurnChannels,
     /// Whether a person is there to ask; headless has nobody.
     attended: bool,
+    project_publication: Mutex<Option<DesktopProjectBase>>,
     allowed: Mutex<Vec<String>>,
 }
 
@@ -250,24 +259,70 @@ impl AppHost {
         Document::capture(&inner)
     }
 
+    fn prepare_publication(&self) {
+        if publishes_to_desktop(&self.app) {
+            lock(&self.project_publication)
+                .get_or_insert_with(|| DesktopProjectBase::capture(&self.state().lock_inner()));
+        }
+    }
+
     /// Publishes the document. The panel running the turn hears every change;
     /// for a headless turn the window hears the document once its batch
     /// is closed, as it does for any external edit.
-    fn publish(&self) {
+    fn publish(&self, clip_edit: Option<&ScopedClipEdit>, closed: Option<TransactionPublication>) {
+        if !publishes_to_desktop(&self.app) {
+            return;
+        }
+        let mut previous = lock(&self.project_publication);
         let state = self.state();
         let inner = state.lock_inner();
-        if self.attended {
-            let _ = self
-                .app
-                .emit(PROJECT_EVENT, crate::commands::shared::snapshot(&inner));
-        } else if inner.transaction.is_none() {
-            let _ = self.app.emit(
+        if (!self.attended && inner.transaction.is_some())
+            || previous
+                .as_ref()
+                .is_some_and(|base| base.is_current(&inner))
+        {
+            return;
+        }
+        let closed = closed.and_then(|close| {
+            previous
+                .as_ref()?
+                .prepare_close(&inner, close)
+                .map(|reply| (close, reply))
+        });
+        let next = closed
+            .is_none()
+            .then(|| DesktopProjectBase::capture_after(&inner, previous.as_ref(), clip_edit));
+        let (closed, reply) = match closed {
+            Some((close, reply)) => (Some(close), reply),
+            None => (
+                None,
+                next.as_ref().expect("captured publication").prepare(
+                    &inner,
+                    previous.as_ref(),
+                    clip_edit,
+                ),
+            ),
+        };
+        let dirty = inner.dirty;
+        drop(inner);
+        let reply = reply.finish();
+        let published = if self.attended {
+            self.app.emit(PROJECT_EVENT, &reply)
+        } else {
+            self.app.emit(
                 "agent_project_changed",
-                json!({
-                    "snapshot": crate::commands::shared::snapshot(&inner),
-                    "replaces_document": false,
-                }),
-            );
+                &DesktopProjectNotification {
+                    snapshot: reply,
+                    replaces_document: false,
+                },
+            )
+        };
+        if published.is_ok() {
+            if let Some((base, close)) = previous.as_mut().zip(closed) {
+                base.finish_close(close, dirty);
+            } else {
+                *previous = next;
+            }
         }
     }
 
@@ -282,7 +337,16 @@ impl AppHost {
     }
 }
 
+pub struct PreparedEdit(pub(super) EditPreparation);
+
+pub(super) enum EditPreparation {
+    Score { path: String, dsl: String },
+    Clip(Box<PreparedProposal>),
+}
+
 impl Host for AppHost {
+    type PreparedEdit = PreparedEdit;
+
     fn checkpoint_steering(&self) -> bool {
         self.state().lock_inner().authored.is_some()
     }
@@ -339,6 +403,7 @@ impl Host for AppHost {
     }
 
     async fn begin_batch(&self, label: &str) -> Result<(), String> {
+        self.prepare_publication();
         let owner = self.owner.clone();
         let label = label.to_owned();
         let session = self.session_id.clone();
@@ -349,22 +414,22 @@ impl Host for AppHost {
             if let Err(reason) = stranded {
                 log::warn!("[ai] a stranded batch committed but was not saved: {reason}");
             }
-            self.publish();
+            self.publish(None, None);
         }
         Ok(())
     }
 
     async fn commit_batch(&self) -> Result<(), super::CommitError> {
         let owner = self.owner.clone();
-        let result = self
+        let closed = self
             .blocking(move |app| {
                 let state = app.state::<AppState>();
                 commit_batch_and_save(&state, &owner)
             })
             .await
             .map_err(super::CommitError::commit)?;
-        self.publish();
-        result
+        self.publish(None, closed.publication);
+        closed.outcome
     }
 
     async fn batch_changes(&self) -> Option<oc_dsl::change::ChangeSet> {
@@ -389,6 +454,10 @@ impl Host for AppHost {
         if let Err(message) = checked {
             return Err(refusal(&message));
         }
+        let publishes = may_publish_project(tool);
+        if publishes {
+            self.prepare_publication();
+        }
         let (tool, args, owner) = (tool.to_owned(), args.clone(), self.owner.clone());
         let stop = cancel.flag();
         let toolsets = self.toolsets.clone();
@@ -400,12 +469,8 @@ impl Host for AppHost {
                     return Err(crate::state::clip_document::SCORE_ONLY.into());
                 }
                 if tool == "separate_stems" {
-                    return crate::agent_api::separate_stems_cancellable(&args, Some(&stop)).map(
-                        |value| Dispatched {
-                            value,
-                            changes: None,
-                        },
-                    );
+                    return crate::agent_api::separate_stems_cancellable(&args, Some(&stop))
+                        .map(Dispatched::from);
                 }
                 crate::agent_api::dispatch_panel(
                     &app,
@@ -420,8 +485,14 @@ impl Host for AppHost {
         let result = result
             .map_err(|error| refusal(&error))?
             .map_err(|error| refusal(&error));
-        if publishes_revision(&result) {
-            self.publish();
+        if publishes && publishes_revision(&result) {
+            self.publish(
+                result
+                    .as_ref()
+                    .ok()
+                    .and_then(|result| result.clip_edit.as_deref()),
+                None,
+            );
         }
         result
     }
@@ -632,46 +703,56 @@ impl Host for AppHost {
         self.document()
     }
 
-    async fn validate_edit(&self, path: &str, dsl: &str) -> Result<(), Vec<String>> {
-        let (path, dsl) = (path.to_owned(), dsl.to_owned());
-        let result = self
-            .blocking(move |app| {
-                let state = app.state::<AppState>();
-                crate::commands::validate_agent_edit(&state, dsl, path)
-            })
-            .await
-            .map_err(|error| vec![error])?;
-        if result.valid {
-            Ok(())
-        } else {
-            Err(result.errors)
-        }
-    }
-
-    async fn apply_edit(
+    async fn prepare_edit(
         &self,
         path: &str,
         dsl: &str,
         expected: &Document,
+    ) -> Result<PreparedEdit, Vec<String>> {
+        let (path, dsl) = (path.to_owned(), dsl.to_owned());
+        let (expected, owner) = (expected.clone(), self.owner.clone());
+        self.blocking(move |app| {
+            let state = app.state::<AppState>();
+            if expected.epoch.is_some() {
+                let prepared = prepare_proposal(&state, &path, &dsl, &expected, &owner)
+                    .map_err(|issue| vec![crate::commands::clip_validation_message(&issue)])?;
+                return Ok(PreparedEdit(EditPreparation::Clip(Box::new(prepared))));
+            }
+            let result = crate::commands::validate_agent_edit(&state, dsl.clone(), path.clone());
+            if result.valid {
+                Ok(PreparedEdit(EditPreparation::Score { path, dsl }))
+            } else {
+                Err(result.errors)
+            }
+        })
+        .await
+        .map_err(|error| vec![error])?
+    }
+
+    async fn apply_edit(
+        &self,
+        prepared: PreparedEdit,
+        expected: &Document,
     ) -> Result<Edited, String> {
-        let (path, dsl, expected) = (path.to_owned(), dsl.to_owned(), expected.to_owned());
+        self.prepare_publication();
+        let expected = expected.clone();
         let owner = self.owner.clone();
-        if expected.epoch.is_some() {
-            let edited = self
-                .blocking(move |app| {
-                    let _acting = crate::edit_history::act_as(
-                        crate::edit_history::Author::from_caller(&owner),
-                    );
-                    let state = app.state::<AppState>();
-                    crate::agent_tools::clips::apply_proposal(
-                        &state, &path, &dsl, &expected, &owner,
-                    )
-                })
-                .await??;
-            self.publish();
-            return Ok(edited);
-        }
-        let (snapshot, changes, warnings) = self
+        let (path, dsl) = match prepared.0 {
+            EditPreparation::Clip(proposal) => {
+                let edited = self
+                    .blocking(move |app| {
+                        let _acting = crate::edit_history::act_as(
+                            crate::edit_history::Author::from_caller(&owner),
+                        );
+                        proposal.apply(&app.state::<AppState>(), &expected)
+                    })
+                    .await??;
+                self.publish(edited.clip_edit.as_deref(), None);
+                return Ok(edited);
+            }
+            EditPreparation::Score { path, dsl } => (path, dsl),
+        };
+        let (document, changes, warnings) = self
             .blocking(move |app| {
                 let _acting =
                     crate::edit_history::act_as(crate::edit_history::Author::from_caller(&owner));
@@ -686,70 +767,62 @@ impl Host for AppHost {
                     return Err("The document changed during approval.".into());
                 }
                 let before = inner.project.clone();
-                let snapshot =
-                    crate::commands::apply_edit_to_project(&mut inner, dsl, path, expected.dsl)?;
+                crate::commands::apply_agent_score_edit(&mut inner, dsl, path, expected.dsl)?;
                 let changes = crate::agent_api::describe_edit(&before, &inner.project);
                 let warnings = oc_dsl::ai::introduced_authoring_warnings(&before, &inner.project);
-                Ok::<_, String>((snapshot, changes, warnings))
+                Ok::<_, String>((Document::capture(&inner), changes, warnings))
             })
             .await??;
-        self.publish();
+        self.publish(None, None);
         Ok(Edited {
-            document: Document {
-                epoch: snapshot.authored.as_ref().map(|_| snapshot.content_epoch),
-                transaction_id: snapshot.authored.as_ref().and(snapshot.transaction_id),
-                dsl: snapshot.dsl_source,
-                revision: snapshot.revision,
-                track_count: snapshot.track_count,
-            },
+            document,
             changes,
-            warnings,
+            warnings: crate::agent_tools::warnings::WarningPage::score_edit(&warnings),
+            playback_gap: None,
+            clip_edit: None,
         })
     }
 
-    async fn subtree(&self, path: &str) -> String {
+    fn subtree(&self, prepared: &PreparedEdit) -> String {
+        let path = match &prepared.0 {
+            EditPreparation::Clip(proposal) => return proposal.original_text(),
+            EditPreparation::Score { path, .. } => path,
+        };
         let state = self.state();
         let inner = state.lock_inner();
-        if let Some(input) = crate::agent_tools::clips::ClipInput::capture(&inner) {
-            drop(inner);
-            return input
-                .extract(path)
-                .ok()
-                .and_then(|v| v["dsl_text"].as_str().map(str::to_owned))
-                .unwrap_or_default();
-        }
         oc_dsl::ops::extract(&inner.project, path)
             .map(|extract| extract.dsl_text)
             .unwrap_or_default()
     }
 
-    async fn introduced_errors(&self, before: &str, after: &str) -> Result<Vec<String>, String> {
-        let (before, after) = (before.to_owned(), after.to_owned());
+    async fn introduced_errors(
+        &self,
+        before: &oc_dsl::authored::Shared<String>,
+        after: &Document,
+    ) -> Result<Vec<String>, String> {
+        let (before, after, owner) = (before.clone(), after.clone(), self.owner.clone());
         self.blocking(move |app| {
             let state = app.state::<AppState>();
-            let inner = state.lock_inner();
-            if inner.authored.is_some() {
-                drop(inner);
-                return Ok(crate::commands::clip_errors(after));
-            }
-            crate::commands::introduced_by_change(&inner, &before, &after)
+            crate::commands::reviewed_edit_errors(&state, &before, &after, &owner)
         })
         .await?
     }
 
-    async fn undo(&self, written: u64) -> Result<(), String> {
+    async fn undo(&self, written: ReviewedWrite) -> Result<Document, String> {
+        self.prepare_publication();
+        let owner = self.owner.clone();
         let result = self
             .blocking(move |app| {
                 let state = app.state::<AppState>();
-                let mut inner = state.lock_inner();
-                if inner.revision != written {
-                    return Err("the project changed after the edit".to_owned());
-                }
-                inner.undo_step().map(|_| ())
+                written.undo(&mut state.lock_inner(), &owner)
             })
             .await?;
-        self.publish();
-        result
+        let edit = result
+            .as_ref()
+            .ok()
+            .and_then(|rewound| rewound.clip_edit.as_deref());
+        self.publish(edit, None);
+        result.map(|rewound| rewound.document)
     }
 }
 
@@ -947,6 +1020,7 @@ async fn run_claimed(
             request_id: Some(&start.request_id),
             incarnation: &incarnation,
             project: start.project.as_deref(),
+            document_base: start.document_base,
             tool_tokens,
             surface: Some(surface),
             cancel: Some(&control.cancel),
@@ -973,6 +1047,7 @@ async fn run_claimed(
         round_stats: Mutex::new(Some(stats)),
         channels,
         attended,
+        project_publication: Mutex::new(None),
         allowed: Mutex::new(start.allowed.clone()),
     };
     let spec = TurnSpec {
@@ -1057,10 +1132,10 @@ mod tests {
             let mut inner = state.lock_inner();
             inner.file_path = Some(parent.join("song.ocp"));
             inner.project.properties.tempo = 138.0;
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             inner.dirty = true;
         }
-        let error = commit_batch_and_save(&state, "owner").unwrap_err();
+        let error = commit_batch_and_save(&state, "owner").outcome.unwrap_err();
         assert_eq!(error.failure, super::super::CommitFailure::Save);
         assert!(
             error.message.contains("project file was not written"),
@@ -1074,7 +1149,7 @@ mod tests {
             .begin_transaction("Retry publication".into(), "owner".into())
             .unwrap();
         state.lock_inner().file_path = Some(working.clone());
-        commit_batch_and_save(&state, "owner").unwrap();
+        commit_batch_and_save(&state, "owner").outcome.unwrap();
         assert_eq!(
             std::fs::read_to_string(working).unwrap(),
             state.lock_inner().dsl_source

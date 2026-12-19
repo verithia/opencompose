@@ -1384,6 +1384,7 @@ pub async fn ai_chat(
                     request_id: Some(&request_id),
                     incarnation: &incarnation,
                     project: None,
+                    document_base: None,
                     tool_tokens,
                     surface: None,
                     cancel: Some(&cancel),
@@ -1522,6 +1523,7 @@ pub async fn ai_turn_start(
     request_id: String,
     session_id: String,
     messages: Vec<Value>,
+    document_base: Option<crate::commands::DocumentBase>,
     toolsets: Option<Vec<String>>,
     label: Option<String>,
     allowed: Option<Vec<String>>,
@@ -1546,6 +1548,7 @@ pub async fn ai_turn_start(
         label,
         allowed: allowed.unwrap_or_default(),
         project: None,
+        document_base,
         text_protocol,
     };
     ai::agent_loop::host::run(&app, start, channels, true, owner).await

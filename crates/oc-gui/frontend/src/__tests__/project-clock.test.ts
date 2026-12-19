@@ -1,5 +1,5 @@
-import { describe, it, expect } from "vitest";
-import { createProjectClock } from "../utils/projectClock";
+import { describe, it, expect, vi } from "vitest";
+import { createProjectClock, firstAfter } from "../utils/projectClock";
 import type { ProjectProperties } from "../types/project";
 
 const properties = (): ProjectProperties => ({ tempo: 120, time_signature: {numerator:7,denominator:8}, key:null,swing:null,key_map:[],
@@ -63,6 +63,35 @@ describe("project clock contract", () => {
     expect(clock.tempoAt(2)).toBe(60);
     expect(clock.tempoAt(12)).toBe(60);
     expect(() => clock.meterAtBar(0)).toThrow("Invalid bar");
+  });
+
+  it("finds the strict next segment with bounded reads across a dense clock map", () => {
+    const segments = Array.from({ length: 4096 }, (_, i) => i * 4);
+    const key = vi.fn((value: number) => value);
+    for (const [quarter, expected] of [[-1, 0], [0, 1], [3.5, 1], [4, 2], [8192, 2049], [16380, 4096]]) {
+      key.mockClear();
+      expect(firstAfter(segments, key, quarter)).toBe(expected);
+      expect(key.mock.calls.length).toBeLessThanOrEqual(13);
+    }
+    const p = properties();
+    p.time_signature = { numerator: 4, denominator: 4 };
+    p.time_sig_map = [];
+    p.tempo_map = segments.map((_, index) => ({
+      position: { bar: index + 1, beat: 1, subdivision: 0 },
+      bpm: index % 2 === 0 ? 120 : 60,
+    }));
+    const clock = createProjectClock(p);
+    expect(clock.tempoAt(4 - 1e-6)).toBe(120);
+    expect(clock.tempoAt(4)).toBe(60);
+    expect(clock.tempoAt(16380)).toBe(60);
+    expect(clock.tempoChangesBetween(0, 4)).toBe(false);
+    expect(clock.tempoChangesBetween(0, 4.000001)).toBe(true);
+    expect(clock.tempoChangesBetween(4, 8)).toBe(false);
+    expect(clock.tempoChangesBetween(-1, 1)).toBe(false);
+    expect(clock.tempoChangesBetween(Number.NaN, 8)).toBe(false);
+    for (const quarter of [0, 3.5, 4, 8192, 16380, 16384]) {
+      expect(clock.quarterAtSeconds(clock.secondsAt(quarter))).toBe(quarter);
+    }
   });
 });
 

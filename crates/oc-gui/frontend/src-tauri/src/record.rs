@@ -17,7 +17,7 @@ use oc_audio::click::CountInPlan;
 use oc_dsl::ast::{self, BarBeat};
 use oc_dsl::timing::ProjectClock;
 
-use crate::commands::shared::{ProjectSnapshot, commit_validated_edit, project_root, snapshot};
+use crate::commands::shared::{commit_validated_edit, project_root};
 use crate::state::{AppStateInner, UndoEdit, UndoScope};
 
 /// Media folder a take is written into, relative to the project file.
@@ -629,19 +629,37 @@ pub struct RecordState {
 ///
 /// A take interrupted by a capture error is kept: the frames already written
 /// are the performance the user played, and discarding them would lose work.
+#[cfg(test)]
 pub(crate) fn poll_inner(inner: &mut AppStateInner) -> Result<(), String> {
+    poll_before_failure(inner, |_| {})
+}
+
+pub(crate) fn poll_before_failure(
+    inner: &mut AppStateInner,
+    before_finalize: impl FnOnce(&AppStateInner),
+) -> Result<(), String> {
     let playhead = inner.audio.audio_take_progress_frame();
-    poll_at(inner, playhead)
+    poll_at_before_failure(inner, playhead, before_finalize)
 }
 
 /// Drain the capture ring at `playhead`. Tests drive the transport position
 /// directly; production reads it from the audio state.
+#[cfg(test)]
 pub(crate) fn poll_at(inner: &mut AppStateInner, playhead: u64) -> Result<(), String> {
+    poll_at_before_failure(inner, playhead, |_| {})
+}
+
+fn poll_at_before_failure(
+    inner: &mut AppStateInner,
+    playhead: u64,
+    before_finalize: impl FnOnce(&AppStateInner),
+) -> Result<(), String> {
     let capture_failure = inner.audio.take_capture_failure();
     if !inner.audio.recorder.recording() {
         return Ok(());
     }
     if let Some(error) = capture_failure {
+        before_finalize(inner);
         stop_inner(inner)?;
         say(
             inner,
@@ -650,6 +668,7 @@ pub(crate) fn poll_at(inner: &mut AppStateInner, playhead: u64) -> Result<(), St
         return Ok(());
     }
     if let Err(error) = pump_capture(inner, playhead, false) {
+        before_finalize(inner);
         recover_completed_passes(inner, &error)?;
     }
     Ok(())
@@ -1048,40 +1067,41 @@ pub(crate) fn cancel_inner(inner: &mut AppStateInner) {
 /// A loop session commits one clip per pass. The newest pass is unmuted and
 /// every earlier pass in the group is muted, so the track sounds like the last
 /// pass until the user comps. Empty passes write no clip and are removed.
-pub(crate) fn stop_inner(inner: &mut AppStateInner) -> Result<ProjectSnapshot, String> {
+pub(crate) fn stop_inner(inner: &mut AppStateInner) -> Result<(), String> {
     let playhead = inner.audio.audio_take_progress_frame();
     if let Err(error) = finish_inner(inner, playhead) {
-        return recover_completed_passes(inner, &error)?.ok_or(error);
+        return if recover_completed_passes(inner, &error)? {
+            Ok(())
+        } else {
+            Err(error)
+        };
     }
     commit_finished_takes(inner)
 }
 
-fn recover_completed_passes(
-    inner: &mut AppStateInner,
-    error: &str,
-) -> Result<Option<ProjectSnapshot>, String> {
+fn recover_completed_passes(inner: &mut AppStateInner, error: &str) -> Result<bool, String> {
     abort_session(inner, error);
     if inner.audio.recorder.finished.is_empty() {
-        return Ok(None);
+        return Ok(false);
     }
     let revision = inner.revision;
-    let snapshot = commit_finished_takes(inner)?;
+    commit_finished_takes(inner)?;
     if revision == inner.revision {
         say(inner, Some(format!("Recording failed: {error}.")));
     } else if let Some(report) = inner.audio.recorder.report.clone() {
         say(inner, Some(format!("Recording stopped: {error}. {report}")));
     }
-    Ok(Some(snapshot))
+    Ok(true)
 }
 
-fn commit_finished_takes(inner: &mut AppStateInner) -> Result<ProjectSnapshot, String> {
+fn commit_finished_takes(inner: &mut AppStateInner) -> Result<(), String> {
     let finished = std::mem::take(&mut inner.audio.recorder.finished);
     if finished.is_empty() {
         say(inner, None);
         return inner
             .audio
             .transport_snapshot(&ProjectClock::new(&inner.project.properties)?)
-            .map(|_| snapshot(inner));
+            .map(|_| ());
     }
     let mut takes = Vec::with_capacity(finished.len());
     for take in finished {
@@ -1096,7 +1116,7 @@ fn commit_finished_takes(inner: &mut AppStateInner) -> Result<ProjectSnapshot, S
             inner,
             Some("Nothing was recorded: the input was silent.".into()),
         );
-        return Ok(snapshot(inner));
+        return Ok(());
     }
     let newest = takes.iter().map(|take| take.take).max().unwrap_or(1);
     let session_takes = takes.iter().any(|take| take.take_group.is_some());
@@ -1144,7 +1164,7 @@ fn commit_finished_takes(inner: &mut AppStateInner) -> Result<ProjectSnapshot, S
         single_take_report(&takes[0], name)
     };
     say(inner, Some(line));
-    Ok(snapshot(inner))
+    Ok(())
 }
 
 /// Finalise the open take at `playhead`: drain the capture, resolve the head,

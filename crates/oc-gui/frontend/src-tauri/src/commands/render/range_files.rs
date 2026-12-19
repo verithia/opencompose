@@ -171,7 +171,10 @@ mod tests {
 
     fn clip_state_from(source: &str) -> AppState {
         let state = AppState::new();
-        let clip = Candidate::parse(source.into()).unwrap();
+        let clip = Candidate::parse(source.into())
+            .unwrap()
+            .into_prepared()
+            .unwrap();
         let mut inner = state.lock_inner();
         inner.audio.set_automatic_preload(false);
         inner.project = clip.score;

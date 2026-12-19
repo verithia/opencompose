@@ -46,7 +46,7 @@ impl Fixture {
         let baseline = {
             let mut inner = state.lock_inner();
             oc_dsl::instruments::apply_defaults(&mut inner.project);
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             inner.dirty = true;
             inner.dsl_source.clone()
         };
@@ -101,7 +101,7 @@ impl Fixture {
         let old = inner.project.clone();
         change(&mut inner.project);
         resync_with_undo(&mut inner, old, UndoEdit::new(label, scope)).unwrap();
-        inner.dsl_source.clone()
+        inner.dsl_source.to_string()
     }
 
     fn discard(&self) {

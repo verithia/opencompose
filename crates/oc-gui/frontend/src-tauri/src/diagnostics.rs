@@ -455,7 +455,7 @@ pub fn export_diagnostics(
         last_error: last_error_log(&logs),
         plugins: plugin_summary(),
         environment: environment(&app, project_path),
-        project,
+        project: project.map(|source| source.into_inner()),
         logs,
     };
     let archive = build_archive(&sections)?;

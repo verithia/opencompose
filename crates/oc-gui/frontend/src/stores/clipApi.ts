@@ -1,3 +1,4 @@
+import { scoreEdit, scoreEditEnvelope } from "./scoreEditApi";
 /**
  * Pattern/audio clip placement, grouping, peaks and source previews.
  *
@@ -19,19 +20,19 @@ export const addClip = (
   startBar: number, startBeat: number, startSub: number,
   endBar: number, endBeat: number, endSub: number,
   offsetQuarters?: number, loopQuarters?: number,
-) => invoke<ProjectSnapshot>("add_clip", {
+) => scoreEdit("add_clip", {
   trackIndex, patternName, startBar, startBeat, startSub, endBar, endBeat, endSub,
   offsetQuarters: offsetQuarters ?? null, loopQuarters: loopQuarters ?? null,
 });
 
 export const removeClip = (trackIndex: number, clipIndex: number) =>
-  invoke<ProjectSnapshot>("remove_clip", { trackIndex, clipIndex });
+  scoreEdit("remove_clip", { trackIndex, clipIndex });
 
 /** Split a pattern clip in one edit that keeps its slip and loop. */
 export const splitClip = (
   trackIndex: number, clipIndex: number,
   atBar: number, atBeat: number, atSub: number,
-) => invoke<ProjectSnapshot>("split_clip", { trackIndex, clipIndex, atBar, atBeat, atSub });
+) => scoreEdit("split_clip", { trackIndex, clipIndex, atBar, atBeat, atSub });
 
 /** One lane block of a timeline multi-selection. */
 export interface BlockSelectionArg {
@@ -42,14 +43,14 @@ export interface BlockSelectionArg {
 
 /** Remove every selected lane block in a single undo step. */
 export const removeBlocks = (blocks: BlockSelectionArg[]) =>
-  invoke<ProjectSnapshot>("remove_blocks", { blocks });
+  scoreEdit("remove_blocks", { blocks });
 
 export const moveClip = (trackIndex: number, clipIndex: number, startBar: number, startBeat: number, startSub: number) =>
-  invoke<ProjectSnapshot>("move_clip", { trackIndex, clipIndex, startBar, startBeat, startSub });
+  scoreEdit("move_clip", { trackIndex, clipIndex, startBar, startBeat, startSub });
 
 /** Move every member of a clip's group by that clip's own delta. */
 export const moveClipGroup = (trackIndex: number, clipIndex: number, startBar: number, startBeat: number, startSub: number) =>
-  invoke<ProjectSnapshot>("move_clip_group", { trackIndex, clipIndex, startBar, startBeat, startSub });
+  scoreEdit("move_clip_group", { trackIndex, clipIndex, startBar, startBeat, startSub });
 
 /** One named clip addressed inside its track's clip list. */
 export interface ClipRefArg {
@@ -58,20 +59,20 @@ export interface ClipRefArg {
 }
 
 export const groupClips = (clips: ClipRefArg[]) =>
-  invoke<ProjectSnapshot>("group_clips", { clips });
+  scoreEdit("group_clips", { clips });
 
 export const ungroupClips = (clips: ClipRefArg[]) =>
-  invoke<ProjectSnapshot>("ungroup_clips", { clips });
+  scoreEdit("ungroup_clips", { clips });
 
 export const moveClipToTrack = (
   fromTrackIndex: number, clipIndex: number, toTrackIndex: number,
   startBar: number, startBeat: number, startSub: number,
-) => invoke<ProjectSnapshot>("move_clip_to_track", {
+) => scoreEdit("move_clip_to_track", {
   fromTrackIndex, clipIndex, toTrackIndex, startBar, startBeat, startSub,
 });
 
 export const resizeClip = (trackIndex: number, clipIndex: number, endBar: number, endBeat: number, endSub: number) =>
-  invoke<ProjectSnapshot>("resize_clip", { trackIndex, clipIndex, endBar, endBeat, endSub });
+  scoreEdit("resize_clip", { trackIndex, clipIndex, endBar, endBeat, endSub });
 
 // ============================================================================
 // Audio clips
@@ -94,13 +95,13 @@ export interface PreviewAudio {
 }
 
 export const importAlignedStems = (paths: string[], expectedRevision: number) =>
-  invoke<{
+  scoreEditEnvelope<{
     snapshot: ProjectSnapshot;
     stem_count: number;
     timestamped_stem_count: number;
     midi_track_count: number;
     midi: { warnings: string[] } | null;
-  }>("import_aligned_stems", { paths, expectedRevision });
+  }, "snapshot">("snapshot", "import_aligned_stems", { paths, expectedRevision });
 
 export const previewAudioFile = (path: string, startSeconds: number, durationSeconds?: number) =>
   invoke<PreviewAudio & { start_s: number; end_s: number; clip_duration_s: number; truncated: boolean }>(
@@ -124,7 +125,7 @@ export const audioClipTransients = (
 
 export const moveAudioClip = (
   clipIndex: number, startBar: number, startBeat: number, startSub: number, track: string | null,
-) => invoke<ProjectSnapshot>("move_audio_clip", {
+) => scoreEdit("move_audio_clip", {
   clipIndex, startBar, startBeat, startSub, track,
 });
 
@@ -132,12 +133,12 @@ export const trimAudioClip = (
   clipIndex: number,
   startBar: number, startBeat: number, startSub: number,
   endBar: number, endBeat: number, endSub: number, edge?: "start" | "end",
-) => invoke<ProjectSnapshot>("trim_audio_clip", {
+) => scoreEdit("trim_audio_clip", {
   clipIndex, startBar, startBeat, startSub, endBar, endBeat, endSub, edge,
 });
 
 export const splitAudioClip = (clipIndex: number, atBar: number, atBeat: number, atSub: number) =>
-  invoke<ProjectSnapshot>("split_audio_clip", { clipIndex, atBar, atBeat, atSub });
+  scoreEdit("split_audio_clip", { clipIndex, atBar, atBeat, atSub });
 
 export const removeAudioClip = (clipIndex: number) =>
-  invoke<ProjectSnapshot>("remove_audio_clip", { clipIndex });
+  scoreEdit("remove_audio_clip", { clipIndex });

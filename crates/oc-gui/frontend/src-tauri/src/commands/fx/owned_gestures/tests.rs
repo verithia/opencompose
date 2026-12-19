@@ -71,6 +71,41 @@ fn owned_effect_replaced_document_refuses_mutation_point_and_stale_close() {
     assert!(!end(&mut inner, &current).unwrap().closed);
 }
 #[test]
+fn effect_write_end_uses_the_last_point_publication() {
+    use crate::commands::score_ipc::DesktopScoreReply;
+    use crate::commands::shared::DocumentBase;
+
+    let state = loaded();
+    let mut inner = state.lock_inner();
+    let owner = begin(&mut inner);
+    let before = DocumentBase::capture(&inner);
+    point(&mut inner, &owner, ast::BarBeat::new(1, 1, 0)).unwrap();
+    let point_reply = serde_json::to_value(snapshot(&inner).desktop_reply()).unwrap();
+    assert_eq!(
+        point_reply["edit_patch"]["base"],
+        serde_json::to_value(before).unwrap()
+    );
+
+    let written = DocumentBase::capture(&inner);
+    assert!(!before.matches(&inner));
+    for closed in [true, false] {
+        let result = end(&mut inner, &owner).unwrap();
+        assert_eq!(result.closed, closed);
+        let reply = serde_json::to_value(result).unwrap();
+        assert_eq!(
+            reply["snapshot"]["edit_patch"]["base"],
+            serde_json::to_value(written).unwrap()
+        );
+        assert_eq!(reply["snapshot"]["dsl_source"], "");
+        assert_eq!(
+            reply["snapshot"]["project"]["tracks"],
+            serde_json::json!([])
+        );
+        assert!(written.matches(&inner));
+    }
+}
+
+#[test]
 fn owned_effect_same_type_move_and_remove_readd_expire_exact_target_owner() {
     let state = loaded();
     let mut inner = state.lock_inner();

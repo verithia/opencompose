@@ -86,6 +86,17 @@ opt-level = 3
 [profile.perf.package.oc-gui]
 opt-level = 2
 
+# Project integrity checks and history checkpoints measure hashing and
+# compression as well as the editing code that calls them.
+[profile.perf.package."sha2@0.10"]
+opt-level = 3
+
+[profile.perf.package.flate2]
+opt-level = 3
+
+[profile.perf.package.miniz_oxide]
+opt-level = 3
+
 # MP3 export runs the psychoacoustic model and the two-loop quantiser over the
 # whole mix; unoptimised it encodes at a third of the speed the app ships with.
 [profile.perf.package.rusty_mp3]

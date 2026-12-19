@@ -1,6 +1,7 @@
-import { createSignal, createMemo, createEffect, on, Show, For } from "solid-js";
+import { createSignal, createEffect, createComputed, on, Show, For } from "solid-js";
 import { store } from "../stores/project";
-import { highlightOcp } from "../editor/highlight";
+import { createPlacementOptions } from "../editor/placementOptions";
+import { createOcpHighlighter } from "../editor/highlight";
 import { dialogOpen } from "./modalEscape";
 import { useTooltip } from "./Tooltip";
 import { i18n } from "../stores/i18n";
@@ -15,6 +16,7 @@ import { useDocumentDraft } from "../stores/documentAdmission";
 export function DslEditor() {
   let textareaRef: HTMLTextAreaElement | undefined;
   let preRef: HTMLPreElement | undefined;
+  let paintHighlight: ReturnType<typeof createOcpHighlighter> | undefined;
   const generation = () => store.documentIdentity().generation;
   const localSource = () => store.dslDraft()?.source ?? store.dslSource();
   const [parseError, setParseError] = createSignal<string | null>(null);
@@ -24,17 +26,17 @@ export function DslEditor() {
   createEffect(on([store.dslDraft, generation, store.documentRevision], () => setParseError(null)));
 
   let positionRef: HTMLInputElement | undefined;
-  const placements = createMemo(() => (store.authored()?.project.tracks ?? []).flatMap(track =>
-    track.placements.map(placement => ({ id: placement.id, track: track.id,
-      label: track.name + " / " + (placement.name || "#" + placement.id) }))));
+  const placements = createPlacementOptions();
+  const tracks = () => store.authored()?.project.tracks;
+  createComputed(on(tracks, placements.update));
   const selected = store.selectedPlacementId;
-  const selectedItem = () => placements().find(entry => entry.id === selected());
+  const selectedItem = () => placements.get(selected());
   const [motion, setMotion] = createSignal<{ start: string; id: number; track: number; revision: number; generation: number }>();
   const positionDraft = useDocumentDraft(() => motion()?.start || undefined, "clip");
   const positionBlocked = () => store.clipEditBlocked(positionDraft);
   // A position typed for one use must never migrate to another placement,
   // even when the newly opened document happens to reuse the same IDs.
-  createEffect(on([generation, store.documentRevision, placements, selected], () => setMotion(undefined)));
+  createEffect(on([generation, store.documentRevision, tracks, selected], () => setMotion(undefined)));
   const prepareMove = (start: string) => {
     const item = selectedItem();
     setMotion(item && { start, id: item.id, track: item.track, revision: store.documentRevision(), generation: generation() });
@@ -81,7 +83,7 @@ export function DslEditor() {
   };
 
   // Highlighted HTML
-  const highlighted = createMemo(() => highlightOcp(localSource()) + "\n");
+  createEffect(() => paintHighlight?.(localSource(), !dirty()));
 
   // Sync scroll between textarea and pre
   const syncScroll = () => {
@@ -154,7 +156,7 @@ export function DslEditor() {
       <Show when={store.authored()?.playback_gap}>
         {gap => <div class="dsl-clip-tools" role="status">{i18n.t("dsl.unavailable")} {gap().message}</div>}
       </Show>
-      <Show when={placements().length > 0}>
+      <Show when={placements.count() > 0}>
         <form class="dsl-clip-tools" tabIndex={-1} onSubmit={event => { event.preventDefault(); void move(event.currentTarget); }}
           onKeyDown={event => {
             if (event.key !== "Escape" || event.isComposing || applying() || !positionDraft()) return;
@@ -169,7 +171,11 @@ export function DslEditor() {
               }
             }}>
             <option value="" disabled hidden selected={selected() === null}>{i18n.t("dsl.placement")}</option>
-            <For each={placements()}>{item => <option value={item.id} selected={selected() === item.id}>{item.label}</option>}</For>
+            <For each={placements.rows()}>{row =>
+              <For each={row.options()}>{item =>
+                <option value={item.id} selected={selected() === item.id}>{item.label}</option>
+              }</For>
+            }</For>
           </select>
           <input ref={positionRef} aria-label={i18n.t("dsl.start")} placeholder="3:1" value={motion()?.start ?? ""}
             disabled={dirty() || applying() || positionBlocked() || selected() === null}
@@ -189,9 +195,8 @@ export function DslEditor() {
       <div class="dsl-editor-container">
         {/* Highlighted layer (behind) */}
         <pre
-          ref={preRef}
+          ref={element => { preRef = element; paintHighlight = createOcpHighlighter(element); }}
           class="dsl-highlight-layer"
-          innerHTML={highlighted()}
         />
 
         {/* Input layer (on top, transparent text) */}

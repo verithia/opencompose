@@ -491,6 +491,39 @@ fn a_write_on_an_existing_lane_replaces_the_point_at_one_position() {
 }
 
 #[test]
+fn value_write_keeps_an_existing_bezier_segment_through_undo() {
+    let mut inner = state(
+        "@project \"write\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - compression: threshold=-18dB, ratio=4\n  automation: fx1.threshold {1:1=-18dB curve=bezier(0.25, 0, 0.75, 1), 1:3=-6dB}\n",
+    );
+    let curve = written_lane(&inner).points[0].curve;
+    assert!(matches!(curve, ast::Curve::Bezier(_)));
+    begin_effect_param_write_inner(&mut inner, "track:0", 0, "threshold").unwrap();
+    update_effect_param_write_inner(
+        &mut inner,
+        "track:0",
+        0,
+        "threshold",
+        ast::BarBeat::new(1, 1, 0),
+        "-24dB",
+    )
+    .unwrap();
+    end_effect_param_write_inner(&mut inner, "track:0", 0, "threshold").unwrap();
+
+    let point = &written_lane(&inner).points[0];
+    assert_eq!(point.curve, curve);
+    assert_eq!(point.value, ast::ParamValue::Db(-24.0));
+    assert_eq!(inner.undo.undo_entries().len(), 1);
+    let mut score = inner.project.clone();
+    inner
+        .undo
+        .undo(&mut score)
+        .expect("undo the recorded write");
+    let point = &score.tracks[0].automation().next().unwrap().points[0];
+    assert_eq!(point.curve, curve);
+    assert_eq!(point.value, ast::ParamValue::Db(-18.0));
+}
+
+#[test]
 fn an_unknown_effect_parameter_is_refused_before_any_point() {
     let mut inner = state(&write_project());
     let error = begin_effect_param_write_inner(&mut inner, "track:0", 0, "treshold").unwrap_err();

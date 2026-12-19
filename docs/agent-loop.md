@@ -775,13 +775,12 @@ clipping, duration and the actual audio over matching windows. A null peak
 indicates silence. An unavailable or truncated audition cannot establish what
 the full mix sounded like.
 
-`transaction_begin` snapshots the project, DSL text, dirty flag, file path and
-undo mark, and returns the base revision. `transaction_commit` keeps the batch,
-publishes exactly one revision and squashes the batch into one undo entry
-that records the typed changes between the batch base and its final state.
-`transaction_rollback` restores the snapshot,
-drops the batch's undo/redo entries and moves the revision forward so stale
-`expected_revision` guards fail.
+`transaction_begin` captures the project, DSL text, dirty flag, file path and
+undo mark, and returns the base revision. `transaction_commit` publishes a
+changed batch as one revision and one undo entry. The entry records the typed
+changes between the batch base and its final state. `transaction_rollback`
+restores the starting document and history. Rolling back changes can advance
+the revision so stale `expected_revision` guards fail.
 
 * **Edits do not publish revisions individually.** Inside an open batch the
   first mutation marks the transaction; the revision stays at the base until
@@ -801,8 +800,8 @@ drops the batch's undo/redo entries and moves the revision forward so stale
   `expected_revision` from `project_get` to refuse a save if the project has
   changed. If an edit lands during the write, `save_copy_only` means the file
   contains the earlier revision and the open project keeps its changes.
-  `project_open` / `project_new` cancel the batch because they
-  replace the whole session. `project_new` creates the file at the absolute
+  Close the batch before calling `project_open` or `project_new` to replace the
+  document. `project_new` creates the file at the absolute
   `.ocp` path it is given, optionally from `starter`, and refuses an existing
   file.
 * **`undo` works inside the batch.** It rewinds the newest edit: the batch's own
@@ -854,8 +853,17 @@ saved, in saved form), `running` (a call is about to run), `ask` (a call waits
 for a person), `ask_user` (the model asks a question), `expired` (a question's
 wait ran out), `preview` (an autoreview replacement about to apply),
 `wire_folded` (the request was folded to fit;
-the numbers before and after, which the view words) and `media`, plus
-`ai_turn_project` for the document a panel turn changed.
+the numbers before and after, which the view words) and `media`.
+
+The attended panel receives provisional and committed document changes through
+`ai_turn_project`. Desktop-attached terminal and headless changes use
+`agent_project_changed` after the transaction closes. Both events use the
+[desktop edit publication](components/oc-gui.md#desktop-edit-publications)
+contract. A batch that restores the same source can still advance the content
+epoch, so the desktop takes the new base for its next edit. The tool result
+carries the mutation receipt separately from the desktop publication. An
+unattached headless process retains its machine tool interface.
+
 `ai_turn_answer` answers a question by call id with `{approved, target?,
 always}`. `ai_turn_questions` lists the open questions of a running turn so a
 reloaded or reopened window shows the card again. Closing the panel leaves the
@@ -1121,6 +1129,20 @@ the panel's provider layer decides that and the error carries `retryable`.
   started has saved the message: Retry and Continue resend it, and **Recall
   message** puts it back in the composer.
 
+### Project context and rewind points
+
+When the panel offers a project reader, a fresh turn includes the selected
+path and inspection instructions. The agent reads the relevant subtree.
+Without a reader the panel includes up to 8,000 UTF-16 code units of source
+and identifies a partial excerpt. A resumed turn keeps its saved prompt.
+
+For an existing conversation the panel requests a rewind point by session ID
+and document stamp. The host checks the session and captures committed text
+under the same lock. An outdated reference leaves the draft or queue entry
+intact. Only the digest and byte count return to the panel. A fresh turn
+uses one tool selection for discovery and dispatch. The host checks the
+same document stamp again when it captures the saved history position.
+
 ### Recalling a message
 
 Recall is offered only from a right-click on a person's own message, as
@@ -1142,16 +1164,18 @@ Then it cuts the conversation. When the cursor is already at or behind the
 recorded level there is nothing to undo, so the action behaves like a plain
 recall. If the cut fails after the cursor moved, the cursor, the document, its
 text, the dirty flag and both history stacks are put back exactly, and the
-window is sent the document under its new revision.
+window receives the recovery delta under its new revision. The successful
+undo and failed-cut recovery both use the editor’s checked subtree reply.
+A missed base requires a fresh read without repeating the cut.
 
 Undoing edits by anyone other than this conversation's own agent asks first.
-That call answers `needs_confirmation` with the grouped authors and counts plus
+That call answers `needs_confirmation` with up to eight author groups, a count of additional edits and
 a token naming the applied level and newest entry it described, and changes
 nothing. A call with `confirmed: true` echoes that token and proceeds only while
 the history still matches it; otherwise it is refused with `edits_changed`, so
 edits made while the dialog was open are never undone unlisted. The answer is a tagged
 result: `{status: "recalled", kept, message: {content, media?}, snapshot?,
-unsaved?}`, `{status: "needs_confirmation", others: [{author, count}]}` or
+unsaved?}`, `{status: "needs_confirmation", others: [{author, count}], more_edits?, token}` or
 `{status: "refused", reason}`. The reasons are `turn_running`, `batch_open`,
 `other_project`, `no_recorded_position`, `position_cleared`,
 `not_a_person_message`, `conversation_changed`, `edits_changed` and

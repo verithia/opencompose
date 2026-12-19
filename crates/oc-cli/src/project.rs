@@ -476,7 +476,7 @@ pub fn randomize(
         let mut variant = document.clone();
         let params =
             oc_synth::synth::random::randomize_params(&base, seed.wrapping_add(u64::from(i)));
-        variant.presets[index].params = params
+        variant.presets[index].make_mut().params = params
             .into_iter()
             .map(|(key, value)| {
                 if let Some(&(before, pair)) = original.get(key.as_str()) {

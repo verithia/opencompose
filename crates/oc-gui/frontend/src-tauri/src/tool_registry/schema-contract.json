@@ -10,7 +10,7 @@
     "name": "system_capabilities"
   },
   {
-    "description": "In a clip workspace, move, mute or unmute one placement or make its clip unique. Use expected_revision and placement_id from project_get. Move takes track_id and start, make_unique takes name, mute and unmute take no other action fields. Refresh target IDs after editing.",
+    "description": "Edit one placement in a clip workspace. Use expected_revision and placement_id from project_get. Move takes track_id and start. Trim takes edge and position. Make_unique takes name. Mute and unmute take no other action fields. Refresh target IDs after editing.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -19,7 +19,16 @@
             "move",
             "make_unique",
             "mute",
-            "unmute"
+            "unmute",
+            "trim"
+          ],
+          "type": "string"
+        },
+        "edge": {
+          "description": "Placement boundary for trim.",
+          "enum": [
+            "start",
+            "end"
           ],
           "type": "string"
         },
@@ -40,6 +49,10 @@
           "description": "Current placement ID from project_get.",
           "minimum": 0.0,
           "type": "integer"
+        },
+        "position": {
+          "description": "Project position of the trimmed boundary, such as 3:1.",
+          "type": "string"
         },
         "start": {
           "description": "Project position for move, such as 3:1.",
@@ -1292,6 +1305,11 @@
         "path": {
           "description": "Clip workspace: project or clip:<id>, track:<id>, placement:<id>, instrument:<id>, preset:<id>, bus:<id>, effect:<id> from project_get. Score workspace: project, track:<name>, track:<n>, track:<name>.phrase:<name>, bus:<name>, preset:<name>, pattern:<name>, project.properties.\nNot replaceable in the score workspace: the whole project, pattern:<name>, sections; a replacement may target a track (or its .phrase/.mix/.effects), project.properties, bus:<name>, preset:<name> or master.",
           "type": "string"
+        },
+        "warning_offset": {
+          "description": "Read another warning page for this exact replacement using next_warning_offset.",
+          "minimum": 0.0,
+          "type": "integer"
         }
       },
       "required": [
@@ -1303,10 +1321,10 @@
     "name": "project_validate"
   },
   {
-    "description": "Apply one complete DSL subtree replacement. Clip projects accept an inspection base or exact expected_dsl and return a compact receipt. Score projects return a snapshot and diff. See `read_skill dsl-subtree-paths` for path grammar.",
+    "description": "Apply one complete DSL subtree replacement. Returns a compact receipt. Clip projects accept an inspection base or exact expected_dsl. See `read_skill dsl-subtree-paths` for path grammar.",
     "inputSchema": {
       "additionalProperties": false,
-      "description": "Apply one complete DSL subtree replacement. Clip projects return a compact receipt. Score projects return a snapshot and diff. See `read_skill dsl-subtree-paths` for path grammar.",
+      "description": "Apply one complete DSL subtree replacement. Returns a compact receipt. See `read_skill dsl-subtree-paths` for path grammar.",
       "properties": {
         "base": {
           "additionalProperties": false,
@@ -1832,10 +1850,10 @@
     "name": "sections_list"
   },
   {
-    "description": "Add a section: a named span of the arrangement, plus an optional repeat. Returns the updated section list and rendered end. Spans must not overlap; the list stays in written order and the arrangement must fit the 600-second project extent.",
+    "description": "Add a section: a named span of the arrangement, plus an optional repeat. Returns a receipt. Use sections_list for the updated list and rendered end. Spans must not overlap; the list stays in written order and the arrangement must fit the 600-second project extent.",
     "inputSchema": {
       "additionalProperties": false,
-      "description": "Add a section: a named span of the arrangement, plus an optional repeat. Returns the updated section list and rendered end. Spans must not overlap; the list stays in written order and the arrangement must fit the 600-second project extent.",
+      "description": "Add a section: a named span of the arrangement, plus an optional repeat. Returns a receipt. Use sections_list for the updated list and rendered end. Spans must not overlap; the list stays in written order and the arrangement must fit the 600-second project extent.",
       "properties": {
         "end": {
           "description": "End-exclusive end as bar:beat:subdivision, e.g. \"17:1\"",
@@ -1872,10 +1890,10 @@
     "name": "sections_add"
   },
   {
-    "description": "Move or resize a section, set its repeat, rename it or change its label — use it when a part should repeat, last longer or move. Omitted fields keep their value; `repeat: null` or 1 clears a repeat and `label: null` or an empty string clears the label. Returns the updated section list and rendered end.",
+    "description": "Move or resize a section, set its repeat, rename it or change its label — use it when a part should repeat, last longer or move. Omitted fields keep their value; `repeat: null` or 1 clears a repeat and `label: null` or an empty string clears the label. Returns a receipt. Use sections_list for the updated list and rendered end.",
     "inputSchema": {
       "additionalProperties": false,
-      "description": "Move or resize a section, set its repeat, rename it or change its label — use it when a part should repeat, last longer or move. Omitted fields keep their value; `repeat: null` or 1 clears a repeat and `label: null` or an empty string clears the label. Returns the updated section list and rendered end.",
+      "description": "Move or resize a section, set its repeat, rename it or change its label — use it when a part should repeat, last longer or move. Omitted fields keep their value; `repeat: null` or 1 clears a repeat and `label: null` or an empty string clears the label. Returns a receipt. Use sections_list for the updated list and rendered end.",
       "properties": {
         "end": {
           "description": "New end-exclusive end as bar:beat:subdivision",
@@ -1920,10 +1938,10 @@
     "name": "sections_set"
   },
   {
-    "description": "Remove a section by name. Returns the updated section list and rendered end.",
+    "description": "Remove a section by name. Returns a receipt. Use sections_list for the updated list and rendered end.",
     "inputSchema": {
       "additionalProperties": false,
-      "description": "Remove a section by name. Returns the updated section list and rendered end.",
+      "description": "Remove a section by name. Returns a receipt. Use sections_list for the updated list and rendered end.",
       "properties": {
         "expected_revision": {
           "description": "Project revision guard; the call fails if the project moved to another revision",

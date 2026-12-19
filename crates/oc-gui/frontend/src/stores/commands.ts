@@ -321,6 +321,12 @@ function handlerReason(id: string, key: I18nKey) {
 
 const canReplaceProject = () => !workspaceStore.busy() && !store.loading();
 
+/** The shared view binding yields to recording while a take is armed or active. */
+export function editorShortcutTarget() {
+  if (recordStore.armedOrRecording()) return "record";
+  return store.authored() ? "resources" : "pianoroll";
+}
+
 export const COMMANDS: readonly Command[] = [
   // transport
   {
@@ -359,12 +365,10 @@ export const COMMANDS: readonly Command[] = [
     labelKey: "command.transport.record",
     category: "transport",
     defaultBinding: null,
-    enabled: () => recordStore.armed() !== null || recordStore.recording(),
+    enabled: () => recordStore.armedOrRecording() && recordStore.canToggle(),
     disabledReason: () => i18n.t("command.recordNeedsArm"),
-    run: () => {
-      if (recordStore.recording()) void recordStore.stop();
-      else void recordStore.start();
-    },
+    ignoreRepeat: true,
+    run: () => recordStore.toggle(),
   },
   {
     id: "transport.metronome",
@@ -685,18 +689,17 @@ export const COMMANDS: readonly Command[] = [
   },
   {
     id: "view.togglePianoRoll",
-    labelKey: "command.view.togglePianoRoll",
+    labelKey: "resources.toggle",
     category: "view",
     defaultBinding: { key: "r", mod: false, shift: false, alt: false },
-    guard: "input",
+    guard: "editable",
     ignoreShift: true,
+    ignoreRepeat: true,
     run: () => {
-      if (recordStore.armed() !== null || recordStore.recording()) {
-        if (recordStore.recording()) void recordStore.stop();
-        else void recordStore.start();
-        return;
-      }
-      panelStore.toggleBottom("pianoroll");
+      const target = editorShortcutTarget();
+      if (target === "record") recordStore.toggle();
+      else if (target === "resources") panelStore.toggleResources();
+      else panelStore.toggleBottom(target);
     },
   },
   {
