@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/te
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { OpenedClips } from "../../components/OpenedClips";
 import { ContextMenuLayer, closeContextMenu } from "../../components/ContextMenu";
+import { holdDocumentWrite } from "../../stores/documentAdmission";
 import { i18n } from "../../stores/i18n";
 import { store } from "../../stores/project";
 import { projectClock } from "../../utils/projectClock";
@@ -98,4 +99,28 @@ it("targets the exact tab on right-click, restores keyboard focus, and closes ta
 
   expect(store.documentRevision()).toBe(revision);
   expect(invokeMock).not.toHaveBeenCalled();
+});
+
+it("keeps opened-clip keyboard navigation on the active tab while a write disables its siblings", () => {
+  for (const id of [10, 11, 12, 10]) expect(store.selectPlacement(id)).toBe(true);
+  const reveal = vi.fn();
+  render(() => <OpenedClips clock={projectClock(store.project.properties)} reveal={reveal} />);
+  const dawn = screen.getByRole("button", { name: "Dawn" });
+  const wind = screen.getByRole("button", { name: "Wind" });
+  dawn.focus();
+  const release = holdDocumentWrite(() => true, "clip");
+  try {
+    expect(wind).toBeDisabled();
+    for (const key of ["ArrowDown", "ArrowUp", "End"]) fireEvent.keyDown(dawn, { key });
+    expect(store.activeOpenedClip()).toBe(3);
+    expect(store.selectedPlacementId()).toBe(10);
+    expect(dawn).toHaveFocus();
+    expect(reveal).not.toHaveBeenCalled();
+  } finally { release(); }
+
+  expect(wind).toBeEnabled();
+  fireEvent.keyDown(dawn, { key: "ArrowDown" });
+  expect(store.selectedPlacementId()).toBe(11);
+  expect(wind).toHaveFocus();
+  expect(reveal).toHaveBeenCalledExactlyOnceWith(11);
 });

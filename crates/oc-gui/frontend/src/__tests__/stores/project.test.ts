@@ -538,9 +538,14 @@ describe("opened clips", () => {
       expect(store.closeOpenedClip(20)).toBe(false);
       expect(store.selectedPlacementId()).toBe(201);
     } finally { releaseDraft(); }
+    store.selectPlacement(101);
+    store.selectPlacement(201);
     const releaseWrite = holdDocumentWrite(() => true, "clip");
-    try { expect(store.closeOpenedClip(20)).toBe(false); }
-    finally { releaseWrite(); }
+    try {
+      expect(store.focusOpenedClip(10)).toBe(false);
+      expect(store.closeOpenedClip(20)).toBe(false);
+    } finally { releaseWrite(); }
+    expect(store.closeOpenedClip(10)).toBe(true);
     expect(store.closeOpenedClip(20)).toBe(true);
     expect(store.selectedPlacementId()).toBeNull();
   });

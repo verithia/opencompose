@@ -1379,7 +1379,7 @@ function openClipDefinition(clipId: number) {
 
 function focusOpenedClip(clipId: number) {
   const tab = openedClips().find(entry => entry.clipId === clipId);
-  if (!tab || (clipId !== activeOpenedClip() && hasClipDraft())) return false;
+  if (!tab || (clipId !== activeOpenedClip() && clipEditBlocked())) return false;
   return tab.placement === null ? openClipDefinition(clipId) : selectPlacement(tab.placement);
 }
 

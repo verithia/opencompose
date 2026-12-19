@@ -120,6 +120,27 @@ it("drags the play head silently and seeks once on release", () => {
   expect(invokeMock).not.toHaveBeenCalled();
 });
 
+it.each([{ button: 0, ctrlKey: true }, { button: 2 }])(
+  "ignores a macOS secondary gesture on the ruler and trim handle (%j)", press => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15");
+    const seek = vi.spyOn(store, "seek").mockResolvedValue(true);
+    const trim = vi.fn();
+    store.adoptTransport({ playing: false, position_beats: 4.5, position_seconds: 0, duration_seconds: 30 });
+    const { ruler } = mount(1200, () => ({ id: 7, end: 9.5, min: 1.75, trim }));
+    const handle = ruler.querySelector<HTMLElement>(".ce-clip-end")!;
+    const original = handle.style.left;
+    for (const target of [ruler, handle]) {
+      fireEvent.pointerDown(target, { ...press, pointerId: 5, clientX: 800 });
+      fireEvent.pointerMove(window, { pointerId: 5, clientX: 1010 });
+      expect(handle.style.left).toBe(original);
+      expect(ruler.querySelector(".ce-play-head")).not.toHaveClass("ce-seeking");
+      fireEvent.pointerUp(window, { pointerId: 5, clientX: 1010 });
+    }
+    expect(seek).not.toHaveBeenCalled();
+    expect(trim).not.toHaveBeenCalled();
+  },
+);
+
 it("trims the placement end from the ruler handle without seeking", () => {
   const seek = vi.spyOn(store, "seek").mockResolvedValue(true);
   const trim = vi.fn();

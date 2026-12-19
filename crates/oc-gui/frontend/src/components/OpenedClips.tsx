@@ -145,8 +145,9 @@ export function OpenedClips(props: { clock: ProjectClock; reveal: (id: number) =
     event.preventDefault();
     event.stopPropagation();
     const nextIndex = (next + rows.length) % rows.length, target = rows[nextIndex];
+    if (!activate(target)) return;
     reveal(nextIndex, height());
-    if (activate(target)) list.querySelector<HTMLButtonElement>(`[data-clip-id="${target}"]`)?.focus({ preventScroll: true });
+    list.querySelector<HTMLButtonElement>(`[data-clip-id="${target}"]`)?.focus({ preventScroll: true });
   }
 
   return <section class="ce-clips" aria-label={t("clipEditor.opened")}>

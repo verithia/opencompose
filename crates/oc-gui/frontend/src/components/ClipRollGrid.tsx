@@ -2,6 +2,7 @@ import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-j
 import type { ProjectClock } from "../utils/projectClock";
 import { musicalGrid } from "../utils/musicalGrid";
 import { gridDivision, snapQuarterToGrid } from "../stores/grid";
+import { isSecondaryClick } from "../stores/gesture";
 import { store } from "../stores/project";
 import { i18n } from "../stores/i18n";
 import { beginPointerDrag } from "../utils/pointerDrag";
@@ -65,7 +66,7 @@ export function createClipRollGrid(elements: () => { viewport: HTMLElement; grid
     };
     function trim(e: PointerEvent) {
       const edge = placement();
-      if (e.button !== 0 || !edge || store.documentLoadPending) return;
+      if (e.button !== 0 || isSecondaryClick(e) || !edge || store.documentLoadPending) return;
       e.preventDefault();
       e.stopPropagation();
       const base = store.clockTarget();
@@ -96,8 +97,9 @@ export function createClipRollGrid(elements: () => { viewport: HTMLElement; grid
         },
       });
     }
-    return <div class="ce-ruler" ref={ruler} title={i18n.t("arrangement.seek")} onPointerDown={e => {
-      if (e.button !== 0 || store.documentLoadPending) return;
+    return <div class="ce-ruler" ref={ruler} title={i18n.t("arrangement.seek")}
+      onContextMenu={event => event.preventDefault()} onPointerDown={e => {
+      if (e.button !== 0 || isSecondaryClick(e) || store.documentLoadPending) return;
       const generation = store.documentIdentity().generation;
       const start = origin();
       const at = (x: number) => Math.max(0, start + Math.min(local(x), length()));
