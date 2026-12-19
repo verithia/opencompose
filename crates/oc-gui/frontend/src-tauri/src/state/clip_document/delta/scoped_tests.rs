@@ -594,3 +594,53 @@ fn scoped_placement_history_skips_retained_inline_bodies() {
     ));
     assert_eq!(subtrees::take_inline_body_comparisons(), 1);
 }
+
+#[test]
+fn scoped_automation_history_compares_each_anchor_once_per_direction() {
+    const COUNT: usize = 1_024;
+    let mut source =
+        format!("@master | vol: -1dB\n@clip gain | automation: master.vol, length: {COUNT}q\n");
+    for index in 0..COUNT - 1 {
+        use std::fmt::Write;
+        writeln!(&mut source, "  @{index}q -1dB").unwrap();
+    }
+    source.push_str(&format!("  @{}q 0dB // target\n", COUNT - 1));
+    let initial = OwnedEditSession::open(&source, Default::default()).unwrap();
+    let owner = EditOwner::Clip(0);
+    let before = (initial.project(), initial.text());
+    let original = Proof::new(before.0, &initial).unwrap();
+    for replacement in ["-2dB // target", "-0dB // target"] {
+        let (next, ranges) = refresh(&initial, "0dB // target", replacement);
+        let after = (next.project(), next.text());
+        let revised = original.revise(after.0, &initial, &next, owner).unwrap();
+
+        subtrees::take_point_comparisons();
+        let EncodedPair {
+            forward, inverse, ..
+        } = local_pair(
+            before,
+            after,
+            &ranges,
+            owner,
+            (&original, &revised),
+            PairMode::Journal,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(subtrees::take_point_comparisons(), 2 * COUNT);
+        assert!(forward.len() < 2_048 && inverse.len() < 2_048);
+
+        let (mut typed, mut text) = (before.0.clone(), before.1.to_owned());
+        let mut cached = Some(original.clone());
+        for (bytes, (expected, source)) in [(&forward, after), (&inverse, before)] {
+            apply_cached(bytes, &mut typed, &mut text, &mut cached).unwrap();
+            assert_eq!(text, source);
+            // Ordinary equality folds negative zero. Compare the actual typed wire.
+            assert_eq!(
+                serde_json::to_vec(&typed).unwrap(),
+                serde_json::to_vec(expected).unwrap()
+            );
+        }
+        assert_eq!(subtrees::take_point_comparisons(), 0);
+    }
+}

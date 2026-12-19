@@ -95,13 +95,22 @@ fn keyed<T: Clone, K: Eq + Hash, P>(
     same: impl Fn(&T, &T) -> bool,
     edit: impl Fn(&T, &T) -> P,
 ) -> Option<ListEdit<T, P>> {
-    let prefix = old
-        .iter()
-        .zip(new)
-        .take_while(|(a, b)| key(a) == key(b))
-        .count();
+    let mut edits = Vec::new();
+    let mut prefix = 0;
+    for (a, b) in old.iter().zip(new) {
+        if key(a) != key(b) {
+            break;
+        }
+        if !same(a, b) {
+            edits.push((prefix, edit(a, b)));
+        }
+        prefix += 1;
+    }
     if prefix == old.len() && prefix == new.len() {
-        return list(old, new, same, edit);
+        return (!edits.is_empty()).then_some(ListEdit::Edit {
+            len: old.len(),
+            edits,
+        });
     }
     let suffix = old[prefix..]
         .iter()
@@ -113,12 +122,15 @@ fn keyed<T: Clone, K: Eq + Hash, P>(
     // Identify retained children independently of order, so moving one owner
     // never stores a second copy of the owner or its siblings.
     let mut positions: HashMap<_, _> = (prefix..old_end).map(|i| (key(&old[i]), i)).collect();
-    let mut edits = Vec::new();
     let mut runs = Vec::new();
-    for (at, child) in new.iter().enumerate() {
-        let before = if at < prefix {
-            Some(at)
-        } else if at >= new_end {
+    if prefix != 0 {
+        runs.push(ListRun::Keep {
+            start: 0,
+            count: prefix,
+        });
+    }
+    for (at, child) in new.iter().enumerate().skip(prefix) {
+        let before = if at >= new_end {
             Some(old_end + (at - new_end))
         } else {
             positions.remove(&key(child))
@@ -358,8 +370,20 @@ fn at(a: &Option<Position>, b: &Option<Position>) -> bool {
 fn event(a: &InstrumentEvent, b: &InstrumentEvent) -> bool {
     a == b && at(&a.position, &b.position)
 }
+#[cfg(test)]
+thread_local! {
+    static POINT_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_point_comparisons() -> usize {
+    POINT_COMPARISONS.replace(0)
+}
+
 fn point(a: &AutomationPoint, b: &AutomationPoint) -> bool {
-    a == b && at(&a.position, &b.position)
+    #[cfg(test)]
+    POINT_COMPARISONS.set(POINT_COMPARISONS.get() + 1);
+    a.id == b.id && a.same_canonical_fields(b)
 }
 fn same_items<T>(a: &[T], b: &[T], same: impl Fn(&T, &T) -> bool) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
@@ -885,9 +909,16 @@ enum ClipBody {
 
 impl ClipEdit {
     fn between(a: &ClipDefinition, b: &ClipDefinition) -> Self {
-        let body = (!same_clip_content(&a.content, &b.content)).then(|| {
-            Box::new(match (&a.content, &b.content) {
-                (ClipContent::Instrument(a), ClipContent::Instrument(b)) => ClipBody::Instrument {
+        let body = match (&a.content, &b.content) {
+            (ClipContent::Automation(a), ClipContent::Automation(b)) => {
+                let header = AutomationHeader::between(a, b).map(Box::new);
+                let points = keyed_items(&a.points, &b.points, |point| point.id, point);
+                (header.is_some() || points.is_some())
+                    .then_some(ClipBody::Automation { header, points })
+            }
+            (a, b) if same_clip_content(a, b) => None,
+            (ClipContent::Instrument(a), ClipContent::Instrument(b)) => {
+                Some(ClipBody::Instrument {
                     step: b.step,
                     parts: keyed(
                         &a.instruments,
@@ -902,17 +933,13 @@ impl ClipEdit {
                         |output| output.id,
                         ExplicitOutputConfiguration::same_spelling,
                     ),
-                },
-                (ClipContent::Automation(a), ClipContent::Automation(b)) => ClipBody::Automation {
-                    header: AutomationHeader::between(a, b).map(Box::new),
-                    points: keyed_items(&a.points, &b.points, |point| point.id, point),
-                },
-                (_, b) => ClipBody::Replace(b.clone()),
-            })
-        });
+                })
+            }
+            (_, b) => Some(ClipBody::Replace(b.clone())),
+        };
         Self::Fields {
             header: ClipHeader::between(a, b),
-            body,
+            body: body.map(Box::new),
         }
     }
     fn apply(clip: &mut ClipDefinition, patch: Self) -> Result<()> {
@@ -1180,8 +1207,22 @@ mod tests {
 
     #[test]
     fn a_layout_combines_moves_insertions_removals_and_field_edits() {
-        let old = vec![(1, "one"), (2, "two"), (3, "three"), (4, "four")];
-        let new = vec![(4, "four"), (1, "updated"), (5, "new"), (2, "two")];
+        let old = vec![
+            (0, "prefix"),
+            (1, "one"),
+            (2, "two"),
+            (3, "three"),
+            (4, "four"),
+            (6, "suffix"),
+        ];
+        let new = vec![
+            (0, "edited prefix"),
+            (4, "four"),
+            (1, "updated"),
+            (5, "new"),
+            (2, "two"),
+            (6, "suffix"),
+        ];
         for (before, after) in [(&old, &new), (&new, &old)] {
             let edit = keyed_items(before, after, |item| item.0, PartialEq::eq);
             let mut restored = before.clone();

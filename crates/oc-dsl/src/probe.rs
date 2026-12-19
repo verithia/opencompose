@@ -53,10 +53,12 @@ pub enum Stage {
     PresetResolution,
     /// One pass constructed by the authored scheduler.
     ScheduledPass,
+    /// A bounded canonical render of a complete authored clip declaration.
+    CanonicalClip,
 }
 
 #[cfg(debug_assertions)]
-const STAGES: usize = 20;
+const STAGES: usize = 21;
 
 /// Totals recorded by one [`Scope`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

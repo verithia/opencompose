@@ -81,75 +81,8 @@ fn attach(current: Option<Change>, path: &[&str], child: Option<Change>) -> Opti
     Some(Some(Change::Fields { remove, put }))
 }
 
-fn level(a: &authored::Level, b: &authored::Level) -> bool {
-    use authored::Level::*;
-    match (a, b) {
-        (Db(a), Db(b)) | (Percent(a), Percent(b)) => a.to_bits() == b.to_bits(),
-        (Silence, Silence) => true,
-        _ => false,
-    }
-}
-
-fn authored_value(a: &authored::Value, b: &authored::Value) -> bool {
-    use authored::Value::*;
-    match (a, b) {
-        (Number(a), Number(b))
-        | (Hertz(a), Hertz(b))
-        | (Kilohertz(a), Kilohertz(b))
-        | (Semitones(a), Semitones(b))
-        | (Cents(a), Cents(b))
-        | (TruePeak(a), TruePeak(b)) => a.to_bits() == b.to_bits(),
-        (Level(a), Level(b)) => level(a, b),
-        (Bool(a), Bool(b)) => a == b,
-        (Symbol(a), Symbol(b)) | (Text(a), Text(b)) => a == b,
-        (Seconds(a), Seconds(b)) => a == b,
-        (Ratio(an, ad), Ratio(bn, bd)) => {
-            an.to_bits() == bn.to_bits() && ad.to_bits() == bd.to_bits()
-        }
-        (
-            Band {
-                gain: ag,
-                frequency: af,
-            },
-            Band {
-                gain: bg,
-                frequency: bf,
-            },
-        ) => {
-            use authored::BandFrequency::*;
-            level(ag, bg)
-                && match (af, bf) {
-                    (Hertz(a), Hertz(b)) | (Kilohertz(a), Kilohertz(b)) => {
-                        a.to_bits() == b.to_bits()
-                    }
-                    _ => false,
-                }
-        }
-        _ => false,
-    }
-}
-
 fn authored_point(a: &authored::AutomationPoint, b: &authored::AutomationPoint) -> bool {
-    let authored::AutomationPoint {
-        id,
-        position,
-        value,
-        curve,
-        curvature,
-        tension,
-        bezier,
-    } = a;
-    *id == b.id
-        && match (position, &b.position) {
-            (Some(a), Some(b)) => a.same_spelling(b),
-            (None, None) => true,
-            _ => false,
-        }
-        && authored_value(value, &b.value)
-        && *curve == b.curve
-        && curvature.map(f64::to_bits) == b.curvature.map(f64::to_bits)
-        && tension.map(f64::to_bits) == b.tension.map(f64::to_bits)
-        && bezier.map(|b| b.0.map(f64::to_bits)) == b.bezier.map(|b| b.0.map(f64::to_bits))
+    a.id == b.id && a.same_canonical_fields(b)
 }
 
 fn score_point(a: &ast::AutomationPoint, b: &ast::AutomationPoint) -> bool {

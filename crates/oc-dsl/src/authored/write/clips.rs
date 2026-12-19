@@ -45,6 +45,16 @@ pub(super) fn clip(
     c: &ClipDefinition,
     p: Option<&Placement>,
 ) -> fmt::Result {
+    clip_with_points(lengths, out, c, p, true)
+}
+
+pub(super) fn clip_with_points(
+    lengths: &LengthSpellings,
+    out: &mut Output,
+    c: &ClipDefinition,
+    p: Option<&Placement>,
+    points: bool,
+) -> fmt::Result {
     let pad = if p.is_some() { "  " } else { "" };
     let placement = p.map(|v| placement_fields(lengths, v)).unwrap_or_default();
     write!(out, "{pad}@clip {}{placement}", name(&c.name))?;
@@ -85,15 +95,26 @@ pub(super) fn clip(
                 f.0.push(serializer::format_automation_mapping(mapping));
             }
             f.finish_header(out)?;
-            for point in &a.points {
-                out.write_str(pad)?;
-                automation_point(lengths, out, point)?;
-                writeln!(out)?;
+            if points {
+                for point in &a.points {
+                    automation_line(lengths, out, pad, point)?;
+                }
             }
         }
     }
     Ok(())
 }
+pub(super) fn automation_line(
+    lengths: &LengthSpellings,
+    out: &mut Output,
+    pad: &str,
+    point: &AutomationPoint,
+) -> fmt::Result {
+    out.write_str(pad)?;
+    automation_point(lengths, out, point)?;
+    writeln!(out)
+}
+
 pub(super) fn automation_point(
     lengths: &LengthSpellings,
     out: &mut Output,

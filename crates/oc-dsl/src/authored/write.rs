@@ -145,11 +145,85 @@ pub fn serialize_track(project: &Project, index: usize) -> Result<String, Diagno
 
 /// Write one top-level clip declaration, without a leading separator.
 pub fn serialize_clip(project: &Project, index: usize) -> Result<String, Diagnostic> {
+    crate::probe::record(crate::probe::Stage::CanonicalClip);
     let clip = project
         .clips
         .get(index)
         .ok_or_else(|| syntax::Issue("", DiagnosticKind::Unresolved("clip")).locate("", &[]))?;
     fragment(|out| clips::clip(&project.length_spellings, out, clip, None))
+}
+
+/// Compare aligned automation point edits without writing each complete owner.
+pub(super) fn canonical_automation_splice(
+    previous: &Project,
+    next: &Project,
+    checked: &Project,
+    owner: usize,
+) -> Option<(usize, usize, bool)> {
+    // A spelling table can affect otherwise identical point fields.
+    if !(previous.length_spellings == next.length_spellings
+        && next.length_spellings == checked.length_spellings)
+    {
+        return None;
+    }
+    let before = previous.clips.get(owner)?;
+    let after = next.clips.get(owner)?;
+    let candidate = checked.clips.get(owner)?;
+    let (
+        ClipContent::Automation(old),
+        ClipContent::Automation(new),
+        ClipContent::Automation(expected),
+    ) = (&before.content, &after.content, &candidate.content)
+    else {
+        return None;
+    };
+    if old.points.len() != new.points.len() || new.points.len() != expected.points.len() {
+        return None;
+    }
+    let header = |clip| {
+        fragment(|out| clips::clip_with_points(&previous.length_spellings, out, clip, None, false))
+            .ok()
+    };
+    let before_header = header(before)?;
+    if before_header != header(after)? || before_header != header(candidate)? {
+        return None;
+    }
+
+    // The original bounded owner rendering proves that every reused line fits.
+    // Delay it until all differing lines have passed the sparse comparison.
+    const MAX_REFINED_POINTS: usize = 64;
+    let mut budget = MAX_REFINED_POINTS;
+    let mut removed = 0_usize;
+    let mut inserted = 0_usize;
+    let mut equivalent = true;
+    let line = |point| {
+        fragment(|out| clips::automation_line(&previous.length_spellings, out, "  ", point)).ok()
+    };
+    for ((old, new), checked) in old.points.iter().zip(&new.points).zip(&expected.points) {
+        let same_source = old.same_canonical_fields(new);
+        let same_candidate = new.same_canonical_fields(checked);
+        if same_source && same_candidate {
+            continue;
+        }
+        budget = budget.checked_sub(1)?;
+        let updated = line(new)?;
+        if !same_candidate && updated != line(checked)? {
+            return None;
+        }
+        if !same_source {
+            let previous = line(old)?;
+            equivalent &= previous == updated;
+            removed += previous.len();
+            inserted += updated.len();
+        }
+    }
+    let previous_len = serialize_clip(previous, owner).ok()?.len();
+    let next_len = previous_len.checked_sub(removed)?.checked_add(inserted)?;
+    (next_len <= SourceLimits::default().max_source_bytes()).then_some((
+        previous_len,
+        next_len,
+        equivalent,
+    ))
 }
 
 /// Write the canonical token range for one automation point.

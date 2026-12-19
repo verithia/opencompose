@@ -1,8 +1,73 @@
 //! Compare authored fields that must retain their exact spelling.
 use super::{
-    AuthoredRoutes, Bezier, ClipDefinition, ExplicitOutputConfiguration, InstrumentDefinition,
-    Level, OutputMix, Placement, ProjectClockSpec, ProjectRange, Route, SampleClip, TrackRow,
+    AuthoredRoutes, AutomationPoint, BandFrequency, Bezier, ClipDefinition,
+    ExplicitOutputConfiguration, InstrumentDefinition, Level, OutputMix, Placement,
+    ProjectClockSpec, ProjectRange, Route, SampleClip, TrackRow, Value,
 };
+
+fn authored_value(a: &Value, b: &Value) -> bool {
+    use Value::*;
+    match (a, b) {
+        (Number(a), Number(b))
+        | (Hertz(a), Hertz(b))
+        | (Kilohertz(a), Kilohertz(b))
+        | (Semitones(a), Semitones(b))
+        | (Cents(a), Cents(b))
+        | (TruePeak(a), TruePeak(b)) => a.to_bits() == b.to_bits(),
+        (Level(a), Level(b)) => same_level(Some(*a), Some(*b)),
+        (Bool(a), Bool(b)) => a == b,
+        (Symbol(a), Symbol(b)) | (Text(a), Text(b)) => a == b,
+        (Seconds(a), Seconds(b)) => a == b,
+        (Ratio(an, ad), Ratio(bn, bd)) => {
+            an.to_bits() == bn.to_bits() && ad.to_bits() == bd.to_bits()
+        }
+        (
+            Band {
+                gain: ag,
+                frequency: af,
+            },
+            Band {
+                gain: bg,
+                frequency: bf,
+            },
+        ) => {
+            use BandFrequency::*;
+            same_level(Some(*ag), Some(*bg))
+                && match (af, bf) {
+                    (Hertz(a), Hertz(b)) | (Kilohertz(a), Kilohertz(b)) => {
+                        a.to_bits() == b.to_bits()
+                    }
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
+}
+
+impl AutomationPoint {
+    /// Compare every field the canonical point writer reads, including signed
+    /// zero and exact coordinates. Parser and session IDs are independent.
+    pub fn same_canonical_fields(&self, other: &Self) -> bool {
+        let Self {
+            id: _,
+            position,
+            value,
+            curve,
+            curvature,
+            tension,
+            bezier,
+        } = self;
+        (match (position, &other.position) {
+            (Some(a), Some(b)) => a.same_spelling(b),
+            (None, None) => true,
+            _ => false,
+        }) && authored_value(value, &other.value)
+            && *curve == other.curve
+            && curvature.map(f64::to_bits) == other.curvature.map(f64::to_bits)
+            && tension.map(f64::to_bits) == other.tension.map(f64::to_bits)
+            && bezier.map(|b| b.0.map(f64::to_bits)) == other.bezier.map(|b| b.0.map(f64::to_bits))
+    }
+}
 
 impl ProjectRange {
     /// Compare both positions, including their authored spelling.

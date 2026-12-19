@@ -406,7 +406,14 @@ For a single indexed undo or redo, the reader takes the replacement bytes
 directly from the verified declarations. It constructs a separate replay
 string only for general replay or when local readback fails. The cursor
 moves after the complete candidate passes verification.
-A structural change or a legacy row can invalidate the index. Version 2
+History compares fixed automation point slots once per direction while
+building the typed list change. It matches IDs and exact point fields,
+including position spelling and signed zero. An insertion, deletion or
+reorder uses the existing list splice or layout. Scoped replay assembles
+each replacement from the checked UTF-8 spans of its original declaration.
+
+A structural change or a legacy row can invalidate the index. General
+replay verifies the complete result before installing it. Version 2
 entries retain their original checks. The journal format is independent
 of the version of the project language.
 

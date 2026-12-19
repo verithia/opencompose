@@ -49,20 +49,35 @@ impl<'a> ScopedCanonicalEdit<'a> {
         if !next.refreshed_from(previous, owner) || !checked.covers_subtree(base, owner) {
             return None;
         }
-        let after = canonical_owner(next.project(), owner)?;
-        if after != canonical_owner(checked.project(), owner)? {
-            return None;
-        }
-        let before = canonical_owner(previous.project(), owner)?;
+        let aligned = match owner {
+            EditOwner::Clip(index) => super::super::write::canonical_automation_splice(
+                previous.project(),
+                next.project(),
+                checked.project(),
+                index,
+            ),
+            _ => None,
+        };
+        let (previous_len, next_len, equivalent) = match aligned {
+            Some(proof) => proof,
+            None => {
+                let after = canonical_owner(next.project(), owner)?;
+                if after != canonical_owner(checked.project(), owner)? {
+                    return None;
+                }
+                let before = canonical_owner(previous.project(), owner)?;
+                (before.len(), after.len(), before == after)
+            }
+        };
         Some(Self {
             previous,
             next,
             checked,
             base,
             owner,
-            previous_len: before.len(),
-            next_len: after.len(),
-            equivalent: before == after,
+            previous_len,
+            next_len,
+            equivalent,
         })
     }
 
@@ -652,6 +667,60 @@ mod tests {
                 assert_report(updated, &next);
             }
         }
+    }
+
+    #[test]
+    fn scoped_point_replacement_verifies_with_one_complete_owner_render() {
+        let mut text =
+            String::from("@master | vol: -1dB\n@clip gain | automation: master.vol, length: 8q\n");
+        text.push_str(&"  @1/256q -3dB\n".repeat(256));
+        text.push_str("  @2q -6dB curve=smooth\n@track lead\n  clip: gain [0 - 8]\n");
+        let previous = OwnedEditSession::open(&text, Default::default()).unwrap();
+        let base = lowering::Checked::new(previous.project().clone())
+            .unwrap()
+            .proof();
+        let original_len = serialize(previous.project()).len();
+        let owner = EditOwner::Clip(0);
+        for (replacement, is_equivalent) in [("  -6dB", true), ("-12.25dB", false)] {
+            let next = replace(&previous, "-6dB", replacement);
+            let checked =
+                lowering::Checked::from_subtree(next.project().clone(), &base, owner).unwrap();
+            let next_len = serialize(next.project()).len();
+            let work = crate::probe::Scope::new();
+            let result =
+                ScopedCanonicalEdit::verify(&previous, &next, &checked, &base, owner).unwrap();
+            assert_eq!(
+                work.work(crate::probe::Stage::CanonicalClip),
+                usize::from(crate::probe::ENABLED)
+            );
+            assert_eq!(result.canonical_len(original_len), Some(next_len));
+            assert_eq!(result.equivalent(), is_equivalent);
+        }
+
+        let header_edit = replace(&previous, "length: 8q", "length: 16q");
+        let checked =
+            lowering::Checked::from_subtree(header_edit.project().clone(), &base, owner).unwrap();
+        let expected_len = serialize(header_edit.project()).len();
+        {
+            let work = crate::probe::Scope::new();
+            let result =
+                ScopedCanonicalEdit::verify(&previous, &header_edit, &checked, &base, owner)
+                    .unwrap();
+            assert_eq!(
+                work.work(crate::probe::Stage::CanonicalClip),
+                3 * usize::from(crate::probe::ENABLED)
+            );
+            assert_eq!(result.canonical_len(original_len), Some(expected_len));
+            assert!(!result.equivalent());
+        }
+
+        // A semantic equality alias cannot cause the canonical check to
+        // accept the wrong value from a checked typed candidate.
+        let next = replace(&previous, "-6dB", "0dB");
+        let wrong = replace(&previous, "-6dB", "-0dB");
+        let checked =
+            lowering::Checked::from_subtree(wrong.project().clone(), &base, owner).unwrap();
+        assert!(ScopedCanonicalEdit::verify(&previous, &next, &checked, &base, owner).is_none());
     }
 
     #[test]
