@@ -535,6 +535,9 @@ fn cold_proof(project: &Project, source: &str) -> Result<Proof> {
 pub(super) struct LocalSource {
     spans: Vec<Range<usize>>,
     fragments: Vec<String>,
+    owner: EditOwner,
+    base: Option<OwnedEditSession>,
+    proof: Proof,
 }
 
 impl LocalSource {
@@ -569,7 +572,6 @@ pub(super) struct ScopedHint {
 
 struct CheckedLocalEdit {
     staged: StagedEdit,
-    proof: Proof,
     hint: ScopedHint,
     source: LocalSource,
 }
@@ -595,7 +597,7 @@ pub(super) fn apply_local(
     };
     let checked = check_local_delta(delta, project, source, proof)?;
     checked.staged.apply(project);
-    *cache = Some(checked.proof);
+    *cache = Some(checked.source.proof.clone());
     Ok(Some((checked.hint, checked.source)))
 }
 
@@ -695,13 +697,18 @@ fn check_local_delta(
     });
     Ok(CheckedLocalEdit {
         staged,
-        proof: next,
         hint: ScopedHint {
             owner,
             ranges,
             placement_slot,
         },
-        source: LocalSource { spans, fragments },
+        source: LocalSource {
+            spans,
+            fragments,
+            owner,
+            base: proof.reader().cloned(),
+            proof: next,
+        },
     })
 }
 

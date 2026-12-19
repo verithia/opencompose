@@ -22,20 +22,25 @@ pub(super) enum StagedEdit<'a> {
         checked: Checked,
         document: Option<&'a ClipDocument>,
     },
+    Replay {
+        checked: Checked,
+        document: &'a ClipDocument,
+        source: &'a super::history::ReplayText,
+    },
     Gesture(Deferred<'a>),
 }
 
 impl StagedEdit<'_> {
     fn checked(&self) -> &Checked {
         match self {
-            Self::Source { checked, .. } => checked,
+            Self::Source { checked, .. } | Self::Replay { checked, .. } => checked,
             Self::Gesture(gesture) => gesture.checked(),
         }
     }
 
     fn into_validated(self) -> Checked {
         match self {
-            Self::Source { checked, .. } => checked.validated(),
+            Self::Source { checked, .. } | Self::Replay { checked, .. } => checked.validated(),
             Self::Gesture(gesture) => gesture.into_validated(),
         }
     }
@@ -387,9 +392,10 @@ impl Candidate {
                 delta::check_watermark(checked.last_id())?;
                 if let Some((from, to)) = checked.track_move_slots(session, *a, *b)
                     && let Some(next) = Self::from_transfer(
-                        StagedEdit::Source {
+                        StagedEdit::Replay {
                             checked,
-                            document: Some(current),
+                            document: current,
+                            source: &source,
                         },
                         session,
                         from,
@@ -437,9 +443,10 @@ impl Candidate {
             };
             let checked = Self::checked_replay(project.clone(), session, owner)?;
             if let Some(next) = Self::from_patch(
-                StagedEdit::Source {
+                StagedEdit::Replay {
                     checked,
-                    document: Some(current),
+                    document: current,
+                    source: &source,
                 },
                 session,
                 &patch,
@@ -601,19 +608,17 @@ impl Candidate {
         if bytes > SourceLimits::default().max_source_bytes() {
             return None;
         }
-        let base = match &staged {
-            StagedEdit::Source {
-                document: Some(document),
-                ..
-            } if document
+        let document = match &staged {
+            StagedEdit::Source { document, .. } => *document,
+            StagedEdit::Replay { document, .. } => Some(*document),
+            StagedEdit::Gesture(_) => None,
+        };
+        let base = document.filter(|document| {
+            document
                 .session
                 .as_ref()
-                .is_some_and(|session| std::ptr::eq(session, previous)) =>
-            {
-                Some(*document)
-            }
-            _ => None,
-        };
+                .is_some_and(|session| std::ptr::eq(session, previous))
+        });
         let retained = base.filter(|document| canonical.retains_owner(&document.project));
         let validated = old.validation.as_ref().and_then(|proof| {
             let (report, proof) = if canonical.equivalent() {
@@ -654,6 +659,21 @@ impl Candidate {
                 return Some(Err(issue));
             }
         };
+        let replayed_integrity = match &staged {
+            StagedEdit::Replay {
+                source: super::history::ReplayText::Local(replay),
+                ..
+            } => old.integrity.as_ref().and_then(|proof| {
+                proof.attach_replay(
+                    replay,
+                    staged.checked().project(),
+                    &old.reader,
+                    &reader,
+                    owner,
+                )
+            }),
+            _ => None,
+        };
         let source = reader.shared_text();
         let mut next = if retained.is_some() || retains_playback {
             let document = if let Some(document) = retained {
@@ -680,11 +700,12 @@ impl Candidate {
                 warnings,
             )
         };
-        let integrity = old
-            .integrity
-            .as_ref()
-            .and_then(|proof| proof.revise(&next.document.project, &old.reader, &reader, owner))
-            .or_else(|| delta::Proof::new(&next.document.project, &reader));
+        let integrity = replayed_integrity.or_else(|| {
+            old.integrity
+                .as_ref()
+                .and_then(|proof| proof.revise(&next.document.project, &old.reader, &reader, owner))
+                .or_else(|| delta::Proof::new(&next.document.project, &reader))
+        });
         let session = next.document.session.as_mut().expect("checked project");
         session.snapshot = Some(Arc::new(Snapshot {
             reader,

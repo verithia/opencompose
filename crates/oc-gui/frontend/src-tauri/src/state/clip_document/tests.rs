@@ -3098,10 +3098,13 @@ fn check_move_and_history(across: bool) {
         );
         let counts = scope.counts();
         let (bytes, leaves) = delta::take_proof_work();
-        assert!(
-            (1..1024).contains(&bytes) && leaves <= if across { 4 } else { 2 },
-            "step {step}: {bytes} bytes, {leaves} leaves"
-        );
+        assert!((1..1024).contains(&bytes), "step {step}: {bytes} bytes");
+        let owners = if across && matches!(step, 0 | 3 | 4) {
+            2
+        } else {
+            1
+        };
+        assert_eq!(leaves, owners, "step {step}: rebuilt identity leaves");
         assert_eq!(delta::take_diff_bytes(), 0, "step {step}");
         assert_eq!(history::take_replay_bytes(), 0, "step {step}");
         assert_eq!(

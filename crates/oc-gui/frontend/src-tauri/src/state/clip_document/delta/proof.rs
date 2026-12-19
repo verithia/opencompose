@@ -433,40 +433,15 @@ impl Proof {
         new_reader: &OwnedEditSession,
         owner: EditOwner,
     ) -> Option<Self> {
-        if !self.reader.as_ref()?.same_snapshot(old_reader)
-            || !new_reader.refreshed_from(old_reader, owner)
-        {
-            return None;
-        }
+        let parts = self.refreshed_parts(project, old_reader, new_reader, owner)?;
         let mut proof = self.clone();
-        if matches!(owner, EditOwner::Tracks(..)) {
-            let (row, slot) = new_reader.transfer_destination()?;
-            let id = project.tracks.get(row)?.placements.get(slot)?.id;
-            let key = self.layout.placements.get(&id)?;
-            proof.transfers.transfer(key.ordinal, key.row, row);
-        }
-        let (mut old_end, mut new_end) = (0, 0);
-        for (part, old) in self.source_parts(owner)? {
-            let new = new_reader.owner_range(part)?;
-            if old.start.checked_sub(old_end)? != new.start.checked_sub(new_end)? {
-                return None;
-            }
-            old_end = old.end;
-            new_end = new.end;
+        proof.bind_refresh(project, new_reader, owner)?;
+        for (part, new) in parts {
             let ids = match part {
                 EditOwner::Bus(i) => bus_leaf(project.buses.get(i)?),
                 EditOwner::Track(row) => {
                     let old = old_reader.project().tracks.get(row)?;
                     let new = project.tracks.get(row)?;
-                    // A new placement identity requires a fresh layout.
-                    if matches!(owner, EditOwner::Track(_))
-                        && new
-                            .placements
-                            .iter()
-                            .any(|p| !self.layout.placements.contains_key(&p.id))
-                    {
-                        return None;
-                    }
                     proof.revise_track(row, old, new)
                 }
                 EditOwner::Clip(slot) => self.layout.clip_leaf(slot, project.clips.get(slot)?)?,
@@ -474,13 +449,93 @@ impl Proof {
             };
             proof.replace(part, new_reader.text().get(new)?, ids)?;
         }
-        if self.source_len().checked_sub(old_end)?
-            != new_reader.text().len().checked_sub(new_end)?
+        Some(proof)
+    }
+
+    pub(super) fn reader(&self) -> Option<&OwnedEditSession> {
+        self.reader.as_ref()
+    }
+
+    pub(in crate::state::clip_document) fn attach_replay(
+        &self,
+        replay: &super::LocalSource,
+        project: &Project,
+        old_reader: &OwnedEditSession,
+        new_reader: &OwnedEditSession,
+        owner: EditOwner,
+    ) -> Option<Self> {
+        if replay.owner != owner || !replay.base.as_ref()?.same_snapshot(old_reader) {
+            return None;
+        }
+        let parts = self.refreshed_parts(project, old_reader, new_reader, owner)?;
+        if parts.len() != replay.fragments.len()
+            || replay.proof.source_len() != new_reader.text().len()
+            || !parts
+                .into_iter()
+                .zip(&replay.fragments)
+                .all(|((_, range), fragment)| {
+                    new_reader.text().get(range) == Some(fragment.as_str())
+                })
         {
             return None;
         }
-        proof.reader = Some(new_reader.clone());
+        let mut proof = replay.proof.clone();
+        proof.bind_refresh(project, new_reader, owner)?;
         Some(proof)
+    }
+
+    fn refreshed_parts(
+        &self,
+        project: &Project,
+        old_reader: &OwnedEditSession,
+        new_reader: &OwnedEditSession,
+        owner: EditOwner,
+    ) -> Option<Vec<(EditOwner, Range<usize>)>> {
+        if !self.reader.as_ref()?.same_snapshot(old_reader)
+            || !new_reader.refreshed_from(old_reader, owner)
+        {
+            return None;
+        }
+        // A new placement identity requires a fresh layout.
+        if let EditOwner::Track(row) = owner
+            && project
+                .tracks
+                .get(row)?
+                .placements
+                .iter()
+                .any(|p| !self.layout.placements.contains_key(&p.id))
+        {
+            return None;
+        }
+        let (mut old_end, mut new_end) = (0, 0);
+        let mut parts = self.source_parts(owner)?;
+        for (part, old) in &mut parts {
+            let new = new_reader.owner_range(*part)?;
+            if old.start.checked_sub(old_end)? != new.start.checked_sub(new_end)? {
+                return None;
+            }
+            old_end = old.end;
+            new_end = new.end;
+            *old = new;
+        }
+        (self.source_len().checked_sub(old_end)? == new_reader.text().len().checked_sub(new_end)?)
+            .then_some(parts)
+    }
+
+    fn bind_refresh(
+        &mut self,
+        project: &Project,
+        reader: &OwnedEditSession,
+        owner: EditOwner,
+    ) -> Option<()> {
+        if matches!(owner, EditOwner::Tracks(..)) {
+            let (row, slot) = reader.transfer_destination()?;
+            let id = project.tracks.get(row)?.placements.get(slot)?.id;
+            let key = self.layout.placements.get(&id)?;
+            self.transfers.transfer(key.ordinal, key.row, row);
+        }
+        self.reader = Some(reader.clone());
+        Some(())
     }
 
     pub(in crate::state::clip_document) fn range(&self, owner: EditOwner) -> Option<Range<usize>> {

@@ -139,6 +139,33 @@ fn cold_scoped_replay_and_legacy_replay_reject_corrupted_endpoints() {
     let EncodedPair {
         forward: legacy, ..
     } = pair_with_ranges(a, b, &ranges, PairMode::Journal).unwrap();
+    let mut live = a.0.clone();
+    let mut cache = Some(first.clone());
+    let (_, replay) = apply_local(&local, &mut live, a.1, &mut cache)
+        .unwrap()
+        .unwrap();
+    let attached = first
+        .attach_replay(&replay, &live, &initial, &next, owner)
+        .unwrap();
+    assert_eq!(
+        attached.project_stamp(&live, owner).unwrap(),
+        second.project_stamp(b.0, owner).unwrap()
+    );
+    let detached = OwnedEditSession::open(a.1, Default::default()).unwrap();
+    let detached_proof = Proof::new(detached.project(), &detached).unwrap();
+    let (detached_next, _) = refresh(&detached, "C4 q", "D4 q // retouch 🎵");
+    assert!(
+        detached_proof
+            .attach_replay(&replay, &live, &detached, &detached_next, owner)
+            .is_none()
+    );
+    let (different, _) = refresh(&initial, "C4 q", "D4 q // changed 🎵");
+    assert!(
+        first
+            .attach_replay(&replay, &live, &initial, &different, owner)
+            .is_none()
+    );
+
     assert_eq!(describe(&local), describe(&legacy));
     let (mut typed, mut text) = (a.0.clone(), a.1.to_owned());
     apply(&local, &mut typed, &mut text).unwrap();

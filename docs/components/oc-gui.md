@@ -497,9 +497,11 @@ chain edit must land before the mixer can advance the worker's baseline.
 Preview and solo retain their own playback scopes.
 
 Undo, redo and history rewind use the same score delta when replay verifies a
-local source change against the installed document. Detached history restores
-and returns to a transaction's saved base take the full refresh path. Playback
-gaps keep the graph cleared until a playable document returns.
+local source change against the installed document. An adjacent step can
+keep the proof verified by the journal after the refreshed reader matches
+the same base and replacement bytes. Detached history restores and returns
+to a transaction's saved base take the full refresh path. Playback gaps
+keep the graph cleared until a playable document returns.
 
 ### Reusing timeline rows
 
