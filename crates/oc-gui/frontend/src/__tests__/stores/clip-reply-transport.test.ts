@@ -1,8 +1,10 @@
 import { gzipSync, strToU8 } from "fflate";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { associateEditAuthored, expandClipReply, type PlainEditReply } from "../../stores/clipReply";
 import { unpackEditReply, type PackedEditReply } from "../../stores/clipReplyTransport";
+import { applyChange, expand, type Slots } from "../../stores/editSubtree";
 import { store } from "../../stores/project";
+import { changedSlots } from "../../utils/retainedSlots";
 import { invokeMock, makeSnapshot } from "../setup";
 
 const empty = { length: 0, changed: [] };
@@ -257,6 +259,63 @@ it.each([false, true])("moves and edits descendants against their original slots
     expect(expandClipReply(packet(from), base, undefined, prev, source)).toBeUndefined();
   }
   expect(prev.presets[0]).toHaveProperty("events.0.gain", 1);
+});
+
+it("copies a fixed-layout array once after checking all replacement slots", () => {
+  const before = Array.from({ length: 128 }, (_, value) => ({ value }));
+  const replacement = { value: 900 };
+  const slice = vi.spyOn(before, "slice");
+  try {
+    const valid: Slots = {
+      length: before.length, changed: [8],
+      edits: [[11, { Fields: { remove: [], put: [["value", { Set: 901 }]] } }, 11]],
+    };
+    const after = expand(before, [replacement], valid)!;
+    expect(slice).toHaveBeenCalledTimes(1);
+    expect(after[8]).toBe(replacement);
+    expect(after[11]).toEqual({ value: 901 });
+    expect(after[127]).toBe(before[127]);
+    expect(before[8].value).toBe(8);
+    expect(changedSlots(before, after)).toEqual([8, 11]);
+    expect(changedSlots([...before], after)).toBeUndefined();
+
+    slice.mockClear();
+    for (const edits of [
+      [[8, { Set: replacement }]],
+      [[-1, { Set: replacement }]],
+      [[128, { Set: replacement }]],
+      [[12, { Set: replacement }], [11, { Set: replacement }]],
+      [[11, { Set: replacement }], [11, { Set: replacement }]],
+    ] satisfies NonNullable<Slots["edits"]>[]) {
+      expect(expand(before, [replacement], { ...valid, edits })).toBeUndefined();
+    }
+    expect(expand(before, [replacement, replacement], { ...valid, changed: [8, 8] })).toBeUndefined();
+    const missingEdit = new Array<NonNullable<Slots["edits"]>[number]>(1);
+    expect(expand(before, [replacement], { ...valid, edits: missingEdit })).toBeUndefined();
+    expect(slice).not.toHaveBeenCalled();
+    const shifted = expand(before, [], { length: before.length, changed: [], edits: [[0, { Fields: {
+      remove: [], put: [["value", { Set: 901 }]],
+    } }, 8]] })!;
+    expect(shifted[0]).toEqual({ value: 901 });
+    expect(changedSlots(before, shifted)).toBeUndefined();
+  } finally {
+    slice.mockRestore();
+  }
+});
+
+it("records nested item replacements against their exact array base", () => {
+  const before = [{ value: 1 }, { value: 2 }, { value: 3 }];
+  const result = applyChange(before, { Items: { len: 3, put: [[1, { Set: { value: 20 } }]] } });
+  expect(Array.isArray(result)).toBe(true);
+  if (!Array.isArray(result)) throw new Error("Expected the edited array");
+  expect(result[0]).toBe(before[0]);
+  expect(result[1]).toEqual({ value: 20 });
+  expect(result[2]).toBe(before[2]);
+  expect(changedSlots(before, result)).toEqual([1]);
+  expect(changedSlots([...before], result)).toBeUndefined();
+  expect(() => applyChange(before, { Items: { len: 3, put: [[1, { Set: null }], [1, { Set: true }]] } }))
+    .toThrow("Invalid edit subtree");
+  expect(before[1]).toEqual({ value: 2 });
 });
 
 it("applies a moved track's placement changes to the original track ID", () => {

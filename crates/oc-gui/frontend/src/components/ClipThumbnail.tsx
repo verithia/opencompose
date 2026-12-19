@@ -2,7 +2,7 @@ import { createEffect, createMemo, createUniqueId, onCleanup, For, Show } from "
 import { loadPeaks, peakGeneration, peaksFor, peaksMissing } from "../stores/audioPeaks";
 import { pitchToMidi, type AutomationPoint, type BarBeat } from "../types/project";
 import { lanePolyline, valueToY } from "../utils/automationRow";
-import { fixedStep, timedSounds, type Score, type Step } from "../utils/clipMusic";
+import { fixedStep, timedSounds, type Part, type Score, type Step, type TimedSound } from "../utils/clipMusic";
 import type { Sample } from "../utils/clipInfo";
 import { clipPosition, clipSeconds, seconds, type ClipRowPlacement, type Decimal } from "../utils/clipRows";
 import type { ProjectClock } from "../utils/projectClock";
@@ -35,19 +35,34 @@ type Stroke = { d: string; color: string; anchors?: Anchor[] };
 const DOT_SPACING_PX = 4;
 /** Upper bound on drawn dots per pass, whatever the zoom. */
 const MAX_DOTS = 128;
+const NOTE_MARKS = 512;
+
+type VisibleSound = { sound: TimedSound["sound"]; x: number; end: number };
+function* visibleSounds(part: Part, step: Step | undefined, props: Props, span: number): Generator<VisibleSound> {
+  const { offset, clock, start: placementStart } = props;
+  for (const { sound, start, duration } of timedSounds(part, step, clock, placementStart - offset)) {
+    const x = Math.max(0, start - offset);
+    const end = Math.min(span, start + duration - offset);
+    if (end <= x) continue;
+    yield { sound, x, end };
+  }
+}
 
 function notePaths(data: Score, props: Props, span: number): Stroke[] {
   let low = Infinity, high = -Infinity, padCount = 0;
-  type Counted = { index: number; part: Score["instruments"][number]; count: number; pads: Map<string, number> };
+  type Counted = { index: number; part: Part; count: number; pads: Map<string, number>; visible?: VisibleSound[] };
   const parts: Counted[] = [];
-  // Count first so the sampler never materializes every note in a dense part.
+  // Keep only bounded, per-thumbnail scratch. Oversized parts replay the
+  // iterator when sampling, without retaining every note or chord member.
+  let available = NOTE_MARKS * 2;
   (data.instruments ?? []).forEach((part, index) => {
     const pads = new Map<string, number>();
     let count = 0;
-    for (const { sound, start, duration } of timedSounds(part, data.step, props.clock, props.start - props.offset)) {
-      const x = Math.max(0, start - props.offset);
-      const end = Math.min(span, start + duration - props.offset);
-      if (end <= x) continue;
+    let visible: VisibleSound[] | undefined = [];
+    for (const event of visibleSounds(part, data.step, props, span)) {
+      if (visible?.length === available) visible = undefined;
+      visible?.push(event);
+      const { sound } = event;
       if ("pitches" in sound) {
         for (const p of sound.pitches) {
           const pitch = pitchToMidi(p) + (part.transpose?.semitones ?? 0);
@@ -62,7 +77,10 @@ function notePaths(data: Score, props: Props, span: number): Stroke[] {
         }
       }
     }
-    if (count) parts.push({ index, part, count, pads });
+    if (count) {
+      available -= visible?.length ?? 0;
+      parts.push({ index, part, count, pads, visible });
+    }
   });
 
   // Give the pads their own rows instead of treating their indices as MIDI 0, 1, ...
@@ -74,32 +92,28 @@ function notePaths(data: Score, props: Props, span: number): Stroke[] {
     return `M${(x * width / span).toFixed(2)} ${y.toFixed(1)}H${(end * width / span).toFixed(2)}`;
   };
 
-  // Allocate sparse parts first, then spread the remaining budget over dense
-  // parts. Draw sparse parts last so a sustained backing chord cannot hide them.
-  let remaining = 512;
-  parts.sort((a, b) => a.count - b.count);
-  const strokes: Stroke[] = parts.map(({ part, index, count, pads }, i) => {
-    const budget = Math.min(count, Math.max(1, Math.floor(remaining / (parts.length - i))));
+  // Sample across the authored parts when even one mark each would exceed
+  // the budget. Then allocate sparse parts first and draw them last.
+  const sampled = parts.length <= NOTE_MARKS ? parts : Array.from({ length: NOTE_MARKS },
+    (_, i) => parts[Math.round(i * (parts.length - 1) / (NOTE_MARKS - 1))]);
+  sampled.sort((a, b) => a.count - b.count);
+  let remaining = NOTE_MARKS;
+  const strokes: Stroke[] = sampled.map(({ part, index, count, pads, visible }, i) => {
+    const budget = Math.min(count, Math.floor(remaining / (sampled.length - i)));
     remaining -= budget;
     const chosen = new Set<number>();
     for (let j = 0; j < budget; j++)
       chosen.add(Math.round(j * (count - 1) / Math.max(1, budget - 1)));
     let at = 0;
     let d = "";
-    for (const { sound, start, duration } of timedSounds(part, data.step, props.clock, props.start - props.offset)) {
-      const x = Math.max(0, start - props.offset);
-      const end = Math.min(span, start + duration - props.offset);
-      if (end <= x) continue;
+    for (const { sound, x, end } of visible ?? visibleSounds(part, data.step, props, span)) {
       if ("pitches" in sound) {
         for (const p of sound.pitches) {
-          const pitch = pitchToMidi(p) + (part.transpose?.semitones ?? 0);
-          if (chosen.has(at)) d += mark({ x, end, pitch });
-          at += 1;
+          if (chosen.has(at++)) d += mark({ x, end, pitch: pitchToMidi(p) + (part.transpose?.semitones ?? 0) });
         }
       } else {
         for (const name of sound.pads) {
-          if (chosen.has(at)) d += mark({ x, end, pad: pads.get(name)! });
-          at += 1;
+          if (chosen.has(at++)) d += mark({ x, end, pad: pads.get(name)! });
         }
       }
     }

@@ -516,8 +516,20 @@ requires a fresh projection. Transport requests reuse the current
 project clock until the revision changes or a rollback replaces the
 document.
 
-The piano roll recalculates note timing from the current part and clock.
-It retains note buttons within a document by event ID, member ordinal and
+The clip-use index keeps placement bindings and group order when the
+changed slots retain their placement and clip IDs. Lookups materialize
+immutable views of the current rows. Placement views use weak row keys,
+and each publication drops cached group views so the index releases old
+row arrays.
+
+Piano roll and arrangement thumbnails share the authored event timing
+step. The roll keeps exact cursor positions for edits and reuses timing
+for retained event slots. Thumbnails use display coordinates at each
+placement's origin and crop to its pass and offset. Their sampler reuses
+bounded scratch from counting visible events and can replay timing for
+larger parts.
+
+The piano roll retains note buttons within a document by event ID, member ordinal and
 chord size. Unchanged display values keep their DOM attributes, while
 keyboard and pointer handlers read each note's current timing and address.
 Bulk edits use the authored event slots from that timing pass to resolve

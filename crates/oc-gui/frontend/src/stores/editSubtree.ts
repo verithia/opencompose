@@ -16,6 +16,37 @@ export interface Slots {
   edits?: [index: number, change: Change, from?: number][];
   shifted?: [from: number, to: number, count: number][];
 }
+// The caller has established that all edits read their own positions.
+function replaceFixed<T>(
+  before: T[], edits: NonNullable<Slots["edits"]>, depth: number,
+  changed: readonly number[] = [], values: readonly T[] = [],
+): T[] | undefined {
+  const length = before.length;
+  let last = -1;
+  for (const index of changed) {
+    if (!Number.isSafeInteger(index) || index <= last || index >= length) return;
+    last = index;
+  }
+  last = -1;
+  let replacement = 0;
+  for (const entry of edits) {
+    if (!entry) return;
+    const [index] = entry;
+    if (!Number.isSafeInteger(index) || index <= last || index >= length) return;
+    while (changed[replacement] < index) replacement++;
+    if (changed[replacement] === index) return;
+    last = index;
+  }
+  const patched = edits.map(([index, edit]) => applyChange(before[index], edit, depth) as T);
+  const result = before.slice();
+  changed.forEach((index, slot) => { result[index] = values[slot]; });
+  edits.forEach(([index], slot) => { result[index] = patched[slot]; });
+  if (changed.length + edits.length < length) {
+    rememberRetainedSlots(before, result, [...changed, ...edits.map(([index]) => index)]);
+  }
+  return result;
+}
+
 /** Read retained and shifted slots from the immutable base, never from a partially patched array. */
 export function expand<T>(before: T[], values: T[], slots: Slots, depth = 0): T[] | undefined {
   const { length, changed, edits = [], shifted = [] } = slots;
@@ -23,6 +54,11 @@ export function expand<T>(before: T[], values: T[], slots: Slots, depth = 0): T[
       values.length !== changed.length || !Number.isSafeInteger(length) ||
       length < 0 || length > before.length + values.length) return;
   if (!edits.length && !changed.length && !shifted.length && length === before.length) return before;
+  if (length === before.length && changed.length + edits.length < length && !shifted.length &&
+      edits.every(entry => Array.isArray(entry) &&
+        (entry.length === 2 || (entry.length === 3 && entry[0] === entry[2])))) {
+    return replaceFixed(before, edits, depth, changed, values);
+  }
   const result: T[] = [];
   let change = 0, run = 0, edit = 0;
   while (result.length < length) {
@@ -45,10 +81,6 @@ export function expand<T>(before: T[], values: T[], slots: Slots, depth = 0): T[
     } else return;
   }
   if (edit !== edits.length || change !== changed.length || run !== shifted.length) return;
-  if (length === before.length && changed.length + edits.length < length && !shifted.length &&
-      edits.every(entry => entry.length === 2 || entry[0] === entry[2])) {
-    rememberRetainedSlots(before, result, [...changed, ...edits.map(([index]) => index)]);
-  }
   return result;
 }
 
@@ -115,13 +147,8 @@ export function applyChange(before: unknown, change: Change, depth = 0): unknown
   if ("Items" in change) {
     const { len, put } = change.Items;
     check(len === before.length && Array.isArray(put));
-    const result = before.slice();
-    let last = -1;
-    for (const [i, edit] of put) {
-      check(Number.isSafeInteger(i) && i > last && i < len);
-      result[i] = applyChange(before[i], edit, depth + 1);
-      last = i;
-    }
+    const result = replaceFixed(before, put, depth + 1);
+    check(result);
     return result;
   }
   const { len, start, remove, insert } = change.Splice;

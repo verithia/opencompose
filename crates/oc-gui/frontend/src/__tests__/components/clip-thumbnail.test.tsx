@@ -2,6 +2,7 @@ import { cleanup, render } from "@solidjs/testing-library";
 import { afterEach, expect, it, vi } from "vitest";
 import { ClipThumbnail } from "../../components/ClipThumbnail";
 import * as peaks from "../../stores/audioPeaks";
+import * as clipMusic from "../../utils/clipMusic";
 import { createProjectClock } from "../../utils/projectClock";
 import { makeSnapshot } from "../setup";
 
@@ -27,6 +28,23 @@ it("clips a slipped chord to one pass and tiles partial repeats without duplicat
   const d = container.querySelector("pattern path")!.getAttribute("d")!;
   expect(d.match(/M0\.00 [\d.]+H96\.00/g)).toHaveLength(2);
   expect(container.querySelector("svg")!.getAttribute("viewBox")).toBe("0 0 480 32");
+});
+
+it("times each slipped thumbnail once at its own placement origin", () => {
+  const clock = createProjectClock({ ...makeSnapshot().project.properties, tempo: 120,
+    tempo_map: [{ position: { bar: 2, beat: 1, subdivision: 0 }, bpm: 60 }] });
+  const event = note(0, 1, 4);
+  const data = { instruments: [{ events: [{ ...event, position: {
+    exact: { ...event.position.exact, has_time: true, time: { mantissa: 1, scale: 0 } },
+  } }] }] };
+  const timing = vi.spyOn(clipMusic, "timedSounds");
+  const { container } = render(() => <>
+    <ClipThumbnail {...placement} clock={clock} start={4} offset={1} duration={5} kind="notes" data={data} />
+    <ClipThumbnail {...placement} clock={clock} start={8} offset={1} duration={5} kind="notes" data={data} />
+  </>);
+  expect(timing.mock.calls.map(call => call[3])).toEqual([3, 7]);
+  expect([...container.querySelectorAll("pattern path")].map(path => path.getAttribute("d")))
+    .toEqual(["M48.00 16.0H144.00", "M0.00 16.0H96.00"]);
 });
 
 it("holds stepped values until the next anchor and shows a single-point reset", () => {
@@ -107,6 +125,17 @@ it("retains short instrumental entries between dense parts and colors each part 
   expect(lines.join("").match(/M/g)).toHaveLength(512);
   expect(lines).toEqual(expect.arrayContaining([expect.stringMatching(/^M24\.00 [\d.]+H120\.00$/),
     expect.stringMatching(/^M72\.00 [\d.]+H168\.00$/)]));
+});
+
+it("replays timing for oversized scratch without changing the thumbnail mark budget", () => {
+  const dense = Array.from({ length: 1025 }, (_, i) => note(i, 1025, 3));
+  const data = { instruments: [{ events: dense }, { events: [note(1, 4, 4)] }] };
+  const timing = vi.spyOn(clipMusic, "timedSounds");
+  const { container } = render(() => <ClipThumbnail {...placement} kind="notes" data={data} />);
+  expect(timing.mock.calls.map(([part]) => part.events.length)).toEqual([1025, 1, 1025]);
+  const lines = [...container.querySelectorAll("path")].map(path => path.getAttribute("d")!);
+  expect(lines.join("").match(/M/g)).toHaveLength(512);
+  expect(lines).toContain("M24.00 2.5H120.00");
 });
 
 it("distinguishes simultaneous pads from pitches and advances the cursor over controllers", () => {
@@ -223,6 +252,16 @@ it("keeps a single part opaque across self-overlap and octave changes", () => {
   const { container } = render(() => <ClipThumbnail {...placement} kind="notes" data={data} />);
   expect(container.querySelectorAll("path")).toHaveLength(1);
   expect(container.querySelector("path")).not.toHaveAttribute("stroke-opacity");
+});
+
+it("samples through the last part when there are more parts than marks", () => {
+  const data = { instruments: Array.from({ length: 520 }, (_, i) => ({ events: [note(i, 1000, 4)] })) };
+  const { container } = render(() => <ClipThumbnail {...placement} kind="notes" data={data} />);
+  const lines = [...container.querySelectorAll("path")].map(path => path.getAttribute("d")!);
+  expect(lines).toHaveLength(512);
+  expect(lines.join("").match(/M/g)).toHaveLength(512);
+  expect(lines[0]).toBe("M49.82 16.0H145.82");
+  expect(lines.at(-1)).toBe("M0.00 16.0H96.00");
 });
 
 it("keeps one shared mark budget across many dense parts", () => {

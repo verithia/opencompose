@@ -119,7 +119,7 @@ it("keeps the open roll's note projection when only instrument gain changes", ()
   const initial = fixture();
   store.applyPreviewSnapshot(initial);
   store.setSelectedPlacementId(3);
-  const timing = vi.spyOn(clipMusic, "timedSounds");
+  const timing = vi.spyOn(clipMusic, "rollTiming");
   onTestFinished(() => timing.mockRestore());
   render(() => <ClipEditor />);
   expect(timing).toHaveBeenCalled();

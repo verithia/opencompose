@@ -213,6 +213,69 @@ describe("authored timeline rows", () => {
     expect([...definitions.values()].map(clip => clip.id)).toEqual(clips.map(clip => clip.id));
   });
 
+  it("keeps other placement bindings untouched when a row receives one retained slot", () => {
+    const pass = { start: at(1, 1), end: at(2, 1) };
+    const project = { buses: [], tracks: [{
+      id: 1, name: "Many inline clips",
+      placements: Array.from({ length: 128 }, (_, index) => ({
+        id: index + 1, pass,
+        content: { Inline: { id: index + 1000, name: `Clip ${index}`, content: { Instrument: {} } } },
+      })),
+    }, { id: 2, name: "Other row", placements: [] }] };
+    const [firstRow, otherRow] = clipRows(project, clock);
+    const inspected = vi.fn();
+    const coldItem = new Proxy(firstRow.placements[127], {
+      get(target, key) {
+        inspected();
+        return Reflect.get(target, key);
+      },
+    });
+    const initial = { ...firstRow, placements: [...firstRow.placements.slice(0, -1), coldItem] };
+    const before = [initial, otherRow];
+    const index = indexClipUses();
+    const first = index(before);
+    const oldUses = first.byClip.get(1127)!;
+    const oldChanged = first.byPlacement.get(1)!;
+    const item = { ...oldChanged.item, muted: true };
+    const placements = expand(initial.placements, [item], { length: 128, changed: [0] })!;
+    const row = { ...initial, name: "Edited row", placements };
+    const after = expand(before, [row], { length: before.length, changed: [0] })!;
+    inspected.mockClear();
+
+    const current = index(after);
+    expect(current.byClip.count(1127)).toBe(1);
+    expect(current.byPlacement.has(128)).toBe(true);
+    expect(inspected).not.toHaveBeenCalled();
+    expect(current.byPlacement.get(1)).toEqual({ row, rowIndex: 0, item });
+    expect(current.byPlacement.get(128)?.row).toBe(row);
+    expect(current.byPlacement.get(128)?.item).toBe(coldItem);
+    expect(oldChanged.row).toBe(initial);
+    expect(oldChanged.item.muted).not.toBe(true);
+    expect(oldUses[0].row).toBe(initial);
+    expect(oldUses[0].rowIndex).toBe(0);
+
+    const sort = vi.spyOn(Array.prototype, "sort");
+    const nextUses = current.byClip.get(1127);
+    const sorts = sort.mock.calls.length;
+    sort.mockRestore();
+    expect(sorts).toBe(0);
+    expect(nextUses).not.toBe(oldUses);
+    expect(nextUses?.[0].row).toBe(row);
+    expect(nextUses?.[0]).toBe(current.byPlacement.get(128));
+    expect(current.byClip.get(1127)).toBe(nextUses);
+    expect(oldUses[0].row).toBe(initial);
+
+    const rebound = { ...item, clipId: 1127 };
+    const reboundPlacements = expand(placements, [rebound], { length: 128, changed: [0] })!;
+    const reboundRows = expand(after, [{ ...row, placements: reboundPlacements }], {
+      length: after.length, changed: [0],
+    })!;
+    const changed = index(reboundRows);
+    expect(changed.byClip.count(1000)).toBeUndefined();
+    expect(changed.byClip.count(1127)).toBe(2);
+    expect(changed.byClip.first(1127)?.item).toBe(rebound);
+  });
+
   it("updates both sparse move rows without ordering requested clip uses during publication", () => {
     const pass = { start: at(1, 1), end: at(2, 1) };
     const tracks = Array.from({ length: 128 }, (_, i) => ({

@@ -5,6 +5,7 @@ import type { Pitch } from "../types/project";
 import { clipPosition } from "./clipRows";
 import type { ProjectClock } from "./projectClock";
 import { amountToDb } from "./mixerRouting";
+import { changedSlots } from "./retainedSlots";
 
 type Fraction = { num: number; den: number };
 export type QuarterFraction = { num: bigint; den: bigint };
@@ -102,29 +103,93 @@ export function boundedQuarterText(time: QuarterFraction): string | undefined {
   return `${sign}${rounded / limit}${fraction ? "." + fraction : ""}q`;
 }
 
-// Follow the authored cursor, including rests and instantaneous controllers.
-// The roll shows the whole definition. Only thumbnails crop to a placement.
-export function* timedSounds(part: Pick<Part, "events">, mode: Step | undefined, clock: ProjectClock, origin: number, exact = false) {
+type Cursor = { cursor: number; exactCursor?: QuarterFraction };
+const initialCursor = (exact: boolean): Cursor => ({
+  cursor: 0, exactCursor: exact ? { num: 0n, den: 1n } : undefined,
+});
+
+// Rests and instantaneous controllers advance the same authored cursor as
+// notes. Share the step between full walks and retained roll entries.
+function timeEvent(mode: Step | undefined, clock: ProjectClock, origin: number, exact: boolean) {
   const step = fixedStep(mode);
   const fixed = exact && mode && mode !== "Follow" ? exactFraction(mode.Fixed, step!) : undefined;
-  let cursor = 0;
-  let exactCursor: QuarterFraction = { num: 0n, den: 1n };
-  for (let eventSlot = 0; eventSlot < part.events.length; eventSlot++) {
-    const event = part.events[eventSlot];
+  return (event: InstrumentEvent, eventSlot: number, prior: Cursor) => {
     const { position, kind } = event;
     const sound = kind.Notes ?? kind.Hits;
-    const start = position == null ? cursor : clipPosition(position, clock, origin);
-    const duration = sound || kind.Rest ? quarters(sound?.performance.duration ?? kind.Rest?.duration) : 0;
-    cursor = start + (step ?? duration);
+    const start = position == null ? prior.cursor : clipPosition(position, clock, origin);
+    const gate = sound?.performance.duration ?? kind.Rest?.duration;
+    const duration = sound || kind.Rest ? quarters(gate) : 0;
+    const cursor = start + (step ?? duration);
     let exactStart: QuarterFraction | undefined, exactDuration: QuarterFraction | undefined;
-    if (exact) {
+    let exactCursor: QuarterFraction | undefined;
+    if (prior.exactCursor) {
       const explicit = (position as { exact?: { anchored?: boolean; has_time?: boolean; musical?: Fraction } } | undefined)?.exact;
-      exactStart = position == null ? exactCursor : exactFraction(!explicit?.anchored && !explicit?.has_time ? explicit?.musical : undefined, start);
-      exactDuration = exactFraction(sound?.performance.duration ?? kind.Rest?.duration, duration);
+      exactStart = position == null ? prior.exactCursor : exactFraction(!explicit?.anchored && !explicit?.has_time ? explicit?.musical : undefined, start);
+      exactDuration = exactFraction(gate, duration);
       exactCursor = combineQuarters(exactStart, fixed ?? exactDuration);
     }
-    if (sound) yield { event, eventSlot, sound, start, duration, exactStart, exactDuration };
+    return { event, eventSlot, sound, start, duration, exactStart, exactDuration, cursor, exactCursor };
+  };
+}
+
+export function* timedSounds(part: Pick<Part, "events">, mode: Step | undefined, clock: ProjectClock, origin: number, exact = false) {
+  const advance = timeEvent(mode, clock, origin, exact);
+  let cursor = initialCursor(exact);
+  for (let i = 0; i < part.events.length; i++) {
+    const entry = advance(part.events[i], i, cursor);
+    cursor = entry;
+    if (hasSound(entry)) yield entry;
   }
+}
+
+type TimedEvent = ReturnType<ReturnType<typeof timeEvent>>;
+
+export type TimedSound = TimedEvent & { sound: NonNullable<TimedEvent["sound"]> };
+
+function hasSound(entry: TimedEvent): entry is TimedSound {
+  return entry.sound !== undefined;
+}
+
+type RollTiming = {
+  events: Part["events"]; mode?: Step; clock: ProjectClock; origin: number;
+  entries: TimedEvent[];
+};
+
+function sameCursor(a: Cursor, b: Cursor) {
+  return Object.is(a.cursor, b.cursor) && a.exactCursor?.num === b.exactCursor?.num &&
+    a.exactCursor?.den === b.exactCursor?.den;
+}
+
+/** Repeat only the cursor steps reached by a proven fixed-layout edit. */
+export function rollTiming(events: Part["events"], mode: Step | undefined, clock: ProjectClock,
+  origin: number, previous?: RollTiming): RollTiming {
+  const advance = timeEvent(mode, clock, origin, true);
+  const start = initialCursor(true);
+  const slots = previous && previous.mode === mode && previous.clock === clock &&
+    Object.is(previous.origin, origin) && changedSlots(previous.events, events);
+  let entries: TimedEvent[];
+  if (previous && slots) {
+    if (!slots.length && previous.events === events) return previous;
+    entries = previous.entries.slice();
+    let visited = -1;
+    for (const changed of [...slots].sort((a, b) => a - b)) {
+      if (changed <= visited) continue;
+      for (let i = changed; i < entries.length; i++) {
+        const entry = advance(events[i], i, entries[i - 1] ?? start);
+        entries[i] = entry;
+        visited = i;
+        // An explicit anchor or the unchanged fixed step can restore the
+        // original cursor. The next changed slot starts a separate walk.
+        if (sameCursor(entry, previous.entries[i])) break;
+      }
+    }
+  } else {
+    entries = [];
+    for (let i = 0; i < events.length; i++) {
+      entries.push(advance(events[i], i, entries[i - 1] ?? start));
+    }
+  }
+  return { events, mode, clock, origin, entries };
 }
 
 export function outputs(score: Score, part: Part): Output[] {

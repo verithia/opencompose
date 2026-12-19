@@ -12,7 +12,7 @@ import { presetOccurrence } from "../stores/clipInstruments";
 import { terminalEditing } from "../stores/externalProjectChanges";
 import { editClipNote, type ClipEditTarget, type ClipNoteChange, type ClipNoteMemberChange, type ClipNoteUpdate } from "../stores/projectApi";
 import { pitchToMidi, pitchToString } from "../types/project";
-import { combineQuarters, quarterFraction, timedSounds, type Part, type Preset, type QuarterFraction, type Step } from "../utils/clipMusic";
+import { combineQuarters, quarterFraction, rollTiming, type Part, type Preset, type QuarterFraction, type Step } from "../utils/clipMusic";
 import { midiNoteName, pitchLabel } from "../utils/keyswitches";
 import { beginPointerDrag } from "../utils/pointerDrag";
 
@@ -28,7 +28,7 @@ const TOOL_KEYS = { draw: "D", select: "S" } as const;
 
 type Note = NoteFields & {
   event: number; eventSlot: number; member: number; count: number; lane: Lane; label: string;
-  start: number; duration: number; channel?: number;
+  start: number; duration: number; channel?: number; flat?: boolean;
   exactStart: QuarterFraction; exactDuration: QuarterFraction;
 };
 // Copied notes keep their key and their exact offset from the earliest copy.
@@ -47,43 +47,60 @@ interface Props {
   placement?: { id: number; start: number; end: number };
 }
 
-function performance({ events, midiChannel, kit, step, clock, origin, length }: Pick<Props, "step" | "clock" | "origin" | "length"> & {
-  events: Part["events"];
-  midiChannel: Part["midi_channel"];
-  kit: Preset["source"]["Kit"];
-}) {
-  const notes: Note[] = [];
-  const flats = new Map<number, string | null>();
-  const pads = new Set(kit?.pads.map(pad => pad.name));
+type TimedEntry = ReturnType<typeof rollTiming>["entries"][number];
+
+function noteProjection(kit: Preset["source"]["Kit"], channel: Part["midi_channel"]) {
+  const pads = kit?.pads.map(pad => pad.name) ?? [];
   const keys = new Map(kit?.pads.filter(pad => pad.note).map(pad => [pitchToMidi(pad.note), pad.name]));
-  let low = kit ? Infinity : 0, high = kit ? -Infinity : 127, end = length;
-  for (const { event, eventSlot, sound, start, duration, exactStart, exactDuration }
-    of timedSounds({ events }, step, clock, origin, true)) {
-    end = Math.max(end, start + duration);
+  const projected = new WeakMap<TimedEntry, Note[]>();
+  function notesFor(entry: TimedEntry): Note[] {
+    const { event, eventSlot, sound, start, duration, exactStart, exactDuration } = entry;
+    if (!sound) return [];
+    const cached = projected.get(entry);
+    if (cached) return cached;
     const gate = sound.performance.duration;
     const position = event.position as { authored?: string; exact?: { musical: { num: number; den: number }; has_time: boolean } } | undefined;
     const value = position?.exact?.musical;
     const startText = position?.authored ?? (value && !position?.exact?.has_time
       ? fraction(value.num, value.den) : fmt(start) + "q");
-    const data = { event: event.id, eventSlot, start, duration, channel: event.channel ?? midiChannel,
+    const data = { event: event.id, eventSlot, start, duration, channel: event.channel ?? channel,
       exactStart: exactStart ?? quarterFraction(start), exactDuration: exactDuration ?? quarterFraction(duration),
       velocity: sound.performance.velocity, startText, gate: gate ? fraction(gate.num, gate.den) : "1q" };
-    if ("pads" in sound) sound.pads.forEach((label, member) => {
-      pads.add(label);
-      notes.push({ ...data, member, label, lane: label, pad: label, count: sound.pads.length });
-    });
-    else sound.pitches.forEach((pitch, member) => {
-      const midi = pitchToMidi(pitch);
-      const pad = keys.get(midi);
-      if (!pad) { low = Math.min(low, midi); high = Math.max(high, midi); }
-      const spelling = pitchToString(pitch);
-      if (!pad) {
-        const flat = flats.get(midi);
-        // An enharmonic lane uses the default MIDI name when its spelling varies.
-        flats.set(midi, pitch.accidental === "Flat" && (flat === undefined || flat === spelling) ? spelling : null);
-      }
-      notes.push({ ...data, member, label: pad ?? spelling, spelling, lane: pad ?? midi, pitch: midi, count: sound.pitches.length });
-    });
+    const notes: Note[] = "pads" in sound
+      ? sound.pads.map((label, member) => ({ ...data, member, label, lane: label, pad: label, count: sound.pads.length }))
+      : sound.pitches.map((pitch, member) => {
+        const midi = pitchToMidi(pitch);
+        const pad = keys.get(midi);
+        const spelling = pitchToString(pitch);
+        return { ...data, member, label: pad ?? spelling, spelling, lane: pad ?? midi, pitch: midi,
+          flat: pitch.accidental === "Flat", count: sound.pitches.length };
+      });
+    projected.set(entry, notes);
+    return notes;
+  }
+  return { pads, keys, notesFor, pitchedKit: !!kit };
+}
+
+function performance(entries: TimedEntry[], projection: ReturnType<typeof noteProjection>, length: number) {
+  const { pads: configuredPads, keys, notesFor, pitchedKit } = projection;
+  const notes: Note[] = [];
+  const flats = new Map<number, string | null>();
+  const pads = new Set(configuredPads);
+  let low = pitchedKit ? Infinity : 0, high = pitchedKit ? -Infinity : 127, end = length;
+  for (const entry of entries) {
+    if (!entry.sound) continue;
+    end = Math.max(end, entry.start + entry.duration);
+    for (const note of notesFor(entry)) {
+      notes.push(note);
+      if (note.pad !== undefined) pads.add(note.pad);
+      if (typeof note.lane !== "number") continue;
+      const midi = note.lane;
+      low = Math.min(low, midi);
+      high = Math.max(high, midi);
+      const flat = flats.get(midi);
+      // An enharmonic lane uses the default MIDI name when its spelling varies.
+      flats.set(midi, note.flat && (flat === undefined || flat === note.spelling) ? note.spelling! : null);
+    }
   }
   notes.sort((a, b) => a.start - b.start);
   const lanes: Lane[] = [...pads];
@@ -115,10 +132,11 @@ export function ClipRoll(props: Props) {
   const clock = createMemo(() => props.clock);
   const origin = createMemo(() => props.origin);
   const length = createMemo(() => props.length);
-  const roll = createMemo(() => performance({
-    events: events(), midiChannel: midiChannel(), kit: kit(),
-    step: step(), clock: clock(), origin: origin(), length: length(),
-  }));
+  const timing = createMemo<ReturnType<typeof rollTiming> | undefined>(
+    prior => rollTiming(events(), step(), clock(), origin(), prior), undefined,
+  );
+  const projection = createMemo(() => noteProjection(kit(), midiChannel()));
+  const roll = createMemo(() => performance(timing()!.entries, projection(), length()));
   const notesByKey = createMemo(() => {
     const notes = new Map<string, Note>();
     for (const note of roll().notes) notes.set(soundKey(note), note);
@@ -251,8 +269,12 @@ export function ClipRoll(props: Props) {
     if (key != null) lanes.add(key);
     return lanes;
   });
-  const dragged = createSelector(() => new Set(gestures.ghosts().flatMap(ghost => ghost.source ? [soundKey(ghost.source)] : [])),
-    (key: string, keys) => keys.has(key));
+  const draggedKeys = createMemo(
+    () => new Set(gestures.ghosts().flatMap(ghost => ghost.source ? [soundKey(ghost.source)] : [])),
+    new Set<string>(),
+    { equals: (before, after) => before.size === after.size && [...before].every(key => after.has(key)) },
+  );
+  const dragged = createSelector(draggedKeys, (key: string, keys) => keys.has(key));
   const erasing = createSelector(() => {
     const marked = gestures.erasing();
     if (!marked.size) return;
