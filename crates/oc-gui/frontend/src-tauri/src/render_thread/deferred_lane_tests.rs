@@ -19,7 +19,7 @@ fn loaded(project: &Project, defer: bool) -> RenderState {
     let mut state = RenderState::new(RATE);
     state.defer_lanes = defer;
     state
-        .load_project_from(project, PathBuf::new(), None, 0)
+        .load_project_from(Cow::Borrowed(project), PathBuf::new(), None, 0)
         .unwrap();
     state
 }
@@ -152,7 +152,7 @@ fn a_note_edit_keeps_loading_the_lanes_it_reuses() {
     // Move the pad's note later: no instrument changes, so nothing rebuilds.
     let edited = later_lane_project(4);
     state
-        .load_project_from(&edited, PathBuf::new(), None, 0)
+        .load_project_from(Cow::Borrowed(&edited), PathBuf::new(), None, 0)
         .unwrap();
     assert_eq!(instantiations(&state), 1);
     let deferred = state.deferred.as_ref().expect("the pad still loads");

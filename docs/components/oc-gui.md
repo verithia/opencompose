@@ -410,6 +410,8 @@ prioritizes contributing tracks, and muted media failures surface when a
 mix needs those clips again.
 
 An arrangement rebuild reuses lanes with matching resolved source inputs.
+After the new graph is ready, the render worker installs the score it
+received with the load request.
 When playback changed native state, an instrument that cannot safely restart
 gets a fresh owner. Failed preparation returns borrowed lanes to the previous
 mix. At an untouched origin, a clip-gain edit refreshes clip media while

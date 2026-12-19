@@ -3,14 +3,15 @@
 use super::{ClipLanes, Path, Project, RenderState};
 
 impl RenderState {
+    /// Install a gain-only edit, or return the queued project for a full load.
     pub(super) fn refresh_clip_gains(
         &mut self,
-        next: &mut Project,
+        mut next: Project,
         soundfont: &Path,
         root: Option<&Path>,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<Project>, String> {
         let Some(previous) = self.project.as_ref() else {
-            return Ok(false);
+            return Ok(Some(next));
         };
         if self.graph.is_none()
             || !self.dsp_pristine
@@ -31,21 +32,21 @@ impl RenderState {
             || self.processing_fault
             || self.render_error.is_some()
             || self.processing_failed()
-            || !is_only_clip_gain_edit(previous, next)
+            || !is_only_clip_gain_edit(previous, &mut next)
             || self.worker_options != crate::gui_settings::load().worker_options()
         {
-            return Ok(false);
+            return Ok(Some(next));
         }
 
         // Keep the ordinary media load so revised files and lazy clip errors
         // are still discovered. Clip gain does not change the mixer's state,
         // compiled events, latency, extent, or buffer layout.
-        let clips = ClipLanes::load_progressively(next, self.sample_rate, root, 0)?;
+        let clips = ClipLanes::load_progressively(&next, self.sample_rate, root, 0)?;
         self.clip_media = clips.identities();
         self.clip_lanes = clips;
-        self.project = Some(next.clone());
+        self.project = Some(next);
         self.source_epoch = self.source_epoch.wrapping_add(1);
-        Ok(true)
+        Ok(None)
     }
 }
 
@@ -142,17 +143,22 @@ mod tests {
         let tracks = state.graph.as_ref().unwrap().track_chains.as_ptr();
         let latency = state.drain_frames;
         original.audio_clip_mut(0).unwrap().gain_db = -6.0;
+        let score_tracks = original.tracks.as_ptr();
         assert!(
             state
-                .refresh_clip_gains(&mut original, Path::new(""), Some(scratch.path()))
+                .refresh_clip_gains(original, Path::new(""), Some(scratch.path()))
                 .unwrap()
+                .is_none()
         );
+        let installed = state.project.as_ref().unwrap();
+        assert_eq!(installed.tracks.as_ptr(), score_tracks);
         assert_eq!(state.graph.as_ref().unwrap().track_chains.as_ptr(), tracks);
         assert_eq!(state.drain_frames, latency);
 
         let mut fresh = RenderState::new(8_000);
         fresh.root = Some(scratch.path().to_path_buf());
-        fresh.load_project(&original, PathBuf::new()).unwrap();
+        fresh.load_project(installed, PathBuf::new()).unwrap();
+        let mut original = installed.clone();
         let deadline = Instant::now() + Duration::from_secs(3);
         while !state.clip_lanes.ready_for(0, 256).unwrap() {
             assert!(Instant::now() < deadline, "edited media did not prepare");
@@ -163,10 +169,11 @@ mod tests {
         assert!(samples[0] > 0.01 && samples[1] < 0.0);
 
         original.audio_clip_mut(0).unwrap().gain_db = 0.0;
-        assert!(
-            !state
-                .refresh_clip_gains(&mut original, Path::new(""), Some(scratch.path()))
-                .unwrap()
-        );
+        let score_tracks = original.tracks.as_ptr();
+        let fallback = state
+            .refresh_clip_gains(original, Path::new(""), Some(scratch.path()))
+            .unwrap()
+            .expect("rendering requires a full reload");
+        assert_eq!(fallback.tracks.as_ptr(), score_tracks);
     }
 }

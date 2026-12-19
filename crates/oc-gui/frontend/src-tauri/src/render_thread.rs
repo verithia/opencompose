@@ -10,6 +10,7 @@
 //! The audio callback is completely lock-free: it reads from the ring buffer
 //! and outputs silence on underrun.
 
+use std::borrow::Cow;
 use std::cell::UnsafeCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1730,13 +1731,13 @@ impl RenderState {
     /// file never depends on the panel having stored the open path yet.
     fn load_project_from(
         &mut self,
-        project: &Project,
+        project: Cow<'_, Project>,
         soundfont_path: PathBuf,
         root: Option<PathBuf>,
         cursor: u64,
     ) -> Result<(), String> {
-        if self.try_restore_prepared_arrangement(project, &soundfont_path, root.as_deref(), cursor)
-        {
+        if self.can_restore_prepared_arrangement(&project, &soundfont_path, root.as_deref()) {
+            self.install_prepared_mix(project, None, cursor);
             return Ok(());
         }
         let previous_root = std::mem::replace(&mut self.root, root);
@@ -1748,13 +1749,13 @@ impl RenderState {
     }
 
     fn load_project(&mut self, project: &Project, soundfont_path: PathBuf) -> Result<(), String> {
-        self.replace_project(project, soundfont_path, None, None)
+        self.replace_project(Cow::Borrowed(project), soundfont_path, None, None)
     }
 
     /// Rebuild internal state from a new project.
     fn replace_project(
         &mut self,
-        project: &Project,
+        project: Cow<'_, Project>,
         soundfont_path: PathBuf,
         progressive_cursor: Option<u64>,
         preview_timing: Option<track_preview::PreviewTiming>,
@@ -1792,7 +1793,7 @@ impl RenderState {
             .clone_from(&self.spectrum_target);
         let chain_latency = self.chain_latency_frames.load(Ordering::Acquire);
         if let Err(error) = replacement.build_project(
-            project,
+            &project,
             soundfont_path,
             progressive_cursor,
             self,
@@ -1807,7 +1808,7 @@ impl RenderState {
             return Err(error);
         }
         reuse.restart(&mut replacement);
-        replacement.project = Some(project.clone());
+        replacement.project = Some(project.into_owned());
         // Streamed clips stay pinned to the decode they were loaded with; this
         // line is the only place a changed source file becomes visible.
         for (name, media) in &replacement.clip_media {
@@ -4304,7 +4305,12 @@ fn render_loop(
                     warm_stage = false;
                     state.clear_seek_history(&playback.first_block);
                     match LoadRoot::resolve(root, &project).and_then(|root| {
-                        state.load_track_preview(&project, soundfont_path, root, start_frame)
+                        state.load_track_preview(
+                            Cow::Owned(*project),
+                            soundfont_path,
+                            root,
+                            start_frame,
+                        )
                     }) {
                         Ok(()) => {
                             preview_refused = false;
@@ -4379,18 +4385,15 @@ fn render_loop(
                     let prepare_from = if was_playing { current_frame } else { 0 };
                     state.clear_seek_history(&playback.first_block);
                     let loaded = state
-                        .refresh_clip_gains(&mut project, &soundfont_path, root.as_deref())
-                        .and_then(|refreshed| {
-                            if refreshed {
-                                Ok(())
-                            } else {
-                                state.load_project_from(
-                                    &project,
-                                    soundfont_path,
-                                    root,
-                                    prepare_from,
-                                )
-                            }
+                        .refresh_clip_gains(*project, &soundfont_path, root.as_deref())
+                        .and_then(|remaining| match remaining {
+                            None => Ok(()),
+                            Some(project) => state.load_project_from(
+                                Cow::Owned(project),
+                                soundfont_path,
+                                root,
+                                prepare_from,
+                            ),
                         });
                     if let Err(error) = loaded {
                         log::error!("[render_thread] Project load failed: {error}");
