@@ -41,7 +41,8 @@ function replaceFixed<T>(
   const result = before.slice();
   changed.forEach((index, slot) => { result[index] = values[slot]; });
   edits.forEach(([index], slot) => { result[index] = patched[slot]; });
-  if (changed.length + edits.length < length) {
+  // A singleton still proves the exact base for its changed child.
+  if (length === 1 || changed.length + edits.length < length) {
     rememberRetainedSlots(before, result, [...changed, ...edits.map(([index]) => index)]);
   }
   return result;
@@ -54,7 +55,7 @@ export function expand<T>(before: T[], values: T[], slots: Slots, depth = 0): T[
       values.length !== changed.length || !Number.isSafeInteger(length) ||
       length < 0 || length > before.length + values.length) return;
   if (!edits.length && !changed.length && !shifted.length && length === before.length) return before;
-  if (length === before.length && changed.length + edits.length < length && !shifted.length &&
+  if (length === before.length && (length === 1 || changed.length + edits.length < length) && !shifted.length &&
       edits.every(entry => Array.isArray(entry) &&
         (entry.length === 2 || (entry.length === 3 && entry[0] === entry[2])))) {
     return replaceFixed(before, edits, depth, changed, values);

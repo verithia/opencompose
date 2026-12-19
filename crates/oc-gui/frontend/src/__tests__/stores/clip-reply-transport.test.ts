@@ -2,7 +2,7 @@ import { gzipSync, strToU8 } from "fflate";
 import { expect, it, vi } from "vitest";
 import { associateEditAuthored, expandClipReply, type PlainEditReply } from "../../stores/clipReply";
 import { unpackEditReply, type PackedEditReply } from "../../stores/clipReplyTransport";
-import { applyChange, expand, type Slots } from "../../stores/editSubtree";
+import { applyChange, expand, type Change, type Slots } from "../../stores/editSubtree";
 import { store } from "../../stores/project";
 import { changedSlots } from "../../utils/retainedSlots";
 import { invokeMock, makeSnapshot } from "../setup";
@@ -301,6 +301,18 @@ it("copies a fixed-layout array once after checking all replacement slots", () =
   } finally {
     slice.mockRestore();
   }
+});
+
+it("records the sole changed index of a singleton fixed replacement", () => {
+  const before = [{ name: "Owner", value: 1 }];
+  const edited: Change = { Fields: { remove: [], put: [["value", { Set: 2 }]] } };
+  const expanded = expand(before, [], { length: 1, changed: [], edits: [[0, edited]] })!;
+  const nested = applyChange(before, { Items: { len: 1, put: [[0, edited]] } }) as typeof before;
+  expect(expanded).toEqual([{ name: "Owner", value: 2 }]);
+  expect(nested).toEqual(expanded);
+  expect(changedSlots(before, expanded)).toEqual([0]);
+  expect(changedSlots(before, nested)).toEqual([0]);
+  expect(changedSlots([...before], expanded)).toBeUndefined();
 });
 
 it("records nested item replacements against their exact array base", () => {

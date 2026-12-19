@@ -1,9 +1,70 @@
 import { fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
-import { expect, it } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { AuthoredMixerInserts } from "../../components/AuthoredMixerInserts";
 import { store } from "../../stores/project";
+import { applyChange, type Change } from "../../stores/editSubtree";
+import * as mixer from "../../utils/authoredMixer";
 import { outputPortRequests } from "../../stores/clipOutputPorts";
 import { invokeMock, makeSnapshot } from "../setup";
+
+it("retains topology across consecutive exact event edits and rebuilds for changed mixer inputs", async () => {
+  const note = (id: number) => ({ id, kind: { Notes: {
+    pitches: [{ note: "C", accidental: "Natural", octave: 4 }], performance: {},
+  } } });
+  const clip = (id: number, name: string) => ({ id, name, content: { Instrument: { instruments: [
+    { id: id + 10, name: "Voice", preset: "Keys", events: [note(id + 20), note(id + 30)] },
+  ] } } });
+  const shared = clip(10, "Shared"), inline = clip(11, "Inline");
+  const start = { bar: 1, beat: 1, subdivision: 0 };
+  const pass = { start, end: { ...start, bar: 2 } };
+  const project = {
+    revision: 1, buses: [], clips: [shared], presets: [],
+    tracks: [{ id: 1, name: "Sound", placements: [
+      { id: 30, pass, content: { Inline: inline } },
+      { id: 31, pass, content: { Shared: { id: 10, name: "Shared" } } },
+    ] }, { id: 2, name: "Other Track", placements: [] }],
+  };
+  const snapshot = { ...makeSnapshot(), document_start: 4, content_epoch: 1, revision: 1,
+    authored: { project, playback_gap: null } };
+  invokeMock.mockImplementation(async command => {
+    if (command === "get_project") return snapshot;
+    if (command === "get_undo_state") return { can_undo: true, can_redo: false };
+    throw new Error("Unexpected command " + command);
+  });
+  await store.initProject();
+  const topology = vi.spyOn(mixer, "authoredMixerTopology");
+  onTestFinished(() => topology.mockRestore());
+  render(() => <AuthoredMixerInserts />);
+  expect(topology).toHaveBeenCalledTimes(1);
+  const field = (key: string, change: Change): Change => ({ Fields: { remove: [], put: [[key, change]] } });
+  const atFirst = (change: Change, len = 2): Change => ({ Items: { len, put: [[0, change]] } });
+  const part = (change: Change) => field("content", field("Instrument", field("instruments", atFirst(change, 1))));
+  const sharedEdit = (change: Change) => field("clips", atFirst(part(change), 1));
+  const inlineEdit = (change: Change) => field("tracks", atFirst(field("placements",
+    atFirst(field("content", field("Inline", part(change)))))));
+  const gain = field("main_mix", { Set: { gain: { Db: -6 } } });
+  let current = project;
+  let revision = 1;
+  const publish = (next: typeof project) => {
+    current = { ...next, revision: ++revision };
+    expect(store.applyPreviewSnapshot({ ...snapshot, revision, content_epoch: revision,
+      authored: { ...snapshot.authored, project: current } })).toBe(true);
+  };
+  const patch = (change: Change) => publish(applyChange(current, change) as typeof project);
+  patch(sharedEdit(field("events", atFirst({ Set: note(301) }))));
+  patch(sharedEdit(field("events", atFirst({ Set: note(302) }))));
+  patch(inlineEdit(field("events", atFirst({ Set: note(303) }))));
+  expect(topology).toHaveBeenCalledTimes(1);
+
+  patch(sharedEdit(gain));
+  expect(topology).toHaveBeenCalledTimes(2);
+  patch(sharedEdit(field("main_mix", field("routes", { Set: { Explicit: [] } }))));
+  expect(topology).toHaveBeenCalledTimes(3);
+  patch(field("tracks", atFirst(field("muted", { Set: true }))));
+  expect(topology).toHaveBeenCalledTimes(4);
+  publish({ ...current, clips: [...current.clips] });
+  expect(topology).toHaveBeenCalledTimes(5);
+});
 
 it.each([
   { channel: "master", owner: { kind: "master", effect_id: 10 } },

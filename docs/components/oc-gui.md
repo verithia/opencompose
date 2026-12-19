@@ -308,6 +308,11 @@ index.
 
 ## Clip routes
 
+The authored mixer reuses its topology for exact event-only edits to
+shared or inline clips. The editor checks the retained slots and unchanged
+siblings from the project down to the event arrays. Native output facts
+still expire with their document stamp.
+
 The clip route picker binds its choices to the document base, placement,
 instrument output, edit scope and send being replaced. Native validation
 resolves the existing buses and Master against the same audio, sidechain and

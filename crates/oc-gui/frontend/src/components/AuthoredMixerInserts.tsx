@@ -6,7 +6,7 @@ import { terminalEditing } from "../stores/externalProjectChanges";
 import { i18n } from "../stores/i18n";
 import { store } from "../stores/project";
 import { CLIP_CONTROLS } from "../data/clipControls.gen";
-import { authoredMixerTopology, bindAuthoredMixerPorts, type AuthoredMixerEdge, type AuthoredMixerNode, type UnplacedSidechain } from "../utils/authoredMixer";
+import { authoredMixerTopology, bindAuthoredMixerPorts, sameMixerInputs, type AuthoredMixerEdge, type AuthoredMixerNode, type UnplacedSidechain } from "../utils/authoredMixer";
 import { level } from "../utils/clipInfo";
 import { clipLevelDb, type Level } from "../utils/clipMusic";
 import { BusGraph, type GraphModel } from "./BusGraph";
@@ -66,16 +66,25 @@ function Fader(props: {
   </div>;
 }
 
+type MixerProject = Parameters<typeof authoredMixerTopology>[0];
+
+function buildAuthoredGraph(project: MixerProject) {
+  const requests = outputPortRequests();
+  const topology = authoredMixerTopology(project, requests.add);
+  return { topology, requests: requests.list() };
+}
+
 export function AuthoredMixerInserts() {
   const [mixer, setMixer] = createStore<{ nodes: AuthoredMixerNode[]; edges: AuthoredMixerEdge[]; unplaced: UnplacedSidechain[] }>({
     nodes: [], edges: [], unplaced: [] });
   const [graph, setGraph] = createStore<GraphModel>({ nodes: [], edges: [] });
-  const authoredGraph = createMemo(() => {
+  let observed: MixerProject | undefined;
+  const authoredGraph = createMemo<ReturnType<typeof buildAuthoredGraph> | undefined>(previous => {
     const project = store.authored()?.project;
+    const before = observed;
+    observed = project;
     if (!project) return;
-    const requests = outputPortRequests();
-    const topology = authoredMixerTopology(project, requests.add);
-    return { topology, requests: requests.list() };
+    return previous && before && sameMixerInputs(before, project) ? previous : buildAuthoredGraph(project);
   });
   const portFacts = useOutputPorts(() => authoredGraph()?.requests ?? []);
   createEffect(() => {

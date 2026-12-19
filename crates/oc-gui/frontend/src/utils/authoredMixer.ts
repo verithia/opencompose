@@ -2,6 +2,7 @@ import type { AuthoredInsert } from "../stores/clipHostedAutomationApi";
 import type { MixerInputSource, MixerNode } from "../stores/projectApi";
 import type { ProjectSnapshot } from "../types/project";
 import { port } from "./clipInfo";
+import { changedSlots } from "./retainedSlots";
 import { effectChainLookup, effectPortNeedsProof, effectiveOutputRoutes, indexEffectPorts, indexOutputPorts, isAutomationHostedInsert, isNamedPort, portKey, resolvedPortKey, selectedOutputs,
   type ClipEffect, type Level, type Mix, type NamedPort, type Output, type Port, type PortNumber, type Preset, type Score, type Send } from "./clipMusic";
 
@@ -15,6 +16,47 @@ type MixerProject = Omit<Project, "tracks" | "buses"> & {
   buses: { id: number; name: string; muted?: boolean; mix?: Mix; effects?: ClipEffect[] }[];
   master?: { gain?: Level; effects?: ClipEffect[] } | null;
 };
+
+function sameSiblings(before: object, after: object, ...children: string[]) {
+  const keys = Object.keys(before);
+  return keys.length === Object.keys(after).length && keys.every(key =>
+    Object.hasOwn(after, key) && (children.includes(key) || Object.is(Reflect.get(before, key), Reflect.get(after, key))));
+}
+
+function sameSlots<T>(before: T[] | undefined, after: T[] | undefined, same: (a: T, b: T) => boolean) {
+  if (before === after) return true;
+  if (!before || !after) return false;
+  return changedSlots(before, after)?.every(i => same(before[i], after[i])) === true;
+}
+
+function sameDefinitionOutsideEvents(before: Definition, after: Definition) {
+  if (before === after) return true;
+  const a = before.content, b = after.content;
+  return "Instrument" in a && "Instrument" in b && sameSiblings(before, after, "content") &&
+    sameSiblings(a, b, "Instrument") && sameSiblings(a.Instrument, b.Instrument, "instruments") &&
+    sameSlots(a.Instrument.instruments, b.Instrument.instruments, (left, right) =>
+      sameSiblings(left, right, "events") && Array.isArray(left.events) && Array.isArray(right.events) &&
+      changedSlots(left.events, right.events) !== undefined);
+}
+
+function samePlacementOutsideEvents(before: Placement, after: Placement) {
+  if (before === after) return true;
+  const a = before.content, b = after.content;
+  return !!a && !!b && "Inline" in a && "Inline" in b && sameSiblings(before, after, "content") &&
+    sameSiblings(a, b, "Inline") && sameDefinitionOutsideEvents(a.Inline, b.Inline);
+}
+
+/** An exact-base delta can replace events without touching the mixer inputs.
+ * Every other sibling must keep its identity, including fields added later. */
+export function sameMixerInputs(before: Project, after: Project) {
+  if (before === after) return true;
+  const a = before as MixerProject, b = after as MixerProject;
+  // The authored revision is publication metadata.
+  return sameSiblings(a, b, "revision", "clips", "tracks") &&
+    sameSlots(a.clips, b.clips, sameDefinitionOutsideEvents) &&
+    sameSlots(a.tracks, b.tracks, (left, right) => left === right ||
+      (sameSiblings(left, right, "placements") && sameSlots(left.placements, right.placements, samePlacementOutsideEvents)));
+}
 
 type InsertOwner = Extract<MixerNode, { kind: "master" | "bus" }>;
 export type MixerEffect = { id: number; label?: string; device: ClipEffect["device"]; automation?: AuthoredInsert };
