@@ -48,7 +48,7 @@ export function openContextMenu(options: ContextMenuOptions) {
   };
 }
 
-/** Bind a row's menu to its enabled buttons and retire it with the captured edit target. */
+/** Bind a menu to a native disclosure or an enabled button, and retire it with the captured edit target. */
 export function useContextMenuTrigger(capture: () => {
   ariaLabel: string;
   available: () => boolean;
@@ -69,8 +69,9 @@ export function useContextMenuTrigger(capture: () => {
       event.stopPropagation();
       return;
     }
-    const opener = button ?? Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:enabled"))
-      .find(candidate => !candidate.closest('[aria-disabled="true"]'));
+    const opener = event.currentTarget.localName === "summary" ? event.currentTarget
+      : button ?? Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:enabled"))
+        .find(candidate => !candidate.closest('[aria-disabled="true"]'));
     if (!opener || !event.currentTarget.contains(opener)) return;
     event.preventDefault();
     event.stopPropagation();

@@ -3,6 +3,7 @@ import { Portal } from "solid-js/web";
 import { staleOutputMapping } from "../stores/clipOutputPorts";
 import { terminalEditing } from "../stores/externalProjectChanges";
 import { i18n } from "../stores/i18n";
+import { isSecondaryClick } from "../stores/gesture";
 import { resolveBinding } from "../stores/keymap";
 import { store } from "../stores/project";
 import { hasNoteDraft, useDocumentDraft, type DraftReader } from "../stores/documentAdmission";
@@ -36,8 +37,20 @@ function sendText(send: Send) {
 type RouteProject = { buses: { id: number; name: string; mix?: Mix }[] };
 type BusChoice = { name: string; bus?: string; context: string; to: BusTarget | { kind: "inspect_detector"; receiver: DetectorReceiver } };
 
+export type ClipOutputActions = { output: Output; addSend: (opener: HTMLElement) => void; resetGain: () => void };
+
+export function clipOutputMenuItems(output: Output, label: string, actions: Pick<ClipOutputActions, "addSend" | "resetGain">,
+  opener: HTMLElement): ContextMenuItem[] {
+  const db = CLIP_CONTROLS.outputGainDb.default;
+  return [
+    { label: t("plugin.panel.reset"), hint: level({ Db: db }), disabled: clipLevelDb(output.mix.gain) === db, onSelect: actions.resetGain },
+    { label: t("mixer.addSendTarget", { name: label }), onSelect: () => actions.addSend(opener) },
+  ];
+}
+
 type Props = { target: ClipEditTarget; clipName: string; part: Part; output: Output; preset?: Preset; hostPlacement?: number; uses: number;
-  fxScope: ClipScope; setFxScope: (scope: ClipScope) => void; fx: { chain: ClipEffect[]; namedGroups: boolean; unverified: boolean }; refreshPorts?: () => void; invalidatePorts?: () => void };
+  fxScope: ClipScope; setFxScope: (scope: ClipScope) => void; fx: { chain: ClipEffect[]; namedGroups: boolean; unverified: boolean }; refreshPorts?: () => void; invalidatePorts?: () => void;
+  registerOutputActions?: (actions: ClipOutputActions) => () => void };
 
 type Intent = ReturnType<typeof store.clockTarget> & { path: ReturnType<typeof store.filePath>; index?: number; target: ClipEditTarget };
 const pending = store.clipMenuPending;
@@ -180,29 +193,36 @@ export function ClipRoutes(props: Props) {
     };
   }
   const levelBlocked = (owner?: DraftReader) => blocked(owner) || dialogOpen();
+  function resetGain(target = captureIntent()) {
+    if (!levelBlocked()) void change({ kind: "gain", db: CLIP_CONTROLS.outputGainDb.default }, target);
+  }
+  if (props.registerOutputActions) onCleanup(props.registerOutputActions({
+    output, addSend: opener => open(opener), resetGain: () => resetGain(),
+  }));
+
   function routeMenu(route?: { send: Send; index: () => number }) {
     return useContextMenuTrigger(() => {
       if (levelBlocked()) return;
       const target = captureIntent();
       const available = () => !levelBlocked() && currentIntent(target);
-      const index = route?.index();
-      const gain = route ? route.send.level : output.mix.gain;
-      const db = (route ? CLIP_CONTROLS.sendLevelDb : CLIP_CONTROLS.outputGainDb).default;
+      if (!route) return { ariaLabel: label(), available, items: (opener: HTMLElement) =>
+        clipOutputMenuItems(output, label(), { addSend: opener => open(opener, undefined, target),
+          resetGain: () => resetGain(target) }, opener) };
+      const index = route.index();
+      const gain = route.send.level;
+      const db = CLIP_CONTROLS.sendLevelDb.default;
       const reset = {
         label: t("plugin.panel.reset"),
         hint: level({ Db: db }),
         disabled: clipLevelDb(gain) === db,
         onSelect: () => {
           if (!available()) return;
-          void change(index === undefined ? { kind: "gain", db } : { kind: "level", index, db }, target);
+          void change({ kind: "level", index, db }, target);
         },
       };
       return {
-        ariaLabel: route ? sendName(route.send) : label(), available,
-        items: (opener: HTMLElement): ContextMenuItem[] => !route || index === undefined ? [
-          reset,
-          { label: t("mixer.addSendTarget", { name: label() }), onSelect: () => open(opener, undefined, target) },
-        ] : [
+        ariaLabel: sendName(route.send), available,
+        items: (opener: HTMLElement): ContextMenuItem[] => [
           {
             label: t("clipEditor.replaceSend", { name: sendName(route.send) }),
             disabled: route.send.scope?.kind === "placement",
@@ -237,18 +257,22 @@ export function ClipRoutes(props: Props) {
     <For each={current} fallback={<div>{t("clipEditor.disconnected")}</div>}>{(send, at) => {
       const name = () => sendName(send);
       const remove = () => t("mixer.removeSend", { target: name() });
+      const fixed = send.scope?.kind === "placement";
       return <div class="cr-send" {...routeMenu({ send, index: at })}>
-        <button type="button" data-route={at()} aria-label={t("routing.targetLabel") + " · " + name()}
-          title={sendText(send)} aria-description={sendText(send)} aria-keyshortcuts="Shift+F10 ContextMenu"
-          disabled={blocked() || send.scope?.kind === "placement"}
-          onClick={e => open(e.currentTarget, at())}>
-          <span>{name()}</span><span class="cr-send-details"> · {sendDetails(send)}</span>
-        </button>
+        <div class="cr-route-target" title={sendText(send)} data-fixed={fixed || undefined}>
+          <button type="button" data-route={at()} aria-label={t("routing.targetLabel") + " · " + name()}
+            aria-description={sendText(send)} aria-keyshortcuts={fixed ? undefined : "Shift+F10 ContextMenu"}
+            disabled={blocked() || fixed} onClick={event => {
+              if (!isSecondaryClick(event)) open(event.currentTarget, at());
+            }}>
+            <span>{name()}</span><span class="cr-send-details"> · {sendDetails(send)}</span>
+          </button>
+        </div>
         <ClipLevel label={t("mixer.sendLevel", { target: name() })} level={send.level} focus={String(at())}
           scope={props.target.scope} draftBlocked={levelBlocked}
           captureCommit={owner => captureLevel(db => ({ kind: "level", index: at(), db }), owner)} />
         <button type="button" class="cr-remove" aria-label={remove()} title={remove()} disabled={blocked()}
-          onClick={() => void change({ kind: "remove", index: at() })}>
+          onClick={event => { if (!isSecondaryClick(event)) void change({ kind: "remove", index: at() }); }}>
           <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor"
             stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
             <path d="M2.5 4.5h11M6 4.5V2.8h4v1.7M4 4.5l.7 8.7h6.6l.7-8.7M7 7v4M9 7v4" />

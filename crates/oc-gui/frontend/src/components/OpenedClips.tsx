@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSelector, createSignal, For, on, onCleanup, onMount, Show, untrack } from "solid-js";
 import { i18n } from "../stores/i18n";
+import { isSecondaryClick } from "../stores/gesture";
 import { store } from "../stores/project";
 import { terminalEditing } from "../stores/externalProjectChanges";
 import { dragResource, endResourceDrag, resourcesBlocked } from "../stores/clipResources";
@@ -167,15 +168,14 @@ export function OpenedClips(props: { clock: ProjectClock; reveal: (id: number) =
           const draggable = () => opened().get(id) === null && !!definition() && !resourcesBlocked();
           const suffix = createMemo(() => name().match(/\d+$/)?.[0] ?? "");
           const closeLabel = () => t("clipEditor.closeClip", { name: name() });
-          const menu = clipMenu(id, name);
-          return <div class="ce-open-row" classList={{ "is-active": selected(id) }}
+          return <div class="ce-open-row" classList={{ "is-active": selected(id) }} {...clipMenu(id, name)}
             style={{ "--ce-open-index": indices().get(id) ?? 0,
               "--ce-ink": clipInk(use() ?? store.preferredClipUse(id), definition()?.color) }}>
             <button type="button" data-clip-id={id} aria-pressed={selected(id)} aria-label={name()}
-              aria-haspopup="menu" aria-keyshortcuts="Shift+F10 ContextMenu" {...menu}
+              aria-haspopup="menu" aria-keyshortcuts="Shift+F10 ContextMenu"
               draggable={draggable()}
               disabled={!selected(id) && !canSwitch()} tabIndex={tabStop() === id ? 0 : -1}
-              onFocus={() => setFocusedId(id)} onClick={() => activate(id)}
+              onFocus={() => setFocusedId(id)} onClick={event => { if (!isSecondaryClick(event)) activate(id); }}
               onDragStart={event => {
                 const clip = definition();
                 if (!draggable() || !clip) { event.preventDefault(); return; }
@@ -192,9 +192,9 @@ export function OpenedClips(props: { clock: ProjectClock; reveal: (id: number) =
               <Show when={suffix()}><span class="ce-clip-suffix">{suffix()}</span></Show>
             </button>
             <button class="ce-close-clip" type="button" aria-label={closeLabel()} title={closeLabel()}
-              aria-haspopup="menu" aria-keyshortcuts="Shift+F10 ContextMenu" {...menu}
+              aria-haspopup="menu" aria-keyshortcuts="Shift+F10 ContextMenu"
               disabled={selected(id) && store.clipEditBlocked()} tabIndex={selected(id) ? 0 : -1}
-              onFocus={() => setFocusedId(id)} onClick={() => close(id)}>
+              onFocus={() => setFocusedId(id)} onClick={event => { if (!isSecondaryClick(event)) close(id); }}>
               <svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
                 <path d="M3 3l6 6m0-6L3 9" />
               </svg>

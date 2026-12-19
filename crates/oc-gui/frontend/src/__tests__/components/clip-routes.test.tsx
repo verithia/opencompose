@@ -1,6 +1,6 @@
 import { effectChainLookup, indexEffectPorts, type Preset } from "../../utils/clipMusic";
 import { CLIP_CONTROLS } from "../../data/clipControls.gen";
-import { afterEach, beforeEach, expect, it, onTestFinished } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { ClipEditor } from "../../components/ClipEditor";
 import { closeContextMenu, ContextMenuLayer } from "../../components/ContextMenu";
@@ -965,8 +965,8 @@ it("lets a placement-specific send be removed while keeping its destination prot
   ] } });
   store.applyPreviewSnapshot(snapshot);
   const send = button(/^Connection target · Pump .* Verse/);
-  const row = send.closest(".cr-send")!;
-  fireEvent.contextMenu(row);
+  const label = send.closest(".cr-route-target")!;
+  fireEvent.contextMenu(label);
   expect(screen.getByRole("menuitem", { name: /^Replace · Pump/ })).toHaveAttribute("aria-disabled", "true");
   fireEvent.click(screen.getByRole("menuitem", { name: /^Remove send to Pump/ }));
   await waitFor(() => expect(requests()).toHaveLength(1));
@@ -1025,6 +1025,106 @@ it("retires a route menu and picker when the content epoch advances at the same 
   fireEvent.click(screen.getByRole("menuitem", { name: /^Remove send to Master/ }));
   await waitFor(() => expect(requests()).toHaveLength(1));
   expect(requests()[0]).toMatchObject({ base: { revision: 10, content_epoch: 13 }, action: { kind: "remove", index: 0 } });
+});
+
+it("does not select a Mac Ctrl-clicked inactive port until its menu action runs", async () => {
+  const platform = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Macintosh");
+  onTestFinished(() => platform.mockRestore());
+  render(() => <ContextMenuLayer />);
+  const main = button(/^Main/);
+  const aux = button(/^out2/);
+  expect(aux).toHaveAttribute("aria-haspopup", "menu");
+  const label = aux.querySelector("span")!;
+  fireEvent.click(label, { button: 0, ctrlKey: true });
+  expect(main).toHaveAttribute("aria-pressed", "true");
+  expect(aux).toHaveAttribute("aria-pressed", "false");
+  fireEvent.contextMenu(label, { button: 0, ctrlKey: true });
+  await screen.findByRole("menu", { name: /out2/ });
+  expect(main).toHaveAttribute("aria-pressed", "true");
+  expect(aux).toHaveAttribute("aria-pressed", "false");
+  expect(requests()).toEqual([]);
+  fireEvent.click(screen.getByRole("menuitem", { name: /^Add send target/ }));
+  expect(aux).toHaveAttribute("aria-pressed", "true");
+  await option(/^Bus · Room/);
+  expect(optionsRequest()).toMatchObject({ instrument_id: 21, output_id: 33 });
+  key("Escape");
+  expect(aux).toHaveFocus();
+  expect(requests()).toEqual([]);
+
+  fireEvent.contextMenu(main);
+  const stale = screen.getByRole("menuitem", { name: /^Add send target/ });
+  fireEvent.click(button(/^out3/));
+  expect(screen.queryByRole("menu")).toBeNull();
+  fireEvent.click(stale);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(requests()).toEqual([]);
+});
+
+it.each(["ContextMenu", "Enter"])("anchors the single output menu to the focused row with %s", async shortcut => {
+  render(() => <ContextMenuLayer />);
+  const snapshot = fixture(11);
+  snapshot.authored.project.clips[0].content.Instrument.outputs = [];
+  store.applyPreviewSnapshot(snapshot);
+  const main = button(/^Main/);
+  main.getBoundingClientRect = () => new DOMRect(90, 120, 64, 28);
+  main.focus();
+  fireEvent.keyDown(main, { key: shortcut });
+  // The browser dispatches a zero-coordinate click on keyboard activation.
+  if (shortcut === "Enter") fireEvent.click(main, { detail: 0 });
+  const menu = screen.getByRole("menu", { name: /out1/ });
+  await waitFor(() => expect(menu).toHaveFocus());
+  expect(menu).toHaveStyle({ left: "90px", top: "148px" });
+  fireEvent.click(screen.getByRole("menuitem", { name: /^Add send target/ }));
+  await option(/^Bus · Room/);
+  expect(optionsRequest()).toMatchObject({ instrument_id: 21 });
+  expect(optionsRequest().output_id).toBeUndefined();
+  key("Escape");
+  expect(main).toHaveFocus();
+});
+
+it("resets the exact output from the row menu without opening the destination picker", async () => {
+  render(() => <ContextMenuLayer />);
+  const snapshot = fixture(11);
+  Object.assign(snapshot.authored.project.clips[0].content.Instrument.outputs[1].mix, { gain: { Db: -4.25 } });
+  store.applyPreviewSnapshot(snapshot);
+  fireEvent.keyDown(button(/^out3/), { key: "F10", shiftKey: true });
+  fireEvent.click(screen.getByRole("menuitem", { name: /Reset to default/ }));
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0]).toMatchObject({ instrument_id: 21, output_id: 34, action: { kind: "gain", db: 0 } });
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("leaves a send intact when Mac Ctrl-click delivers a click before its context menu", () => {
+  const platform = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Macintosh");
+  onTestFinished(() => platform.mockRestore());
+  render(() => <ContextMenuLayer />);
+  const destination = button(/^Connection target · Master/);
+  const remove = button(/^Remove send to Master/);
+  for (const control of [destination, remove]) fireEvent.click(control, { button: 0, ctrlKey: true });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(requests()).toEqual([]);
+  fireEvent.contextMenu(destination, { button: 0, ctrlKey: true });
+  expect(screen.getByRole("menuitem", { name: /^Replace · Master/ })).toBeEnabled();
+});
+
+it("offers the existing append operations on the FX summary and retires them when the preset scope changes", async () => {
+  const platform = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Macintosh");
+  onTestFinished(() => platform.mockRestore());
+  render(() => <ContextMenuLayer />);
+  const summary = screen.getByLabelText(i18n.t("plugin.addEffect"));
+  fireEvent.click(summary, { button: 0, ctrlKey: true });
+  expect(summary.closest("details")).not.toHaveAttribute("open");
+  fireEvent.contextMenu(summary.querySelector("span")!, { button: 0, ctrlKey: true });
+  expect(summary.closest("details")).not.toHaveAttribute("open");
+  expect(screen.getByRole("menu", { name: i18n.t("plugin.addEffect") })).toBeVisible();
+  expect(requests()).toEqual([]);
+  fireEvent.click(summary);
+  fireEvent.change(screen.getByLabelText("Instrument Preset scope"), { target: { value: "occurrence" } });
+  expect(screen.queryByRole("menu")).toBeNull();
+  fireEvent.keyDown(summary, { key: "F10", shiftKey: true });
+  fireEvent.click(screen.getByRole("menuitem", { name: /^Add Compression/ }));
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0]).toMatchObject({ scope: "occurrence", action: { kind: "append_effect", preset_id: 11, device: "compression" } });
 });
 
 it("retires the output menu on an output switch", async () => {

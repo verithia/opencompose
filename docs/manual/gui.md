@@ -40,6 +40,11 @@ clip in the editor, show one of its placements in the timeline, or place a
 reusable clip or local sample at the playhead. From a provider row, choose
 **Search this provider** or **Open source settings** when setup is required.
 
+Use **Preview clip** to hear an audible placement or **Preview** to hear a
+local sample. Open the menu again to pause, resume, or stop that preview.
+Leaving **Samples** stops its local preview. A local file's menu also offers
+**Copy path**.
+
 Click a project clip once to highlight it in Resources. Double-click it or
 focus it and press **Enter** to open the shared clip in the editor, even before
 it has a placement. A sample defined directly on the timeline opens at its
@@ -902,8 +907,9 @@ mix level separately. Its **0 dB** position is at the center of the dial.
 Click the **Audio output** header to collapse or expand the panel. The panel
 keeps its selected output.
 
-Right-click a built-in effect row or focus one of its controls and press
-**Shift+F10** to toggle bypass or reset an editable Gain factor.
+Right-click **+ FX** or the effect chain summary, or focus it and press
+**Shift+F10**, to add a built-in effect. Use the same menu shortcut on an effect
+row or its controls to toggle bypass or reset an editable Gain factor.
 
 - Choose **Add Gain** or **Add Compression** to append a device. Gain
   starts at 1 (unity) and Compression starts bypassed.
@@ -937,10 +943,10 @@ select other notes and inspect instruments.
   beside **Routes** or press **Shift+B** in the editor to add another path.
   Parallel sends can raise the level. Removing the last send with **×**
   disconnects the output.
-- Right-click the output level or a send row, or focus one of its controls and
-  press **Shift+F10**. Use the menu to reset the level to **0 dB**. The output
-  menu also adds sends. The send menu can replace an eligible destination or
-  remove the send.
+- Right-click an output name, the output level or a send row. You can also focus
+  the name or one of the row's controls and press **Shift+F10**. Use the menu to
+  reset that level to **0 dB**. The output menu also adds sends. The send menu
+  can replace an eligible destination or remove the send.
 - Type a bus name and use the arrow keys and **Enter** to connect. **Escape**
   closes the picker. If the project uses control links, edit connections to
   existing buses in the project source so the full graph can be checked.

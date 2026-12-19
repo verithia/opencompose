@@ -20,6 +20,7 @@ const rows = {
   "resources.place": ["Place clip", "放置片段", "放置片段", "クリップを配置", "Colocar clip"],
   "resources.placeAtPlayhead": ["Place at playhead", "放置在播放头位置", "放置在播放頭位置", "再生ヘッド位置に配置", "Colocar en el cabezal de reproducción"],
   "resources.showInTimeline": ["Show in timeline", "在时间轴中显示", "在時間軸中顯示", "タイムラインに表示", "Mostrar en la línea de tiempo"],
+  "resources.stopPreview": ["Stop preview", "停止试听", "停止試聽", "プレビューを停止", "Detener la vista previa"],
   "resources.searchProvider": ["Search this provider", "搜索此来源", "搜尋此來源", "この提供元を検索", "Buscar en este proveedor"],
   "resources.configureProvider": ["Open source settings", "打开来源设置", "開啟來源設定", "提供元の設定を開く", "Abrir ajustes de fuentes"],
   "resources.creating": ["Placing…", "正在放置…", "正在放置…", "配置中…", "Colocando…"],

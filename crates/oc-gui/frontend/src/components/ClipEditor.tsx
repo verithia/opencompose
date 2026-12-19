@@ -2,6 +2,7 @@ import { ClipAutomationEditor } from "./ClipAutomationEditor";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show } from "solid-js";
 import { pluginFormatLabel } from "../devices/labels";
 import { i18n } from "../stores/i18n";
+import { isSecondaryClick } from "../stores/gesture";
 import { clipEditTarget, type ClipScope } from "../stores/projectApi";
 import { store } from "../stores/project";
 import { terminalEditing } from "../stores/externalProjectChanges";
@@ -12,13 +13,14 @@ import { projectClock } from "../utils/projectClock";
 import { createInstrumentPicker } from "./InstrumentPicker";
 import { ClipHostedControls } from "./ClipHostedControls";
 import { outputPortRequests, useOutputPorts } from "../stores/clipOutputPorts";
-import { ClipRoutes } from "./ClipRoutes";
+import { ClipRoutes, clipOutputMenuItems, type ClipOutputActions } from "./ClipRoutes";
 import { ClipSampleSettings } from "./ClipSampleSettings";
 import { ClipRoll } from "./ClipRoll";
 import { OpenedClips } from "./OpenedClips";
 import { showClipSource } from "./ClipTimeline";
 import { useTooltip } from "./Tooltip";
 import { useContextMenuTrigger } from "./ContextMenu";
+import { dialogOpen } from "./modalEscape";
 import "./ClipEditor.css";
 
 const t = i18n.t;
@@ -238,6 +240,34 @@ export function ClipEditor() {
       };
     });
   }
+  let outputActions: ClipOutputActions | undefined;
+  function registerOutputActions(actions: ClipOutputActions) {
+    outputActions = actions;
+    return () => { if (outputActions === actions) outputActions = undefined; };
+  }
+  function outputMenu(candidate: () => Output) {
+    return useContextMenuTrigger(() => {
+      const part = selected()?.part;
+      if (!part || picker.blocked() || store.documentDecisionActive() || dialogOpen()) return;
+      const out = candidate();
+      const activeOutput = output();
+      const target = editTarget();
+      const authority = store.captureDocumentAuthority();
+      const available = () => authority() && editTarget() === target && selected()?.part === part &&
+        candidate() === out && output() === activeOutput && !picker.blocked() && !store.documentDecisionActive() && !dialogOpen();
+      const label = [clipName(), part.name, port(out.selector)].join(" / ");
+      function run(action: (commands: ClipOutputActions) => void) {
+        if (!available()) return;
+        if (out !== output()) selectPart(part, out);
+        const commands = outputActions;
+        if (commands?.output === out) action(commands);
+      }
+      return { ariaLabel: label, available, items: opener => clipOutputMenuItems(out, label, {
+        addSend: () => run(commands => commands.addSend(opener)),
+        resetGain: () => run(commands => commands.resetGain()),
+      }, opener) };
+    });
+  }
   const useLabel = (use: NonNullable<ReturnType<typeof current>>) =>
     [use.item.label === use.item.clipName ? "" : use.item.label, use.row.name,
       positionLabel(clock(), use.item.start)].filter(Boolean).join(" · ");
@@ -370,7 +400,7 @@ export function ClipEditor() {
               const source = () => sourceName(voice().preset);
               return <button type="button" aria-pressed={active()} tabIndex={active() ? 0 : -1}
                 aria-haspopup="menu" aria-keyshortcuts="Shift+F10 ContextMenu" {...instrumentMenu(voice)}
-                onClick={() => { if (!active()) selectPart(voice().part); }}
+                onClick={event => { if (!active() && !isSecondaryClick(event)) selectPart(voice().part); }}
                 {...useTooltip(() => {
                   const lookup = active() ? effectChain() : effectChainLookup(indexEffectPorts(voice().preset), portFacts.number());
                   const preset = voice().part.preset;
@@ -404,16 +434,24 @@ export function ClipEditor() {
             </button>
           </header>
           <Show when={(selected()?.ports.length ?? 0) > 1} fallback={
-            <Show when={output()}>{out => <div class="ce-single" title={portName(out())}>
-              <span>{portName(out())}</span><span> · {level(out().mix.gain)}</span>
-            </div>}</Show>
+            <Show when={output()}>{out => {
+              const menu = outputMenu(out);
+              return <button type="button" class="ce-single ce-single-menu" title={portName(out())}
+                aria-haspopup="menu" aria-keyshortcuts="Shift+F10 ContextMenu"
+                {...menu} onClick={event => { if (!isSecondaryClick(event)) menu.onContextMenu(event); }}>
+                <span>{portName(out())}</span><span> · {level(out().mix.gain)}</span>
+              </button>;
+            }}</Show>
           }>
             <div class="ce-list" onKeyDown={navigate}>
               <For each={selected()?.ports.map(out => portKey(out.selector))}>{(key, index) => {
                 const out = () => selected()!.ports[index()];
                 const active = () => portKey(output()!.selector) === key;
                 return <button type="button" aria-pressed={active()} tabIndex={active() ? 0 : -1}
-                  {...useTooltip(() => portName(out()))} onClick={() => selectPart(selected()!.part, out())}>
+                  aria-haspopup="menu" aria-keyshortcuts="Shift+F10 ContextMenu" {...outputMenu(out)}
+                  {...useTooltip(() => portName(out()))} onClick={event => {
+                    if (!isSecondaryClick(event)) selectPart(selected()!.part, out());
+                  }}>
                   <span>{portName(out())}</span><span>{level(out().mix.gain)}</span>
                 </button>;
               }}</For>
@@ -421,6 +459,7 @@ export function ClipEditor() {
           </Show>
           <Show when={routeTarget()} keyed>{target =>
             <ClipRoutes {...target} target={editTarget()!} hostPlacement={placementContext()?.id} uses={uses().length}
+              registerOutputActions={registerOutputActions}
               fxScope={fxScope()} setFxScope={setFxScope} fx={fx()} invalidatePorts={portFacts.invalidate} refreshPorts={portFacts.canRefresh() ? portFacts.refresh : undefined} />
           }</Show>
         </section>

@@ -1057,6 +1057,21 @@ it("renders a matching instrument and preset name once while preserving the sour
   expect(part).toHaveAccessibleDescription(/CLAP · Bright Keys/);
 });
 
+it("shows a built-in preset without inline attribution and keeps its source in the tooltip", () => {
+  const snap = fixture(2);
+  Object.assign(snap.authored.project.presets[0].source.Device!, {
+    kind: "Builtin",
+    plugin: "builtin.open_synth",
+  });
+  expect(store.applyPreviewSnapshot(snap)).toBe(true);
+  render(() => <><ClipEditor /><TooltipLayer /></>);
+  const part = button(/^Upper/);
+  expect(within(part).getByText("Keys", { exact: true })).toBeVisible();
+  expect(part).not.toHaveTextContent(/Built-in|OpenSynth/);
+  fireEvent.focusIn(part);
+  expect(screen.getByRole("tooltip")).toHaveTextContent(/Keys · Built-in · OpenSynth/i);
+});
+
 it("opens an unselected instrument menu without changing the roll and directs each action to that instrument", async () => {
   const fallback = invokeMock.getMockImplementation();
   invokeMock.mockImplementation(async (command, args) => command === "clip_instrument_sources"
@@ -1066,7 +1081,7 @@ it("opens an unselected instrument menu without changing the roll and directs ea
   const groove = button(/^Groove/);
   const menu = () => screen.getByRole("menu", { name: "Instrument options for Groove" });
   upper.focus();
-  fireEvent.contextMenu(groove, { clientX: 99, clientY: 70, button: 2 });
+  fireEvent.contextMenu(within(groove).getByText("Kit", { exact: true }), { clientX: 99, clientY: 70, button: 2 });
   expect(upper).toHaveAttribute("aria-pressed", "true");
   await waitFor(() => expect(menu()).toHaveFocus());
   fireEvent.keyDown(menu(), { key: "Escape" });
@@ -1080,7 +1095,13 @@ it("opens an unselected instrument menu without changing the roll and directs ea
   expect(container.querySelector(".clip-editor")).toHaveAttribute("data-column", "outputs");
 
   fireEvent.click(upper);
-  fireEvent.contextMenu(groove);
+  const secondaryLabel = within(groove).getByText(/outputs/);
+  const platform = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Macintosh");
+  try {
+    fireEvent.click(secondaryLabel, { button: 0, ctrlKey: true });
+    fireEvent.contextMenu(secondaryLabel, { button: 0, ctrlKey: true });
+    expect(upper).toHaveAttribute("aria-pressed", "true");
+  } finally { platform.mockRestore(); }
   fireEvent.click(within(menu()).getByRole("menuitem", { name: "Change preset" }));
   expect(screen.getByRole("dialog", { name: "Change preset" })).toHaveTextContent("Groove · Kit");
   expect(store.selectedClipPart()?.part).toBe(11);
@@ -1201,7 +1222,7 @@ it("keeps routing accessible and preserves only surviving picks after a source e
   render(() => <ClipEditor />);
   const output = screen.getByRole("region", { name: "Audio output" });
   expect(output).toHaveTextContent("Main · -3 dB");
-  expect(within(output).queryByRole("button", { name: /^Main/ })).toBeNull();
+  expect(within(output).getByRole("button", { name: /^Main/ })).toHaveAttribute("aria-haspopup", "menu");
   expect(within(output).getByRole("button", { name: /^Add send target/ })).toBeEnabled();
   fireEvent.click(button(/^Groove/));
   fireEvent.click(button(/^Hats/));

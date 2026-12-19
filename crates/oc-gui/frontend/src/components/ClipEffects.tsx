@@ -2,6 +2,7 @@ import { createMemo, For, Show } from "solid-js";
 import { devicesCatalog, findDevice, findParam } from "../devices/catalog";
 import type { DraftReader } from "../stores/documentAdmission";
 import { i18n } from "../stores/i18n";
+import { isSecondaryClick } from "../stores/gesture";
 import type { ClipEditTarget, ClipScope, EffectAction, EffectSetting } from "../stores/projectApi";
 import { port } from "../utils/clipInfo";
 import { clipEffectName, isNamedPort, type ClipEffect, type Output, type Preset } from "../utils/clipMusic";
@@ -38,6 +39,35 @@ export function ClipEffects(props: {
     return effect.device === "Gain" && gain && (!value || typeof value.Number === "number") ? findParam(gain, "factor") : undefined;
   };
   const blocked = () => props.disabled();
+  const appendOptions = createMemo(() => (["gain", "compression"] as const).flatMap(device => {
+    const entry = findDevice(devicesCatalog(), device);
+    if (!entry) return [];
+    return [{ device, label: t("clipEditor.fxAppend", { name: entry.name }) +
+      (device === "compression" ? " · " + t("effects.bypassed") : "") }];
+  }));
+  function captureAppend() {
+    const expectedScope = scope();
+    const presetId = preset()?.id;
+    const commit = props.capture(expectedScope);
+    const available = () => !blocked() && canAppend() && scope() === expectedScope &&
+      preset()?.id === presetId && commit.available();
+    return {
+      available,
+      apply: (device: "gain" | "compression") => {
+        if (presetId != null && available()) void commit.apply({ kind: "append_effect", preset_id: presetId, device });
+      },
+    };
+  }
+  const { onKeyDown: appendMenuKey, onContextMenu: appendMenu } = useContextMenuTrigger(() => {
+    if (!canAppend()) return;
+    const options = appendOptions();
+    if (!options.length) return;
+    const { available, apply } = captureAppend();
+    return {
+      available, ariaLabel: t("plugin.addEffect"),
+      items: () => options.map(({ device, label }) => ({ label, onSelect: () => apply(device) })),
+    };
+  });
   return <Show when={canAppend() || chain().some(editable)} fallback={<div class="cr-fx">{summary()}
     <Show when={unverified()}>
       <small role="status">{t("clipEditor.fxUnverifiedPort")}</small>
@@ -49,10 +79,13 @@ export function ClipEffects(props: {
     <Show when={preset()?.id != null && needsMapping()}><small>{t("clipEditor.fxNamedPort")}</small></Show>
   </div>}>
     <details class="cr-fx">
-      <summary data-clip-fx="" aria-label={canAppend() ? t("plugin.addEffect") : t("clip.info.effects")}
-        title={summary()} onClick={event => {
-          if (blocked() && event.currentTarget.parentElement?.hasAttribute("open")) event.preventDefault();
+      <summary data-clip-fx="" data-context-menu-trigger={canAppend() ? "" : undefined}
+        aria-keyshortcuts={canAppend() ? "Shift+F10 ContextMenu" : undefined}
+        aria-label={canAppend() ? t("plugin.addEffect") : t("clip.info.effects")}
+        title={summary()} onContextMenu={canAppend() ? appendMenu : undefined} onClick={event => {
+          if (isSecondaryClick(event) || (blocked() && event.currentTarget.parentElement?.hasAttribute("open"))) event.preventDefault();
         }} on:keydown={event => {
+          if (canAppend()) appendMenuKey(event);
           if (event.key !== "Enter" && event.key !== " ") return;
           event.stopPropagation();
           if (event.repeat || event.isComposing) event.preventDefault();
@@ -103,7 +136,7 @@ export function ClipEffects(props: {
           <Show when={editable(effect)}>
             <button type="button" disabled={blocked()} aria-pressed={bypass}
               aria-label={t("menu.effect.bypass") + " · " + name()} aria-keyshortcuts="Shift+F10 ContextMenu"
-              onClick={() => void capture().apply({ kind: "bypass", value: !bypass })}>
+              onClick={event => { if (!isSecondaryClick(event)) void capture().apply({ kind: "bypass", value: !bypass }); }}>
               {bypass ? t("effects.bypassed") : t("menu.effect.bypass")}
             </button>
             <Show when={factor(effect)}>{range =>
@@ -123,14 +156,8 @@ export function ClipEffects(props: {
         </div>;
       }}</For>
       <Show when={canAppend()}>
-        <div class="cr-fx-add"><For each={["gain", "compression"] as const}>{device =>
-          <Show when={findDevice(devicesCatalog(), device)}>{entry =>
-            <button type="button" disabled={blocked()} onClick={() => {
-              if (blocked()) return;
-              void props.capture(scope()).apply({ kind: "append_effect", preset_id: preset()!.id!, device });
-            }}>{t("clipEditor.fxAppend", { name: entry().name })}
-              {device === "compression" ? " · " + t("effects.bypassed") : ""}</button>
-          }</Show>
+        <div class="cr-fx-add"><For each={appendOptions()}>{option =>
+          <button type="button" disabled={blocked()} onClick={() => captureAppend().apply(option.device)}>{option.label}</button>
         }</For></div>
       </Show>
       <small>{t(unverified() ? "clipEditor.fxUnverifiedPort" : canAppend() ? "clipEditor.fxSource" : "clipEditor.fxNamedPort")}</small>

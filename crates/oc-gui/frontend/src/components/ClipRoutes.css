@@ -16,8 +16,12 @@
 .clip-editor .cr-send .cr-remove:hover:not(:disabled) {
   background: color-mix(in srgb, var(--meter-red) 18%, var(--bg-secondary));
 }
+.cr-route-target { flex: 1; min-width: 0; }
+.clip-editor .ce-single-menu { background: transparent; border-color: transparent; text-align: start; }
+/* A protected destination still belongs to the send's context menu. */
+.cr-route-target[data-fixed] [data-route] { pointer-events: none; }
 .clip-editor .cr-send [data-route] {
-  flex: 1;
+  width: 100%;
   min-width: 0;
   min-height: 30px;
   padding: 2px 4px;

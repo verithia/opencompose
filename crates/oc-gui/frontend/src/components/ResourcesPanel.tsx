@@ -1,8 +1,9 @@
-import { type JSX, createEffect, createMemo, createResource, createSignal, For, Match, on, onCleanup, Show, Switch } from "solid-js";
+import { type JSX, createEffect, createMemo, createResource, createSignal, createUniqueId, For, Match, on, onCleanup, Show, Switch } from "solid-js";
 import { Portal } from "solid-js/web";
 import { pluginFormatLabel } from "../devices/labels";
 import { instrumentSources, localSampleSearch, sampleMarketProviders, type ClipCreateSource, type InstrumentSource } from "../stores/api";
 import { editorShortcutTarget } from "../stores/commands";
+import { isSecondaryClick } from "../stores/gesture";
 import { commandAriaKeyShortcuts, commandBindingLabel } from "../stores/keymap";
 import { sampleCredentialsChanged } from "../stores/sampleCredentials";
 import {
@@ -96,10 +97,26 @@ function ResourceDetails(props: { kind: ClipKind; label: string; detail: string 
 
 type ResourceKey = number | string;
 type ResourceSelection = { selected: () => ResourceKey | undefined; select: (key: ResourceKey) => void };
+type PreviewAction = ReturnType<typeof store.localSampleAction>;
+type ResourcePreview = { action: () => PreviewAction; toggle: () => void; stop: () => void };
+
+function previewActions(preview: ResourcePreview, label: "sample.preview" | "menu.clip.preview", current: () => boolean): ContextMenuItem[] {
+  const action = preview.action();
+  const available = () => current() && preview.action() === action;
+  const items: ContextMenuItem[] = [{
+    label: t(action === "pause" ? "tooltip.previewPause" : action === "resume" ? "tooltip.previewResume" : label),
+    onSelect: () => { if (available()) preview.toggle(); },
+  }];
+  if (action) items.push({
+    label: t("resources.stopPreview"), onSelect: () => { if (available()) preview.stop(); },
+  });
+  return items;
+}
 
 function ResourceRow(props: {
   item: ClipResource; kind: ClipKind; detail: string; selection: ResourceSelection;
   draggable?: boolean; action?: JSX.Element;
+  previewSample?: ResourcePreview;
 }) {
   const key = () => props.item.kind === "clip" ? props.item.clipId : props.item.path;
   const openClip = () => {
@@ -119,13 +136,15 @@ function ResourceRow(props: {
     const documentCurrent = captureResourceDocument();
     const item = props.item;
     const clipId = item.kind === "clip" ? item.clipId : undefined;
-    const placement = clipId === undefined ? undefined : store.preferredClipUse(clipId)?.item.id;
+    const placementUse = clipId === undefined ? undefined : store.preferredClipUse(clipId);
+    const placement = placementUse?.item.id;
     const available = () => documentCurrent() && !resourcesBlocked();
     const canPlace = () => item.kind === "sample" || (props.draggable !== false && store.authoredClipDefinitions().has(item.clipId));
     return {
       ariaLabel: item.label, available,
       items: (opener: HTMLElement): ContextMenuItem[] => {
         const current = () => available() && opener.isConnected && !opener.closest("[hidden]");
+        const previewFocus = () => opener.closest<HTMLElement>(".clip-resources")?.focus({ preventScroll: true });
         const items: ContextMenuItem[] = [];
         if (clipId !== undefined) {
           items.push({ label: t("clipEditor.open"), onSelect: () => { if (current()) openClip(); } });
@@ -137,8 +156,29 @@ function ResourceRow(props: {
             },
           });
         }
+        if (placementUse && !placementUse.row.muted && !placementUse.item.muted &&
+          placementUse.item.kind !== "automation" && Number.isFinite(placementUse.item.start)) {
+          const target = { kind: "placement", id: placementUse.item.id } as const;
+          items.push(...previewActions({
+            action: () => store.authoredPreviewAction(target),
+            toggle: () => {
+              previewFocus();
+              void store.previewAuthored(target, placementUse.item.start, placementUse.item.label);
+            },
+            stop: () => void store.stopAudition(),
+          }, "menu.clip.preview", current));
+        }
+        if (props.previewSample) {
+          const sample = props.previewSample;
+          items.push(...previewActions({ ...sample, toggle: () => { previewFocus(); sample.toggle(); } }, "sample.preview", current));
+        }
         if (canPlace()) items.push({ label: t("resources.placeAtPlayhead"), onSelect: () => {
           if (current() && canPlace()) void placeResource(item, defaultResourceTarget());
+        } });
+        if (item.kind === "sample") items.push({ label: t("browse.copyPath"), onSelect: async () => {
+          if (!current()) return;
+          try { await navigator.clipboard.writeText(item.path); }
+          catch (error) { if (current()) store.setError(String(error)); }
         } });
         return items;
       },
@@ -151,7 +191,9 @@ function ResourceRow(props: {
     aria-keyshortcuts={props.item.kind === "clip" ? "Enter Shift+F10" : "Shift+F10"}
     draggable={props.draggable !== false && !resourcesBlocked()} title={props.item.label + " · " + props.detail}
     onDragStart={event => props.draggable === false ? event.preventDefault() : dragResource(event, props.item)}
-    onDragEnd={endResourceDrag} onClick={() => props.selection.select(key())} onDblClick={openClip}
+    onDragEnd={endResourceDrag}
+    onClick={event => { if (!isSecondaryClick(event)) props.selection.select(key()); }}
+    onDblClick={event => { if (!isSecondaryClick(event)) openClip(); }}
     onKeyDown={event => {
       menuKeyDown(event);
       if (event.defaultPrevented || event.key !== "Enter" || props.item.kind !== "clip") return;
@@ -177,8 +219,16 @@ function ClipResources(props: { query: string; selection: ResourceSelection }) {
   </Show>;
 }
 
-function SampleResources(props: { query: string; selection: ResourceSelection }) {
+function SampleResources(props: { query: string; selection: ResourceSelection; visible: boolean }) {
   const samples = useLocalSamples(() => props.query);
+  const previewOwner = createUniqueId();
+  let playing: string | undefined;
+  const stopPreview = () => {
+    if (playing) void store.stopLocalSample(previewOwner, playing);
+    playing = undefined;
+  };
+  createEffect(on(() => props.visible, visible => { if (!visible) stopPreview(); }));
+  onCleanup(stopPreview);
   const catalogue = createMemo(() => {
     const entries = new Map<number, { id: number; name: string; duration?: number; shared: boolean; file?: string }>();
     for (const clip of store.authoredClipDefinitions().values()) {
@@ -219,6 +269,18 @@ function SampleResources(props: { query: string; selection: ResourceSelection })
           const item = { kind: "sample", path: sample.path, label: sample.name } as const;
           return <ResourceRow item={item} kind="sample" detail={[sample.format, sample.relative].join(" · ")}
             selection={props.selection}
+            previewSample={{
+              action: () => store.localSampleAction(previewOwner, sample.path),
+              toggle: () => {
+                playing = sample.path;
+                const current = captureResourceDocument();
+                void store.previewLocalSample(previewOwner, sample.path, sample.name, error => {
+                  if (current() && playing === sample.path)
+                    store.setError(t("sample.previewFailed", { message: String(error) }));
+                });
+              },
+              stop: stopPreview,
+            }}
             action={<Show when={props.selection.selected() === sample.path}>
               <button type="button" class="toolbar-btn text-btn" disabled={resourcesBlocked()}
                 aria-label={t("sample.add")} onClick={() => void placeResource(item, defaultResourceTarget())}>
@@ -279,7 +341,7 @@ function ProviderResources(props: { query: string }) {
         data-state={searchable() ? "ready" : configurable() ? "needs-setup" : "unavailable"}
         disabled={!searchable() && !configurable()} draggable={false}
         aria-label={provider.label + ", " + detail()} title={provider.label + " · " + detail()}
-        onClick={event => activate(command(), event.currentTarget)}>
+        onClick={event => { if (!isSecondaryClick(event)) activate(command(), event.currentTarget); }}>
         <ResourceDetails kind="provider" label={provider.label} detail={detail()} />
       </button>;
     }}</For>
@@ -333,7 +395,7 @@ function ResourcesPanel() {
     if (!visited().has(next)) setVisited(new Set([...visited(), next]));
   }
   onCleanup(endResourceDrag);
-  return <aside class="clip-resources" id="resources-panel" aria-label={t("resources.title")}>
+  return <aside class="clip-resources" id="resources-panel" tabIndex={-1} aria-label={t("resources.title")}>
     <div class="resources-controls">
       <input type="search" value={query()} aria-label={t("resources.search")} placeholder={t("resources.search")}
         onInput={event => setQueries({ ...queries(), [category()]: event.currentTarget.value })} />
@@ -352,7 +414,8 @@ function ResourcesPanel() {
         <div class="resources-page" data-category={item} hidden={category() !== item}>
           <Switch>
             <Match when={item === "clips"}><ClipResources query={queries().clips} selection={selection} /></Match>
-            <Match when={item === "samples"}><SampleResources query={queries().samples} selection={selection} /></Match>
+            <Match when={item === "samples"}><SampleResources query={queries().samples} selection={selection}
+              visible={category() === "samples"} /></Match>
             <Match when={item === "providers"}><ProviderResources query={queries().providers} /></Match>
           </Switch>
         </div>

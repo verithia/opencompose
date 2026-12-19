@@ -80,7 +80,7 @@ it("targets the exact tab on right-click, restores keyboard focus, and closes ta
   const revision = store.documentRevision();
   invokeMock.mockClear();
 
-  fireEvent.contextMenu(wind);
+  fireEvent.contextMenu(wind.closest(".ce-open-row")!, { button: 2 });
   expect(store.activeOpenedClip()).toBe(3);
   await waitFor(() => expect(screen.getByRole("menu", { name: "Options for Wind" })).toHaveFocus());
   fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
@@ -92,7 +92,15 @@ it("targets the exact tab on right-click, restores keyboard focus, and closes ta
   expect(reveal).toHaveBeenLastCalledWith(11);
   expect(showInEditor).toHaveBeenCalledOnce();
 
-  fireEvent.contextMenu(moss);
+  const closeMoss = screen.getByRole("button", { name: "Close Moss" });
+  const platform = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Macintosh");
+  try {
+    fireEvent.click(within(moss).getByText("Moss"), { button: 0, ctrlKey: true });
+    fireEvent.click(closeMoss, { button: 0, ctrlKey: true });
+    expect(store.activeOpenedClip()).toBe(4);
+    expect(moss).toBeVisible();
+    fireEvent.contextMenu(closeMoss.querySelector("path")!, { button: 0, ctrlKey: true });
+  } finally { platform.mockRestore(); }
   fireEvent.click(screen.getByRole("menuitem", { name: "Close Moss" }));
   expect(store.activeOpenedClip()).toBe(4);
   expect(screen.queryByRole("button", { name: "Moss" })).toBeNull();
