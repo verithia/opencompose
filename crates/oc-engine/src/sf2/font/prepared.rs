@@ -14,7 +14,7 @@ pub(in crate::sf2) struct PreparedFont {
     pub admitted: Option<Box<[bool]>>,
 }
 
-/// Prepared banks reused when a rebuild admits the same programs. Each entry
+/// Prepared banks reused for the same program admission. Each entry
 /// holds a whole logical waveform, so only the newest few stay resident.
 const PREPARED_RESIDENT: usize = 2;
 
@@ -25,18 +25,21 @@ struct PreparedEntry {
     font: Arc<SoundFont>,
 }
 
-fn prepared_banks() -> &'static Mutex<VecDeque<PreparedEntry>> {
-    static BANKS: std::sync::OnceLock<Mutex<VecDeque<PreparedEntry>>> = std::sync::OnceLock::new();
+fn prepared_banks() -> &'static Mutex<VecDeque<Arc<PreparedEntry>>> {
+    static BANKS: std::sync::OnceLock<Mutex<VecDeque<Arc<PreparedEntry>>>> =
+        std::sync::OnceLock::new();
     BANKS.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
-/// Reuse the bank a previous load prepared for the same programs.
-///
-/// A rebuild usually admits exactly the presets it admitted before, so the
-/// admission table is the cache key: a hit skips the file read, the Ogg page
-/// index and the Vorbis decode, which is the expensive part of a SoundFont
-/// load. A different program set needs a different decoded subset, so it falls
-/// through to a fresh preparation.
+pub(super) fn invalidate(key: &Path) {
+    let mut cache = prepared_banks()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    cache.retain(|entry| entry.key != key);
+}
+
+/// Selection uses the same preset table for every indexed preparation of a
+/// file. Check both cache slots before reading and decoding the bank again.
 fn reuse_prepared(
     path: &Path,
     select: &impl Fn(Arc<SoundFont>) -> Result<Vec<bool>, String>,
@@ -45,26 +48,41 @@ fn reuse_prepared(
     let Some(identity) = file_identity(&key) else {
         return Ok(None);
     };
-    let candidate = {
+    let candidates: Vec<_> = {
         let cache = prepared_banks()
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         cache
             .iter()
-            .find(|entry| entry.key == key && entry.identity == identity)
-            .map(|entry| (Arc::clone(&entry.font), entry.admitted.clone()))
+            .rev()
+            .filter(|entry| entry.key == key && entry.identity == identity)
+            .cloned()
+            .collect()
     };
-    let Some((font, cached)) = candidate else {
+    let Some(newest) = candidates.first() else {
         return Ok(None);
     };
-    let admitted = select(Arc::clone(&font))?;
-    if admitted != cached {
+    // Selection depends on the preset table and MIDI state, never on PCM.
+    let admitted = select(Arc::clone(&newest.font))?;
+    check_admission(&newest.font, &admitted)?;
+    let Some(entry) = candidates.iter().find(|entry| entry.admitted == admitted) else {
         return Ok(None);
-    }
+    };
+    entry
+        .font
+        .check_preparation_limit(MAX_LOGICAL_BYTES)
+        .map_err(|error| error.to_string())?;
     Ok(Some(PreparedFont {
-        font,
+        font: Arc::clone(&entry.font),
         admitted: Some(admitted.into_boxed_slice()),
     }))
+}
+
+fn check_admission(font: &SoundFont, admitted: &[bool]) -> Result<(), String> {
+    if admitted.len() != font.presets.len() {
+        return Err("SoundFont preparation returned an invalid preset admission table".into());
+    }
+    Ok(())
 }
 
 fn remember_prepared(
@@ -72,19 +90,23 @@ fn remember_prepared(
     identity: BankIdentity,
     admitted: &[bool],
     font: &Arc<SoundFont>,
+    epoch: u64,
 ) {
     let mut cache = prepared_banks()
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
+    if bank_cache_epoch() != epoch {
+        return;
+    }
     cache.retain(|entry| {
         !(entry.key == key && entry.identity == identity && entry.admitted == admitted)
     });
-    cache.push_back(PreparedEntry {
+    cache.push_back(Arc::new(PreparedEntry {
         key,
         identity,
         admitted: admitted.to_vec(),
         font: Arc::clone(font),
-    });
+    }));
     while cache.len() > PREPARED_RESIDENT {
         cache.pop_front();
     }
@@ -137,9 +159,7 @@ pub(in crate::sf2) fn prepare_streaming(
         "phase=program_plan milliseconds={:.3}",
         selected_at.elapsed().as_secs_f64() * 1000.0
     );
-    if admitted.len() != font.presets.len() {
-        return Err("SoundFont preparation returned an invalid preset admission table".into());
-    }
+    check_admission(&font, &admitted)?;
     let mut ranges: Vec<(u64, u64)> = font
         .presets
         .iter()
@@ -246,8 +266,15 @@ pub(in crate::sf2) fn prepare_streaming(
         "prepared {decoded_count} of {} SF3 samples for admitted streaming programs",
         original.len(),
     ));
-    // Keep this preparation for the next rebuild that admits the same programs.
-    remember_prepared(input.key.clone(), input.identity.clone(), &admitted, &font);
+    if file_identity(&input.key).as_ref() == Some(&input.identity) {
+        remember_prepared(
+            input.key.clone(),
+            input.identity.clone(),
+            &admitted,
+            &font,
+            input.epoch,
+        );
+    }
     Ok(PreparedFont {
         font,
         admitted: Some(admitted.into_boxed_slice()),
