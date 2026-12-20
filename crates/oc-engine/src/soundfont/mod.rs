@@ -15,9 +15,31 @@ mod shared;
 
 pub use shared::SharedSoundFontRenderer;
 
+/// How much of an admitted SoundFont program must be prepared.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum SoundFontScoreScope {
+    /// The source may receive notes beyond the supplied event list.
+    #[default]
+    Open,
+    /// The event list contains every note the lane can play. Seek and loop
+    /// chase preserve its program selection, and no hairpin adds note layers.
+    Fixed,
+}
+
 /// Whether a preset explicitly chooses the native SoundFont player.
 pub fn is_explicit_source(preset: &PresetDef) -> bool {
     preset.source.as_deref() == Some("soundfont") && preset.plugin.is_none()
+}
+
+/// Whether a streaming preset selects SoundFont, including legacy defaults.
+pub fn is_streaming_source(preset: Option<&PresetDef>) -> bool {
+    preset.is_none_or(|preset| {
+        preset
+            .source
+            .as_deref()
+            .is_none_or(|source| source == "soundfont")
+            && preset.plugin.is_none()
+    })
 }
 
 /// One track's hairpin ramps in output frames, shifted by `offset` for a
@@ -133,6 +155,7 @@ impl SoundFontRenderer {
             drum_channel,
             workers,
             &mut Default::default(),
+            SoundFontScoreScope::Open,
         )
     }
 
@@ -143,9 +166,14 @@ impl SoundFontRenderer {
         drum_channel: bool,
         workers: crate::render_parallel::RenderWorkerOptions,
         preparation: &mut crate::sf2::StreamingBankPreparation,
+        scope: SoundFontScoreScope,
     ) -> Result<Self, String> {
+        let prepare = match scope {
+            SoundFontScoreScope::Open => Sf2Renderer::new_streaming_in,
+            SoundFontScoreScope::Fixed => Sf2Renderer::new_fixed_score_streaming_in,
+        };
         Ok(Self {
-            player: Sf2Renderer::new_streaming_in(
+            player: prepare(
                 sample_rate,
                 soundfont_path,
                 events,

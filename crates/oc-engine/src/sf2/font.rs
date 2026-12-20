@@ -26,7 +26,7 @@ use super::vorbis;
 
 mod prepared;
 pub(crate) use prepared::StreamingBankPreparation;
-pub(super) use prepared::prepare_streaming;
+pub(super) use prepared::{Admission, prepare_streaming};
 
 /// Record sizes from the specification's `pdta` table.
 const PHDR_SIZE: usize = 38;

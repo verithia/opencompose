@@ -444,8 +444,289 @@ mod tests {
     }
 
     #[test]
+    fn closed_score_uses_exact_key_coverage_and_all_matching_velocity_layers() {
+        use super::super::{Admission, StreamingBankPreparation, sample_coverage};
+        use crate::interpret::MidiMessage;
+        use crate::sf2::Sf2Renderer;
+        use sf2_builder::{Font, Sample, generators, range};
+
+        let _cache = super::super::super::tests::take_cache_for_test();
+        let directory = tempfile::tempdir().unwrap();
+        let mut font = Font::new("Fixed-score SF3 trial");
+        font.compressed = true;
+        for index in 0..5 {
+            font.add_sample(Sample::ogg(
+                &format!("Tone {index}"),
+                22_050,
+                60,
+                22_050,
+                0,
+                22_050,
+                include_bytes!("../../../../tests/fixtures/sf3-tone-22050.ogg").to_vec(),
+            ));
+        }
+        let instrument = font.add_instrument(
+            "Velocity layers",
+            [(0, 60, (0, 63)), (1, 60, (64, 127)), (3, 72, (0, 127))]
+                .into_iter()
+                .map(|(sample, key, (low, high))| {
+                    vec![
+                        (generators::SAMPLE_ID, sample),
+                        (generators::KEY_RANGE, range(key, key) as i16),
+                        (generators::VEL_RANGE, range(low, high) as i16),
+                    ]
+                })
+                .collect(),
+        );
+        font.add_preset(
+            "Split",
+            0,
+            0,
+            vec![vec![(generators::INSTRUMENT, instrument as i16)]],
+        );
+        let bytes = font.bytes();
+        let path = directory.path().join("fixed-score.sf3");
+        std::fs::write(&path, &bytes).unwrap();
+        let mut preparation = StreamingBankPreparation::default();
+        let program = MidiMessage::ProgramChange {
+            channel: 0,
+            program: 0,
+        };
+        let note = |note, velocity| MidiMessage::NoteOn {
+            channel: 0,
+            note,
+            velocity,
+        };
+        let prepare = |messages: &[&MidiMessage], preparation: &mut StreamingBankPreparation| {
+            Sf2Renderer::new_fixed_score_streaming_in(
+                48_000,
+                &path,
+                messages.iter().copied(),
+                false,
+                Default::default(),
+                preparation,
+            )
+            .unwrap()
+        };
+
+        let low_note = note(60, 40);
+        let high_note = note(72, 100);
+        let mut left = prepare(&[&program, &low_note], &mut preparation);
+        let mut right = prepare(&[&program, &high_note], &mut preparation);
+        assert_eq!((preparation.reads, preparation.indexes), (1, 1));
+        assert!(!std::ptr::eq(left.font(), right.font()));
+        let again = prepare(&[&program, &low_note], &mut preparation);
+        assert!(std::ptr::eq(left.font(), again.font()));
+
+        let complete = Arc::new(SoundFont::parse(&bytes).unwrap());
+        let point = |font: &SoundFont, sample: usize| {
+            font.sample_bank
+                .point(font.sample_headers[sample].start as usize + 1024)
+                .to_bits()
+        };
+        assert_eq!(point(left.font(), 1), point(&complete, 1));
+        assert_ne!(point(&complete, 1), 0);
+        assert_eq!(point(left.font(), 2), point(&complete, 2));
+        assert_eq!(point(left.font(), 3), 0);
+        assert_eq!(point(right.font(), 0), 0);
+        assert_eq!(point(right.font(), 3), point(&complete, 3));
+
+        left.reset();
+        let error = left.send(&high_note).unwrap_err();
+        assert!(
+            error.contains("note 72 requires streaming preparation"),
+            "{error}"
+        );
+        assert_eq!(left.active_voices(), 0);
+        for (renderer, event) in [(&mut left, note(60, 100)), (&mut right, high_note)] {
+            let mut full = Sf2Renderer::from_font(Arc::clone(&complete), 48_000);
+            for message in [&program, &event] {
+                renderer.send(message).unwrap();
+                full.send(message).unwrap();
+            }
+            let actual = renderer.render_samples(4096);
+            assert!(actual.iter().any(|value| value.abs() > 0.001));
+            assert!(
+                actual
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .eq(full.render_samples(4096).into_iter().map(f32::to_bits))
+            );
+        }
+
+        // Program changes after a note make reduced chase ambiguous, even
+        // when this particular change selects the initial program again.
+        let mut fallback = prepare(&[&program, &low_note, &program], &mut preparation);
+        fallback.send(&note(72, 100)).unwrap();
+        assert_eq!(point(fallback.font(), 3), point(&complete, 3));
+        let mut arbitrary = Sf2Renderer::new_streaming_in(
+            48_000,
+            &path,
+            [&program, &low_note],
+            false,
+            Default::default(),
+            &mut preparation,
+        )
+        .unwrap();
+        arbitrary.send(&note(72, 100)).unwrap();
+        assert!(std::ptr::eq(fallback.font(), arbitrary.font()));
+
+        let bank14 = MidiMessage::ControlChange14 {
+            channel: 0,
+            controller: 0,
+            value: 0,
+        };
+        let reset = MidiMessage::ControlChange {
+            channel: 0,
+            controller: 121,
+            value: 0,
+        };
+        for events in [
+            [&bank14, &program, &low_note].as_slice(),
+            [&program, &low_note, &reset].as_slice(),
+            [&reset, &program, &low_note].as_slice(),
+            &[],
+        ] {
+            let mut renderer = prepare(events, &mut preparation);
+            renderer.send(&note(72, 100)).unwrap();
+            assert!(std::ptr::eq(renderer.font(), arbitrary.font()));
+        }
+        let drum_note = MidiMessage::NoteOn {
+            channel: 9,
+            note: 36,
+            velocity: 100,
+        };
+        let mut drums = Sf2Renderer::new_fixed_score_streaming_in(
+            48_000,
+            &path,
+            [&program, &low_note, &drum_note],
+            true,
+            Default::default(),
+            &mut preparation,
+        )
+        .unwrap();
+        drums.send(&note(72, 100)).unwrap();
+        assert!(std::ptr::eq(drums.font(), arbitrary.font()));
+        for event in [
+            MidiMessage::ControlChange {
+                channel: 0,
+                controller: 128,
+                value: 0,
+            },
+            MidiMessage::ControlChange14 {
+                channel: 0,
+                controller: 128,
+                value: 0,
+            },
+        ] {
+            let error = Sf2Renderer::new_fixed_score_streaming_in(
+                48_000,
+                &path,
+                [&program, &event, &low_note],
+                false,
+                Default::default(),
+                &mut preparation,
+            )
+            .err()
+            .expect("invalid controller must be refused by the planner");
+            assert!(error.contains("controller 128"), "{error}");
+            assert!(arbitrary.send(&event).is_err());
+        }
+
+        let mut malformed = SoundFont::parse(&bytes).unwrap();
+        let whole = Admission {
+            programs: vec![true],
+            keys: None,
+        };
+        let fixed = Admission {
+            programs: vec![true],
+            keys: Some(vec![1_u128 << 60]),
+        };
+        let expected = sample_coverage(&malformed, &whole);
+        let zone = &mut malformed.presets[0].zones[0];
+        zone.sample_mode = SampleMode::Continuous;
+        zone.loop_start = 0;
+        zone.loop_end = 0;
+        assert_eq!(sample_coverage(&malformed, &fixed), expected);
+        let zone = &mut malformed.presets[0].zones[0];
+        zone.loop_start = zone.start;
+        zone.loop_end = zone.end;
+        zone.coarse_tune = i16::MAX;
+        assert_eq!(sample_coverage(&malformed, &fixed), expected);
+
+        // A resident full bank bypasses the sample planner, but malformed
+        // messages must still fail before playback starts.
+        SoundFont::load_shared(&path).unwrap();
+        for (event, diagnostic) in [
+            (note(128, 100), "key 128"),
+            (
+                MidiMessage::ControlChange {
+                    channel: 0,
+                    controller: 128,
+                    value: 0,
+                },
+                "controller 128",
+            ),
+        ] {
+            let error = Sf2Renderer::new_fixed_score_streaming_in(
+                48_000,
+                &path,
+                [&event],
+                false,
+                Default::default(),
+                &mut preparation,
+            )
+            .err()
+            .expect("invalid fixed-score message must be refused on a warm complete bank");
+            assert!(error.contains(diagnostic), "{error}");
+            assert!(arbitrary.send(&event).is_err());
+        }
+        SoundFont::invalidate_shared(&path);
+    }
+
+    #[test]
+    fn closed_score_refuses_a_required_truncated_stream_during_preparation() {
+        use super::super::StreamingBankPreparation;
+        use crate::interpret::MidiMessage;
+        use crate::sf2::Sf2Renderer;
+        use sf2_builder::{Font, Sample};
+
+        let _cache = super::super::super::tests::take_cache_for_test();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("truncated.sf3");
+        let mut font = Font::new("Truncated stream");
+        font.compressed = true;
+        let mut ogg = include_bytes!("../../../../tests/fixtures/sf3-tone-22050.ogg").to_vec();
+        ogg.pop();
+        font.single_preset(
+            Sample::ogg("Required tone", 22_050, 60, 22_050, 0, 22_050, ogg),
+            0,
+            127,
+        );
+        let bytes = font.bytes();
+        std::fs::write(&path, &bytes).unwrap();
+        let note = MidiMessage::NoteOn {
+            channel: 0,
+            note: 60,
+            velocity: 100,
+        };
+        let error = Sf2Renderer::new_fixed_score_streaming_in(
+            48_000,
+            &path,
+            [&note],
+            false,
+            Default::default(),
+            &mut StreamingBankPreparation::default(),
+        )
+        .err()
+        .expect("truncated source must fail before rendering");
+        assert!(error.contains("Required tone"), "{error}");
+        assert!(SoundFont::parse(&bytes).is_err());
+    }
+
+    #[test]
     fn streaming_uses_the_exact_prepared_bank_in_either_resident_slot() {
-        use super::super::{remember_prepared, reuse_prepared};
+        use super::super::{PreparedLookup, remember_prepared, reuse_prepared};
         use crate::interpret::MidiMessage;
         use crate::sf2::Sf2Renderer;
 
@@ -469,8 +750,8 @@ mod tests {
         let key = cache_key(&path);
         let identity = file_identity(&key).unwrap();
         let epoch = bank_cache_epoch();
-        remember_prepared(key.clone(), identity, &[true, false], &first, epoch);
-        remember_prepared(key.clone(), identity, &[false, true], &second, epoch);
+        remember_prepared(key.clone(), identity, &[true, false], None, &first, epoch);
+        remember_prepared(key.clone(), identity, &[false, true], None, &second, epoch);
 
         let change = |program| MidiMessage::ProgramChange {
             channel: 0,
@@ -493,24 +774,31 @@ mod tests {
         newer.send(&change(1)).unwrap();
         newer.send(&note).unwrap();
         let lookup = |admitted: Vec<bool>| {
-            reuse_prepared(&BankFile::open(&path).unwrap(), &|_| Ok(admitted.clone())).unwrap()
+            reuse_prepared(&BankFile::open(&path).unwrap(), &|_| {
+                Ok(Admission {
+                    programs: admitted.clone(),
+                    keys: None,
+                })
+            })
+            .unwrap()
         };
-        assert!(lookup(vec![true, true]).is_none());
+        assert!(matches!(lookup(vec![true, true]), PreparedLookup::Miss(_)));
 
         SoundFont::invalidate_shared(&path);
-        assert!(lookup(vec![true, false]).is_none());
-        remember_prepared(key, identity, &[true, false], &first, epoch);
-        assert!(lookup(vec![true, false]).is_none());
+        assert!(matches!(lookup(vec![true, false]), PreparedLookup::Miss(_)));
+        remember_prepared(key, identity, &[true, false], None, &first, epoch);
+        assert!(matches!(lookup(vec![true, false]), PreparedLookup::Miss(_)));
 
         remember_prepared(
             cache_key(&path),
             file_identity(&path).unwrap(),
             &[true, false],
+            None,
             &first,
             bank_cache_epoch(),
         );
         std::fs::write(&path, b"replacement bank").unwrap();
-        assert!(lookup(vec![true, false]).is_none());
+        assert!(matches!(lookup(vec![true, false]), PreparedLookup::Miss(_)));
         SoundFont::invalidate_shared(&path);
     }
 

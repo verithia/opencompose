@@ -30,13 +30,22 @@ packet durations before decoding the admitted program's samples. An Ogg end
 granule alone can understate the PCM produced by a single audio page. Packet
 extents preserve the complete loader's sample addresses without decoding
 unrelated programs or relaxing the preparation memory bound. Live preparation
-reuses a resident bank when its file identity and exact program admission
-match. Explicit bank invalidation also drops these preparations.
+reuses a resident bank when its file identity, program admission and required
+sample coverage match. Explicit bank invalidation also drops these preparations.
 During a graph build, preparation retains the most recently indexed SF3
 bank's compressed snapshot and validated sample layout. Other lanes using
 that same file revision can reuse the layout while preparing their own
 waveforms for their exact program admissions. The build releases the snapshot
 and layout before playback.
+
+For fixed-score playback, preparation indexes every SF3 stream and decodes all
+samples the score can reach, including interpolation neighbors and all velocity
+layers for the score's keys. Playback starts after that work finishes. Drum
+channels, ambiguous program or controller changes, and MIDI input with
+arbitrary notes use whole-program preparation. If preparation cannot index
+the bank reliably, it uses the bounded complete loader. Use the complete
+loader to check decodability of every sample. Fixed-score preparation leaves
+unreachable sample packets undecoded.
 
 ## Engine adapter
 

@@ -134,11 +134,76 @@ struct ProgramPreparationNeeded {
     program: u8,
 }
 
+/// Chase restores the latest setup before replaying carried notes. A
+/// single initial selection per channel keeps those notes on the original
+/// program. Paired bank-select controls use a different chase representation.
+struct ScorePrograms {
+    started: [bool; 16],
+    drum_channel: bool,
+}
+
+impl ScorePrograms {
+    fn retains_keys(&mut self, event: &MidiMessage) -> bool {
+        match event {
+            MidiMessage::ProgramChange { channel, .. } => {
+                !std::mem::replace(&mut self.started[usize::from(*channel).min(15)], true)
+            }
+            MidiMessage::NoteOn {
+                channel, velocity, ..
+            } if *velocity > 0 => {
+                self.started[usize::from(*channel).min(15)] = true;
+                !self.drum_channel || *channel != 9
+            }
+            MidiMessage::ControlChange14 {
+                controller: 0 | 32 | 121,
+                ..
+            }
+            | MidiMessage::ControlChange {
+                controller: 121, ..
+            } => false,
+            MidiMessage::ControlChange {
+                channel,
+                controller: 0 | 32,
+                ..
+            } => !self.started[usize::from(*channel).min(15)],
+            _ => true,
+        }
+    }
+}
+
+fn require_midi_key(key: u8) -> Result<(), String> {
+    if key > 127 {
+        return Err(format!("SoundFont MIDI key {key} is outside 0..=127"));
+    }
+    Ok(())
+}
+
+fn validate_score_message(message: &MidiMessage) -> Result<(), String> {
+    match message {
+        MidiMessage::NativeVoice(_) => {
+            Err("native voice events cannot render through a SoundFont".into())
+        }
+        MidiMessage::NoteOn { note, velocity, .. } if *velocity > 0 => require_midi_key(*note),
+        MidiMessage::ControlChange { controller, .. }
+        | MidiMessage::ControlChange14 { controller, .. } => require_midi_controller(*controller),
+        _ => Ok(()),
+    }
+}
+
+fn require_midi_controller(controller: u8) -> Result<(), String> {
+    if controller > 127 {
+        return Err(format!(
+            "SoundFont MIDI controller {controller} is outside 0..=127"
+        ));
+    }
+    Ok(())
+}
+
 /// A SoundFont player for one output rate.
 pub struct Sf2Renderer {
     font: Arc<SoundFont>,
     /// Preset capabilities prepared off the processing path; None is a full bank.
-    admitted_presets: Option<Box<[bool]>>,
+    admission: Option<super::font::Admission>,
     sample_rate: u32,
     channels: [Channel; 16],
     /// Raw controller values per channel, for the modulator sources.
@@ -212,20 +277,75 @@ impl Sf2Renderer {
         workers: crate::render_parallel::RenderWorkerOptions,
         preparation: &mut super::StreamingBankPreparation,
     ) -> Result<Self, String> {
+        Self::prepare_streaming_in(
+            sample_rate,
+            soundfont_path,
+            events.into_iter().collect(),
+            drum_channel,
+            workers,
+            preparation,
+            false,
+        )
+    }
+
+    /// Prepare a closed score's keys for a lane with ordinary origin setup.
+    /// Callers must establish that replay and chase use the supplied events.
+    pub(crate) fn new_fixed_score_streaming_in<'a>(
+        sample_rate: u32,
+        soundfont_path: &Path,
+        events: impl IntoIterator<Item = &'a MidiMessage>,
+        drum_channel: bool,
+        workers: crate::render_parallel::RenderWorkerOptions,
+        preparation: &mut super::StreamingBankPreparation,
+    ) -> Result<Self, String> {
+        // Check the closed stream before entering preparation. A resident
+        // complete bank can otherwise return before the MIDI planner runs.
+        let mut programs = ScorePrograms {
+            started: [false; 16],
+            drum_channel,
+        };
+        let mut narrow = true;
+        let events = events
+            .into_iter()
+            .map(|event| {
+                validate_score_message(event)?;
+                narrow = narrow && programs.retains_keys(event);
+                Ok(event)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let narrow = narrow && !events.is_empty();
+        Self::prepare_streaming_in(
+            sample_rate,
+            soundfont_path,
+            events,
+            drum_channel,
+            workers,
+            preparation,
+            narrow,
+        )
+    }
+
+    fn prepare_streaming_in(
+        sample_rate: u32,
+        soundfont_path: &Path,
+        events: Vec<&MidiMessage>,
+        drum_channel: bool,
+        workers: crate::render_parallel::RenderWorkerOptions,
+        preparation: &mut super::StreamingBankPreparation,
+        narrow: bool,
+    ) -> Result<Self, String> {
         if sample_rate == 0 {
             return Err("SoundFont render sample rate must be positive".into());
         }
-        // Collected so the admission plan can run more than once: a cached
-        // preparation is checked against this project's program set.
-        let events: Vec<&MidiMessage> = events.into_iter().collect();
         let prepared =
             super::font::prepare_streaming(preparation, soundfont_path, workers, |font| {
                 let mut planner = Self::from_font(font, sample_rate);
                 planner.drum_channel.set(drum_channel);
-                let mut admitted = vec![false; planner.font.presets.len()];
-                let mut any_message = false;
+                let mut admitted = super::font::Admission {
+                    programs: vec![false; planner.font.presets.len()],
+                    keys: narrow.then(|| vec![0; planner.font.presets.len()]),
+                };
                 for message in events.iter().copied() {
-                    any_message = true;
                     let selected_channel = match message {
                         MidiMessage::NoteOn {
                             channel, velocity, ..
@@ -250,17 +370,24 @@ impl Sf2Renderer {
                     if let Some(channel) = selected_channel
                         && let Some(index) = planner.channels[channel].preset
                     {
-                        admitted[index] = true;
+                        admitted.programs[index] = true;
+                        if let Some(keys) = &mut admitted.keys
+                            && let MidiMessage::NoteOn { note, .. } = message
+                        {
+                            keys[index] |= 1_u128 << *note;
+                        }
                     }
                 }
                 // An empty source remains usable for its default live keyboard.
-                if !any_message && let Some(index) = planner.channels[0].preset {
-                    admitted[index] = true;
+                if events.is_empty()
+                    && let Some(index) = planner.channels[0].preset
+                {
+                    admitted.programs[index] = true;
                 }
                 Ok(admitted)
             })?;
         let mut renderer = Self::from_font(prepared.font, sample_rate);
-        renderer.admitted_presets = prepared.admitted;
+        renderer.admission = prepared.admitted;
         renderer.drum_channel.set(drum_channel);
         Ok(renderer)
     }
@@ -269,7 +396,7 @@ impl Sf2Renderer {
     pub fn from_font(font: Arc<SoundFont>, sample_rate: u32) -> Self {
         let mut renderer = Self {
             font,
-            admitted_presets: None,
+            admission: None,
             sample_rate: sample_rate.max(1),
             channels: [Channel::default(); 16],
             controllers: [power_up_controllers(); 16],
@@ -347,13 +474,13 @@ impl Sf2Renderer {
     /// stays shared; channels, voices, sends and the clock reset, and the
     /// lane's drum/dynamic/output settings survive.
     pub fn reset(&mut self) {
-        let admitted = self.admitted_presets.take();
+        let admission = self.admission.take();
         let drum = self.drum_channel.get();
         let dynamic_layers = self.dynamic_layers;
         let ramps = std::mem::take(&mut self.dynamic_ramps);
         let output_gains = self.output_gains;
         *self = Self::from_font(Arc::clone(&self.font), self.sample_rate);
-        self.admitted_presets = admitted;
+        self.admission = admission;
         self.drum_channel.set(drum);
         self.dynamic_layers = dynamic_layers;
         self.dynamic_ramps = ramps;
@@ -403,11 +530,11 @@ impl Sf2Renderer {
                 if *velocity == 0 {
                     self.note_off(usize::from(*channel).min(15), *note);
                 } else {
+                    require_midi_key(*note)?;
                     let channel = usize::from(*channel).min(15);
                     // A first drum note can switch bank without a program
                     // change. Refuse before refreshing channel or voice state.
-                    self.admit_current_note(channel)
-                        .map_err(|error| error.to_string())?;
+                    self.admit_current_note(channel, *note)?;
                     self.note_on(channel, *note, *velocity);
                 }
             }
@@ -418,13 +545,17 @@ impl Sf2Renderer {
                 channel,
                 controller,
                 value,
-            } => self.control_change(usize::from(*channel).min(15), *controller, *value),
+            } => {
+                require_midi_controller(*controller)?;
+                self.control_change(usize::from(*channel).min(15), *controller, *value);
+            }
             MidiMessage::ControlChange14 {
                 channel,
                 controller,
                 value,
             } => {
                 let channel = usize::from(*channel).min(15);
+                require_midi_controller(*controller)?;
                 let msb = ((*value >> 7) & 0x7f) as u8;
                 let lsb = (*value & 0x7f) as u8;
                 self.control_change(channel, *controller, msb);
@@ -478,29 +609,42 @@ impl Sf2Renderer {
 
     fn admit_selection(&self, channel: usize, program: u8) -> Result<(), ProgramPreparationNeeded> {
         let (bank, _, preset) = self.program_selection(channel, program);
-        if let Some(admitted) = &self.admitted_presets
-            && preset.is_some_and(|index| !admitted[index])
+        if let Some(admission) = &self.admission
+            && preset.is_some_and(|index| !admission.programs[index])
         {
             return Err(ProgramPreparationNeeded { bank, program });
         }
         Ok(())
     }
 
-    fn admit_current_note(&self, channel: usize) -> Result<(), ProgramPreparationNeeded> {
-        if channel == 9 && self.drum_channel.get() && !self.channels[channel].drum {
-            self.admit_selection(channel, self.channels[channel].program as u8)
-        } else if let Some(admitted) = &self.admitted_presets
-            && self.channels[channel]
-                .preset
-                .is_some_and(|index| !admitted[index])
-        {
-            Err(ProgramPreparationNeeded {
-                bank: self.channels[channel].bank,
-                program: self.channels[channel].program as u8,
-            })
+    fn admit_current_note(&self, channel: usize, note: u8) -> Result<(), String> {
+        let state = &self.channels[channel];
+        let program = state.program as u8;
+        let (bank, preset) = if channel == 9 && self.drum_channel.get() && !state.drum {
+            let (bank, _, preset) = self.program_selection(channel, program);
+            (bank, preset)
         } else {
-            Ok(())
+            (state.bank, state.preset)
+        };
+        let Some(preset) = preset else {
+            return Ok(());
+        };
+        let Some(admission) = &self.admission else {
+            return Ok(());
+        };
+        if !admission.programs[preset] {
+            return Err(ProgramPreparationNeeded { bank, program }.to_string());
         }
+        if admission
+            .keys
+            .as_ref()
+            .is_some_and(|keys| keys[preset] & (1_u128 << note) == 0)
+        {
+            return Err(format!(
+                "SoundFont bank {bank} program {program} note {note} requires streaming preparation"
+            ));
+        }
+        Ok(())
     }
 
     fn select_program(&mut self, channel: usize, program: u8) {

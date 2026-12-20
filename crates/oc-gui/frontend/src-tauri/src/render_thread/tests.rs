@@ -7157,6 +7157,132 @@ fn prepared_streaming_failure_reporting_distinguishes_pending_ready_and_claimed(
     assert!(!state.processing_fault);
 }
 
+#[test]
+fn closed_soundfont_score_requires_program_and_bank_setup_at_origin() {
+    use super::*;
+
+    let event = |time_samples, event| MidiEvent {
+        time_samples,
+        event,
+        track_index: 0,
+    };
+    let program = MidiMessage::ProgramChange {
+        channel: 0,
+        program: 2,
+    };
+    let bank = MidiMessage::ControlChange {
+        channel: 0,
+        controller: 32,
+        value: 1,
+    };
+    let note = MidiMessage::NoteOn {
+        channel: 0,
+        note: 60,
+        velocity: 100,
+    };
+    assert!(lane_build::setup_is_at_origin(
+        [
+            event(0, program.clone()),
+            event(0, bank.clone()),
+            event(128, note)
+        ]
+        .iter(),
+    ));
+    for setup in [program, bank] {
+        assert!(!lane_build::setup_is_at_origin([event(128, setup)].iter()));
+    }
+}
+
+#[test]
+#[ignore = "indexes the bundled SF3 bank; run separately from timing-sensitive worker tests"]
+fn fixed_score_soundfont_matches_whole_program_through_seek_and_loop_chase() {
+    use super::*;
+
+    let root = tempfile::tempdir().unwrap();
+    let font = root.path().join("fixture.sf3");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/soundfonts/FluidR3Mono_GM.sf3"),
+        &font,
+    )
+    .unwrap();
+    let project = oc_dsl::parse(
+        r#"@project "Fixed score"
+  tempo: 120
+@preset bank
+  source: soundfont
+  program: 0
+@track piano | preset: bank, instrument: piano/acoustic_grand
+  @phrase p [1:1 - 3:1]
+    C4 w mf
+    G4 w mf
+"#,
+    )
+    .unwrap();
+    let mut arrangement = RenderState::new(8_000);
+    arrangement.score_scope = SoundFontScoreScope::Fixed;
+    arrangement.load_project(&project, font.clone()).unwrap();
+    let mut whole = RenderState::new(8_000);
+    whole.load_project(&project, font.clone()).unwrap();
+    assert!(arrangement.renderers[0].prepares_score_regions());
+
+    let match_block = |arrangement: &mut RenderState, whole: &mut RenderState| {
+        let narrowed = arrangement.render_chunk(512);
+        let reference = whole.render_chunk(512);
+        assert_eq!(narrowed.len(), 1024);
+        assert!(reference.iter().any(|sample| sample.abs() > 1e-5));
+        assert!(
+            narrowed
+                .iter()
+                .map(|sample| sample.to_bits())
+                .eq(reference.iter().map(|sample| sample.to_bits()))
+        );
+        assert!(!arrangement.processing_failed());
+        assert!(!whole.processing_failed());
+    };
+    match_block(&mut arrangement, &mut whole);
+    for frame in [18_000, 4_000] {
+        for state in [&mut arrangement, &mut whole] {
+            state.seek_to(frame).unwrap();
+            while state.seek_target.is_some() {
+                state.preroll_chunk();
+            }
+            assert_eq!(state.render_cursor, frame);
+        }
+        match_block(&mut arrangement, &mut whole);
+    }
+
+    let region = LoopRegion {
+        start: 2_000,
+        end: 3_024,
+    };
+    for _ in 0..2 {
+        for state in [&mut arrangement, &mut whole] {
+            while state.prepare_loop_slice(region.start) {}
+            state.begin_seek(SeekTarget::LoopStart(region)).unwrap();
+            state.drain_loop_chase();
+            assert_eq!(state.dsp_cursor, region.start);
+        }
+        match_block(&mut arrangement, &mut whole);
+    }
+
+    // The same admitted preset accepts new keys only on the whole-program path.
+    let unplanned_key = MidiMessage::NoteOn {
+        channel: 0,
+        note: 61,
+        velocity: 100,
+    };
+    assert!(arrangement.renderers[0].send(&unplanned_key).is_err());
+    whole.renderers[0].send(&unplanned_key).unwrap();
+
+    let mut preview = RenderState::new(8_000);
+    preview.score_scope = SoundFontScoreScope::Fixed;
+    preview
+        .load_track_preview(Cow::Borrowed(&project), font, None, 2_000)
+        .unwrap();
+    assert!(preview.renderers[0].prepares_score_regions());
+    preview.renderers[0].send(&unplanned_key).unwrap();
+}
+
 /// A seek into the middle of a hosted crescendo must arrive with the
 /// expression the ramp had reached, not with the phrase's opening value.
 ///
