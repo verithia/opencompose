@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::SystemTime;
 
@@ -555,6 +556,14 @@ fn shared_banks() -> &'static Mutex<SharedBanks> {
     BANKS.get_or_init(|| Mutex::new(SharedBanks::default()))
 }
 
+// A snapshot admitted before invalidation can finish for its caller, but
+// cannot acquire or publish a cache entry from the new generation.
+static BANK_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn bank_cache_epoch() -> u64 {
+    BANK_CACHE_EPOCH.load(Ordering::Relaxed)
+}
+
 /// The canonical path, or the path itself when it does not resolve.
 ///
 /// A bank that was just deleted no longer canonicalizes; its directory still
@@ -593,21 +602,24 @@ impl SoundFont {
     /// the cache entry is valid only for the file's modification time and
     /// length. [`Self::invalidate_shared`] drops an entry outright.
     pub fn load_shared(path: &Path) -> Result<Arc<Self>, Error> {
-        let key = cache_key(path);
-        let identity = file_identity(&key);
         // One lock across the parse: parallel track workers must not each read
-        // a hundred-megabyte bank into memory.
+        // a hundred-megabyte bank into memory. Invalidation waits for this
+        // publication and clears it before releasing the same lock.
         let mut cache = shared_banks()
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let key = cache_key(path);
+        let identity = file_identity(&key);
         if let Some(identity) = identity.as_ref()
             && let Some(font) = cache.get(&key, identity)
         {
             cache.touch(&key);
             return Ok(font);
         }
-        let font = Arc::new(Self::load(path)?);
-        if let Some(identity) = identity {
+        let font = Arc::new(Self::load(&key)?);
+        if let Some(identity) = identity
+            && file_identity(&key).as_ref() == Some(&identity)
+        {
             cache.insert(key, identity, Arc::clone(&font));
         }
         Ok(font)
@@ -617,13 +629,17 @@ impl SoundFont {
     /// This only probes file identity and the cache; it never reads sample data
     /// or takes the global lock while another bank is being decoded.
     fn ready_shared(path: &Path) -> Option<Arc<Self>> {
+        let epoch = bank_cache_epoch();
         let key = cache_key(path);
         let identity = file_identity(&key)?;
-        Self::ready_shared_identity(&key, &identity)
+        Self::ready_shared_identity(&key, &identity, epoch)
     }
 
-    fn ready_shared_identity(key: &Path, identity: &BankIdentity) -> Option<Arc<Self>> {
+    fn ready_shared_identity(key: &Path, identity: &BankIdentity, epoch: u64) -> Option<Arc<Self>> {
         let mut cache = shared_banks().try_lock().ok()?;
+        if bank_cache_epoch() != epoch {
+            return None;
+        }
         let font = cache.get(key, identity)?;
         cache.touch(key);
         Some(font)
@@ -635,10 +651,14 @@ impl SoundFont {
     /// visible immediately even when the filesystem's timestamps are coarse.
     pub fn invalidate_shared(path: &Path) {
         let key = cache_key(path);
-        shared_banks()
+        let mut shared = shared_banks()
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(&key);
+            .unwrap_or_else(|poison| poison.into_inner());
+        BANK_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
+        shared.remove(&key);
+        // Invalidation takes the full-bank lock before the prepared lock.
+        // Neither preparation path holds both locks.
+        prepared::invalidate(&key);
     }
 
     /// Parse a bank from memory.

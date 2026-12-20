@@ -21,11 +21,13 @@ pub(super) struct BankSnapshot {
     pub bytes: Vec<u8>,
     pub(super) key: PathBuf,
     pub(super) identity: BankIdentity,
+    pub(super) epoch: u64,
 }
 
 impl BankSnapshot {
     /// Read a bounded prepared bank snapshot.
     pub fn read(path: &Path) -> Result<Self, InputError> {
+        let epoch = bank_cache_epoch();
         let key = cache_key(path);
         let mut file = std::fs::File::open(path)?;
         let before = BankIdentity::from_metadata(&file.metadata()?);
@@ -38,6 +40,7 @@ impl BankSnapshot {
             bytes,
             key,
             identity: before,
+            epoch,
         })
     }
 
@@ -45,7 +48,8 @@ impl BankSnapshot {
     /// A miss parses this exact admitted snapshot outside the global cache lock;
     /// it never reopens the path or waits behind another bank's decoder.
     pub fn full_font(&self, output_limit: usize) -> Result<Arc<SoundFont>, String> {
-        if let Some(font) = SoundFont::ready_shared_identity(&self.key, &self.identity) {
+        if let Some(font) = SoundFont::ready_shared_identity(&self.key, &self.identity, self.epoch)
+        {
             font.check_preparation_limit(output_limit)
                 .map_err(|error| error.to_string())?;
             return Ok(font);
@@ -56,6 +60,7 @@ impl BankSnapshot {
         );
         if file_identity(&self.key).as_ref() == Some(&self.identity)
             && let Ok(mut cache) = shared_banks().try_lock()
+            && bank_cache_epoch() == self.epoch
         {
             // Another loader may have completed the same snapshot while this
             // one parsed. Reuse its owner; no I/O or decoding occurs under lock.
@@ -216,6 +221,37 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &second));
     }
 
+    #[test]
+    fn invalidated_full_snapshot_cannot_repopulate_or_read_the_new_cache_entry() {
+        let _cache = super::super::super::tests::take_cache_for_test();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("invalidated.sf2");
+        std::fs::write(
+            &path,
+            include_bytes!("../../../../tests/fixtures/minimal-test.sf2"),
+        )
+        .unwrap();
+        let snapshot = BankSnapshot::read(&path).unwrap();
+        let prior = SoundFont::load_shared(&path).unwrap();
+        SoundFont::invalidate_shared(&path);
+        // Keep the exact size and mtime so only explicit invalidation can
+        // distinguish this snapshot from a new admission.
+        assert_eq!(file_identity(&path), Some(snapshot.identity.clone()));
+
+        let late = snapshot.full_font(MAX_LOGICAL_BYTES).unwrap();
+        assert!(!Arc::ptr_eq(&prior, &late));
+        assert!(SoundFont::ready_shared(&path).is_none());
+        let current = SoundFont::load_shared(&path).unwrap();
+        assert!(!Arc::ptr_eq(&late, &current));
+        let repeat = snapshot.full_font(MAX_LOGICAL_BYTES).unwrap();
+        assert!(!Arc::ptr_eq(&repeat, &current));
+        let fresh = BankSnapshot::read(&path)
+            .unwrap()
+            .full_font(MAX_LOGICAL_BYTES)
+            .unwrap();
+        assert!(Arc::ptr_eq(&fresh, &current));
+    }
+
     fn ogg_bank() -> Vec<u8> {
         let mut bank = include_bytes!("../../../../tests/fixtures/minimal-test.sf2").to_vec();
         let ogg = include_bytes!("../../../../tests/fixtures/sf3-tone-22050.ogg");
@@ -239,6 +275,96 @@ mod tests {
         bank[record + 24..record + 28].copy_from_slice(&(ogg.len() as u32).to_le_bytes());
         bank[record + 28..record + 36].fill(0);
         bank
+    }
+
+    #[test]
+    fn streaming_uses_the_exact_prepared_bank_in_either_resident_slot() {
+        use super::super::{remember_prepared, reuse_prepared};
+        use crate::interpret::MidiMessage;
+        use crate::sf2::Sf2Renderer;
+
+        let _cache = super::super::super::tests::take_cache_for_test();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("two-preparations.sf3");
+        let bytes = ogg_bank();
+        std::fs::write(&path, &bytes).unwrap();
+        let make_font = || {
+            let mut font = SoundFont::parse(&bytes).unwrap();
+            font.presets.push(Preset {
+                name: "Second program".into(),
+                bank: 0,
+                program: 1,
+                zones: font.presets[0].zones.clone(),
+            });
+            Arc::new(font)
+        };
+        let first = make_font();
+        let second = make_font();
+        let key = cache_key(&path);
+        let identity = file_identity(&key).unwrap();
+        let epoch = bank_cache_epoch();
+        remember_prepared(key.clone(), identity.clone(), &[true, false], &first, epoch);
+        remember_prepared(
+            key.clone(),
+            identity.clone(),
+            &[false, true],
+            &second,
+            epoch,
+        );
+
+        let change = |program| MidiMessage::ProgramChange {
+            channel: 0,
+            program,
+        };
+        let note = MidiMessage::NoteOn {
+            channel: 0,
+            note: 60,
+            velocity: 100,
+        };
+        let mut older = Sf2Renderer::new_streaming(44_100, &path, [&change(0)], false).unwrap();
+        assert!(std::ptr::eq(older.font(), &*first));
+        older.reset();
+        assert!(older.send(&change(1)).is_err());
+        older.send(&note).unwrap();
+        let mut newer = Sf2Renderer::new_streaming(44_100, &path, [&change(1)], false).unwrap();
+        assert!(std::ptr::eq(newer.font(), &*second));
+        newer.reset();
+        assert!(newer.send(&note).is_err());
+        newer.send(&change(1)).unwrap();
+        newer.send(&note).unwrap();
+        assert!(
+            reuse_prepared(&path, &|_| Ok(vec![true, true]))
+                .unwrap()
+                .is_none()
+        );
+
+        SoundFont::invalidate_shared(&path);
+        assert!(
+            reuse_prepared(&path, &|_| Ok(vec![true, false]))
+                .unwrap()
+                .is_none()
+        );
+        remember_prepared(key, identity, &[true, false], &first, epoch);
+        assert!(
+            reuse_prepared(&path, &|_| Ok(vec![true, false]))
+                .unwrap()
+                .is_none()
+        );
+
+        remember_prepared(
+            cache_key(&path),
+            file_identity(&path).unwrap(),
+            &[true, false],
+            &first,
+            bank_cache_epoch(),
+        );
+        std::fs::write(&path, b"replacement bank").unwrap();
+        assert!(
+            reuse_prepared(&path, &|_| Ok(vec![true, false]))
+                .unwrap()
+                .is_none()
+        );
+        SoundFont::invalidate_shared(&path);
     }
 
     #[test]

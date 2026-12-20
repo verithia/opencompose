@@ -29,7 +29,9 @@ For compressed SF3 banks, live preparation indexes the demuxer's emitted
 packet durations before decoding the admitted program's samples. An Ogg end
 granule alone can understate the PCM produced by a single audio page. Packet
 extents preserve the complete loader's sample addresses without decoding
-unrelated programs or relaxing the preparation memory bound.
+unrelated programs or relaxing the preparation memory bound. Live preparation
+reuses a resident bank when its file identity and exact program admission
+match. Explicit bank invalidation also drops these preparations.
 
 ## Engine adapter
 
