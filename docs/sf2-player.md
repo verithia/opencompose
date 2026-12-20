@@ -38,6 +38,15 @@ that same file revision can reuse the layout while preparing their own
 waveforms for their exact program admissions. The build releases the snapshot
 and layout before playback.
 
+During desktop graph construction, the first active SoundFont source can
+prepare alongside native preset calibration when the request can fund both
+worker limits and at least two distinct native trims need work. Only an
+independent SF3 score source without hosted inserts or parameter warnings
+can move ahead. The builder retains one result, including a possible error,
+and admits it in lane order. Effects and hosted plug-ins keep their usual
+construction order. Speculative preparation may warm the shared bank cache
+even if an earlier lane fails.
+
 For fixed-score playback, preparation indexes every SF3 stream and decodes all
 samples the score can reach, including interpolation neighbors and all velocity
 layers for the score's keys. Playback starts after that work finishes. Drum

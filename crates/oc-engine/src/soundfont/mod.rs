@@ -9,7 +9,7 @@ use std::path::Path;
 
 use crate::interpret::{MidiEvent, MidiMessage};
 use crate::sf2::{DynamicRamp, Sf2Renderer};
-use oc_dsl::ast::{PresetDef, Project, ProjectProperties, Track};
+use oc_dsl::ast::{ParamValue, PresetDef, Project, ProjectProperties, Track};
 
 mod shared;
 
@@ -40,6 +40,26 @@ pub fn is_streaming_source(preset: Option<&PresetDef>) -> bool {
             .is_none_or(|source| source == "soundfont")
             && preset.plugin.is_none()
     })
+}
+
+/// Whether an SF3 lane can be staged without emitting preset parameter
+/// warnings ahead of the other lanes. The file extension is a staging hint;
+/// the normal SoundFont loader still validates the bank.
+pub fn can_stage_streaming_sf3(preset: Option<&PresetDef>, fallback_font: &Path) -> bool {
+    let path = preset
+        .and_then(|preset| preset.file.as_deref())
+        .map_or(fallback_font, Path::new);
+    is_streaming_source(preset)
+        && path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("sf3"))
+        && preset.is_none_or(|preset| {
+            preset
+                .params
+                .iter()
+                .all(|(name, value)| OutputParam::from_preset(name, value).is_some())
+        })
 }
 
 /// One track's hairpin ramps in output frames, shifted by `offset` for a
@@ -84,19 +104,29 @@ pub(crate) fn preset_output(preset: Option<&PresetDef>) -> (f64, f64) {
     let mut gain_db = 0.0;
     let mut pan = 0.0;
     for (name, value) in &preset.params {
-        match name.as_str() {
-            "output.gain" => match value.as_f64() {
-                Some(db) if db.is_finite() => gain_db = db,
-                _ => warn_ignored(preset, name),
-            },
-            "output.pan" => match value.as_f64() {
-                Some(value) if value.is_finite() => pan = value.clamp(-1.0, 1.0),
-                _ => warn_ignored(preset, name),
-            },
-            _ => warn_ignored(preset, name),
+        match OutputParam::from_preset(name, value) {
+            Some(OutputParam::Gain(db)) => gain_db = db,
+            Some(OutputParam::Pan(position)) => pan = position,
+            None => warn_ignored(preset, name),
         }
     }
     (gain_db, pan)
+}
+
+enum OutputParam {
+    Gain(f64),
+    Pan(f64),
+}
+
+impl OutputParam {
+    fn from_preset(name: &str, value: &ParamValue) -> Option<Self> {
+        let value = value.as_f64().filter(|value| value.is_finite())?;
+        match name {
+            "output.gain" => Some(Self::Gain(value)),
+            "output.pan" => Some(Self::Pan(value.clamp(-1.0, 1.0))),
+            _ => None,
+        }
+    }
 }
 
 fn warn_ignored(preset: &PresetDef, name: &str) {
@@ -372,6 +402,25 @@ mod tests {
         let raised = project("output.gain: 3, output.pan: -4");
         assert_eq!(preset_output(raised.presets.first()), (3.0, -1.0));
         assert_eq!(preset_output(None), (0.0, 0.0));
+    }
+
+    #[test]
+    fn stages_only_sf3_with_supported_preset_output() {
+        let fallback = Path::new("bank.SF3");
+        assert!(can_stage_streaming_sf3(None, fallback));
+        assert!(!can_stage_streaming_sf3(None, Path::new("bank.sf2")));
+
+        let mut document = project("output.gain: 3, output.pan: -4");
+        let preset = &mut document.presets[0];
+        assert!(can_stage_streaming_sf3(Some(preset), fallback));
+        preset.file = Some("explicit.sf2".into());
+        assert!(!can_stage_streaming_sf3(Some(preset), fallback));
+        preset.file = Some("explicit.sf3".into());
+        assert!(can_stage_streaming_sf3(Some(preset), Path::new("")));
+        preset.params[0].1 = ParamValue::Number(f64::INFINITY);
+        assert!(!can_stage_streaming_sf3(Some(preset), fallback));
+        preset.params[0] = ("unknown".into(), ParamValue::Number(1.0));
+        assert!(!can_stage_streaming_sf3(Some(preset), fallback));
     }
 
     /// The gain belongs to the source, so the measured gap is the preset's own

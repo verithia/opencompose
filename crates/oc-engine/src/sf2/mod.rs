@@ -101,6 +101,9 @@ mod sends;
 mod voice;
 mod vorbis;
 
+/// Maximum concurrent decoder workers for one SF3 preparation.
+pub(crate) const MAX_SF3_PREPARATION_WORKERS: usize = 8;
+
 pub(crate) use font::StreamingBankPreparation;
 pub use font::{
     EnvelopeShape, Error, Instrument, Preset, SampleBank, SampleHeader, SampleMode, SoundFont,

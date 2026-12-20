@@ -2118,6 +2118,10 @@ impl RenderState {
                         .and_then(|name| presets_by_name.get(name).copied())
                 })
                 .collect();
+            let mut find_staging_lane =
+                oc_engine::loudness::streaming_sf3_overlap_available(worker_options);
+            let mut preceding_trim = false;
+            let mut staging_lane = None;
             let calibration_presets: Vec<_> = source_project
                 .tracks
                 .iter()
@@ -2127,12 +2131,29 @@ impl RenderState {
                     if reuse.keeps_dormant(lane) {
                         return None;
                     }
+                    // The first active SoundFont is the only one we can move
+                    // ahead without changing the shared bank access order.
+                    if find_staging_lane
+                        && !silent_lanes[lane]
+                        && oc_engine::soundfont::is_streaming_source(*preset)
+                    {
+                        find_staging_lane = false;
+                        if preceding_trim
+                            && lane_build::can_stage_sf3(track, *preset, &self.soundfont_path)
+                        {
+                            staging_lane = Some(lane);
+                        }
+                    }
                     let pinned = track
                         .engine_params
                         .iter()
                         .flatten()
                         .any(|(key, _)| key == oc_engine::loudness::TRIM_PARAM);
-                    if pinned { None } else { *preset }
+                    let preset = preset.filter(|_| !pinned)?;
+                    if find_staging_lane && !preceding_trim && !silent_lanes[lane] {
+                        preceding_trim = oc_engine::loudness::can_prepare_in_parallel(preset);
+                    }
+                    Some(preset)
                 })
                 .collect();
             let mut deferred_spans = None;
@@ -2183,17 +2204,33 @@ impl RenderState {
                 .sum();
             progress.plan(source_project.tracks.len(), lane_units + effect_units);
             std::thread::scope(|scope| -> Result<(), String> {
-                scope.spawn(move || {
-                    oc_engine::loudness::prepare_parallel_with_options(
+                let staging_lane = if let Some(lane) = staging_lane.filter(|&lane| !later[lane]) {
+                    let warmup = oc_engine::loudness::NativeTrimWarmup::new(
                         calibration_presets,
                         worker_options,
-                    )
-                });
+                    );
+                    let overlap = warmup.can_overlap();
+                    scope.spawn(move || warmup.prepare());
+                    overlap.then_some(lane)
+                } else {
+                    scope.spawn(move || {
+                        oc_engine::loudness::prepare_parallel_with_options(
+                            calibration_presets,
+                            worker_options,
+                        )
+                    });
+                    None
+                };
                 let mut assets = oc_engine::block_source::StreamingSourceAssets::default();
-                for (lane_index, (track, preset)) in
-                    source_project.tracks.iter().zip(lane_presets).enumerate()
-                {
-                    progress.lane(lane_index, &track.name);
+                let mut staged = None;
+                let staging = staging_lane.into_iter().map(|lane| (lane, true));
+                let ordered = (0..lane_presets.len()).map(|lane| (lane, false));
+                for (lane_index, staging_source) in staging.chain(ordered) {
+                    let track = &source_project.tracks[lane_index];
+                    let preset = lane_presets[lane_index];
+                    if !staging_source {
+                        progress.lane(lane_index, &track.name);
+                    }
                     if reuse.keeps_dormant(lane_index) {
                         self.renderers.push(SmartSource::new(
                             BlockSource::Silent,
@@ -2232,11 +2269,22 @@ impl RenderState {
                     }
                     #[cfg(test)]
                     let source_start = std::time::Instant::now();
-                    let events = self.events_by_track[lane_index]
-                        .iter()
-                        .map(|&index| &self.events[index].event)
-                        .collect::<Vec<_>>();
-                    let lane = lane_build::build_lane(lane_build::LaneInput {
+                    let prepared = if Some(lane_index) == staging_lane && !staging_source {
+                        staged.take()
+                    } else {
+                        None
+                    };
+                    #[cfg(test)]
+                    let report_source = prepared.is_none();
+                    let events = if prepared.is_none() {
+                        self.events_by_track[lane_index]
+                            .iter()
+                            .map(|&index| &self.events[index].event)
+                            .collect::<Vec<_>>()
+                    } else {
+                        Vec::new()
+                    };
+                    let input = lane_build::LaneInput {
                         assets: &mut assets,
                         project,
                         preset_definitions,
@@ -2247,7 +2295,8 @@ impl RenderState {
                         root: self.root.as_deref(),
                         events: &events,
                         silent: silent_lanes[lane_index],
-                        score_scope: if self.score_scope == SoundFontScoreScope::Fixed
+                        score_scope: if prepared.is_none()
+                            && self.score_scope == SoundFontScoreScope::Fixed
                             && self.preview_timing.is_none()
                             && track.performance.is_none()
                             && oc_engine::soundfont::is_streaming_source(preset)
@@ -2266,16 +2315,21 @@ impl RenderState {
                             .then_some(self.performance_events[lane_index].as_slice()),
                         workers: worker_options,
                         instantiations: &self.instrument_instantiations,
-                    })?;
-                    self.source_chains.push(lane.chain);
-                    self.source_specs.push(lane.spec);
-                    self.renderers.push(lane.source);
-                    lane_units_done += crate::build_progress::lane_units(
-                        oc_engine::block_source::hosts_plugin(preset),
-                    );
-                    progress.advance(lane_units_done);
+                    };
+                    if staging_source {
+                        staged = Some(lane_build::prepare_instrument(input));
+                    } else {
+                        let lane = lane_build::build_lane_with_instrument(input, prepared)?;
+                        self.source_chains.push(lane.chain);
+                        self.source_specs.push(lane.spec);
+                        self.renderers.push(lane.source);
+                        lane_units_done += crate::build_progress::lane_units(
+                            oc_engine::block_source::hosts_plugin(preset),
+                        );
+                        progress.advance(lane_units_done);
+                    }
                     #[cfg(test)]
-                    if std::env::var_os("OCP_STREAM_PROFILE").is_some() {
+                    if report_source && std::env::var_os("OCP_STREAM_PROFILE").is_some() {
                         eprintln!(
                             "source_load track={} milliseconds={:.3}",
                             track.name,

@@ -579,13 +579,16 @@ impl IndexPlan {
 }
 
 /// Control-plane preparation only. Worker count comes from the owning request,
-/// capped at eight, and no worker outlives this finite source-ordered operation.
+/// bounded by the SF3 preparation cap. No worker outlives this operation.
 fn parallel_map<T: Send>(
     count: usize,
     options: crate::render_parallel::RenderWorkerOptions,
     operation: impl Fn(usize) -> T + Sync,
 ) -> Result<Vec<T>, String> {
-    let workers = options.workers().min(8).min(count);
+    let workers = options
+        .workers()
+        .min(crate::sf2::MAX_SF3_PREPARATION_WORKERS)
+        .min(count);
     if workers < 2 {
         return Ok((0..count).map(operation).collect());
     }
