@@ -7,7 +7,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use oc_dsl::ast::{PresetDef, Project, Track};
-use oc_engine::block_source::{BlockSource, PerformanceSourcePreparation, SmartSource};
+use oc_engine::block_source::{
+    BlockSource, PerformanceSourcePreparation, SmartSource, StreamingSourceAssets,
+};
 use oc_engine::graph::EffectChain;
 use oc_engine::interpret::MidiMessage;
 use oc_engine::render_parallel::RenderWorkerOptions;
@@ -17,7 +19,7 @@ use super::LaneSpec;
 
 /// What one lane is built from.
 pub(crate) struct LaneInput<'a> {
-    pub samples: &'a mut oc_synth::sampler::SamplePool,
+    pub assets: &'a mut StreamingSourceAssets,
     /// The resolved project the lane belongs to.
     pub project: &'a Project,
     pub preset_definitions: &'a [PresetDef],
@@ -47,7 +49,7 @@ pub(crate) struct Lane {
 /// Build one lane's effect chain and instrument.
 pub(crate) fn build_lane(input: LaneInput<'_>) -> Result<Lane, String> {
     let LaneInput {
-        samples,
+        assets,
         project,
         preset_definitions,
         track,
@@ -92,7 +94,11 @@ pub(crate) fn build_lane(input: LaneInput<'_>) -> Result<Lane, String> {
                 soundfont_path,
                 sample_rate,
                 project.properties.tempo,
-                PerformanceSourcePreparation { commands, workers },
+                PerformanceSourcePreparation {
+                    assets,
+                    commands,
+                    workers,
+                },
                 root,
             ),
             None if let Some(preset) = preset
@@ -118,7 +124,7 @@ pub(crate) fn build_lane(input: LaneInput<'_>) -> Result<Lane, String> {
                 oc_engine::block_source::StreamingSourcePreparation {
                     events,
                     workers,
-                    samples,
+                    assets,
                 },
             ),
         }

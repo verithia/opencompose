@@ -101,6 +101,7 @@ mod sends;
 mod voice;
 mod vorbis;
 
+pub(crate) use font::StreamingBankPreparation;
 pub use font::{
     EnvelopeShape, Error, Instrument, Preset, SampleBank, SampleHeader, SampleMode, SoundFont,
     Zone, attenuation_to_gain,

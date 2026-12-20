@@ -32,6 +32,11 @@ extents preserve the complete loader's sample addresses without decoding
 unrelated programs or relaxing the preparation memory bound. Live preparation
 reuses a resident bank when its file identity and exact program admission
 match. Explicit bank invalidation also drops these preparations.
+During a graph build, preparation retains the most recently indexed SF3
+bank's compressed snapshot and validated sample layout. Other lanes using
+that same file revision can reuse the layout while preparing their own
+waveforms for their exact program admissions. The build releases the snapshot
+and layout before playback.
 
 ## Engine adapter
 

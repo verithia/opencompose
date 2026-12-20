@@ -413,7 +413,7 @@ impl LaneLoadRequest {
             .find(|preset| Some(&preset.name) == track.preset.as_ref());
         let events = self.events.iter().collect::<Vec<_>>();
         lane_build::build_lane(lane_build::LaneInput {
-            samples: &mut Default::default(),
+            assets: &mut Default::default(),
             project: &self.project,
             preset_definitions: &self.preset_definitions,
             track,
@@ -2167,7 +2167,7 @@ impl RenderState {
                         worker_options,
                     )
                 });
-                let mut samples = oc_synth::sampler::SamplePool::default();
+                let mut assets = oc_engine::block_source::StreamingSourceAssets::default();
                 for (lane_index, (track, preset)) in
                     source_project.tracks.iter().zip(lane_presets).enumerate()
                 {
@@ -2215,7 +2215,7 @@ impl RenderState {
                         .map(|&index| &self.events[index].event)
                         .collect::<Vec<_>>();
                     let lane = lane_build::build_lane(lane_build::LaneInput {
-                        samples: &mut samples,
+                        assets: &mut assets,
                         project,
                         preset_definitions,
                         track,
@@ -3498,6 +3498,7 @@ impl RenderState {
                 self.sample_rate,
                 tempo,
                 oc_engine::block_source::PerformanceSourcePreparation {
+                    assets: &mut Default::default(),
                     commands,
                     workers: self.worker_options,
                 },
@@ -3516,7 +3517,7 @@ impl RenderState {
                 tempo,
                 self.root.as_deref(),
                 oc_engine::block_source::StreamingSourcePreparation {
-                    samples: &mut Default::default(),
+                    assets: &mut Default::default(),
                     events: &events,
                     workers: self.worker_options,
                 },
@@ -3670,7 +3671,7 @@ fn build_lanes(
     };
     let (lane_project, lane_targets) = split_source_lanes(project)?;
     let mut lanes = Vec::new();
-    let mut samples = oc_synth::sampler::SamplePool::default();
+    let mut assets = oc_engine::block_source::StreamingSourceAssets::default();
     for (lane, &target) in lane_project.tracks.iter().zip(&lane_targets) {
         if !tracks.contains(&target) {
             continue;
@@ -3690,7 +3691,7 @@ fn build_lanes(
             .find(|p| Some(&p.name) == lane.preset.as_ref());
         let messages = events.iter().map(|event| &event.event).collect::<Vec<_>>();
         let built = lane_build::build_lane(lane_build::LaneInput {
-            samples: &mut samples,
+            assets: &mut assets,
             project,
             preset_definitions,
             track: &lane,

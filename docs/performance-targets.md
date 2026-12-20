@@ -95,9 +95,8 @@ Rules:
   largest source of spread between runs; a number taken without the tier is not
   comparable with one taken with it.
 - **Warm binary.** Build first; the harness does not count compilation.
-- **`OCP_RENDER_THREADS=4`** is the four-core constraint on a machine with more
-  cores. Without it the render uses the machine's parallelism and the number is
-  not comparable.
+- **`OCP_RENDER_THREADS=4`** sets the worker budget for the CLI and engine
+  benchmarks above. Keep the same budget when comparing their results.
 - **Release build** for the published number. A debug number may be quoted only
   with the profile named, and never against these targets.
 - **Throughput = rendered seconds ÷ wall seconds**, measured around the render
@@ -119,15 +118,24 @@ For a cold simulated-device sample, run the following command once per
 process. Repeat it three times and report the median. Set `OCP_STREAM_PRELOAD=1`
 to press Play immediately after queuing the open warm-up. Leave it unset to
 start without preload. `OCP_PROFILE_PLAYBACK=1` includes preparation timings.
+The desktop render thread takes its worker budget from `gui-settings.yaml`.
+The GUI test commands use a fresh process-private configuration and follow
+the machine's available parallelism by default. Report the worker budget with
+the results. To pin the budget in a GUI test, have the harness save
+`render_threads: 4` and `parallel_tracks: true` in its private settings before
+preparing playback. GUI tests ignore `OPENCOMPOSE_CONFIG_DIR`, and
+`OCP_RENDER_THREADS` affects only the CLI and engine defaults.
+
 For a calibration-cache comparison, point `OCP_PRESET_TRIM_CACHE_DIR` at
 an empty directory on the first run and reuse it for a fresh-process hit.
 Release builds use the per-user cache automatically. The bounded cache holds
 exact gains from the existing calibration probe for self-contained native
-presets. File-backed presets and hosted effects still measure on the existing
-path.
+presets. It keeps up to 512 records and can retain four presets that map to
+the same group of slots. Lookups verify the complete preset key. File-backed
+presets and hosted effects still measure on the existing path.
 
 ```sh
-OCP_STREAM_PROJECT="$PWD/examples/opensynth_showcase.ocp" OCP_RENDER_THREADS=4 \
+OCP_STREAM_PROJECT="$PWD/examples/opensynth_showcase.ocp" \
   taskpolicy -t 0 cargo test -p oc-gui --profile perf --lib -- \
   first_block_tests::review_fresh_project_first_block --ignored --exact --nocapture
 ```
@@ -145,7 +153,7 @@ and use the same idle delay in each pair. Repeat with
 `OCP_PRESET_REPLACE_IDLE_MS=0` for an immediate press.
 
 ```sh
-OCP_PRESET_REPLACE_CONTROL=0 OCP_PRESET_REPLACE_IDLE_MS=1000 OCP_RENDER_THREADS=4 \
+OCP_PRESET_REPLACE_CONTROL=0 OCP_PRESET_REPLACE_IDLE_MS=1000 \
   taskpolicy -t 0 cargo test -p oc-gui --profile perf --lib -- \
   first_block_tests::review_first_block_after_clip_preset_replace --ignored --exact --nocapture
 ```
