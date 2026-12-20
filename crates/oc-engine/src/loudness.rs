@@ -20,6 +20,9 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use md5::{Digest, Md5};
 
+use crate::render_parallel::RenderWorkerOptions;
+use crate::sf2::MAX_SF3_PREPARATION_WORKERS;
+
 /// Loudness the law holds a patch near, in dBFS RMS.
 ///
 /// The factory bank's 62 patches measure -23.82 dBFS RMS at the median on this
@@ -51,6 +54,7 @@ const PROBE_TEMPO: f64 = 140.0;
 const LOW_CUTOFF_HZ: f64 = 500.0;
 /// At or above this cutoff the figure stays where it is.
 const MID_CUTOFF_HZ: f64 = 1_200.0;
+const MAX_NATIVE_WARMUP_WORKERS: usize = 4;
 
 type TrimKey = [u8; 16];
 type TrimCache = Mutex<TrimEntries>;
@@ -298,28 +302,64 @@ fn uses_external_assets(preset: &PresetDef) -> bool {
 
 /// Warm independent native patches before the streaming graph needs them.
 pub fn prepare_parallel<'a>(presets: impl IntoIterator<Item = &'a PresetDef>) {
-    prepare_parallel_with_options(
-        presets,
-        crate::render_parallel::RenderWorkerOptions::default(),
-    );
+    prepare_parallel_with_options(presets, RenderWorkerOptions::default());
 }
 
 /// Warm patches using the same worker snapshot as the owning render request.
 pub fn prepare_parallel_with_options<'a>(
     presets: impl IntoIterator<Item = &'a PresetDef>,
-    worker_options: crate::render_parallel::RenderWorkerOptions,
+    worker_options: RenderWorkerOptions,
 ) {
-    let mut queue = TrimQueue::new(presets);
-    let workers = worker_options.workers().min(4).min(queue.pending.len());
-    if workers < 2 {
-        return;
+    NativeTrimWarmup::new(presets, worker_options).prepare();
+}
+
+/// Pending native trim work for one streaming graph build.
+pub struct NativeTrimWarmup<'a> {
+    queue: TrimQueue<'a>,
+    workers: usize,
+}
+
+impl<'a> NativeTrimWarmup<'a> {
+    /// Collect eligible, distinct native presets whose trims still need owners.
+    pub fn new(
+        presets: impl IntoIterator<Item = &'a PresetDef>,
+        worker_options: RenderWorkerOptions,
+    ) -> Self {
+        Self::from_queue(TrimQueue::new(presets), worker_options)
     }
-    queue.prioritize_warmup(workers);
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| queue.prepare(None));
+
+    fn from_queue(queue: TrimQueue<'a>, worker_options: RenderWorkerOptions) -> Self {
+        let workers = worker_options
+            .workers()
+            .min(MAX_NATIVE_WARMUP_WORKERS)
+            .min(queue.pending.len());
+        Self { queue, workers }
+    }
+
+    /// Whether there are at least two pending native probes to warm while
+    /// building lanes. The caller checks SF3 budget separately.
+    pub fn can_overlap(&self) -> bool {
+        self.workers >= 2
+    }
+
+    /// Complete the plan using the request's native warmup budget.
+    pub fn prepare(mut self) {
+        if !self.can_overlap() {
+            return;
         }
-    });
+        self.queue.prioritize_warmup(self.workers);
+        std::thread::scope(|scope| {
+            for _ in 0..self.workers {
+                scope.spawn(|| self.queue.prepare(None));
+            }
+        });
+    }
+}
+
+/// Whether the render budget can cover full native warmup and SF3
+/// preparation concurrently.
+pub fn streaming_sf3_overlap_available(options: RenderWorkerOptions) -> bool {
+    options.workers() >= MAX_NATIVE_WARMUP_WORKERS + MAX_SF3_PREPARATION_WORKERS
 }
 
 /// Use the same calibration identity and eligibility for live and offline
@@ -334,11 +374,15 @@ pub(crate) struct TrimQueue<'a> {
 
 impl<'a> TrimQueue<'a> {
     pub(crate) fn new(presets: impl IntoIterator<Item = &'a PresetDef>) -> Self {
+        Self::new_in(&TRIMS, presets)
+    }
+
+    fn new_in(cache: &TrimCache, presets: impl IntoIterator<Item = &'a PresetDef>) -> Self {
         let mut keys = HashSet::new();
         let mut queue = Self::default();
         for preset in presets.into_iter().filter(|p| can_prepare_in_parallel(p)) {
             let key = preset_key(preset);
-            if TRIMS
+            if cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .entries
@@ -754,6 +798,39 @@ mod tests {
         cancel.cancel();
         assert_eq!(queue.claim(Some(&cancel)), None);
         assert_eq!(queue.next.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn streaming_sf3_overlap_requires_capacity_for_both_worker_caps() {
+        let threshold = MAX_NATIVE_WARMUP_WORKERS + MAX_SF3_PREPARATION_WORKERS;
+        let budget =
+            |workers| RenderWorkerOptions::new(std::num::NonZeroUsize::new(workers).unwrap());
+        assert!(!streaming_sf3_overlap_available(budget(threshold - 1)));
+        assert!(streaming_sf3_overlap_available(budget(threshold)));
+    }
+
+    #[test]
+    fn native_trim_warmup_overlap_requires_distinct_pending_presets() {
+        let cache = TrimCache::default();
+        let first = preset("output.gain: 0.24");
+        let mut duplicate = first.clone();
+        duplicate.name = "same patch".into();
+        let second = preset("output.gain: 0.32");
+        let options = RenderWorkerOptions::new(std::num::NonZeroUsize::new(12).unwrap());
+
+        let plan = |presets: &[&PresetDef]| {
+            NativeTrimWarmup::from_queue(
+                TrimQueue::new_in(&cache, presets.iter().copied()),
+                options,
+            )
+            .can_overlap()
+        };
+        assert!(!plan(&[&first]));
+        assert!(!plan(&[&first, &duplicate]));
+        assert!(plan(&[&first, &duplicate, &second]));
+
+        memoized_trim(&cache, preset_key(&first), || Some(-2.5));
+        assert!(!plan(&[&first, &duplicate, &second]));
     }
 
     #[test]

@@ -7193,6 +7193,48 @@ fn closed_soundfont_score_requires_program_and_bank_setup_at_origin() {
     }
 }
 
+/// Run in a fresh process so the first load can overlap and the second
+/// load sees completed trims. Both must publish the same ordered sources.
+#[test]
+#[ignore = "runs the full reference arrangement and the bundled SF3 bank"]
+fn mixed_bank_cold_and_warm_loads_have_identical_audio() {
+    use super::*;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let project =
+        crate::probe_project::read(&root.join("../../../../benchmarks/session-20tracks.ocp"))
+            .unwrap();
+    let font = root.join("resources/soundfonts/FluidR3Mono_GM.sf3");
+    let render = || {
+        let mut state = RenderState::new(48_000);
+        state.score_scope = SoundFontScoreScope::Fixed;
+        state.load_project(&project, font.clone()).unwrap();
+        assert!(
+            state
+                .renderers
+                .iter()
+                .any(|source| source.prepares_score_regions())
+        );
+        let mut audio = Vec::new();
+        for _ in 0..32 {
+            audio.extend(state.render_chunk(512));
+        }
+        assert!(!state.processing_failed());
+        assert!(audio.iter().any(|v| v.abs() > 1e-5));
+        (
+            state
+                .instrument_instantiations
+                .load(std::sync::atomic::Ordering::Relaxed),
+            audio.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+        )
+    };
+    let (count, cold) = render();
+    let (again, warm) = render();
+    assert_eq!(count, again);
+    assert_eq!(cold.len(), 32 * 512 * 2);
+    assert!(cold == warm, "cold and warm stereo samples differ");
+}
+
 #[test]
 #[ignore = "indexes the bundled SF3 bank; run separately from timing-sensitive worker tests"]
 fn fixed_score_soundfont_matches_whole_program_through_seek_and_loop_chase() {
