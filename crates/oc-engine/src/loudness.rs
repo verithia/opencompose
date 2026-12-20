@@ -77,8 +77,11 @@ impl TrimEntries {
 
 // Bump for changes to the on-disk record format.
 const TRIM_CACHE_VERSION: &str = "1";
-// One entry per slot. A collision replaces the slot and never reuses its value.
 const TRIM_CACHE_SLOTS: u16 = 512;
+const TRIM_CACHE_WAYS: u16 = 4;
+const TRIM_CACHE_SETS: u16 = TRIM_CACHE_SLOTS / TRIM_CACHE_WAYS;
+static TRIM_SET_WRITERS: [Mutex<()>; TRIM_CACHE_SETS as usize] =
+    [const { Mutex::new(()) }; TRIM_CACHE_SETS as usize];
 
 /// Trim in dB that the preset's instrument applies to its master gain.
 ///
@@ -214,28 +217,73 @@ fn trim_cache_dir() -> Option<PathBuf> {
     Some(media_dir.parent()?.join("preset-trims"))
 }
 
-fn trim_slot(dir: &Path, key: TrimKey) -> PathBuf {
-    let slot = u16::from_le_bytes([key[0], key[1]]) % TRIM_CACHE_SLOTS;
+fn primary_trim_slot(key: TrimKey) -> u16 {
+    u16::from_le_bytes([key[0], key[1]]) % TRIM_CACHE_SLOTS
+}
+
+fn trim_slot(dir: &Path, key: TrimKey, way: u16) -> PathBuf {
+    // Way zero retains the direct slot, so an existing record remains readable.
+    let slot = (primary_trim_slot(key) + way * TRIM_CACHE_SETS) % TRIM_CACHE_SLOTS;
     dir.join(format!("{slot:03x}.trim"))
 }
 
-fn read_trim(dir: &Path, key: TrimKey) -> Option<f64> {
+fn read_trim_entry(path: &Path) -> Option<(TrimKey, f64)> {
     let mut entry = [0; 24];
-    let mut file = std::fs::File::open(trim_slot(dir, key)).ok()?;
+    let mut file = oc_audio::bounded_file::open_regular_no_follow(path).ok()?;
     file.read_exact(&mut entry).ok()?;
-    if entry[..16] != key || file.read(&mut [0]).ok()? != 0 {
+    if file.read(&mut [0]).ok()? != 0 {
         return None;
     }
+    let key = entry[..16].try_into().ok()?;
     let trim = f64::from_le_bytes(entry[16..].try_into().ok()?);
-    (trim.is_finite() && trim.abs() <= MAX_TRIM_DB).then_some(trim)
+    valid_trim(trim).then_some((key, trim))
+}
+
+fn valid_trim(trim: f64) -> bool {
+    trim.is_finite() && trim.abs() <= MAX_TRIM_DB
+}
+
+fn read_trim(dir: &Path, key: TrimKey) -> Option<f64> {
+    (0..TRIM_CACHE_WAYS).find_map(|way| {
+        let (stored, trim) = read_trim_entry(&trim_slot(dir, key, way))?;
+        (stored == key).then_some(trim)
+    })
 }
 
 fn write_trim(dir: &Path, key: TrimKey, trim: f64) {
+    if !valid_trim(trim) {
+        return;
+    }
     let mut entry = [0; 24];
     entry[..16].copy_from_slice(&key);
     entry[16..].copy_from_slice(&trim.to_le_bytes());
-    // The cache is optional. A read-only or full disk cannot stop a render.
-    let _ = oc_audio::private_fs::write_atomic(&trim_slot(dir, key), &entry);
+    // Only the short publication step takes the set's writer lock. Readers
+    // and other processes see complete records through the atomic rename.
+    let primary = trim_slot(dir, key, 0);
+    let _ = oc_audio::private_fs::write_atomic_with_publish(&primary, &entry, |staged, _| {
+        let set = usize::from(primary_trim_slot(key) % TRIM_CACHE_SETS);
+        let _writer = TRIM_SET_WRITERS[set]
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut available = None;
+        for way in 0..TRIM_CACHE_WAYS {
+            let path = trim_slot(dir, key, way);
+            match read_trim_entry(&path) {
+                Some((stored, _)) if stored == key => return std::fs::remove_file(staged),
+                Some(_) => {}
+                None => {
+                    available.get_or_insert(path);
+                }
+            }
+        }
+        // Only a full set needs a replacement. Use a different part of the
+        // key to distribute evictions among keys that share the same set.
+        let victim = available.unwrap_or_else(|| {
+            let way = u16::from(key[2]) % TRIM_CACHE_WAYS;
+            trim_slot(dir, key, way)
+        });
+        std::fs::rename(staged, victim)
+    });
 }
 
 fn uses_external_assets(preset: &PresetDef) -> bool {
@@ -761,7 +809,12 @@ mod tests {
         let key = preset_key(&original);
         let measured = trim_from_rms(measure_preset(&original, None).unwrap());
         assert!(read_trim(dir.path(), key).is_none());
-        write_trim(dir.path(), key, measured);
+        // A single direct-slot record remains readable without migration.
+        let path = trim_slot(dir.path(), key, 0);
+        let mut record = [0; 24];
+        record[..16].copy_from_slice(&key);
+        record[16..].copy_from_slice(&measured.to_le_bytes());
+        std::fs::write(&path, record).unwrap();
         let mut renamed = original.clone();
         renamed.name = "same sound".into();
         assert_eq!(
@@ -772,18 +825,63 @@ mod tests {
         );
         assert!(read_trim(dir.path(), preset_key(&preset("output.gain: 0.8"))).is_none());
 
-        let mut collision = key;
-        collision[2] ^= 1;
-        assert_eq!(trim_slot(dir.path(), collision), trim_slot(dir.path(), key));
-        write_trim(dir.path(), collision, -3.25);
+        record[16..].copy_from_slice(&f64::NAN.to_le_bytes());
+        std::fs::write(&path, record).unwrap();
         assert!(read_trim(dir.path(), key).is_none());
-        assert_eq!(read_trim(dir.path(), collision), Some(-3.25));
-
-        write_trim(dir.path(), key, f64::NAN);
+        record[16..].copy_from_slice(&(MAX_TRIM_DB + 1.0).to_le_bytes());
+        std::fs::write(&path, record).unwrap();
         assert!(read_trim(dir.path(), key).is_none());
-        std::fs::write(trim_slot(dir.path(), key), b"partial record").unwrap();
+        record[16..].copy_from_slice(&measured.to_le_bytes());
+        std::fs::write(&path, [record.as_slice(), &[0]].concat()).unwrap();
         assert!(read_trim(dir.path(), key).is_none());
+        std::fs::write(&path, b"partial record").unwrap();
+        assert!(read_trim(dir.path(), key).is_none());
+        write_trim(dir.path(), key, measured);
+        assert_eq!(
+            read_trim(dir.path(), key).unwrap().to_bits(),
+            measured.to_bits()
+        );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn disk_trim_collisions_coexist_until_the_set_fills() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = |index: u16| {
+            let mut key = [0; 16];
+            key[2] = index as u8;
+            key
+        };
+        let start = std::sync::Barrier::new(usize::from(TRIM_CACHE_WAYS));
+        std::thread::scope(|scope| {
+            for index in 0..TRIM_CACHE_WAYS {
+                let path = dir.path();
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    write_trim(path, key(index), -f64::from(index));
+                });
+            }
+        });
+        for index in 0..TRIM_CACHE_WAYS {
+            assert_eq!(
+                read_trim(dir.path(), key(index)).unwrap().to_bits(),
+                (-f64::from(index)).to_bits(),
+            );
+        }
+
+        write_trim(dir.path(), key(TRIM_CACHE_WAYS), -8.5);
+        assert_eq!(read_trim(dir.path(), key(TRIM_CACHE_WAYS)), Some(-8.5));
+        assert_eq!(
+            (0..TRIM_CACHE_WAYS)
+                .filter(|&index| read_trim(dir.path(), key(index)).is_some())
+                .count(),
+            usize::from(TRIM_CACHE_WAYS - 1),
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            usize::from(TRIM_CACHE_WAYS),
+        );
     }
 
     #[test]
