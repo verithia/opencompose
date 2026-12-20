@@ -194,52 +194,71 @@ impl Sf2Renderer {
         drum_channel: bool,
         workers: crate::render_parallel::RenderWorkerOptions,
     ) -> Result<Self, String> {
+        Self::new_streaming_in(
+            sample_rate,
+            soundfont_path,
+            events,
+            drum_channel,
+            workers,
+            &mut Default::default(),
+        )
+    }
+
+    pub(crate) fn new_streaming_in<'a>(
+        sample_rate: u32,
+        soundfont_path: &Path,
+        events: impl IntoIterator<Item = &'a MidiMessage>,
+        drum_channel: bool,
+        workers: crate::render_parallel::RenderWorkerOptions,
+        preparation: &mut super::StreamingBankPreparation,
+    ) -> Result<Self, String> {
         if sample_rate == 0 {
             return Err("SoundFont render sample rate must be positive".into());
         }
         // Collected so the admission plan can run more than once: a cached
         // preparation is checked against this project's program set.
         let events: Vec<&MidiMessage> = events.into_iter().collect();
-        let prepared = super::font::prepare_streaming(soundfont_path, workers, |font| {
-            let mut planner = Self::from_font(font, sample_rate);
-            planner.drum_channel.set(drum_channel);
-            let mut admitted = vec![false; planner.font.presets.len()];
-            let mut any_message = false;
-            for message in events.iter().copied() {
-                any_message = true;
-                let selected_channel = match message {
-                    MidiMessage::NoteOn {
-                        channel, velocity, ..
-                    } if *velocity > 0 => {
-                        // Planning refreshes channel-10 bank semantics but never
-                        // creates a voice or reads the zero-backed waveform.
-                        let channel = usize::from(*channel).min(15);
-                        planner.refresh_drum_state(channel);
-                        Some(channel)
-                    }
-                    MidiMessage::NoteOn { .. } => None,
-                    _ => {
-                        planner.send(message)?;
-                        match message {
-                            MidiMessage::ProgramChange { channel, .. } => {
-                                Some(usize::from(*channel).min(15))
-                            }
-                            _ => None,
+        let prepared =
+            super::font::prepare_streaming(preparation, soundfont_path, workers, |font| {
+                let mut planner = Self::from_font(font, sample_rate);
+                planner.drum_channel.set(drum_channel);
+                let mut admitted = vec![false; planner.font.presets.len()];
+                let mut any_message = false;
+                for message in events.iter().copied() {
+                    any_message = true;
+                    let selected_channel = match message {
+                        MidiMessage::NoteOn {
+                            channel, velocity, ..
+                        } if *velocity > 0 => {
+                            // Planning refreshes channel-10 bank semantics but never
+                            // creates a voice or reads the zero-backed waveform.
+                            let channel = usize::from(*channel).min(15);
+                            planner.refresh_drum_state(channel);
+                            Some(channel)
                         }
+                        MidiMessage::NoteOn { .. } => None,
+                        _ => {
+                            planner.send(message)?;
+                            match message {
+                                MidiMessage::ProgramChange { channel, .. } => {
+                                    Some(usize::from(*channel).min(15))
+                                }
+                                _ => None,
+                            }
+                        }
+                    };
+                    if let Some(channel) = selected_channel
+                        && let Some(index) = planner.channels[channel].preset
+                    {
+                        admitted[index] = true;
                     }
-                };
-                if let Some(channel) = selected_channel
-                    && let Some(index) = planner.channels[channel].preset
-                {
+                }
+                // An empty source remains usable for its default live keyboard.
+                if !any_message && let Some(index) = planner.channels[0].preset {
                     admitted[index] = true;
                 }
-            }
-            // An empty source remains usable for its default live keyboard.
-            if !any_message && let Some(index) = planner.channels[0].preset {
-                admitted[index] = true;
-            }
-            Ok(admitted)
-        })?;
+                Ok(admitted)
+            })?;
         let mut renderer = Self::from_font(prepared.font, sample_rate);
         renderer.admitted_presets = prepared.admitted;
         renderer.drum_channel.set(drum_channel);

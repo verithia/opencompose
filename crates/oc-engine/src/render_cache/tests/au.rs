@@ -134,6 +134,7 @@ fn au_performance_keeps_controller_timing_in_export_and_streaming() {
             RATE,
             120.0,
             PerformanceSourcePreparation {
+                assets: &mut Default::default(),
                 commands: &commands,
                 workers: Default::default(),
             },

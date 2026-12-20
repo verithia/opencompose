@@ -126,13 +126,32 @@ impl SoundFontRenderer {
         drum_channel: bool,
         workers: crate::render_parallel::RenderWorkerOptions,
     ) -> Result<Self, String> {
+        Self::new_streaming_in(
+            sample_rate,
+            soundfont_path,
+            events,
+            drum_channel,
+            workers,
+            &mut Default::default(),
+        )
+    }
+
+    pub(crate) fn new_streaming_in<'a>(
+        sample_rate: u32,
+        soundfont_path: &Path,
+        events: impl IntoIterator<Item = &'a MidiMessage>,
+        drum_channel: bool,
+        workers: crate::render_parallel::RenderWorkerOptions,
+        preparation: &mut crate::sf2::StreamingBankPreparation,
+    ) -> Result<Self, String> {
         Ok(Self {
-            player: Sf2Renderer::new_streaming_with_options(
+            player: Sf2Renderer::new_streaming_in(
                 sample_rate,
                 soundfont_path,
                 events,
                 drum_channel,
                 workers,
+                preparation,
             )?,
             sample_rate,
             cancel: None,

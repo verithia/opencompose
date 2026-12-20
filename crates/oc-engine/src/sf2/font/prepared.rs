@@ -1,5 +1,6 @@
 //! Control-plane SF3 preparation with the complete bank's logical addresses.
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::Mutex;
 
 use super::*;
@@ -14,13 +15,29 @@ pub(in crate::sf2) struct PreparedFont {
     pub admitted: Option<Box<[bool]>>,
 }
 
+/// Compressed input and resolved metadata for the last bank in a graph build.
+/// A renderer owns its prepared waveform and never retains this scratch.
+#[derive(Default)]
+pub(crate) struct StreamingBankPreparation {
+    last: Option<IndexedBank>,
+    #[cfg(test)]
+    reads: usize,
+    #[cfg(test)]
+    indexes: usize,
+}
+
+struct IndexedBank {
+    input: input::BankSnapshot,
+    plan: IndexPlan,
+}
+
 /// Prepared banks reused for the same program admission. Each entry
 /// holds a whole logical waveform, so only the newest few stay resident.
 const PREPARED_RESIDENT: usize = 2;
 
 struct PreparedEntry {
     key: PathBuf,
-    identity: BankIdentity,
+    stamp: FileStamp,
     admitted: Vec<bool>,
     font: Arc<SoundFont>,
 }
@@ -41,21 +58,23 @@ pub(super) fn invalidate(key: &Path) {
 /// Selection uses the same preset table for every indexed preparation of a
 /// file. Check both cache slots before reading and decoding the bank again.
 fn reuse_prepared(
-    path: &Path,
+    bank: &BankFile,
     select: &impl Fn(Arc<SoundFont>) -> Result<Vec<bool>, String>,
 ) -> Result<Option<PreparedFont>, String> {
-    let key = cache_key(path);
-    let Some(identity) = file_identity(&key) else {
+    let Some(stamp) = bank.stamp else {
         return Ok(None);
     };
     let candidates: Vec<_> = {
         let cache = prepared_banks()
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        if bank_cache_epoch() != bank.epoch {
+            return Ok(None);
+        }
         cache
             .iter()
             .rev()
-            .filter(|entry| entry.key == key && entry.identity == identity)
+            .filter(|entry| entry.key == bank.key && entry.stamp == stamp)
             .cloned()
             .collect()
     };
@@ -87,7 +106,7 @@ fn check_admission(font: &SoundFont, admitted: &[bool]) -> Result<(), String> {
 
 fn remember_prepared(
     key: PathBuf,
-    identity: BankIdentity,
+    stamp: FileStamp,
     admitted: &[bool],
     font: &Arc<SoundFont>,
     epoch: u64,
@@ -98,12 +117,10 @@ fn remember_prepared(
     if bank_cache_epoch() != epoch {
         return;
     }
-    cache.retain(|entry| {
-        !(entry.key == key && entry.identity == identity && entry.admitted == admitted)
-    });
+    cache.retain(|entry| !(entry.key == key && entry.stamp == stamp && entry.admitted == admitted));
     cache.push_back(Arc::new(PreparedEntry {
         key,
-        identity,
+        stamp,
         admitted: admitted.to_vec(),
         font: Arc::clone(font),
     }));
@@ -113,11 +130,15 @@ fn remember_prepared(
 }
 
 pub(in crate::sf2) fn prepare_streaming(
+    preparation: &mut StreamingBankPreparation,
     path: &Path,
     workers: crate::render_parallel::RenderWorkerOptions,
     select: impl Fn(Arc<SoundFont>) -> Result<Vec<bool>, String>,
 ) -> Result<PreparedFont, String> {
-    if let Some(font) = SoundFont::ready_shared(path) {
+    let bank = BankFile::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if let Some(stamp) = &bank.stamp
+        && let Some(font) = SoundFont::ready_shared_identity(&bank.key, stamp, bank.epoch)
+    {
         font.check_preparation_limit(MAX_LOGICAL_BYTES)
             .map_err(|error| error.to_string())?;
         return Ok(PreparedFont {
@@ -125,34 +146,72 @@ pub(in crate::sf2) fn prepare_streaming(
             admitted: None,
         });
     }
-    if let Some(prepared) = reuse_prepared(path, &select)? {
+    if let Some(prepared) = reuse_prepared(&bank, &select)? {
         return Ok(prepared);
     }
-    let started = std::time::Instant::now();
-    let input =
-        input::BankSnapshot::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    log::debug!(
-        "phase=read milliseconds={:.3}",
-        started.elapsed().as_secs_f64() * 1000.0
-    );
-    crate::sf2::progress::report("read", 0, 0);
-    let indexed_at = std::time::Instant::now();
-    let raw = RawBank::parse(&input.bytes).map_err(|error| error.to_string())?;
-    let indexed = match index(raw, workers, MAX_LOGICAL_BYTES) {
-        Ok(indexed) => indexed,
-        Err(IndexFailure::Unindexable(reason)) => return complete_fallback(&input, reason),
-        Err(error @ IndexFailure::LogicalLimit { .. }) => return Err(error.to_string()),
-    };
-    let Indexed {
-        mut font,
-        original,
-        smpl,
-    } = indexed.allocate()?;
-    log::debug!(
-        "phase=index milliseconds={:.3}",
-        indexed_at.elapsed().as_secs_f64() * 1000.0
-    );
-    crate::sf2::progress::report("index", 0, 0);
+    let mut unqualified = None;
+    if !preparation
+        .last
+        .as_ref()
+        .is_some_and(|indexed| indexed.input.matches(&bank))
+    {
+        // Drop the old compressed input before reading a different bank.
+        preparation.last = None;
+        let started = std::time::Instant::now();
+        let input = input::BankSnapshot::read_open(bank)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        #[cfg(test)]
+        {
+            preparation.reads += 1;
+        }
+        log::debug!(
+            "phase=read milliseconds={:.3}",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        crate::sf2::progress::report("read", 0, 0);
+        let indexed_at = std::time::Instant::now();
+        let mut raw = RawBank::parse(&input.bytes).map_err(|error| error.to_string())?;
+        #[cfg(test)]
+        {
+            preparation.indexes += 1;
+        }
+        let samples = match index(&raw, &input.bytes, workers, MAX_LOGICAL_BYTES) {
+            Ok(samples) => samples,
+            Err(IndexFailure::Unindexable(reason)) => return complete_fallback(&input, reason),
+            Err(error @ IndexFailure::LogicalLimit { .. }) => return Err(error.to_string()),
+        };
+        let original = std::mem::take(&mut raw.region.sample_headers);
+        let layout = raw
+            .layout(samples.frames, samples.rewritten)
+            .map_err(|error| error.to_string())?;
+        let indexed = IndexedBank {
+            input,
+            plan: IndexPlan {
+                layout,
+                original,
+                smpl: samples.smpl,
+                frames: samples.frames,
+            },
+        };
+        if indexed.input.stamp.is_some() {
+            preparation.last = Some(indexed);
+        } else {
+            unqualified = Some(indexed);
+        }
+        log::debug!(
+            "phase=index milliseconds={:.3}",
+            indexed_at.elapsed().as_secs_f64() * 1000.0
+        );
+        crate::sf2::progress::report("index", 0, 0);
+    }
+    let IndexedBank { input, plan } = preparation
+        .last
+        .as_ref()
+        .or(unqualified.as_ref())
+        .expect("indexed bank for this request");
+    let original = &plan.original;
+    let smpl = &input.bytes[plan.smpl.clone()];
+    let mut font = plan.allocate()?;
     let selected_at = std::time::Instant::now();
     let admitted = select(Arc::clone(&font))?;
     log::debug!(
@@ -229,7 +288,7 @@ pub(in crate::sf2) fn prepare_streaming(
             // complete parse instead of refusing the whole bank.
             Err(SampleDecodeError::Limit) => {
                 return complete_fallback(
-                    &input,
+                    input,
                     format!("sample '{}' streams past its indexed span", header.name),
                 );
             }
@@ -239,7 +298,7 @@ pub(in crate::sf2) fn prepare_streaming(
             // A duration guess must never move neighboring samples or leave an
             // admitted zone backed by placeholders. Use the original full path.
             return complete_fallback(
-                &input,
+                input,
                 format!(
                     "sample '{}' decoded {} points, indexed {}",
                     header.name,
@@ -266,14 +325,10 @@ pub(in crate::sf2) fn prepare_streaming(
         "prepared {decoded_count} of {} SF3 samples for admitted streaming programs",
         original.len(),
     ));
-    if file_identity(&input.key).as_ref() == Some(&input.identity) {
-        remember_prepared(
-            input.key.clone(),
-            input.identity.clone(),
-            &admitted,
-            &font,
-            input.epoch,
-        );
+    if let Some(stamp) = input.stamp
+        && file_identity(&input.key) == Some(stamp)
+    {
+        remember_prepared(input.key.clone(), stamp, &admitted, &font, input.epoch);
     }
     Ok(PreparedFont {
         font,
@@ -290,12 +345,6 @@ fn complete_fallback(
         font: input.full_font(MAX_LOGICAL_BYTES)?,
         admitted: None,
     })
-}
-
-struct Indexed<'a> {
-    font: Arc<SoundFont>,
-    original: Vec<SampleHeader>,
-    smpl: &'a [u8],
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -317,10 +366,11 @@ impl From<&str> for IndexFailure {
 }
 
 fn index(
-    raw: RawBank<'_>,
+    raw: &RawBank<'_>,
+    bytes: &[u8],
     workers: crate::render_parallel::RenderWorkerOptions,
     limit: usize,
-) -> Result<IndexPlan<'_>, IndexFailure> {
+) -> Result<IndexedSamples, IndexFailure> {
     let mut smpl = None;
     for chunk in ChunkReader::list(raw.sdta.data, b"sdta").map_err(|error| error.to_string())? {
         let chunk = chunk.map_err(|error| error.to_string())?;
@@ -329,7 +379,7 @@ fn index(
         }
     }
     let smpl = smpl.ok_or("bank has no sample data")?;
-    let original = raw.region.sample_headers.clone();
+    let original = &raw.region.sample_headers;
     if !original.iter().any(|header| {
         smpl.get(header.start as usize..)
             .is_some_and(vorbis::is_ogg)
@@ -375,32 +425,38 @@ fn index(
     if frames == 0 {
         return Err("SF3 logical waveform has no points".into());
     }
-    Ok(IndexPlan {
-        raw,
-        original,
+    // Keep a checked byte range into the snapshot so the indexed layout
+    // can be retained without borrowing its own input.
+    let start = (smpl.as_ptr() as usize)
+        .checked_sub(bytes.as_ptr() as usize)
+        .ok_or("sample payload is outside the bank")?;
+    let end = start
+        .checked_add(smpl.len())
+        .filter(|&end| end <= bytes.len())
+        .ok_or("sample payload is outside the bank")?;
+    Ok(IndexedSamples {
         rewritten,
-        smpl,
+        smpl: start..end,
         frames,
     })
 }
 
-struct IndexPlan<'a> {
-    raw: RawBank<'a>,
-    original: Vec<SampleHeader>,
+struct IndexedSamples {
     rewritten: Vec<SampleHeader>,
-    smpl: &'a [u8],
+    smpl: Range<usize>,
     frames: usize,
 }
 
-impl<'a> IndexPlan<'a> {
-    fn allocate(self) -> Result<Indexed<'a>, String> {
-        let Self {
-            raw,
-            original,
-            rewritten,
-            smpl,
-            frames,
-        } = self;
+struct IndexPlan {
+    layout: BankLayout,
+    original: Vec<SampleHeader>,
+    smpl: Range<usize>,
+    frames: usize,
+}
+
+impl IndexPlan {
+    fn allocate(&self) -> Result<Arc<SoundFont>, String> {
+        let frames = self.frames;
         let layout = std::alloc::Layout::array::<i16>(frames).map_err(|error| error.to_string())?;
         // SAFETY: layout is a nonzero, bounded i16 array allocation. Zero is a valid
         // i16 representation. Ownership transfers immediately to Vec with identical
@@ -412,14 +468,11 @@ impl<'a> IndexPlan<'a> {
             }
             Vec::from_raw_parts(pointer, frames, frames)
         };
-        let font = raw
-            .finish(SampleBank::Points16(points), rewritten, true)
-            .map_err(|error| error.to_string())?;
-        Ok(Indexed {
-            font: Arc::new(font),
-            original,
-            smpl,
-        })
+        Ok(Arc::new(
+            self.layout
+                .clone()
+                .with_samples(SampleBank::Points16(points), true),
+        ))
     }
 }
 

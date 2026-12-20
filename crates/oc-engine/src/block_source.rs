@@ -227,16 +227,24 @@ fn validate_performance_preparation(
     Ok(())
 }
 
+/// Source assets qualified during a streaming graph build. Drop this scratch
+/// when preparation finishes; it is not part of the installed graph.
+#[derive(Default)]
+pub struct StreamingSourceAssets {
+    samples: oc_synth::sampler::SamplePool,
+    soundfonts: crate::sf2::StreamingBankPreparation,
+}
+
 /// Control-plane preparation for one lane in a streaming graph build.
 pub struct StreamingSourcePreparation<'a> {
-    pub samples: &'a mut oc_synth::sampler::SamplePool,
+    pub assets: &'a mut StreamingSourceAssets,
     pub events: &'a [&'a MidiMessage],
     pub workers: crate::render_parallel::RenderWorkerOptions,
 }
 
 /// Commands and worker budget used to prepare a streaming performance lane.
-#[derive(Clone, Copy)]
 pub struct PerformanceSourcePreparation<'a> {
+    pub assets: &'a mut StreamingSourceAssets,
     pub commands: &'a [oc_synth::performance::ScheduledCommand],
     pub workers: crate::render_parallel::RenderWorkerOptions,
 }
@@ -280,7 +288,11 @@ impl BlockSource {
         preparation: PerformanceSourcePreparation<'_>,
         root: Option<&Path>,
     ) -> Result<Self, String> {
-        let PerformanceSourcePreparation { commands, workers } = preparation;
+        let PerformanceSourcePreparation {
+            assets,
+            commands,
+            workers,
+        } = preparation;
         validate_performance_preparation(commands, sample_rate, tempo)?;
         let preset = preset.ok_or("performance requires an explicit preset")?;
         if crate::soundfont::is_explicit_source(preset) {
@@ -297,7 +309,7 @@ impl BlockSource {
                 tempo,
                 root,
                 StreamingSourcePreparation {
-                    samples: &mut Default::default(),
+                    assets,
                     events: &events,
                     workers,
                 },
@@ -623,7 +635,9 @@ impl BlockSource {
             Some(oc_synth::sampler::PLUGIN_ID) => {
                 let patch = oc_synth::sampler::patch_from_params(params, root)?;
                 let sampler = match preparation {
-                    Some(prep) => oc_synth::sampler::Sampler::from_patch_in(&patch, prep.samples)?,
+                    Some(prep) => {
+                        oc_synth::sampler::Sampler::from_patch_in(&patch, &mut prep.assets.samples)?
+                    }
                     None => oc_synth::sampler::Sampler::from_patch(&patch)?,
                 };
                 Ok(Self::Sampler(Box::new(sampler)))
@@ -634,7 +648,7 @@ impl BlockSource {
                     Some(prep) => oc_synth::drumkit::DrumKit::from_kit_in(
                         &definition,
                         sample_rate,
-                        prep.samples,
+                        &mut prep.assets.samples,
                     )?,
                     None => oc_synth::drumkit::DrumKit::from_kit(&definition, sample_rate)?,
                 };
@@ -665,12 +679,13 @@ impl BlockSource {
                     return Err("SoundFont source requires a project preset file".into());
                 }
                 let mut renderer = match preparation {
-                    Some(preparation) => SoundFontRenderer::new_streaming_with_options(
+                    Some(preparation) => SoundFontRenderer::new_streaming_in(
                         sample_rate,
                         &path,
                         preparation.events.iter().copied(),
                         true,
                         preparation.workers,
+                        &mut preparation.assets.soundfonts,
                     )?,
                     None => SoundFontRenderer::new(sample_rate, &path)?,
                 };
@@ -1521,6 +1536,7 @@ mod tests {
                 RATE,
                 120.0,
                 PerformanceSourcePreparation {
+                    assets: &mut Default::default(),
                     commands: &commands,
                     workers: Default::default(),
                 },

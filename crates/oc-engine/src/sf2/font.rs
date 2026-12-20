@@ -7,7 +7,10 @@
 //! the pitch, cutoff, resonance, volume, envelope-time, pan and effect-send
 //! destinations is applied, the rest is counted in [`SoundFont::warnings`].
 
+use oc_audio::bounded_file::{FileStamp, open_regular_no_follow};
 use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -22,6 +25,7 @@ use super::riff::{self, Chunk, ChunkReader};
 use super::vorbis;
 
 mod prepared;
+pub(crate) use prepared::StreamingBankPreparation;
 pub(super) use prepared::prepare_streaming;
 
 /// Record sizes from the specification's `pdta` table.
@@ -440,7 +444,7 @@ impl SampleBank {
 }
 
 /// A `phdr` record and its resolved playable zones.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Preset {
     pub name: String,
     pub bank: u16,
@@ -449,7 +453,7 @@ pub struct Preset {
 }
 
 /// An `inst` record; kept for diagnostics and parser tests.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Instrument {
     pub name: String,
     pub zone_count: usize,
@@ -480,35 +484,71 @@ pub struct SoundFont {
 /// instead of reading the file again; only a bank nobody holds is parsed anew.
 const SHARED_BANKS_RESIDENT: usize = 8;
 
-/// The file a cached parse was read from. Replacing the file at the same path
-/// changes this identity, so the next load parses the new content.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct BankIdentity {
-    modified: Option<SystemTime>,
+/// One qualified input. Cache hits and reads refer to the same regular file.
+struct BankFile {
+    key: PathBuf,
+    file: File,
+    stamp: Option<FileStamp>,
     length: u64,
+    modified: Option<SystemTime>,
+    epoch: u64,
 }
 
-impl BankIdentity {
-    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
-        Self {
-            modified: metadata.modified().ok(),
+impl BankFile {
+    fn open(path: &Path) -> io::Result<Self> {
+        let epoch = bank_cache_epoch();
+        let key = cache_key(path);
+        let file = open_regular_no_follow(&key)?;
+        let metadata = file.metadata()?;
+        let stamp = FileStamp::read(&file).ok();
+        Ok(Self {
+            key,
+            file,
+            stamp,
             length: metadata.len(),
+            modified: metadata.modified().ok(),
+            epoch,
+        })
+    }
+
+    fn unchanged(&self, read: usize) -> io::Result<bool> {
+        let after = self.file.metadata()?;
+        Ok(u64::try_from(read).ok() == Some(self.length)
+            && after.len() == self.length
+            && after.modified().ok() == self.modified
+            && self
+                .stamp
+                .is_none_or(|before| FileStamp::read(&self.file).ok() == Some(before)))
+    }
+
+    fn read_full(&mut self) -> io::Result<Vec<u8>> {
+        let limit = self
+            .length
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("SoundFont input length is out of range"))?;
+        let mut bytes = Vec::new();
+        (&mut self.file).take(limit).read_to_end(&mut bytes)?;
+        if !self.unchanged(bytes.len())? {
+            return Err(io::Error::other(
+                "SoundFont input changed while it was read",
+            ));
         }
+        Ok(bytes)
     }
 }
 
 /// Process-wide cache of parsed banks, least recently used first.
 #[derive(Default)]
 struct SharedBanks {
-    entries: HashMap<PathBuf, (BankIdentity, Arc<SoundFont>)>,
+    entries: HashMap<PathBuf, (FileStamp, Arc<SoundFont>)>,
     order: VecDeque<PathBuf>,
     /// Every parse handed out, resident or not. An evicted bank that a player
     /// still holds is found here, so two players never hold two copies.
-    held: HashMap<PathBuf, (BankIdentity, Weak<SoundFont>)>,
+    held: HashMap<PathBuf, (FileStamp, Weak<SoundFont>)>,
 }
 
 impl SharedBanks {
-    fn get(&mut self, key: &Path, identity: &BankIdentity) -> Option<Arc<SoundFont>> {
+    fn get(&mut self, key: &Path, identity: &FileStamp) -> Option<Arc<SoundFont>> {
         if let Some((cached, font)) = self.entries.get(key) {
             return (cached == identity).then(|| Arc::clone(font));
         }
@@ -517,7 +557,7 @@ impl SharedBanks {
             return None;
         }
         let font = weak.upgrade()?;
-        self.insert(key.to_path_buf(), identity.clone(), Arc::clone(&font));
+        self.insert(key.to_path_buf(), *identity, Arc::clone(&font));
         Some(font)
     }
 
@@ -528,10 +568,10 @@ impl SharedBanks {
         self.order.push_back(key.to_path_buf());
     }
 
-    fn insert(&mut self, key: PathBuf, identity: BankIdentity, font: Arc<SoundFont>) {
+    fn insert(&mut self, key: PathBuf, identity: FileStamp, font: Arc<SoundFont>) {
         self.held.retain(|_, (_, weak)| weak.strong_count() > 0);
         self.held
-            .insert(key.clone(), (identity.clone(), Arc::downgrade(&font)));
+            .insert(key.clone(), (identity, Arc::downgrade(&font)));
         self.entries.insert(key.clone(), (identity, font));
         self.touch(&key);
         while self.entries.len() > SHARED_BANKS_RESIDENT {
@@ -581,26 +621,27 @@ fn cache_key(path: &Path) -> PathBuf {
     }
 }
 
-fn file_identity(path: &Path) -> Option<BankIdentity> {
-    let metadata = std::fs::metadata(path).ok()?;
-    Some(BankIdentity::from_metadata(&metadata))
+fn file_identity(path: &Path) -> Option<FileStamp> {
+    FileStamp::read(&open_regular_no_follow(path).ok()?).ok()
 }
 
 impl SoundFont {
     /// Read a bank from disk. The whole waveform is kept in memory once.
     pub fn load(path: &Path) -> Result<Self, Error> {
-        let bytes = std::fs::read(path).map_err(|source| Error::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let bytes = BankFile::open(path)
+            .and_then(|mut bank| bank.read_full())
+            .map_err(|source| Error::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
         Self::parse(&bytes)
     }
 
     /// Read a shared bank, parsing each file at most once while it is unchanged.
     ///
     /// A bank replaced or reinstalled at the same path is read again, because
-    /// the cache entry is valid only for the file's modification time and
-    /// length. [`Self::invalidate_shared`] drops an entry outright.
+    /// the cache entry is valid only for the verified file and revision.
+    /// [`Self::invalidate_shared`] drops an entry outright.
     pub fn load_shared(path: &Path) -> Result<Arc<Self>, Error> {
         // One lock across the parse: parallel track workers must not each read
         // a hundred-megabyte bank into memory. Invalidation waits for this
@@ -608,19 +649,23 @@ impl SoundFont {
         let mut cache = shared_banks()
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let key = cache_key(path);
-        let identity = file_identity(&key);
-        if let Some(identity) = identity.as_ref()
-            && let Some(font) = cache.get(&key, identity)
+        let read_error = |source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        };
+        let mut bank = BankFile::open(path).map_err(read_error)?;
+        if let Some(stamp) = &bank.stamp
+            && let Some(font) = cache.get(&bank.key, stamp)
         {
-            cache.touch(&key);
+            cache.touch(&bank.key);
             return Ok(font);
         }
-        let font = Arc::new(Self::load(&key)?);
-        if let Some(identity) = identity
-            && file_identity(&key).as_ref() == Some(&identity)
+        let bytes = bank.read_full().map_err(read_error)?;
+        let font = Arc::new(Self::parse(&bytes)?);
+        if let Some(stamp) = bank.stamp
+            && file_identity(&bank.key) == Some(stamp)
         {
-            cache.insert(key, identity, Arc::clone(&font));
+            cache.insert(bank.key, stamp, Arc::clone(&font));
         }
         Ok(font)
     }
@@ -628,14 +673,13 @@ impl SoundFont {
     /// Reuse a completed full-bank entry without waiting behind another load.
     /// This only probes file identity and the cache; it never reads sample data
     /// or takes the global lock while another bank is being decoded.
+    #[cfg(test)]
     fn ready_shared(path: &Path) -> Option<Arc<Self>> {
-        let epoch = bank_cache_epoch();
-        let key = cache_key(path);
-        let identity = file_identity(&key)?;
-        Self::ready_shared_identity(&key, &identity, epoch)
+        let bank = BankFile::open(path).ok()?;
+        Self::ready_shared_identity(&bank.key, &bank.stamp?, bank.epoch)
     }
 
-    fn ready_shared_identity(key: &Path, identity: &BankIdentity, epoch: u64) -> Option<Arc<Self>> {
+    fn ready_shared_identity(key: &Path, identity: &FileStamp, epoch: u64) -> Option<Arc<Self>> {
         let mut cache = shared_banks().try_lock().ok()?;
         if bank_cache_epoch() != epoch {
             return None;
@@ -1382,12 +1426,8 @@ fn split_global(zones: &[GenSet], identity: Generator) -> (Option<GenSet>, &[Gen
 // Zone resolution
 // ============================================================================
 
-fn resolve_presets(
-    region: &RawRegion,
-    sample_bank: &SampleBank,
-    warnings: &mut Vec<String>,
-) -> Vec<Preset> {
-    let frames = sample_bank.frames() as i64;
+fn resolve_presets(region: &RawRegion, frames: usize, warnings: &mut Vec<String>) -> Vec<Preset> {
+    let frames = frames as i64;
     let mut presets = Vec::with_capacity(region.preset_headers.len());
     for (index, header) in region.preset_headers.iter().enumerate() {
         let bag_start = header.bag as usize;
@@ -1648,6 +1688,31 @@ struct RawBank<'a> {
     warnings: Vec<String>,
 }
 
+#[derive(Clone)]
+struct BankLayout {
+    name: Option<String>,
+    version: (u16, u16),
+    sample_headers: Vec<SampleHeader>,
+    presets: Vec<Preset>,
+    instruments: Vec<Instrument>,
+    warnings: Vec<String>,
+}
+
+impl BankLayout {
+    fn with_samples(self, sample_bank: SampleBank, compressed: bool) -> SoundFont {
+        SoundFont {
+            name: self.name,
+            version: self.version,
+            compressed,
+            sample_bank,
+            sample_headers: self.sample_headers,
+            presets: self.presets,
+            instruments: self.instruments,
+            warnings: self.warnings,
+        }
+    }
+}
+
 impl<'a> RawBank<'a> {
     fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
         let mut info: Option<Chunk<'_>> = None;
@@ -1682,13 +1747,23 @@ impl<'a> RawBank<'a> {
     }
 
     fn finish(
-        mut self,
+        self,
         sample_bank: SampleBank,
         sample_headers: Vec<SampleHeader>,
         compressed: bool,
     ) -> Result<SoundFont, Error> {
+        Ok(self
+            .layout(sample_bank.frames(), sample_headers)?
+            .with_samples(sample_bank, compressed))
+    }
+
+    fn layout(
+        mut self,
+        frames: usize,
+        sample_headers: Vec<SampleHeader>,
+    ) -> Result<BankLayout, Error> {
         self.region.sample_headers = sample_headers;
-        let presets = resolve_presets(&self.region, &sample_bank, &mut self.warnings);
+        let presets = resolve_presets(&self.region, frames, &mut self.warnings);
 
         if presets.is_empty() {
             return Err(Error::Invalid(
@@ -1704,11 +1779,9 @@ impl<'a> RawBank<'a> {
                 zone_count: instrument.zone_count,
             })
             .collect();
-        Ok(SoundFont {
+        Ok(BankLayout {
             name: self.name,
             version: self.version,
-            compressed,
-            sample_bank,
             sample_headers: self.region.sample_headers,
             presets,
             instruments,
