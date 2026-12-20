@@ -535,14 +535,16 @@ pub(super) fn project(
     }
     let default_mix = OutputMix::default();
     let mut checked_presets = BTreeSet::new();
-    for (source_index, track) in output.tracks.iter_mut().enumerate() {
+    // The adapter emits the ordered instrument instances first. Sample
+    // tracks follow that prefix and never enter the instrument port pass.
+    for (source_index, (track, instance)) in output
+        .tracks
+        .iter_mut()
+        .zip(plan.instances.values_mut())
+        .enumerate()
+    {
         let key = &track.name;
-        let Some(id) = plan.performance_id(key) else {
-            continue;
-        };
-        let Some(instance) = plan.instances.get_mut(&id) else {
-            continue;
-        };
+        debug_assert_eq!(key, &instance.name);
         let ClipContent::Instrument(c) = &instance.clip.content else {
             unreachable!()
         };
@@ -653,29 +655,30 @@ pub(super) fn project(
     for (owner, index, mix) in nodes {
         mixer.finish(&owner, index, mix, &mut plan.budget)?;
     }
-    for (source_index, track) in output.tracks.iter_mut().enumerate() {
+    let instances = plan
+        .instances
+        .values()
+        .map(Some)
+        .chain(std::iter::repeat(None));
+    for (source_index, (track, instance)) in output.tracks.iter_mut().zip(instances).enumerate() {
         if track.mix.output.is_some() {
             continue;
         }
-        let Some(mix) = plan
-            .performance_id(&track.name)
-            .and_then(|id| plan.instances.get(&id))
-            .and_then(|i| i.instrument.main_mix.as_ref())
-            .or_else(|| samples.get(&track.name).copied())
-        else {
+        let mix = match instance {
+            Some(instance) => instance.instrument.main_mix.as_ref(),
+            None => samples.get(&track.name).copied(),
+        };
+        let Some(mix) = mix else {
             mixer.output(source_index, track, Target::Master);
             continue;
         };
         let silent = matches!(mix.gain, Some(Level::Silence | Level::Percent(0.0)));
         if silent {
-            mixer
-                .nodes
-                .silent
-                .insert(if let Some(id) = plan.performance_id(&track.name) {
-                    NodeOwner::Output(id, PortId::Number(1))
-                } else {
-                    NodeOwner::Sample(track.name.clone())
-                });
+            mixer.nodes.silent.insert(if let Some(instance) = instance {
+                NodeOwner::Output(instance.id, PortId::Number(1))
+            } else {
+                NodeOwner::Sample(track.name.clone())
+            });
         } else {
             track.mix.volume_db = db(mix.gain)?
         }

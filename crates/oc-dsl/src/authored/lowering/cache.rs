@@ -111,12 +111,69 @@ impl ScheduleRow {
         }
     }
 
-    pub fn matches(&self, definitions: &BTreeMap<ClipId, &Shared<ClipDefinition>>) -> bool {
-        self.dependencies.iter().all(|(id, expected)| {
-            definitions
-                .get(id)
-                .is_some_and(|actual| Shared::ptr_eq(actual, expected))
-        })
+    fn dependencies_unchanged(
+        &self,
+        definitions: &BTreeMap<ClipId, &Shared<ClipDefinition>>,
+    ) -> Option<bool> {
+        let mut unchanged = true;
+        for (id, expected) in &self.dependencies {
+            // Missing references, including muted ones, must go through
+            // the ordinary traversal to report the first affected placement.
+            unchanged &= Shared::ptr_eq(definitions.get(id)?, expected);
+        }
+        Some(unchanged)
+    }
+
+    fn retains_clip(&self, placement: &Placement, clip: &Shared<ClipDefinition>) -> bool {
+        match &placement.content {
+            PlacedContent::Inline(_) => true,
+            PlacedContent::Shared(_) => self
+                .dependencies
+                .get(&clip.id)
+                .is_some_and(|previous| Shared::ptr_eq(previous, clip)),
+        }
+    }
+
+    fn refresh_dependencies(
+        &self,
+        definitions: &BTreeMap<ClipId, &Shared<ClipDefinition>>,
+    ) -> Self {
+        Self {
+            row: self.row.clone(),
+            inline: Arc::clone(&self.inline),
+            active: Vec::with_capacity(self.active.len()),
+            dependencies: self
+                .dependencies
+                .keys()
+                .map(|id| (*id, (*definitions[id]).clone()))
+                .collect(),
+        }
+    }
+}
+
+/// The unchanged row fixes active slot order and inline clip identity, even
+/// when a shared definition changes and some timings must be recomputed.
+pub(super) struct RowReuse {
+    pub row: Arc<ScheduleRow>,
+    unchanged: bool,
+}
+
+impl RowReuse {
+    pub fn timing(
+        &self,
+        index: usize,
+        placement: &Placement,
+        clip: &Shared<ClipDefinition>,
+    ) -> Option<ScheduleTiming> {
+        (self.unchanged || self.row.retains_clip(placement, clip))
+            .then(|| self.row.active[index].timing)
+    }
+
+    pub fn refreshed(
+        &self,
+        definitions: &BTreeMap<ClipId, &Shared<ClipDefinition>>,
+    ) -> Option<ScheduleRow> {
+        (!self.unchanged).then(|| self.row.refresh_dependencies(definitions))
     }
 }
 
@@ -244,13 +301,15 @@ impl<'a> Refill<'a> {
         &self,
         row: &Shared<TrackRow>,
         definitions: &BTreeMap<ClipId, &Shared<ClipDefinition>>,
-    ) -> Option<Arc<ScheduleRow>> {
+    ) -> Option<RowReuse> {
         if !self.same_clock {
             return None;
         }
-        self.previous_row(row)
-            .filter(|prior| prior.matches(definitions))
-            .cloned()
+        let prior = self.previous_row(row)?;
+        Some(RowReuse {
+            row: Arc::clone(prior),
+            unchanged: prior.dependencies_unchanged(definitions)?,
+        })
     }
 
     /// Validate the assembled score, checking only tracks that may differ
