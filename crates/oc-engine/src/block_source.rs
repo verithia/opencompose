@@ -2,7 +2,7 @@
 use crate::dsp::AudioEffect;
 use crate::idle_gate;
 use crate::interpret::MidiMessage;
-use crate::soundfont::SoundFontRenderer;
+use crate::soundfont::{SoundFontRenderer, SoundFontScoreScope};
 use oc_dsl::ast::{ParamValue, PresetDef, Project, ProjectProperties, Track};
 use oc_host::vst3_instance::{PreparedVst3Instance, Vst3Instance};
 use oc_synth::synth::OpenSynth;
@@ -242,6 +242,31 @@ pub struct StreamingSourcePreparation<'a> {
     pub workers: crate::render_parallel::RenderWorkerOptions,
 }
 
+/// Streaming preparation with an explicit SoundFont event scope.
+pub struct ScopedStreamingSourcePreparation<'a> {
+    streaming: StreamingSourcePreparation<'a>,
+    soundfont_scope: SoundFontScoreScope,
+}
+
+impl<'a> StreamingSourcePreparation<'a> {
+    /// Select the SoundFont event scope. Other instrument preparation is unchanged.
+    pub fn with_soundfont_score_scope(
+        self,
+        soundfont_scope: SoundFontScoreScope,
+    ) -> ScopedStreamingSourcePreparation<'a> {
+        ScopedStreamingSourcePreparation {
+            streaming: self,
+            soundfont_scope,
+        }
+    }
+}
+
+impl<'a> From<StreamingSourcePreparation<'a>> for ScopedStreamingSourcePreparation<'a> {
+    fn from(streaming: StreamingSourcePreparation<'a>) -> Self {
+        streaming.with_soundfont_score_scope(SoundFontScoreScope::Open)
+    }
+}
+
 /// Commands and worker budget used to prepare a streaming performance lane.
 pub struct PerformanceSourcePreparation<'a> {
     pub assets: &'a mut StreamingSourceAssets,
@@ -464,14 +489,14 @@ impl BlockSource {
     /// Prepare only SoundFont resources required by this complete score lane.
     /// The event plan includes initial channel setup and future program changes;
     /// playback never decodes a sample from its MIDI dispatch or audio callback.
-    pub fn new_streaming(
+    pub fn new_streaming<'a>(
         preset: Option<&PresetDef>,
         params: &Vec<(String, ParamValue)>,
         fallback_font: &Path,
         sample_rate: u32,
         tempo: f64,
         root: Option<&Path>,
-        preparation: StreamingSourcePreparation<'_>,
+        preparation: impl Into<ScopedStreamingSourcePreparation<'a>>,
     ) -> Result<Self, String> {
         Self::new_prepared(
             preset,
@@ -480,7 +505,7 @@ impl BlockSource {
             sample_rate,
             tempo,
             root,
-            Some(preparation),
+            Some(preparation.into()),
         )
     }
 
@@ -491,7 +516,7 @@ impl BlockSource {
         sample_rate: u32,
         tempo: f64,
         root: Option<&Path>,
-        preparation: Option<StreamingSourcePreparation<'_>>,
+        preparation: Option<ScopedStreamingSourcePreparation<'_>>,
     ) -> Result<Self, String> {
         if let Some(p) = preset.filter(|p| hosts_plugin(Some(p))) {
             use crate::render_cache::*;
@@ -635,9 +660,10 @@ impl BlockSource {
             Some(oc_synth::sampler::PLUGIN_ID) => {
                 let patch = oc_synth::sampler::patch_from_params(params, root)?;
                 let sampler = match preparation {
-                    Some(prep) => {
-                        oc_synth::sampler::Sampler::from_patch_in(&patch, &mut prep.assets.samples)?
-                    }
+                    Some(prep) => oc_synth::sampler::Sampler::from_patch_in(
+                        &patch,
+                        &mut prep.streaming.assets.samples,
+                    )?,
                     None => oc_synth::sampler::Sampler::from_patch(&patch)?,
                 };
                 Ok(Self::Sampler(Box::new(sampler)))
@@ -648,7 +674,7 @@ impl BlockSource {
                     Some(prep) => oc_synth::drumkit::DrumKit::from_kit_in(
                         &definition,
                         sample_rate,
-                        &mut prep.assets.samples,
+                        &mut prep.streaming.assets.samples,
                     )?,
                     None => oc_synth::drumkit::DrumKit::from_kit(&definition, sample_rate)?,
                 };
@@ -664,10 +690,7 @@ impl BlockSource {
                     patch, tempo,
                 ))))
             }
-            _ if preset.is_none_or(|p| {
-                p.source.as_deref().is_none_or(|s| s == "soundfont") && p.plugin.is_none()
-            }) =>
-            {
+            _ if crate::soundfont::is_streaming_source(preset) => {
                 let path = preset
                     .and_then(|p| p.file.as_deref())
                     .map(|file| match root {
@@ -679,13 +702,14 @@ impl BlockSource {
                     return Err("SoundFont source requires a project preset file".into());
                 }
                 let mut renderer = match preparation {
-                    Some(preparation) => SoundFontRenderer::new_streaming_in(
+                    Some(input) => SoundFontRenderer::new_streaming_in(
                         sample_rate,
                         &path,
-                        preparation.events.iter().copied(),
+                        input.streaming.events.iter().copied(),
                         true,
-                        preparation.workers,
-                        &mut preparation.assets.soundfonts,
+                        input.streaming.workers,
+                        &mut input.streaming.assets.soundfonts,
+                        input.soundfont_scope,
                     )?,
                     None => SoundFontRenderer::new(sample_rate, &path)?,
                 };

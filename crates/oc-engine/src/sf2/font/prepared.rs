@@ -9,10 +9,16 @@ mod input;
 
 const MAX_LOGICAL_BYTES: usize = 512 * 1024 * 1024;
 
+pub(in crate::sf2) struct Admission {
+    pub programs: Vec<bool>,
+    /// A fixed score admits all velocity layers for each recorded key.
+    pub keys: Option<Vec<u128>>,
+}
+
 pub(in crate::sf2) struct PreparedFont {
     pub font: Arc<SoundFont>,
     /// None is the unchanged complete-bank fallback, not an empty admission set.
-    pub admitted: Option<Box<[bool]>>,
+    pub admitted: Option<Admission>,
 }
 
 /// Compressed input and resolved metadata for the last bank in a graph build.
@@ -39,6 +45,7 @@ struct PreparedEntry {
     key: PathBuf,
     stamp: FileStamp,
     admitted: Vec<bool>,
+    samples: Option<Vec<usize>>,
     font: Arc<SoundFont>,
 }
 
@@ -55,21 +62,46 @@ pub(super) fn invalidate(key: &Path) {
     cache.retain(|entry| entry.key != key);
 }
 
+struct PreparedSelection {
+    admission: Admission,
+    samples: Option<Vec<usize>>,
+}
+
+impl PreparedSelection {
+    fn new(
+        font: &Arc<SoundFont>,
+        select: &impl Fn(Arc<SoundFont>) -> Result<Admission, String>,
+    ) -> Result<Self, String> {
+        let admission = select(Arc::clone(font))?;
+        check_admission(font, &admission)?;
+        let samples = admission
+            .keys
+            .as_ref()
+            .map(|_| sample_coverage(font, &admission));
+        Ok(Self { admission, samples })
+    }
+}
+
+enum PreparedLookup {
+    Hit(PreparedFont),
+    Miss(Option<PreparedSelection>),
+}
+
 /// Selection uses the same preset table for every indexed preparation of a
 /// file. Check both cache slots before reading and decoding the bank again.
 fn reuse_prepared(
     bank: &BankFile,
-    select: &impl Fn(Arc<SoundFont>) -> Result<Vec<bool>, String>,
-) -> Result<Option<PreparedFont>, String> {
+    select: &impl Fn(Arc<SoundFont>) -> Result<Admission, String>,
+) -> Result<PreparedLookup, String> {
     let Some(stamp) = bank.stamp else {
-        return Ok(None);
+        return Ok(PreparedLookup::Miss(None));
     };
     let candidates: Vec<_> = {
         let cache = prepared_banks()
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         if bank_cache_epoch() != bank.epoch {
-            return Ok(None);
+            return Ok(PreparedLookup::Miss(None));
         }
         cache
             .iter()
@@ -79,26 +111,33 @@ fn reuse_prepared(
             .collect()
     };
     let Some(newest) = candidates.first() else {
-        return Ok(None);
+        return Ok(PreparedLookup::Miss(None));
     };
-    // Selection depends on the preset table and MIDI state, never on PCM.
-    let admitted = select(Arc::clone(&newest.font))?;
-    check_admission(&newest.font, &admitted)?;
-    let Some(entry) = candidates.iter().find(|entry| entry.admitted == admitted) else {
-        return Ok(None);
+    // A same-file miss can carry the demand into the new preparation. All
+    // indexed waveforms for this stamp have the same resolved layout.
+    let selection = PreparedSelection::new(&newest.font, select)?;
+    let Some(entry) = candidates.iter().find(|entry| {
+        entry.admitted == selection.admission.programs && entry.samples == selection.samples
+    }) else {
+        return Ok(PreparedLookup::Miss(Some(selection)));
     };
     entry
         .font
         .check_preparation_limit(MAX_LOGICAL_BYTES)
         .map_err(|error| error.to_string())?;
-    Ok(Some(PreparedFont {
+    Ok(PreparedLookup::Hit(PreparedFont {
         font: Arc::clone(&entry.font),
-        admitted: Some(admitted.into_boxed_slice()),
+        admitted: Some(selection.admission),
     }))
 }
 
-fn check_admission(font: &SoundFont, admitted: &[bool]) -> Result<(), String> {
-    if admitted.len() != font.presets.len() {
+fn check_admission(font: &SoundFont, admitted: &Admission) -> Result<(), String> {
+    if admitted.programs.len() != font.presets.len()
+        || admitted
+            .keys
+            .as_ref()
+            .is_some_and(|keys| keys.len() != font.presets.len())
+    {
         return Err("SoundFont preparation returned an invalid preset admission table".into());
     }
     Ok(())
@@ -108,6 +147,7 @@ fn remember_prepared(
     key: PathBuf,
     stamp: FileStamp,
     admitted: &[bool],
+    samples: Option<Vec<usize>>,
     font: &Arc<SoundFont>,
     epoch: u64,
 ) {
@@ -117,11 +157,17 @@ fn remember_prepared(
     if bank_cache_epoch() != epoch {
         return;
     }
-    cache.retain(|entry| !(entry.key == key && entry.stamp == stamp && entry.admitted == admitted));
+    cache.retain(|entry| {
+        !(entry.key == key
+            && entry.stamp == stamp
+            && entry.admitted == admitted
+            && entry.samples == samples)
+    });
     cache.push_back(Arc::new(PreparedEntry {
         key,
         stamp,
         admitted: admitted.to_vec(),
+        samples,
         font: Arc::clone(font),
     }));
     while cache.len() > PREPARED_RESIDENT {
@@ -133,7 +179,7 @@ pub(in crate::sf2) fn prepare_streaming(
     preparation: &mut StreamingBankPreparation,
     path: &Path,
     workers: crate::render_parallel::RenderWorkerOptions,
-    select: impl Fn(Arc<SoundFont>) -> Result<Vec<bool>, String>,
+    select: impl Fn(Arc<SoundFont>) -> Result<Admission, String>,
 ) -> Result<PreparedFont, String> {
     let bank = BankFile::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
     if let Some(stamp) = &bank.stamp
@@ -146,9 +192,10 @@ pub(in crate::sf2) fn prepare_streaming(
             admitted: None,
         });
     }
-    if let Some(prepared) = reuse_prepared(&bank, &select)? {
-        return Ok(prepared);
-    }
+    let selection = match reuse_prepared(&bank, &select)? {
+        PreparedLookup::Hit(prepared) => return Ok(prepared),
+        PreparedLookup::Miss(selection) => selection,
+    };
     let mut unqualified = None;
     if !preparation
         .last
@@ -213,52 +260,19 @@ pub(in crate::sf2) fn prepare_streaming(
     let smpl = &input.bytes[plan.smpl.clone()];
     let mut font = plan.allocate()?;
     let selected_at = std::time::Instant::now();
-    let admitted = select(Arc::clone(&font))?;
+    let PreparedSelection {
+        admission: admitted,
+        samples,
+    } = match selection {
+        Some(selection) => selection,
+        None => PreparedSelection::new(&font, &select)?,
+    };
     log::debug!(
         "phase=program_plan milliseconds={:.3}",
         selected_at.elapsed().as_secs_f64() * 1000.0
     );
-    check_admission(&font, &admitted)?;
-    let mut ranges: Vec<(u64, u64)> = font
-        .presets
-        .iter()
-        .zip(&admitted)
-        .filter(|(_, admitted)| **admitted)
-        .flat_map(|(preset, _)| preset.zones.iter())
-        // Linear interpolation can read one point beyond the zone's final
-        // played point. Preserve that neighbor even across sample boundaries.
-        .map(|zone| {
-            (
-                zone.start,
-                zone.end
-                    .saturating_add(1)
-                    .min(font.sample_bank.frames() as u64),
-            )
-        })
-        .collect();
-    ranges.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-    for (start, end) in ranges {
-        if let Some(last) = merged.last_mut().filter(|last| start <= last.1) {
-            last.1 = last.1.max(end);
-        } else {
-            merged.push((start, end));
-        }
-    }
+    let selected = samples.unwrap_or_else(|| sample_coverage(&font, &admitted));
     let decoded_at = std::time::Instant::now();
-    let mut selected = Vec::new();
-    let mut range_index = 0;
-    for (index, header) in font.sample_headers.iter().enumerate() {
-        while range_index < merged.len() && merged[range_index].1 <= u64::from(header.start) {
-            range_index += 1;
-        }
-        if range_index == merged.len() {
-            break;
-        }
-        if merged[range_index].0 < u64::from(header.end) {
-            selected.push(index);
-        }
-    }
     // Results retain source order independent of completion order. Each producer
     // is capped before allocation/append at its indexed span; all retained PCM
     // buffers together are bounded by the selected logical waveform's size.
@@ -279,7 +293,7 @@ pub(in crate::sf2) fn prepare_streaming(
         return Err("indexed SF3 preparation requires 16-bit sample points".into());
     };
     let decoded_count = selected.len();
-    for (index, sample) in selected.into_iter().zip(decoded) {
+    for (&index, sample) in selected.iter().zip(decoded) {
         let header = &ready.sample_headers[index];
         let sample = match sample {
             Ok(sample) => sample,
@@ -328,12 +342,100 @@ pub(in crate::sf2) fn prepare_streaming(
     if let Some(stamp) = input.stamp
         && file_identity(&input.key) == Some(stamp)
     {
-        remember_prepared(input.key.clone(), stamp, &admitted, &font, input.epoch);
+        let samples = admitted.keys.as_ref().map(|_| selected);
+        remember_prepared(
+            input.key.clone(),
+            stamp,
+            &admitted.programs,
+            samples,
+            &font,
+            input.epoch,
+        );
     }
     Ok(PreparedFont {
         font,
-        admitted: Some(admitted.into_boxed_slice()),
+        admitted: Some(admitted),
     })
+}
+
+fn zone_has_key(zone: &Zone, keys: u128) -> bool {
+    let low = zone.key_low;
+    let high = zone.key_high.min(127);
+    if low > high {
+        return false;
+    }
+    keys & ((u128::MAX << low) & (u128::MAX >> (127 - high))) != 0
+}
+
+/// A degenerate loop can read points 0 and 1 outside the zone. Very large
+/// tuning can overflow the voice's positive advance, then make loop wrapping
+/// produce NaN and read those points too. Keep the old program footprint in
+/// either case rather than changing what those out-of-zone reads can hear.
+fn unproved_loop(zone: &Zone) -> bool {
+    if !zone.sample_mode.loops_now(true) {
+        return false;
+    }
+    let max_semitones = f64::from(zone.scale_tuning).abs() * 1.27
+        + f64::from(zone.coarse_tune).abs()
+        + f64::from(zone.fine_tune).abs() / 100.0;
+    zone.loop_end <= zone.loop_start || max_semitones > 6000.0
+}
+
+fn sample_coverage(font: &SoundFont, admitted: &Admission) -> Vec<usize> {
+    let mut keys = admitted.keys.as_deref();
+    let mut ranges = Vec::new();
+    'coverage: loop {
+        for (index, preset) in font.presets.iter().enumerate() {
+            let preset_keys = keys.map(|keys| keys[index]);
+            if !admitted.programs[index] || preset_keys == Some(0) {
+                continue;
+            }
+            for zone in &preset.zones {
+                if let Some(keys_for_preset) = preset_keys {
+                    if !zone_has_key(zone, keys_for_preset) {
+                        continue;
+                    }
+                    if unproved_loop(zone) {
+                        keys = None;
+                        ranges.clear();
+                        continue 'coverage;
+                    }
+                }
+                // Linear interpolation can read one point beyond the final
+                // played point, including across sample boundaries.
+                ranges.push((
+                    zone.start,
+                    zone.end
+                        .saturating_add(1)
+                        .min(font.sample_bank.frames() as u64),
+                ));
+            }
+        }
+        break;
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut().filter(|last| start <= last.1) {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    let mut selected = Vec::new();
+    let mut range_index = 0;
+    for (index, header) in font.sample_headers.iter().enumerate() {
+        while range_index < merged.len() && merged[range_index].1 <= u64::from(header.start) {
+            range_index += 1;
+        }
+        if range_index == merged.len() {
+            break;
+        }
+        if merged[range_index].0 < u64::from(header.end) {
+            selected.push(index);
+        }
+    }
+    selected
 }
 
 fn complete_fallback(

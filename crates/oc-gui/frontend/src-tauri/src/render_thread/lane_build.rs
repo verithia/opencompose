@@ -11,8 +11,9 @@ use oc_engine::block_source::{
     BlockSource, PerformanceSourcePreparation, SmartSource, StreamingSourceAssets,
 };
 use oc_engine::graph::EffectChain;
-use oc_engine::interpret::MidiMessage;
+use oc_engine::interpret::{MidiEvent, MidiMessage};
 use oc_engine::render_parallel::RenderWorkerOptions;
+use oc_engine::soundfont::SoundFontScoreScope;
 use oc_synth::performance::ScheduledCommand;
 
 use super::LaneSpec;
@@ -33,10 +34,26 @@ pub(crate) struct LaneInput<'a> {
     pub events: &'a [&'a MidiMessage],
     /// The lane has audio clips or MIDI output and needs no instrument.
     pub silent: bool,
+    pub score_scope: SoundFontScoreScope,
     /// Scheduled commands when the lane is a live performance.
     pub performance: Option<&'a [ScheduledCommand]>,
     pub workers: RenderWorkerOptions,
     pub instantiations: &'a AtomicU64,
+}
+
+/// Score setup must be at the origin to remain valid through seek and loop chase.
+pub(super) fn setup_is_at_origin<'a>(mut events: impl Iterator<Item = &'a MidiEvent>) -> bool {
+    events.all(|event| {
+        event.time_samples == 0
+            || !matches!(
+                event.event,
+                MidiMessage::ProgramChange { .. }
+                    | MidiMessage::ControlChange {
+                        controller: 0 | 32,
+                        ..
+                    }
+            )
+    })
 }
 
 /// A lane ready to render.
@@ -59,6 +76,7 @@ pub(crate) fn build_lane(input: LaneInput<'_>) -> Result<Lane, String> {
         root,
         events,
         silent,
+        score_scope,
         performance,
         workers,
         instantiations,
@@ -114,19 +132,29 @@ pub(crate) fn build_lane(input: LaneInput<'_>) -> Result<Lane, String> {
                     root,
                 )
             }
-            None => BlockSource::new_streaming(
-                preset,
-                &params,
-                soundfont_path,
-                sample_rate,
-                project.properties.tempo,
-                root,
-                oc_engine::block_source::StreamingSourcePreparation {
-                    events,
-                    workers,
-                    assets,
-                },
-            ),
+            None => {
+                let soundfont_scope = if score_scope == SoundFontScoreScope::Fixed
+                    && !oc_dsl::dynamics::track_has_hairpins(project, track)
+                {
+                    SoundFontScoreScope::Fixed
+                } else {
+                    SoundFontScoreScope::Open
+                };
+                BlockSource::new_streaming(
+                    preset,
+                    &params,
+                    soundfont_path,
+                    sample_rate,
+                    project.properties.tempo,
+                    root,
+                    oc_engine::block_source::StreamingSourcePreparation {
+                        events,
+                        workers,
+                        assets,
+                    }
+                    .with_soundfont_score_scope(soundfont_scope),
+                )
+            }
         }
         .map_err(|error| format!("Failed to create source for {}: {error}", track.name))?
     };

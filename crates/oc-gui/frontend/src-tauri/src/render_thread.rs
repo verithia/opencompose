@@ -41,6 +41,7 @@ mod source_reuse;
 mod track_preview;
 use oc_engine::interpret::{self, InterpretSettings, MidiEvent, MidiMessage};
 use oc_engine::media_cache::MediaKey;
+use oc_engine::soundfont::SoundFontScoreScope;
 use oc_host::PluginTransport;
 pub(crate) use rack_macro::RackMacroEdit;
 
@@ -423,6 +424,7 @@ impl LaneLoadRequest {
             root: self.root.as_deref(),
             events: &events,
             silent: self.silent,
+            score_scope: SoundFontScoreScope::Open,
             performance: None,
             workers: self.workers,
             instantiations: &self.instantiations,
@@ -1057,15 +1059,30 @@ fn streaming_playback(consumer: rtrb::Consumer<f32>) -> StreamingPlayback {
 }
 
 impl RenderThreadHandle {
-    /// Spawn the background render thread.
+    /// Spawn a standalone worker, including for audition projects.
     pub fn spawn(sample_rate: u32) -> Self {
-        Self::spawn_with_controls(sample_rate, None, None)
+        Self::spawn_worker(sample_rate, None, None, SoundFontScoreScope::Open)
     }
 
+    /// Spawn the editor worker that owns the full arrangement.
     pub(crate) fn spawn_with_controls(
         sample_rate: u32,
         midi_cc: Option<Arc<MidiControlInput>>,
         preset_macros: Option<Arc<PresetMacroInput>>,
+    ) -> Self {
+        Self::spawn_worker(
+            sample_rate,
+            midi_cc,
+            preset_macros,
+            SoundFontScoreScope::Fixed,
+        )
+    }
+
+    fn spawn_worker(
+        sample_rate: u32,
+        midi_cc: Option<Arc<MidiControlInput>>,
+        preset_macros: Option<Arc<PresetMacroInput>>,
+        score_scope: SoundFontScoreScope,
     ) -> Self {
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
         let (build_tx, build_rx) = std::sync::mpsc::channel();
@@ -1106,6 +1123,7 @@ impl RenderThreadHandle {
                     sample_rate,
                     worker_shutdown,
                     render_build_tx,
+                    score_scope,
                 );
                 log::info!("[render_thread] Render worker stopped");
             })
@@ -1448,6 +1466,8 @@ struct RenderState {
     /// instantiating every plugin again.
     source_signature: Option<Vec<u8>>,
     preview_timing: Option<track_preview::PreviewTiming>,
+    /// Only the editor's arrangement worker receives complete authored projects.
+    score_scope: SoundFontScoreScope,
     dsp_pristine: bool,
     source_chains: Vec<oc_engine::graph::EffectChain>,
     source_delays: Vec<StereoDelayCompensator>,
@@ -1598,6 +1618,7 @@ impl RenderState {
             warned_ports: HashSet::new(),
             source_signature: None,
             preview_timing: None,
+            score_scope: SoundFontScoreScope::Open,
             dsp_pristine: true,
             source_chains: Vec::new(),
             source_delays: Vec::new(),
@@ -1786,6 +1807,7 @@ impl RenderState {
         let clock = ProjectClock::new(&project.properties)?;
         let mut replacement = Self::new(self.sample_rate);
         replacement.preview_timing = preview_timing;
+        replacement.score_scope = self.score_scope;
         let mut reuse = source_reuse::SourceReuse::Fresh;
         replacement.source_epoch = self.source_epoch.wrapping_add(1);
         replacement.worker_report.clone_from(&self.worker_report);
@@ -2225,6 +2247,19 @@ impl RenderState {
                         root: self.root.as_deref(),
                         events: &events,
                         silent: silent_lanes[lane_index],
+                        score_scope: if self.score_scope == SoundFontScoreScope::Fixed
+                            && self.preview_timing.is_none()
+                            && track.performance.is_none()
+                            && oc_engine::soundfont::is_streaming_source(preset)
+                            && lane_build::setup_is_at_origin(
+                                self.events_by_track[lane_index]
+                                    .iter()
+                                    .map(|&index| &self.events[index]),
+                            ) {
+                            SoundFontScoreScope::Fixed
+                        } else {
+                            SoundFontScoreScope::Open
+                        },
                         performance: track
                             .performance
                             .is_some()
@@ -3702,6 +3737,7 @@ fn build_lanes(
             events: &messages,
             silent: clip_only_lane(&project.tracks[target], &lane, has_musical),
             performance: None,
+            score_scope: SoundFontScoreScope::Open,
             workers: worker_options,
             instantiations: instrument_instantiations,
         })?;
@@ -3833,6 +3869,7 @@ fn discard_failed_graph(
     chain_latency.store(0, Ordering::Release);
     let lane_latencies = Arc::clone(&state.lane_latencies);
     let defer_lanes = state.defer_lanes;
+    let score_scope = state.score_scope;
     // A lane still building for the failed load must not match a later one.
     let lane_generation = state.lane_generation.wrapping_add(1);
     let next_epoch = state.source_epoch.wrapping_add(1);
@@ -3845,6 +3882,7 @@ fn discard_failed_graph(
     state.chain_latency_frames = chain_latency;
     state.lane_latencies = lane_latencies;
     state.defer_lanes = defer_lanes;
+    state.score_scope = score_scope;
     state.lane_generation = lane_generation;
     playback.active.store(false, Ordering::Release);
     playback.project_loaded.store(false, Ordering::Release);
@@ -3959,11 +3997,13 @@ fn render_loop(
     sample_rate: u32,
     shutdown: Arc<AtomicBool>,
     build_tx: Sender<SourceWork>,
+    score_scope: SoundFontScoreScope,
 ) {
     #[cfg(target_os = "macos")]
     let _bridge_scope =
         oc_host::vst2_bridge::BridgeScope::enter(oc_host::vst2_bridge::BridgeMode::Streaming);
     let mut state = RenderState::new(sample_rate);
+    state.score_scope = score_scope;
     state.block_workers = spawn_block_workers();
     let lookahead = lookahead_frames(sample_rate);
     let ring_frames = producer.buffer().capacity() / 2;
