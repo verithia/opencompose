@@ -1,5 +1,6 @@
 import { i18n } from "./i18n";
 import { isParameterRequestOwner, type ParameterRequestOwner } from "./parameterAdmission";
+import type { EditReply } from "./clipReply";
 import type { AutomationMode, BarBeat, GainAutomation, ParameterTargetStamp, LaneLfo, PluginPortInfo, Project, ProjectSnapshot } from "../types/project";
 import * as api from "./api";
 
@@ -8,6 +9,8 @@ export function createMixerActions(
   applyWithUndo: (snapshot: ProjectSnapshot) => boolean,
   setError: (message: string) => void,
   requestOwner: () => ParameterRequestOwner,
+  authoredEdit?: (submit: (base: api.ClipBase) => Promise<EditReply>) => Promise<boolean>,
+  isAuthored?: () => boolean,
 ) {
   async function replaceGainAutomation(target: string, index: number, expected: GainAutomation, replacement: GainAutomation, expectedStamp: ParameterTargetStamp, expectedRevision: number) {
     const owner = requestOwner();
@@ -222,6 +225,16 @@ export function createMixerActions(
 
   /** Insert one effect; returns the host's refusal text when it is not loadable. */
   async function addEffect(target: string, effectType: string): Promise<string | null> {
+    if (isAuthored?.() && authoredEdit) {
+      try {
+        await authoredEdit(base => api.editClipEffect(base, target, { kind: "append", effect_type: effectType }));
+        return null;
+      } catch (e) {
+        const msg = typeof e === "object" && e && "message" in e ? String((e as { message: unknown }).message) : String(e);
+        setError(msg);
+        return msg;
+      }
+    }
     try {
       const snap = await api.addEffect(target, effectType);
       applyWithUndo(snap);
@@ -233,6 +246,14 @@ export function createMixerActions(
   }
 
   async function removeEffect(target: string, effectIndex: number) {
+    if (isAuthored?.() && authoredEdit) {
+      try {
+        await authoredEdit(base => api.editClipEffect(base, target, { kind: "remove", index: effectIndex }));
+      } catch (e) {
+        setError(typeof e === "object" && e && "message" in e ? String((e as { message: unknown }).message) : String(e));
+      }
+      return;
+    }
     try {
       const snap = await api.removeEffect(target, effectIndex);
       applyWithUndo(snap);
@@ -241,6 +262,14 @@ export function createMixerActions(
 
   /** Reorder one effect; reports whether the backend accepted the move. */
   async function moveEffect(target: string, effectIndex: number, newIndex: number): Promise<boolean> {
+    if (isAuthored?.() && authoredEdit) {
+      try {
+        return await authoredEdit(base => api.editClipEffect(base, target, { kind: "move", from: effectIndex, to: newIndex }));
+      } catch (e) {
+        setError(typeof e === "object" && e && "message" in e ? String((e as { message: unknown }).message) : String(e));
+        return false;
+      }
+    }
     try {
       const snap = await api.moveEffect(target, effectIndex, newIndex);
       applyWithUndo(snap);
@@ -270,14 +299,40 @@ export function createMixerActions(
   }
 
   async function setEffectBypass(target: string, effectIndex: number, bypass: boolean) {
+    if (isAuthored?.() && authoredEdit) {
+      try {
+        await authoredEdit(base => api.editClipEffect(base, target, { kind: "set_bypass", index: effectIndex, bypass }));
+      } catch (e) {
+        setError(typeof e === "object" && e && "message" in e ? String((e as { message: unknown }).message) : String(e));
+      }
+      return;
+    }
     await effectMutation(token => api.setEffectBypassOwned(token, target, effectIndex, bypass));
   }
 
   async function setEffectParam(target: string, effectIndex: number, paramName: string, paramValue: string, isCurrent?: () => boolean) {
+    if (isAuthored?.() && authoredEdit) {
+      if (isCurrent && !isCurrent()) return;
+      try {
+        await authoredEdit(base => api.editClipEffect(base, target, { kind: "set_params", index: effectIndex, params: [[paramName, paramValue]] }));
+      } catch (e) {
+        setError(typeof e === "object" && e && "message" in e ? String((e as { message: unknown }).message) : String(e));
+      }
+      return;
+    }
     await effectMutation(token => api.setEffectParamOwned(token, target, effectIndex, paramName, paramValue), isCurrent);
   }
 
   async function setEffectParams(target: string, effectIndex: number, params: [string, string][], owner?: ParameterRequestOwner) {
+    if (isAuthored?.() && authoredEdit) {
+      if (owner && !owner()) return;
+      try {
+        await authoredEdit(base => api.editClipEffect(base, target, { kind: "set_params", index: effectIndex, params }));
+      } catch (e) {
+        setError(typeof e === "object" && e && "message" in e ? String((e as { message: unknown }).message) : String(e));
+      }
+      return;
+    }
     await effectMutation(token => api.setEffectParamsOwned(token, target, effectIndex, params), owner);
   }
 
@@ -292,6 +347,10 @@ export function createMixerActions(
     effectIndex: number,
     device: string,
   ): Promise<ProjectSnapshot> {
+    if (isAuthored?.() && authoredEdit) {
+      await authoredEdit(base => api.editClipEffect(base, target, { kind: "apply_device_preset", index: effectIndex, preset_id: id, device }));
+      return { project } as unknown as ProjectSnapshot;
+    }
     const snap = await api.applyDevicePreset(id, target, effectIndex, device);
     applyWithUndo(snap);
     return snap;

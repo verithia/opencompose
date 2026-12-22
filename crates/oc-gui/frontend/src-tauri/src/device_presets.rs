@@ -432,6 +432,33 @@ pub(crate) fn apply_with(
     set_effect_params_inner(inner, target, effect_index, &params)
 }
 
+/// Resolve validated `(param_name, string_value)` pairs for one device preset.
+pub(crate) fn resolve_preset_params(
+    id: &str,
+    device: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let listing = list(&user_path())?;
+    let preset = listing
+        .presets
+        .iter()
+        .find(|entry| entry.id == id)
+        .ok_or_else(|| format!("No device preset has the id '{id}'"))?;
+    if preset.device != device {
+        return Err(format!(
+            "'{}' is a preset for {} and cannot be applied to {}",
+            preset.name,
+            device_name(&preset.device),
+            device_name(device)
+        ));
+    }
+    let mut params = preset.params.clone();
+    drop_conflicting_aliases(&preset.device, &mut params);
+    Ok(params
+        .iter()
+        .map(|(param, value)| (param.clone(), value_to_string(value)))
+        .collect())
+}
+
 /// The agent listing: the merged bank, optionally narrowed to one device. Every
 /// row keeps its `source`, `shadows` and `deletable` flags.
 pub(crate) fn list_value(path: &Path, device: Option<&str>) -> Result<Value, String> {

@@ -76,6 +76,7 @@ export type ExternalProjectCatalog = {
 };
 
 export type ManagePresetAction =
+  | { kind: "create"; name: string; source: string; program?: number; plugin?: string; file?: string }
   | { kind: "rename"; preset_id: number; name: string }
   | { kind: "duplicate"; preset_id: number; name?: string }
   | { kind: "delete"; preset_id: number };

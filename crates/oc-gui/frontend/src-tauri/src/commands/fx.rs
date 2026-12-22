@@ -81,7 +81,7 @@ fn resync_effect_edit(
 ///
 /// The render path loads the class through the same resolver, so an insert that
 /// no longer resolves would leave a silent slot; the refusal names it here.
-fn ensure_effect_plugin(plugin_id: &str) -> Result<(), String> {
+pub(crate) fn ensure_effect_plugin(plugin_id: &str) -> Result<(), String> {
     let Some(plugin) = resolve_plugin_requirement(plugin_id, oc_host::cached_plugins()) else {
         return Err(format!("Plugin '{plugin_id}' is not installed"));
     };
@@ -436,7 +436,7 @@ pub(crate) fn set_effect_params_inner(
 }
 
 /// A mode gesture must publish companion fields in the same undo entry.
-fn normalize_dynamic_eq_mode(effect: &mut ast::Effect, name: &str) {
+pub(crate) fn normalize_dynamic_eq_mode(effect: &mut ast::Effect, name: &str) {
     let Some((band, field)) = name.rsplit_once('_') else {
         return;
     };

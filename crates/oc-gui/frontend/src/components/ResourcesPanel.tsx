@@ -16,6 +16,8 @@ import { i18n } from "../stores/i18n";
 import { panelStore } from "../stores/panels";
 import { preferencesUi } from "../stores/preferencesUi";
 import { store } from "../stores/project";
+import { authoredPresetsToDefs } from "../utils/authoredAdapters";
+import { isDrumKitPreset } from "../utils/drumkit";
 import { clipInk } from "../utils/clipRows";
 import type { Level } from "../utils/clipMusic";
 import { ClipKindIcon, type ClipKind } from "./ClipKindIcon";
@@ -25,9 +27,9 @@ import { useTopmostEscape } from "./modalEscape";
 import "./ResourcesPanel.css";
 
 const t = i18n.t;
-const categories = ["clips", "samples", "providers"] as const;
+const categories = ["clips", "presets", "samples", "providers"] as const;
 type Category = typeof categories[number];
-const categoryKey = { clips: "resources.clips", samples: "panel.samples", providers: "resources.providers" } as const;
+const categoryKey = { clips: "resources.clips", presets: "panel.presets", samples: "panel.samples", providers: "resources.providers" } as const;
 const kindKey = { notes: "resources.instrument", sample: "resources.sample", automation: "resources.automation" } as const;
 
 function matches(query: string, ...terms: string[]) {
@@ -220,6 +222,33 @@ function ClipResources(props: { query: string; selection: ResourceSelection }) {
   </Show>;
 }
 
+function PresetResources(props: { query: string; selection: ResourceSelection }) {
+  const presets = createMemo(() => {
+    const all = authoredPresetsToDefs(store.authored());
+    return all
+      .filter(p => matches(props.query, p.name, p.plugin ?? "", p.source ?? ""))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  });
+  function openPreset(name: string, isKit: boolean) {
+    store.focusPresetInEditor(name);
+    panelStore.openBottom(isKit ? "drumpads" : "presets");
+  }
+  return <Show when={presets().length} fallback={<p role="status">{t("clipEditor.noPresets")}</p>}>
+    <For each={presets()}>{preset => {
+      const isKit = () => isDrumKitPreset(preset);
+      const key = `preset:${preset.name}`;
+      const detail = () => [preset.plugin ?? preset.source ?? "", preset.effects.length ? `${preset.effects.length} FX` : ""].filter(Boolean).join(" · ");
+      return <button type="button" class="resource-list-row"
+        aria-pressed={props.selection.selected() === key}
+        onClick={() => props.selection.select(key)}
+        onDblClick={() => openPreset(preset.name, isKit())}
+        onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); openPreset(preset.name, isKit()); } }}>
+        <ResourceDetails kind="notes" label={preset.name} detail={detail()} />
+      </button>;
+    }}</For>
+  </Show>;
+}
+
 function SampleResources(props: { query: string; selection: ResourceSelection; visible: boolean }) {
   const samples = useLocalSamples(() => props.query);
   const previewOwner = createUniqueId();
@@ -381,7 +410,7 @@ function ResourcesPanel() {
   // A visited category stays mounted while hidden, so switching back never
   // repeats the folder or provider queries.
   const [visited, setVisited] = createSignal<ReadonlySet<Category>>(new Set(["clips"]));
-  const [queries, setQueries] = createSignal({ clips: "", samples: "", providers: "" });
+  const [queries, setQueries] = createSignal({ clips: "", presets: "", samples: "", providers: "" });
   const query = () => queries()[category()];
   const [picked, setPicked] = createSignal<{ generation: number; key: ResourceKey }>();
   const selection: ResourceSelection = {
@@ -415,6 +444,7 @@ function ResourcesPanel() {
         <div class="resources-page" data-category={item} hidden={category() !== item}>
           <Switch>
             <Match when={item === "clips"}><ClipResources query={queries().clips} selection={selection} /></Match>
+            <Match when={item === "presets"}><PresetResources query={queries().presets} selection={selection} /></Match>
             <Match when={item === "samples"}><SampleResources query={queries().samples} selection={selection}
               visible={category() === "samples"} /></Match>
             <Match when={item === "providers"}><ProviderResources query={queries().providers} /></Match>

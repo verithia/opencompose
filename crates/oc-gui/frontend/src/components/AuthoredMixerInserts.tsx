@@ -10,10 +10,13 @@ import { CLIP_CONTROLS } from "../data/clipControls.gen";
 import { authoredMixerTopology, bindAuthoredMixerPorts, sameMixerInputs, type AuthoredMixerEdge, type AuthoredMixerNode, type UnplacedSidechain } from "../utils/authoredMixer";
 import { level } from "../utils/clipInfo";
 import { clipLevelDb, type Level } from "../utils/clipMusic";
+import { authoredEffectToUiEffect } from "../utils/authoredAdapters";
 import { BusGraph, type GraphModel } from "./BusGraph";
+import { EffectsRack } from "./EffectsRack";
 import { effectLabel } from "./effectIcons";
 import { InsertAutomationControls } from "./InsertAutomationControls";
 import { ParameterKnob } from "./ParameterKnob";
+import { TextPromptDialog } from "./TextPromptDialog";
 
 const t = i18n.t;
 const name = (node: AuthoredMixerNode) => node.kind === "master" ? t("mixer.master") : node.name;
@@ -162,16 +165,55 @@ export function AuthoredMixerInserts() {
     };
   }
 
+  const [addingBus, setAddingBus] = createSignal(false);
+  const effectTargetForNode = (node: AuthoredMixerNode): string | null => {
+    if (node.kind === "master") return "master";
+    if (node.kind === "bus") return `bus:${node.name}`;
+    return null;
+  };
+  const uiEffectsForNode = (node: AuthoredMixerNode) =>
+    node.effects.map(fx => authoredEffectToUiEffect(fx as Parameters<typeof authoredEffectToUiEffect>[0]));
+
   return <div class="mixer-panel authored-mixer">
+    <Show when={addingBus()}>
+      <TextPromptDialog
+        title={t("mixer.newBusPrompt")}
+        initial={`bus_${mixer.nodes.filter(n => n.kind === "bus").length + 1}`}
+        onCancel={() => setAddingBus(false)}
+        onConfirm={name => {
+          setAddingBus(false);
+          const trimmed = name.trim();
+          if (trimmed) void store.manageClipBus({ kind: "create", name: trimmed });
+        }}
+      />
+    </Show>
     <aside class="mixer-inspector">
       <section class="mixer-inserts" aria-label={t("mixer.channel")}>
-        <label>{t("mixer.channel")}
-          <select class="effect-control-input-select" value={selected()?.id ?? "master"}
-            onChange={event => select(event.currentTarget.value)}>
-            <For each={mixer.nodes}>{node => <option value={node.id}>{channelLabel(node)}</option>}</For>
-          </select>
-        </label>
+        <div class="authored-mixer-header-row" style={{ display: "flex", gap: "6px", "align-items": "center" }}>
+          <label style={{ flex: "1" }}>{t("mixer.channel")}
+            <select class="effect-control-input-select" value={selected()?.id ?? "master"}
+              onChange={event => select(event.currentTarget.value)}>
+              <For each={mixer.nodes}>{node => <option value={node.id}>{channelLabel(node)}</option>}</For>
+            </select>
+          </label>
+          <button type="button" class="toolbar-btn text-btn" disabled={blocked()}
+            onClick={() => setAddingBus(true)}>{t("mixer.addBusShort")}</button>
+        </div>
         <Show when={selected()} keyed>{node => <>
+          <Show when={node.kind === "bus" && node.owner && node.owner.kind === "bus" ? node.owner.bus_id : undefined}>{busId =>
+            <div class="authored-mixer-bus-actions" style={{ display: "flex", gap: "6px", "margin-top": "6px" }}>
+              <button type="button" class="toolbar-btn text-btn" disabled={blocked()}
+                aria-pressed={node.muted}
+                onClick={() => void store.manageClipBus({ kind: "set_mute", bus_id: busId(), muted: !node.muted })}>
+                {node.muted ? t("mixer.unmuteBus") : t("mixer.muteBus")}
+              </button>
+              <button type="button" class="toolbar-btn text-btn" disabled={blocked()}
+                aria-label={t("mixer.deleteBusLabel", { name: node.name })}
+                onClick={() => void store.manageClipBus({ kind: "delete", bus_id: busId() })}>
+                {t("menu.mixer.deleteBus")}
+              </button>
+            </div>
+          }</Show>
           <Show when={node.owner} fallback={<>
             <p role="status">{t("mixer.unverifiedOutputHelp")}</p>
             <Show when={node.canVerify && portFacts.canRefresh()}>
@@ -207,15 +249,28 @@ export function AuthoredMixerInserts() {
           </Show>
           <Show when={node.owner}><section class="authored-mixer-effects" aria-label={t("mixer.effectsChain")}>
             <h3>{t("mixer.effectsChain")}</h3>
-            <For each={node.effects} fallback={<p>{t("mixer.noEffects")}</p>}>{(effect, index) =>
-              <Show when={effect.automation} fallback={<p>{effect.label ?? effectLabel(effect.device)}</p>}>
-                <details>
-                  <summary>{effect.label ?? effectLabel(effect.device)} · {index() + 1}</summary>
-                  <InsertAutomationControls plugin={typeof effect.device === "object" ? effect.device.Plugin : ""}
-                    authored={effect.automation as AuthoredInsert} />
-                </details>
-              </Show>}
-            </For>
+            <Show when={effectTargetForNode(node)} fallback={
+              <For each={node.effects} fallback={<p>{t("mixer.noEffects")}</p>}>{(effect, index) =>
+                <Show when={effect.automation} fallback={<p>{effect.label ?? effectLabel(effect.device)}</p>}>
+                  <details>
+                    <summary>{effect.label ?? effectLabel(effect.device)} · {index() + 1}</summary>
+                    <InsertAutomationControls plugin={typeof effect.device === "object" ? effect.device.Plugin : ""}
+                      authored={effect.automation as AuthoredInsert} />
+                  </details>
+                </Show>}
+              </For>
+            }>{fxTarget => <>
+              <EffectsRack target={fxTarget()} effects={uiEffectsForNode(node)} label={channel(node)} />
+              <For each={node.effects}>{(effect, index) =>
+                <Show when={effect.automation}>
+                  <details>
+                    <summary>{effect.label ?? effectLabel(effect.device)} · {index() + 1}</summary>
+                    <InsertAutomationControls plugin={typeof effect.device === "object" ? effect.device.Plugin : ""}
+                      authored={effect.automation as AuthoredInsert} />
+                  </details>
+                </Show>}
+              </For>
+            </>}</Show>
           </section></Show>
         </>}</Show>
         <Show when={mixer.unplaced.length}>

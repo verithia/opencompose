@@ -30,7 +30,7 @@ impl SchemaPath {
 
     /// Construct a path that follows an effect or root selector, where the
     /// reserved-segment restriction does not apply.
-    pub(crate) fn after_effect(parts: Vec<String>) -> Result<Self, SchemaPathError> {
+    pub fn after_effect(parts: Vec<String>) -> Result<Self, SchemaPathError> {
         if parts.is_empty() || parts.iter().any(|part| part.is_empty()) {
             return Err(SchemaPathError::Empty);
         }

@@ -144,6 +144,17 @@
 .ce-parts button { flex-direction: column; gap: 2px; }
 .ce-parts button span, .ce-parts small { color: var(--text-secondary); font-size: var(--font-size-xs); }
 .ce-parts button[aria-pressed=true] :is(span, small) { color: var(--text-primary); }
+.ce-parts > .ce-edit-preset {
+  flex: none;
+  width: 100%;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  padding: 4px 8px;
+  font-size: var(--font-size-xs);
+  text-align: center;
+  background: var(--bg-secondary);
+}
 .ce-hosted-controls {
   display: grid;
   gap: 4px;

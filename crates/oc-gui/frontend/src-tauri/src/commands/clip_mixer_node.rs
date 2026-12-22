@@ -526,5 +526,107 @@ async fn edit_instrument(
     .await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ManageBusRequest {
+    base: Base,
+    action: BusAction,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum BusAction {
+    Create { name: String },
+    Delete { bus_id: BusId },
+    SetMute { bus_id: BusId, muted: bool },
+}
+
+#[tauri::command]
+pub(crate) async fn clip_manage_bus(
+    request: ManageBusRequest,
+    state: tauri::State<'_, AppState>,
+) -> Result<super::clip_reply::EditReply, Issue> {
+    clip_manage_bus_inner(&state, request).await
+}
+
+async fn clip_manage_bus_inner(
+    state: &AppState,
+    request: ManageBusRequest,
+) -> Result<super::clip_reply::EditReply, Issue> {
+    use super::clip_scoped::{Ids, edit_staged};
+    use oc_dsl::authored::Bus;
+    let label = match &request.action {
+        BusAction::Create { .. } => "Add bus",
+        BusAction::Delete { .. } => "Delete bus",
+        BusAction::SetMute { .. } => "Toggle bus mute",
+    };
+    let base = request.base;
+    edit_staged(
+        state,
+        base,
+        label,
+        move |mut project, session, _, _| {
+            let proof = session.map(|s| &**s);
+            match request.action {
+                BusAction::Create { name } => {
+                    let trimmed = name.trim();
+                    if trimmed.is_empty() {
+                        return Err(Issue::refusal("clip.bus_name", "Bus name cannot be empty."));
+                    }
+                    if project.buses.iter().any(|b| b.name == trimmed) {
+                        return Err(Issue::refusal(
+                            "clip.bus_exists",
+                            format!("A bus named '{trimmed}' already exists."),
+                        ));
+                    }
+                    let anchor = project
+                        .definitions()
+                        .next()
+                        .map(|c| c.id)
+                        .unwrap_or(ClipId(1));
+                    let id = BusId(Ids::for_project(&project, anchor, proof)?.next()?);
+                    project.buses.push(
+                        Bus {
+                            id,
+                            name: trimmed.to_owned(),
+                            muted: false,
+                            mix: OutputMix::default(),
+                            effects: Vec::new(),
+                        }
+                        .into(),
+                    );
+                }
+                BusAction::Delete { bus_id } => {
+                    let index = bus(&project, bus_id)?;
+                    project.buses.remove(index);
+                    if project
+                        .validate()
+                        .iter()
+                        .any(|finding| finding.severity() == Severity::Error)
+                    {
+                        return Err(Issue::refusal(
+                            "clip.bus_in_use",
+                            "Cannot delete a bus while tracks, clips, or other buses route to it.",
+                        ));
+                    }
+                }
+                BusAction::SetMute { bus_id, muted } => {
+                    let index = bus(&project, bus_id)?;
+                    if project.buses[index].muted == muted {
+                        return Ok(None);
+                    }
+                    project.buses[index].make_mut().muted = muted;
+                }
+            }
+            Candidate::from_edit_reusing(project, proof, |canonical| {
+                Ok(canonical.source.text.to_owned())
+            })
+            .map(Some)
+        },
+        |_| Ok(()),
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests;

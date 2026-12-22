@@ -24,6 +24,7 @@ import { recoveryStore } from "./recovery";
 import { admitWorkspaceView, captureDocumentDrafts, documentWritePending, type DraftReader, hasClipDraft, hasDocumentDraft, hasTerminalDraft, holdDocumentWrite, workspaceEpoch } from "./documentAdmission";
 import { i18n } from "./i18n";
 import { gainEnvelopeWindow } from "./gainEnvelopeWindow";
+import { effectTypeToString, paramValueToRawString, type AuthoredPresetRaw } from "../utils/authoredAdapters";
 import { createMixerActions } from "./mixerActions";
 import { createNotesActions } from "./notesActions";
 import { createPlaybackStore } from "./playbackStore";
@@ -297,9 +298,23 @@ const [selectedClipPart, setSelectedClipPart] = createSignal<{
 }>();
 const [selectedTrackIndex, setSelectedTrackIndex] = createSignal<number | null>(null);
 const [selectedPresetNameValue, setSelectedPresetName] = createSignal<string | null>(null);
+const [presetFocusRequest, setPresetFocusRequest] = createSignal<{ name: string; seq: number } | null>(null);
+let presetFocusSeq = 0;
+const focusPresetInEditor = (name: string) => {
+  setSelectedPresetName(name);
+  setPresetFocusRequest({ name, seq: ++presetFocusSeq });
+};
+const consumePresetFocus = () => {
+  const req = presetFocusRequest();
+  if (req) setPresetFocusRequest(null);
+  return req;
+};
 const selectedPresetName = () => {
   const name = selectedPresetNameValue();
-  return name !== null && project.presets.some(preset => preset.name === name) ? name : null;
+  if (name === null) return null;
+  const authPresets = (authored()?.project as { presets?: { name: string }[] } | undefined)?.presets;
+  if (authPresets) return authPresets.some(preset => preset.name === name) ? name : null;
+  return project.presets.some(preset => preset.name === name) ? name : null;
 };
 const [selectedPatternName, setSelectedPatternName] = createSignal<string | null>(null);
 /** Timeline clip/phrase the editor was last opened from. */
@@ -552,7 +567,11 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
       markers: snap.project.markers ?? emptyProject.markers,
     });
     const selectedPreset = selectedPresetNameValue();
-    if (selectedPreset !== null && !snap.project.presets.some(preset => preset.name === selectedPreset)) {
+    const snapAuthoredPresets = (snap.authored?.project as { presets?: { name: string }[] } | undefined)?.presets;
+    const presetStillExists = snapAuthoredPresets
+      ? snapAuthoredPresets.some(preset => preset.name === selectedPreset)
+      : snap.project.presets.some(preset => preset.name === selectedPreset);
+    if (selectedPreset !== null && !presetStillExists) {
       setSelectedPresetName(null);
     }
     const hadPlacements = authored()?.project.tracks.some(track => track.placements.length);
@@ -2143,6 +2162,19 @@ async function addPreset(
   name: string, source: string,
   opts?: { program?: number; plugin?: string; patch?: string; file?: string },
 ) {
+  if (authored()) {
+    try {
+      await scopedEdit(documentRevision(), base => api.managePreset(base, {
+        kind: "create",
+        name,
+        source,
+        program: opts?.program,
+        plugin: opts?.plugin,
+        file: opts?.file,
+      }));
+    } catch (e) { setError(typeof e === "object" && e && "message" in e ? String((e as { message: unknown }).message) : String(e)); }
+    return;
+  }
   try {
     const snap = await api.addPreset(name, source, opts);
     applyWithUndo(snap);
@@ -2150,6 +2182,14 @@ async function addPreset(
 }
 
 async function removePreset(name: string) {
+  if (authored()) {
+    const raw = (authored()?.project as { presets?: AuthoredPresetRaw[] } | undefined)?.presets?.find(p => p.name === name);
+    if (raw?.id == null) return;
+    try {
+      await scopedEdit(documentRevision(), base => api.managePreset(base, { kind: "delete", preset_id: raw.id! }));
+    } catch (e) { setError(typeof e === "object" && e && "message" in e ? String((e as { message: unknown }).message) : String(e)); }
+    return;
+  }
   try {
     const snap = await api.removePreset(name);
     applyWithUndo(snap);
@@ -2157,6 +2197,12 @@ async function removePreset(name: string) {
 }
 
 async function setPresetProgram(name: string, program: number) {
+  if (authored()) {
+    try {
+      await scopedEdit(documentRevision(), base => api.editClipPreset(base, name, { kind: "set_program", program }));
+    } catch (e) { setError(typeof e === "object" && e && "message" in e ? String((e as { message: unknown }).message) : String(e)); }
+    return;
+  }
   try {
     const snap = await api.setPresetProgram(name, program);
     applyWithUndo(snap);
@@ -2196,6 +2242,17 @@ async function withParameterGesture<T>(owner: ParameterRequestOwner, token: api.
 }
 
 async function setPresetParam(name: string, paramName: string, paramValue: string | null, token?: api.UndoGestureToken): Promise<string | null> {
+  if (authored()) {
+    try {
+      await scopedEdit(documentRevision(), base =>
+        api.editClipPreset(base, name, { kind: "set_params", params: [[paramName, paramValue]] }));
+      return null;
+    } catch (e) {
+      const message = typeof e === "object" && e && "message" in e ? String((e as { message: unknown }).message) : String(e);
+      setError(message);
+      return message;
+    }
+  }
   const ownsRequest = parameterRequestOwner();
   if (!ownsRequest()) return i18n.t("synth.ui.ownerChanged");
   try {
@@ -2212,6 +2269,17 @@ async function setPresetParam(name: string, paramName: string, paramValue: strin
 }
 
 async function setPresetParams(name: string, params: [string, string | null][], replaceSynth = false, token?: api.UndoGestureToken): Promise<string | null> {
+  if (authored()) {
+    try {
+      await scopedEdit(documentRevision(), base =>
+        api.editClipPreset(base, name, { kind: "set_params", params, replace_synth: replaceSynth }));
+      return null;
+    } catch (e) {
+      const message = typeof e === "object" && e && "message" in e ? String((e as { message: unknown }).message) : String(e);
+      setError(message);
+      return message;
+    }
+  }
   const ownsRequest = parameterRequestOwner();
   if (!ownsRequest()) return i18n.t("synth.ui.ownerChanged");
   try {
@@ -2234,6 +2302,21 @@ async function macroLearn(
   control: string,
   token?: api.UndoGestureToken,
 ): Promise<{ error: string | null; result: api.MacroLearnResult | null }> {
+  if (authored()) {
+    try {
+      let learned: api.MacroLearnResult | null = null;
+      await scopedEdit(documentRevision(), async base => {
+        const res = await api.clipMacroLearn(base, name, macroIndex, control);
+        learned = res.result;
+        return res.reply;
+      });
+      return { error: null, result: learned };
+    } catch (e) {
+      const message = typeof e === "object" && e && "message" in e ? String((e as { message: unknown }).message) : String(e);
+      setError(message);
+      return { error: message, result: null };
+    }
+  }
   const ownsRequest = parameterRequestOwner();
   if (!ownsRequest()) return { error: i18n.t("synth.ui.ownerChanged"), result: null };
   try {
@@ -2269,6 +2352,18 @@ async function refreshLibrary(): Promise<string | null> {
 
 /** Rename the selected project patch; references follow in the same undo step. */
 async function renamePreset(name: string, newName: string): Promise<string | null> {
+  if (authored()) {
+    const raw = (authored()?.project as { presets?: AuthoredPresetRaw[] } | undefined)?.presets?.find(p => p.name === name);
+    if (raw?.id == null) return "Preset not found";
+    try {
+      await scopedEdit(documentRevision(), base => api.managePreset(base, { kind: "rename", preset_id: raw.id!, name: newName }));
+      return null;
+    } catch (e) {
+      const message = typeof e === "object" && e && "message" in e ? String((e as { message: unknown }).message) : String(e);
+      setError(message);
+      return message;
+    }
+  }
   const ownsRequest = documentRequestOwner();
   if (!ownsRequest()) return i18n.t("synth.ui.ownerChanged");
   const adopt = captureDocumentEdit();
@@ -2290,6 +2385,18 @@ async function duplicatePreset(
   newName: string,
   reassign = true,
 ): Promise<string | null> {
+  if (authored()) {
+    const raw = (authored()?.project as { presets?: AuthoredPresetRaw[] } | undefined)?.presets?.find(p => p.name === name);
+    if (raw?.id == null) return "Preset not found";
+    try {
+      await scopedEdit(documentRevision(), base => api.managePreset(base, { kind: "duplicate", preset_id: raw.id!, name: newName }));
+      return null;
+    } catch (e) {
+      const message = typeof e === "object" && e && "message" in e ? String((e as { message: unknown }).message) : String(e);
+      setError(message);
+      return message;
+    }
+  }
   const ownsRequest = documentRequestOwner();
   if (!ownsRequest()) return i18n.t("synth.ui.ownerChanged");
   const adopt = captureDocumentEdit();
@@ -2311,6 +2418,17 @@ let nextRandomizeSeed = 1;
 /** Replace a patch with a safety-bounded variation in one undo step. */
 async function randomizePreset(name: string, token?: api.UndoGestureToken): Promise<string | null> {
   const seed = nextRandomizeSeed;
+  if (authored()) {
+    try {
+      await scopedEdit(documentRevision(), base => api.editClipPreset(base, name, { kind: "randomize", seed }));
+      nextRandomizeSeed += 1;
+      return null;
+    } catch (e) {
+      const message = typeof e === "object" && e && "message" in e ? String((e as { message: unknown }).message) : String(e);
+      setError(message);
+      return message;
+    }
+  }
   const ownsRequest = parameterRequestOwner();
   if (!ownsRequest()) return i18n.t("synth.ui.ownerChanged");
   try {
@@ -2339,6 +2457,27 @@ async function loadSynthPatch(
   token?: api.UndoGestureToken,
 ): Promise<string | null> {
   const seq = ++patchLoadSeq;
+  if (authored()) {
+    try {
+      const fxInputs: api.AuthoredEffectInput[] = effects.map(fx => ({
+        effect_type: effectTypeToString(fx.effect_type),
+        bypass: fx.bypass ?? false,
+        params: fx.params.map(([k, v]) => [k, paramValueToRawString(v)] as [string, string]),
+      }));
+      await scopedEdit(documentRevision(), base => api.editClipPreset(base, name, {
+        kind: "set_params",
+        params,
+        replace_synth: true,
+        effects: fxInputs,
+        patch_label: patchLabel,
+      }));
+      return null;
+    } catch (e) {
+      const message = typeof e === "object" && e && "message" in e ? String((e as { message: unknown }).message) : String(e);
+      setError(message);
+      return message;
+    }
+  }
   const ownsRequest = parameterRequestOwner();
   if (!ownsRequest()) return i18n.t("synth.ui.ownerChanged");
   try {
@@ -2896,6 +3035,9 @@ export const store = {
   selectedTrackIndex,
   selectedTrack,
   selectedPresetName,
+  presetFocusRequest,
+  focusPresetInEditor,
+  consumePresetFocus,
   selectedPlacementId,
   recentClipUses,
   preferredClipUse,
@@ -2915,7 +3057,22 @@ export const store = {
   editPerformanceEvent: async (...args: Parameters<typeof api.editPerformanceEvent>) => {
     applyWithUndo(await api.editPerformanceEvent(...args));
   },
-  ...createMixerActions(project, applyWithUndo, setError, parameterRequestOwner),
+  ...createMixerActions(
+    project,
+    applyWithUndo,
+    setError,
+    parameterRequestOwner,
+    submit => scopedEdit(documentRevision(), submit),
+    () => !!authored(),
+  ),
+  manageClipBus: async (action: api.ClipBusAction) => {
+    try {
+      return await scopedEdit(documentRevision(), base => api.manageClipBus(base, action));
+    } catch (e) {
+      setError(typeof e === "object" && e && "message" in e ? String((e as { message: unknown }).message) : String(e));
+      return false;
+    }
+  },
   ...createNotesActions(applyWithUndo, setError),
   initProject,
   initStartupProject,
