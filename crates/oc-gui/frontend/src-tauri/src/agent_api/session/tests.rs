@@ -3468,3 +3468,197 @@ fn reference_attach_enforces_workspace_containment_and_unlocks_analysis_tools() 
         );
     }
 }
+
+#[test]
+fn truncated_audition_continues_contiguously_and_keeps_full_source_render() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    // Stereo 44.1 kHz inline WAV caps at ~8.9162 s; a 10 s window must report
+    // truncated=true, an exact next_start_s, and keep the full 10 s source_render.
+    let first = rig.call(
+        "audition-page-1",
+        "audition_range",
+        json!({
+            "start": 0.0,
+            "end": 10.0,
+            "channel": "stereo",
+            "clip_sample_rate": 44100,
+        }),
+    );
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(first["result"]["truncated"], true, "{first}");
+    let next_start = first["result"]["next_start_s"]
+        .as_f64()
+        .expect("truncated audition must supply next_start_s");
+    assert!(
+        next_start > 8.5 && next_start < 9.5,
+        "unexpected next_start_s={next_start}"
+    );
+    let full_frames = first["result"]["full_render_frames"].as_u64().unwrap();
+    assert!(
+        full_frames >= 400_000,
+        "full_render_frames should cover full 10 s window, got {full_frames}"
+    );
+
+    // Contiguous continuation from next_start_s finishes the remaining tail without truncation.
+    let second = rig.call(
+        "audition-page-2",
+        "audition_range",
+        json!({
+            "start": next_start,
+            "end": 10.0,
+            "channel": "stereo",
+            "clip_sample_rate": 44100,
+        }),
+    );
+    assert_eq!(second["ok"], true, "{second}");
+    assert!(
+        second["result"].get("truncated") != Some(&json!(true)),
+        "tail page should not truncate: {second}"
+    );
+    assert!(second["result"].get("next_start_s").is_none());
+
+    // The first call's retained source_render keeps the full 10 s untruncated render.
+    let source_render = first["result"]["source_render"].as_str().unwrap();
+    let analyzed = rig.call(
+        "analyze-full",
+        "audio_analyze",
+        json!({"path": source_render}),
+    );
+    assert_eq!(analyzed["ok"], true, "{analyzed}");
+    let dur = analyzed["result"]["duration_seconds"]
+        .as_f64()
+        .or_else(|| analyzed["result"]["duration_s"].as_f64())
+        .unwrap();
+    assert!(dur >= 9.9, "expected full 10 s source_render, got {dur}");
+}
+
+#[test]
+fn clip_project_imports_aligned_stems_and_enforces_policy_description_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty_clip = "@project \"Stems\"\n  tempo: 120\n";
+    fs::write(dir.path().join("Empty.ocp"), empty_clip).unwrap();
+    let mut rig = Rig::with_project(dir.path(), true, None, "Empty.ocp");
+
+    // Stage two aligned WAV stems inside handoff/.
+    let handoff = dir.path().join("handoff");
+    fs::create_dir_all(&handoff).unwrap();
+    let samples = vec![0.1f32; 8000];
+    fs::write(
+        handoff.join("kick.wav"),
+        oc_engine::wav::mono_wav_bytes(&samples, 8000).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        handoff.join("bass.wav"),
+        oc_engine::wav::mono_wav_bytes(&samples, 8000).unwrap(),
+    )
+    .unwrap();
+
+    // Direct clip-mode import_aligned_stems creates authored sample clips & tracks.
+    let rev = rig.revision();
+    let summary = crate::commands::import_aligned_stems_for_agent(
+        rig.state(),
+        vec!["handoff/kick.wav".into(), "handoff/bass.wav".into()],
+        rev,
+        "agent",
+    )
+    .unwrap();
+    assert_eq!(serde_json::to_value(&summary).unwrap()["stem_count"], 2);
+    assert_eq!(
+        rig.state()
+            .lock_inner()
+            .authored
+            .as_ref()
+            .unwrap()
+            .project
+            .tracks
+            .len(),
+        2
+    );
+    assert!(rig.source().contains("@clip \"kick\""));
+    assert!(rig.source().contains("@track \"bass\""));
+
+    // Targeted render_range writes a workspace-contained WAV file with placement_id + dry.
+    let placement_id = rig
+        .state()
+        .lock_inner()
+        .authored
+        .as_ref()
+        .unwrap()
+        .project
+        .tracks[0]
+        .placements[0]
+        .id
+        .0;
+    let out_wav = dir.path().join("kick-dry.wav");
+    let rendered = crate::commands::render_range_for_agent_filtered(
+        out_wav.display().to_string(),
+        crate::commands::RangeRequest::default(),
+        Some(&crate::commands::RangeFilter {
+            placement_id: Some(placement_id),
+            dry: true,
+            ..Default::default()
+        }),
+        None,
+        rig.state(),
+    )
+    .unwrap();
+    assert!(out_wav.is_file());
+    assert!(rendered.frames > 0);
+
+    // T10 policy/description parity: stripped parameters (audio_compare.listen)
+    // must not appear in tool descriptions, and read-only workflow never names
+    // unavailable write tools.
+    let catalog_rw = rig.send(json!({"action": "tools"}));
+    let compare = catalog_rw["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "audio_compare")
+        .unwrap();
+    assert!(
+        !compare["description"]
+            .as_str()
+            .unwrap()
+            .contains("listen=true"),
+        "audio_compare description leaked excluded parameter: {compare}"
+    );
+    assert!(
+        compare["inputSchema"]["properties"].get("listen").is_none(),
+        "{compare}"
+    );
+
+    rig.host.edits = false;
+    let ro_discover = rig.send(json!({"action": "discover"}));
+    let ro_workflow = ro_discover["workflow"].to_string();
+    for write_tool in [
+        "project_edit",
+        "project_insert",
+        "render_range",
+        "sample_pull",
+    ] {
+        assert!(
+            !ro_workflow.contains(write_tool),
+            "read-only workflow mentioned unavailable tool {write_tool}: {ro_workflow}"
+        );
+    }
+    let catalog_ro = rig.send(json!({"action": "tools"}));
+    for write_tool in [
+        "project_insert",
+        "render_range",
+        "sample_pull",
+        "separate_stems",
+    ] {
+        let entry = catalog_ro["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == write_tool)
+            .unwrap();
+        assert_eq!(
+            entry["available"], false,
+            "expected {write_tool} unavailable in read-only session"
+        );
+    }
+}

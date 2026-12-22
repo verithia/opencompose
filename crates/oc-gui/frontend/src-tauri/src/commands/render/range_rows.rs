@@ -29,6 +29,7 @@ fn filter_authored_target(
     clip_id: Option<u64>,
     placement_id: Option<u64>,
     instrument_id: Option<u64>,
+    output_id: Option<u64>,
 ) -> Result<Project, String> {
     use oc_dsl::authored::{ClipContent, PlacedContent};
     let mut filtered = project.clone();
@@ -42,34 +43,35 @@ fn filter_authored_target(
             };
             let matches_placement = placement_id.is_none_or(|id| placement.id.0 == id);
             let matches_clip = clip_id.is_none_or(|id| p_clip_id == Some(id));
+            let clip_def = match &placement.content {
+                PlacedContent::Inline(c) => Some(c.as_ref()),
+                PlacedContent::Shared(r) => {
+                    r.id.and_then(|cid| project.clips.iter().find(|c| c.id == cid))
+                        .map(|c| c.as_ref())
+                }
+            };
             let matches_inst = instrument_id.is_none_or(|id| {
-                let def = match &placement.content {
-                    PlacedContent::Inline(c) => Some(c.as_ref()),
-                    PlacedContent::Shared(r) => {
-                        r.id.and_then(|cid| project.clips.iter().find(|c| c.id == cid))
-                            .map(|c| c.as_ref())
-                    }
-                };
-                def.is_some_and(|c| match &c.content {
+                clip_def.is_some_and(|c| match &c.content {
                     ClipContent::Instrument(body) => {
                         body.instruments.iter().any(|inst| inst.id.0 == id)
                     }
                     _ => false,
                 })
             });
-            let is_automation = match &placement.content {
-                PlacedContent::Inline(c) => matches!(c.content, ClipContent::Automation(_)),
-                PlacedContent::Shared(r) => {
-                    r.id.and_then(|cid| project.clips.iter().find(|c| c.id == cid))
-                        .is_some_and(|c| matches!(c.content, ClipContent::Automation(_)))
-                }
-            };
+            let matches_output = output_id.is_none_or(|id| {
+                clip_def.is_some_and(|c| match &c.content {
+                    ClipContent::Instrument(body) => body.outputs.iter().any(|out| out.id.0 == id),
+                    _ => false,
+                })
+            });
+            let is_automation =
+                clip_def.is_some_and(|c| matches!(c.content, ClipContent::Automation(_)));
             if is_automation {
                 // Keep active automation lanes alive so the targeted voice
                 // hears its authored automation curves.
                 continue;
             }
-            if matches_placement && matches_clip && matches_inst {
+            if matches_placement && matches_clip && matches_inst && matches_output {
                 matched = true;
             } else {
                 placement.muted = true;
@@ -77,7 +79,7 @@ fn filter_authored_target(
         }
     }
     if !matched {
-        return Err("No matching clip, placement, or instrument found to audition".into());
+        return Err("No matching clip, placement, instrument, or output found to isolate".into());
     }
     if let Some(target_inst) = instrument_id {
         for clip in &mut filtered.clips {
@@ -96,6 +98,33 @@ fn filter_authored_target(
                 {
                     body.instruments.retain(|i| i.id.0 == target_inst);
                     body.outputs.retain(|o| o.instrument.0 == target_inst);
+                }
+            }
+        }
+    }
+    if let Some(target_out) = output_id {
+        let narrow_outputs = |clip: &mut oc_dsl::authored::ClipDefinition| {
+            if let ClipContent::Instrument(body) = &mut clip.content
+                && let Some(owner_inst) = body
+                    .outputs
+                    .iter()
+                    .find(|o| o.id.0 == target_out)
+                    .map(|o| o.instrument)
+            {
+                body.instruments.retain(|i| i.id == owner_inst);
+                body.outputs.retain(|o| o.id.0 == target_out);
+                for inst in &mut body.instruments {
+                    inst.main_mix = None;
+                }
+            }
+        };
+        for clip in &mut filtered.clips {
+            narrow_outputs(clip.make_mut());
+        }
+        for track in &mut filtered.tracks {
+            for placement in &mut track.make_mut().placements {
+                if let PlacedContent::Inline(clip) = &mut placement.content {
+                    narrow_outputs(clip.make_mut());
                 }
             }
         }
@@ -149,6 +178,7 @@ impl RangeRows {
                 filter.clip_id,
                 filter.placement_id,
                 filter.instrument_id,
+                filter.output_id,
             )?;
             &scoped_project
         } else {

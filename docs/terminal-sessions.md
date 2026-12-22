@@ -174,6 +174,9 @@ can have different access to the same folder.
 - For `project_access_timeout` or `project_unavailable`, check that the
   storage location is responding and readable. A timeout alone does not
   establish a permission problem.
+- For `project_in_use`, another OpenCompose process owns the project lock.
+  For `session_in_use`, another process already holds that conversation lock.
+  For `busy`, another host owns the local agent endpoint lock.
 
 After restoring access, retry the same start command. A `project` error
 can mean the file is invalid or too large. Check the selected reader and
@@ -374,8 +377,40 @@ changes after the request finishes. A tool requiring a person returns
 replace a project, save to another path,
 switch conversations, start playback or drive a provider. The catalog shows
 the current policy in `available` and `reason`. A skill gives guidance only.
-Successful edits and auditions appear as external activity in the saved
-conversation. History identifies the external client.
+In desktop server mode, external tool calls stream live into the open
+conversation as individual unfolded tool entries (never folded into step
+groups) while releasing the interactive editor hold immediately after the
+committed document publishes. Successful edits and auditions are archived as
+structured external activity without advancing the conversation's human-edit
+watermark past unseen user edits. History identifies the external client.
+
+### Clip-mode session tools
+
+Clip-project sessions expose scoped editing, inspection, reference, and
+workspace-contained audio tools:
+
+- **Scoped authoring:** `project_insert` appends or inserts new top-level
+  `@preset`, `@clip`, `@track`, `@bus`, `@section`, `@group`, or `@master`
+  blocks without rewriting `project` and returns the created target IDs.
+  Multi-call `project_edit` / `project_insert` batches chain the staged `base`
+  automatically across steps.
+- **Range & overlap inspection:** `project_get` supports `view: "active_range"`
+  and `view: "coincident_triggers"` with optional `start_bar` / `end_bar`
+  bounds. `ocp check` and `project_validate` also emit non-blocking
+  `authored.placement_overlap` warnings when active placements overlap on the
+  same track row.
+- **Targeted & paged audition:** `audition_range` and `render_range` accept
+  `tracks`, `exclude_tracks`, `clip_id`, `placement_id` (auto-windowing when
+  `start`/`end` are omitted), `instrument_id`, `output_id`, and `dry: true`.
+  When inline audition audio is capped, `audition_range` returns `truncated: true`
+  with `delivered_end_s`, `next_start_s` for contiguous continuation, and the
+  full untruncated WAV in `source_render` (`full_render_frames`).
+- **Workspace-contained media & references:** `audio_reference_attach` imports
+  a workspace-contained audio file into the conversation archive and returns a
+  `source_render` path usable by `audio_analyze`, `audio_compare`,
+  `analyze_notes`, `audition_clip_source`, and `audio_clip_transients`.
+  With `--allow-edits`, `render_range`, `separate_stems`, `sample_pull`, and
+  `import_aligned_stems` operate strictly inside the bound workspace.
 
 ## Recover from a failed request
 
@@ -399,7 +434,10 @@ preserve the original host and revision and require current access.
 - On `busy`, wait for the other request, gesture, preview or transaction.
   The standalone host can wait briefly for background maintenance before
   dispatch.
-  On `pending_draft`, check the desktop editor. On `stale`, read the project
+  On `pending_draft`, check the desktop editor for an active draft. On
+  `ui_unresponsive`, the desktop preflight timed out before answering. On
+  `tool_failed`, inspect the structured `stage`, `tool`, `tool_code`, `span`,
+  `path`, and redacted `message` fields. On `stale`, read the project
   again and plan a fresh edit. On `binding` or `wrong_host`, verify the open
   project and conversation again. There is no automatic fallback.
 - On interruption, check progress before sending a new edit. Changed

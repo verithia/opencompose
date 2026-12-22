@@ -3013,6 +3013,15 @@
           "description": "Render one bus's processed return instead of the master mix. The whole graph keeps running, so a track feeding a sidechain key still ducks the return. Do not combine with tracks",
           "type": "string"
         },
+        "clip_id": {
+          "description": "Optional authored clip ID to isolate across its placements in a clip project",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "dry": {
+          "description": "Bypass track, bus and master insert effects to render the dry signal. Default false",
+          "type": "boolean"
+        },
         "end": {
           "description": "Range end in seconds; at most 600 s after start",
           "type": "number"
@@ -3022,13 +3031,36 @@
           "minimum": 0.0,
           "type": "integer"
         },
+        "exclude_tracks": {
+          "description": "Optional zero-based track positions to exclude from the mix (complementary to tracks; do not combine with tracks)",
+          "items": {
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
         "float_wav": {
           "description": "Save 32-bit float WAV without changing project settings. Use a .wav path",
           "type": "boolean"
         },
+        "instrument_id": {
+          "description": "Optional authored instrument ID to isolate in a clip project",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "output_id": {
+          "description": "Optional authored explicit output ID to isolate in a clip project",
+          "minimum": 0.0,
+          "type": "integer"
+        },
         "path": {
           "description": "Output master WAV path",
           "type": "string"
+        },
+        "placement_id": {
+          "description": "Optional authored placement ID to isolate in a clip project; when start/end and start_bar/end_bar are omitted, renders the placement's full span",
+          "minimum": 0.0,
+          "type": "integer"
         },
         "preRoll": {
           "description": "Wall-clock warm-up per plugin instance before rendering (0..600 s, default 0)",
@@ -3142,6 +3174,11 @@
         },
         "instrument_id": {
           "description": "Optional authored instrument ID to isolate in a clip project",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "output_id": {
+          "description": "Optional authored explicit output ID to isolate in a clip project",
           "minimum": 0.0,
           "type": "integer"
         },

@@ -63,9 +63,11 @@ AI 助手排除以下工具：
 
 片段工程和乐谱工程都使用 `.ocp`。桌面应用默认新建和打开片段工程。使用乐谱时，请选择“新建乐谱工程”或“打开乐谱工程”。读取失败时，应用不会自动切换读取器。外部客户端使用 `project_new` 或 `project_open` 时，需要指定 `clips: true`、绝对路径和当前修订号才能处理片段工程。
 
-先调用 `project_get`，传入 `{"view":"summary"}`，获取修订号、内容版本号、对象数和回放限制。每次读取分页时，将这两个返回值分别作为 `expected_revision` 和 `expected_content_epoch` 传入。使用 `view: "targets"` 浏览目标，或缩小到具体对象，例如在 `events` 视图中用乐器的 `owner_id` 查阅事件。将返回的 `next_offset` 作为下一次查询的 `offset`，直到它为 null。每页最多返回 50 个条目，编码后不超过 8,000 字节。如果页面提示数据已过期，请重新读取摘要。空参数仍可获取完整快照，但快照必须符合传输上限。使用 `project_dsl` 获取准确的源码。对象编号只对当前文档有效，结构编辑后可能变化。
+先调用 `project_get`，传入 `{"view":"summary"}`，获取修订号、内容版本号、对象数和回放限制。每次读取分页时，将这两个返回值分别作为 `expected_revision` 和 `expected_content_epoch` 传入。使用 `view: "targets"` 浏览目标，或缩小到具体对象，例如在 `events` 视图中用乐器的 `owner_id` 查阅事件，或在 `active_range` / `coincident_triggers` 视图中按 `start_bar` 与 `end_bar` 查阅区间内生效的放置与重叠触发。将返回的 `next_offset` 作为下一次查询的 `offset`，直到它为 null。每页最多返回 50 个条目，编码后不超过 8,000 字节。如果页面提示数据已过期，请重新读取摘要。空参数仍可获取完整快照，但快照必须符合传输上限。使用 `project_dsl` 获取准确的源码。对象编号只对当前文档有效，结构编辑后可能变化。
 
-使用 `project_edit` 替换片段中的一个子树时，传入路径、替换文本、当前修订号，以及 `project_extract`、`project_context`、`project_get` 或 `project_dsl` 返回的 `base`。也可以传入完整的当前源码 `expected_dsl`，每次调用只选一种形式。检查修改回执。需要刷新目标列表时，请重新读取摘要。
+新增顶层定义（`@preset`、`@clip`、`@track`、`@bus`、`@section`、`@group` 或 `@master`）请使用 `project_insert`，无需重写根 `project`，回执会直接返回新建目标的编号。使用 `project_edit` 替换片段中的一个子树时，传入路径、替换文本、当前修订号，以及 `project_extract`、`project_context`、`project_get` 或 `project_dsl` 返回的 `base`。也可以传入完整的当前源码 `expected_dsl`，每次调用只选一种形式。检查修改回执。需要刷新目标列表时，请重新读取摘要。
+
+对比工作区内的参考音频时，先使用 `audio_reference_attach` 将工作区内的音频文件导入会话归档，再把返回的 `source_render` 路径传给 `audio_analyze`、`audio_compare`、`analyze_notes`、`audition_clip_source` 或 `audio_clip_transients`。`audition_range` 与 `render_range` 支持 `tracks`、`exclude_tracks`、`clip_id`、`placement_id`、`instrument_id`、`output_id` 和 `dry: true`；当内联试听被截断时，`audition_range` 返回 `next_start_s` 供连续试听，并在 `source_render` 中保留完整未截断的渲染文件。
 
 编辑回执和校验结果每页最多提供 8 条警告，警告数组上限为 3 KiB。若还有下一页，请将 `next_warning_offset` 作为 `warning_offset`，用相同的路径和替换内容再次调用 `project_validate`。分页时 `warning_count` 表示总数。若修订号变化，请从头读取。单条片段警告过大时会标记 `oversized: true`，并保留诊断代码和源码位置，供定位原文。校验错误仍会阻止编辑。乐谱模式只报告本次修改新增的警告，请在提交前通过校验逐页查看。提交后比较基准已变化，回执不再提供后续页码。
 

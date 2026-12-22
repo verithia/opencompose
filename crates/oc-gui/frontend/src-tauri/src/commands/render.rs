@@ -1476,12 +1476,16 @@ pub struct RangeFilter {
     pub clip_id: Option<u64>,
     pub placement_id: Option<u64>,
     pub instrument_id: Option<u64>,
+    pub output_id: Option<u64>,
     pub dry: bool,
 }
 
 impl RangeFilter {
     pub(super) fn is_targeted(&self) -> bool {
-        self.clip_id.is_some() || self.placement_id.is_some() || self.instrument_id.is_some()
+        self.clip_id.is_some()
+            || self.placement_id.is_some()
+            || self.instrument_id.is_some()
+            || self.output_id.is_some()
     }
 }
 
@@ -1567,20 +1571,57 @@ pub fn render_range_for_agent(
     bus: Option<String>,
     state: &AppState,
 ) -> Result<RangeRenderResult, String> {
+    render_range_for_agent_filtered(output_path, request, None, bus, state)
+}
+
+pub fn render_range_for_agent_filtered(
+    output_path: String,
+    request: RangeRequest,
+    filter: Option<&RangeFilter>,
+    bus: Option<String>,
+    state: &AppState,
+) -> Result<RangeRenderResult, String> {
     let (revision, window_s, bar_s) = {
         let inner = state.lock_inner();
-        let (start, end) = range_seconds(&inner.project, &request)?;
+        let (start, end) = if request.start_s.is_none()
+            && request.end_s.is_none()
+            && request.start_bar.is_none()
+            && request.end_bar.is_none()
+            && let Some(placement_id) = filter.and_then(|f| f.placement_id)
+            && let Some(authored) = inner.authored.as_ref()
+        {
+            let placement = authored
+                .project
+                .tracks
+                .iter()
+                .flat_map(|t| &t.placements)
+                .find(|p| p.id.0 == placement_id)
+                .ok_or_else(|| format!("placement:{placement_id} not found"))?;
+            let (start_q, end_q) = authored
+                .project
+                .placement_window(placement)
+                .ok_or_else(|| format!("placement:{placement_id} has no valid time window"))?;
+            let clock = ProjectClock::new(&authored.project.properties())?;
+            (
+                clock.seconds_at_quarter(start_q.to_f64())?,
+                clock.seconds_at_quarter(end_q.to_f64())?,
+            )
+        } else {
+            range_seconds(&inner.project, &request)?
+        };
         (inner.revision, end - start, bar_seconds(&inner.project))
     };
     state.window_guard().admit(revision, window_s, bar_s)?;
-    match bus.as_deref() {
-        None => render_range(output_path, request, state),
-        Some(bus) => Ok(
-            stage_window(Some(output_path), request, Some(bus), state, None)?
-                .publish(false)?
-                .rendered,
-        ),
-    }
+    Ok(stage_window_filtered(
+        Some(output_path),
+        request,
+        filter,
+        bus.as_deref(),
+        state,
+        None,
+    )?
+    .publish(false)?
+    .rendered)
 }
 
 /// One bar of the project at its opening tempo, for the narrow-window guard.

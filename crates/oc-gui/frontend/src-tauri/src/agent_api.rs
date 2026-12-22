@@ -3337,12 +3337,14 @@ fn dispatch_audition(
         clip_id: request.clip_id,
         placement_id: request.placement_id,
         instrument_id: request.instrument_id,
+        output_id: request.output_id,
         dry: request.dry.unwrap_or(false),
     };
     let filter_ref = (filter.exclude_tracks.is_some()
         || filter.clip_id.is_some()
         || filter.placement_id.is_some()
         || filter.instrument_id.is_some()
+        || filter.output_id.is_some()
         || filter.dry)
         .then_some(&filter);
     let channel =
@@ -4501,9 +4503,25 @@ fn dispatch_builtin_tool(
                 pre_roll: request.pre_roll.or(request.pre_roll_alias),
                 float_wav: request.float_wav.unwrap_or(false),
             };
-            to_value(commands::render_range_for_agent(
+            let filter = commands::RangeFilter {
+                exclude_tracks: request.exclude_tracks,
+                clip_id: request.clip_id,
+                placement_id: request.placement_id,
+                instrument_id: request.instrument_id,
+                output_id: request.output_id,
+                dry: request.dry.unwrap_or(false),
+            };
+            let filter_ref = (filter.exclude_tracks.is_some()
+                || filter.clip_id.is_some()
+                || filter.placement_id.is_some()
+                || filter.instrument_id.is_some()
+                || filter.output_id.is_some()
+                || filter.dry)
+                .then_some(&filter);
+            to_value(commands::render_range_for_agent_filtered(
                 request.path,
                 range,
+                filter_ref,
                 request.bus,
                 &state(app),
             )?)

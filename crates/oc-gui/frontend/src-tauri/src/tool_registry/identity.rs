@@ -9,6 +9,18 @@ pub enum Handler {
     PanelLocal,
     HiddenBackend,
 }
+/// Orthogonal side-effect classification for session policy, retry safety, and
+/// workspace containment checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolEffects {
+    /// Mutates the in-memory authored/score project document.
+    pub document_write: bool,
+    /// Writes audio, stem, or media files into the project workspace.
+    pub workspace_write: bool,
+    /// Performs network I/O (catalog search or media/plugin download).
+    pub network: bool,
+}
+
 /// Static metadata for one tool.
 #[derive(Debug)]
 pub struct ToolMetadata {
@@ -35,6 +47,38 @@ macro_rules! tool_ids {
             }
             /// Wire name of this tool.
             pub const fn name(self) -> &'static str { self.metadata().name }
+            /// Orthogonal side effects used by session policy and confinement.
+            pub const fn effects(self) -> ToolEffects {
+                let document_write = self.metadata().mutation;
+                let workspace_write = matches!(
+                    self,
+                    Self::SamplePull
+                        | Self::RenderRange
+                        | Self::RenderOffline
+                        | Self::RenderStems
+                        | Self::SeparateStems
+                        | Self::MidiExport
+                        | Self::MidiExportHandoff
+                        | Self::PresetBundleExport
+                        | Self::ProjectSave
+                        | Self::ProjectNew
+                        | Self::ImportAlignedStems
+                );
+                let network = matches!(
+                    self,
+                    Self::SampleSearch
+                        | Self::SamplePull
+                        | Self::PluginSearch
+                        | Self::PluginPull
+                        | Self::PluginIndexRefresh
+                        | Self::SoundfontInstall
+                );
+                ToolEffects {
+                    document_write,
+                    workspace_write,
+                    network,
+                }
+            }
         }
     }
 }

@@ -75,8 +75,8 @@ pub(super) fn access(id: ToolId, meta: &SessionMeta, clips: bool, edits: bool) -
     if gate(id.name(), meta.permission, &[]).need != Need::None {
         return Err(Error::ApprovalRequired);
     }
-    if (id.metadata().mutation || matches!(id, SamplePull | RenderRange | SeparateStems)) && !edits
-    {
+    let effects = id.effects();
+    if (effects.document_write || effects.workspace_write) && !edits {
         return Err(Error::Unavailable);
     }
     match id {
@@ -208,6 +208,19 @@ fn describe(spec: &ToolSpec, meta: &SessionMeta, clips: bool, edits: bool) -> Va
                     );
                 }
             }
+            if spec.id == ToolId::AudioCompare {
+                // Keep description truthful to the session schema: `listen`,
+                // `listening_only`, `channel`, and `clip_sample_rate` are
+                // excluded in terminal sessions.
+                value["description"] = json!(
+                    "Compare two retained conversation audio files (reference and candidate from audition_range or audio_reference_attach): LUFS delta, per-octave and body deltas, envelope and waveform correlation, max sample difference, level-matched log-mel error, tilt, crest/attack, bass harmonics and headline score. Both signals must share a sample rate and frame count unless allow_mismatch=true. For a passage, pass duration (up to 30 seconds) with reference_start and candidate_start in source seconds."
+                );
+            }
+        }
+        ToolId::AuditionRange => {
+            value["description"] = json!(
+                "Render a bounded window and return inline listening audio plus a retained full-rate source_render for analysis tools. Supports tracks, exclude_tracks, clip_id, placement_id (auto-windowing when start/end are omitted), instrument_id, output_id, and dry. If truncated is true, continue contiguous listening from next_start_s while source_render keeps the full untruncated window."
+            );
         }
         ToolId::RenderRange => {
             if let Some(field) = value["inputSchema"]["properties"].get_mut("path") {

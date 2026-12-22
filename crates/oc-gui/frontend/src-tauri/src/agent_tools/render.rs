@@ -66,6 +66,26 @@ pub struct RenderRangeArgs {
     )]
     pub tracks: Option<Vec<usize>>,
     #[schemars(
+        description = "Optional zero-based track positions to exclude from the mix (complementary to tracks; do not combine with tracks)"
+    )]
+    pub exclude_tracks: Option<Vec<usize>>,
+    #[schemars(
+        description = "Optional authored clip ID to isolate across its placements in a clip project"
+    )]
+    pub clip_id: Option<u64>,
+    #[schemars(
+        description = "Optional authored placement ID to isolate in a clip project; when start/end and start_bar/end_bar are omitted, renders the placement's full span"
+    )]
+    pub placement_id: Option<u64>,
+    #[schemars(description = "Optional authored instrument ID to isolate in a clip project")]
+    pub instrument_id: Option<u64>,
+    #[schemars(description = "Optional authored explicit output ID to isolate in a clip project")]
+    pub output_id: Option<u64>,
+    #[schemars(
+        description = "Bypass track, bus and master insert effects to render the dry signal. Default false"
+    )]
+    pub dry: Option<bool>,
+    #[schemars(
         description = "Save 32-bit float WAV without changing project settings. Use a .wav path"
     )]
     pub float_wav: Option<bool>,
@@ -96,6 +116,12 @@ impl ToolArguments for RenderRangeArgs {
         "start_bar",
         "end_bar",
         "tracks",
+        "exclude_tracks",
+        "clip_id",
+        "placement_id",
+        "instrument_id",
+        "output_id",
+        "dry",
         "float_wav",
         "stems",
         "preRoll",
@@ -136,6 +162,8 @@ pub struct AuditionRangeArgs {
     pub placement_id: Option<u64>,
     #[schemars(description = "Optional authored instrument ID to isolate in a clip project")]
     pub instrument_id: Option<u64>,
+    #[schemars(description = "Optional authored explicit output ID to isolate in a clip project")]
+    pub output_id: Option<u64>,
     #[schemars(
         description = "Bypass track, bus and master insert effects to hear the dry signal. Default false"
     )]
@@ -163,6 +191,7 @@ impl ToolArguments for AuditionRangeArgs {
         "clip_id",
         "placement_id",
         "instrument_id",
+        "output_id",
         "dry",
         "float_wav",
         "channel",
