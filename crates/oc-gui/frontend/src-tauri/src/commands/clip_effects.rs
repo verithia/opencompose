@@ -135,12 +135,7 @@ pub(crate) fn param_value_to_authored(value: &ParamValue) -> Result<Value, Issue
         }
         ParamValue::Bool(b) => Value::Bool(*b),
         ParamValue::String(s) => Value::Text(s.clone()),
-        ParamValue::Array(_) => {
-            return Err(Issue::refusal(
-                "clip.invalid_param",
-                "Array parameter values cannot be encoded as a single scalar attribute.",
-            ));
-        }
+        ParamValue::Array(items) => Value::Array(items.clone()),
     })
 }
 
@@ -157,6 +152,7 @@ pub(crate) fn authored_to_param_value(value: &Value) -> Option<ParamValue> {
         Value::Bool(b) => ParamValue::Bool(*b),
         Value::Symbol(s) | Value::Text(s) => ParamValue::String(s.clone()),
         Value::Ratio(a, b) if *b > 0.0 => ParamValue::Number(a / b),
+        Value::Array(items) => ParamValue::Array(items.clone()),
         _ => return None,
     })
 }

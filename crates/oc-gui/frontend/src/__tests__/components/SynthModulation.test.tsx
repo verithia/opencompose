@@ -196,6 +196,21 @@ describe("per-route modulation source attributes", () => {
     await waitFor(() => expect(paramCalls).toContainEqual(["mod.1.aux", "5"]));
   });
 
+  it("shows pitch range and effective semitone depth for pitch routes", () => {
+    renderEditor({
+      params: [
+        ["mod.1.source", { Number: 20 }],
+        ["mod.1.destination", { Number: 1 }],
+        ["mod.1.amount", { Number: 1 }],
+        ["mod.1.pitch_range", { Number: 36 }],
+      ],
+    });
+    openView("MOD");
+    selectRoute(1);
+    expect(control("mod.1.pitch_range")).toBeTruthy();
+    expect(document.querySelector(".synth-route-depth")?.textContent).toBe("+36.0 st");
+  });
+
   it("disables aux invert with a visible, focusable reason until an aux is chosen", async () => {
     renderEditor({ params: activeRouteParams() });
     openView("MOD");

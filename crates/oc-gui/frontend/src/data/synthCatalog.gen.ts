@@ -2704,7 +2704,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.mod_destination",
           "unit": "none",
           "min": 0.0,
-          "max": 34.0,
+          "max": 39.0,
           "step": 1.0,
           "default": 0.0,
           "curve": "linear",
@@ -2807,6 +2807,20 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "curve": "linear",
           "kind": "bool",
           "control": "toggle",
+          "status": "working"
+        },
+        {
+          "suffix": "pitch_range",
+          "label": "synth.param.mod_pitch_range",
+          "unit": "st",
+          "min": 0.0,
+          "max": 96.0,
+          "step": 1.0,
+          "default": 12.0,
+          "curve": "linear",
+          "dspNormalization": "linear",
+          "kind": "continuous",
+          "control": "slider",
           "status": "working"
         }
       ],
@@ -3327,6 +3341,31 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 34,
         "label": "Source Bend C",
+        "status": "working"
+      },
+      {
+        "id": 35,
+        "label": "Oscillator A Level",
+        "status": "working"
+      },
+      {
+        "id": 36,
+        "label": "Noise Level",
+        "status": "working"
+      },
+      {
+        "id": 37,
+        "label": "Sub Level",
+        "status": "working"
+      },
+      {
+        "id": 38,
+        "label": "Filter Wet",
+        "status": "working"
+      },
+      {
+        "id": 39,
+        "label": "Filter 2 Wet",
         "status": "working"
       }
     ]
@@ -5078,6 +5117,10 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "destination": 9
     },
     {
+      "control": "filter.wet",
+      "destination": 38
+    },
+    {
       "control": "filter2.cutoff",
       "destination": 12
     },
@@ -5088,6 +5131,14 @@ export const SYNTH_CATALOG: SynthCatalog = {
     {
       "control": "filter2.drive",
       "destination": 14
+    },
+    {
+      "control": "filter2.wet",
+      "destination": 39
+    },
+    {
+      "control": "osc.a.level",
+      "destination": 35
     },
     {
       "control": "osc.a.pulse_width",
@@ -5142,34 +5193,17 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "destination": 21
     },
     {
+      "control": "noise.level",
+      "destination": 36
+    },
+    {
+      "control": "sub.level",
+      "destination": 37
+    },
+    {
       "control": "ring.level",
       "destination": 6
     }
   ],
-  "unmappedModDestinations": [
-    {
-      "id": 40,
-      "label": "Noise Level",
-      "status": "unmapped",
-      "note": "Typed in the engine, but mod_destination_from_value has no numeric id: project routes cannot reach it yet."
-    },
-    {
-      "id": 41,
-      "label": "Sub Level",
-      "status": "unmapped",
-      "note": "Typed in the engine, but mod_destination_from_value has no numeric id: project routes cannot reach it yet."
-    },
-    {
-      "id": 42,
-      "label": "Filter Wet",
-      "status": "unmapped",
-      "note": "Typed in the engine, but mod_destination_from_value has no numeric id: project routes cannot reach it yet."
-    },
-    {
-      "id": 43,
-      "label": "Filter 2 Wet",
-      "status": "unmapped",
-      "note": "Typed in the engine, but mod_destination_from_value has no numeric id: project routes cannot reach it yet."
-    }
-  ]
+  "unmappedModDestinations": []
 };

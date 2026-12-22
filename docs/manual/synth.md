@@ -278,6 +278,12 @@ with the same fields.
 | `lfo.pitch` | LFO 1 only: direct vibrato depth in cents |
 
 The shape output is unipolar, 0–1. The `bipolar` flag of a mod slot recentres it.
+Custom breakpoint contours can be authored directly as numeric arrays in `params`:
+
+```ocp
+@preset contour | source: builtin, plugin: "builtin.open_synth"
+  params: {lfo.shape: 1, lfo.shape.points: 3, lfo.shape.x: [0, 0.25, 1], lfo.shape.y: [0.1, 1, 0.2], lfo.shape.curve: [0.5, 0.2, 0.8]}
+```
 
 ## Mod matrix and macros
 
@@ -291,17 +297,16 @@ The routes are `mod.1` … `mod.64`. Each one has these fields:
 | Field | Meaning |
 |---|---|
 | `mod.N.source` | `0` LFO 1, `1` filter envelope, `2` velocity, `3`–`6` macro 1–4, `7` keytrack, `8` aftertouch, `9` mod wheel, `10` step sequencer, `11`–`19` LFO 2–10, `20` env 3, `21` env 4, `22`–`25` macro 5–8, `26` amp envelope, `27` pitch bend, `28` timbre (CC74) |
-| `mod.N.destination` | `0` filter cutoff, `1` pitch, `2` oscillator mix, `3` resonance, `4` stereo width, `5` pulse width A, `6` ring mod level, `7` wavetable position A, `8` oscillator B tuning, `9` filter drive, `10` oscillator C level, `11` wavetable position C, `12`–`14` filter 2 cutoff/resonance/drive, `15` voice amp, `16`–`21` warp and warp-2 amounts A/B/C, `22` wavetable position B, `23`–`34` source density/position/morph/bend A/B/C |
+| `mod.N.destination` | `0` filter cutoff, `1` pitch, `2` oscillator mix, `3` resonance, `4` stereo width, `5` pulse width A, `6` ring mod level, `7` wavetable position A, `8` oscillator B tuning, `9` filter drive, `10` oscillator C level, `11` wavetable position C, `12`–`14` filter 2 cutoff/resonance/drive, `15` voice amp, `16`–`21` warp and warp-2 amounts A/B/C, `22` wavetable position B, `23`–`34` source density/position/morph/bend A/B/C, `35` oscillator A level, `36` noise level, `37` sub level, `38` filter wet, `39` filter 2 wet |
 | `mod.N.amount` | −1…1 |
+| `mod.N.pitch_range` | 0…96 semitones (default `12`; full-scale pitch depth when destination is `1`) |
 | `mod.N.bipolar` | recentre a unipolar source on zero |
 | `mod.N.curve` | −1…1 shaping exponent around identity |
 | `mod.N.slew_up`, `mod.N.slew_down` | one-pole rise/fall in seconds |
 | `mod.N.aux`, `mod.N.aux_invert` | second source that multiplies the route depth: `0` none, `1`–`29` the source ids above plus one; `aux_invert` negates it |
 
-The engine has four more destinations without a numeric id, so a project route
-cannot reach them yet: noise level, sub level, filter wet and filter 2 wet. The
-catalog lists them as unmapped, and the editor's destination menu ends at the
-last reachable id, `34`.
+Every voice destination (`0`–`39`) has a stable numeric id shared by `.ocp`
+project routes, macro learn, and the editor's destination menu.
 
 The macros are `macro.1` … `macro.8`. The step sequencer has `step.rate`,
 `step.sync`, `step.division` and `step.smoothing`.

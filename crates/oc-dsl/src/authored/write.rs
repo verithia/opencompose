@@ -553,6 +553,14 @@ fn value(lengths: &LengthSpellings, v: &Value) -> String {
             };
             format!("{}@{}", level(*gain), value(lengths, &freq))
         }
+        Value::Array(items) => {
+            let body = items
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("[{body}]")
+        }
     }
 }
 

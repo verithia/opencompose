@@ -448,6 +448,7 @@ pub(super) fn value(v: &Value) -> Result<ParamValue> {
         Value::Bool(b) => ParamValue::Bool(*b),
         Value::Symbol(s) | Value::Text(s) => ParamValue::String(s.clone()),
         Value::Ratio(a, b) if *b > 0.0 => ParamValue::Number(a / b),
+        Value::Array(items) => ParamValue::Array(items.clone()),
         _ => return Err(gap("parameter", PlaybackGap::ParameterValue)),
     })
 }
@@ -478,10 +479,12 @@ fn device_params(
             budget.payload(key.len())?;
             if let Value::Text(text) | Value::Symbol(text) = v {
                 budget.payload(text.len())?;
+            } else if let Value::Array(items) = v {
+                budget.payload(items.len())?;
             }
-            // Preserve textual patch metadata and bare loader settings.
+            // Preserve textual patch metadata, contour arrays, and bare loader settings.
             let param = if plugin == Some(oc_device_schema::synth::SYNTH_PLUGIN_ID)
-                && !matches!(v, Value::Text(_) | Value::Symbol(_))
+                && !matches!(v, Value::Text(_) | Value::Symbol(_) | Value::Array(_))
                 && (oc_device_schema::synth::numeric_domain(&key).is_some()
                     || !matches!(v, Value::Number(_) | Value::Bool(_)))
             {

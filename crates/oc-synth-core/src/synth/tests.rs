@@ -57,7 +57,7 @@ fn normalized_discrete_controls_reach_full_domain() {
     );
     assert_eq!(
         patch.mod_routes[0].destination,
-        super::ModDestination::SourceBendC
+        super::ModDestination::Filter2Wet
     );
     // A legacy lane keeps the physical value it had under the old table:
     // 10/25 was Step, 9/14 was Filter Drive.
@@ -8499,4 +8499,254 @@ fn fast_authored_tempo_reaches_synth_modulators() {
     assert_eq!(synth.tempo, 999.0);
     assert!(synth.set_tempo(1000.0, 48_000).is_err());
     assert_eq!(synth.tempo, 999.0);
+}
+
+#[test]
+fn voice_level_and_filter_wet_destinations_have_stable_ids_and_modulate_audio() {
+    let pairs = [
+        (35.0, ModDestination::OscillatorALevel),
+        (36.0, ModDestination::NoiseLevel),
+        (37.0, ModDestination::SubLevel),
+        (38.0, ModDestination::FilterWet),
+        (39.0, ModDestination::Filter2Wet),
+    ];
+    for (id, dest) in pairs {
+        assert_eq!(mod_destination_from_value(id), dest);
+        assert_eq!(mod_destination_value(dest), Some(id as u8));
+    }
+
+    // Audio isolation: Env 3 -> Noise Level changes audio energy vs zero-depth
+    // while Osc A sustains steadily; repeat for Osc A Level, Sub Level, Filter 1 Wet, Filter 2 Wet.
+    let render_rms = |patch: SynthPatch| -> f64 {
+        let mut synth = OpenSynth::new(patch);
+        synth.note_on(0, 57, 110);
+        let mut sum = 0.0_f64;
+        let n = 4_800;
+        for _ in 0..n {
+            let [l, _] = synth.next_stereo(48_000);
+            sum += f64::from(l) * f64::from(l);
+        }
+        (sum / n as f64).sqrt()
+    };
+
+    // 1. Noise Level (36): Env 3 boosts noise from 0.0 -> 0.8 while Osc A is silent.
+    let mut base_noise = SynthPatch::default();
+    base_noise.set_param("osc.a.level", 0.0);
+    base_noise.set_param("osc.b.level", 0.0);
+    base_noise.set_param("sub.level", 0.0);
+    base_noise.set_param("noise.level", 0.0);
+    base_noise.set_param("filter.wet", 0.0);
+    base_noise.set_param("env3.attack", 0.0);
+    base_noise.set_param("env3.sustain", 1.0);
+    let mut mod_noise = base_noise.clone();
+    mod_noise.set_param("mod.1.source", 20.0); // Env 3
+    mod_noise.set_param("mod.1.destination", 36.0);
+    mod_noise.set_param("mod.1.amount", 1.0);
+    assert!(render_rms(base_noise) < 1e-6);
+    assert!(render_rms(mod_noise) > 0.01);
+
+    // 2. Oscillator A Level (35): Env 3 boosts Osc A from 0.0 -> 0.8.
+    let mut base_osc_a = SynthPatch::default();
+    base_osc_a.set_param("osc.a.level", 0.0);
+    base_osc_a.set_param("osc.b.level", 0.0);
+    base_osc_a.set_param("sub.level", 0.0);
+    base_osc_a.set_param("noise.level", 0.0);
+    base_osc_a.set_param("filter.wet", 0.0);
+    base_osc_a.set_param("env3.attack", 0.0);
+    base_osc_a.set_param("env3.sustain", 1.0);
+    let mut mod_osc_a = base_osc_a.clone();
+    mod_osc_a.set_param("mod.1.source", 20.0);
+    mod_osc_a.set_param("mod.1.destination", 35.0);
+    mod_osc_a.set_param("mod.1.amount", 0.8);
+    assert!(render_rms(base_osc_a) < 1e-6);
+    assert!(render_rms(mod_osc_a) > 0.03);
+
+    // 3. Sub Level (37): Env 3 boosts Sub from 0.0 -> 0.8.
+    let mut base_sub = SynthPatch::default();
+    base_sub.set_param("osc.a.level", 0.0);
+    base_sub.set_param("osc.b.level", 0.0);
+    base_sub.set_param("sub.level", 0.0);
+    base_sub.set_param("noise.level", 0.0);
+    base_sub.set_param("filter.wet", 0.0);
+    base_sub.set_param("env3.attack", 0.0);
+    base_sub.set_param("env3.sustain", 1.0);
+    let mut mod_sub = base_sub.clone();
+    mod_sub.set_param("mod.1.source", 20.0);
+    mod_sub.set_param("mod.1.destination", 37.0);
+    mod_sub.set_param("mod.1.amount", 0.8);
+    assert!(render_rms(base_sub) < 1e-6);
+    assert!(render_rms(mod_sub) > 0.03);
+
+    // 4. Filter 1 Wet (38) and Filter 2 Wet (39): low cutoff attenuates heavily when wet rises from 0 -> 1.
+    let mut base_f1 = SynthPatch::default();
+    base_f1.set_param("osc.a.waveform", 1.0); // saw
+    base_f1.set_param("osc.a.level", 0.8);
+    base_f1.set_param("filter.cutoff", 80.0);
+    base_f1.set_param("filter.wet", 0.0);
+    base_f1.set_param("env3.attack", 0.0);
+    base_f1.set_param("env3.sustain", 1.0);
+    let mut mod_f1 = base_f1.clone();
+    mod_f1.set_param("mod.1.source", 20.0);
+    mod_f1.set_param("mod.1.destination", 38.0);
+    mod_f1.set_param("mod.1.amount", 1.0);
+    assert!(render_rms(mod_f1) < render_rms(base_f1) * 0.6);
+
+    let mut base_f2 = SynthPatch::default();
+    base_f2.set_param("osc.a.waveform", 1.0);
+    base_f2.set_param("osc.a.level", 0.8);
+    base_f2.set_param("filter.wet", 0.0);
+    base_f2.set_param("filter2.enabled", 1.0);
+    base_f2.set_param("filter2.cutoff", 80.0);
+    base_f2.set_param("filter2.wet", 0.0);
+    base_f2.set_param("env3.attack", 0.0);
+    base_f2.set_param("env3.sustain", 1.0);
+    let mut mod_f2 = base_f2.clone();
+    mod_f2.set_param("mod.1.source", 20.0);
+    mod_f2.set_param("mod.1.destination", 39.0);
+    mod_f2.set_param("mod.1.amount", 1.0);
+    assert!(render_rms(mod_f2) < render_rms(base_f2) * 0.6);
+}
+
+#[test]
+fn configurable_pitch_mod_range_matches_stacked_routes_and_supports_negative_depths() {
+    let measure_freq = |patch: SynthPatch| -> f64 {
+        let mut synth = OpenSynth::new(patch);
+        synth.note_on(0, 57, 100); // A3 = 220 Hz
+        let sr = 48_000;
+        // Skip attack settle, count positive zero crossings over 0.5 s.
+        for _ in 0..4_800 {
+            synth.next_stereo(sr);
+        }
+        let mut prev = 0.0_f32;
+        let mut crossings = 0usize;
+        let window = sr / 2;
+        for _ in 0..window {
+            let cur = synth.next_stereo(sr)[0];
+            if prev <= 0.0 && cur > 0.0 {
+                crossings += 1;
+            }
+            prev = cur;
+        }
+        crossings as f64 * 2.0
+    };
+
+    let base_sine = || {
+        let mut p = SynthPatch::default();
+        p.set_param("osc.a.waveform", 0.0); // sine
+        p.set_param("osc.a.unison", 1.0);
+        p.set_param("osc.a.level", 0.8);
+        p.set_param("osc.b.level", 0.0);
+        p.set_param("sub.level", 0.0);
+        p.set_param("filter.wet", 0.0);
+        p.set_param("env3.attack", 0.0);
+        p.set_param("env3.sustain", 1.0);
+        p
+    };
+
+    // Single +36 st route vs three stacked +12 st routes.
+    let mut single_36 = base_sine();
+    single_36.set_param("mod.1.source", 20.0);
+    single_36.set_param("mod.1.destination", 1.0);
+    single_36.set_param("mod.1.amount", 1.0);
+    single_36.set_param("mod.1.pitch_range", 36.0);
+
+    let mut stacked_3x12 = base_sine();
+    for slot in 1..=3 {
+        stacked_3x12.set_param(&format!("mod.{slot}.source"), 20.0);
+        stacked_3x12.set_param(&format!("mod.{slot}.destination"), 1.0);
+        stacked_3x12.set_param(&format!("mod.{slot}.amount"), 1.0);
+    }
+
+    let freq_single = measure_freq(single_36.clone());
+    let freq_stacked = measure_freq(stacked_3x12);
+    assert!(
+        (freq_single - 1760.0).abs() < 4.0,
+        "single_36={freq_single}"
+    );
+    assert!(
+        (freq_single - freq_stacked).abs() < 2.0,
+        "single={freq_single} vs stacked={freq_stacked}"
+    );
+
+    // Negative depth: amount=-1, pitch_range=24 -> 220 / 4 = 55 Hz.
+    let mut down_24 = base_sine();
+    down_24.set_param("mod.1.source", 20.0);
+    down_24.set_param("mod.1.destination", 1.0);
+    down_24.set_param("mod.1.amount", -1.0);
+    down_24.set_param("mod.1.pitch_range", 24.0);
+    let freq_down = measure_freq(down_24);
+    assert!((freq_down - 55.0).abs() < 4.0, "down_24={freq_down}");
+
+    // Zero depth keeps baseline 220 Hz.
+    let mut zero_depth = base_sine();
+    zero_depth.set_param("mod.1.source", 20.0);
+    zero_depth.set_param("mod.1.destination", 1.0);
+    zero_depth.set_param("mod.1.amount", 0.0);
+    zero_depth.set_param("mod.1.pitch_range", 36.0);
+    let freq_zero = measure_freq(zero_depth);
+    assert!((freq_zero - 220.0).abs() < 4.0, "zero={freq_zero}");
+
+    // Round-trip through PatchDocument -> OCP params -> SynthPatch preserves pitch_range.
+    let doc = super::document::PatchDocument {
+        version: 1,
+        name: "PitchRange".into(),
+        author: "test".into(),
+        category: "bass".into(),
+        use_policy: "free".into(),
+        patch: single_36,
+    };
+    let params = doc.to_ocp_params().expect("export params");
+    let mut restored = SynthPatch::default();
+    restored.apply_params(Some(&params));
+    assert_eq!(restored.mod_routes[0].pitch_range, 36.0);
+}
+
+#[test]
+fn authored_asymmetric_lfo_contour_round_trips_and_modulates_across_one_cycle() {
+    let source = r#"@project "Contour"
+  tempo: 120
+@preset lead | source: builtin, plugin: "builtin.open_synth"
+  params: {osc.a.waveform: 0, osc.a.level: 0.0, osc.b.level: 0.0, sub.level: 0.0, filter.wet: 0.0, amp.attack: 0s, amp.sustain: 1, lfo.rate: 1Hz, lfo.retrigger: 1, lfo.shape: 1, lfo.shape.points: 3, lfo.shape.x: [0, 0.25, 1], lfo.shape.y: [0.05, 1, 0.05], lfo.shape.curve: [0.5, 0.5, 0.5], mod.1.source: 0, mod.1.destination: 35, mod.1.amount: 1}
+@track t
+  @clip c [0 - 4]
+    - v | preset: lead
+      A3 w
+"#;
+    let doc = oc_dsl::authored::parse_document(source).expect("parse authored contour");
+    assert!(
+        oc_dsl::authored::validate(&doc).is_empty(),
+        "authored contour must validate cleanly"
+    );
+    let saved = oc_dsl::authored::serialize(&doc.project);
+    let reopened = oc_dsl::authored::parse(&saved).expect("reopen saved contour");
+    let lowered = reopened.lower().expect("lower reopened contour");
+    let mut patch = SynthPatch::default();
+    patch.apply_params(Some(&lowered.presets[0].params));
+    assert_eq!(patch.lfo_shape.points, 3);
+    assert_eq!(patch.lfo_shape.x[1], 0.25);
+    assert_eq!(patch.lfo_shape.y[1], 1.0);
+
+    // Render one full 1 Hz LFO cycle (48,000 samples) and compare RMS around
+    // the 0.25-cycle peak against the 0.85-cycle tail (asymmetric contour!).
+    let mut synth = OpenSynth::new(patch);
+    synth.note_on(0, 57, 100);
+    let sr = 48_000usize;
+    let mut samples = Vec::with_capacity(sr);
+    for _ in 0..sr {
+        samples.push(synth.next_stereo(sr as u32)[0]);
+    }
+    let rms = |slice: &[f32]| -> f64 {
+        (slice
+            .iter()
+            .map(|&s| f64::from(s) * f64::from(s))
+            .sum::<f64>()
+            / slice.len() as f64)
+            .sqrt()
+    };
+    let peak_window = rms(&samples[10_000..14_000]); // ~0.21..0.29 s (around peak x=0.25)
+    let tail_window = rms(&samples[38_000..44_000]); // ~0.79..0.92 s (tail slope toward 0.05)
+    assert!(
+        peak_window > tail_window * 2.5,
+        "asymmetric LFO contour must peak early: peak_rms={peak_window} tail_rms={tail_window}"
+    );
 }

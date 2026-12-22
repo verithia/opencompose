@@ -77,6 +77,9 @@ export function authoredValueToParamValue(value: unknown): ParamValue | undefine
     const num = typeof v.Seconds === "number" ? v.Seconds : Number(v.Seconds);
     if (Number.isFinite(num)) return { Time: num };
   }
+  if (Array.isArray(v.Array) && v.Array.every(n => typeof n === "number")) {
+    return { Array: v.Array as number[] };
+  }
   if (Array.isArray(v.Ratio) && v.Ratio.length === 2 && typeof v.Ratio[0] === "number" && typeof v.Ratio[1] === "number" && v.Ratio[1] > 0) {
     return { Number: v.Ratio[0] / v.Ratio[1] };
   }

@@ -294,8 +294,8 @@ describe("automation target encoding", () => {
       expect(source.decode(option / 28)).toBe(option);
     }
     const destination = target("mod.1.destination");
-    for (let option = 0; option <= 34; option += 1) {
-      expect(destination.decode(option / 34)).toBe(option);
+    for (let option = 0; option <= 39; option += 1) {
+      expect(destination.decode(option / 39)).toBe(option);
     }
 
     // B/C detune and unison gained normalized arms.

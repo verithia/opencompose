@@ -56,13 +56,13 @@ describe("OpenSynth parameter catalog", () => {
     }
     expect(SYNTH_CATALOG.families).toHaveLength(7);
     expect(SYNTH_CATALOG.groups).toHaveLength(12);
-    expect(expandedKeys()).toHaveLength(1517);
-    expect(new Set(expandedKeys()).size).toBe(1517);
+    expect(expandedKeys()).toHaveLength(1581);
+    expect(new Set(expandedKeys()).size).toBe(1581);
     expect(SYNTH_CATALOG.modSources.options).toHaveLength(29);
-    expect(SYNTH_CATALOG.modDestinations.options).toHaveLength(35);
+    expect(SYNTH_CATALOG.modDestinations.options).toHaveLength(40);
     expect(SYNTH_CATALOG.modAux.options).toHaveLength(30);
-    expect(SYNTH_CATALOG.modLearnTargets).toHaveLength(20);
-    expect(SYNTH_CATALOG.unmappedModDestinations).toHaveLength(4);
+    expect(SYNTH_CATALOG.modLearnTargets).toHaveLength(25);
+    expect(SYNTH_CATALOG.unmappedModDestinations).toHaveLength(0);
     expect(SYNTH_CATALOG.filterModels.options).toHaveLength(12);
     expect(SYNTH_CATALOG.warpModes.options).toHaveLength(70);
     expect(SYNTH_CATALOG.waveforms.options).toHaveLength(7);
@@ -90,7 +90,7 @@ describe("OpenSynth parameter catalog", () => {
     expect(marked.filter((option) => option.label.includes("(no effect)"))).toHaveLength(35);
     expect(SYNTH_CATALOG.warpModes.options.filter((option) => option.status === "noOp")).toHaveLength(35);
     expect(enumOptions("filterModel")).toHaveLength(12);
-    expect(enumOptions("modDestination")).toHaveLength(35);
+    expect(enumOptions("modDestination")).toHaveLength(40);
   });
 
   it("resolves the keys the editor and the bank write", () => {

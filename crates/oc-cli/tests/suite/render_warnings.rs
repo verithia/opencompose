@@ -29,11 +29,24 @@ const TRIO: &str = r#"@project "trio🎹\u2028🎶"
       G4 q
 "#;
 
+const USER_BUS_LATENCY: &str = r#"@project "trio🎹\u2028🎶"
+  tempo: 120
+@preset low | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 200, amplitude: 0.65}
+@bus glue
+  effects:
+    - limiter: lookahead=2ms
+@track "first🎹\u2029🎶"
+  @clip a [1:1 - 1:2]
+    - bass | preset: low, routes: [glue]
+      C3 q
+"#;
+
 const INPUT: &str = "in\u{2028}.ocp";
 const OUTPUT: &str = "out\u{2029}.wav";
 
-fn run(root: &Path, args: &[&str], expected_code: i32) -> String {
-    fs::write(root.join(INPUT), TRIO).unwrap();
+fn run_with(root: &Path, source: &str, args: &[&str], expected_code: i32) -> String {
+    fs::write(root.join(INPUT), source).unwrap();
     let output = crate::ocp()
         .current_dir(root)
         .env("OPENCOMPOSE_CONFIG_DIR", root.join("profile"))
@@ -73,6 +86,10 @@ fn run(root: &Path, args: &[&str], expected_code: i32) -> String {
     stderr
 }
 
+fn run(root: &Path, args: &[&str], expected_code: i32) -> String {
+    run_with(root, TRIO, args, expected_code)
+}
+
 fn assert_latency(stderr: &str, source: &str, stage: &str) {
     assert!(
         stderr
@@ -84,14 +101,28 @@ fn assert_latency(stderr: &str, source: &str, stage: &str) {
 
 #[test]
 fn render_and_bounce_escape_generated_stage_names() {
+    // Internal lowered stage buses for preset inserts do not emit spurious
+    // latency warnings; parallel paths align at the master reference.
     let dir = tempfile::tempdir().unwrap();
     let stderr = run(dir.path(), &["render", INPUT, "--sample-format", "f32"], 0);
-    assert_latency(&stderr, "clip.a.bass", r"\u{1f}stage.0");
-    assert_latency(&stderr, "clip.b.pad", r"\u{1f}stage.1");
+    assert!(
+        !stderr.contains("latency compensation"),
+        "internal stage buses must not emit latency warnings: {stderr:?}"
+    );
 
     let dir = tempfile::tempdir().unwrap();
-    let stderr = run(
+    let stderr = run_with(
         dir.path(),
+        USER_BUS_LATENCY,
+        &["render", INPUT, "--sample-format", "f32"],
+        0,
+    );
+    assert_latency(&stderr, "clip.a.bass", "glue");
+
+    let dir = tempfile::tempdir().unwrap();
+    let stderr = run_with(
+        dir.path(),
+        USER_BUS_LATENCY,
         &[
             "bounce",
             INPUT,
@@ -104,7 +135,7 @@ fn render_and_bounce_escape_generated_stage_names() {
         ],
         0,
     );
-    assert_latency(&stderr, "clip.a.bass", r"\u{1f}stage.0");
+    assert_latency(&stderr, "clip.a.bass", "glue");
 }
 
 #[test]
@@ -112,8 +143,13 @@ fn stem_render_reports_latency_even_if_publication_fails() {
     let dir = tempfile::tempdir().unwrap();
     let blocked = dir.path().join("stems");
     fs::write(&blocked, b"occupied").unwrap();
-    let stderr = run(dir.path(), &["render", INPUT, "--stems", "stems"], 1);
-    assert_latency(&stderr, "clip.a.bass", r"\u{1f}stage.0");
+    let stderr = run_with(
+        dir.path(),
+        USER_BUS_LATENCY,
+        &["render", INPUT, "--stems", "stems"],
+        1,
+    );
+    assert_latency(&stderr, "clip.a.bass", "glue");
     assert_eq!(fs::read(blocked).unwrap(), b"occupied");
     assert!(!dir.path().join(OUTPUT).exists());
 }
@@ -212,7 +248,10 @@ fn stem_export_escapes_encoder_paths_and_preserves_the_three_mix_contributors() 
         &["render", INPUT, "--stems", folder, "--sample-format", "f32"],
         0,
     );
-    assert_latency(&stderr, "clip.a.bass", r"\u{1f}stage.0");
+    assert!(
+        !stderr.contains("latency compensation"),
+        "internal stage buses must not emit latency warnings: {stderr:?}"
+    );
     assert!(stderr.contains("trio-mix.wav"), "{stderr:?}");
     if cfg!(unix) {
         assert!(stderr.contains(r"set\u{1b}[31m\nmore"), "{stderr:?}");

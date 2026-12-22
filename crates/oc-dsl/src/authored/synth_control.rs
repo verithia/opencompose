@@ -47,12 +47,17 @@ pub(super) struct SynthControl {
 
 impl SynthControl {
     pub fn new(name: &str) -> Option<Self> {
-        let domain = synth::numeric_domain(name)?;
-        let (unit, kind) = synth::find_param(name)
-            .map(|param| (param.unit, param.kind))
+        let (unit, kind, min, max, default) = synth::find_param(name)
+            .map(|param| (param.unit, param.kind, param.min, param.max, param.default))
             .or_else(|| {
-                synth::find_family_field(name).map(|(_, field)| (field.unit, field.kind))
+                synth::find_family_field(name)
+                    .map(|(_, field)| (field.unit, field.kind, field.min, field.max, field.default))
             })?;
+        let domain = match synth::numeric_domain(name) {
+            Some(domain) => domain,
+            None if kind == SynthValueKind::Array => SynthNumericDomain { min, max, default },
+            None => return None,
+        };
         Some(Self { domain, unit, kind })
     }
 
@@ -61,6 +66,16 @@ impl SynthControl {
     }
 
     pub fn accepts_assignment(&self, value: &Value) -> bool {
+        if self.kind == SynthValueKind::Array {
+            return matches!(
+                value,
+                Value::Array(items)
+                    if !items.is_empty()
+                        && items.len() <= 256
+                        && items.iter().all(|n| n.is_finite()
+                            && (self.domain.min..=self.domain.max).contains(n))
+            );
+        }
         // The loader owns textual enum spellings, including imported patches.
         (self.kind == SynthValueKind::Enum && matches!(value, Value::Text(_) | Value::Symbol(_)))
             || self.native(value).is_some()
