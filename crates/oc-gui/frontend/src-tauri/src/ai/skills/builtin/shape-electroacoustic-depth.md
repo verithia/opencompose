@@ -4,7 +4,7 @@ title: Shape electroacoustic depth and motion
 when: A sound object or field recording needs a deliberate near-to-far gesture in a stereo electroacoustic piece.
 category: arrangement
 version: 1
-tools: [tracks_list, project_extract, edit_subtree, buses_add, tracks_send_add, devices_catalog, render_range, audition_range, audio_analyze]
+tools: [project_get, project_extract, edit_subtree, project_insert, devices_catalog, render_range, audition_range, audio_analyze]
 ---
 Pick one sound object and define its position, apparent distance and
 motion at the beginning and end. Make the gesture audible in a dry pass.

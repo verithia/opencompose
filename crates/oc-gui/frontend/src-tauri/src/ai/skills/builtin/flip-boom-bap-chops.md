@@ -4,7 +4,7 @@ title: Flip samples for boom bap
 when: Chopping a licensed loop into a boom bap phrase, resetting the bass and drums, and keeping sample seams clean.
 category: production
 version: 4
-tools: [sample_search, sample_pull, project_extract, edit_subtree, audio_clips_list, audition_clip_source, project_validate, audition_range]
+tools: [sample_search, sample_pull, project_extract, edit_subtree, project_get, audition_clip_source, project_validate, audition_range]
 ---
 Read select-samples-by-role when the source is undecided. Start from an approved file or sample_search with kind "loop"
 and a small limit. Check each provider's availability and reason. If a

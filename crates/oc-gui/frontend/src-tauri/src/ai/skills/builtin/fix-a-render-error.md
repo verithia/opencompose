@@ -4,7 +4,7 @@ title: Fix a render error
 when: A render or audition fails; read the message before changing anything.
 category: render
 version: 2
-tools: [render_range, render_compat_report, project_get, project_extract, project_validate, edit_subtree, read_skill]
+tools: [render_range, project_validate, project_get, project_extract, edit_subtree, read_skill]
 ---
 Inspect the error code, original location and suggested skill. Preserve the failing source for comparison.
 Use `project_get` to inspect `authored.playback_gap`. A valid edit can still leave playback unavailable.

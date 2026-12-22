@@ -4,7 +4,7 @@ title: Arrange guitar-led Afrobeats
 when: Build an Afrobeats section from interlocking plucked guitar, muted responses, bass, shaker and syncopated percussion.
 category: arrangement
 version: 1
-tools: [tracks_list, presets_list, project_extract, edit_subtree, project_validate, tracks_mix, audition_range]
+tools: [project_get, project_extract, edit_subtree, project_validate, audition_range]
 ---
 ## Build the interlock
 

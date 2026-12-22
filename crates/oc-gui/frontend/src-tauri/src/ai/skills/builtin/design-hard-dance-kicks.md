@@ -4,7 +4,7 @@ title: Design pitched hard dance kicks
 when: A hardstyle, raw hardstyle or gabber kick needs a stable attack, pitched tail, or controlled distortion.
 category: production
 version: 1
-tools: [devices_catalog, presets_list, presets_duplicate, presets_set_params, project_extract, edit_subtree, render_range, audition_range, audio_analyze]
+tools: [devices_catalog, project_get, project_insert, edit_subtree, project_extract, render_range, audition_range, audio_analyze]
 ---
 Split the job into attack, body and pitched tail. Keep a repeatable attack
 that can be auditioned on its own. Tune the stable part of the tail against

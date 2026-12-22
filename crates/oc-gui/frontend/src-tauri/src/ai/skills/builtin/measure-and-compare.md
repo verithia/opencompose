@@ -4,7 +4,7 @@ title: Measure and compare
 when: You changed a mix or a sound and need evidence that it moved in the intended direction.
 category: analysis
 version: 11
-tools: [render_range, audition_clip_source, audition_range, audio_analyze, audio_compare, analyze_notes, tracks_list]
+tools: [render_range, audition_clip_source, audition_range, audio_analyze, audio_compare, analyze_notes, project_get]
 ---
 Pick one musical decision; keep the render window, rate, track subset and tail allowance identical.
 For a keyed bus, use render_range with bus and omit tracks so its detector keeps running.

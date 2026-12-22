@@ -4,7 +4,7 @@ title: Edit clean clip joins and loops
 when: An audio cut, repeated loop or comp clicks, doubles an attack, or leaves a gap at a join.
 category: editing
 version: 5
-tools: [audio_clips_list, audio_clip_edit_range, audio_clip_set_playback, project_extract, edit_subtree, project_validate, render_range, audition_range, audition_clip_source]
+tools: [project_get, edit_subtree, project_extract, project_validate, render_range, audition_range, audition_clip_source]
 ---
 Find the join in context. Listen for a sharp discontinuity, double attack,
 missing word ending, reverb jump or level change. Preserve the underlying

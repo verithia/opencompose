@@ -4,7 +4,7 @@ title: Sequence trance and psytrance motion
 when: Build a rolling trance or psytrance kick and bass, a recurring lead cell, or a buildup that returns cleanly.
 category: production
 version: 3
-tools: [read_skill, project_extract, edit_subtree, project_validate, render_range, audition_range, audio_compare, devices_catalog, presets_set_params, audio_analyze]
+tools: [read_skill, project_extract, edit_subtree, project_validate, render_range, audition_range, audio_compare, devices_catalog, audio_analyze]
 ---
 Start with separate kick and bass tracks, a baseline and unchanged percussion for comparison.
 Query devices_catalog for the actual source controls and units.

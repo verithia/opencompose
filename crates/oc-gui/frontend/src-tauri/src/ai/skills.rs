@@ -596,6 +596,12 @@ mod tests {
                     skill.entry.id,
                     name
                 );
+                assert!(
+                    crate::agent_tools::clips::offers(name),
+                    "{} names '{}' which is unavailable in Authored Clip Mode",
+                    skill.entry.id,
+                    name
+                );
             }
             let (_, body) = split(bundled_body(&skill.entry.id).as_bytes()).unwrap();
             let body = std::str::from_utf8(body).unwrap();
@@ -1039,8 +1045,6 @@ mod tests {
                 "edit_subtree",
                 "project_validate",
                 "devices_catalog",
-                "effects_add",
-                "effects_set_param"
             ]
         );
         for name in &skill.tools {

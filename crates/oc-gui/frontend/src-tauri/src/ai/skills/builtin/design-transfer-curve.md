@@ -4,7 +4,7 @@ title: Design a transfer curve
 when: A source needs editable asymmetric clipping, custom saturation or an authored level-to-level curve.
 category: production
 version: 1
-tools: [read_skill, devices_catalog, project_get, project_extract, effects_add, effects_import_curve, effects_set_param, render_range, audio_analyze, audio_compare, audition_range]
+tools: [read_skill, devices_catalog, project_get, project_extract, edit_subtree, render_range, audio_analyze, audio_compare, audition_range]
 ---
 Discover `transfer-shaper` and its asset descriptor in the device catalog.
 The processor is 1×, linear-interpolated and endpoint-clamped. Do not describe

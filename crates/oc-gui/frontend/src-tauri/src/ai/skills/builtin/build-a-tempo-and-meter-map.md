@@ -4,7 +4,7 @@ title: Build a tempo and meter map
 when: Imported audio drifts against the grid, a project changes meter, or musical bars must follow supplied time anchors.
 category: editing
 version: 4
-tools: [project_get, project_extract, project_set_tempo, tempo_map_set, time_signature_set, audio_clips_list, audio_clip_set_playback, edit_subtree, project_validate, render_range, audio_analyze, audition_range]
+tools: [project_get, project_extract, edit_subtree, project_validate, render_range, audio_analyze, audition_range]
 ---
 Choose whether the grid follows the recording or media follows the grid. Save
 the source and timing. The GUI Transport maps and agent tempo_map_set and

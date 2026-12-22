@@ -4,7 +4,7 @@ title: Program bossa nova and samba groove roles
 when: Build a bossa nova guitar pulse or a samba percussion bed with clear low-drum accents and room for the melody.
 category: rhythm
 version: 1
-tools: [presets_list, project_extract, edit_subtree, project_validate, tracks_mix, audition_range]
+tools: [project_get, project_extract, edit_subtree, project_validate, audition_range]
 ---
 ## Choose the reference and roles
 

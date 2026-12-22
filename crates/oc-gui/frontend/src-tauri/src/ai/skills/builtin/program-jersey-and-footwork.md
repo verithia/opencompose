@@ -4,7 +4,7 @@ title: Program Jersey club and footwork chops
 when: Build Jersey club triplet kick figures or footwork call-and-response with sliced vocals, syncopated drums, and open space.
 category: production
 version: 1
-tools: [project_extract, edit_subtree, project_validate, audition_range, tracks_list]
+tools: [project_extract, edit_subtree, project_validate, audition_range, project_get]
 ---
 Write a two-bar count with a stable snare or clap before adding chopped
 samples. Pick Jersey club or footwork phrasing based on the musical brief.

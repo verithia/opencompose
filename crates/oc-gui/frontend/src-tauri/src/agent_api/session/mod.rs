@@ -421,8 +421,6 @@ impl Host {
                 if can(ToolId::ProjectInsert) {
                     guide.push(r#"Use project_insert to add new top-level @preset, @clip, @track, @bus, or @section definitions without rewriting root project."#);
                 }
-            } else {
-                guide.push("Call project_edit with path, dsl and expected_revision. Score edits do not accept a clip base.");
             }
         } else {
             guide.push("Project replacement is unavailable. Respect the current permissions. Do not bypass them.");

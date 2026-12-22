@@ -4,7 +4,7 @@ title: Diagnose a bass through several processing stages
 when: A bass has lost its body, become harsh or noisy, or changes character after several source, insert and group processors.
 category: mixing
 version: 2
-tools: [read_skill, project_extract, tracks_list, devices_catalog, effects_set_bypass, effects_set_param, edit_subtree, render_range, audio_analyze, audio_compare, audition_clip_source, audition_range]
+tools: [read_skill, project_extract, project_get, devices_catalog, edit_subtree, render_range, audio_analyze, audio_compare, audition_clip_source, audition_range]
 ---
 Choose one phrase with a low note, a higher note, an attack and a release gap.
 Name the fault: missing fundamental, weak attack, harsh edge, exposed noise or an overlong tail.

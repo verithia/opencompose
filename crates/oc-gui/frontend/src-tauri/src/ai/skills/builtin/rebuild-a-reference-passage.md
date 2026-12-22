@@ -4,7 +4,7 @@ title: Rebuild and verify a reference passage
 when: Rebuild a reference passage or full song, or learn an arrangement, sample-editing or mixing technique from an existing piece.
 category: production
 version: 13
-tools: [read_skill, project_get, import_aligned_stems, midi_import_handoff, project_extract, edit_subtree, audio_clips_list, audio_clip_transients, devices_catalog, render_range, audition_clip_source, audition_range, audio_analyze, audio_compare, project_validate]
+tools: [read_skill, project_get, import_aligned_stems, project_extract, edit_subtree, audio_clip_transients, devices_catalog, render_range, audition_clip_source, audition_range, audio_analyze, audio_compare, project_validate]
 ---
 Keep an untouched, authorized reference and choose a short passage with an entrance and a phrase ending. Record the
 release or remix, artist, session author, revision and passage. Listen first and name the target: groove, chord motion,

@@ -4,7 +4,7 @@ title: Gain stage a mix
 when: A track, bus, or master clips, a processor changes character with level, or the mix needs headroom.
 category: mixing
 version: 1
-tools: [tracks_list, project_extract, tracks_mix, devices_catalog, render_range, audio_analyze, audition_range]
+tools: [project_get, project_extract, edit_subtree, devices_catalog, render_range, audio_analyze, audition_range]
 ---
 Render a loud section and write down its peak, true peak, RMS and LUFS.
 Identify whether overload begins in the media, instrument, insert, bus or

@@ -4,7 +4,7 @@ title: Program and vary a reggaeton dembow
 when: Writing a reggaeton dembow foundation, shaping clap and percussion layers, and keeping bass and vocal accents clear.
 category: production
 version: 1
-tools: [project_extract, edit_subtree, project_validate, tracks_list, audition_range]
+tools: [project_extract, edit_subtree, project_validate, project_get, audition_range]
 ---
 Choose a reference for the specific reggaeton feel. Dembow patterns vary by
 production, so map the kick and snare from the intended reference before

@@ -44,6 +44,62 @@ pub struct Project {
     pub groups: Vec<ClipGroup>,
 }
 
+impl Project {
+    /// Construct a single-track, single-phrase playback IR project directly without text parsing.
+    pub fn single_phrase(
+        track_name: impl Into<String>,
+        instrument: InstrumentPath,
+        phrase_name: impl Into<String>,
+        start_bar: u32,
+        end_bar: u32,
+        events: Vec<NoteEvent>,
+    ) -> Self {
+        Self {
+            name: None,
+            ocp_version: None,
+            properties: ProjectProperties::default(),
+            presets: Vec::new(),
+            tracks: vec![Track {
+                name: track_name.into(),
+                instrument,
+                preset: None,
+                engine: None,
+                mix: MixState::default(),
+                effects: Vec::new(),
+                phrases: vec![Phrase {
+                    name: phrase_name.into(),
+                    playlist_lane: None,
+                    time_range: Some(TimeRange {
+                        start: Position::new(start_bar, 1, 0),
+                        end: Position::new(end_bar, 1, 0),
+                    }),
+                    events: events.into(),
+                    pedals: Vec::new(),
+                    hairpins: Vec::new(),
+                    controllers: EventList::default(),
+                    channel: None,
+                }],
+                patterns: Vec::new(),
+                inline_patterns: Vec::new(),
+                clips: ClipPool::new(),
+                gain_automation: Vec::new(),
+                engine_params: None,
+                performance: None,
+                channel: None,
+                output_port: None,
+                output_pair: None,
+                input_routes: Vec::new(),
+            }],
+            patterns: Vec::new(),
+            buses: Vec::new(),
+            master: None,
+            sections: Vec::new(),
+            markers: Vec::new(),
+            groups: Vec::new(),
+        }
+    }
+}
+
 /// A named set of clips that moves and selects as one unit.
 ///
 /// Membership is by [`Clip::id`], so a member keeps its place when the clip

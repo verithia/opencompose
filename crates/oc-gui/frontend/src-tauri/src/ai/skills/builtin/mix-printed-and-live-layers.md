@@ -4,7 +4,7 @@ title: Mix loops, printed audio and live instruments together
 when: Sample loops fight newly programmed drums, bass or synths, or the same effects seem to be applied twice.
 category: mixing
 version: 2
-tools: [read_skill, tracks_list, project_extract, audio_clips_list, audition_clip_source, edit_subtree, project_validate, render_range, audition_range, audio_analyze]
+tools: [read_skill, project_get, project_extract, audition_clip_source, edit_subtree, project_validate, render_range, audition_range, audio_analyze]
 ---
 Inventory what the print already contains before adding layers. A full
 drum loop may contain kick, snare, bass, stereo room and limiting. A top loop

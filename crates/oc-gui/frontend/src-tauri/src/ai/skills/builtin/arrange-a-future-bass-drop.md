@@ -4,7 +4,7 @@ title: Arrange a future-bass drop
 when: Turn a supersaw patch, piano progression or remix vocal into a future-bass build and drop with clear chord movement and bass.
 category: arrangement
 version: 3
-tools: [tracks_list, project_extract, edit_subtree, project_validate, render_range, audition_range, audio_compare]
+tools: [project_get, project_extract, edit_subtree, project_validate, render_range, audition_range, audio_compare]
 ---
 ## Write the chord skeleton
 Start with one eight-bar build-to-drop window. Check the vocal's key, pickup

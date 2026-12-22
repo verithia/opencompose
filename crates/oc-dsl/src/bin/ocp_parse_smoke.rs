@@ -17,7 +17,7 @@ fn main() {
             process::exit(2);
         }
     };
-    if let Err(err) = oc_dsl::parse(&source) {
+    if let Err(err) = oc_dsl::authored::parse(&source) {
         eprintln!("{err}");
         process::exit(1);
     }

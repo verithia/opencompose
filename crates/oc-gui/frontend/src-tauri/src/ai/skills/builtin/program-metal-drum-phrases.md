@@ -4,7 +4,7 @@ title: Program metal drum phrases around a riff
 when: Programmed metal drums sound like unrelated fast hits, or a fill loses the riff and the next downbeat.
 category: percussion
 version: 1
-tools: [read_skill, devices_catalog, tracks_list, project_extract, edit_subtree, project_validate, audition_range]
+tools: [read_skill, devices_catalog, project_get, project_extract, edit_subtree, project_validate, audition_range]
 ---
 Read the guitar and bass attacks before writing the kit. Identify the riff's
 main accents, repeated subdivision and phrase ending. Pick the intended

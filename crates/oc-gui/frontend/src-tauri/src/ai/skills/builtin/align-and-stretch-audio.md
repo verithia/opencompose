@@ -4,7 +4,7 @@ title: Align imported audio and stems
 when: Imported stems drift, long recordings have mixed sample rates, or a clip needs time stretch or transposition.
 category: editing
 version: 12
-tools: [audio_clip_set_placement, import_aligned_stems, audio_clips_list, audio_clip_transients, audio_clip_set_playback, audio_clip_edit_range, project_get, project_extract, project_set_tempo, tempo_map_set, edit_subtree, project_validate, audition_range]
+tools: [clip_operation, import_aligned_stems, project_get, audio_clip_transients, edit_subtree, project_extract, project_validate, audition_range]
 ---
 Find the file origin and tempo. For synchronized stems, keep their lengths
 and leading silence. Audition them against the original before editing.

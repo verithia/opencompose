@@ -4,7 +4,7 @@ title: Arrange and balance a virtual jazz combo
 when: Produce a small jazz or smooth-jazz ensemble with piano comping, bass motion, drums and a lead while keeping the groove open.
 category: arrangement
 version: 3
-tools: [tracks_list, project_extract, edit_subtree, project_validate, tracks_mix, audition_range]
+tools: [project_get, project_extract, edit_subtree, project_validate, audition_range]
 ---
 Start with bass and drums, then add the lead and piano. Give the ride or brush part a clear pulse.
 Where the bass carries roots, use the third and seventh on piano. In C, try F3/C4 for Dm7,

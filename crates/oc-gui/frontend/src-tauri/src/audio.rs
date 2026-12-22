@@ -3277,12 +3277,56 @@ impl AudioState {
         if !kit.pads.iter().any(|pad| pad.note == note) {
             return Err(format!("kit has no pad for MIDI note {note}"));
         }
-        let mut project = oc_dsl::parse("@project\n@preset pad\n  source: builtin\n  plugin: \"builtin.drumkit\"\n@track audition | preset: pad, instrument: drums/drumkit\n  @phrase hit [1:1 - 2:1]\n    C2 16th\n").map_err(|e| e.to_string())?;
-        project.presets[0].params = params.to_vec();
-        let event = &mut project.tracks[0].phrases[0].events[0];
-        event.pitch = oc_dsl::ast::Pitch::from_midi(note)
+        let pitch = oc_dsl::ast::Pitch::from_midi(note)
             .ok_or_else(|| format!("MIDI note {note} is outside 0..127"))?;
-        event.velocity = Some(velocity);
+        let mut project = Project::single_phrase(
+            "audition",
+            oc_dsl::ast::InstrumentPath::new("drums", "drumkit"),
+            "hit",
+            1,
+            2,
+            vec![oc_dsl::ast::NoteEvent {
+                start_beat: 0.0,
+                explicit_position: false,
+                position: None,
+                pitch,
+                duration: oc_dsl::ast::Duration {
+                    exact: None,
+                    base: oc_dsl::ast::BaseDuration::Sixteenth,
+                    dots: 0,
+                    triplet: false,
+                    tuplet: None,
+                    ties: Vec::new(),
+                },
+                dynamics: None,
+                velocity: Some(velocity),
+                channel: None,
+                articulation: None,
+                vibrato: None,
+                expression: None,
+                pitch_bend: None,
+                muted: false,
+                grace: false,
+                text: None,
+                modifiers: Vec::new(),
+            }],
+        );
+        project.presets.push(oc_dsl::ast::PresetDef {
+            name: "pad".into(),
+            source: Some("builtin".into()),
+            plugin: Some(oc_synth::drumkit::PLUGIN_ID.into()),
+            program: None,
+            patch: None,
+            file: None,
+            root_note: None,
+            params: params.to_vec(),
+            effects: Vec::new(),
+            extends: None,
+            create_from: None,
+            state: None,
+            bend_range: None,
+        });
+        project.tracks[0].preset = Some("pad".into());
         let project = oc_engine::block_source::prepare_project(&project, root)?;
         Self::open_audition_render_window(
             io,
@@ -4607,13 +4651,6 @@ pub(crate) fn preset_audition_project(project: &Project, name: &str) -> Result<P
     if !project.presets.iter().any(|preset| preset.name == name) {
         return Err(format!("Preset '{name}' not found"));
     }
-    let mut audition = oc_dsl::parse(
-        "@project\n@track audition | instrument: synth/lead_square\n  @phrase notes [1:1 - 2:1]\n",
-    )
-    .map_err(|e| e.to_string())?;
-    audition.properties.tempo = crate::audition_figure::TEMPO_BPM;
-    audition.presets = project.presets.clone();
-    audition.tracks[0].preset = Some(name.into());
     let drums = project
         .presets
         .iter()
@@ -4626,17 +4663,30 @@ pub(crate) fn preset_audition_project(project: &Project, name: &str) -> Result<P
             .patterns
             .iter()
             .any(|p| p.preset.as_deref() == Some(name) && p.instrument.category == "drums");
-    if drums {
-        audition.tracks[0].instrument = oc_dsl::ast::InstrumentPath::new("drums", "drumkit");
-        audition.tracks[0].channel = Some(oc_dsl::midi::DRUM_CHANNEL);
-    }
     let register = if drums {
         0
     } else {
         audition_register_offset(project, name)
     };
-    audition.tracks[0].phrases[0].events =
-        crate::audition_figure::phrase_events_in(drums, register).into();
+    let instrument = if drums {
+        oc_dsl::ast::InstrumentPath::new("drums", "drumkit")
+    } else {
+        oc_dsl::ast::InstrumentPath::new("synth", "lead_square")
+    };
+    let mut audition = Project::single_phrase(
+        "audition",
+        instrument,
+        "notes",
+        1,
+        2,
+        crate::audition_figure::phrase_events_in(drums, register),
+    );
+    audition.properties.tempo = crate::audition_figure::TEMPO_BPM;
+    audition.presets = project.presets.clone();
+    audition.tracks[0].preset = Some(name.into());
+    if drums {
+        audition.tracks[0].channel = Some(oc_dsl::midi::DRUM_CHANNEL);
+    }
     Ok(audition)
 }
 

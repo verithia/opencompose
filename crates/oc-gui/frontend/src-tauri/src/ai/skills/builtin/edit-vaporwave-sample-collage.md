@@ -4,7 +4,7 @@ title: Edit a vaporwave sample collage
 when: A vaporwave, eccojams, future funk or signalwave piece needs a stable sampled loop with intentional pitch and space.
 category: production
 version: 7
-tools: [project_extract, project_set_tempo, edit_subtree, project_validate, devices_catalog, render_range, audition_range, audio_clips_list, audio_clip_set_playback, audio_analyze, audio_compare]
+tools: [project_extract, edit_subtree, project_validate, devices_catalog, render_range, audition_range, project_get, audio_analyze, audio_compare]
 ---
 Keep an untouched authorized source. Mark its phrase, bass movement and
 recorded space; repeating melody can conceal a chord change at a bad seam.

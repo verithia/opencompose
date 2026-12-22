@@ -4,7 +4,7 @@ title: Balance a mix around its musical roles
 when: A mix is busy, thin, tiring or unfocused and more processing is not clarifying the song.
 category: mixing
 version: 1
-tools: [read_skill, tracks_list, project_extract, tracks_mix, edit_subtree, project_validate, audition_range, audio_compare, audio_analyze]
+tools: [read_skill, project_get, project_extract, edit_subtree, project_validate, audition_range, audio_compare, audio_analyze]
 ---
 Choose a representative passage and name its focal part, rhythmic anchor,
 low foundation and supporting answers. Inspect existing gain and routing.

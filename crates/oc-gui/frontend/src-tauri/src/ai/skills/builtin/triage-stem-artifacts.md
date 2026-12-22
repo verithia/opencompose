@@ -4,7 +4,7 @@ title: Diagnose artifacts in a separated vocal
 when: A separated lead has baked-in reverb, instrumental bleed, missing syllables, or watery artifacts that may need a different separation or restoration pass.
 category: mixing
 version: 1
-tools: [project_extract, tracks_list, render_range, audition_range, audio_analyze, audio_compare, devices_catalog]
+tools: [project_extract, project_get, render_range, audition_range, audio_analyze, audio_compare, devices_catalog]
 ---
 Keep the source mix and the first separated take. Align both at the same start.
 Find three audition windows: an exposed word plus its tail, a noisy gap,

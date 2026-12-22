@@ -4,7 +4,7 @@ title: Prepare loopable score stems
 when: An interactive cue needs synchronized layers, a seamless repeat, or a transition stinger that plays over the loop.
 category: workflow
 version: 5
-tools: [import_aligned_stems, edit_subtree, project_extract, project_validate, render_range, audition_range, audio_analyze, render_compat_report]
+tools: [import_aligned_stems, edit_subtree, project_extract, project_validate, render_range, audition_range, audio_analyze]
 ---
 ## Define the loop and the intro
 Choose one origin, end and sample rate for all loop layers. Keep count-in, pickups and intentional silence

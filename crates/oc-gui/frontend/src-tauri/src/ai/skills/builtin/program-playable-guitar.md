@@ -4,7 +4,7 @@ title: Program playable guitar riffs and strums
 when: Write a sampled acoustic, nylon or electric guitar part that needs plausible voicings, picking, muted strokes or slides.
 category: instruments
 version: 4
-tools: [presets_list, tracks_list, project_extract, edit_subtree, project_validate, render_compat_report, audition_range, audio_analyze]
+tools: [project_get, project_extract, edit_subtree, project_validate, audition_range, audio_analyze]
 ---
 Pick a gesture and patch, then test one note at soft and hard velocities. Keep one sounding note per
 string in a reachable shape. For fingerpicking, separate thumb bass from upper-note timing. For strums,

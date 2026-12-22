@@ -4,7 +4,7 @@ title: Map and check a multisampled instrument
 when: Build or troubleshoot a melodic sampler with key zones, velocity layers, repeat variants, and sustained sample loops.
 category: production
 version: 3
-tools: [devices_catalog, project_extract, presets_add, presets_set_params, render_compat_report, analyze_notes, audio_analyze, audio_compare, audition_range, project_validate]
+tools: [devices_catalog, project_extract, project_insert, edit_subtree, project_validate, analyze_notes, audio_analyze, audio_compare, audition_range]
 ---
 For printing a source read resample-a-playable-instrument; for drum pads read assemble-a-sampled-drum-kit.
 

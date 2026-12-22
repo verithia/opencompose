@@ -4,7 +4,7 @@ title: Prepare a stem handoff
 when: A collaborator needs aligned tracks, buses, dry and wet choices, editable MIDI, or a mix reference for import.
 category: workflow
 version: 4
-tools: [tracks_list, project_get, project_extract, render_compat_report, render_range, audio_analyze, audition_range, midi_export_handoff, midi_import_handoff, project_validate]
+tools: [project_get, project_extract, project_validate, render_range, audio_analyze, audition_range, import_aligned_stems]
 ---
 Agree on the stem list, dry versus printed processing, format and rate before rendering.
 Preserve the mix state in a separate project copy when disabling effects for handoff.

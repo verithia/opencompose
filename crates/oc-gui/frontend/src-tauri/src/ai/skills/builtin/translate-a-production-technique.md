@@ -4,7 +4,7 @@ title: Translate production advice into OpenCompose controls
 when: Applying a tutorial, familiar plugin recipe or parameter value to OpenCompose synths, samplers or effects.
 category: workflow
 version: 2
-tools: [read_skill, devices_catalog, project_extract, presets_list, edit_subtree, project_validate, render_range, audition_range, audio_compare]
+tools: [read_skill, devices_catalog, project_extract, project_get, edit_subtree, project_validate, render_range, audition_range, audio_compare]
 ---
 Translate the audible operation before copying a setting. A tutorial can
 teach an opening filter, a gated tail or keyed ducking without sharing our

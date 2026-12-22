@@ -4,7 +4,7 @@ title: Mix a separated vocal
 when: A separated or already mixed vocal sounds wet, distant, masked or uneven; or you are adding vocal effects.
 category: mixing
 version: 10
-tools: [project_extract, effects_set_bypass, tracks_list, devices_catalog, audio_clips_list, audio_clip_set_playback, audition_clip_source, render_range, audition_range, audio_analyze, audio_compare, analyze_notes]
+tools: [project_extract, edit_subtree, project_get, devices_catalog, audition_clip_source, render_range, audition_range, audio_analyze, audio_compare, analyze_notes]
 ---
 Check alignment, inserts, sends and master with tracks_list and project_extract. Read hear-compression-and-recovery for uneven words; make-vocal-chop-phrases for resampling.
 Keep the raw stem. Compare the same words and gap in audition_clip_source,

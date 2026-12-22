@@ -4,7 +4,7 @@ title: Unmask kick and bass
 when: A kick disappears under an 808 or bass, or sidechain pumping weakens the low-end groove.
 category: mixing
 version: 4
-tools: [devices_catalog, tracks_list, effects_add, effects_set_param, edit_subtree, render_range, audio_analyze, audition_clip_source, audition_range, read_skill, project_validate, project_extract]
+tools: [devices_catalog, project_get, edit_subtree, render_range, audio_analyze, audition_clip_source, audition_range, read_skill, project_validate, project_extract]
 ---
 Choose a phrase with kick and bass together, separately and across different bass pitches. Hear which cue is missing:
 kick bottom, upper knock, bass articulation or sustained weight. Inspect their actual sources and routing.

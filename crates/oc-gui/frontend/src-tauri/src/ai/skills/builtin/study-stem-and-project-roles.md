@@ -4,7 +4,7 @@ title: Learn musical roles from stems or a project
 when: Studying an authorized multitrack example or supplied stems to understand layering, arrangement, sample choice and processing decisions.
 category: analysis
 version: 1
-tools: [read_skill, project_get, project_extract, tracks_list, tracks_mute, import_aligned_stems, audition_range, audio_compare, edit_subtree, project_validate]
+tools: [read_skill, project_get, project_extract, edit_subtree, import_aligned_stems, audition_range, audio_compare, project_validate]
 ---
 Choose one passage and a question: what carries the hook, what makes the
 bass read, or what changes at the chorus? Keep the supplied material intact.

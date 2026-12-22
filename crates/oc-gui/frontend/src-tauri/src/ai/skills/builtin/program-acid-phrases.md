@@ -4,7 +4,7 @@ title: Program acid bass phrasing
 when: Building an acid line whose accents, slides and rests need to drive the groove rather than merely changing filter resonance.
 category: production
 version: 1
-tools: [read_skill, devices_catalog, project_extract, presets_duplicate, presets_set_params, edit_subtree, project_validate, render_range, audition_range, audio_compare]
+tools: [read_skill, devices_catalog, project_extract, project_insert, edit_subtree, project_validate, render_range, audition_range, audio_compare]
 ---
 Treat pitch order, rhythm, accents and slides as separate decisions.
 Read translate-a-production-technique and inspect the actual voice/filter controls.

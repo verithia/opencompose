@@ -4,7 +4,7 @@ title: Playable instruments
 when: Choosing or checking a playable preset, articulation or sampled kit, or diagnosing a silent track or a missing SoundFont.
 category: render
 version: 8
-tools: [project_get, project_extract, project_validate, edit_subtree, devices_catalog, render_compat_report, render_range, audio_analyze, audition_range, read_skill]
+tools: [project_get, project_extract, project_validate, edit_subtree, devices_catalog, render_range, audio_analyze, audition_range, read_skill]
 ---
 Inspect actual source, preset and parameters to identify the sound. Native OpenSynth, SoundFont and supported hosted instruments have different capabilities.
 A default is a playable starting point, not a timbral match. Read diagnose-a-sound for corrections, translate-a-production-technique for control mapping, or design-and-verify-supersaw for saw leads.

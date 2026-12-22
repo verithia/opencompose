@@ -4,7 +4,7 @@ title: Calibrate modulation and trigger state
 when: A pulse, sweep or evolving patch has the wrong accent, inconsistent attacks or unpredictable motion.
 category: production
 version: 1
-tools: [read_skill, devices_catalog, project_extract, presets_duplicate, presets_set_params, edit_subtree, project_validate, render_range, audition_range, audio_analyze, audio_compare]
+tools: [read_skill, devices_catalog, project_extract, project_insert, edit_subtree, project_validate, render_range, audition_range, audio_analyze, audio_compare]
 ---
 Read translate-a-production-technique before transferring a familiar control.
 Keep one source, one held note and a dry output while establishing motion.

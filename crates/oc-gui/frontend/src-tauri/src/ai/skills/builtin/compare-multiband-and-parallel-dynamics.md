@@ -4,7 +4,7 @@ title: Compare multiband and parallel dynamics
 when: One register blooms, quiet detail disappears, or a parallel body layer needs to retain a useful dry attack.
 category: mixing
 version: 1
-tools: [read_skill, devices_catalog, project_extract, effects_add, effects_set_param, effects_set_bypass, buses_add, buses_routes, buses_mix, tracks_send_add, edit_subtree, project_validate, render_range, audio_analyze, audio_compare, audition_range]
+tools: [read_skill, devices_catalog, project_extract, edit_subtree, project_insert, project_get, project_validate, render_range, audio_analyze, audio_compare, audition_range]
 ---
 Choose a phrase with loud and quiet events, sustain, gaps and full-mix context.
 Keep the dry source and name the fault before selecting another dynamics stage.

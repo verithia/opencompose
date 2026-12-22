@@ -4,7 +4,7 @@ title: Prepare a lightweight production template
 when: Reusing project setup, section routing, returns or orchestral resources while keeping dependencies portable and the next song editable.
 category: workflow
 version: 1
-tools: [read_skill, project_get, project_extract, tracks_list, content_libraries, edit_subtree, project_validate, render_compat_report, audition_range, audio_compare]
+tools: [read_skill, project_get, project_extract, content_libraries, edit_subtree, project_validate, audition_range, audio_compare]
 ---
 Start from the next task's needs: sketching, orchestration, vocals or a live
 handoff. Preserve a source project. A template removes repeated setup; it need

@@ -4,7 +4,7 @@ title: Effects and devices
 when: Adding an EQ, compressor or any other device to a track, bus or master; or when an effects block fails to parse.
 category: mixing
 version: 7
-tools: [project_extract, edit_subtree, project_validate, devices_catalog, effects_add, effects_set_param]
+tools: [project_extract, edit_subtree, project_validate, devices_catalog]
 ---
 Use `project_extract` to inspect the owning preset, bus or master.
 `effects:` holds one device per line. Entries run in signal order before the fader.

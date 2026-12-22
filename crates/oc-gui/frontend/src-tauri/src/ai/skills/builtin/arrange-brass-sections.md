@@ -4,7 +4,7 @@ title: Arrange and balance sampled brass
 when: Voice a trumpet, horn, trombone or tuba section, program brass swells or accents, or blend orchestral and pop horns.
 category: orchestration
 version: 2
-tools: [tracks_list, presets_list, project_extract, edit_subtree, project_validate, tracks_mix, render_compat_report, audition_range]
+tools: [project_get, project_extract, edit_subtree, project_validate, audition_range]
 ---
 ## Give each layer a job
 
