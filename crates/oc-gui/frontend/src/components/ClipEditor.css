@@ -244,10 +244,12 @@
 @container (max-height: 190px) {
   .ce-heading, .ce-switch { padding-block: 1px; }
   .ce-workspace { grid-template-rows: auto auto minmax(112px, 1fr); }
-  .ce-details { padding-block: 3px; }
-  .ce-body.ce-media .ce-sample-section-header { padding-block: 2px; }
-  .ce-sample-output .ce-mix { padding-block: 2px; }
+  .ce-details { padding-block: 2px; }
+  .ce-body.ce-media .ce-sample-section-header { padding-block: 1px; line-height: 1.2; }
+  .ce-sample-output .ce-mix { padding-block: 1px 2px; line-height: 1.25; }
   .ce-sample-output :is(.cr-heading, .cr-send) { margin-block: 1px; }
+  .clip-editor .ce-sample-output .cr-level .synth-param-button { min-height: 24px; padding: 0 2px; }
+  .clip-editor .ce-sample-output .cr-send [data-route] { min-height: 24px; padding: 1px 4px; }
 }
 
 .ce-note-fields, .ce-note-fields label {
