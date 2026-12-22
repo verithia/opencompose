@@ -4,7 +4,7 @@ title: Shape transients and decay
 when: A drum, pluck or texture needs more attack, less sustain, or control of overly sharp hits.
 category: mixing
 version: 2
-tools: [read_skill, devices_catalog, project_extract, edit_subtree, effects_add, effects_set_param, effects_set_bypass, render_range, audio_analyze, audio_compare, audition_range]
+tools: [read_skill, devices_catalog, project_extract, edit_subtree, render_range, audio_analyze, audio_compare, audition_range]
 ---
 Name the missing cue. The start may need definition, a peak may be too
 sharp, or the tail may be too long for the next note. Listen to isolated

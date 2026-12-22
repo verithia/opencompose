@@ -4,7 +4,7 @@ title: Choose and shape reverb for a musical role
 when: A vocal or instrument sounds detached, muddy, distant or overly wet, or needs a deliberate room or tail.
 category: mixing
 version: 1
-tools: [read_skill, project_extract, devices_catalog, buses_add, tracks_send_add, effects_add, effects_set_param, edit_subtree, project_validate, audition_range, audio_compare]
+tools: [read_skill, project_extract, devices_catalog, project_insert, edit_subtree, project_validate, audition_range, audio_compare]
 ---
 Decide whether the part needs a believable shared space, a short body around
 its attack or an audible tail. Hear existing source ambience first; adding

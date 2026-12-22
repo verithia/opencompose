@@ -4,7 +4,7 @@ title: Align layered transients
 when: Layered kicks, parallel drums or doubled transients lose weight, smear, or produce a flam when combined.
 category: mixing
 version: 5
-tools: [audio_clips_list, audio_clip_set_placement, tracks_list, project_extract, edit_subtree, project_validate, render_range, audition_range, audio_analyze, audio_compare]
+tools: [project_get, clip_operation, project_extract, edit_subtree, project_validate, render_range, audition_range, audio_analyze, audio_compare]
 ---
 Choose several real hits and decide which layer owns attack, body or texture.
 Inspect source, trim, placement, inserts, routing, gain and pan before moving it.

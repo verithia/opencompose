@@ -4,7 +4,7 @@ title: Program trap and drill 808 slides
 when: Tuning a sampled 808, designing glide or retriggered bass phrases, and fitting them around kick attacks in trap or drill.
 category: production
 version: 3
-tools: [read_skill, devices_catalog, presets_list, presets_set_params, project_extract, edit_subtree, project_validate, analyze_notes, audition_range, audio_analyze]
+tools: [read_skill, devices_catalog, project_get, edit_subtree, project_extract, project_validate, analyze_notes, audition_range, audio_analyze]
 ---
 Start with a steady note from the source. On a sampled 808, estimate the root
 from the sustained part after the initial pitch fall, then check it against

@@ -4,7 +4,7 @@ title: Program woodwind phrases and handoffs
 when: A sampled flute, oboe, clarinet or bassoon line needs clear phrasing, articulation or a role in an ensemble.
 category: orchestration
 version: 1
-tools: [read_skill, presets_list, tracks_list, project_extract, edit_subtree, project_validate, render_compat_report, audition_range]
+tools: [read_skill, project_get, project_extract, edit_subtree, project_validate, audition_range]
 ---
 Choose a job before a patch: principal melody, answer, decorative run or
 harmonic support. Start with one verified source and hear its actual attack.

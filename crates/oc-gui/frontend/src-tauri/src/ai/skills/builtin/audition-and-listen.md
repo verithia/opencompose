@@ -4,7 +4,7 @@ title: Audition and listen
 when: You need to know how a section sounds, not only how loud it measures.
 category: render
 version: 9
-tools: [render_range, audition_range, audio_clips_list, audition_clip_source, audio_analyze, audio_compare, plugin_search, plugin_pull, separate_stems]
+tools: [render_range, audition_range, project_get, audition_clip_source, audio_analyze, audio_compare, plugin_search, separate_stems]
 ---
 Start with the full mix. Name one audible issue and its section; read diagnose-a-sound to isolate its cause.
 

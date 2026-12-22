@@ -4,7 +4,7 @@ title: Place rap vocal throws and ad-libs
 when: Keeping a rap lead clear while adding phrase-end doubles, ad-libs and timed delay throws.
 category: mixing
 version: 2
-tools: [tracks_list, project_extract, edit_subtree, project_validate, devices_catalog, buses_add, tracks_send_add, audition_range, read_skill]
+tools: [project_get, project_extract, edit_subtree, project_validate, devices_catalog, project_insert, audition_range, read_skill]
 ---
 Choose one phrase ending where a repeat or response improves the flow.
 Hear the next line too: name the selected word and following consonant that

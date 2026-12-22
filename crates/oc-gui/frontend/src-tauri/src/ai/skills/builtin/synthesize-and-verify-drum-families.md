@@ -4,7 +4,7 @@ title: Synthesize and verify drum families
 when: Creating an editable kick, snare, clap or hat and deciding which source or envelope causes an audible defect.
 category: production
 version: 1
-tools: [read_skill, devices_catalog, project_extract, presets_duplicate, presets_set_params, edit_subtree, project_validate, render_range, audition_range, audio_analyze, audio_compare]
+tools: [read_skill, devices_catalog, project_extract, project_insert, edit_subtree, project_validate, render_range, audition_range, audio_analyze, audio_compare]
 ---
 Use supported oscillator, noise, filter and envelope paths before adding effects.
 Read translate-a-production-technique and inspect exact units and support status.

@@ -4,7 +4,7 @@ title: Program drum and bass drum phrases
 when: A fast breakbeat lacks clear anchors, ghost-note motion or a convincing fill and return.
 category: percussion
 version: 2
-tools: [read_skill, devices_catalog, tracks_list, project_extract, edit_subtree, project_validate, audition_range, audio_analyze]
+tools: [read_skill, devices_catalog, project_get, project_extract, edit_subtree, project_validate, audition_range, audio_analyze]
 ---
 Choose a specific reference feel before programming. State whether the tempo
 is counted at the fast drum pulse or its half-time interpretation.

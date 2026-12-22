@@ -4,7 +4,7 @@ title: Mix clean and scream vocal roles
 when: An aggressive arrangement combines clean melody, pitched grit, screamed texture, doubles or choir support.
 category: mixing
 version: 1
-tools: [read_skill, tracks_list, audio_clips_list, audition_clip_source, project_extract, audio_clip_edit_range, audio_clip_set_placement, audio_clip_set_playback, devices_catalog, effects_add, effects_set_param, buses_add, tracks_output, project_validate, render_range, audio_compare, audition_range]
+tools: [read_skill, project_get, audition_clip_source, project_extract, edit_subtree, clip_operation, devices_catalog, project_insert, project_validate, render_range, audio_compare, audition_range]
 ---
 Start from supplied authorized takes and hear them with the arrangement.
 List lead melody, pitched grit, unpitched scream, unison support and harmony roles.

@@ -4,7 +4,7 @@ title: Design D&B and halftime bass layers
 when: Build or troubleshoot a Reese, jump-up or growl bass, or a repeated halftime or riddim dubstep bass cell.
 category: production
 version: 2
-tools: [read_skill, project_extract, devices_catalog, presets_duplicate, presets_set_params, edit_subtree, project_validate, render_range, audition_clip_source, audition_range, audio_analyze, audio_compare, tracks_list]
+tools: [read_skill, project_extract, devices_catalog, project_insert, edit_subtree, project_validate, render_range, audition_clip_source, audition_range, audio_analyze, audio_compare, project_get]
 ---
 Write a short phrase with a clear stop and space around the backbeat; keep its drum reference fixed.
 Mark notes that carry low weight separately from upper reattacks or a brighter answer.

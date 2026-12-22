@@ -4,7 +4,7 @@ title: Design delay feedback and ducking
 when: A vocal throw, dub echo or rhythmic wet layer needs controlled repeats, phrase-gap reveal, or a deliberate tail ending.
 category: mixing
 version: 1
-tools: [read_skill, tracks_list, project_extract, devices_catalog, effects_add, effects_set_param, effects_set_bypass, tracks_send_add, buses_add, buses_routes, edit_subtree, project_validate, render_range, audio_compare, audition_range]
+tools: [read_skill, project_get, project_extract, devices_catalog, edit_subtree, project_insert, project_validate, render_range, audio_compare, audition_range]
 ---
 Name the wet role: body slap, rhythmic answer, selected-word throw or texture.
 Retain a dry reference and draw source, feed, delay, return and output paths.

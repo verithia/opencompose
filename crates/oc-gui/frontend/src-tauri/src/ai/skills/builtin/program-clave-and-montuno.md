@@ -4,7 +4,7 @@ title: Program clave and piano montuno
 when: A salsa arrangement needs coherent clave direction, interlocking piano and bass, or percussion that supports the vocal.
 category: arrangement
 version: 1
-tools: [project_extract, project_get, tracks_list, tracks_create, edit_subtree, project_validate, audition_range]
+tools: [project_extract, project_get, project_insert, edit_subtree, project_validate, audition_range]
 ---
 Identify the reference's two-bar clave cycle before writing the parts.
 Count which side has three strokes and which has two. Keep the cycle marked

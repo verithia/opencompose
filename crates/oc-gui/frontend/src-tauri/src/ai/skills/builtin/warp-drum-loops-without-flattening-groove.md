@@ -4,7 +4,7 @@ title: Warp drum loops without flattening the groove
 when: A live or sampled drum loop misses the bar line, but swing, ghost hits, and fills should retain their feel.
 category: editing
 version: 10
-tools: [audio_clips_list, audio_clip_transients, audio_clip_set_playback, project_get, project_extract, edit_subtree, project_validate, audition_clip_source, audition_range, audio_analyze, audio_compare, transport_state, tracks_list]
+tools: [project_get, audio_clip_transients, edit_subtree, project_extract, project_validate, audition_clip_source, audition_range, audio_analyze, audio_compare, transport_state]
 ---
 Audition the entrance against the beat. Anchor the downbeats and backbeats
 that must align. Preserve pickups, ghost notes, swing and the untouched source.

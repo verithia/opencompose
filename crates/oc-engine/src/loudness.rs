@@ -511,10 +511,15 @@ fn probe_buffer_at(
 /// probed two octaves above its own cutoff reports the filter, not the
 /// patch's level.
 fn probe_project(preset: &PresetDef, untrimmed: bool) -> Result<Project, String> {
-    let mut probe = oc_dsl::parse(
-        "@project\n@track probe | instrument: synth/lead_square\n  @phrase figure [1:1 - 2:1]\n",
-    )
-    .map_err(|error| error.to_string())?;
+    let register = register_offset(preset);
+    let mut probe = Project::single_phrase(
+        "probe",
+        oc_dsl::ast::InstrumentPath::new("synth", "lead_square"),
+        "figure",
+        1,
+        2,
+        figure_events(register),
+    );
     probe.properties.tempo = PROBE_TEMPO;
     let mut probe_preset = preset.clone();
     if untrimmed {
@@ -524,8 +529,6 @@ fn probe_project(preset: &PresetDef, untrimmed: bool) -> Result<Project, String>
     }
     probe.presets = vec![probe_preset];
     probe.tracks[0].preset = Some(preset.name.clone());
-    let register = register_offset(preset);
-    probe.tracks[0].phrases[0].events = figure_events(register).into();
     Ok(probe)
 }
 

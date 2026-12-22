@@ -4,7 +4,7 @@ title: Make expressive vocal-chop phrases
 when: Turning an authorized vocal into pitched, rhythmic chops without erasing consonants, identity or phrase direction.
 category: production
 version: 1
-tools: [read_skill, audio_clips_list, audition_clip_source, audio_clip_edit_range, audio_clip_set_playback, project_extract, edit_subtree, project_validate, render_range, audition_range]
+tools: [read_skill, project_get, audition_clip_source, edit_subtree, project_extract, project_validate, render_range, audition_range]
 ---
 Start from an authorized phrase and hear it dry. Choose the emotional cue
 to keep: a vowel, consonant, breath, glide or word fragment. Separation can

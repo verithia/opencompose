@@ -4,7 +4,7 @@ title: Build and time a cinematic cue
 when: Turn a sketch into a score cue, hit picture or scene anchors, or map a build, climax and release to specific moments.
 category: scoring
 version: 4
-tools: [picture_timecode, picture_clock_set, project_get, project_extract, sections_list, tempo_map_set, edit_subtree, project_validate, render_range, audition_range, audio_analyze]
+tools: [edit_subtree, project_get, project_extract, project_validate, render_range, audition_range, audio_analyze]
 ---
 Agree on the picture frame rate, timecode convention and picture frame at project zero. Record both
 the original picture label and convert it with `picture_timecode`. Save the confirmed settings with

@@ -4,7 +4,7 @@ title: Arrange plugg and rage rap beats
 when: A plugg, PluggnB, rage rap or cloud rap beat needs a clearer hook, space for the voice, or more defined bass accents.
 category: arrangement
 version: 1
-tools: [project_extract, tracks_list, edit_subtree, presets_list, presets_set_params, devices_catalog, audition_range]
+tools: [project_extract, project_get, edit_subtree, devices_catalog, audition_range]
 ---
 Start from a reference phrase for the selected scene. Decide which layer
 carries the melodic hook and where the rap phrasing has room to enter.

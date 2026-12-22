@@ -4,7 +4,7 @@ title: Program string sections and moving orchestral lines
 when: Strings or winds only double block chords, or an added orchestral part competes with the main melody.
 category: orchestration
 version: 3
-tools: [read_skill, presets_list, tracks_list, project_extract, edit_subtree, project_validate, render_compat_report, audition_range]
+tools: [read_skill, project_get, project_extract, edit_subtree, project_validate, audition_range]
 ---
 Start from the real melody, bass and harmonic timing. Mark who is foreground
 in each phrase before adding sections. Read arrange-brass-sections for brass-specific articulation checks.

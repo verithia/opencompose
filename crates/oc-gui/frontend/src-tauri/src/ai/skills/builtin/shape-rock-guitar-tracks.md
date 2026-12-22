@@ -4,7 +4,7 @@ title: Shape rock rhythm guitars
 when: Producing electric rock or metal rhythm guitars from DI or processed takes with controlled input drive and stereo width.
 category: mixing
 version: 1
-tools: [tracks_list, plugins_params, devices_catalog, project_extract, tracks_mix, effects_add, effects_set_param, audition_range, audio_analyze]
+tools: [project_get, devices_catalog, project_extract, edit_subtree, audition_range, audio_analyze]
 ---
 Keep the DI or untouched recording so you can change the tone later. Audition
 a loud palm mute and an open chord before choosing the chain. If you need an

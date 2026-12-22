@@ -4,7 +4,7 @@ title: Build amapiano keys and log-drum interplay
 when: Voice amapiano piano chords and arrange syncopated pitched log drum, shaker and a gradually developing groove.
 category: arrangement
 version: 1
-tools: [presets_list, devices_catalog, project_extract, edit_subtree, project_validate, audition_range, audio_analyze]
+tools: [project_get, devices_catalog, project_extract, edit_subtree, project_validate, audition_range, audio_analyze]
 ---
 ## Set the harmonic space
 

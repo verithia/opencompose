@@ -4,7 +4,7 @@ title: Mix dialogue and a music bed
 when: A narration, spoken interlude or long program needs intelligible speech, controlled background music and reliable delivery.
 category: mixing
 version: 1
-tools: [read_skill, tracks_list, audio_clips_list, audition_clip_source, project_extract, audio_clip_edit_range, devices_catalog, effects_add, effects_set_param, buses_add, tracks_output, edit_subtree, project_validate, render_range, audio_analyze, audio_compare, audition_range]
+tools: [read_skill, project_get, audition_clip_source, project_extract, edit_subtree, devices_catalog, project_insert, project_validate, render_range, audio_analyze, audio_compare, audition_range]
 ---
 Use supplied dialogue and keep its raw take. Establish the delivery brief before
 choosing a loudness target, channel layout, format or chapter/version structure.

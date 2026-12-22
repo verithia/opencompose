@@ -4,7 +4,7 @@ title: Edit and mix intimate acoustic folk
 when: Comp or mix an intimate voice-and-guitar arrangement while preserving breath, finger attacks, and the sense of a shared space.
 category: mixing
 version: 1
-tools: [tracks_list, project_extract, edit_subtree, project_validate, tracks_mix, devices_catalog, effects_add, audition_range]
+tools: [project_get, project_extract, edit_subtree, project_validate, devices_catalog, audition_range]
 ---
 ## Keep the performance continuous
 

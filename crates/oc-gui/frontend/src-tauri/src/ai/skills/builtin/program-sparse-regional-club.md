@@ -4,7 +4,7 @@ title: Program sparse regional club percussion
 when: A gqom or kuduro-inspired groove needs clear low drum roles, syncopation and room for a hook or MC.
 category: arrangement
 version: 2
-tools: [tracks_list, project_extract, tracks_create, edit_subtree, project_validate, render_range, audition_range]
+tools: [project_get, project_extract, project_insert, edit_subtree, project_validate, render_range, audition_range]
 ---
 Choose a reference for the specific scene and track. Mark its main pulse,
 pickup, turnaround and the parts that stay silent.

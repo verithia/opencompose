@@ -4,7 +4,7 @@ title: Resample and sequence glitch edits
 when: Turn a print into glitch edits, IDM or deconstructed club fragments, or shape continuous noise into rhythmic pulses.
 category: production
 version: 6
-tools: [project_extract, edit_subtree, project_validate, audition_range, render_range, tracks_list, audio_analyze, audio_compare]
+tools: [project_extract, edit_subtree, project_validate, audition_range, render_range, project_get, audio_analyze, audio_compare]
 ---
 Pick a gesture that should remain recognizable: an attack, pitched answer, vowel or noisy decay. Keep the dry source and
 use render_range for a short processed pass with its chosen tail.

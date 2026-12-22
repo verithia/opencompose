@@ -4,7 +4,7 @@ title: Verify sample trigger and source state
 when: A chop bank, sampled bass or loop has unexpected tails, wrong tuning, broken retriggers or timing changes after editing.
 category: production
 version: 1
-tools: [read_skill, devices_catalog, audio_clips_list, audition_clip_source, project_extract, edit_subtree, project_validate, render_compat_report, render_range, audition_range]
+tools: [read_skill, devices_catalog, project_get, audition_clip_source, project_extract, edit_subtree, project_validate, render_range, audition_range]
 ---
 Keep the raw file and identify the actual sample, clip and instrument separately.
 Read map-a-multisampled-instrument or assemble-a-sampled-drum-kit for the target.

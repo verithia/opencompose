@@ -4,7 +4,7 @@ title: Capture constrained sound variations
 when: Turning random modulation, resampling or an evolving texture into a repeatable musical part without accumulating unused renders.
 category: production
 version: 1
-tools: [read_skill, project_get, project_extract, devices_catalog, edit_subtree, project_validate, render_range, audition_range, audio_analyze, audio_clips_list]
+tools: [read_skill, project_get, project_extract, devices_catalog, edit_subtree, project_validate, render_range, audition_range, audio_analyze]
 ---
 Name the intended role: attack, bass phrase, transition, drone or background motion.
 Read resample-a-playable-instrument before choosing a capture tap.

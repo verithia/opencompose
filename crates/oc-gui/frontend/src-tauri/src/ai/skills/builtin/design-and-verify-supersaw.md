@@ -4,7 +4,7 @@ title: Design and verify a supersaw
 when: A supersaw or wide saw lead/pad is requested, or a named synth part has the wrong actual sound source.
 category: production
 version: 4
-tools: [devices_catalog, presets_list, project_extract, presets_add, presets_duplicate, presets_set_params, tracks_list, render_range, audition_range, audio_analyze]
+tools: [devices_catalog, project_get, project_extract, project_insert, edit_subtree, render_range, audition_range, audio_analyze]
 ---
 Inspect the preset source and parameters. A strings SoundFont keeps playing
 samples after renaming. Use source `builtin` and plugin `builtin.open_synth`

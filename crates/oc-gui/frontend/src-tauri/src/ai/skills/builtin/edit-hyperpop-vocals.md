@@ -4,7 +4,7 @@ title: Edit hyperpop and digicore vocals
 when: Shape a tuned hyperpop or digicore lead, abrupt formant contrast, or glitchcore vocal stutters while keeping a hook readable.
 category: production
 version: 5
-tools: [project_extract, edit_subtree, project_validate, audition_clip_source, audition_range, audio_compare, audio_clips_list, audio_clip_edit_range, audio_clip_set_playback, analyze_notes]
+tools: [project_extract, edit_subtree, project_validate, audition_clip_source, audition_range, audio_compare, project_get, analyze_notes]
 ---
 Preserve an untreated lead. Choose a clear hook fragment and decide which
 syllable should stay intelligible when the supporting edits get dense.

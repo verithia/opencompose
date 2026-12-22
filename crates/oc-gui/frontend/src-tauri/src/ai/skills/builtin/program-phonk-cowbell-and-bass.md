@@ -4,7 +4,7 @@ title: Program phonk cowbell and bass
 when: A drift phonk or Memphis-influenced beat needs a tuned metallic hook and 808 with clear attacks under drive.
 category: production
 version: 1
-tools: [devices_catalog, presets_list, presets_set_params, project_extract, edit_subtree, render_range, audio_analyze, audition_range]
+tools: [devices_catalog, project_get, edit_subtree, project_extract, render_range, audio_analyze, audition_range]
 ---
 Identify the intended cowbell note against a sustained tuned reference.
 A metallic sample can have several strong peaks. Confirm the pitch the

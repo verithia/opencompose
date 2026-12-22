@@ -4,7 +4,7 @@ title: Master for delivery
 when: A finished mix needs a clean master, true-peak margin, or an export suited to a delivery target.
 category: mastering
 version: 2
-tools: [project_extract, devices_catalog, effects_add, effects_set_param, render_range, audio_analyze, audio_compare, audition_range, read_skill, edit_subtree, project_validate]
+tools: [project_extract, devices_catalog, edit_subtree, render_range, audio_analyze, audio_compare, audition_range, read_skill, project_validate]
 ---
 Preserve the mix and define the delivery format, peak/loudness constraints
 and creative target. References guide expectations; no single LUFS value or

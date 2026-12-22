@@ -4,7 +4,7 @@ title: Assemble and tune a sampled drum kit
 when: Building a drum kit from one-shots or replacing weak drum sounds while retaining timing, dynamics and choke behavior.
 category: production
 version: 2
-tools: [read_skill, devices_catalog, project_extract, edit_subtree, project_validate, audio_clips_list, audition_clip_source, render_range, audition_range, audio_analyze]
+tools: [read_skill, devices_catalog, project_extract, edit_subtree, project_validate, project_get, audition_clip_source, render_range, audition_range, audio_analyze]
 ---
 Choose roles for kick, snare, hats and auxiliary hits before layering.
 Hear a source's complete body and tail. A sample may already be compressed,

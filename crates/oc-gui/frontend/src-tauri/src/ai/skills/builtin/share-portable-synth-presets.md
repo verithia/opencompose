@@ -4,7 +4,7 @@ title: Share and reuse portable synth presets
 when: Deliver an OpenSynth sound with its samples and inserts, or reuse a received .ocppatch bundle in another project.
 category: sound-design
 version: 2
-tools: [project_get, presets_list, preset_bundle_export, preset_bundle_import, render_range, audio_compare, audition_range]
+tools: [project_get, edit_subtree, render_range, audio_compare, audition_range]
 ---
 Inspect the named preset with presets_list. Confirm the intended sound and complete
 insert chain, including output ownership. A bundle captures OpenSynth and its samples,

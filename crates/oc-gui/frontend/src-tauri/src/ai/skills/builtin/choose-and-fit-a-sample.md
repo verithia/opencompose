@@ -4,7 +4,7 @@ title: Choose and fit a sample to a musical role
 when: Choose a bass hit, drum, vocal fragment or texture, or replace a sample without losing its rhythm, pitch role or space.
 category: production
 version: 2
-tools: [read_skill, sample_search, sample_pull, project_extract, audio_clips_list, audition_clip_source, audio_clip_set_playback, audio_clip_edit_range, edit_subtree, project_validate, render_range, audition_range, audio_analyze, audio_compare]
+tools: [read_skill, sample_search, sample_pull, project_extract, project_get, audition_clip_source, edit_subtree, project_validate, render_range, audition_range, audio_analyze, audio_compare]
 ---
 Name the job before searching: a clear attack, stable low body, pitched answer or moving texture.
 Listen to the gap it must fill and the sound immediately before and after it.

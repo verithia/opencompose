@@ -4,7 +4,7 @@ title: Build dub techno echo returns
 when: Dub techno chord stabs need filtered echoes and evolving space around a clear kick.
 category: production
 version: 1
-tools: [buses_add, buses_routes, tracks_send_add, buses_mix, devices_catalog, effects_add, effects_set_param, edit_subtree, render_range, audition_range]
+tools: [project_insert, project_get, edit_subtree, devices_catalog, render_range, audition_range]
 ---
 Start with the dry kick and a short chord stab. Leave space after the stab
 so you can hear what the return adds. Route one send into a delay bus and

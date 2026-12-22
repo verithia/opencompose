@@ -4,7 +4,7 @@ title: Build sample-based transitions that land on time
 when: Making reverse tails, fills, impacts and ear candy from project samples without masking the next section.
 category: production
 version: 3
-tools: [read_skill, project_extract, edit_subtree, project_validate, audio_clips_list, audio_clip_set_placement, audio_clip_set_playback, render_range, audition_clip_source, audition_range]
+tools: [read_skill, project_extract, edit_subtree, project_validate, project_get, clip_operation, render_range, audition_clip_source, audition_range]
 ---
 Name the destination event and what the transition should prepare: a vocal
 entrance, a drop, a fill ending or a quieter section. Choose a related source

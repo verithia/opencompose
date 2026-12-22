@@ -4,7 +4,7 @@ title: Program independent pitch gestures
 when: A virtual instrument needs one note to bend without moving a sustained drone, another chord tone, or a different note's articulation.
 category: orchestration
 version: 3
-tools: [devices_catalog, presets_list, project_extract, edit_subtree, project_validate, render_compat_report, audition_range, render_range]
+tools: [devices_catalog, project_get, project_extract, edit_subtree, project_validate, audition_range, render_range]
 ---
 ## Establish the intended movement
 Use a short reference phrase and mark stable pitches, approach gestures, and

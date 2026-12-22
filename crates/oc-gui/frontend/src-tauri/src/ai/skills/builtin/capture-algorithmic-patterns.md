@@ -4,7 +4,7 @@ title: Capture algorithmic patterns in the DAW
 when: A source session, external sequencer, or live-coded performance needs editable notes, isolated prints, or a repeatable arrangement with unequal pattern lengths.
 category: workflow
 version: 4
-tools: [project_get, import_aligned_stems, project_extract, sections_list, edit_subtree, project_validate, render_range, audio_analyze, audition_range, midi_import_handoff]
+tools: [project_get, import_aligned_stems, project_extract, edit_subtree, project_validate, render_range, audio_analyze, audition_range]
 ---
 Capture editable MIDI for note timing and isolated audio for synthesis and effects. Preserve the original,
 leading silence, tails and two landmarks. Stop and restart once to learn whether the source cycle resets or

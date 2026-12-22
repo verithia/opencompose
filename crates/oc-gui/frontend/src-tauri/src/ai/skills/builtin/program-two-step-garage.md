@@ -4,7 +4,7 @@ title: Program a two-step garage pocket
 when: Build UK garage, two-step, or future garage with syncopated kicks, swung detail, short bass notes, and vocal chops.
 category: production
 version: 3
-tools: [project_extract, edit_subtree, project_validate, audition_range, tracks_list]
+tools: [project_extract, edit_subtree, project_validate, audition_range, project_get]
 ---
 Start with a clearly audible backbeat and write the kick pattern around it.
 Skip selected quarter-note kicks to create the two-step feel. Establish

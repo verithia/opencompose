@@ -4,7 +4,7 @@ title: Chop and resequence jungle breaks
 when: Edit a break for jungle, atmospheric D&B, ragga jungle, or breakbeat hardcore while retaining ghost hits and impact.
 category: production
 version: 1
-tools: [project_extract, edit_subtree, project_validate, audition_range, tracks_list, audio_analyze]
+tools: [project_extract, edit_subtree, project_validate, audition_range, project_get, audio_analyze]
 ---
 Keep the original break available and identify its strongest kicks,
 snares and quieter lead-ins by ear. Establish the source downbeat before

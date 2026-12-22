@@ -4,7 +4,7 @@ title: Build a pop chorus transition
 when: Arranging a pop pre-chorus and chorus entry, using gaps, fills and register changes to lift the hook without masking it.
 category: arrangement
 version: 2
-tools: [sections_list, project_extract, edit_subtree, project_validate, audition_range, audio_analyze]
+tools: [project_get, project_extract, edit_subtree, project_validate, audition_range, audio_analyze]
 ---
 Read the actual section ranges and find the hook pickup. Listen across the
 boundary before deciding where the chorus starts to feel larger.

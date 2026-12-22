@@ -4,7 +4,7 @@ title: Control vocal sibilance without dulling the voice
 when: A lead or vocal stack has sharp S or SH sounds, a de-esser causes a lisp, or compression and brightening expose harsh syllables.
 category: mixing
 version: 1
-tools: [tracks_list, project_extract, devices_catalog, effects_add, effects_set_param, effects_set_bypass, render_range, audio_analyze, audio_compare, audition_range]
+tools: [project_get, project_extract, devices_catalog, edit_subtree, render_range, audio_analyze, audio_compare, audition_range]
 ---
 Keep the original vocal. Mark several offending words and a clean vowel; check
 whether sharpness is in the source, a later brightening insert or a return.

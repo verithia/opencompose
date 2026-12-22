@@ -4,7 +4,7 @@ title: Program expressive piano textures
 when: A piano part sounds like static chord blocks, its melody is buried, or pedal and note releases blur the harmony.
 category: instruments
 version: 2
-tools: [read_skill, presets_list, project_extract, edit_subtree, project_validate, render_compat_report, audition_range, audio_analyze]
+tools: [read_skill, project_get, project_extract, edit_subtree, project_validate, audition_range, audio_analyze]
 ---
 Choose the piano's job: foreground melody, rhythmic accompaniment or quiet
 harmonic support. Hear the available patch with a soft and a firm note.

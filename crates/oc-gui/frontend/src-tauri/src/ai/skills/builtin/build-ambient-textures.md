@@ -4,7 +4,7 @@ title: Build ambient layers and seamless beds
 when: Make an ambient, drone, or atmospheric texture from a sustained tone, field recording, or granular layer.
 category: production
 version: 2
-tools: [project_extract, devices_catalog, edit_subtree, project_validate, audition_range, audio_analyze, presets_set_params]
+tools: [project_extract, devices_catalog, edit_subtree, project_validate, audition_range, audio_analyze]
 ---
 Decide what stays stable while the texture moves. Hold a quiet pitch
 or field layer as a reference and reserve a second layer for motion.

@@ -4,7 +4,7 @@ title: Develop a hook from sampled phrases
 when: Turn a vocal, instrument or texture sample into a repeating hook with clear answers, source changes and playable articulation.
 category: production
 version: 1
-tools: [read_skill, project_extract, audio_clips_list, audition_clip_source, audio_clip_edit_range, audio_clip_set_playback, edit_subtree, project_validate, render_range, audition_range, audio_compare]
+tools: [read_skill, project_extract, project_get, audition_clip_source, edit_subtree, project_validate, render_range, audition_range, audio_compare]
 ---
 Choose one recognizable gesture: a vowel, consonant attack, instrumental note or noisy answer.
 Read choose-and-fit-a-sample if the source itself is still undecided.

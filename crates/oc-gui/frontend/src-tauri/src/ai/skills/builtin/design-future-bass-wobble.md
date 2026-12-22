@@ -4,7 +4,7 @@ title: Design a future-bass wobble
 when: Create or refine rhythmic filter movement in a future-bass bassline or pulsing chord layer.
 category: production
 version: 3
-tools: [devices_catalog, presets_list, project_extract, presets_add, presets_duplicate, presets_set_params, tracks_list, render_range, audition_range, audio_analyze]
+tools: [devices_catalog, project_get, project_extract, project_insert, edit_subtree, render_range, audition_range, audio_analyze]
 ---
 Read translate-a-production-technique before borrowing another synth's knob values.
 Choose the part that needs movement. Keep chord polyphony for stabs and use mono

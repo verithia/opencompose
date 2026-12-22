@@ -4,7 +4,7 @@ title: Shape effect returns around a lead phrase
 when: Reverb or echoes should bloom between words or lead notes while staying behind the next attack, without weakening the dry part.
 category: mixing
 version: 2
-tools: [read_skill, tracks_list, project_extract, buses_add, buses_routes, tracks_send_add, devices_catalog, effects_add, effects_set_param, effects_set_bypass, edit_subtree, project_validate, render_range, audition_clip_source, audition_range, audio_compare]
+tools: [read_skill, project_get, project_extract, project_insert, edit_subtree, devices_catalog, project_validate, render_range, audition_clip_source, audition_range, audio_compare]
 ---
 Hear the source without new effects. Identify space already printed into it or produced by its instrument.
 Choose whether to reduce that existing space or add a new room; adding a ducked return cannot remove printed reverb.

@@ -4,7 +4,7 @@ title: Arrange vocal stacks and harmonies
 when: Building pop, indie, R&B or gospel-influenced backing parts around a lead, including doubles, held vowels and responses.
 category: production
 version: 4
-tools: [tracks_list, project_extract, edit_subtree, project_validate, tracks_mix, audition_range, read_skill]
+tools: [project_get, project_extract, edit_subtree, project_validate, audition_range, read_skill]
 ---
 Name each backing role: unison texture, chord voice, held vowel, response or ad-lib. Place one useful entry before
 filling the section. A strong lead can need no stack; track count is not a finish criterion.

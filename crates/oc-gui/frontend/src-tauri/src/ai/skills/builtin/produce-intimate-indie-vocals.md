@@ -4,7 +4,7 @@ title: Produce an intimate indie vocal arrangement
 when: Shaping an indie or singer-songwriter recording around a close vocal and acoustic backing without losing its performance character.
 category: production
 version: 4
-tools: [tracks_list, project_extract, edit_subtree, project_validate, devices_catalog, tracks_mix, render_range, audio_compare, audition_range]
+tools: [project_get, project_extract, edit_subtree, project_validate, devices_catalog, render_range, audio_compare, audition_range]
 ---
 Choose the take that tells the story across a whole line. Keep a dry copy and
 check the quietest phrase with its accompaniment. Write down which breaths,

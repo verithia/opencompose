@@ -4,7 +4,7 @@ title: Diagnose a sound and correct the cause
 when: A lead, arp, kick, vocal or sample sounds wrong and repeated parameter changes are not improving it.
 category: analysis
 version: 1
-tools: [read_skill, project_get, project_extract, devices_catalog, audio_clips_list, audition_clip_source, render_range, audition_range, audio_compare, audio_analyze]
+tools: [read_skill, project_get, project_extract, devices_catalog, audition_clip_source, render_range, audition_range, audio_compare, audio_analyze]
 ---
 State the intended role and one audible failure in a named passage.
 Describe behavior: attack too sharp, low note disappears, pulse arrives late,

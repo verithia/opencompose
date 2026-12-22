@@ -4,7 +4,7 @@ title: Shape vocal phonemes and prosody
 when: A sampled or rendered vocal has swallowed consonants, flat phrasing, awkward breaths, or a vowel that misses its intended beat.
 category: production
 version: 3
-tools: [read_skill, audio_clips_list, audition_clip_source, audio_clip_edit_range, audio_clip_set_playback, audio_clip_set_placement, project_extract, edit_subtree, project_validate, render_range, audio_compare, audition_range]
+tools: [read_skill, project_get, audition_clip_source, edit_subtree, clip_operation, project_extract, project_validate, render_range, audio_compare, audition_range]
 ---
 Keep the authorized dry source and an unchanged phrase render. State the words,
 intended stress, note targets and which breath should lead into the phrase.

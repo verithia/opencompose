@@ -4,7 +4,7 @@ title: Tune and align vocal doubles
 when: Correct sung pitch, preserve slides and vibrato, align vocal doubles, or give a double a distinct vowel colour.
 category: editing
 version: 5
-tools: [project_extract, edit_subtree, project_validate, analyze_notes, audition_clip_source, audition_range, audio_compare, audio_clips_list, audio_clip_set_playback]
+tools: [project_extract, edit_subtree, project_validate, analyze_notes, audition_clip_source, audition_range, audio_compare, project_get]
 ---
 Start with an approved lead comp and a separate double. Keep an untreated
 copy. Listen dry at the same bars, then align obvious offsets at a shared

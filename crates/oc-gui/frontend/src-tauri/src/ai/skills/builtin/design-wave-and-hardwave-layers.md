@@ -4,7 +4,7 @@ title: Design wave and hardwave layers
 when: A wave or hardwave section needs a moving stereo bass, stable sub, or a transition from halftime to a driving drop.
 category: production
 version: 3
-tools: [devices_catalog, presets_list, presets_duplicate, presets_set_params, project_extract, edit_subtree, render_range, audio_analyze, audition_range, tracks_list]
+tools: [devices_catalog, project_get, project_insert, edit_subtree, project_extract, render_range, audio_analyze, audition_range]
 ---
 Assign separate jobs to the center sub, moving bass and wide upper layer. Start with the sub and kick. Add the
 moving bass only after the bass rhythm and pitch hold up in a mono audition.

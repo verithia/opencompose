@@ -4,7 +4,7 @@ title: Layer cinematic percussion and trailer impacts
 when: Build orchestral drums, hybrid trailer hits, or a cinematic percussion rise with distinct attack, body and tail.
 category: percussion
 version: 1
-tools: [tracks_list, project_extract, edit_subtree, project_validate, tracks_mix, render_range, audition_range, audio_analyze]
+tools: [project_get, project_extract, edit_subtree, project_validate, render_range, audition_range, audio_analyze]
 ---
 ## Write the accent skeleton
 
