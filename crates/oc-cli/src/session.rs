@@ -40,12 +40,9 @@ enum Action {
     Start {
         #[arg(long)]
         title: Option<String>,
-        /// Explicitly select the clip reader (the default).
-        #[arg(long, conflicts_with = "score")]
+        /// Compatibility flag (authored clip mode is always used).
+        #[arg(long, hide = true)]
         clips: bool,
-        /// Open an existing score project with the score reader.
-        #[arg(long)]
-        score: bool,
         /// Permit reversible edits subject to the saved session permission.
         #[arg(long)]
         allow_edits: bool,
@@ -393,8 +390,7 @@ impl Session {
         }
         if let Action::Start {
             title,
-            clips,
-            score,
+            clips: _,
             allow_edits,
             host_bin,
         } = self.command
@@ -407,11 +403,10 @@ impl Session {
             {
                 return Err("arguments");
             }
-            let clips = clips || !score;
             return launch(
                 host_bin,
                 json!({"workspace":workspace,"project":project,"session":self.session,
-                "title":title,"clips":clips,"allow_edits":allow_edits}),
+                "title":title,"clips":true,"allow_edits":allow_edits}),
             );
         }
         let host = self.host.ok_or("binding_required")?;
@@ -928,11 +923,7 @@ mod tests {
             crate::Cli::try_parse_from(args.into_iter().chain(flags.iter().copied()))
         };
 
-        for (reader, clips) in [
-            (None, true),
-            (Some("--clips"), true),
-            (Some("--score"), false),
-        ] {
+        for reader in [None, Some("--clips")] {
             for (binding, reopen) in [("--title", false), ("--session", true)] {
                 let mut flags = vec![binding, "demo"];
                 flags.extend(reader);
@@ -944,7 +935,7 @@ mod tests {
                 assert_eq!(
                     request,
                     json!({
-                        "workspace":workspace, "project":project, "clips":clips,
+                        "workspace":workspace, "project":project, "clips":true,
                         "title":(!reopen).then_some("demo"), "session":reopen.then_some("demo"),
                         "allow_edits":false,
                     })
@@ -952,8 +943,8 @@ mod tests {
             }
         }
         assert!(matches!(
-            parse(&["--title", "demo", "--clips", "--score"]),
-            Err(error) if error.kind() == clap::error::ErrorKind::ArgumentConflict
+            parse(&["--title", "demo", "--score"]),
+            Err(error) if error.kind() == clap::error::ErrorKind::UnknownArgument
         ));
     }
 

@@ -146,12 +146,10 @@ For an effect on a preset output, these views count each placement selecting
 that output once. A named port that needs a device lookup can make the count
 unknown. Full snapshots retain the preset owner's count.
 
-Supply an existing project inside the workspace. By default, `session start`
-opens a clip project. Existing scripts can still specify `--clips`. For a
-score, add `--score` every time you start the host, including when reopening
-a conversation. The flags are mutually exclusive. The host uses only the
-selected reader and stops if parsing fails. Check the returned `clips` field
-before editing. It is `true` for a clip project and `false` for a score.
+Supply an existing project inside the workspace. `session start` opens the
+project with the authored clip reader and stops if parsing fails. Existing
+scripts that still pass `--clips` continue to work. Check the returned `clips`
+field before editing.
 
 Use `--title NAME` to create a conversation. To reopen one, replace
 `--title Sketch` with `--session "$conversation"` in the same profile and

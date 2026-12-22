@@ -107,17 +107,15 @@ describe("the Open guard", () => {
     expect(store.dirty()).toBe(true);
   });
 
-  it.each([["clip", "clip_project"], ["score", "open_file"]] as const)(
-    "binds the %s reader to the complete admitted edit base", async (reader, command) => {
-      const base = { document_start: 7, revision: 11, content_epoch: 9, save_epoch: 3 };
-      mockBackend({ project: () => ({ ...cleanSnapshot(), ...base }) });
-      await store.initProject();
-      await store.openFile(NEW_PATH, reader);
-      expect(invokeMock).toHaveBeenCalledWith(command, expect.objectContaining({
-        path: NEW_PATH, expectedRevision: base.revision, base,
-      }));
-    },
-  );
+  it("binds the clip reader to the complete admitted edit base", async () => {
+    const base = { document_start: 7, revision: 11, content_epoch: 9, save_epoch: 3 };
+    mockBackend({ project: () => ({ ...cleanSnapshot(), ...base }) });
+    await store.initProject();
+    await store.openFile(NEW_PATH);
+    expect(invokeMock).toHaveBeenCalledWith("clip_project", expect.objectContaining({
+      path: NEW_PATH, expectedRevision: base.revision, base,
+    }));
+  });
 
   it("keeps a clean tempo draft and restores field focus after Cancel", async () => {
     mockBackend();
@@ -338,43 +336,6 @@ describe("the Open guard", () => {
     expect(calls).not.toContain("clip_project");
     expect(store.filePath()).toBe(OLD_PATH);
   });
-});
-
-describe("explicit score actions on the toolbar", () => {
-  it.each(["workspace.newScoreProject", "workspace.openScoreProject"] as const)(
-    "guards %s before the picker, then uses the explicit score command on discard", async key => {
-      mockBackend({ project: dirtySnapshot });
-      await store.initProject();
-      const view = render(() => <Toolbar />);
-      const expectedRevision = store.projectRevision;
-      const pickAction = () => {
-        fireEvent.click(view.getByRole("button", { name: i18n.t("toolbar.fileMenu") }));
-        fireEvent.click(view.getByRole("menuitem", { name: i18n.t(key) }));
-      };
-      pickAction();
-      await waitFor(() => expect(overlay(view.container)).toBeInTheDocument());
-      fireEvent.click(view.container.querySelector(".quit-btn-cancel")!);
-      await waitFor(() => expect(overlay(view.container)).not.toBeInTheDocument());
-      await waitFor(() => expect(workspaceStore.busy()).toBe(false));
-      expect(saveDialogMock).not.toHaveBeenCalled();
-      expect(openDialogMock).not.toHaveBeenCalled();
-      expect(calls).not.toContain("clip_project");
-      saveDialogMock.mockResolvedValueOnce(NEW_PATH);
-      pickAction();
-      await waitFor(() => expect(overlay(view.container)).toBeInTheDocument());
-      fireEvent.click(view.container.querySelector(".quit-btn-discard")!);
-      await waitFor(() => expect(store.filePath()).toBe(NEW_PATH));
-      if (key === "workspace.newScoreProject") {
-        expect(invokeMock).toHaveBeenCalledWith("new_project_at", { path: NEW_PATH });
-        expect(calls).not.toContain("open_file");
-      } else {
-        expect(invokeMock).toHaveBeenCalledWith("open_file", { path: NEW_PATH, expectedRevision });
-        expect(calls).not.toContain("new_project_at");
-      }
-      expect(calls).not.toContain("clip_project");
-      expect(calls).not.toContain("workspace_open");
-    },
-  );
 });
 
 describe("the New guard", () => {

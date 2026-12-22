@@ -208,12 +208,12 @@ describe("transport polling", () => {
     let finish!: (value: any) => void;
     invokeMock.mockImplementation(async cmd => {
       if (cmd === (kind === "solo" ? "preview_track" : "preview_preset")) return await new Promise(resolve => { finish = resolve; });
-      if (cmd === "open_file") return { ...makeSnapshot({ name: "Replacement" }), duration_seconds: 12 };
+      if (cmd === "clip_project") return { ...makeSnapshot({ name: "Replacement" }), duration_seconds: 12 };
       return TRANSPORT_STOPPED();
     });
     const pending = kind === "solo" ? store.previewTrack(0) : store.previewPreset("Old");
     await Promise.resolve();
-    await store.openFile("/other/replacement.ocp", "score");
+    await store.openFile("/other/replacement.ocp");
     finish(kind === "solo" ? TRANSPORT_PLAYING() : undefined);
     await pending;
     await vi.advanceTimersByTimeAsync(200);
@@ -242,12 +242,12 @@ describe("transport polling", () => {
     let failPreview!: (error: Error) => void;
     invokeMock.mockImplementation(async cmd => {
       if (cmd === "preview_preset") return await new Promise((_resolve, reject) => { failPreview = reject; });
-      if (cmd === "open_file") throw new Error("File unavailable");
+      if (cmd === "clip_project") throw new Error("File unavailable");
       return TRANSPORT_STOPPED();
     });
     const pending = store.previewPreset("Old");
     await Promise.resolve();
-    await store.openFile("/missing.ocp", "score");
+    await store.openFile("/missing.ocp");
     failPreview(new Error("Obsolete preview error"));
     await pending;
     expect(store.error()).toBe("File unavailable");
@@ -261,12 +261,12 @@ describe("transport polling", () => {
     let finish!: (value: any) => void;
     invokeMock.mockImplementation(async cmd => {
       if (cmd === "get_transport_state") return await new Promise(resolve => { finish = resolve; });
-      if (cmd === "new_project_at") return makeSnapshot({ name: "Fresh" });
+      if (cmd === "clip_project") return makeSnapshot({ name: "Fresh" });
       return TRANSPORT_STOPPED();
     });
     await store.previewPreset("Old");
     await vi.advanceTimersByTimeAsync(50);
-    await store.newProjectAt("/songs/Fresh.ocp", "score");
+    await store.newProjectAt("/songs/Fresh.ocp");
     finish({ ...TRANSPORT_STOPPED(), audition: { preset: "Old", status: "error", error: "Old error" } });
     await Promise.resolve();
     expect(store.project.name).toBe("Fresh");
@@ -300,11 +300,11 @@ describe("transport polling", () => {
     let finish!: (value: any) => void;
     invokeMock.mockImplementation(async cmd => {
       if (cmd === "get_project") return await new Promise(resolve => { finish = resolve; });
-      if (cmd === "open_file") return makeSnapshot({ name: "Newer" });
+      if (cmd === "clip_project") return makeSnapshot({ name: "Newer" });
       return TRANSPORT_STOPPED();
     });
     const read = store.initProject();
-    await store.openFile("/newer.ocp", "score");
+    await store.openFile("/newer.ocp");
     finish(makeSnapshot({ name: "Stale" }));
     await read;
     expect(store.project.name).toBe("Newer");
@@ -374,7 +374,7 @@ describe("transport polling", () => {
       await store.stop();
       let ready = false;
       invokeMock.mockImplementation(async (cmd: string) => {
-        if (cmd === "open_file") return { ...makeSnapshot({ name: "Long" }), duration_seconds: 118.5, file_path: "/tmp/long.ocp" };
+        if (cmd === "clip_project") return { ...makeSnapshot({ name: "Long" }), duration_seconds: 118.5, file_path: "/tmp/long.ocp" };
         if (cmd === "transport_play" || cmd === "get_transport_state") {
           return ready
             ? { ...TRANSPORT_PLAYING(), position_seconds: 0.4, duration_seconds: 120.5 }
@@ -382,7 +382,7 @@ describe("transport polling", () => {
         }
         return TRANSPORT_STOPPED();
       });
-      await store.openFile("/tmp/long.ocp", "score");
+      await store.openFile("/tmp/long.ocp");
       await store.play();
       expect(store.transport().duration_seconds).toBe(118.5);
       await vi.advanceTimersByTimeAsync(200);
@@ -1490,7 +1490,7 @@ describe("streamed A/B readout", () => {
     invokeMock.mockImplementation(async cmd => {
       if (cmd === "compare_factory_patches") return pair();
       if (cmd === "get_ab_audition_state") return await new Promise(resolve => { finish = resolve; });
-      if (cmd === "new_project_at") return makeSnapshot();
+      if (cmd === "clip_project") return makeSnapshot();
       if (cmd === "get_transport_state") return { ...TRANSPORT_STOPPED(), audition_active: true,
         audition: { preset: "B", status: "ready", paused: false } };
       return TRANSPORT_STOPPED();
@@ -1498,7 +1498,7 @@ describe("streamed A/B readout", () => {
     await store.compareFactoryPatches(candidate("A"), candidate("B"));
     await vi.advanceTimersByTimeAsync(200);
     if (action === "stop") await store.stop();
-    else if (action === "project") await store.newProjectAt("/songs/Fresh.ocp", "score");
+    else if (action === "project") await store.newProjectAt("/songs/Fresh.ocp");
     else await store.previewPreset("Other");
     finish(pair(false));
     await Promise.resolve(); await Promise.resolve();

@@ -247,7 +247,7 @@ it("keeps a route search usable when an admitted replacement fails", async () =>
     return previous(command, args);
   });
   try {
-    expect(await store.openFile("/next.ocp", "clip", owner)).toBe(false);
+    expect(await store.openFile("/next.ocp", owner)).toBe(false);
   } finally { owner.release(); }
   expect(store.documentIdentity()).toBe(identity);
   expect(input()).toHaveValue("Return");

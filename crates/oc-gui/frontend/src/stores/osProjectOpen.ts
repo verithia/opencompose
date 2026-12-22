@@ -63,7 +63,7 @@ export function mountOsProjectOpen(startupReady: Promise<unknown>, modal: () => 
             // Duplicate delivery of the current document is only a focus request.
             if ((pending.path !== store.filePath() || !store.authored()) &&
                 await store.confirmDiscardChanges(owner) && alive) {
-              await store.openFile(pending.path, "clip", owner, {
+              await store.openFile(pending.path, owner, {
                 restoreWorkspace: true,
                 publishWorkspace: workspaceStore.publishScope,
               });

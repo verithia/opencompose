@@ -158,7 +158,7 @@ fn desktop_permit_recovery_before_approval_consumes_the_vote() {
 #[test]
 fn desktop_permit_releases_on_unwind_and_failed_delivery() {
     let dir = tempfile::tempdir().unwrap();
-    let mut rig = Rig::new(dir.path(), false, None);
+    let mut rig = Rig::new(dir.path(), true, None);
     rig.as_desktop();
     let slot = &rig.host.desktop;
     let stamp = version(&rig);

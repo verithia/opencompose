@@ -3733,46 +3733,38 @@ fn dispatch_builtin_tool(
             let request = crate::agent_tools::project_mutation::ProjectNewArgs::decode(args)
                 .map_err(|error| error.to_string())?;
             crate::agent_tools::project_mutation::validate_new_project_path(&request.path)?;
-            if request.clips == Some(true) {
-                if request.template.is_some() {
-                    return Err("Clip projects require an empty starting document.".into());
-                }
-                return open_clip(app, id, args, request.path, true);
+            if request.clips == Some(false) {
+                return Err(
+                    "Legacy score mode is retired; create an authored clip project.".into(),
+                );
             }
-            let expected = crate::tool_registry::arguments::RevisionGuard::decode(id, args)
-                .map_err(|error| error.to_string())?
-                .expected();
-            let base = commands::DocumentBase::admit_open(&state(app), None, expected)?;
-            mutation_reply::opened(
-                block_on(commands::new_project_at(
-                    request.path,
-                    request.template,
-                    Some(base),
-                    app.clone(),
-                ))
-                .map_err(ToolError::from)?,
-            )
+            if let Some(template) = request.template {
+                let expected = crate::tool_registry::arguments::RevisionGuard::decode(id, args)
+                    .map_err(|error| error.to_string())?
+                    .expected();
+                let base = commands::DocumentBase::admit_open(&state(app), None, expected)?;
+                return mutation_reply::opened(
+                    block_on(commands::new_project_at(
+                        request.path,
+                        Some(template),
+                        Some(base),
+                        app.clone(),
+                    ))
+                    .map_err(ToolError::from)?,
+                );
+            }
+            open_clip(app, id, args, request.path, true)
         }
         ToolId::ProjectOpen => {
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::project_mutation::ProjectOpenArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            if request.clips == Some(true) {
-                return open_clip(app, id, args, request.path, false);
+            if request.clips == Some(false) {
+                return Err(
+                    "Legacy score mode is retired; open projects with the clip reader.".into(),
+                );
             }
-            let expected = crate::tool_registry::arguments::RevisionGuard::decode(id, args)
-                .map_err(|error| error.to_string())?
-                .expected()
-                .unwrap_or_else(|| state(app).lock_inner().revision);
-            mutation_reply::opened(
-                block_on(commands::open_file(
-                    request.path,
-                    expected,
-                    None,
-                    app.clone(),
-                ))
-                .map_err(ToolError::from)?,
-            )
+            open_clip(app, id, args, request.path, false)
         }
         ToolId::ProjectSave => {
             use crate::tool_registry::arguments::ToolArguments;

@@ -27,7 +27,7 @@ typed_arguments! {
         pub path: String,
         /// Optional starter content; "starter" is the only template
         pub template: Option<String>,
-        /// Choose a strict clip document with true. Omitted selects the score workspace.
+        /// Compatibility flag; true or omitted creates an authored clip document. False is rejected.
         pub clips: Option<bool>,
     }
     /// Set the project tempo in BPM (20-999).
@@ -44,7 +44,7 @@ typed_arguments! {
     pub struct ProjectOpenArgs => ProjectOpen {
         /// Absolute path to an .ocp file
         pub path: String,
-        /// Choose the strict clip reader with true. Omitted selects the score workspace.
+        /// Compatibility flag; true or omitted opens with the authored clip reader. False is rejected.
         pub clips: Option<bool>,
     }
     /// Save the project. Omit path to save to the current file.

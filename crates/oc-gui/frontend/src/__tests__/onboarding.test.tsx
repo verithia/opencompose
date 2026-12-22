@@ -277,7 +277,7 @@ describe("first-run onboarding", () => {
     const binding = 'ocp session --host "$host" --session "$conversation" --workspace "$work" --project "$project"';
     jump("start");
     expect(commands()).toEqual([
-      'ocp session start --workspace "$work" --project "$work/song.ocp" --title Sketch --clips',
+      'ocp session start --workspace "$work" --project "$work/song.ocp" --title Sketch',
       binding + " status", binding + " shutdown",
     ]);
     jump("attach");
