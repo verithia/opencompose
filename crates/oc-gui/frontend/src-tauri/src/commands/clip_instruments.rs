@@ -1,4 +1,8 @@
-//! Add an instrument or change its reference to an existing project preset.
+//! Add an instrument, inspect/replace presets safely, copy from another
+//! project, and manage project presets.
+mod external;
+mod manage;
+mod plan;
 mod replace;
 
 use super::{
@@ -28,7 +32,7 @@ pub(crate) struct AddInstrument {
     source: Source,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Source {
     Reuse {
@@ -43,6 +47,10 @@ pub(super) enum Source {
         format: PluginFormat,
         plugin_id: String,
         inventory_stamp: Option<u64>,
+    },
+    ExternalProject {
+        path: String,
+        preset_name: String,
     },
 }
 
@@ -259,23 +267,25 @@ fn available<'a>(base: &str, names: impl Iterator<Item = &'a str>) -> String {
     }
 }
 
-pub(super) fn add(
-    project: &mut Project,
-    definition: DefinitionSlot,
+pub(super) fn build_new_preset(
+    project: &Project,
     ids: &mut Ids,
     source: Source,
     font: Option<&Path>,
-) -> Result<(), Issue> {
+    dest_project_path: Option<&Path>,
+) -> Result<(PresetDefinition, external::StagedFiles), Issue> {
+    if let Source::ExternalProject { path, preset_name } = source {
+        let existing_names: Vec<String> = project.presets.iter().map(|p| p.name.clone()).collect();
+        return external::stage_external_preset(
+            Path::new(&path),
+            &preset_name,
+            dest_project_path,
+            &existing_names,
+            ids,
+        );
+    }
     let new = match source {
-        Source::Reuse { preset_id } => {
-            let preset = project
-                .presets
-                .iter()
-                .find(|p| p.id == preset_id)
-                .map(|p| p.name.clone())
-                .ok_or_else(unavailable)?;
-            return append(project, definition, ids, preset);
-        }
+        Source::Reuse { .. } | Source::ExternalProject { .. } => return Err(unavailable()),
         Source::Synth {} => (
             "OpenSynth".into(),
             device(
@@ -333,10 +343,8 @@ pub(super) fn add(
     };
     let name = available(&new.0, project.presets.iter().map(|p| p.name.as_str()));
     let id = PresetId(ids.next()?);
-    append(project, definition, ids, name.clone())?;
-    project
-        .presets
-        .push(oc_dsl::authored::Shared::new(PresetDefinition {
+    Ok((
+        PresetDefinition {
             id,
             name,
             source: new.1,
@@ -345,8 +353,33 @@ pub(super) fn add(
             bend_range: None,
             params: vec![],
             effects: vec![],
-        }));
-    Ok(())
+        },
+        external::StagedFiles::empty(),
+    ))
+}
+
+pub(super) fn add(
+    project: &mut Project,
+    definition: DefinitionSlot,
+    ids: &mut Ids,
+    source: Source,
+    font: Option<&Path>,
+    dest_project_path: Option<&Path>,
+) -> Result<external::StagedFiles, Issue> {
+    if let Source::Reuse { preset_id } = source {
+        let preset = project
+            .presets
+            .iter()
+            .find(|p| p.id == preset_id)
+            .map(|p| p.name.clone())
+            .ok_or_else(unavailable)?;
+        append(project, definition, ids, preset)?;
+        return Ok(external::StagedFiles::empty());
+    }
+    let (preset, staged) = build_new_preset(project, ids, source, font, dest_project_path)?;
+    append(project, definition, ids, preset.name.clone())?;
+    project.presets.push(oc_dsl::authored::Shared::new(preset));
+    Ok(staged)
 }
 
 fn append(
@@ -379,6 +412,29 @@ fn append(
 }
 
 #[tauri::command]
+pub(crate) async fn clip_inspect_preset_replacement(
+    request: plan::InspectRequest,
+    state: tauri::State<'_, AppState>,
+) -> Result<plan::InspectReply, Issue> {
+    plan::inspect_command(request, &state).await
+}
+
+#[tauri::command]
+pub(crate) async fn clip_external_project_presets(
+    path: String,
+) -> Result<external::ExternalProjectCatalog, Issue> {
+    external::list_presets(path).await
+}
+
+#[tauri::command]
+pub(crate) async fn clip_manage_preset(
+    request: manage::ManageRequest,
+    state: tauri::State<'_, AppState>,
+) -> Result<EditReply, Issue> {
+    manage::apply(&state, request).await
+}
+
+#[tauri::command]
 pub(crate) async fn clip_replace_preset(
     request: replace::Request,
     state: tauri::State<'_, AppState>,
@@ -395,21 +451,32 @@ pub(crate) async fn clip_add_instrument(
 }
 
 async fn apply(state: &AppState, request: AddInstrument) -> Result<EditReply, Issue> {
-    let font = state.lock_inner().audio.soundfont_path.clone();
+    let (font, dest_project_path) = {
+        let inner = state.lock_inner();
+        (inner.audio.soundfont_path.clone(), inner.file_path.clone())
+    };
     let stamp = request.source.inventory_stamp();
-    clip_scoped::edit_if(
+    let staged_files = std::sync::Arc::new(std::sync::Mutex::new(external::StagedFiles::empty()));
+    let staged_for_edit = std::sync::Arc::clone(&staged_files);
+    let reply = clip_scoped::edit_if(
         state,
         request.base,
         clip_scoped::Target::request(request.placement_id, Some(request.clip_id), request.scope)?,
         "Add instrument",
         move |project, _, ids, _| {
-            add(
+            let staged = add(
                 project,
                 ids.selected_definition_slot()?,
                 ids,
                 request.source,
                 font.as_deref(),
-            )
+                dest_project_path.as_deref(),
+            )?;
+            staged_for_edit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(staged);
+            Ok(())
         },
         move |_| {
             stamp
@@ -419,7 +486,12 @@ async fn apply(state: &AppState, request: AddInstrument) -> Result<EditReply, Is
                 .transpose()
         },
     )
-    .await
+    .await?;
+    staged_files
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear_keep();
+    Ok(reply)
 }
 
 #[cfg(test)]

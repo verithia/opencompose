@@ -407,11 +407,12 @@ it.each(["linked", "occurrence"])("changes the sound on the existing %s performa
   fireEvent.click(swapButton());
   const dialog = screen.getByRole("dialog", { name: "Change preset" });
   expect(dialog).toHaveTextContent(i18n.t("clipEditor.presetKeeps"));
-  expect(within(dialog).getByRole("group", { name: /Reuse/ })).toBeVisible();
-  expect(within(dialog).getAllByRole("option")).toHaveLength(1);
-  expect(within(dialog).getByRole("option")).toHaveTextContent("Keys");
-  expect(within(dialog).getByRole("option")).toHaveTextContent("FX 1");
-  expect(invokeMock.mock.calls.some(([cmd]) => cmd === "clip_instrument_sources")).toBe(false);
+  const projectGroup = within(dialog).getByRole("group", { name: /This project/ });
+  expect(projectGroup).toBeVisible();
+  expect(within(dialog).getByRole("group", { name: /Create from/ })).toBeVisible();
+  expect(within(projectGroup).getByRole("option", { name: /^Keys/ })).toHaveTextContent("FX 1");
+  expect(within(projectGroup).getByRole("option", { name: /^Bells/ })).toHaveAttribute("aria-disabled", "true");
+  expect(invokeMock.mock.calls.some(([cmd]) => cmd === "clip_instrument_sources")).toBe(true);
   if (scope === "occurrence") fireEvent.click(within(dialog).getByRole("checkbox"));
   invokeMock.mockResolvedValueOnce(next);
   find("keys");
@@ -430,7 +431,7 @@ it.each(["linked", "occurrence"])("changes the sound on the existing %s performa
 it("leaves the current performance and reuse history intact on cancellation, refusal and stale work", async () => {
   render(() => <ClipEditor />);
   fireEvent.click(swapButton());
-  const stale = within(screen.getByRole("dialog")).getByRole("option");
+  const stale = within(screen.getByRole("dialog")).getByRole("option", { name: /^Keys/ });
   key("Escape");
   expect(swapButton()).toHaveFocus();
   expect(swaps()).toHaveLength(0);
@@ -440,7 +441,7 @@ it("leaves the current performance and reuse history intact on cancellation, ref
   expect(await screen.findByRole("alert")).toHaveTextContent(i18n.t("clipEditor.presetBound"));
   expect(combo()).toHaveFocus();
   expect(store.documentRevision()).toBe(10);
-  const next = within(screen.getByRole("dialog")).getByRole("option");
+  const next = within(screen.getByRole("dialog")).getByRole("option", { name: /^Keys/ });
   store.applyExternalSnapshot(fixture(12, false, 12), true);
   expect(screen.queryByRole("dialog")).toBeNull();
   fireEvent.click(next);
@@ -450,15 +451,22 @@ it("leaves the current performance and reuse history intact on cancellation, ref
   expect(storage.has("opencompose.instrument-picker.recent")).toBe(false);
 });
 
-it("explains why a kit or current preset cannot replace a melodic part", () => {
+it("marks current and incompatible presets with explicit reasons instead of hiding them", async () => {
   const project = fixture(13);
   project.authored.project.presets.splice(1, 1);
   store.applyExternalSnapshot(project, true);
   render(() => <ClipEditor />);
   fireEvent.click(swapButton());
-  expect(screen.getByRole("dialog")).toHaveTextContent(i18n.t("clipEditor.presetIncompatible"));
-  expect(within(screen.getByRole("dialog")).queryByRole("option")).toBeNull();
-  key("Enter");
+  const dialog = within(screen.getByRole("dialog"));
+  const projectGroup = within(dialog.getByRole("group", { name: /This project/ }));
+  const currentOpt = projectGroup.getByRole("option", { name: /^Bells/ });
+  const kitOpt = projectGroup.getByRole("option", { name: /^Rhythm/ });
+  expect(currentOpt).toHaveAttribute("aria-disabled", "true");
+  expect(currentOpt).toHaveAttribute("data-status", "current");
+  expect(kitOpt).toHaveAttribute("aria-disabled", "true");
+  expect(kitOpt).toHaveAttribute("data-status", "incompatible");
+  fireEvent.click(kitOpt);
+  expect(await screen.findByRole("alert")).toHaveTextContent(i18n.t("clipEditor.presetIncompatible"));
   expect(swaps()).toHaveLength(0);
 });
 
@@ -505,7 +513,7 @@ it("keeps a newer edit and its selection when the preset reply arrives late", as
   expect(storage.has("opencompose.instrument-picker.recent")).toBe(false);
 });
 
-it("filters kit recipes by pad names and MIDI notes, including enharmonic equivalents", () => {
+it("classifies kit recipes by compatibility and opens inline pad mapping when pads differ", async () => {
   const snapshot = fixture(11);
   snapshot.authored.project.clips[0].content.Instrument.instruments[0].preset = "Rhythm";
   const kit = (id: number, name: string, note: string, accidental: string, pad = "Kick") => ({
@@ -518,12 +526,66 @@ it("filters kit recipes by pad names and MIDI notes, including enharmonic equiva
   render(() => <ClipEditor />);
   fireEvent.click(swapButton());
   const dialog = within(screen.getByRole("dialog"));
-  expect(dialog.getByRole("option")).toHaveTextContent("Compatible");
-  find("missing");
-  expect(dialog.queryByRole("option")).toBeNull();
-  expect(dialog.getByText(i18n.t("sample.noResults"))).toBeVisible();
-  key("Enter");
+  const projectGroup = within(dialog.getByRole("group", { name: /This project/ }));
+  const opts = projectGroup.getAllByRole("option");
+  expect(opts[0]).toHaveTextContent("Compatible");
+  expect(opts[0]).toHaveAttribute("data-status", "compatible");
+  const diffPad = projectGroup.getByRole("option", { name: /^Different pad/ });
+  expect(diffPad).toHaveAttribute("data-status", "needs_mapping");
+
+  // Selecting a kit that needs mapping opens the inline pad mapping confirmation step.
+  fireEvent.click(diffPad);
+  expect(await screen.findByText(/Map kit pads · Different pad/)).toBeVisible();
+  expect(screen.getByRole("combobox", { name: "Kick" })).toHaveValue("Hat");
+  // Pressing Escape leaves mapping back to search without committing.
+  fireEvent.keyDown(document, { key: "Escape" });
   expect(swaps()).toEqual([]);
+
+  // Re-open mapping and confirm submits explicit pad_map.
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("option", { name: /^Different pad/ }));
+  const next = fixture(12);
+  next.authored.project.clips[0].content.Instrument.instruments[0].preset = "Different pad";
+  invokeMock.mockResolvedValueOnce(next);
+  fireEvent.click(screen.getByRole("button", { name: "Replace preset" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(swaps()[0]).toMatchObject({
+    instrument_id: 5, from_preset_id: 13,
+    source: { kind: "reuse", preset_id: 16 },
+    pad_map: { Kick: "Hat" },
+  });
+});
+
+it("creates a new preset directly from Change preset and copies presets from another project", async () => {
+  const baseImpl = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "clip_external_project_presets") {
+      return {
+        project_name: "OtherSong",
+        path: "/music/OtherSong.ocp",
+        presets: [
+          { name: "WarmPad", kind: "device", detail: "OpenSynth", effect_count: 1, assets: [], missing_assets: [] },
+          { name: "BrokenSample", kind: "device", detail: "missing.wav", effect_count: 0,
+            assets: [{ field: "file", path: "missing.wav", exists: false }], missing_assets: ["missing.wav"] },
+        ],
+      };
+    }
+    return baseImpl(command, args);
+  });
+
+  render(() => <ClipEditor />);
+  fireEvent.click(swapButton());
+  const dialog = within(screen.getByRole("dialog"));
+  // Change preset offers Create from -> OpenSynth directly.
+  const createGroup = within(dialog.getByRole("group", { name: /Create from/ }));
+  const next = fixture(11);
+  next.authored.project.clips[0].content.Instrument.instruments[0].preset = "OpenSynth";
+  invokeMock.mockResolvedValueOnce(next);
+  fireEvent.click(createGroup.getByRole("option", { name: /^OpenSynth/ }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(swaps()[0]).toMatchObject({
+    instrument_id: 5, from_preset_id: 11, source: { kind: "synth" }, scope: "linked",
+  });
+  expect(requests()).toHaveLength(0);
 });
 
 it("changes a non-default part in the selected scope without moving the live pick on success", async () => {

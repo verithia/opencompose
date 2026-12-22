@@ -1,10 +1,11 @@
 //! Keep the performance and its output mixes on the instrument. The new
 //! reference plays the chosen preset's own source, state and output effects.
-use super::*;
-use oc_dsl::{
-    address::{Address, RouteDestination, SidechainOwner},
-    authored::{AuthoredRoutes, OutputMix},
+use super::{
+    external::StagedFiles,
+    plan::{ReplacementStatus, apply_pad_map, inspect_replacement, validate_pad_map},
+    *,
 };
+use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,7 +15,12 @@ pub(crate) struct Request {
     clip_id: ClipId,
     instrument_id: InstrumentId,
     from_preset_id: PresetId,
-    preset_id: PresetId,
+    #[serde(default)]
+    preset_id: Option<PresetId>,
+    #[serde(default)]
+    source: Option<Source>,
+    #[serde(default)]
+    pad_map: BTreeMap<String, String>,
     scope: Scope,
 }
 
@@ -32,152 +38,181 @@ fn bound() -> Issue {
     )
 }
 
-fn compatible(old: &PresetSource, new: &PresetSource) -> bool {
-    match (old, new) {
-        (PresetSource::Device { .. }, PresetSource::Device { .. }) => true,
-        (PresetSource::Kit { pads: a, .. }, PresetSource::Kit { pads: b, .. }) => {
-            // Both named hits and numbered notes must keep their mapping.
-            let map: std::collections::HashMap<_, _> = b
-                .iter()
-                .map(|pad| (&pad.name, pad.note.checked_to_midi()))
-                .collect();
-            a.len() == b.len()
-                && a.iter().all(|p| {
-                    p.note
-                        .checked_to_midi()
-                        .is_some_and(|note| map.get(&p.name) == Some(&Some(note)))
-                })
-        }
-        _ => false,
-    }
+enum PlannedTarget {
+    Existing {
+        index: usize,
+        name: String,
+        pad_map: BTreeMap<String, String>,
+    },
+    Create {
+        index: usize,
+        preset: PresetDefinition,
+        pad_map: BTreeMap<String, String>,
+    },
 }
 
-// An ordinal send or automation endpoint can still validate but acquire a
-// different meaning when it addresses a replacement recipe. Refuse even
-// dormant bindings. Mix controls remain on the unchanged output or send.
-fn check_bindings(
-    project: &Project,
-    clip: &str,
-    part: &InstrumentDefinition,
-    to: &str,
-) -> Result<(), Issue> {
-    let control = |target: &Address| {
-        target
-            .preset_name()
-            .is_some_and(|name| name == part.preset || name == to)
-            || matches!(target,
-                Address::ClipParameter { clip: c, instrument, .. }
-                | Address::ClipOutputEffect { clip: c, instrument, .. }
-                if c == clip && instrument == &part.name)
-    };
-    let incoming = |mix: &OutputMix| {
-        matches!(&mix.routes, AuthoredRoutes::Explicit(routes) if routes.iter().any(|send|
-            matches!(&send.destination, RouteDestination::Sidechain {
-                owner: SidechainOwner::Clip { clip: c, instrument, .. }, ..
-            } if c == clip && instrument == &part.name)))
-    };
-    if project
-        .controls
-        .links
-        .iter()
-        .flat_map(|link| &link.targets)
-        .any(|t| control(&t.target))
-        || project.buses.iter().any(|bus| incoming(&bus.mix))
-        || project.definitions().any(|c| match &c.content {
-            ClipContent::Automation(lane) => control(&lane.target),
-            ClipContent::Sample(sample) => incoming(&sample.mix),
-            ClipContent::Instrument(score) => {
-                score
-                    .instruments
-                    .iter()
-                    .filter_map(|i| i.main_mix.as_ref())
-                    .any(incoming)
-                    || score.outputs.iter().any(|o| incoming(&o.mix))
-            }
-        })
-    {
-        return Err(bound());
+fn resolve_source(request: &Request) -> Result<Source, Issue> {
+    match (&request.source, request.preset_id) {
+        (Some(source), None) => Ok(source.clone()),
+        (None, Some(preset_id)) => Ok(Source::Reuse { preset_id }),
+        _ => Err(clip_scoped::target()),
     }
-    Ok(())
-}
-
-fn replacement(
-    project: &Project,
-    clip: &oc_dsl::authored::ClipDefinition,
-    request: &Request,
-) -> Result<(usize, String), Issue> {
-    let target = clip_scoped::target;
-    let ClipContent::Instrument(score) = &clip.content else {
-        return Err(target());
-    };
-    let index = score
-        .instruments
-        .iter()
-        .position(|i| i.id == request.instrument_id)
-        .ok_or_else(target)?;
-    let part = &score.instruments[index];
-    let old = project
-        .presets
-        .iter()
-        .find(|p| p.id == request.from_preset_id && p.name == part.preset)
-        .ok_or_else(target)?;
-    let new = project
-        .presets
-        .iter()
-        .find(|p| p.id == request.preset_id)
-        .ok_or_else(target)?;
-    if old.id == new.id || part.preset == new.name {
-        return Err(target());
-    }
-    // The project alone cannot prove auxiliary port compatibility across
-    // two device instances. Never silently remap a port to the main output.
-    if !compatible(&old.source, &new.source)
-        || score
-            .outputs
-            .iter()
-            .any(|o| o.instrument == part.id && !o.selector.is_main_port())
-        || old
-            .effects
-            .iter()
-            .chain(&new.effects)
-            .any(|group| !group.selector.is_main_port())
-    {
-        return Err(incompatible());
-    }
-    check_bindings(project, &clip.name, part, &new.name)?;
-    Ok((index, new.name.clone()))
 }
 
 pub(super) async fn apply(state: &AppState, request: Request) -> Result<EditReply, Issue> {
     let target = clip_scoped::target;
-    clip_scoped::edit_staged(
+    let chosen_source = resolve_source(&request)?;
+    let (font, dest_project_path) = {
+        let inner = state.lock_inner();
+        (inner.audio.soundfont_path.clone(), inner.file_path.clone())
+    };
+    let stamp = chosen_source.inventory_stamp();
+    let staged_files = std::sync::Arc::new(std::sync::Mutex::new(StagedFiles::empty()));
+    let staged_for_edit = std::sync::Arc::clone(&staged_files);
+
+    let reply = clip_scoped::edit_staged(
         state,
         request.base,
         "Change instrument preset",
-        move |project, session, source, _| {
+        move |project, session, source_text, _| {
             let selection = clip_scoped::Target::request(
                 request.placement_id,
                 Some(request.clip_id),
                 request.scope,
             )?;
-            // Check the original recipe and bindings before isolation can
-            // reject or change how the copied declaration is addressed.
-            let (prepared, (index, name)) =
+            let (prepared, planned) =
                 clip_scoped::prepare_with(project, session, selection, |project, clip| {
-                    replacement(project, clip, &request)
+                    let ClipContent::Instrument(score) = &clip.content else {
+                        return Err(target());
+                    };
+                    let index = score
+                        .instruments
+                        .iter()
+                        .position(|i| i.id == request.instrument_id)
+                        .ok_or_else(target)?;
+                    let part = &score.instruments[index];
+                    let old = project
+                        .presets
+                        .iter()
+                        .find(|p| p.id == request.from_preset_id && p.name == part.preset)
+                        .ok_or_else(target)?;
+
+                    let check_impact = |impact: &plan::ReplacementImpact| -> Result<(), Issue> {
+                        match impact.status {
+                            ReplacementStatus::Current => Err(target()),
+                            ReplacementStatus::Bound => Err(bound()),
+                            ReplacementStatus::Incompatible => Err(incompatible()),
+                            ReplacementStatus::NeedsMapping => {
+                                validate_pad_map(impact, &request.pad_map)
+                            }
+                            ReplacementStatus::Compatible => Ok(()),
+                        }
+                    };
+
+                    match &chosen_source {
+                        Source::Reuse { preset_id } => {
+                            let new = project
+                                .presets
+                                .iter()
+                                .find(|p| p.id == *preset_id)
+                                .ok_or_else(target)?;
+                            let impact = inspect_replacement(
+                                project,
+                                clip,
+                                part,
+                                old,
+                                Some(new.id),
+                                Some(&new.name),
+                                &new.source,
+                                &new.effects,
+                            );
+                            check_impact(&impact)?;
+                            Ok(PlannedTarget::Existing {
+                                index,
+                                name: new.name.clone(),
+                                pad_map: request.pad_map.clone(),
+                            })
+                        }
+                        other => {
+                            let mut preview_ids =
+                                Ids::for_project(project, clip.id, session.map(|s| &**s))?;
+                            let (preset, files) = build_new_preset(
+                                project,
+                                &mut preview_ids,
+                                other.clone(),
+                                font.as_deref(),
+                                dest_project_path.as_deref(),
+                            )?;
+                            let impact = inspect_replacement(
+                                project,
+                                clip,
+                                part,
+                                old,
+                                None,
+                                Some(&preset.name),
+                                &preset.source,
+                                &preset.effects,
+                            );
+                            check_impact(&impact)?;
+                            staged_for_edit
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .extend(files);
+                            Ok(PlannedTarget::Create {
+                                index,
+                                preset,
+                                pad_map: request.pad_map.clone(),
+                            })
+                        }
+                    }
                 })?;
-            clip_scoped::stage_prepared(prepared, session, source, |project, selected, ids| {
-                // Isolation assigns new IDs and retains declaration order.
+
+            clip_scoped::stage_prepared(prepared, session, source_text, |project, selected, ids| {
+                let (index, name, pad_map) = match planned {
+                    PlannedTarget::Existing {
+                        index,
+                        name,
+                        pad_map,
+                    } => (index, name, pad_map),
+                    PlannedTarget::Create {
+                        index,
+                        mut preset,
+                        pad_map,
+                    } => {
+                        preset.id = PresetId(ids.next()?);
+                        for group in &mut preset.effects {
+                            for fx in &mut group.chain {
+                                fx.id = oc_dsl::authored::EffectId(ids.next()?);
+                            }
+                        }
+                        let name = preset.name.clone();
+                        project.presets.push(oc_dsl::authored::Shared::new(preset));
+                        (index, name, pad_map)
+                    }
+                };
                 let ClipContent::Instrument(score) =
                     &mut ids.selected_definition_mut(project, selected)?.content
                 else {
                     return Err(target());
                 };
-                score.instruments.get_mut(index).ok_or_else(target)?.preset = name;
+                let part = score.instruments.get_mut(index).ok_or_else(target)?;
+                part.preset = name;
+                apply_pad_map(part, &pad_map);
                 Ok(())
             })
         },
-        |_| Ok(()),
+        move |_| {
+            stamp
+                .map(|stamp| {
+                    oc_host::pin_plugin_inventory_generation(stamp).ok_or_else(stale_inventory)
+                })
+                .transpose()
+        },
     )
-    .await
+    .await?;
+    staged_files
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear_keep();
+    Ok(reply)
 }
