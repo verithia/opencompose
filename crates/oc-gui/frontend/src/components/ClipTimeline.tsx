@@ -1042,9 +1042,6 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
           e.currentTarget.focus({ preventScroll: true });
           void addTrack({ kind: "end" }, e.currentTarget);
         }}>{t("timeline.addTrack")}</button>
-        <button type="button" aria-pressed={tempoLaneOpen()} onClick={() => setTempoLaneOpen(v => !v)}>
-          {t("tempoLane.tempo")}
-        </button>
         <button type="button" aria-label={t("command.view.followPlayhead")} aria-pressed={follow()}
           title={t("command.view.followPlayhead")} onClick={() => setFollow(v => !v)}>
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"
@@ -1059,11 +1056,15 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
         <button class="zoom-step" aria-label={t("timeline.zoomIn")} onClick={() => zoom(1.5)}>+</button>
         <button class="zoom-step" aria-label={t("command.view.zoomToFit")} onClick={fit}>↔</button>
       </div>
-      <div class="timeline-zoom-bar"><label class="timeline-grid-label">{t("menu.grid.grid")}
-        <select class="timeline-grid-select" value={gridDivision()} onChange={e => setGridDivision(Number(e.currentTarget.value))}>
-          <For each={GRID_OPTIONS}>{option => <option value={option.value}>{gridOptionLabel(option)}</option>}</For>
-        </select>
-      </label></div>
+      <div class="timeline-zoom-bar">
+        <button type="button" class="clip-tempo-toggle" aria-pressed={tempoLaneOpen()}
+          onClick={() => setTempoLaneOpen(v => !v)}>{t("tempoLane.tempo")}</button>
+        <label class="timeline-grid-label">{t("menu.grid.grid")}
+          <select class="timeline-grid-select" value={gridDivision()} onChange={e => setGridDivision(Number(e.currentTarget.value))}>
+            <For each={GRID_OPTIONS}>{option => <option value={option.value}>{gridOptionLabel(option)}</option>}</For>
+          </select>
+        </label>
+      </div>
     </div>
     <Show when={rename()} keyed>{target => <InlineTimelineName target={target}
       close={() => { if (rename() === target) setRename(undefined); }} />}</Show>
