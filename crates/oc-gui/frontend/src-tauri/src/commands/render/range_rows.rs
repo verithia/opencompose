@@ -4,11 +4,12 @@ use super::{RangeFilter, RangeRequest};
 use oc_dsl::{
     ast::Project as Score,
     authored::{
-        Project,
+        ClipContent, InstrumentId, OutputConfigurationId, PlacedContent, PlacementId, Project,
         lowering::{
             ScorePurpose,
             contributions::{ContributionMap, Performance},
         },
+        preview::RootTarget,
         validation::Capabilities,
     },
 };
@@ -24,25 +25,26 @@ pub(super) struct RangeRows {
     names: BTreeMap<usize, String>,
 }
 
-fn filter_authored_target(
+/// Collect placements matching a targeted clip/placement/instrument/output
+/// selector within the allowed tracks, along with their owning track indices.
+fn matching_target_placements(
     project: &Project,
+    allowed_tracks: &[usize],
     clip_id: Option<u64>,
     placement_id: Option<u64>,
     instrument_id: Option<u64>,
     output_id: Option<u64>,
-) -> Result<Project, String> {
-    use oc_dsl::authored::{ClipContent, PlacedContent};
-    let mut filtered = project.clone();
-    let mut matched = false;
-    for track in &mut filtered.tracks {
-        let row = track.make_mut();
-        for placement in &mut row.placements {
+) -> Result<(Vec<PlacementId>, Vec<usize>), String> {
+    let mut placements = Vec::new();
+    let mut track_indices = Vec::new();
+    for &track_index in allowed_tracks {
+        let row = &project.tracks[track_index];
+        let mut row_matched = false;
+        for placement in &row.placements {
             let p_clip_id = match &placement.content {
                 PlacedContent::Inline(c) => Some(c.id.0),
                 PlacedContent::Shared(r) => r.id.map(|id| id.0),
             };
-            let matches_placement = placement_id.is_none_or(|id| placement.id.0 == id);
-            let matches_clip = clip_id.is_none_or(|id| p_clip_id == Some(id));
             let clip_def = match &placement.content {
                 PlacedContent::Inline(c) => Some(c.as_ref()),
                 PlacedContent::Shared(r) => {
@@ -50,6 +52,11 @@ fn filter_authored_target(
                         .map(|c| c.as_ref())
                 }
             };
+            if clip_def.is_some_and(|c| matches!(c.content, ClipContent::Automation(_))) {
+                continue;
+            }
+            let matches_placement = placement_id.is_none_or(|id| placement.id.0 == id);
+            let matches_clip = clip_id.is_none_or(|id| p_clip_id == Some(id));
             let matches_inst = instrument_id.is_none_or(|id| {
                 clip_def.is_some_and(|c| match &c.content {
                     ClipContent::Instrument(body) => {
@@ -64,72 +71,19 @@ fn filter_authored_target(
                     _ => false,
                 })
             });
-            let is_automation =
-                clip_def.is_some_and(|c| matches!(c.content, ClipContent::Automation(_)));
-            if is_automation {
-                // Keep active automation lanes alive so the targeted voice
-                // hears its authored automation curves.
-                continue;
-            }
             if matches_placement && matches_clip && matches_inst && matches_output {
-                matched = true;
-            } else {
-                placement.muted = true;
+                placements.push(placement.id);
+                row_matched = true;
             }
         }
+        if row_matched {
+            track_indices.push(track_index);
+        }
     }
-    if !matched {
+    if placements.is_empty() {
         return Err("No matching clip, placement, instrument, or output found to isolate".into());
     }
-    if let Some(target_inst) = instrument_id {
-        for clip in &mut filtered.clips {
-            if let ClipContent::Instrument(body) = &mut clip.make_mut().content
-                && body.instruments.iter().any(|i| i.id.0 == target_inst)
-            {
-                body.instruments.retain(|i| i.id.0 == target_inst);
-                body.outputs.retain(|o| o.instrument.0 == target_inst);
-            }
-        }
-        for track in &mut filtered.tracks {
-            for placement in &mut track.make_mut().placements {
-                if let PlacedContent::Inline(clip) = &mut placement.content
-                    && let ClipContent::Instrument(body) = &mut clip.make_mut().content
-                    && body.instruments.iter().any(|i| i.id.0 == target_inst)
-                {
-                    body.instruments.retain(|i| i.id.0 == target_inst);
-                    body.outputs.retain(|o| o.instrument.0 == target_inst);
-                }
-            }
-        }
-    }
-    if let Some(target_out) = output_id {
-        let narrow_outputs = |clip: &mut oc_dsl::authored::ClipDefinition| {
-            if let ClipContent::Instrument(body) = &mut clip.content
-                && let Some(owner_inst) = body
-                    .outputs
-                    .iter()
-                    .find(|o| o.id.0 == target_out)
-                    .map(|o| o.instrument)
-            {
-                body.instruments.retain(|i| i.id == owner_inst);
-                body.outputs.retain(|o| o.id.0 == target_out);
-                for inst in &mut body.instruments {
-                    inst.main_mix = None;
-                }
-            }
-        };
-        for clip in &mut filtered.clips {
-            narrow_outputs(clip.make_mut());
-        }
-        for track in &mut filtered.tracks {
-            for placement in &mut track.make_mut().placements {
-                if let PlacedContent::Inline(clip) = &mut placement.content {
-                    narrow_outputs(clip.make_mut());
-                }
-            }
-        }
-    }
-    Ok(filtered)
+    Ok((placements, track_indices))
 }
 
 impl RangeRows {
@@ -170,41 +124,71 @@ impl RangeRows {
         if let Some(index) = indices.last().filter(|&&i| i >= project.tracks.len()) {
             return Err(format!("track {index} out of range"));
         }
-        let targeted = filter.is_some_and(RangeFilter::is_targeted);
-        let scoped_project;
-        let active_project = if let Some(filter) = filter.filter(|f| f.is_targeted()) {
-            scoped_project = filter_authored_target(
+        let target_filter = filter.filter(|f| f.is_targeted());
+        let targeted_selection = if let Some(filter) = target_filter {
+            let (placements, owning_tracks) = matching_target_placements(
                 project,
+                &indices,
                 filter.clip_id,
                 filter.placement_id,
                 filter.instrument_id,
                 filter.output_id,
             )?;
-            &scoped_project
+            indices = owning_tracks;
+            Some((
+                placements,
+                RootTarget {
+                    instrument: filter.instrument_id.map(InstrumentId),
+                    output: filter.output_id.map(OutputConfigurationId),
+                },
+            ))
         } else {
-            project
+            None
         };
         let mut rows = Self {
-            projected: indices.len() != active_project.tracks.len(),
-            cacheable: !targeted && !dry,
+            projected: targeted_selection.is_some() || indices.len() != project.tracks.len(),
+            cacheable: targeted_selection.is_none() && !dry,
             indices,
             owners: Vec::new(),
             names: BTreeMap::new(),
         };
-        let mut score = if rows.projected {
-            let ids: Vec<_> = rows
-                .indices
-                .iter()
-                .map(|&i| active_project.tracks[i].id)
-                .collect();
-            let selection =
-                oc_engine::authored_routes::row_preview(active_project, &ids, sample_rate, root)?;
+        let mut score = if let Some((placements, target)) = targeted_selection {
+            let selection = oc_engine::authored_routes::selection_preview(
+                project,
+                &[],
+                &placements,
+                target,
+                sample_rate,
+                root,
+            )?;
             let score = if request.stems {
                 let (_, export) = selection
                     .lower_with_contributions()
                     .map_err(|e| e.to_string())?;
                 if let Some(export) = export {
-                    rows.index_sources(active_project, &export.contributions)?;
+                    rows.index_sources(project, &export.contributions)?;
+                    Some(export.score)
+                } else {
+                    None
+                }
+            } else {
+                selection.lower().map_err(|e| e.to_string())?.1
+            };
+            // A muted or disconnected selection owns the project clock with no audio sources.
+            score.unwrap_or_else(|| Score {
+                properties: project.properties(),
+                ..crate::state::default_project()
+            })
+        } else if rows.projected {
+            let ids: Vec<_> = rows.indices.iter().map(|&i| project.tracks[i].id).collect();
+            let selection =
+                oc_engine::authored_routes::row_preview(project, &ids, sample_rate, root)?;
+            let score = if request.stems {
+                let (_, export) = selection
+                    .lower_with_contributions()
+                    .map_err(|e| e.to_string())?;
+                if let Some(export) = export {
+                    rows.index_sources(project, &export.contributions)?;
                     Some(export.score)
                 } else {
                     None
@@ -214,17 +198,17 @@ impl RangeRows {
             };
             // A muted selection owns the project clock but no audio sources.
             score.unwrap_or_else(|| Score {
-                properties: active_project.properties(),
+                properties: project.properties(),
                 ..crate::state::default_project()
             })
         } else if request.stems {
-            let export = active_project
+            let export = project
                 .lower_with_contributions_and_capabilities(full_facts()?.as_ref())
                 .map_err(|error| error.to_string())?;
-            rows.index_sources(active_project, &export.contributions)?;
+            rows.index_sources(project, &export.contributions)?;
             export.score
         } else {
-            active_project
+            project
                 .lower_with_capabilities(ScorePurpose::Playback, full_facts()?.as_ref())
                 .map_err(|error| error.to_string())?
         };
@@ -314,5 +298,218 @@ impl RangeRows {
             .map(|(index, samples)| (index, self.names[&index].clone(), samples))
             .collect();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oc_engine::render_cache::{RangeRenderRequest, RenderCache};
+    use std::collections::HashMap;
+
+    fn render_selector(
+        project: &Project,
+        tracks: Option<Vec<usize>>,
+        filter: Option<RangeFilter>,
+    ) -> Vec<f32> {
+        let rate = 8_000;
+        let request = RangeRequest {
+            start_s: Some(0.0),
+            end_s: Some(2.0),
+            start_bar: None,
+            end_bar: None,
+            tracks,
+            stems: false,
+            pre_roll: None,
+            float_wav: true,
+        };
+        let (score, _rows) =
+            RangeRows::lower(project, &request, filter.as_ref(), rate, None, || {
+                Ok(Arc::new(Capabilities::default()))
+            })
+            .expect("range rows lowering should succeed");
+        let mut cache = RenderCache::new();
+        cache
+            .render_range(
+                &score,
+                Path::new("unused.sf2"),
+                rate,
+                &mut HashMap::new(),
+                RangeRenderRequest {
+                    start_sample: 0,
+                    end_sample: rate as u64 * 2,
+                    tracks: None,
+                    stems: false,
+                },
+            )
+            .expect("render_range should succeed")
+            .audio
+    }
+
+    fn rms_db(audio: &[f32], rate: usize, start_s: f64, end_s: f64) -> f64 {
+        let lo = (start_s * rate as f64) as usize * 2;
+        let hi = ((end_s * rate as f64) as usize * 2).min(audio.len());
+        let slice = &audio[lo..hi];
+        let mean_sq = slice
+            .iter()
+            .map(|&s| f64::from(s) * f64::from(s))
+            .sum::<f64>()
+            / slice.len().max(1) as f64;
+        10.0 * mean_sq.max(1e-20).log10()
+    }
+
+    #[test]
+    fn isolating_by_any_authored_selector_preserves_sidechain_and_excludes_key_audible_send() {
+        let base_source = r#"@project
+  tempo: 120
+@preset p | source: builtin, plugin: "builtin.open_synth"
+  params: {osc.a.waveform: 0, osc.a.unison: 1, osc.a.detune: 0, osc.a.level: 1, osc.b.level: 0, osc.c.level: 0, amp.attack: 0.005s, amp.sustain: 1, amp.release: 0.005s, filter.cutoff: 6000Hz, output.loudness_trim_db: 0}
+@bus sum
+  effects:
+    - duck | compression: threshold=-40dB, ratio=10:1, attack=0.1ms, release=100ms, knee=0dB, makeup=0dB, mix=100%
+@track selected
+  @clip lead [0 - 4]
+    - x | preset: p, routes: [sum]
+      A4 w
+@track control
+  @clip key [0 - 4]
+    - kick | preset: p, routes: [bus(sum).fx(duck).sidechain1: 100%]
+      D3 q
+      rest h
+      D3 q
+"#;
+        let project = oc_dsl::authored::parse(base_source).expect("parse sidechain case");
+        let placement_id = project.tracks[0].placements[0].id.0;
+        let PlacedContent::Inline(lead_clip) = &project.tracks[0].placements[0].content else {
+            panic!("expected inline lead clip");
+        };
+        let clip_id = lead_clip.id.0;
+        let ClipContent::Instrument(body) = &lead_clip.content else {
+            panic!("expected instrument clip");
+        };
+        let instrument_id = body.instruments[0].id.0;
+
+        let full = render_selector(&project, None, None);
+        // Verify the detector actually ducks the lead on beats 1 and 4 and releases in between.
+        let key_on_1 = rms_db(&full, 8_000, 0.15, 0.39);
+        let key_off = rms_db(&full, 8_000, 1.15, 1.39);
+        let key_on_2 = rms_db(&full, 8_000, 1.65, 1.89);
+        assert!(
+            key_off - key_on_1 > 10.0 && key_off - key_on_2 > 10.0,
+            "expected >10 dB ducking: on1={key_on_1:.2}, off={key_off:.2}, on2={key_on_2:.2}"
+        );
+
+        type SelectorCase<'a> = (&'a str, Option<Vec<usize>>, Option<RangeFilter>);
+        let selectors: [SelectorCase<'_>; 4] = [
+            ("tracks [0]", Some(vec![0]), None),
+            (
+                "clip_id",
+                None,
+                Some(RangeFilter {
+                    clip_id: Some(clip_id),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "placement_id",
+                None,
+                Some(RangeFilter {
+                    placement_id: Some(placement_id),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "instrument_id",
+                None,
+                Some(RangeFilter {
+                    instrument_id: Some(instrument_id),
+                    ..Default::default()
+                }),
+            ),
+        ];
+        for (label, tracks, filter) in selectors {
+            let rendered = render_selector(&project, tracks, filter);
+            assert_eq!(
+                rendered, full,
+                "wet isolated render for {label} must match full mix sample-for-sample"
+            );
+        }
+
+        // Dry mode strips bus effects, leaving the lead uncompressed throughout.
+        let dry = render_selector(
+            &project,
+            None,
+            Some(RangeFilter {
+                instrument_id: Some(instrument_id),
+                dry: true,
+                ..Default::default()
+            }),
+        );
+        let dry_on_1 = rms_db(&dry, 8_000, 0.15, 0.39);
+        assert!(
+            dry_on_1 - key_on_1 > 10.0,
+            "dry render should remove ducking: dry={dry_on_1:.2}, wet={key_on_1:.2}"
+        );
+
+        // Now add an audible send on the key alongside the sidechain send.
+        // The full mix changes (key is audible), while every isolated selector
+        // of `lead` must keep the key's audible send out and still match the
+        // detector-only full mix sample-for-sample.
+        let audible_key_source = base_source.replace(
+            "routes: [bus(sum).fx(duck).sidechain1: 100%]",
+            "routes: [master, bus(sum).fx(duck).sidechain1: 100%]",
+        );
+        let audible_project =
+            oc_dsl::authored::parse(&audible_key_source).expect("parse audible key case");
+        let a_placement_id = audible_project.tracks[0].placements[0].id.0;
+        let PlacedContent::Inline(a_clip) = &audible_project.tracks[0].placements[0].content else {
+            panic!("expected inline lead clip");
+        };
+        let a_clip_id = a_clip.id.0;
+        let ClipContent::Instrument(a_body) = &a_clip.content else {
+            panic!("expected instrument clip");
+        };
+        let a_instrument_id = a_body.instruments[0].id.0;
+
+        let full_with_audible_key = render_selector(&audible_project, None, None);
+        assert_ne!(
+            full_with_audible_key, full,
+            "adding master route on key should make key audible in full mix"
+        );
+
+        let audible_selectors: [SelectorCase<'_>; 4] = [
+            ("tracks [0]", Some(vec![0]), None),
+            (
+                "clip_id",
+                None,
+                Some(RangeFilter {
+                    clip_id: Some(a_clip_id),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "placement_id",
+                None,
+                Some(RangeFilter {
+                    placement_id: Some(a_placement_id),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "instrument_id",
+                None,
+                Some(RangeFilter {
+                    instrument_id: Some(a_instrument_id),
+                    ..Default::default()
+                }),
+            ),
+        ];
+        for (label, tracks, filter) in audible_selectors {
+            let rendered = render_selector(&audible_project, tracks, filter);
+            assert_eq!(
+                rendered, full,
+                "isolated {label} must keep sidechain ducking and exclude key's audible send"
+            );
+        }
     }
 }

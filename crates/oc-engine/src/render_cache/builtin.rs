@@ -133,6 +133,9 @@ pub(super) fn render_builtin_tracks_parallel(
     } else {
         Default::default()
     };
+    // Share decoded drum-kit WAV layers across placements in this pass so
+    // repeated kits decode each sample once rather than per placement.
+    let kit_pool = Mutex::new(oc_synth::sampler::SamplePool::default());
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
@@ -193,6 +196,7 @@ pub(super) fn render_builtin_tracks_parallel(
                                 Some(clock),
                                 cancel,
                                 job.full_program.as_ref(),
+                                Some(&kit_pool),
                             ).map(|mut result| { result.index = job.index; result })
                         }
                     })().map_err(|error| format!("Built-in plugin '{}' for preset '{}' on render lane {}: {error}", job.plugin_id, job.preset_name, job.index));
@@ -274,6 +278,7 @@ pub(super) fn render_builtin_project_with_latency(
         clock,
         cancel,
         None,
+        None,
     )
     .map(|result| (result.audio, result.latency))
 }
@@ -291,6 +296,7 @@ fn render_builtin_project_with_symmetry(
     clock: Option<&oc_dsl::timing::ProjectClock>,
     cancel: Option<&crate::render_cancel::CancelToken>,
     full_program: Option<&super::window::mono_proof::SourceProgram>,
+    kit_pool: Option<&Mutex<oc_synth::sampler::SamplePool>>,
 ) -> Result<BuiltinTrackOutput, String> {
     let output = |audio, latency, symmetry| BuiltinTrackOutput {
         index: 0,
@@ -327,20 +333,25 @@ fn render_builtin_project_with_symmetry(
         return Ok(output(buffer, 0, Unknown));
     }
     if plugin_id == oc_synth::drumkit::PLUGIN_ID {
-        let render = |context: &oc_audio::ChannelSymmetryContext<'_>| {
-            oc_synth::drumkit::try_render_track_with_symmetry(
-                params.map(Vec::as_slice).unwrap_or(&[]),
-                events,
-                total_samples,
-                sample_rate,
-                resource_root,
-                context,
-            )
+        let slice = params.map(Vec::as_slice).unwrap_or(&[]);
+        let mut kit = match kit_pool {
+            Some(pool) => {
+                let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+                oc_synth::drumkit::DrumKit::from_params_in(
+                    slice,
+                    resource_root,
+                    sample_rate,
+                    &mut guard,
+                )?
+            }
+            None => oc_synth::drumkit::DrumKit::from_params(slice, resource_root, sample_rate)?,
         };
-        let (buffer, warnings, symmetry) = match full_program {
-            Some(program) => program.with_context(render),
-            None => render(&oc_audio::ChannelSymmetryContext::default()),
-        }?;
+        let symmetry = match full_program {
+            Some(program) => program.with_context(|context| kit.channel_symmetry(context)),
+            None => kit.channel_symmetry(&oc_audio::ChannelSymmetryContext::default()),
+        };
+        let warnings = kit.warnings().to_vec();
+        let buffer = kit.render_events_track(events, total_samples, sample_rate)?;
         for warning in warnings {
             crate::render_warnings::push(warning);
         }

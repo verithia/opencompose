@@ -329,7 +329,7 @@ struct RangeRenderPass<'a> {
 #[derive(Clone, Copy)]
 enum ScratchPurpose<'a> {
     Audio,
-    Prefix { end: u64 },
+    Prefix { start: u64, end: u64 },
     Sampler { end: u64 },
     DirectClips { start: u64 },
     TrackWidths { reference: &'a RenderCache },
@@ -404,6 +404,11 @@ pub struct RenderCache {
     full_mix_widths: Vec<SourceWidth>,
     /// Exact zero spans observed when the offline mixer released track PCM.
     spilled_silence: Vec<bool>,
+    /// Requested output window to retain when a scratch pass spills to blocks.
+    spill_retain_window: Option<std::ops::Range<usize>>,
+    /// Output frame origin of `master` when a spilled pass retained only the
+    /// requested window instead of `0..output_total`.
+    spilled_window_start: Option<u64>,
     direct_widths: Vec<Option<direct_audio::Evidence>>,
     track_channel_symmetry: Vec<oc_audio::ChannelSymmetry>,
     width_reference: Option<WidthReference>,
@@ -504,6 +509,8 @@ impl RenderCache {
             post_fx_clock: 0,
             full_mix_widths: Vec::new(),
             spilled_silence: Vec::new(),
+            spill_retain_window: None,
+            spilled_window_start: None,
             direct_widths: Vec::new(),
             track_channel_symmetry: Vec::new(),
             width_reference: None,

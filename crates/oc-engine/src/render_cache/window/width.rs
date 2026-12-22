@@ -31,7 +31,10 @@ impl RenderCache {
                 .track_buffers
                 .get(index)
                 .and_then(Option::as_deref)
-                .is_none_or(is_silent)
+                .map_or_else(
+                    || prefix.spilled_silence.get(index) != Some(&false),
+                    is_silent,
+                )
         }) {
             return Ok(false);
         }

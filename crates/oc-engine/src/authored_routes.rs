@@ -3,9 +3,9 @@ use crate::block_source::BlockSource;
 use oc_dsl::{
     ast::{PresetDef, Project as Score},
     authored::{
-        PresetId, Project, TrackId,
+        PlacementId, PresetId, Project, TrackId,
         lowering::{ResolvedPreview, ScorePurpose},
-        preview::PreviewError,
+        preview::{PreviewError, RootTarget},
         routing::{NativeOutputPort, NativePortRef, PortSupport},
         validation::{Capabilities, Severity},
     },
@@ -35,7 +35,35 @@ pub fn row_preview<'a>(
     sample_rate: u32,
     root: Option<&Path>,
 ) -> Result<ResolvedPreview<'a>, String> {
-    let facts = match ResolvedPreview::resolve(project, tracks, &[]) {
+    selection_preview(
+        project,
+        tracks,
+        &[],
+        RootTarget::default(),
+        sample_rate,
+        root,
+    )
+}
+
+/// Resolve an authored preview selection over tracks, placements, and optional
+/// instrument/output narrowing through the single dependency graph owner so
+/// upstream sidechain detectors stay active without leaking audible sends.
+pub fn selection_preview<'a>(
+    project: &'a Project,
+    tracks: &[TrackId],
+    placements: &[PlacementId],
+    target: RootTarget,
+    sample_rate: u32,
+    root: Option<&Path>,
+) -> Result<ResolvedPreview<'a>, String> {
+    let empty_caps = Capabilities::default();
+    let facts = match ResolvedPreview::resolve_targets_with(
+        project,
+        tracks,
+        placements,
+        target,
+        &empty_caps,
+    ) {
         Ok(Some(selection)) => {
             let probes = selection
                 .native_output_probes()
@@ -57,7 +85,7 @@ pub fn row_preview<'a>(
         Err(error) => return Err(error.to_string()),
         Ok(None) => return Err("empty row selection".into()),
     };
-    ResolvedPreview::resolve_with(project, tracks, &[], &facts)
+    ResolvedPreview::resolve_targets_with(project, tracks, placements, target, &facts)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "empty row selection".into())
 }

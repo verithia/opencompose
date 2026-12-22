@@ -79,10 +79,11 @@ fn admit_blocks(
     graph: &AudioGraph,
     tracks: usize,
     capture: Option<&crate::graph::StemCapture>,
+    retained_master_frames: usize,
     memory: &mut PcmBudget,
 ) -> Result<usize, String> {
     let block = layout.render_total.clamp(1, BLOCK_FRAMES);
-    memory.stereo(layout.render_total, 1)?;
+    memory.stereo(retained_master_frames, 1)?;
     memory.stereo(block, tracks + 1)?;
     graph.admit_offline_pcm(memory, block, capture)?;
     Ok(block)
@@ -167,17 +168,49 @@ fn apply_track_gain(
 }
 
 impl TrackPcm {
+    fn empty() -> Self {
+        Self {
+            spans: Vec::new(),
+            timeline: 0..0,
+            width: SourceWidth::Mono,
+        }
+    }
+
+    fn from_parts(spans: Vec<StoredSpan>, width: SourceWidth) -> Self {
+        let timeline = spans
+            .first()
+            .zip(spans.last())
+            .map_or(0..0, |(first, last)| {
+                first.timeline.start..last.timeline.end
+            });
+        Self {
+            spans,
+            timeline,
+            width,
+        }
+    }
+
     fn append(
         spool: &mut PcmBuilder<'_>,
         file_frame: &mut usize,
         samples: &[f32],
         cancel: Option<&render_cancel::CancelToken>,
     ) -> Result<Self, String> {
+        Self::append_at(spool, file_frame, 0, samples, cancel)
+    }
+
+    fn append_at(
+        spool: &mut PcmBuilder<'_>,
+        file_frame: &mut usize,
+        timeline_offset: usize,
+        samples: &[f32],
+        cancel: Option<&render_cancel::CancelToken>,
+    ) -> Result<Self, String> {
         let stereo = samples.as_chunks::<2>().0;
         let mut spans = Vec::new();
         let mut width = SourceWidth::Mono;
-        let mut store = |timeline: Range<usize>| -> Result<(), String> {
-            for block in stereo[timeline.clone()].chunks(SPOOL_WRITE_FRAMES) {
+        let mut store = |local: Range<usize>| -> Result<(), String> {
+            for block in stereo[local.clone()].chunks(SPOOL_WRITE_FRAMES) {
                 if render_cancel::stopped(cancel) {
                     return Err(render_cancel::cancelled());
                 }
@@ -187,10 +220,10 @@ impl TrackPcm {
                     width = SourceWidth::of_buffer(pcm);
                 }
             }
-            let len = timeline.len();
+            let len = local.len();
             spans.push(StoredSpan {
                 file_frame: *file_frame,
-                timeline,
+                timeline: (local.start + timeline_offset)..(local.end + timeline_offset),
             });
             *file_frame += len;
             Ok(())
@@ -268,6 +301,43 @@ impl TrackPcm {
     }
 }
 
+/// A pure audio-clip track with no instrument, phrases, effects, or track gain
+/// automation can be spooled over its exact overlapping clip span instead of
+/// allocating a full-timeline zero-filled track buffer.
+pub(super) fn is_direct_audio_clip_track(track: &oc_dsl::ast::Track) -> bool {
+    track.preset.is_none()
+        && track.phrases.is_empty()
+        && track.patterns.is_empty()
+        && track.inline_patterns.is_empty()
+        && track.performance.is_none()
+        && track.gain_automation.is_empty()
+        && track.effects.is_empty()
+        && track.input_routes.is_empty()
+        && !track.clips.is_empty()
+        && track.clips.iter().all(|c| c.as_audio().is_some())
+}
+
+/// A built-in drum-kit track without clips, patterns, performance commands, or
+/// preset/track effects can stream active hit spans straight into the disk
+/// spool while sharing one decoded `SamplePool` across every placement.
+pub(super) fn is_direct_drumkit_track(project: &Project, track: &oc_dsl::ast::Track) -> bool {
+    track.clips.is_empty()
+        && track.patterns.is_empty()
+        && track.inline_patterns.is_empty()
+        && track.performance.is_none()
+        && track.gain_automation.is_empty()
+        && track.effects.is_empty()
+        && track.input_routes.is_empty()
+        && track.preset.as_deref().is_some_and(|name| {
+            project.presets.iter().any(|preset| {
+                preset.name == name
+                    && preset.source.as_deref() == Some("builtin")
+                    && preset.plugin.as_deref() == Some(oc_synth::drumkit::PLUGIN_ID)
+                    && preset.effects.is_empty()
+            })
+        })
+}
+
 impl RenderCache {
     /// Unlike a sparse window, a full pass owns the complete mixer timeline.
     /// Its buses can retain state and exchange sidechains across every block.
@@ -295,7 +365,10 @@ impl RenderCache {
     ) -> Result<Vec<f32>, String> {
         let frames =
             usize::try_from(plan.frames).map_err(|_| "Render length exceeds platform size")?;
-        PcmBudget::default().stereo(frames, 1)?;
+        let master_frames = self.spill_retain_window.as_ref().map_or(frames, |win| {
+            win.end.min(frames).saturating_sub(win.start.min(frames))
+        });
+        PcmBudget::default().stereo(master_frames, 1)?;
         let mut capture = self.stem_capture.take();
         // Free any previous timeline before preparing another source batch.
         // The spilled result has no resident source cache to reuse.
@@ -318,13 +391,169 @@ impl RenderCache {
         let count = expanded.tracks.len();
         let mut tracks = Vec::with_capacity(count);
         tracks.resize_with(count, || None);
+        self.track_source_latencies.resize(count, 0);
+        self.track_channel_symmetry = vec![oc_audio::ChannelSymmetry::Unknown; count];
         let mut completed = 0;
         let mut file_frame = 0usize;
         // Source batches discover latency as they run. Track gain operates
         // before routing and does not need those latency results.
         let mut graph = self.graph_for(expanded, self.sample_rate, None)?;
         self.report_progress(RenderStage::Rendering, 0, count);
+        // Spool pure audio-clip tracks over their exact overlapping clip span
+        // without allocating whole-timeline zero buffers or splitting batches.
+        for (index, track_def) in expanded.tracks.iter().enumerate() {
+            if !is_direct_audio_clip_track(track_def) {
+                continue;
+            }
+            if render_cancel::stopped(cancel) {
+                return Err(render_cancel::cancelled());
+            }
+            let mut min_start = frames;
+            let mut max_end = 0usize;
+            let mut has_future = false;
+            for clip in track_def.clips.iter().filter_map(|c| c.as_audio()) {
+                if clip.muted {
+                    continue;
+                }
+                let (c_start, c_len) =
+                    crate::audio_clip::range_frames(expanded, clip, self.sample_rate)
+                        .map_err(|error| format!("audio clip '{}': {error}", clip.name))?;
+                let c_end = c_start.saturating_add(c_len);
+                if c_end > frames as u64 {
+                    has_future = true;
+                }
+                if c_start < frames as u64 && c_end > 0 {
+                    min_start = min_start.min(c_start as usize);
+                    max_end = max_end.max(c_end.min(frames as u64) as usize);
+                }
+            }
+            let track = if min_start < max_end {
+                let span_frames = max_end - min_start;
+                PcmBudget::default().stereo(span_frames, 1)?;
+                let mut span_buf = vec![0.0f32; span_frames * 2];
+                for clip in track_def.clips.iter().filter_map(|c| c.as_audio()) {
+                    crate::audio_clip::mix_into_track_window(
+                        &mut span_buf,
+                        min_start as u64,
+                        expanded,
+                        clip,
+                        self.sample_rate,
+                        self.resource_root.as_deref(),
+                    )?;
+                }
+                TrackPcm::append_at(&mut spool, &mut file_frame, min_start, &span_buf, cancel)?
+            } else {
+                TrackPcm::empty()
+            };
+            self.track_source_latencies[index] = 0;
+            if !has_future && track.width == SourceWidth::Mono {
+                self.track_channel_symmetry[index] = oc_audio::ChannelSymmetry::DualMono;
+            }
+            tracks[index] = Some(track);
+            completed += 1;
+        }
+        if completed > 0 {
+            self.report_progress(RenderStage::Rendering, completed, count);
+        }
+        // Stream direct drum-kit tracks through one shared SamplePool in
+        // bounded chunks instead of allocating whole-timeline zero buffers or
+        // re-decoding kit samples per placement.
+        let kit_indices: Vec<usize> = expanded
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(index, track_def)| {
+                tracks[*index].is_none() && is_direct_drumkit_track(expanded, track_def)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if !kit_indices.is_empty() {
+            let settings = InterpretSettings {
+                sample_rate: self.sample_rate,
+                ..Default::default()
+            };
+            let all_events = crate::interpret::try_interpret_render_at(
+                expanded,
+                &settings,
+                self.resource_root.as_deref(),
+            )?;
+            let mut events_by_track: Vec<Vec<&crate::interpret::MidiEvent>> =
+                vec![Vec::new(); count];
+            for event in &all_events {
+                if event.track_index < count {
+                    events_by_track[event.track_index].push(event);
+                }
+            }
+            let full_programs = super::window::mono_proof::source_programs(&all_events, count);
+            let mut kit_pool = oc_synth::sampler::SamplePool::default();
+            for index in kit_indices {
+                if render_cancel::stopped(cancel) {
+                    return Err(render_cancel::cancelled());
+                }
+                let track_def = &expanded.tracks[index];
+                let preset = track_def
+                    .preset
+                    .as_deref()
+                    .and_then(|name| expanded.presets.iter().find(|p| p.name == name));
+                let params =
+                    crate::preset::builtin_track_params_untrimmed(expanded, preset, track_def);
+                let window_events: Vec<&crate::interpret::MidiEvent> = events_by_track[index]
+                    .iter()
+                    .copied()
+                    .filter(|event| event.time_samples < plan.frames)
+                    .collect();
+                let mut spans = Vec::new();
+                let mut width = SourceWidth::Mono;
+                let mut render_with_context = |context: &oc_audio::ChannelSymmetryContext<'_>| {
+                    oc_synth::drumkit::try_render_spans_in(
+                        &params,
+                        &window_events,
+                        frames,
+                        self.sample_rate,
+                        self.resource_root.as_deref(),
+                        context,
+                        &mut kit_pool,
+                        |span_start, pcm| {
+                            if render_cancel::stopped(cancel) {
+                                return Err(render_cancel::cancelled());
+                            }
+                            let piece = TrackPcm::append_at(
+                                &mut spool,
+                                &mut file_frame,
+                                span_start,
+                                pcm,
+                                cancel,
+                            )?;
+                            if width == SourceWidth::Mono {
+                                width = piece.width;
+                            }
+                            spans.extend(piece.spans);
+                            Ok(())
+                        },
+                    )
+                };
+                let (warnings, symmetry) = match full_programs.get(index).and_then(Option::as_ref) {
+                    Some(program) => program.with_context(render_with_context),
+                    None => render_with_context(&oc_audio::ChannelSymmetryContext::default()),
+                }?;
+                for warning in warnings {
+                    crate::render_warnings::push(warning);
+                }
+                self.track_source_latencies[index] = 0;
+                self.track_channel_symmetry[index] = symmetry;
+                tracks[index] = Some(TrackPcm::from_parts(spans, width));
+                completed += 1;
+            }
+            self.report_progress(RenderStage::Rendering, completed, count);
+        }
         for batch in plan.batches {
+            let batch: Vec<usize> = batch
+                .into_iter()
+                .filter(|&index| tracks[index].is_none())
+                .collect();
+            if batch.is_empty() {
+                continue;
+            }
             scratch.render_scoped(
                 requested,
                 soundfont,
@@ -349,6 +578,9 @@ impl RenderCache {
                 tracks[index] = Some(track);
                 completed += 1;
                 self.track_source_latencies[index] = scratch.track_source_latencies[index];
+                if let Some(&symmetry) = scratch.track_channel_symmetry.get(index) {
+                    self.track_channel_symmetry[index] = symmetry;
+                }
             }
             self.report_progress(RenderStage::Rendering, completed, count);
         }
@@ -428,9 +660,26 @@ impl RenderCache {
         let SpilledSources { pcm, tracks } = sources;
         let cancel = self.cancel.clone();
         let cancel = cancel.as_ref();
+        let retained = self.spill_retain_window.as_ref().map(|win| {
+            let start = win.start.min(layout.output_total);
+            let end = win.end.min(layout.output_total).max(start);
+            start..end
+        });
+        let win_render = retained
+            .as_ref()
+            .map(|win| (win.start + layout.master_latency)..(win.end + layout.master_latency));
+        let retained_master_frames = retained
+            .as_ref()
+            .map_or(layout.render_total, |win| win.len());
         let mut memory = self.mix_pcm_budget;
-        let block_frames =
-            admit_blocks(layout, &graph, tracks.len(), capture.as_ref(), &mut memory)?;
+        let block_frames = admit_blocks(
+            layout,
+            &graph,
+            tracks.len(),
+            capture.as_ref(),
+            retained_master_frames,
+            &mut memory,
+        )?;
         let parallelism = workers.workers().min(tracks.len() + graph.bus_chains.len());
         let mut pool = (parallelism > 1
             && capture.is_none()
@@ -451,15 +700,26 @@ impl RenderCache {
         let mut buffers = vec![Vec::new(); tracks.len()];
         let mut master = Vec::new();
         master
-            .try_reserve_exact(layout.render_stereo())
+            .try_reserve_exact(retained_master_frames * 2)
             .map_err(|_| "Cannot allocate render mix")?;
+        let mut block_scratch = if win_render.is_some() {
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(block_frames * 2)
+                .map_err(|_| "Cannot allocate block scratch")?;
+            buf
+        } else {
+            Vec::new()
+        };
+        let loop_end = win_render
+            .as_ref()
+            .map_or(layout.render_total, |range| range.end);
         let aux = HashMap::new();
         let result = (|| -> Result<(), String> {
-            for start in (0..layout.render_total).step_by(block_frames) {
+            for start in (0..loop_end).step_by(block_frames) {
                 if render_cancel::stopped(cancel) {
                     return Err(render_cancel::cancelled());
                 }
-                let end = layout.render_total.min(start + block_frames);
+                let end = loop_end.min(start + block_frames);
                 for ((track, buffer), feed) in tracks.iter().zip(&mut buffers).zip(&feeds) {
                     if end <= feed.start || start >= feed.end {
                         buffer.clear();
@@ -469,26 +729,36 @@ impl RenderCache {
                 }
                 let transport = project_transport(project, start as u64, self.sample_rate);
                 let samples = (end - start) * 2;
+                let mut produced_scratch = false;
                 if schedule && let Some(workers) = pool.as_mut() {
                     // A failed job may have changed DSP state. Only a declined
                     // schedule can safely fall back to the staged graph.
+                    let dest = if win_render.is_some() {
+                        block_scratch.clear();
+                        &mut block_scratch
+                    } else {
+                        &mut master
+                    };
                     schedule = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         graph.append_post_insert_mix(
                             &mut buffers,
                             &transport,
                             samples,
                             workers,
-                            &mut master,
+                            dest,
                         )
                     }))
                     .map_err(|_| "Render refused: an offline graph worker panicked")?
                     .map_err(|error| error.to_string())?;
+                    produced_scratch = schedule && win_render.is_some();
                 }
                 #[cfg(test)]
                 if schedule && start == 0 {
                     self.counters.offline_graph_dag += 1;
                 }
-                if !schedule {
+                let rendered_block: Option<&[f32]> = if produced_scratch {
+                    Some(&block_scratch)
+                } else if !schedule {
                     let block = graph.mix_processed_block(
                         &mut buffers,
                         samples,
@@ -497,9 +767,28 @@ impl RenderCache {
                         &aux,
                         pool.as_mut(),
                     );
-                    master.extend_from_slice(block);
-                }
-                if master.len() != end * 2 {
+                    if win_render.is_some() {
+                        Some(block)
+                    } else {
+                        master.extend_from_slice(block);
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(target) = win_render.as_ref() {
+                    let block = rendered_block.ok_or("Missing windowed spill block")?;
+                    if block.len() != samples {
+                        return Err("The offline graph did not render a complete block".into());
+                    }
+                    let overlap_start = start.max(target.start);
+                    let overlap_end = end.min(target.end);
+                    if overlap_start < overlap_end {
+                        let lo = (overlap_start - start) * 2;
+                        let hi = (overlap_end - start) * 2;
+                        master.extend_from_slice(&block[lo..hi]);
+                    }
+                } else if master.len() != end * 2 {
                     return Err("The offline graph did not render a complete block".into());
                 }
                 if let Some(capture) = capture.as_mut()
@@ -514,7 +803,7 @@ impl RenderCache {
                         capture,
                     )?;
                 }
-                self.report_progress(RenderStage::Mixing, end, layout.render_total);
+                self.report_progress(RenderStage::Mixing, end, loop_end);
             }
             Ok(())
         })();
@@ -535,9 +824,15 @@ impl RenderCache {
             .map(|track| track.timeline.is_empty())
             .collect();
         self.full_mix_widths = widths;
+        self.master_latency_samples = layout.master_latency as u32;
         *capture = None;
-        master.copy_within(layout.master_latency * 2.., 0);
-        master.truncate(layout.output_total * 2);
+        if let Some(win) = retained {
+            self.spilled_window_start = Some(win.start as u64);
+        } else {
+            master.copy_within(layout.master_latency * 2.., 0);
+            master.truncate(layout.output_total * 2);
+            self.spilled_window_start = None;
+        }
         Ok(master)
     }
 }
@@ -952,7 +1247,14 @@ mod tests {
         assert!(PcmBudget::default().stereo(BLOCK_FRAMES, tracks).is_err());
         let layout = MixLayout::new(&graph, 8000, 16, &[]).unwrap();
         assert_eq!(
-            admit_blocks(&layout, &graph, tracks, None, &mut PcmBudget::default()),
+            admit_blocks(
+                &layout,
+                &graph,
+                tracks,
+                None,
+                layout.render_total,
+                &mut PcmBudget::default()
+            ),
             Ok(16)
         );
     }
