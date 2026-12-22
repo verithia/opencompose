@@ -177,7 +177,8 @@ fn stage(
             _ => None,
         })
         .ok_or_else(target)?;
-    let (part, port) = resolve_output(score, request.instrument_id, request.output_id)?;
+    let instrument_id = request.instrument_id.ok_or_else(target)?;
+    let (part, port) = resolve_output(score, instrument_id, request.output_id)?;
     let selector = port.map_or(&OutputSelector::Main, |i| &score.outputs[i].selector);
     let name = score.instruments[part].preset.clone();
     let selector = selector.clone();

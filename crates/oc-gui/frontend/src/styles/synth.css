@@ -2034,12 +2034,17 @@
   width: 32px;
   height: 32px;
   border-radius: 50%;
-  background: conic-gradient(from 225deg, var(--accent) 0deg calc(var(--dial-position) * 270deg), var(--border-strong) calc(var(--dial-position) * 270deg) 270deg, transparent 270deg);
+  background: conic-gradient(
+    from 225deg,
+    var(--accent) 0deg calc(var(--dial-position) * 270deg),
+    var(--dial-track, var(--border-strong, var(--text-secondary))) calc(var(--dial-position) * 270deg) 270deg,
+    transparent 270deg
+  );
 }
 .synth-param-dial-face::before {
   position: absolute;
   inset: 3px;
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--dial-track, var(--border-strong, var(--text-secondary)));
   border-radius: 50%;
   background: var(--bg-input);
   content: "";
@@ -2080,7 +2085,7 @@
   overflow-wrap: anywhere;
   hyphens: auto;
 }
-.synth-param-button:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
+.synth-param-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .synth-param-button:hover .synth-param-dial-face::before,
 .synth-param-button[aria-expanded="true"] .synth-param-dial-face::before { border-color: var(--accent); }
 .synth-param-button:disabled { opacity: 0.45; cursor: default; }

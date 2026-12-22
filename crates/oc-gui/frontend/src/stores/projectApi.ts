@@ -189,7 +189,7 @@ export type EffectAction =
   | { kind: "effect"; preset_id: number; effect_id: number; setting: EffectSetting };
 export type OutputAction = EffectAction | { kind: "add"; to: BusTarget } | { kind: "retarget"; index: number; to: BusTarget }
   | { kind: "remove"; index: number } | { kind: "level"; index: number; db: number } | { kind: "gain"; db: number };
-type OutputTarget = ClipEditTarget & { instrument_id: number; output_id?: number };
+type OutputTarget = ClipEditTarget & { instrument_id?: number; output_id?: number };
 export type OutputEdit = OutputTarget & {
   action: OutputAction;
 };

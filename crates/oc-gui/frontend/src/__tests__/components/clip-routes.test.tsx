@@ -1432,3 +1432,160 @@ it("keeps an exact output gain editable after refusal and commits it on retry", 
   expect(toggle).toHaveAttribute("aria-disabled", "false");
   expect(screen.queryByRole("spinbutton", { name: "Level · out1" })).toBeNull();
 });
+
+function sampleFixture(revision = 20, routes?: unknown, gain: unknown = { Db: -6 }, mixGain: unknown = { Db: -3 }) {
+  const project = {
+    clips: [{
+      id: 40, name: "Vocal",
+      content: {
+        Sample: {
+          sample: "audio/vocal.wav",
+          gain,
+          speed: 1,
+          stretch: 1,
+          mix: { gain: mixGain, pan: 0.2, ...(routes !== undefined ? { routes } : {}) },
+        },
+      },
+    }],
+    tracks: [{
+      id: 1, name: "Vox",
+      placements: [
+        { id: 50, name: "Verse", pass: { start: at(1), end: at(2) }, content: { Shared: { id: 40, name: "Vocal" } } },
+        { id: 51, name: "Chorus", pass: { start: at(2), end: at(3) }, content: { Shared: { id: 40, name: "Vocal" } } },
+      ],
+    }],
+    presets: [],
+    buses: [
+      { id: 12, name: "Room", effects: [] },
+      { id: 13, name: "Master", effects: [] },
+    ],
+  };
+  return { ...makeSnapshot(), revision, content_epoch: revision + 1, document_start: 3,
+    save_epoch: 4, authored: { project, playback_gap: null } };
+}
+
+it("exposes sample output routing, replaces/adds/creates/disconnects routes, and restores focus", async () => {
+  store.applyExternalSnapshot(sampleFixture(20) as never, true);
+  store.setSelectedPlacementId(50);
+
+  // Heading shows Output destination; duplicate read-only Gain/Routes-to metadata rows are omitted.
+  expect(document.querySelector(".ce-sample-dest")).toHaveTextContent("Audio output: Master");
+  const meta = document.querySelector(".ce-sample-meta")!;
+  expect(meta).toHaveTextContent("audio/vocal.wav");
+  expect(meta).not.toHaveTextContent("Routes to");
+  expect(within(meta as HTMLElement).queryByText("Gain")).toBeNull();
+
+  // Resting sample playback values are present inside the dials without hover.
+  expect(screen.getByRole("button", { name: "Gain (dB)" })).toHaveTextContent("-6 dB");
+  expect(screen.getByRole("button", { name: "Level · Vocal" })).toHaveAccessibleDescription("-3 dB");
+
+  // Clicking the current Master destination retargets index 0 without instrument_id.
+  edit = async () => sampleFixture(21, { Explicit: [{ destination: { Bus: "Room" } }] }) as never;
+  const masterBtn = button(/^Connection target · Master/);
+  fireEvent.click(masterBtn);
+  await waitFor(() => expect(input()).toHaveFocus());
+  expect(optionsRequest()).toMatchObject({ clip_id: 40, placement_id: 50, scope: "linked", replace: 0 });
+  expect(optionsRequest().instrument_id).toBeUndefined();
+  const roomOpt = await option(/^Bus · Room/);
+  fireEvent.click(roomOpt);
+  await waitFor(() => expect(button(/^Connection target · Bus · Room/)).toHaveFocus());
+  expect(requests().at(-1)).toMatchObject({
+    clip_id: 40, placement_id: 50, scope: "linked",
+    action: { kind: "retarget", index: 0, to: { kind: "bus", bus_id: 12 } },
+  });
+  expect(requests().at(-1).instrument_id).toBeUndefined();
+
+  // Shift+B opens Add send from the sample editor and appends a parallel route.
+  const prevImpl = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "clip_route_options") {
+      return {
+        base: args.request.base,
+        choices: [
+          { to: { kind: "master" }, refusal: null },
+          { to: { kind: "bus", bus_id: 12 }, refusal: "duplicate" },
+          { to: { kind: "bus", bus_id: 13 }, refusal: null },
+        ],
+        detectors: [],
+      };
+    }
+    return prevImpl(command, args);
+  });
+  edit = async () => sampleFixture(22, { Explicit: [{ destination: { Bus: "Room" } }, { destination: "Master" }] }) as never;
+  const roomRoute = button(/^Connection target · Bus · Room/);
+  roomRoute.focus();
+  fireEvent.keyDown(roomRoute, { key: "B", shiftKey: true });
+  await waitFor(() => expect(input()).toHaveFocus());
+  expect(optionsRequest().replace).toBeUndefined();
+  const masterOpt = await option(/^Master · Main/);
+  fireEvent.click(masterOpt);
+  await waitFor(() => expect(add()).toHaveFocus());
+  expect(requests().at(-1).action).toEqual({ kind: "add", to: { kind: "master" } });
+
+  // Removing routes leads to explicit Disconnected state; New bus from implicit Master defaults to replace (0).
+  edit = async () => sampleFixture(23, { Explicit: [] }) as never;
+  fireEvent.click(button(/^Remove send to Bus · Room$/));
+  await waitFor(() => expect(screen.getByText("Disconnected")).toBeVisible());
+
+  store.applyExternalSnapshot(sampleFixture(24) as never, true);
+  fireEvent.click(add());
+  await waitFor(() => expect(input()).toHaveFocus());
+  fireEvent.click(button(/^Create bus$/));
+  expect(screen.getByRole("combobox", { name: "Connection" })).toHaveValue("0");
+  // Cancelling New Bus makes zero writes.
+  const countBeforeCancel = requests().length;
+  fireEvent.keyDown(screen.getByRole("textbox", { name: "New bus name" }), { key: "Escape" });
+  fireEvent.keyDown(input(), { key: "Escape" });
+  expect(requests()).toHaveLength(countBeforeCancel);
+});
+
+it("keeps sample output level distinct from source gain and coordinates dirty playback drafts", async () => {
+  store.applyExternalSnapshot(sampleFixture(20, { Explicit: [{ destination: { Bus: "Room" }, level: { Db: -9 } }] }) as never, true);
+  store.setSelectedPlacementId(50);
+
+  // Editing Output level sends clip_edit_output gain (not clip_sample_settings).
+  edit = async () => sampleFixture(21, { Explicit: [{ destination: { Bus: "Room" }, level: { Db: -9 } }] }, { Db: -6 }, { Db: -1.5 }) as never;
+  const outGain = button(/^Level · Vocal$/);
+  fireEvent.keyDown(outGain, { key: "F2" });
+  const field = await screen.findByRole("spinbutton", { name: "Level · Vocal" });
+  fireEvent.input(field, { target: { value: "-1.5" } });
+  fireEvent.keyDown(field, { key: "Enter" });
+  await waitFor(() => expect(button(/^Level · Vocal$/)).toHaveAccessibleDescription("-1.5 dB"));
+  expect(requests().at(-1).action).toEqual({ kind: "gain", db: -1.5 });
+  expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "clip_sample_settings")).toHaveLength(0);
+
+  // Dirty sample playback draft disables scope select and route controls and blocks Shift+B.
+  const speed = button(/^Speed \(×\)$/);
+  fireEvent.wheel(speed, { deltaY: -40 });
+  expect(screen.getByLabelText("Edit scope")).toBeDisabled();
+  expect(add()).toBeDisabled();
+  expect(button(/^Connection target · Bus · Room/)).toBeDisabled();
+  fireEvent.keyDown(speed, { key: "B", shiftKey: true });
+  expect(screen.queryByRole("dialog")).toBeNull();
+
+  // Cancelling the playback draft re-enables scope and routing.
+  fireEvent.click(button(/^Cancel$/));
+  expect(screen.getByLabelText("Edit scope")).toBeEnabled();
+  expect(add()).toBeEnabled();
+});
+
+it("drops delayed sample route options after switching to another clip", async () => {
+  store.applyExternalSnapshot(sampleFixture(20) as never, true);
+  store.setSelectedPlacementId(50);
+
+  let resolveOptions!: (value: unknown) => void;
+  const fallback = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "clip_route_options") return new Promise(resolve => { resolveOptions = resolve; });
+    return fallback(command, args);
+  });
+  fireEvent.click(add());
+  await waitFor(() => expect(input()).toHaveFocus());
+
+  // Switching to a newer snapshot closes the picker and ignores the delayed options.
+  store.applyExternalSnapshot(fixture(25) as never, true);
+  store.setSelectedPlacementId(2);
+  resolveOptions({ base: { document_start: 3, revision: 20, content_epoch: 21, save_epoch: 4 }, choices: [], detectors: [] });
+  await Promise.resolve();
+  expect(screen.queryByRole("dialog")).toBeNull();
+});

@@ -67,10 +67,10 @@ pub struct OutputRouteOptions {
 }
 
 impl Project {
-    /// Inspect existing main and detector destinations for one output. The optional
-    /// index replaces a send in the effective route list. The caller supplies
-    /// the staged project for an occurrence edit. An absent result means the
-    /// output or editable send no longer exists.
+    /// Inspect existing main and detector destinations for one instrument output.
+    /// The optional index replaces a send in the effective route list. The caller
+    /// supplies the staged project for an occurrence edit. An absent result means
+    /// the output or editable send no longer exists.
     pub fn output_route_options(
         &self,
         clip: &str,
@@ -79,12 +79,39 @@ impl Project {
         replace: Option<usize>,
         caps: &Capabilities,
     ) -> Result<Option<OutputRouteOptions>, Box<Finding>> {
+        self.inspect_route_options(caps, |context, graph, report| {
+            context.route_options(graph, clip, instrument, output, replace, report)
+        })
+    }
+
+    /// Inspect existing main and detector destinations for one sample clip.
+    /// The optional index replaces a send in the effective route list.
+    pub fn sample_route_options(
+        &self,
+        clip: ClipId,
+        replace: Option<usize>,
+        caps: &Capabilities,
+    ) -> Result<Option<OutputRouteOptions>, Box<Finding>> {
+        self.inspect_route_options(caps, |context, graph, report| {
+            context.sample_route_options(graph, clip, replace, report)
+        })
+    }
+
+    fn inspect_route_options(
+        &self,
+        caps: &Capabilities,
+        inspect: impl FnOnce(
+            &Context<'_>,
+            &(Graph, OutputLookup<'_>),
+            &mut Report<'_>,
+        ) -> Check<Option<OutputRouteOptions>>,
+    ) -> Result<Option<OutputRouteOptions>, Box<Finding>> {
         let mut report = Report::new(None, caps);
         let mut context = Context::new(self, caps);
         let result = context.check(&mut report).and_then(|()| {
             let graph = context.graph(&mut report, true)?;
             graph.0.check(&mut report)?;
-            context.route_options(&graph, clip, instrument, output, replace, &mut report)
+            inspect(&context, &graph, &mut report)
         });
         // A validation failure must never look like an empty, valid catalog.
         let status = result.as_ref().map(|_| ()).map_err(|span| *span);
@@ -406,14 +433,14 @@ impl<'a> Context<'a> {
 
     fn route_options(
         &self,
-        (graph, lookup): &(Graph, OutputLookup),
+        graph: &(Graph, OutputLookup),
         clip: &str,
         instrument: &str,
         output: &OutputSelector,
         replace: Option<usize>,
         report: &mut Report,
     ) -> Check<Option<OutputRouteOptions>> {
-        let Some(source) = self.output_node(graph, clip, instrument, output) else {
+        let Some(source) = self.output_node(&graph.0, clip, instrument, output) else {
             return Ok(None);
         };
         let entry = self.entries[&(clip, instrument)];
@@ -422,6 +449,47 @@ impl<'a> Context<'a> {
             return Ok(None);
         };
         let mix = self.mixes.get(&(entry.id, port)).and_then(|mix| *mix);
+        let at = Site {
+            owner: clip,
+            entry: Some(instrument),
+            span: None,
+        };
+        self.route_options_for(graph, source, mix, at, replace, report)
+    }
+
+    fn sample_route_options(
+        &self,
+        graph: &(Graph, OutputLookup),
+        clip: ClipId,
+        replace: Option<usize>,
+        report: &mut Report,
+    ) -> Check<Option<OutputRouteOptions>> {
+        let Some(definition) = self.project.definitions().find(|c| c.id == clip) else {
+            return Ok(None);
+        };
+        let ClipContent::Sample(sample) = &definition.content else {
+            return Ok(None);
+        };
+        let Some(&source) = graph.0.ids.get(&Node::Sample(definition.id)) else {
+            return Ok(None);
+        };
+        let at = Site {
+            owner: &definition.name,
+            entry: None,
+            span: None,
+        };
+        self.route_options_for(graph, source, Some(&sample.mix), at, replace, report)
+    }
+
+    fn route_options_for(
+        &self,
+        (graph, lookup): &(Graph, OutputLookup),
+        source: usize,
+        mix: Option<&OutputMix>,
+        at: Site<'_>,
+        replace: Option<usize>,
+        report: &mut Report,
+    ) -> Check<Option<OutputRouteOptions>> {
         let routes = mix
             .map_or(&AuthoredRoutes::Omitted, |mix| &mix.routes)
             .effective();
@@ -437,11 +505,6 @@ impl<'a> Context<'a> {
             None
         };
 
-        let at = Site {
-            owner: clip,
-            entry: Some(instrument),
-            span: None,
-        };
         let upstream = graph.upstream(source, at, report)?;
         report.expand::<BusRouteOption>(self.project.buses.len() + 1, at)?;
         let occupied: HashSet<_> = routes

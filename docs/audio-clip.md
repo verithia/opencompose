@@ -19,9 +19,12 @@ Here, both uses share the same gain. Only the first skips the first quarter-seco
 
 ## Edit a sample in the timeline
 
-Double-click the sample and open **Sample playback** in the clip editor. When several placements share a clip, the default edit affects all of them. Choose **This occurrence** to change a single hit. Set gain, polarity, reverse, speed, pitch or formants, then choose **Apply**. One undo restores the previous settings and any shared link. **Cancel** discards the pending values.
+Double-click the sample in the timeline (or open its definition from Resources) to edit **Output** and **Sample playback** side by side in the clip editor. When several placements share a clip, the default edit affects all of them; choose **This occurrence** to isolate a single hit.
 
-Each number is a dial: hover to read it, turn it with the wheel or arrow keys, or drag vertically. Double-click a dial or press F2 to type an exact value. **Enter** stages it and **Escape** leaves the field without changing anything. A typed value only has to be one the file accepts, so a stretch of 8 stays 8 even though the dial ends at 4. Clear the **Source tempo** field and press **Enter** to remove a source tempo. The options are switches.
+- **Output** controls `vol:` (output level) and `routes:` independently of source processing. Select an existing destination to replace that route, use **Add send** (`Shift+B`) for a parallel send or **Create bus** to route to a new bus, adjust each send's level dial, or remove every route to disconnect the clip (`routes: []`).
+- **Sample playback** controls source gain (`gain:`), polarity, reverse, speed, stretch, pitch and formants, then commits with **Apply** (or discards pending edits with **Cancel**). One undo restores the previous settings and any shared link.
+
+Each playback dial displays its current value directly below the face; turn it with the wheel or arrow keys, or drag vertically. Double-click a dial or press F2 to type an exact value. **Enter** stages it and **Escape** leaves the field without changing anything. A typed value only has to be one the file accepts, so a stretch of 8 stays 8 even though the dial ends at 4. Clear the **Source tempo** field and press **Enter** to remove a source tempo. The options are switches.
 
 For a drum loop, enter the recording's **Source tempo** before turning on **Follow project tempo**. For a faster vocal, raise **Speed** and leave **Keep Pitch** enabled. **Stretch** scales duration, so setting both speed and stretch to 2 leaves the duration unchanged. Use the source editor for the crop, gain points and warp markers.
 

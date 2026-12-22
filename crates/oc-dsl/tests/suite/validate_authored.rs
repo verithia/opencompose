@@ -1374,3 +1374,88 @@ fn dynamic_eq_width_checks_authored_fields_before_defaults() {
         assert!(matches!(f.kind, FindingKind::InvalidValue {domain: d, ..} if d == domain));
     }
 }
+
+#[test]
+fn sample_route_options_report_master_buses_duplicates_and_detectors() {
+    let source = concat!(
+        "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
+        "  effects:\n",
+        "    - duck | compression: ratio=4:1\n",
+        "@bus \"Master\"\n",
+        "@bus room\n",
+        "  effects:\n",
+        "    - key | compression: ratio=4:1\n",
+        "@clip bed | sample: \"bed.wav\"\n",
+        "@clip lead\n",
+        "  - keys | preset: p\n",
+        "    C4 q\n",
+        "@track row\n",
+        "  clip: bed [0 - 1]\n",
+        "  clip: lead [0 - 1]\n",
+        "  @clip spot [1 - 2] | sample: \"spot.wav\", routes: [room: {name: wet}, room]\n",
+    );
+    let project = parse(source).unwrap();
+    let caps = Capabilities::default();
+    let bed = project.clips[0].id;
+    let lead = project.clips[1].id;
+    let PlacedContent::Inline(spot) = &project.tracks[0].placements[2].content else {
+        panic!("expected inline sample");
+    };
+
+    // Instrument clip is not a sample source.
+    assert!(
+        project
+            .sample_route_options(lead, None, &caps)
+            .unwrap()
+            .is_none()
+    );
+
+    // Top-level sample with implicit Master: Master is Duplicate on add, allowed when replacing index 0.
+    let add = project
+        .sample_route_options(bed, None, &caps)
+        .unwrap()
+        .unwrap();
+    assert_eq!(add.choices.len(), 3);
+    assert_eq!(add.choices[0].to, BusRouteTarget::Master);
+    assert_eq!(add.choices[0].refusal, Some(RouteRefusal::Duplicate));
+    assert_eq!(add.choices[1].refusal, None); // bus named "Master" stays distinct from Master sink
+    assert_eq!(add.choices[2].refusal, None);
+    assert!(add.detectors.iter().any(|d| d.label == "key"));
+    assert!(add.detectors.iter().any(|d| d.label == "duck"));
+
+    let replace = project
+        .sample_route_options(bed, Some(0), &caps)
+        .unwrap()
+        .unwrap();
+    assert_eq!(replace.choices[0].refusal, None);
+
+    // Inline sample with named + unnamed route to room: adding another unnamed route to room is Duplicate,
+    // replacing the unnamed route (index 1) keeps room available, and replacing the named route (index 0) keeps room available.
+    let inline_add = project
+        .sample_route_options(spot.id, None, &caps)
+        .unwrap()
+        .unwrap();
+    let room_id = project.buses[1].id;
+    assert_eq!(
+        inline_add
+            .choices
+            .iter()
+            .find(|c| c.to == BusRouteTarget::Bus { bus_id: room_id })
+            .unwrap()
+            .refusal,
+        Some(RouteRefusal::Duplicate)
+    );
+    let inline_replace_named = project
+        .sample_route_options(spot.id, Some(0), &caps)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        inline_replace_named
+            .choices
+            .iter()
+            .find(|c| c.to == BusRouteTarget::Bus { bus_id: room_id })
+            .unwrap()
+            .refusal,
+        None
+    );
+}

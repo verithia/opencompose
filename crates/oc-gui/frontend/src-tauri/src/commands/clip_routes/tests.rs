@@ -1271,4 +1271,363 @@ fn output_gain_and_send_levels_follow_the_schema_ranges() {
     assert_eq!(sends(&doc)[0].level, Some(Level::Db(min)));
 }
 
+#[test]
+fn sample_clip_routes_retarget_add_new_bus_disconnect_and_preserve_metadata() {
+    use oc_dsl::authored::validation::BusRouteTarget;
+
+    let source = concat!(
+        "@bus \"Master\"\n",
+        "@bus room\n",
+        "@track vox\n",
+        "  @clip take [0 - 1] | sample: \"vox.wav\", volume: -3dB, pan: 0.25 // keep comment\n",
+        "    gain: -6dB\n",
+    );
+    let (_dir, state) = opened(source);
+    let sample_edit = |state: &AppState, action: Value| -> OutputEdit {
+        let inner = state.lock_inner();
+        let project = &inner.authored.as_ref().unwrap().project;
+        let definition = project.placed_clip_slot(0, 0, None).unwrap();
+        serde_json::from_value(json!({
+            "base": Base::capture(&inner),
+            "placement_id": project.tracks[0].placements[0].id,
+            "clip_id": definition.id(),
+            "scope": "occurrence",
+            "action": action,
+        }))
+        .unwrap()
+    };
+    let sample_mix = |project: &Project| -> OutputMix {
+        let ClipContent::Sample(sample) = &project
+            .placed_clip_slot(0, 0, None)
+            .unwrap()
+            .get(project)
+            .unwrap()
+            .content
+        else {
+            panic!("expected inline sample");
+        };
+        sample.mix.clone()
+    };
+
+    // Options expose Master, bus "Master", and room.
+    let opts = {
+        let edit = sample_edit(&state, json!({"kind":"gain","db":0.0}));
+        tauri::async_runtime::block_on(options(
+            &state,
+            OptionsRequest {
+                base: edit.base,
+                scope: Scope::Occurrence,
+                placement_id: edit.placement_id,
+                clip_id: edit.clip_id,
+                instrument_id: None,
+                output_id: None,
+                replace: Some(0),
+            },
+        ))
+        .unwrap()
+        .routes
+    };
+    assert_eq!(opts.choices.len(), 3);
+    assert_eq!(opts.choices[0].to, BusRouteTarget::Master);
+    assert_eq!(opts.choices[0].refusal, None);
+
+    // Replace implicit Master with room -> only room route authored; volume:, pan:, gain:, comment preserved.
+    let room_id = state.lock_inner().authored.as_ref().unwrap().project.buses[1].id;
+    let project = submit(
+        &state,
+        sample_edit(
+            &state,
+            json!({"kind":"retarget","index":0,"to":{"kind":"bus","bus_id":room_id}}),
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        sample_mix(&project).routes,
+        AuthoredRoutes::Explicit(vec![route(RouteDestination::Bus("room".into()))])
+    );
+    assert_eq!(sample_mix(&project).gain, Some(Level::Db(-3.0)));
+    assert_eq!(sample_mix(&project).pan, Some(0.25));
+    assert!(state.lock_inner().dsl_source.contains("volume: -3dB"));
+    assert!(state.lock_inner().dsl_source.contains("// keep comment"));
+
+    // Add parallel send to Master -> original room route remains.
+    let project = submit(
+        &state,
+        sample_edit(&state, json!({"kind":"add","to":{"kind":"master"}})),
+    )
+    .unwrap();
+    assert_eq!(
+        sample_mix(&project).routes,
+        AuthoredRoutes::Explicit(vec![
+            route(RouteDestination::Bus("room".into())),
+            route(RouteDestination::Master),
+        ])
+    );
+
+    // Edit send level on index 0 -> only route level changes; then retarget index 0 to bus "Master" -> level preserved!
+    let project = submit(
+        &state,
+        sample_edit(&state, json!({"kind":"level","index":0,"db":-9.0})),
+    )
+    .unwrap();
+    let master_bus_id = project.buses[0].id;
+    let project = submit(
+        &state,
+        sample_edit(
+            &state,
+            json!({"kind":"retarget","index":0,"to":{"kind":"bus","bus_id":master_bus_id}}),
+        ),
+    )
+    .unwrap();
+    let AuthoredRoutes::Explicit(routes) = sample_mix(&project).routes else {
+        panic!("expected explicit routes");
+    };
+    assert_eq!(
+        routes[0].destination,
+        RouteDestination::Bus("Master".into())
+    );
+    assert_eq!(routes[0].level, Some(Level::Db(-9.0)));
+
+    // Remove both sends -> explicit routes: [] (disconnected).
+    submit(
+        &state,
+        sample_edit(&state, json!({"kind":"remove","index":1})),
+    )
+    .unwrap();
+    let project = submit(
+        &state,
+        sample_edit(&state, json!({"kind":"remove","index":0})),
+    )
+    .unwrap();
+    assert_eq!(
+        sample_mix(&project).routes,
+        AuthoredRoutes::Explicit(vec![])
+    );
+    assert!(state.lock_inner().dsl_source.contains("routes: []"));
+
+    // Create new bus and reconnect in one edit; invalid bus name leaves history untouched.
+    let level_before = state.lock_inner().undo.applied_level();
+    let bad = submit(
+        &state,
+        sample_edit(
+            &state,
+            json!({"kind":"add","to":{"kind":"new_bus","name":"master"}}),
+        ),
+    )
+    .unwrap_err();
+    assert_eq!(bad.code, "clip.bus_name");
+    assert_eq!(state.lock_inner().undo.applied_level(), level_before);
+
+    let project = submit(
+        &state,
+        sample_edit(
+            &state,
+            json!({"kind":"add","to":{"kind":"new_bus","name":"plate"}}),
+        ),
+    )
+    .unwrap();
+    assert_eq!(state.lock_inner().undo.applied_level(), level_before + 1);
+    assert!(project.buses.iter().any(|b| b.name == "plate"));
+    assert_eq!(
+        sample_mix(&project).routes,
+        AuthoredRoutes::Explicit(vec![route(RouteDestination::Bus("plate".into()))])
+    );
+
+    // Effect actions are refused on sample targets.
+    let fx_err = submit(
+        &state,
+        sample_edit(
+            &state,
+            json!({"kind":"append_effect","preset_id":1,"device":"gain"}),
+        ),
+    )
+    .unwrap_err();
+    assert_eq!(fx_err.code, "clip.target");
+
+    // Reopening saved DSL yields an identical project.
+    let reopened = oc_dsl::authored::parse(&state.lock_inner().dsl_source).unwrap();
+    assert_eq!(sample_mix(&reopened), sample_mix(&project));
+}
+
+#[test]
+fn sample_clip_gain_output_level_and_send_level_are_independent() {
+    let source = concat!(
+        "@bus room\n",
+        "@clip loop | sample: \"loop.wav\", volume: -3dB, pan: -0.2, routes: [room: 50%]\n",
+        "  gain: -6dB\n",
+        "  bypass_processing: true\n",
+        "@track drums\n",
+        "  clip: loop [0 - 1]\n",
+    );
+    let (_dir, state) = opened(source);
+    let edit_mix = |action: Value| -> OutputEdit {
+        let inner = state.lock_inner();
+        let project = &inner.authored.as_ref().unwrap().project;
+        serde_json::from_value(json!({
+            "base": Base::capture(&inner),
+            "placement_id": project.tracks[0].placements[0].id,
+            "clip_id": project.clips[0].id,
+            "scope": "linked",
+            "action": action,
+        }))
+        .unwrap()
+    };
+
+    // 1. Output level edit changes only `volume:` (preserving alias spelling), leaving source gain, pan, routes, bypass intact.
+    let project = submit(&state, edit_mix(json!({"kind":"gain","db":-1.5}))).unwrap();
+    let ClipContent::Sample(s) = &project.clips[0].content else {
+        panic!();
+    };
+    assert_eq!(s.mix.gain, Some(Level::Db(-1.5)));
+    assert_eq!(s.gain, Some(Level::Db(-6.0)));
+    assert_eq!(s.mix.pan, Some(-0.2));
+    assert_eq!(s.bypass_processing, Some(true));
+    assert!(state.lock_inner().dsl_source.contains("volume: -1.5dB"));
+
+    // 2. Send level edit changes only routes[0].level, leaving output gain, source gain, pan intact.
+    let project = submit(
+        &state,
+        edit_mix(json!({"kind":"level","index":0,"db":-12.0})),
+    )
+    .unwrap();
+    let ClipContent::Sample(s) = &project.clips[0].content else {
+        panic!();
+    };
+    assert_eq!(s.mix.gain, Some(Level::Db(-1.5)));
+    assert_eq!(s.gain, Some(Level::Db(-6.0)));
+    assert_eq!(s.mix.pan, Some(-0.2));
+    let AuthoredRoutes::Explicit(routes) = &s.mix.routes else {
+        panic!();
+    };
+    assert_eq!(routes[0].level, Some(Level::Db(-12.0)));
+
+    // Reopen saved DSL and verify identical sample state.
+    let reopened = oc_dsl::authored::parse(&state.lock_inner().dsl_source).unwrap();
+    let ClipContent::Sample(r) = &reopened.clips[0].content else {
+        panic!();
+    };
+    assert_eq!(r.gain, s.gain);
+    assert_eq!(r.mix, s.mix);
+    assert_eq!(r.bypass_processing, s.bypass_processing);
+}
+
+#[test]
+fn sample_clip_ownership_aliases_isolation_and_undo_redo() {
+    let source = concat!(
+        "@bus room\n",
+        "@bus hall\n",
+        "@clip vox | sample: \"vox.wav\"\n",
+        "@clip unused | sample: \"unused.wav\"\n",
+        "@track a\n",
+        "  clip: vox [0 - 1], name: verse\n",
+        "  clip: vox [1 - 2], name: chorus\n",
+        "@track b\n",
+        "  clip: vox [2 - 3], name: bridge\n",
+    );
+    let (_dir, state) = opened(source);
+    let room_id = state.lock_inner().authored.as_ref().unwrap().project.buses[0].id;
+    let hall_id = state.lock_inner().authored.as_ref().unwrap().project.buses[1].id;
+
+    // 1. Unplaced definition opened from Resources edits without timeline occurrence.
+    let def_edit: OutputEdit = {
+        let inner = state.lock_inner();
+        let project = &inner.authored.as_ref().unwrap().project;
+        serde_json::from_value(json!({
+            "base": Base::capture(&inner),
+            "clip_id": project.clips[1].id,
+            "scope": "definition",
+            "action": {"kind": "retarget", "index": 0, "to": {"kind": "bus", "bus_id": room_id}},
+        }))
+        .unwrap()
+    };
+    let project = submit(&state, def_edit).unwrap();
+    let ClipContent::Sample(unused) = &project.clips[1].content else {
+        panic!();
+    };
+    assert_eq!(
+        unused.mix.routes,
+        AuthoredRoutes::Explicit(vec![route(RouteDestination::Bus("room".into()))])
+    );
+
+    // 2. Linked edit from alias `chorus` updates shared definition for all 3 placements.
+    let linked_edit: OutputEdit = {
+        let inner = state.lock_inner();
+        let project = &inner.authored.as_ref().unwrap().project;
+        serde_json::from_value(json!({
+            "base": Base::capture(&inner),
+            "placement_id": project.tracks[0].placements[1].id,
+            "clip_id": project.clips[0].id,
+            "scope": "linked",
+            "action": {"kind": "retarget", "index": 0, "to": {"kind": "bus", "bus_id": room_id}},
+        }))
+        .unwrap()
+    };
+    let project = submit(&state, linked_edit).unwrap();
+    assert_eq!(project.clips.len(), 2);
+
+    // 3. No-op occurrence edit (retarget to same bus `room`) creates zero clone and zero undo entry.
+    let level_before_noop = state.lock_inner().undo.applied_level();
+    let noop: OutputEdit = {
+        let inner = state.lock_inner();
+        let project = &inner.authored.as_ref().unwrap().project;
+        serde_json::from_value(json!({
+            "base": Base::capture(&inner),
+            "placement_id": project.tracks[0].placements[1].id,
+            "clip_id": project.clips[0].id,
+            "scope": "occurrence",
+            "action": {"kind": "retarget", "index": 0, "to": {"kind": "bus", "bus_id": room_id}},
+        }))
+        .unwrap()
+    };
+    let project = submit(&state, noop).unwrap();
+    assert_eq!(project.clips.len(), 2);
+    assert_eq!(state.lock_inner().undo.applied_level(), level_before_noop);
+
+    // 4. Real occurrence edit isolates ONLY `chorus`, preserves alias & media, leaves siblings on `room`.
+    let isolate_edit: OutputEdit = {
+        let inner = state.lock_inner();
+        let project = &inner.authored.as_ref().unwrap().project;
+        serde_json::from_value(json!({
+            "base": Base::capture(&inner),
+            "placement_id": project.tracks[0].placements[1].id,
+            "clip_id": project.clips[0].id,
+            "scope": "occurrence",
+            "action": {"kind": "retarget", "index": 0, "to": {"kind": "bus", "bus_id": hall_id}},
+        }))
+        .unwrap()
+    };
+    let project = submit(&state, isolate_edit).unwrap();
+    assert_eq!(project.clips.len(), 3);
+    assert_eq!(
+        project.tracks[0].placements[1].name.as_deref(),
+        Some("chorus")
+    );
+    let ClipContent::Sample(original) = &project.clips[0].content else {
+        panic!();
+    };
+    let ClipContent::Sample(isolated) = &project.clips[2].content else {
+        panic!();
+    };
+    assert_eq!(isolated.sample, "vox.wav");
+    assert_eq!(
+        original.mix.routes,
+        AuthoredRoutes::Explicit(vec![route(RouteDestination::Bus("room".into()))])
+    );
+    assert_eq!(
+        isolated.mix.routes,
+        AuthoredRoutes::Explicit(vec![route(RouteDestination::Bus("hall".into()))])
+    );
+
+    // 5. Undo once restores shared link and routes; redo restores isolated copy.
+    {
+        let mut inner = state.lock_inner();
+        inner.undo_step().unwrap();
+        let undone = &inner.authored.as_ref().unwrap().project;
+        assert_eq!(undone.clips.len(), 2);
+        inner.redo_step().unwrap();
+        let redone = &inner.authored.as_ref().unwrap().project;
+        assert_eq!(redone.clips.len(), 3);
+    }
+}
+
 mod effects;
