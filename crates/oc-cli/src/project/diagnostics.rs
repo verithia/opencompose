@@ -80,6 +80,38 @@ fn collect(input: &Path, playback: bool, diagnostics: &mut Vec<Value>) -> Result
     diagnostics.extend(report.findings.iter().map(finding));
     require_valid(&report.findings)?;
     if playback {
+        let missing_sfz =
+            oc_engine::authored_routes::missing_sfz_samples(&doc.project, Some(super::root(input)))
+                .map_err(anyhow::Error::msg)
+                .inspect_err(|error| {
+                    diagnostics.push(json!({
+                        "code":"project.preflight", "category":"playback", "severity":"error",
+                        "message":error.to_string()
+                    }));
+                })?;
+        if !missing_sfz.is_empty() {
+            for item in &missing_sfz {
+                diagnostics.push(json!({
+                    "code": "sampler.missing_sample",
+                    "category": "playback",
+                    "severity": "error",
+                    "preset": item.preset,
+                    "sfz_path": item.sfz_path,
+                    "line": item.line,
+                    "sample": item.sample,
+                    "partial_render": item.partial_render,
+                    "message": item.to_string(),
+                }));
+            }
+            bail!(
+                "{}",
+                missing_sfz
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+        }
         validate_playback(&doc.project, input).inspect_err(|error| {
             diagnostics.push(json!({
                 "code":"project.preflight", "category":"playback", "severity":"error",
@@ -215,5 +247,40 @@ mod tests {
             assert_eq!(diagnostic["start"], error.span.start(), "{text}");
             assert_eq!(diagnostic["end"], error.span.end(), "{text}");
         }
+    }
+
+    #[test]
+    fn validate_reports_missing_sfz_sample_while_syntax_check_stays_fast() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.wav"), b"RIFF").unwrap();
+        std::fs::write(
+            dir.path().join("missing.sfz"),
+            "<region> key=60 seq_length=3 seq_position=1 sample=a.wav\n\
+             <region> key=60 seq_length=3 seq_position=2 sample=a.wav\n\
+             <region> key=60 seq_length=3 seq_position=3 sample=absent.wav\n",
+        )
+        .unwrap();
+        let ocp = dir.path().join("missing.ocp");
+        std::fs::write(
+            &ocp,
+            "@project \"Probe\"\n  tempo: 120\n@preset Keys | source: builtin, plugin: \"builtin.sampler\"\n  params: {sampler.sfz_file: \"missing.sfz\"}\n@track \"Probe\"\n  @clip tones [0 - 2]\n    - Tone | preset: Keys\n      @0 C4 0.5q v=110\n",
+        )
+        .unwrap();
+
+        let mut syntax_diags = Vec::new();
+        assert!(collect(&ocp, false, &mut syntax_diags).is_ok());
+        assert!(syntax_diags.is_empty());
+
+        let mut playback_diags = Vec::new();
+        assert!(collect(&ocp, true, &mut playback_diags).is_err());
+        let item = playback_diags
+            .iter()
+            .find(|d| d["code"] == "sampler.missing_sample")
+            .expect("expected structured sampler.missing_sample diagnostic");
+        assert_eq!(item["preset"], "Keys");
+        assert_eq!(item["sfz_path"], "missing.sfz");
+        assert_eq!(item["line"], 3);
+        assert_eq!(item["sample"], "absent.wav");
+        assert_eq!(item["partial_render"], true);
     }
 }

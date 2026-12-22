@@ -5318,6 +5318,7 @@ fn sampler_tone_patch(path: &std::path::Path, frames: usize) -> super::SynthPatc
             pan: 0.0,
             sfz: None,
             diagnostics: Vec::new(),
+            missing_samples: Vec::new(),
         }),
         ..SynthPatch::default()
     }

@@ -6,7 +6,9 @@ use std::{
 };
 
 mod clips;
+mod comments;
 mod mixer;
+pub use comments::format_preserving_comments;
 
 /// Format a session-checked project and verify that the generated document
 /// can be reopened. Failure spans refer to the generated text. Semantic

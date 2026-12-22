@@ -11,21 +11,31 @@ impl Instance<'_> {
 
     fn sustain_receiver(&self) -> Option<&str> {
         let preset = self.preset;
-        let PresetSource::Device {
-            kind: DeviceKind::Builtin,
-            plugin: Some(plugin),
-            ..
-        } = &preset.source
-        else {
+        if preset.state.is_some() || preset.create_from.is_some() {
             return None;
-        };
-        // State or a custom voice mode can change the receiver's baseline.
-        (preset.state.is_none()
-            && preset.create_from.is_none()
-            && (plugin == "builtin.sampler"
+        }
+        match &preset.source {
+            PresetSource::Device {
+                kind: DeviceKind::Builtin,
+                plugin: Some(plugin),
+                ..
+            } if plugin == "builtin.sampler"
                 || (plugin == oc_device_schema::synth::SYNTH_PLUGIN_ID
-                    && preset.params.is_empty())))
-        .then_some(plugin.as_str())
+                    && !preset.params.iter().any(|(key, _)| {
+                        matches!(
+                            key.canonical_text().as_str(),
+                            "voice.mode" | "voice_mode" | "mono" | "legato"
+                        )
+                    })) =>
+            {
+                Some(plugin.as_str())
+            }
+            PresetSource::Device {
+                kind: DeviceKind::Soundfont,
+                ..
+            } => Some("soundfont"),
+            _ => None,
+        }
     }
 }
 

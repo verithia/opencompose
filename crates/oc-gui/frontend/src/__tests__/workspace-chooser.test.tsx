@@ -212,8 +212,25 @@ describe("the start surface", () => {
     // Even picking the same path is explicit file intent, unlike the row.
     openDialogMock.mockResolvedValueOnce(path);
     expect(await workspaceStore.openProjectFile(reader)).toBe(true);
+    expect(openDialogMock).toHaveBeenCalledWith(expect.objectContaining({
+      defaultPath: root,
+    }));
     expect(backend.opened).toEqual([root, path]);
     expect(invokeMock).toHaveBeenCalledWith("workspace_open", { path, folderOnly: false });
+  });
+
+  it("starts the open-project dialog in the active workspace directory by default", async () => {
+    const workspace = "/Users/me/active-workspace";
+    backend.projectsIn[workspace] = [{ name: "a.ocp", path: `${workspace}/a.ocp` }];
+    await workspaceStore.init();
+    await workspaceStore.open(workspace);
+    openDialogMock.mockClear();
+    openDialogMock.mockResolvedValueOnce(null);
+
+    expect(await workspaceStore.openProjectFile("clip", "toolbar")).toBe(false);
+    expect(openDialogMock).toHaveBeenCalledWith(expect.objectContaining({
+      defaultPath: workspace,
+    }));
   });
 
   it("opens the folder the picker returns", async () => {

@@ -167,6 +167,15 @@ pub enum VelocityCurve {
 /// Serializable description of a sample layer. The embedded SFZ source is
 /// retained so a saved patch stays reproducible even without the original
 /// preset container.
+/// One SFZ region whose `sample=` path did not resolve under any search root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissingSampleDiagnostic {
+    /// 1-based line number in the SFZ file where `sample=` (or `<region>`) appeared.
+    pub line: usize,
+    /// Raw `sample=` value authored in the SFZ file.
+    pub sample: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SamplerPatch {
     #[serde(default)]
@@ -186,6 +195,9 @@ pub struct SamplerPatch {
     pub sfz: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<String>,
+    /// Regions omitted because their `sample=` asset could not be resolved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_samples: Vec<MissingSampleDiagnostic>,
 }
 
 impl Default for SamplerPatch {
@@ -198,6 +210,7 @@ impl Default for SamplerPatch {
             pan: 0.0,
             sfz: None,
             diagnostics: Vec::new(),
+            missing_samples: Vec::new(),
         }
     }
 }
@@ -590,6 +603,8 @@ fn sample_unison_voice_gain(count: u32) -> f64 {
 
 #[derive(Debug, Clone, Default)]
 struct RawRegion {
+    region_line: usize,
+    sample_line: Option<usize>,
     sample: Option<String>,
     key: Option<u8>,
     lokey: Option<u8>,
@@ -723,7 +738,6 @@ pub fn patch_from_sfz_text(text: &str, roots: &[PathBuf]) -> SamplerPatch {
                 control.default_path.as_deref(),
                 &mut patch,
                 &mut diagnostics,
-                line_number,
             );
         }
         section = match header.as_str() {
@@ -748,6 +762,8 @@ pub fn patch_from_sfz_text(text: &str, roots: &[PathBuf]) -> SamplerPatch {
                 region.overlay(&global);
                 region.overlay(&group);
                 region.sample = None;
+                region.sample_line = None;
+                region.region_line = line_number;
                 apply_opcodes(rest, &mut region, &mut diagnostics, line_number);
                 current = Some(region);
                 Section::Region
@@ -767,7 +783,6 @@ pub fn patch_from_sfz_text(text: &str, roots: &[PathBuf]) -> SamplerPatch {
             control.default_path.as_deref(),
             &mut patch,
             &mut diagnostics,
-            usize::MAX,
         );
     }
     patch.diagnostics.extend(diagnostics);
@@ -808,8 +823,8 @@ fn finish_region(
     default_path: Option<&str>,
     patch: &mut SamplerPatch,
     diagnostics: &mut Vec<String>,
-    line_number: usize,
 ) {
+    let line_number = raw.sample_line.unwrap_or(raw.region_line).max(1);
     let Some(raw_sample) = raw
         .sample
         .as_deref()
@@ -823,6 +838,10 @@ fn finish_region(
         diagnostics.push(format!(
             "line {line_number}: sample '{raw_sample}' was not found under any search root"
         ));
+        patch.missing_samples.push(MissingSampleDiagnostic {
+            line: line_number,
+            sample: raw_sample.to_owned(),
+        });
         return;
     };
     let key = raw.key;
@@ -982,13 +1001,18 @@ fn apply_opcodes(
             }
             text[start..index].to_string()
         };
-        if let Err(message) = set_opcode(&key, &value, target) {
+        if let Err(message) = set_opcode(&key, &value, target, line_number) {
             diagnostics.push(format!("line {line_number}: {message}"));
         }
     }
 }
 
-fn set_opcode(key: &str, value: &str, region: &mut RawRegion) -> Result<(), String> {
+fn set_opcode(
+    key: &str,
+    value: &str,
+    region: &mut RawRegion,
+    line_number: usize,
+) -> Result<(), String> {
     let numeric = |value: &str| -> Result<f64, String> {
         value
             .trim()
@@ -996,7 +1020,10 @@ fn set_opcode(key: &str, value: &str, region: &mut RawRegion) -> Result<(), Stri
             .map_err(|_| format!("invalid number for '{key}': '{value}'"))
     };
     match key {
-        "sample" => region.sample = Some(value.to_string()),
+        "sample" => {
+            region.sample = Some(value.to_string());
+            region.sample_line = Some(line_number);
+        }
         "key" => region.key = Some(note_value(value, key)?),
         "lokey" => region.lokey = Some(note_value(value, key)?),
         "hikey" => region.hikey = Some(note_value(value, key)?),
@@ -1665,28 +1692,26 @@ impl Sampler {
         let velocity_gain = velocity as f64 / 127.0;
         self.round_robin = self.round_robin.wrapping_add(1);
         let round_robin = self.round_robin;
-        let mut candidates = [0usize; MAX_VOICES];
-        let mut candidate_count = 0usize;
+        let mut matched = false;
         let mut max_sequence = 0u32;
-        for (index, region) in self.regions.iter().enumerate() {
+        // Pass 1 determines the round-robin cycle across every key/velocity-
+        // matching region without truncating dense banks to `MAX_VOICES`.
+        for region in &self.regions {
             if note < region.lokey || note > region.hikey {
                 continue;
             }
             if velocity < region.lovel || velocity > region.hivel {
                 continue;
             }
+            matched = true;
             if let Some(sequence) = region.seq_position {
                 max_sequence = max_sequence.max(sequence);
             }
             if let Some(length) = region.seq_length {
                 max_sequence = max_sequence.max(length);
             }
-            if candidate_count < candidates.len() {
-                candidates[candidate_count] = index;
-                candidate_count += 1;
-            }
         }
-        if candidate_count == 0 {
+        if !matched {
             return;
         }
         let selected_sequence = if max_sequence > 1 {
@@ -1694,8 +1719,16 @@ impl Sampler {
         } else {
             None
         };
-        for &index in &candidates[..candidate_count] {
+        // Pass 2 applies the sequence predicate before starting voices so late
+        // round-robin or unconditional layers are never dropped before stealing.
+        for index in 0..self.regions.len() {
             let region = &self.regions[index];
+            if note < region.lokey || note > region.hikey {
+                continue;
+            }
+            if velocity < region.lovel || velocity > region.hivel {
+                continue;
+            }
             if let (Some(selected), Some(sequence)) = (selected_sequence, region.seq_position)
                 && sequence != selected
             {
@@ -3340,6 +3373,194 @@ default_path=Upright Piano Samples/\n\
         // share a pitch and note 2 differs.
         assert!((notes[0] - notes[2]).abs() < 5.0, "{notes:?}");
         assert!((notes[0] - notes[1]).abs() > 200.0, "{notes:?}");
+    }
+
+    #[test]
+    fn round_robin_layers_past_voice_cap_play_in_every_declaration_order() {
+        let dir = TempDir::new("rr-past-64");
+        let low = dir.join("low.wav");
+        let high = dir.join("high.wav");
+        let pad = dir.join("pad.wav");
+        write_tone(&low, 440.0, 11_025, 0.25);
+        write_tone(&high, 1_300.0, 11_025, 0.25);
+        write_tone(&pad, 660.0, 11_025, 0.15);
+
+        let build_sfz = |low_count: usize, high_first: bool, trailing_unconditional: bool| {
+            let mut text = String::new();
+            let high_line = format!(
+                "<region> sample={} key=60 lovel=1 hivel=127 seq_length=3 seq_position=3\n",
+                high.display()
+            );
+            if high_first {
+                text.push_str(&high_line);
+            }
+            for index in 0..low_count {
+                let seq_position = (index % 2) + 1;
+                text.push_str(&format!(
+                    "<region> sample={} key=60 lovel=1 hivel=127 seq_length=3 seq_position={seq_position}\n",
+                    low.display()
+                ));
+            }
+            if !high_first {
+                text.push_str(&high_line);
+            }
+            if trailing_unconditional {
+                text.push_str(&format!(
+                    "<region> sample={} key=60 lovel=1 hivel=127\n",
+                    pad.display()
+                ));
+            }
+            text
+        };
+
+        let measure_six_notes = |sfz: &str| {
+            let patch = patch_from_sfz_text(sfz, std::slice::from_ref(&dir.0));
+            let mut sampler = Sampler::from_patch(&patch).unwrap();
+            let mut stats = Vec::with_capacity(6);
+            for _ in 0..6 {
+                let rendered = render_note(&mut sampler, 60, 110, 11_025);
+                // Drain release so each note is isolated like the offline fixture.
+                sampler.note_off(0, 60);
+                for _ in 0..4_410 {
+                    let _ = sampler.next_stereo(44_100);
+                }
+                let window = &rendered[1_675..8_160];
+                let rms = (window
+                    .iter()
+                    .map(|&s| {
+                        let v = f64::from(s);
+                        v * v
+                    })
+                    .sum::<f64>()
+                    / window.len() as f64)
+                    .sqrt();
+                let hz = zero_crossing_hz(window, 44_100);
+                stats.push((rms, hz));
+            }
+            stats
+        };
+
+        let limit64 = measure_six_notes(&build_sfz(63, false, false));
+        let tail65 = measure_six_notes(&build_sfz(64, false, false));
+        let front65 = measure_six_notes(&build_sfz(64, true, false));
+
+        for (index, ((r_tail, hz_tail), (r_front, hz_front))) in
+            tail65.iter().zip(front65.iter()).enumerate()
+        {
+            assert!(
+                *r_tail > 0.01 && *r_front > 0.01,
+                "note {} should be audible: tail={r_tail}, front={r_front}",
+                index + 1
+            );
+            let db_diff = 20.0 * (r_tail / r_front).abs().log10();
+            assert!(
+                db_diff.abs() < 0.1,
+                "note {} level mismatch ({db_diff:.4} dB): tail={r_tail}, front={r_front}",
+                index + 1
+            );
+            assert!(
+                (hz_tail - hz_front).abs() < 10.0,
+                "note {} pitch mismatch: tail={hz_tail}, front={hz_front}",
+                index + 1
+            );
+        }
+        // Notes 2 and 5 hit seq_position=3 (1,300 Hz) in limit64, tail65, and front65.
+        for idx in [1usize, 4] {
+            assert!(
+                (limit64[idx].1 - 1_300.0).abs() < 30.0
+                    && (tail65[idx].1 - 1_300.0).abs() < 30.0
+                    && (front65[idx].1 - 1_300.0).abs() < 30.0,
+                "note {} must play the 1,300 Hz position-3 layer: limit64={:?}, tail65={:?}, front65={:?}",
+                idx + 1,
+                limit64[idx],
+                tail65[idx],
+                front65[idx]
+            );
+            let db_vs_control = 20.0 * (tail65[idx].0 / limit64[idx].0).abs().log10();
+            assert!(
+                db_vs_control.abs() < 0.1,
+                "note {} tail65 vs limit64 level delta {db_vs_control:.4} dB",
+                idx + 1
+            );
+        }
+
+        // An unconditional (non-sequenced) layer declared after region 64 must
+        // also fire on every round-robin step alongside the selected sequence.
+        let with_unconditional = build_sfz(64, false, true);
+        let patch = patch_from_sfz_text(&with_unconditional, std::slice::from_ref(&dir.0));
+        let mut sampler = Sampler::from_patch(&patch).unwrap();
+        let unconditional_region = patch.regions.len() - 1;
+        for step in 0..3 {
+            sampler.note_on(0, 60, 110);
+            assert!(
+                sampler
+                    .voices
+                    .iter()
+                    .any(|voice| voice.region == unconditional_region && !voice.finished),
+                "unconditional layer past index 64 must start on step {step}"
+            );
+            sampler.note_off(0, 60);
+            for _ in 0..4_410 {
+                let _ = sampler.next_stereo(44_100);
+            }
+        }
+    }
+
+    #[test]
+    fn dense_bank_preserves_zones_and_voice_stealing_past_voice_cap() {
+        let dir = TempDir::new("dense-zones");
+        let a = dir.join("a.wav");
+        let b = dir.join("b.wav");
+        write_tone(&a, 330.0, 4_410, 0.3);
+        write_tone(&b, 990.0, 4_410, 0.3);
+
+        // 1. Disjoint velocity ranges and overlapping key zones in interleaved
+        //    order: >64 regions total, but only 1 voice matches high velocity.
+        let mut interleaved = String::new();
+        for idx in 0..70 {
+            let seq = (idx % 2) + 1;
+            interleaved.push_str(&format!(
+                "<region> sample={} lokey=48 hikey=72 lovel=1 hivel=60 seq_length=2 seq_position={seq}\n",
+                a.display()
+            ));
+        }
+        interleaved.push_str(&format!(
+            "<region> sample={} lokey=58 hikey=64 lovel=61 hivel=127\n",
+            b.display()
+        ));
+        let patch = patch_from_sfz_text(&interleaved, std::slice::from_ref(&dir.0));
+        let mut sampler = Sampler::from_patch(&patch).unwrap();
+        let high_vel = render_note(&mut sampler, 60, 100, 4_410);
+        assert_eq!(sampler.voices.len(), 1);
+        assert!(
+            (zero_crossing_hz(&high_vel, 44_100) - 990.0).abs() < 30.0,
+            "high-velocity region past index 64 must match cleanly"
+        );
+
+        // 2. Deliberate voice stealing above MAX_VOICES keeps the pool capped
+        //    at MAX_VOICES without growing past its preallocated capacity.
+        let mut steal_sfz = String::new();
+        for _ in 0..(MAX_VOICES + 8) {
+            steal_sfz.push_str(&format!(
+                "<region> sample={} key=60 lovel=1 hivel=127\n",
+                a.display()
+            ));
+        }
+        let steal_patch = patch_from_sfz_text(&steal_sfz, std::slice::from_ref(&dir.0));
+        let mut steal_sampler = Sampler::from_patch(&steal_patch).unwrap();
+        let initial_cap = steal_sampler.voices.capacity();
+        steal_sampler.note_on(0, 60, 100);
+        assert_eq!(steal_sampler.voices.len(), MAX_VOICES);
+        assert_eq!(
+            steal_sampler.voices.capacity(),
+            initial_cap,
+            "trigger path must never reallocate the voice pool"
+        );
+        // Repeated note-on/note-off stays bounded with zero reallocation.
+        steal_sampler.note_off(0, 60);
+        steal_sampler.note_on(0, 60, 100);
+        assert_eq!(steal_sampler.voices.len(), MAX_VOICES);
+        assert_eq!(steal_sampler.voices.capacity(), initial_cap);
     }
 
     /// The sample-layer unison law: `1/sqrt(N)` keeps the stack's power flat,

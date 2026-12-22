@@ -659,6 +659,12 @@ impl BlockSource {
             }
             Some(oc_synth::sampler::PLUGIN_ID) => {
                 let patch = oc_synth::sampler::patch_from_params(params, root)?;
+                for missing in &patch.missing_samples {
+                    crate::render_warnings::push(format!(
+                        "builtin.sampler: line {}: missing sample '{}' (partial render)",
+                        missing.line, missing.sample
+                    ));
+                }
                 let sampler = match preparation {
                     Some(prep) => oc_synth::sampler::Sampler::from_patch_in(
                         &patch,

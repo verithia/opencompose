@@ -273,7 +273,16 @@ impl Reader {
             p.master = Some(self.master(line)?);
             self.record(line, Owner::Master);
         }
-        p.length_spellings = std::mem::take(&mut self.lengths);
+        p.length_spellings = match &mut self.index {
+            Some(index) => {
+                let trailing = std::mem::take(&mut self.lengths);
+                if !trailing.is_empty() {
+                    index.all_lengths.merge(&trailing);
+                }
+                std::mem::take(&mut index.all_lengths)
+            }
+            None => std::mem::take(&mut self.lengths),
+        };
         Ok(p)
     }
 

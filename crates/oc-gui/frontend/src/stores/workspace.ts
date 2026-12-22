@@ -215,9 +215,11 @@ async function openProject(
     if (path === null) {
       const current = projectPickerTarget();
       const { open: pick } = await import("@tauri-apps/plugin-dialog");
+      const defaultPath = scopePath() ?? (listed?.path || undefined);
       const picked = await pick({
         title: i18n.t(reader === "score" ? "workspace.openScoreProject" : "workspace.openProject"),
         filters: [{ name: "OpenCompose", extensions: ["ocp"] }],
+        ...(defaultPath ? { defaultPath } : {}),
       });
       if (typeof picked !== "string" || !picked) return false;
       if (!owner.current() || !current()) return report(i18n.t("workspace.projectChanged"));

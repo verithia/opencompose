@@ -162,7 +162,7 @@ For a grace note, start the short note just before the beat. For a slide, place 
 
 ## Reading performance cues in the examples
 
-Run `ocp check` on the document, then `ocp validate` to check playback support. The `//` comments include directions for performers. Keep the source because both `ocp fmt` and project JSON discard comments.
+Run `ocp check` on the document, then `ocp validate` to check playback support. The `//` comments include directions for performers. `ocp fmt` preserves `//` comments; keep the source if you also export project JSON, which omits comments.
 
 | Where to look | What plays and what to try |
 |---|---|

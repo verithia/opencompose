@@ -349,7 +349,11 @@ impl OwnedEditSession {
         {
             suffix -= 1;
         }
-        self.refresh_at(text.into(), start..old.len() - suffix, None)
+        let replaced = start..old.len() - suffix;
+        let snapshot = &self.0;
+        let i = declaration_at(&snapshot.blocks, replaced.start, |b| b.start)?;
+        let before = snapshot.prepare_splice(i, replaced)?;
+        snapshot.refresh_at(text.into(), before, None)
     }
 
     /// Apply a known byte splice to this snapshot and refresh one declaration.
@@ -373,26 +377,18 @@ impl OwnedEditSession {
         if len > self.0.limits.max_source_bytes() || old.get(replaced.clone())? == replacement {
             return None;
         }
-        let mut text = String::new();
-        text.try_reserve_exact(len.max(reserve_at_least)).ok()?;
-        text.push_str(&old[..replaced.start]);
-        text.push_str(replacement);
-        text.push_str(&old[replaced.end..]);
-        self.refresh_at(text, replaced, plan)
-    }
-
-    fn refresh_at(
-        &self,
-        text: String,
-        replaced: Range<usize>,
-        plan: Option<movement::Part>,
-    ) -> Option<Self> {
+        // Validate declaration containment before allocating a full-document copy.
         let snapshot = &self.0;
         let i = match &plan {
             Some(part) => part.block,
             None => declaration_at(&snapshot.blocks, replaced.start, |b| b.start)?,
         };
-        let before = snapshot.prepare_splice(i, replaced)?;
+        let before = snapshot.prepare_splice(i, replaced.clone())?;
+        let mut text = String::new();
+        text.try_reserve_exact(len.max(reserve_at_least)).ok()?;
+        text.push_str(&old[..replaced.start]);
+        text.push_str(replacement);
+        text.push_str(&old[replaced.end..]);
         snapshot.refresh_at(text, before, plan)
     }
 
@@ -1034,5 +1030,68 @@ mod tests {
         assert!(restricted.refresh(&oversized).is_none());
         assert!(OwnedEditSession::open(&oversized, limits).is_err());
         assert_eq!(restricted.text(), short);
+    }
+
+    #[test]
+    fn incremental_refresh_survives_wide_lengths_in_other_declarations() {
+        // Tied coprime tuplet denominators exceed MAX_PARSE_DENOMINATOR (1_000_000),
+        // populating `length_spellings` (1001 * 1003 = 1_004_003).
+        let mut filler = String::new();
+        for i in 0..40 {
+            writeln!(
+                filler,
+                "@clip pad_{i}\n  - v | preset: p\n    C4 q\n    D4 q\n    E4 q\n    G4 q"
+            )
+            .unwrap();
+        }
+        let source = format!(
+            "@preset p | source: builtin\n\
+             @clip wide_clip\n  - v | preset: p\n    C4 q1001:1~q1003:1\n\
+             {filler}\
+             @clip target\n  - v | preset: p\n    C4 q\n    D4 q\n"
+        );
+        let base = OwnedEditSession::open(&source, Default::default()).unwrap();
+        assert!(
+            !base.project().length_spellings.is_empty(),
+            "fixture must exercise non-empty length_spellings"
+        );
+
+        // Editing an unrelated declaration must stay incremental (bounded parse bytes).
+        let at = source.rfind("C4 q").unwrap();
+        let probe = crate::probe::scope();
+        let next = base.refresh_splice(at..at + 4, "E4 h").unwrap();
+        assert!(
+            probe.parsed_bytes() < 256,
+            "expected incremental parse, parsed {} bytes of {}",
+            probe.parsed_bytes(),
+            source.len()
+        );
+        compare_with_open(&next, next.text());
+
+        // Adding a new wide length to `target` must also stay incremental and
+        // merge the exact same `length_spellings` as a cold parse.
+        let at2 = next.text().rfind("D4 q").unwrap();
+        let probe2 = crate::probe::scope();
+        let with_wide = next
+            .refresh_splice(at2..at2 + 4, "D4 q1007:1~q1009:1")
+            .unwrap();
+        assert!(
+            probe2.parsed_bytes() < 256,
+            "expected incremental parse when adding wide length, parsed {} bytes",
+            probe2.parsed_bytes()
+        );
+        compare_with_open(&with_wide, with_wide.text());
+
+        // Editing a note in `wide_clip` while keeping its wide length stays incremental.
+        let at3 = with_wide.text().find("C4 q1001:1~q1003:1").unwrap();
+        let probe3 = crate::probe::scope();
+        let same_wide = with_wide.refresh_splice(at3..at3 + 2, "F4").unwrap();
+        assert!(probe3.parsed_bytes() < 256);
+        compare_with_open(&same_wide, same_wide.text());
+
+        // Removing the wide length from `wide_clip` safely falls back (`None`) so
+        // stale length spellings are never kept.
+        let at4 = same_wide.text().find("q1001:1~q1003:1").unwrap();
+        assert!(same_wide.refresh_splice(at4..at4 + 15, "q").is_none());
     }
 }

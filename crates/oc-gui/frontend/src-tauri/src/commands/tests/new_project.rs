@@ -245,6 +245,8 @@ fn starter_is_written_complete_with_builtins_before_installation() {
         snap.project.ocp_version.as_deref(),
         Some(oc_dsl::DSL_VERSION)
     );
+    let authored = snap.authored.as_ref().expect("starter opens in clip mode");
+    assert_eq!(authored.project.tracks.len(), 3);
     assert_eq!(snap.project.tracks.len(), 3);
     assert!(
         snap.project
@@ -258,8 +260,11 @@ fn starter_is_written_complete_with_builtins_before_installation() {
             .iter()
             .all(|preset| preset.plugin.as_deref() == Some("builtin.open_synth"))
     );
-    let saved = oc_dsl::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
-    assert_eq!(saved, snap.project);
+    let saved_text = std::fs::read_to_string(path).unwrap();
+    assert!(saved_text.starts_with("// A four-bar, sample-free sketch."));
+    let saved = oc_dsl::authored::parse(&saved_text).unwrap();
+    assert_eq!(saved.name.as_deref(), Some("My sketch"));
+    assert_eq!(saved.tracks.len(), 3);
     assert!(!snap.dirty);
     assert!(inner.audio.render_thread.is_none());
 }

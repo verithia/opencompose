@@ -90,10 +90,10 @@ ocp export examples/dynamic_eq.ocp --format midi -o tone.mid
 ocp midi2ocp input.mid -o song.ocp
 ```
 
-`ocp fmt` prints canonical text, dropping comments and manual layout. Compare
-the files before using `-w` to replace the original. `ocp parse --json` and
-`ocp export --format json` both print the authored project. See
-[Command line](cli.md) for details.
+`ocp fmt` prints canonical text while preserving `//` comments, normalizing
+whitespace and declaration order. Compare the files before using `-w` to replace
+the original. `ocp parse --json` and `ocp export --format json` both print the
+authored project. See [Command line](cli.md) for details.
 
 ## Build the documentation site
 

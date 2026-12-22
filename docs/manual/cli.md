@@ -147,6 +147,7 @@ ocp render song.ocp -o /tmp/song.wav --reruns 3 --require-identical
 | `--dither`, `--no-dither` | Turn WAV dither on, or off even when the project enables it. |
 | `--resample-quality STEP` | Resampling quality step, 0 (fastest) to 7 (best). |
 | `--report` | Print peak, true peak, RMS, crest and integrated loudness of the rendered file. |
+| `--allow-partial` | Allow exporting when an active SFZ sampler references missing sample files, printing a partial-export notice. |
 
 One arrangement track can feed several playback channels. Placements of the same
 clip instrument share a channel stem, after their independent audio and tails

@@ -95,7 +95,7 @@
 
 使用 `sampler.sample_file` 时，以下参数也会生效：`sampler.root_note`（默认 60）、`sampler.loop_start`、`sampler.loop_end` 和 `sampler.loop_mode`。无论哪种来源，`sampler.gain`（线性，默认 1.0）和 `sampler.pan`（−1 到 1）都作用于整个音色补丁。
 
-相对路径形式的 `sampler.sample_file`、`sampler.sfz_file` 或 `sampler.root` 都相对于工程文件夹解析。这条规则及其拒绝情况见 [.ocp 文件](manual/dsl.md)中的“预设”部分。不存在的 `sampler.sample_file` 会报错。采样器把最长的释放时间报告为尾音长度，最多 30 秒。
+相对路径形式的 `sampler.sample_file`、`sampler.sfz_file` 或 `sampler.root` 都相对于工程文件夹解析。这条规则及其拒绝情况见 [.ocp 文件](manual/dsl.md)中的“预设”部分。不存在的 `sampler.sample_file` 会报错；启用中的 SFZ 内缺失的 `sample=` 文件会在 `ocp validate`、`ocp render`（除非传入 `--allow-partial`）和 GUI 导出预检中报错，报告预设名、SFZ 路径、行号和缺失采样。轮询采样（`seq_length` / `seq_position`）在触发声部前会遍历全部匹配的键位与力度区域，不受声部池上限截断。采样器把最长的释放时间报告为尾音长度，最多 30 秒。
 
 导入的预设把它的 SFZ 文本保存在 `SamplerPatch::sfz` 中，所以没有原始预设文件也能重建映射后的音色补丁。它的采样路径相对于导入预设的内容文件夹及其多重采样文件夹解析。
 

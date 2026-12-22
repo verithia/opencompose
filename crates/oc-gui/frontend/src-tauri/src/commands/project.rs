@@ -237,33 +237,28 @@ pub(crate) fn create_starter_project_in(
     inner: &mut AppStateInner,
     path: PathBuf,
 ) -> Result<ProjectSnapshot, ProjectError> {
-    let mut lease = ProjectLease::acquire(&path).map_err(ProjectError::from_lock)?;
-    refuse_project_change(inner).map_err(ProjectError::other)?;
-    let mut project = oc_dsl::parse(include_str!("starter.ocp"))
+    let raw = include_str!("starter.ocp");
+    let mut project = oc_dsl::authored::parse(raw)
         .map_err(|error| ProjectError::other(format!("Invalid bundled starter: {error}")))?;
     project.name = path
         .file_stem()
         .map(|name| name.to_string_lossy().into_owned());
-    oc_dsl::instruments::apply_defaults(&mut project);
-    let source = oc_dsl::serialize(&project);
-    create_project_file(&mut lease, &source)
-        .map_err(|error| ProjectError::other(format!("Cannot create starter. {error}")))?;
-    let text = Some(ProjectText {
-        source: source.into(),
-        parsed: project.clone(),
-        authored: None,
-    });
-    let snapshot = replace_project_unchecked_with_lease(
-        inner,
-        project,
-        Some(path.clone()),
-        false,
-        text,
-        true,
-        Some(lease),
-    )?;
-    finish_new_project_file(inner, &path);
-    Ok(snapshot)
+    let formatted = oc_dsl::authored::serialize(&project);
+    let header = raw
+        .lines()
+        .take_while(|line| line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let source = if header.is_empty() {
+        formatted
+    } else {
+        format!("{header}\n{formatted}")
+    };
+    let lease = ProjectLease::acquire(&path).map_err(ProjectError::from_lock)?;
+    let candidate = crate::state::clip_document::Candidate::parse(source).map_err(|error| {
+        ProjectError::other(format!("Invalid bundled starter: {}", error.message))
+    })?;
+    install_clip_project_leased(inner, path, candidate, true, lease)
 }
 
 impl super::shared::DocumentBase {

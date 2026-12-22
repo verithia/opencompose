@@ -164,6 +164,21 @@ impl LengthSpellings {
             }
         }
     }
+    pub(super) fn merge(&mut self, other: &Self) {
+        for (&(domain, q), candidate) in &other.0 {
+            match self.0.entry((domain, q)) {
+                Entry::Vacant(entry) => {
+                    entry.insert(candidate.clone());
+                }
+                Entry::Occupied(mut entry) => {
+                    let current = entry.get();
+                    if (candidate.len(), candidate) < (current.len(), current) {
+                        entry.insert(candidate.clone());
+                    }
+                }
+            }
+        }
+    }
     pub(super) fn remember_event(&mut self, q: Rational, token: &str) {
         if Self::wide(q) {
             self.remember(Domain::Event, q, token);
