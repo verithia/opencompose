@@ -24,6 +24,8 @@ pub enum Action {
     Mute,
     Unmute,
     Trim,
+    Split,
+    Duplicate,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -57,8 +59,10 @@ typed_arguments! {
         pub edge: Option<Edge>,
         /// Project position of the trimmed boundary, such as 3:1.
         pub position: Option<String>,
-        /// New clip name for make_unique.
+        /// New clip name for make_unique, or optional right-hand name for split.
         pub name: Option<String>,
+        /// Optional quarter-note offset for duplicate (defaults to placement length).
+        pub delta_quarters: Option<f64>,
         /// Current content_epoch from project_get. Required after an edit inside a transaction.
         pub expected_content_epoch: Option<u64>,
         pub expected_revision: ProjectRevision,
@@ -146,10 +150,54 @@ impl ClipOperation {
                 id,
                 name: name.clone(),
             },
+            (Action::Split, None, None, name, None, Some(position)) => Edit::Split {
+                id,
+                at: at(position)?,
+                right_name: name.clone(),
+            },
+            (Action::Duplicate, None, None, None, None, None) => {
+                let delta_q = match self.delta_quarters {
+                    Some(q) if q.is_finite() && q > 0.0 => q,
+                    Some(_) => {
+                        return Err(Issue::refusal(
+                            "clip.position",
+                            "delta_quarters must be a positive finite number.",
+                        ));
+                    }
+                    None => {
+                        let placement = project
+                            .tracks
+                            .iter()
+                            .flat_map(|row| &row.placements)
+                            .find(|entry| entry.id == id)
+                            .ok_or_else(|| {
+                                Issue::refusal("clip.target", "The placement no longer exists.")
+                            })?;
+                        let props = project.properties();
+                        let clock = oc_dsl::timing::ProjectClock::new(&props)
+                            .map_err(|e| Issue::refusal("clip.position", e))?;
+                        let start = clock
+                            .quarter_notes_at(&placement.pass.start)
+                            .map_err(|e| Issue::refusal("clip.position", e))?;
+                        let end = clock
+                            .quarter_notes_at(&placement.pass.end)
+                            .map_err(|e| Issue::refusal("clip.position", e))?;
+                        (end - start).max(0.25)
+                    }
+                };
+                let ticks = (delta_q * 480.0).round() as i128;
+                let delta = oc_dsl::units::Rational::new(ticks.max(1), 480)
+                    .map_err(|e| Issue::refusal("clip.position", e.to_string()))?;
+                Edit::Duplicate {
+                    id,
+                    delta,
+                    scope: Scope::Single,
+                }
+            }
             _ => {
                 return Err(Issue::refusal(
                     "clip.arguments",
-                    "Supply track_id and start for move, edge and position for trim, or name for make_unique. Mute and unmute take no other action fields.",
+                    "Supply track_id and start for move, edge and position for trim, position for split, name for make_unique, or optional delta_quarters for duplicate. Mute and unmute take no other action fields.",
                 ));
             }
         };

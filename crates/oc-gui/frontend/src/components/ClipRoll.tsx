@@ -1,10 +1,21 @@
 import { focusEditorSelection } from "../utils/editorFocus";
 import { Portal } from "solid-js/web";
 import { createRollZoom } from "./ClipRollZoom";
-import { createEffect, createMemo, createSelector, createSignal, createUniqueId, For, Index, on, onCleanup, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSelector, createSignal, createUniqueId, For, Index, on, onCleanup, onMount, Show, untrack } from "solid-js";
 import { createRollGestures, fraction, quarterText, settle, soundKey, type Build, type Lane } from "./ClipRollGestures";
 import { createClipRollGrid } from "./ClipRollGrid";
 import "./ClipRoll.css";
+import { registerCommand } from "../stores/commands";
+import { ClipVelocityLane } from "./ClipVelocityLane";
+import {
+  compressVelocityChanges,
+  humaniseNoteChanges,
+  legatoNoteChanges,
+  quantiseNoteChanges,
+  rampVelocityChanges,
+  scaleVelocityChanges,
+  type RollNoteRef,
+} from "../utils/clipNoteTransforms";
 import { type DraftReader, hasClipDraft, useDocumentDraft } from "../stores/documentAdmission";
 import { gridDivision, setGridDivision, GRID_OPTIONS, gridOptionLabel, snapQuarterToGrid, snappedQuarterText } from "../stores/grid";
 import { i18n } from "../stores/i18n";
@@ -207,6 +218,8 @@ export function ClipRoll(props: Props) {
   const [insertion, insert] = createSignal<NoteFields>();
   const [reset, setReset] = createSignal(0);
   const [inspecting, setInspecting] = createSignal(false);
+  const [velocityOpen, setVelocityOpen] = createSignal(false);
+  let humaniseSeed = 1;
   const chosen = createMemo(() => {
     const group = selection();
     if (group && group.generation === store.documentIdentity().generation) return roll().notes.filter(n => group.keys.has(soundKey(n)));
@@ -767,6 +780,33 @@ export function ClipRoll(props: Props) {
     width: 100 * note.duration / rollEnd() + "%",
     top: "calc(" + row + " * var(--ce-height) + 2px)",
   });
+  const transformNotes = (): readonly RollNoteRef[] => chosen().length ? chosen() : roll().notes;
+  const chosenKeySet = createMemo(() => new Set(chosen().map(soundKey)));
+  function applyBatch(changes: ClipNoteMemberChange[]) {
+    if (!changes.length || editBlocked()) return;
+    void submit(() => ({ action: "batch", changes }));
+  }
+  const runQuantise = () => applyBatch(quantiseNoteChanges(transformNotes(), gridDivision(), 1));
+  const runHumanise = () => applyBatch(humaniseNoteChanges(transformNotes(), 1 / 32, 8, humaniseSeed++));
+  const runLegato = () => applyBatch(legatoNoteChanges(transformNotes(), 0));
+  const runRamp = () => applyBatch(rampVelocityChanges(chosen()));
+  const runScale = (percent = 115) => applyBatch(scaleVelocityChanges(chosen(), percent));
+  const runCompress = (target = 96) => applyBatch(compressVelocityChanges(chosen(), target));
+
+  onMount(() => {
+    const canTransform = () => !editBlocked() && transformNotes().length > 0;
+    const canRamp = () => !editBlocked() && chosen().length >= 2;
+    const canVelocity = () => !editBlocked() && chosen().length >= 1;
+    const unregister = [
+      registerCommand("pattern.quantise", runQuantise, { enabled: canTransform }),
+      registerCommand("pattern.humanise", runHumanise, { enabled: canTransform }),
+      registerCommand("pattern.legato", runLegato, { enabled: () => !editBlocked() && transformNotes().length >= 2 }),
+      registerCommand("pattern.ramp", runRamp, { enabled: canRamp }),
+      registerCommand("pattern.scale", () => runScale(115), { enabled: canVelocity }),
+      registerCommand("pattern.compress", () => runCompress(96), { enabled: canVelocity }),
+    ];
+    onCleanup(() => { for (const off of unregister) off(); });
+  });
   const fields = createMemo(() => ({ owner: context(), data: insertion() ?? selected(), insert: !!insertion(), reset: reset() }));
   return <section class="ce-performance" role="group" aria-label={title()}>
     <Portal mount={props.toolbarHost}>
@@ -800,6 +840,18 @@ export function ClipRoll(props: Props) {
         <div id={overflowId} class="ce-roll-secondary" data-expanded={overflow() || undefined}>
           <zoom.Controls />
           <div class="ce-roll-actions" onFocusIn={() => setOverflow(true)}>
+            <button type="button" aria-pressed={velocityOpen()} onClick={() => setVelocityOpen(v => !v)}>
+              {t("menu.note.velocity")}
+            </button>
+            <button type="button" disabled={mutationBlocked() || !transformNotes().length} onClick={runQuantise}>
+              {t("command.pattern.quantise")}
+            </button>
+            <button type="button" disabled={mutationBlocked() || !transformNotes().length} onClick={runHumanise}>
+              {t("command.pattern.humanise")}
+            </button>
+            <button type="button" disabled={mutationBlocked() || transformNotes().length < 2} onClick={runLegato}>
+              {t("command.pattern.legato")}
+            </button>
             <button type="button" aria-pressed={inspecting()} disabled={!!insertion() || hasClipDraft()}
               onClick={() => setInspecting(v => !v)}>{t("clipEditor.noteDetails")}</button>
             <label>{t("clipEditor.channel")} <select aria-label={t("clipEditor.channel")} disabled={mutationBlocked()} value={props.part.midi_channel ?? ""}
@@ -899,6 +951,19 @@ export function ClipRoll(props: Props) {
         </div>
       </div>
     </div>
+    <Show when={velocityOpen()}>
+      <ClipVelocityLane
+        notes={roll().notes}
+        selectedKeys={chosenKeySet()}
+        noteKey={(note) => soundKey({ event: note.event, member: note.member, count: note.count ?? 1 })}
+        rollEnd={rollEnd()}
+        disabled={mutationBlocked()}
+        onCommitVelocity={(note, velocity) => applyBatch([{ action: "update", event_id: note.event, member: note.member, velocity }])}
+        onRamp={runRamp}
+        onScale={runScale}
+        onCompress={runCompress}
+      />
+    </Show>
     <Show when={inspecting() && !insertion() && (selected()?.count ?? 0) > 1}>
       <div class="ce-chord">{t("clipEditor.chord", { n: selected()!.count })}</div>
     </Show>

@@ -1,0 +1,57 @@
+.ce-velocity-lane {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border);
+  background: var(--bg-secondary);
+}
+.ce-velocity-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 8px;
+  font-size: var(--font-size-xs);
+  border-bottom: 1px solid var(--border);
+}
+.ce-velocity-title {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+.ce-velocity-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.ce-velocity-tools button {
+  padding: 1px 6px;
+  font-size: var(--font-size-xs);
+}
+.ce-velocity-field {
+  position: relative;
+  height: 56px;
+  background: var(--bg-primary);
+  margin-inline-start: var(--ce-gutter, 52px);
+  border-left: 1px solid var(--border);
+  overflow: hidden;
+}
+.clip-editor .ce-velocity-stem {
+  position: absolute;
+  bottom: 0;
+  width: 6px;
+  min-height: 4px;
+  padding: 0;
+  border: 0;
+  border-radius: 2px 2px 0 0;
+  background: var(--note-fill);
+  opacity: 0.75;
+  transform: translateX(-3px);
+  cursor: ns-resize;
+  touch-action: none;
+}
+.clip-editor .ce-velocity-stem.selected,
+.clip-editor .ce-velocity-stem:hover {
+  background: var(--note-selected);
+  opacity: 1;
+  z-index: 1;
+}

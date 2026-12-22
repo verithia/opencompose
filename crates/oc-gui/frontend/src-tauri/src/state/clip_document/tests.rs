@@ -150,6 +150,7 @@ fn preview_readback_keeps_the_next_placement_move_local() {
             edge: None,
             position: None,
             name: None,
+            delta_quarters: None,
             expected_revision: ProjectRevision(project.revision),
             expected_content_epoch: None,
         };
@@ -3067,6 +3068,7 @@ fn check_move_and_history(across: bool) {
                     edge: None,
                     position: None,
                     name: None,
+                    delta_quarters: None,
                     expected_revision: ProjectRevision(revision),
                     expected_content_epoch: None,
                 };
