@@ -57,7 +57,7 @@ fn normalized_discrete_controls_reach_full_domain() {
     );
     assert_eq!(
         patch.mod_routes[0].destination,
-        super::ModDestination::SourceBendC
+        super::ModDestination::Filter2Wet
     );
     // A legacy lane keeps the physical value it had under the old table:
     // 10/25 was Step, 9/14 was Filter Drive.

@@ -2626,7 +2626,7 @@ pub fn recalibrate_legacy_normalized_param(name: &str, normalized: f64) -> Optio
         | "lfo.waveform" => value * 4.0 / 6.0,
         "filter.model" | "filter2.model" => value * 2.0 / 11.0,
         name if name.starts_with("mod.") && name.ends_with(".source") => value * 25.0 / 28.0,
-        name if name.starts_with("mod.") && name.ends_with(".destination") => value * 14.0 / 34.0,
+        name if name.starts_with("mod.") && name.ends_with(".destination") => value * 14.0 / 39.0,
         name if name.starts_with("fxmod.") && name.ends_with(".source") => value * 25.0 / 28.0,
         // These four families had no normalized arm: the old path passed the
         // lane value straight to `set_param`. Reproduce that physical value.
