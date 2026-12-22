@@ -84,6 +84,7 @@ pub struct RenderInput {
     pub score: ast::Project,
     pub document: Option<Project>,
     pub stem_groups: Option<oc_engine::render::StemGroups>,
+    pub missing_sfz_samples: Vec<oc_engine::authored_routes::MissingSfzSample>,
 }
 
 pub fn render(
@@ -97,6 +98,7 @@ pub fn render(
             score: compressed::decode_project_with_limits(&data, CodecLimits::default())?,
             document: None,
             stem_groups: None,
+            missing_sfz_samples: Vec::new(),
         });
     }
     let document = authored::parse_bytes(&data, Default::default())?;
@@ -122,10 +124,14 @@ pub fn render(
         }
     };
     declared_media(&document.project, &score, input)?;
+    let missing_sfz_samples =
+        oc_engine::authored_routes::missing_sfz_samples(&document.project, Some(root(input)))
+            .map_err(anyhow::Error::msg)?;
     Ok(RenderInput {
         score,
         document: Some(document.project),
         stem_groups,
+        missing_sfz_samples,
     })
 }
 
@@ -287,12 +293,16 @@ pub fn parse(input: &Path, json: bool) -> Result<()> {
 }
 
 pub fn format(input: &Path, write: bool) -> Result<()> {
-    let project = read(input)?;
+    let data = bytes(input)?;
+    let source = std::str::from_utf8(&data).context("Project file is not valid UTF-8")?;
+    let document = authored::parse_bytes(&data, Default::default())?;
+    diagnostics::require_valid(&authored::validate(&document))?;
+    let formatted = authored::format_preserving_comments(source, Default::default())?;
     if write {
-        self::write(input, &project)?;
+        publish(input, formatted.as_bytes())?;
         println!("Formatted: {}", input.display());
     } else {
-        print!("{}", canonical(&project)?);
+        print!("{formatted}");
     }
     Ok(())
 }
@@ -308,7 +318,7 @@ pub fn export(input: &Path, output: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-fn root(input: &Path) -> &Path {
+pub(super) fn root(input: &Path) -> &Path {
     input
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

@@ -143,8 +143,12 @@ With any source, `sampler.gain` (linear, default 1.0) and `sampler.pan`
 A relative `sampler.sample_file`, `sampler.sfz_file` or `sampler.root` is
 resolved against the project folder. The rule and its refusals are under
 Presets in [The .ocp file](manual/dsl.md). A `sampler.sample_file` that does not
-exist is an error. The sampler reports its longest release as its tail, at most
-30 seconds.
+exist is an error. Missing `sample=` assets referenced inside an active SFZ file
+are reported by `ocp validate`, `ocp render` (unless `--allow-partial` is set)
+and GUI export preflight with the preset name, SFZ path, line number and missing
+sample path. Round-robin (`seq_length` / `seq_position`) evaluates all matching
+key and velocity regions before starting voices, regardless of bank size. The
+sampler reports its longest release as its tail, at most 30 seconds.
 
 An imported preset stores its SFZ text in `SamplerPatch::sfz`, so the mapped
 patch can be rebuilt without the original preset file. Its sample paths resolve

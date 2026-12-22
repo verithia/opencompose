@@ -118,6 +118,7 @@ ocp render song.ocp -o /tmp/song.wav --reruns 3 --require-identical
 | `--dither`、`--no-dither` | 打开 WAV 抖动；或在工程启用抖动时仍将其关闭。 |
 | `--resample-quality STEP` | 重采样质量档位，0（最快）到 7（最好）。 |
 | `--report` | 输出渲染文件的峰值、真峰值、RMS、峰值因数和综合响度。 |
+| `--allow-partial` | 当启用的 SFZ 采样器缺少采样文件时仍允许导出，并明确打印部分导出提示。 |
 
 一个放置行可能对应多个播放通道。同一片段乐器的各个放置独立处理音频和尾音，再汇入同一个通道分轨。乐器的插入效果也可能生成额外的总线分轨。请根据 `stems.json` 的 `mix_sum_member` 选择用来还原混音的分轨，避免把原信号和处理后的信号重复相加。即使导出成功，也请查看 stderr 中的延迟补偿警告。
 

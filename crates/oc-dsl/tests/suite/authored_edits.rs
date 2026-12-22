@@ -153,7 +153,6 @@ fn structural_and_clock_changes_rebind_the_document_atomically() {
         ("3/4", "5/8"),
         ("C4 q", "C4 q\r\n    E4 8th"),
         ("@clip c", "@clip renamed"),
-        ("C4 q", "C4 1/1000q~1/1001q"),
         ("@preset p", "@bus room\r\n@preset p"),
         ("@clip c", "@clip x\r\n@clip c"),
         ("name: a", "name: other"),
@@ -173,6 +172,26 @@ fn structural_and_clock_changes_rebind_the_document_atomically() {
         }
         same_as_reopen(session.document(), MIXED);
     }
+    // Adding a wide length stays incremental; removing it falls back cleanly.
+    let wide_text = MIXED.replacen("C4 q", "C4 1/1000q~1/1001q", 1);
+    let wide_at = MIXED.find("C4 q").unwrap();
+    let wide_session = session
+        .reparse(&wide_text, range(session.document(), wide_at, wide_at + 4))
+        .unwrap();
+    assert!(wide_session.reparsed_block().is_some());
+    same_as_reopen(wide_session.document(), &wide_text);
+    let restored = wide_session
+        .reparse(
+            MIXED,
+            range(
+                wide_session.document(),
+                wide_at,
+                wide_at + "C4 1/1000q~1/1001q".len(),
+            ),
+        )
+        .unwrap();
+    assert_eq!(restored.reparsed_block(), None);
+    same_as_reopen(restored.document(), MIXED);
     let stale = MIXED.replace("C4 q", "C4 0");
     let stale_start = MIXED.find("test").unwrap();
     let err = session

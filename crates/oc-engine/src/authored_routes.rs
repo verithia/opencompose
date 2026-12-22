@@ -171,3 +171,174 @@ fn inventory(
     }
     Ok(inventory)
 }
+
+/// Structured missing SFZ sample diagnostic from resource-aware playback
+/// preflight, shared across CLI, session, and GUI export.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct MissingSfzSample {
+    pub preset: String,
+    pub sfz_path: String,
+    pub line: usize,
+    pub sample: String,
+    pub partial_render: bool,
+}
+
+impl std::fmt::Display for MissingSfzSample {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Preset '{}': SFZ '{}' line {}: missing sample '{}'{}",
+            self.preset,
+            self.sfz_path,
+            self.line,
+            self.sample,
+            if self.partial_render {
+                " (partial render)"
+            } else {
+                ""
+            }
+        )
+    }
+}
+
+/// Inspect active built-in sampler SFZ presets referenced by unmuted placements
+/// and report any unresolvable `sample=` dependencies without scanning unused
+/// presets or re-reading shared SFZ files.
+pub fn missing_sfz_samples(
+    project: &Project,
+    root: Option<&Path>,
+) -> Result<Vec<MissingSfzSample>, String> {
+    use oc_dsl::ast::ParamValue;
+    use oc_dsl::authored::{ClipContent, PlacedContent, Value};
+    use std::collections::{BTreeSet, HashMap};
+
+    let shared: HashMap<_, _> = project.clips.iter().map(|clip| (clip.id, clip)).collect();
+    let mut active_presets: BTreeSet<&str> = BTreeSet::new();
+    for track in &project.tracks {
+        if track.muted {
+            continue;
+        }
+        for placement in &track.placements {
+            if placement.muted {
+                continue;
+            }
+            let clip = match &placement.content {
+                PlacedContent::Inline(clip) => clip.as_ref(),
+                PlacedContent::Shared(reference) => {
+                    let Some(clip) = reference.id.and_then(|id| shared.get(&id)) else {
+                        continue;
+                    };
+                    *clip
+                }
+            };
+            if let ClipContent::Instrument(content) = &clip.content {
+                for inst in &content.instruments {
+                    active_presets.insert(inst.preset.as_str());
+                }
+            }
+        }
+    }
+
+    let mut sources = HashMap::new();
+    let mut missing = Vec::new();
+    for preset in &project.presets {
+        if !active_presets.contains(preset.name.as_str()) {
+            continue;
+        }
+        let is_sampler = matches!(
+            &preset.source,
+            oc_dsl::authored::PresetSource::Device { plugin, .. }
+                if plugin.as_deref() == Some(oc_synth::sampler::PLUGIN_ID)
+        );
+        let mut params: Vec<(String, ParamValue)> = Vec::new();
+        let mut sfz_label: Option<String> = None;
+        for (key, value) in &preset.params {
+            let name = key.canonical_text();
+            if name == "sampler.sfz_file"
+                && let Value::Text(path) = value
+            {
+                sfz_label = Some(path.clone());
+            } else if name == "sampler.sfz_text" && sfz_label.is_none() {
+                sfz_label = Some("<inline sfz>".to_owned());
+            }
+            let param_value = match value {
+                Value::Text(text) => ParamValue::String(text.clone()),
+                Value::Number(num) => ParamValue::Number(*num),
+                Value::Bool(flag) => ParamValue::Bool(*flag),
+                Value::Symbol(ident) => ParamValue::String(ident.clone()),
+                _ => continue,
+            };
+            params.push((name, param_value));
+        }
+        if !is_sampler && sfz_label.is_none() {
+            continue;
+        }
+        let Some(sfz_path) = sfz_label else {
+            continue;
+        };
+        let patch = oc_synth::sampler::patch_from_params_in(&params, root, &mut sources)?;
+        for entry in patch.missing_samples {
+            missing.push(MissingSfzSample {
+                preset: preset.name.clone(),
+                sfz_path: sfz_path.clone(),
+                line: entry.line,
+                sample: entry.sample,
+                partial_render: true,
+            });
+        }
+    }
+    Ok(missing)
+}
+
+#[cfg(test)]
+mod sfz_preflight_tests {
+    use super::*;
+
+    #[test]
+    fn missing_sfz_samples_reports_exact_line_and_tracks_moved_relative_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("a.wav");
+        std::fs::write(&wav, b"RIFF").unwrap();
+        std::fs::write(
+            dir.path().join("missing.sfz"),
+            "<region> key=60 seq_length=3 seq_position=1 sample=a.wav\n\
+             <region> key=60 seq_length=3 seq_position=2 sample=a.wav\n\
+             <region> key=60 seq_length=3 seq_position=3 sample=absent.wav\n",
+        )
+        .unwrap();
+        let src = r#"@project "Probe"
+  tempo: 120
+@preset Keys | source: builtin, plugin: "builtin.sampler"
+  params: {sampler.sfz_file: "missing.sfz"}
+@track "Probe"
+  @clip tones [0 - 2]
+    - Tone | preset: Keys
+      @0 C4 0.5q v=110
+"#;
+        let project = oc_dsl::authored::parse(src).unwrap();
+        let found = missing_sfz_samples(&project, Some(dir.path())).unwrap();
+        assert_eq!(
+            found,
+            vec![MissingSfzSample {
+                preset: "Keys".into(),
+                sfz_path: "missing.sfz".into(),
+                line: 3,
+                sample: "absent.wav".into(),
+                partial_render: true,
+            }]
+        );
+
+        // Moving an SFZ together with its relative sibling sample resolves cleanly.
+        let sub = dir.path().join("moved_bank");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("tone.wav"), b"RIFF").unwrap();
+        std::fs::write(sub.join("bank.sfz"), "<region> key=60 sample=tone.wav\n").unwrap();
+        let moved_src = src.replace("missing.sfz", "moved_bank/bank.sfz");
+        let moved_project = oc_dsl::authored::parse(&moved_src).unwrap();
+        assert!(
+            missing_sfz_samples(&moved_project, Some(dir.path()))
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

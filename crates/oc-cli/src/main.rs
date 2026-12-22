@@ -298,6 +298,10 @@ enum Commands {
         /// Print the level of the rendered mix: peak, true peak, RMS, crest, loudness
         #[arg(long)]
         report: bool,
+
+        /// Allow rendering even when an SFZ sampler bank references missing sample files
+        #[arg(long)]
+        allow_partial: bool,
     },
 
     /// Render one track's post-FX signal over a beat range to a 32-bit float WAV
@@ -1287,6 +1291,7 @@ fn run() -> Result<()> {
             no_dither,
             resample_quality,
             report,
+            allow_partial,
         } => {
             let collect_stages = oc_diag::perf_enabled();
             let _render_timer = oc_diag::perf_counter("render.wall.ms").map(oc_diag::Timer::start);
@@ -1306,7 +1311,25 @@ fn run() -> Result<()> {
                 score: mut project,
                 document,
                 stem_groups,
+                missing_sfz_samples,
             } = project::render(&input, purpose, sample_rate)?;
+            if !missing_sfz_samples.is_empty() {
+                let details: Vec<String> = missing_sfz_samples
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                if !allow_partial {
+                    anyhow::bail!(
+                        "SFZ sampler resource preflight failed (pass --allow-partial to force a partial export):\n{}",
+                        details.join("\n")
+                    );
+                }
+                eprintln!(
+                    "Partial export: {} missing SFZ sample(s):\n{}",
+                    missing_sfz_samples.len(),
+                    details.join("\n")
+                );
+            }
             // A bare instrument family gets its built-in default only when no
             // legacy fallback is supplied; `--soundfont` must stay authoritative.
             if soundfont.is_some() {
@@ -1656,12 +1679,23 @@ fn run() -> Result<()> {
             let project::RenderInput {
                 score: mut project,
                 document,
+                missing_sfz_samples,
                 ..
             } = project::render(
                 &input,
                 project::RenderPurpose::Score(ScorePurpose::FullPerformance),
                 sample_rate,
             )?;
+            if !missing_sfz_samples.is_empty() {
+                anyhow::bail!(
+                    "SFZ sampler resource preflight failed:\n{}",
+                    missing_sfz_samples
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                );
+            }
             // A bare instrument family gets its built-in default only when no
             // legacy fallback is supplied; `--soundfont` must stay authoritative.
             if soundfont.is_some() {

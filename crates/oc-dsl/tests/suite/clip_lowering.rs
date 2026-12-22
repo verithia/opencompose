@@ -395,6 +395,17 @@ fn authored_sustain_refuses_unowned_or_unrepresentable_controls() {
             ..
         })
     ));
+    // Customized OpenSynth and SoundFont presets support binary CC64 sustain.
+    let custom_synth = parse(
+        "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  params: {osc.a.waveform: 1, amp.release: 0.25}\n@clip a\n  - x | preset: p\n    @0 cc64 127\n    @0 C4 q\n@track t\n  clip: a [0 - 1]",
+    )
+    .unwrap();
+    assert_eq!(sustain_edges(&custom_synth), [(0.0, 1, 127), (1.0, 1, 0)]);
+    let soundfont = parse(
+        "@preset p | source: soundfont, file: \"piano.sf2\", program: 0\n@clip a\n  - x | preset: p\n    @0 cc64 127\n    @0 C4 q\n@track t\n  clip: a [0 - 1]",
+    )
+    .unwrap();
+    assert_eq!(sustain_edges(&soundfont), [(0.0, 1, 127), (1.0, 1, 0)]);
 }
 
 #[test]

@@ -66,7 +66,7 @@ ocp export examples/dynamic_eq.ocp --format midi -o tone.mid
 ocp midi2ocp input.mid -o song.ocp
 ```
 
-`ocp fmt` 输出规范文本，会丢失手工排版和注释。比较两个文件后再决定是否用 `-w` 覆盖原稿。`ocp parse --json` 和 `ocp export --format json` 都输出工程数据。详见[命令行](cli.md)。
+`ocp fmt` 输出规范文本并保留 `//` 注释，同时规范化空白与声明顺序。比较两个文件后再决定是否用 `-w` 覆盖原稿。`ocp parse --json` 和 `ocp export --format json` 都输出工程数据。详见[命令行](cli.md)。
 
 ## 构建文档站点
 

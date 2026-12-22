@@ -450,6 +450,22 @@ fn capture_export_snapshot(
     let plugins = plugins?;
     let mut inner = state.lock_inner();
     plugins.validate(&inner)?;
+    if let Some(authored) = inner.authored.as_ref() {
+        let missing = oc_engine::authored_routes::missing_sfz_samples(
+            &authored.project,
+            plugins.media.root(),
+        )?;
+        if !missing.is_empty() {
+            return Err(ExportError::Failed(format!(
+                "SFZ sampler resource preflight failed:\n{}",
+                missing
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )));
+        }
+    }
     let mut project = plugins.project.unwrap_or_else(|| inner.project.clone());
     overrides.apply_to(&mut project)?;
     let sample_rate = plugins.sample_rate;
@@ -1511,6 +1527,12 @@ pub struct RangeRenderResult {
     pub window: Option<&'static str>,
     /// The bus whose return this file contains, when one was requested.
     pub bus: Option<String>,
+    /// True when one or more SFZ sampler layers referenced missing sample files.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub partial_render: bool,
+    /// Structured missing SFZ sample diagnostics when `partial_render` is true.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_sfz_samples: Vec<oc_engine::authored_routes::MissingSfzSample>,
 }
 
 /// Binds an excerpt to the working document that actually rendered it.
@@ -1781,9 +1803,16 @@ fn stage_window_filtered<'a>(
         mut evidence,
         start,
         end,
+        missing_sfz_samples,
     ) = {
         let inner = state.lock_inner();
         plugins.validate(&inner)?;
+        let missing_sfz_samples = if let Some(authored) = inner.authored.as_ref() {
+            oc_engine::authored_routes::missing_sfz_samples(&authored.project, plugins.media.root())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let project = plugins.project.unwrap_or_else(|| inner.project.clone());
         if plugins.rows.is_none()
             && let Some(tracks) = &request.tracks
@@ -1839,6 +1868,7 @@ fn stage_window_filtered<'a>(
             }),
             start,
             end,
+            missing_sfz_samples,
         )
     };
 
@@ -2045,6 +2075,8 @@ fn stage_window_filtered<'a>(
                 oc_engine::render_cache::RangeWindowPath::Silent => "silent",
             }),
             bus: tapped_bus.map(str::to_owned),
+            partial_render: !missing_sfz_samples.is_empty(),
+            missing_sfz_samples,
         },
         samples: rendered.audio,
         output: destination,
@@ -2113,6 +2145,10 @@ pub struct AuditionRangeResult {
     pub audio: AuditionAudio,
     #[serde(skip_serializing_if = "is_false")]
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub partial_render: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_sfz_samples: Vec<oc_engine::authored_routes::MissingSfzSample>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -2197,6 +2233,8 @@ fn audition_range_with_handoff(
             },
         },
         truncated,
+        partial_render: rendered.partial_render,
+        missing_sfz_samples: rendered.missing_sfz_samples,
     })
 }
 

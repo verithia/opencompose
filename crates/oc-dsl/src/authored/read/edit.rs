@@ -32,12 +32,14 @@ struct Entry {
     after: usize,
     spent: bounds::Budget,
     warnings: usize,
+    lengths: LengthSpellings,
 }
 
 pub(super) struct Index {
     remaining: bounds::Budget,
     entries: Vec<(usize, Entry)>,
     warnings: usize,
+    pub(super) all_lengths: LengthSpellings,
 }
 
 impl Reader {
@@ -48,6 +50,10 @@ impl Reader {
             index.remaining = self.budget;
             let warnings = self.warnings.total() - index.warnings;
             index.warnings += warnings;
+            let lengths = std::mem::take(&mut self.lengths);
+            if !lengths.is_empty() {
+                index.all_lengths.merge(&lengths);
+            }
             index.entries.push((
                 line.span.start(),
                 Entry {
@@ -56,6 +62,7 @@ impl Reader {
                     after: self.lines.len(),
                     spent,
                     warnings,
+                    lengths,
                 },
             ));
         }
@@ -81,6 +88,7 @@ impl<'s> EditSession<'s> {
             remaining: reader.budget,
             entries: Vec::new(),
             warnings: 0,
+            all_lengths: LengthSpellings::default(),
         });
         let document = read_document(text, limits, &mut reader)?;
         let mut index = reader.index.expect("editor records declaration boundaries");
@@ -248,7 +256,6 @@ impl RefreshBase<'_> {
         let last = declaration.span.end();
         let limits = self.limits;
         if text.len() > limits.max_source_bytes()
-            || !self.project.length_spellings.is_empty()
             || replaced.end > last
             || text.len().checked_sub(self.old_len - replaced.end)? < replaced.start
         {
@@ -274,7 +281,7 @@ impl RefreshBase<'_> {
         };
         if line.text.split_whitespace().next() != declaration.keyword.as_deref()
             || line.span.start() != 0
-            || !changed.project.length_spellings.is_empty()
+            || (!entry.lengths.is_empty() && entry.lengths != changed.project.length_spellings)
         {
             return None;
         }
@@ -283,10 +290,14 @@ impl RefreshBase<'_> {
         let spent = available.spent(reader.budget);
         let mut index = Arc::clone(self.index);
         let warnings = splice::warning_count(&changed.warnings);
-        if spent != entry.spent || warnings != entry.warnings {
+        if spent != entry.spent
+            || warnings != entry.warnings
+            || entry.lengths != changed.project.length_spellings
+        {
             let entry = &mut Arc::make_mut(&mut index)[i];
             entry.spent = spent;
             entry.warnings = warnings;
+            entry.lengths = changed.project.length_spellings.clone();
         }
         Some(Refreshed {
             old_span: declaration.span,
@@ -402,6 +413,9 @@ impl Owner {
                 next.buses[i] = bus;
             }
             Self::Master => next.master = part.master,
+        }
+        if !part.length_spellings.is_empty() {
+            next.length_spellings.merge(&part.length_spellings);
         }
         Some(next)
     }
