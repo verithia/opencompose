@@ -196,7 +196,7 @@ impl Drop for Batch<'_> {
 
 enum Delivery {
     Reply(Value),
-    Committed { commit: Commit, recorded: bool },
+    Committed { commit: Box<Commit>, recorded: bool },
 }
 
 /// Sanitize and bound a backend failure message before sending it across the
@@ -448,7 +448,7 @@ impl Client<'_> {
             .and_then(|calls| self.execute(binding, version, &meta, calls, &mut receipt, &tools));
         let mut reply = match delivery {
             Ok(Delivery::Committed { commit, recorded }) => {
-                return Ok(receipt.acknowledge(commit, recorded));
+                return Ok(receipt.acknowledge(*commit, recorded));
             }
             Ok(Delivery::Reply(reply)) => reply,
             Err(error) => error.reply(),
@@ -1124,6 +1124,9 @@ impl Client<'_> {
             }));
         }
         commit.reply["result"] = result;
-        Ok(Delivery::Committed { commit, recorded })
+        Ok(Delivery::Committed {
+            commit: Box::new(commit),
+            recorded,
+        })
     }
 }
