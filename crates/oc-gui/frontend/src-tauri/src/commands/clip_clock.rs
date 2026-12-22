@@ -130,6 +130,231 @@ pub async fn clip_clock(
     request.publish(&mut state.lock_inner(), next)
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipClockMapRequest {
+    base: super::clip_scoped::Base,
+    change: ClockMapChange,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum ClockMapChange {
+    TempoMap {
+        points: Vec<oc_dsl::ast::TempoPoint>,
+    },
+    TimeSigMap {
+        points: Vec<oc_dsl::ast::TimeSigPoint>,
+    },
+}
+
+#[tauri::command]
+pub async fn clip_set_clock_map(
+    request: ClipClockMapRequest,
+    state: tauri::State<'_, AppState>,
+) -> Result<EditReply, crate::state::clip_document::Issue> {
+    clip_set_clock_map_inner(&state, request).await
+}
+
+async fn clip_set_clock_map_inner(
+    state: &AppState,
+    request: ClipClockMapRequest,
+) -> Result<EditReply, crate::state::clip_document::Issue> {
+    use crate::state::clip_document::Issue;
+    let label = match &request.change {
+        ClockMapChange::TempoMap { .. } => "Edit tempo map",
+        ClockMapChange::TimeSigMap { .. } => "Edit time signature map",
+    };
+    super::clip_scoped::edit_staged(
+        state,
+        request.base,
+        label,
+        move |mut project, session, _, _| {
+            let proof = session.map(|s| &**s);
+            match request.change {
+                ClockMapChange::TempoMap { points } => {
+                    for p in &points {
+                        if !p.bpm.is_finite() || !(20.0..=999.0).contains(&p.bpm) {
+                            return Err(Issue::refusal(
+                                "clip.tempo_range",
+                                "Tempo map BPM must be between 20 and 999.",
+                            ));
+                        }
+                    }
+                    if project.clock.tempo_map == points {
+                        return Ok(None);
+                    }
+                    project.clock.tempo_map = points;
+                }
+                ClockMapChange::TimeSigMap { points } => {
+                    for p in &points {
+                        if p.numerator == 0
+                            || p.numerator > 32
+                            || !p.denominator.is_power_of_two()
+                            || p.denominator > 64
+                        {
+                            return Err(Issue::refusal(
+                                "clip.meter_range",
+                                "Invalid time signature in map.",
+                            ));
+                        }
+                    }
+                    if project.clock.time_sig_map == points {
+                        return Ok(None);
+                    }
+                    project.clock.time_sig_map = points;
+                }
+            }
+            Candidate::from_edit_reusing(project, proof, |canonical| {
+                Ok(canonical.source.text.to_owned())
+            })
+            .map(Some)
+        },
+        |_| Ok(()),
+    )
+    .await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipMarkerRequest {
+    base: super::clip_scoped::Base,
+    action: MarkerAction,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum MarkerAction {
+    Add {
+        name: String,
+        position: oc_dsl::ast::BarBeat,
+    },
+    Move {
+        name: String,
+        position: oc_dsl::ast::BarBeat,
+    },
+    Rename {
+        name: String,
+        new_name: String,
+    },
+    Remove {
+        name: String,
+    },
+}
+
+fn bar_beat_to_position(
+    bb: &oc_dsl::ast::BarBeat,
+    project: &Project,
+) -> Result<oc_dsl::position::Position, crate::state::clip_document::Issue> {
+    let text = if bb.subdivision > 0 {
+        format!("{}:{}.{}", bb.bar, bb.beat, bb.subdivision)
+    } else {
+        format!("{}:{}", bb.bar, bb.beat)
+    };
+    oc_dsl::position::parse_position(
+        &text,
+        oc_dsl::position::PositionContext::Project,
+        Some(&project.properties()),
+    )
+    .map_err(|e| crate::state::clip_document::Issue::refusal("clip.position", e.to_string()))
+}
+
+#[tauri::command]
+pub async fn clip_edit_markers(
+    request: ClipMarkerRequest,
+    state: tauri::State<'_, AppState>,
+) -> Result<EditReply, crate::state::clip_document::Issue> {
+    clip_edit_markers_inner(&state, request).await
+}
+
+async fn clip_edit_markers_inner(
+    state: &AppState,
+    request: ClipMarkerRequest,
+) -> Result<EditReply, crate::state::clip_document::Issue> {
+    use crate::state::clip_document::Issue;
+    let label = match &request.action {
+        MarkerAction::Add { .. } => "Add marker",
+        MarkerAction::Move { .. } => "Move marker",
+        MarkerAction::Rename { .. } => "Rename marker",
+        MarkerAction::Remove { .. } => "Remove marker",
+    };
+    super::clip_scoped::edit_staged(
+        state,
+        request.base,
+        label,
+        move |mut project, session, _, _| {
+            let proof = session.map(|s| &**s);
+            match request.action {
+                MarkerAction::Add { name, position } => {
+                    let trimmed = name.trim();
+                    if trimmed.is_empty() {
+                        return Err(Issue::refusal(
+                            "clip.marker_name",
+                            "Marker name cannot be empty.",
+                        ));
+                    }
+                    if project.markers.iter().any(|m| m.name == trimmed) {
+                        return Err(Issue::refusal(
+                            "clip.marker_exists",
+                            format!("A marker named '{trimmed}' already exists."),
+                        ));
+                    }
+                    let pos = bar_beat_to_position(&position, &project)?;
+                    project.markers.push(oc_dsl::authored::Marker {
+                        name: trimmed.to_owned(),
+                        position: pos,
+                    });
+                }
+                MarkerAction::Move { name, position } => {
+                    let pos = bar_beat_to_position(&position, &project)?;
+                    let Some(marker) = project.markers.iter_mut().find(|m| m.name == name) else {
+                        return Err(super::clip_scoped::target());
+                    };
+                    if marker.position == pos {
+                        return Ok(None);
+                    }
+                    marker.position = pos;
+                }
+                MarkerAction::Rename { name, new_name } => {
+                    let trimmed = new_name.trim();
+                    if trimmed.is_empty() {
+                        return Err(Issue::refusal(
+                            "clip.marker_name",
+                            "Marker name cannot be empty.",
+                        ));
+                    }
+                    if name == trimmed {
+                        return Ok(None);
+                    }
+                    if project.markers.iter().any(|m| m.name == trimmed) {
+                        return Err(Issue::refusal(
+                            "clip.marker_exists",
+                            format!("A marker named '{trimmed}' already exists."),
+                        ));
+                    }
+                    let Some(marker) = project.markers.iter_mut().find(|m| m.name == name) else {
+                        return Err(super::clip_scoped::target());
+                    };
+                    marker.name = trimmed.to_owned();
+                }
+                MarkerAction::Remove { name } => {
+                    let before = project.markers.len();
+                    project.markers.retain(|m| m.name != name);
+                    if project.markers.len() == before {
+                        return Err(super::clip_scoped::target());
+                    }
+                }
+            }
+            Candidate::from_edit_reusing(project, proof, |canonical| {
+                Ok(canonical.source.text.to_owned())
+            })
+            .map(Some)
+        },
+        |_| Ok(()),
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,5 +528,122 @@ mod tests {
                 Err(ClipClockError::Mapped)
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn clip_clock_map_and_markers_round_trip_and_undo() {
+        let (_dir, state) = opened();
+        let base = super::super::clip_scoped::Base::capture(&state.lock_inner());
+        clip_set_clock_map_inner(
+            &state,
+            ClipClockMapRequest {
+                base,
+                change: ClockMapChange::TempoMap {
+                    points: vec![
+                        oc_dsl::ast::TempoPoint {
+                            position: oc_dsl::ast::BarBeat::new(1, 1, 0),
+                            offset_quarters: 0.0,
+                            bpm: 120.0,
+                        },
+                        oc_dsl::ast::TempoPoint {
+                            position: oc_dsl::ast::BarBeat::new(4, 1, 0),
+                            offset_quarters: 0.0,
+                            bpm: 140.0,
+                        },
+                    ],
+                },
+            },
+        )
+        .await
+        .expect("set tempo map");
+        assert_eq!(
+            state
+                .lock_inner()
+                .authored
+                .as_ref()
+                .unwrap()
+                .project
+                .clock
+                .tempo_map
+                .len(),
+            2
+        );
+
+        let base = super::super::clip_scoped::Base::capture(&state.lock_inner());
+        clip_edit_markers_inner(
+            &state,
+            ClipMarkerRequest {
+                base,
+                action: MarkerAction::Add {
+                    name: "Chorus".into(),
+                    position: oc_dsl::ast::BarBeat::new(2, 1, 0),
+                },
+            },
+        )
+        .await
+        .expect("add marker");
+
+        let base = super::super::clip_scoped::Base::capture(&state.lock_inner());
+        let dup = clip_edit_markers_inner(
+            &state,
+            ClipMarkerRequest {
+                base,
+                action: MarkerAction::Add {
+                    name: "Chorus".into(),
+                    position: oc_dsl::ast::BarBeat::new(3, 1, 0),
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(dup.code, "clip.marker_exists");
+
+        let base = super::super::clip_scoped::Base::capture(&state.lock_inner());
+        clip_edit_markers_inner(
+            &state,
+            ClipMarkerRequest {
+                base,
+                action: MarkerAction::Rename {
+                    name: "Chorus".into(),
+                    new_name: "Hook".into(),
+                },
+            },
+        )
+        .await
+        .expect("rename marker");
+        assert_eq!(
+            state
+                .lock_inner()
+                .authored
+                .as_ref()
+                .unwrap()
+                .project
+                .markers[0]
+                .name,
+            "Hook"
+        );
+
+        let base = super::super::clip_scoped::Base::capture(&state.lock_inner());
+        clip_edit_markers_inner(
+            &state,
+            ClipMarkerRequest {
+                base,
+                action: MarkerAction::Remove {
+                    name: "Hook".into(),
+                },
+            },
+        )
+        .await
+        .expect("remove marker");
+        assert!(
+            state
+                .lock_inner()
+                .authored
+                .as_ref()
+                .unwrap()
+                .project
+                .markers
+                .is_empty()
+        );
     }
 }

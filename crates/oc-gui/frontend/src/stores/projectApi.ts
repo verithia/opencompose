@@ -313,6 +313,32 @@ export const makePlacementUnique = (placement: number, name: string, expectedRev
   invoke<EditReply>("clip_operation", {
     request: { action: "make_unique", placement_id: placement, name, expected_revision: expectedRevision },
   });
+export const splitPlacement = (placement: number, position: string, expectedRevision: number, name?: string) =>
+  invoke<EditReply>("clip_operation", {
+    request: { action: "split", placement_id: placement, position, ...(name ? { name } : {}), expected_revision: expectedRevision },
+  });
+export const duplicatePlacement = (placement: number, expectedRevision: number, deltaQuarters?: number) =>
+  invoke<EditReply>("clip_operation", {
+    request: {
+      action: "duplicate",
+      placement_id: placement,
+      ...(deltaQuarters !== undefined ? { delta_quarters: deltaQuarters } : {}),
+      expected_revision: expectedRevision,
+    },
+  });
+export const clipSetClockMap = (
+  base: ClipBase,
+  change: { kind: "tempo_map"; points: import("../types/project").TempoPoint[] }
+    | { kind: "time_sig_map"; points: import("../types/project").TimeSigPoint[] },
+) => invoke<EditReply>("clip_set_clock_map", { request: { base, change } });
+
+export type ClipMarkerAction =
+  | { kind: "add"; name: string; position: import("../types/project").BarBeat }
+  | { kind: "move"; name: string; position: import("../types/project").BarBeat }
+  | { kind: "rename"; name: string; new_name: string }
+  | { kind: "remove"; name: string };
+export const clipEditMarkers = (base: ClipBase, action: ClipMarkerAction) =>
+  invoke<EditReply>("clip_edit_markers", { request: { base, action } });
 export const updateDsl = (edit: string | SourcePatch) => invoke<EditReply>("update_dsl", sourceArgs(edit));
 export const previewDrumPad = (presetName: string, note: number, velocity: number | undefined, startPaused: boolean) =>
   startNativeAudio(() => invoke<void>("preview_drum_pad", { presetName, note, velocity: velocity ?? null, startPaused }));

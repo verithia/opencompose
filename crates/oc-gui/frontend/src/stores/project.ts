@@ -1345,6 +1345,12 @@ function trimPlacement(placement: number, edge: "start" | "end", position: strin
 function makePlacementUnique(placement: number, name: string, expected: number) {
   return placementEdit(expected, () => api.makePlacementUnique(placement, name, expected));
 }
+function splitPlacement(placement: number, position: string, expected: number, name?: string) {
+  return placementEdit(expected, () => api.splitPlacement(placement, position, expected, name));
+}
+function duplicatePlacement(placement: number, expected: number, deltaQuarters?: number) {
+  return placementEdit(expected, () => api.duplicatePlacement(placement, expected, deltaQuarters));
+}
 
 // A published clip edit can rebuild clip forms. Its write claim
 // survives navigation and belongs to the document that submitted it.
@@ -1971,8 +1977,13 @@ function setTimeSignature(numerator: number, denominator: number, target = clock
 /** Persist a whole map as one undo entry; an empty map reverts to project BPM. */
 async function setTempoMap(points: TempoPoint[]): Promise<boolean> {
   if (authored()) {
-    setError(i18n.t("tempoLane.clipSource"));
-    return false;
+    try {
+      return await scopedEdit(documentRevision(), base =>
+        api.clipSetClockMap(base, { kind: "tempo_map", points }));
+    } catch (e) {
+      setError(typeof e === "object" && e && "message" in e ? String((e as { message: unknown }).message) : String(e));
+      return false;
+    }
   }
   try {
     const snap = await api.setTempoMap(points);
@@ -1986,8 +1997,13 @@ async function setTempoMap(points: TempoPoint[]): Promise<boolean> {
 
 async function setTimeSigMap(points: TimeSigPoint[]): Promise<boolean> {
   if (authored()) {
-    setError(i18n.t("tempoLane.clipSource"));
-    return false;
+    try {
+      return await scopedEdit(documentRevision(), base =>
+        api.clipSetClockMap(base, { kind: "time_sig_map", points }));
+    } catch (e) {
+      setError(typeof e === "object" && e && "message" in e ? String((e as { message: unknown }).message) : String(e));
+      return false;
+    }
   }
   try {
     const snap = await api.setTimeSigMap(points);
@@ -2004,7 +2020,8 @@ async function setTimeSigMap(points: TimeSigPoint[]): Promise<boolean> {
 // ============================================================================
 
 function markerNames(): Set<string> {
-  return new Set((project.markers ?? []).map((marker) => marker.name));
+  const authoredMarkers = (authored()?.project as { markers?: { name: string }[] } | undefined)?.markers;
+  return new Set((authoredMarkers ?? project.markers ?? []).map((marker) => marker.name));
 }
 
 /** `Marker 1`, `Marker 2`, … — the next name no marker holds yet. */
@@ -2019,10 +2036,14 @@ async function addMarker(name: string, position: BarBeat): Promise<boolean> {
   setMarkerBusy(true);
   setMarkerError(null);
   try {
+    if (authored()) {
+      return await scopedEdit(documentRevision(), base =>
+        api.clipEditMarkers(base, { kind: "add", name, position }));
+    }
     applyWithUndo(await api.addMarker(name, position));
     return true;
   } catch (e) {
-    setMarkerError(String(e));
+    setMarkerError(typeof e === "object" && e && "message" in e ? String((e as { message: unknown }).message) : String(e));
     return false;
   } finally {
     setMarkerBusy(false);
@@ -2040,10 +2061,14 @@ async function moveMarker(name: string, position: BarBeat): Promise<boolean> {
   setMarkerBusy(true);
   setMarkerError(null);
   try {
+    if (authored()) {
+      return await scopedEdit(documentRevision(), base =>
+        api.clipEditMarkers(base, { kind: "move", name, position }));
+    }
     applyWithUndo(await api.moveMarker(name, position));
     return true;
   } catch (e) {
-    setMarkerError(String(e));
+    setMarkerError(typeof e === "object" && e && "message" in e ? String((e as { message: unknown }).message) : String(e));
     return false;
   } finally {
     setMarkerBusy(false);
@@ -2054,10 +2079,14 @@ async function renameMarker(name: string, newName: string): Promise<boolean> {
   setMarkerBusy(true);
   setMarkerError(null);
   try {
+    if (authored()) {
+      return await scopedEdit(documentRevision(), base =>
+        api.clipEditMarkers(base, { kind: "rename", name, new_name: newName }));
+    }
     applyWithUndo(await api.renameMarker(name, newName));
     return true;
   } catch (e) {
-    setMarkerError(String(e));
+    setMarkerError(typeof e === "object" && e && "message" in e ? String((e as { message: unknown }).message) : String(e));
     return false;
   } finally {
     setMarkerBusy(false);
@@ -2068,10 +2097,14 @@ async function removeMarker(name: string): Promise<boolean> {
   setMarkerBusy(true);
   setMarkerError(null);
   try {
+    if (authored()) {
+      return await scopedEdit(documentRevision(), base =>
+        api.clipEditMarkers(base, { kind: "remove", name }));
+    }
     applyWithUndo(await api.removeMarker(name));
     return true;
   } catch (e) {
-    setMarkerError(String(e));
+    setMarkerError(typeof e === "object" && e && "message" in e ? String((e as { message: unknown }).message) : String(e));
     return false;
   } finally {
     setMarkerBusy(false);
@@ -3080,6 +3113,8 @@ export const store = {
   movePlacement,
   trimPlacement,
   makePlacementUnique,
+  splitPlacement,
+  duplicatePlacement,
   scopedEdit,
   clipMenuPending,
   clipEditBlocked,

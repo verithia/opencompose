@@ -867,6 +867,14 @@ on it.
 - With either tool, drag a note to move it, drag its right edge to change its
   length or its left edge to trim its start. Right-click or right-drag over
   notes to erase them. Shift-click a note to add or remove it.
+- Open **Velocity** in the roll actions to edit note velocities directly on the
+  velocity lane (including **Ramp**, **+15% / −15%**, and **Compress**), or use
+  **Quantise**, **Humanise**, and **Legato** (also available from the Command
+  Palette).
+- In the clip arrangement, toggle **Tempo** in the footer to edit the project's
+  tempo and time-signature maps, right-click the ruler to add or manage
+  markers, and right-click a placement to **Split** at the playhead or
+  **Duplicate** (**Mod+D**).
 
 Erasing a note can leave a rest in the clip source to keep later notes in
 place or preserve the clip’s inferred length. If the timing depends on the

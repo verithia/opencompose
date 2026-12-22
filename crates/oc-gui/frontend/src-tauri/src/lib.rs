@@ -363,6 +363,8 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             // Project / DSL
             commands::clip_operation,
             commands::clip_clock,
+            commands::clip_set_clock_map,
+            commands::clip_edit_markers,
             commands::clip_create,
             commands::clip_label,
             commands::clip_track_solo,

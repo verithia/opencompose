@@ -19,6 +19,7 @@ fn move_grouped_inline(
         edge: None,
         position: None,
         name: None,
+        delta_quarters: None,
         expected_revision: ProjectRevision(previous.document.project.revision),
         expected_content_epoch: None,
     };

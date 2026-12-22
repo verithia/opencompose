@@ -88,7 +88,13 @@ impl PlacementOperation {
                 ..
             }
             | Edit::TrimBoundary { id, .. }
-            | Edit::MakeClipUnique { id, .. } => *id,
+            | Edit::MakeClipUnique { id, .. }
+            | Edit::Split { id, .. }
+            | Edit::Duplicate {
+                id,
+                scope: Scope::Single,
+                ..
+            } => *id,
             _ => return Err(unsupported_placement_edit()),
         };
         let proof = session.map(|session| &**session);
@@ -125,6 +131,7 @@ impl PlacementOperation {
                 Edit::MakeClipUnique { .. } => {
                     splice::isolate(&authored::parse_document(source)?, canonical, before)
                 }
+                Edit::Split { .. } | Edit::Duplicate { .. } => Ok(canonical.source.text.to_owned()),
                 _ => Err(unsupported_placement_edit()),
             }
         })

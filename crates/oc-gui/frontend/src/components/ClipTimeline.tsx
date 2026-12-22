@@ -24,6 +24,7 @@ import { ClipSpanIndex } from "../utils/clipSpanIndex";
 import { changedSlots } from "../utils/retainedSlots";
 import { clipInfo, instrumentCount, positionLabel } from "../utils/clipInfo";
 import { TextPromptDialog } from "./TextPromptDialog";
+import { TempoLane, TempoLaneHeader } from "./TempoLane";
 import { createInstrumentPicker } from "./InstrumentPicker";
 import { ClipThumbnail, type AutomationSeam } from "./ClipThumbnail";
 import { InlineTimelineName, labelActions, type RenameTarget } from "./TimelineLabels";
@@ -172,7 +173,13 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
   const [bounds, setBounds] = createSignal({ left: 0, right: 0 });
 
   const [prompt, setPrompt] = createSignal<{ placement: ClipRowPlacement; unique: boolean; track: number }>();
+  const [markerPrompt, setMarkerPrompt] = createSignal<{ kind: "add"; position: { bar: number; beat: number; subdivision: number } } | { kind: "rename"; name: string }>();
+  const [tempoLaneOpen, setTempoLaneOpen] = createSignal(false);
   const [rename, setRename] = createSignal<RenameTarget>();
+  const authoredMarkers = createMemo(() => {
+    const raw = (store.authored()?.project as { markers?: { name: string; position: { bar: number; beat: number; subdivision?: number } }[] } | undefined)?.markers;
+    return raw ?? store.project.markers ?? [];
+  });
   const [menuRow, setMenuRow] = createSignal<number>();
   const [openByRow, setOpenByRow] = createStore<Record<number, number | undefined>>({});
   const [revealedByRow, setRevealedByRow] = createStore<Record<number, number | undefined>>({});
@@ -629,6 +636,26 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
     if (p.shared) items.push({ label: t("arrangement.unique"), disabled: blocked(), onSelect: () => {
       if (current()) setPrompt({ placement: p, track: row.id, unique: true });
     } });
+    const playheadAt = cursor();
+    const canSplitAtCursor = Number.isFinite(playheadAt) && playheadAt > p.start + 1e-6 && playheadAt < p.end - 1e-6;
+    items.push(
+      {
+        label: t("menu.clip.split"),
+        disabled: blocked() || !canSplitAtCursor,
+        onSelect: () => {
+          if (current() && canSplitAtCursor) {
+            void edit(p.id, () => store.splitPlacement(p.id, snappedQuarterText(playheadAt, gridDivision()), revision));
+          }
+        },
+      },
+      {
+        label: t("menu.clip.duplicate"),
+        disabled: blocked(),
+        onSelect: () => {
+          if (current()) void edit(p.id, () => store.duplicatePlacement(p.id, revision));
+        },
+      },
+    );
     items.push({ label: t("arrangement.editSource"), onSelect: () => { if (current()) showClipSource(); } });
     if (sameTime.length > 1) {
       const overlaps = sameTime.map((v, i) => ({
@@ -697,7 +724,21 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
           <div ref={ruler} class="clip-bars" role="slider" tabIndex={0}
             aria-label={t("arrangement.seek")} aria-valuemin={0} aria-valuemax={Math.max(total(), displayedBeat())}
             aria-valuenow={displayedBeat()} aria-valuetext={positionLabel(clock(), displayedBeat())}
-            onPointerDown={e => gesture(e)}
+            onPointerDown={e => { if ((e.target as HTMLElement).closest(".clip-marker-flag")) return; gesture(e); }}
+            onContextMenu={e => {
+              e.preventDefault();
+              if (blocked()) return;
+              const q = snapQuarterToGrid(at(e.clientX), gridDivision());
+              const pos = clock().barBeatAt(q);
+              openContextMenu({
+                x: e.clientX,
+                y: e.clientY,
+                items: [{
+                  label: t("marker.add"),
+                  onSelect: () => { setMarkerPrompt({ kind: "add", position: { bar: pos.bar, beat: pos.beat, subdivision: pos.subdivision ?? 0 } }); },
+                }],
+              });
+            }}
             onKeyDown={e => {
               const step = 1 / gridDivision();
               const next = e.key === "ArrowLeft" ? Math.max(0, cursor() - step)
@@ -711,6 +752,31 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
                 <For each={marks().bars}>{bar => <span style={{ left: barLeft(bar) }}>{marks().labels.has(bar) ? bar : ""}</span>}</For>
               </div>
             </div>
+            <Show when={authoredMarkers().length}>
+              <div class="clip-markers-layer" style={{ width: px(spanWidth()) }}>
+                <For each={authoredMarkers()}>{marker => {
+                  const q = () => clock().quarterAt({ bar: marker.position.bar, beat: marker.position.beat, subdivision: marker.position.subdivision ?? 0 });
+                  return <button type="button" class="clip-marker-flag"
+                    style={{ left: `${(q() / total()) * 100}%` }}
+                    title={marker.name}
+                    onClick={e => { e.stopPropagation(); void store.seek(q()); }}
+                    onContextMenu={e => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (blocked()) return;
+                      openContextMenu({
+                        x: e.clientX,
+                        y: e.clientY,
+                        items: [
+                          { type: "heading", label: marker.name },
+                          { label: t("marker.rename"), onSelect: () => { setMarkerPrompt({ kind: "rename", name: marker.name }); } },
+                          { label: t("marker.delete"), danger: true, onSelect: () => void store.removeMarker(marker.name) },
+                        ],
+                      });
+                    }}>{marker.name}</button>;
+                }}</For>
+              </div>
+            </Show>
             <Show when={overDivider()} fallback={
               <i class="clip-cursor-head" aria-hidden="true" hidden={cursorOffset() < 0}
                 style={{ left: px(playheadX()) }} />
@@ -722,6 +788,12 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
             </Show>
           </div>
         </div>
+        <Show when={tempoLaneOpen()}>
+          <div class="clip-tempo-row">
+            <div class="clip-gutter clip-tempo-gutter"><TempoLaneHeader /></div>
+            <div class="clip-tempo-band"><TempoLane width={spanWidth()} pxPerBeat={scale()} /></div>
+          </div>
+        </Show>
         <div class="clip-lines">
           <div class="clip-grid-span" style={{ width: px(spanWidth()) }}>
             {beatTicks()}
@@ -912,6 +984,11 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
                       e.stopPropagation();
                       if (canSelectPlacement(placementId)) showClipEditor(placementId);
                     }
+                    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "d" && !e.isComposing && !blocked()) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      void edit(placementId, () => store.duplicatePlacement(placementId, store.documentRevision()));
+                    }
                     if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) context(e, row(), p());
                   }}
                   onContextMenu={e => context(e, row(), p())}
@@ -979,14 +1056,32 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
         <button class="zoom-step" aria-label={t("timeline.zoomIn")} onClick={() => zoom(1.5)}>+</button>
         <button class="zoom-step" aria-label={t("command.view.zoomToFit")} onClick={fit}>↔</button>
       </div>
-      <div class="timeline-zoom-bar"><label class="timeline-grid-label">{t("menu.grid.grid")}
-        <select class="timeline-grid-select" value={gridDivision()} onChange={e => setGridDivision(Number(e.currentTarget.value))}>
-          <For each={GRID_OPTIONS}>{option => <option value={option.value}>{gridOptionLabel(option)}</option>}</For>
-        </select>
-      </label></div>
+      <div class="timeline-zoom-bar">
+        <button type="button" class="clip-tempo-toggle" aria-pressed={tempoLaneOpen()}
+          onClick={() => setTempoLaneOpen(v => !v)}>{t("tempoLane.tempo")}</button>
+        <label class="timeline-grid-label">{t("menu.grid.grid")}
+          <select class="timeline-grid-select" value={gridDivision()} onChange={e => setGridDivision(Number(e.currentTarget.value))}>
+            <For each={GRID_OPTIONS}>{option => <option value={option.value}>{gridOptionLabel(option)}</option>}</For>
+          </select>
+        </label>
+      </div>
     </div>
     <Show when={rename()} keyed>{target => <InlineTimelineName target={target}
       close={() => { if (rename() === target) setRename(undefined); }} />}</Show>
+    <Show when={markerPrompt()} keyed>{mp => (
+      <TextPromptDialog
+        title={t(mp.kind === "add" ? "marker.add" : "marker.rename")}
+        initial={mp.kind === "add" ? `Marker ${authoredMarkers().length + 1}` : mp.name}
+        onCancel={() => setMarkerPrompt(undefined)}
+        onConfirm={value => {
+          setMarkerPrompt(undefined);
+          const trimmed = value.trim();
+          if (!trimmed) return;
+          if (mp.kind === "add") void store.addMarker(trimmed, mp.position);
+          else void store.renameMarker(mp.name, trimmed);
+        }}
+      />
+    )}</Show>
     <Show when={prompt()} keyed>{item => {
       const p = item.placement;
       const revision = store.documentRevision();

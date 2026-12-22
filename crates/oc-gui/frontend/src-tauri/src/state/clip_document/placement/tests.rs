@@ -21,6 +21,7 @@ fn operation(doc: &Candidate, action: Action, row: usize) -> ClipOperation {
         edge: None,
         position: None,
         name: copying.then(|| "copy".into()),
+        delta_quarters: None,
         expected_revision: ProjectRevision(0),
         expected_content_epoch: None,
     }
@@ -272,4 +273,25 @@ fn alias_headers_use_source_ordinals_and_keep_reassigned_session_ids() {
         Position::from_quarters(Rational::from_i128(5))
     );
     assert!(next.source.ends_with("| length: h // take\n"));
+}
+
+#[test]
+fn split_and_duplicate_placement_operations_stage_valid_authored_documents() {
+    let source = "@project \"Edit\"\n  tempo: 120\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip riff\n  - v | preset: p\n    C4 h\n    E4 h\n@track Lead\n  clip: riff [0 - 4]\n";
+    let doc = Candidate::parse(source.to_owned()).unwrap();
+
+    // Split at 2q produces two contiguous placements [0 - 2] and [2 - 4].
+    let mut split = operation(&doc, Action::Split, 0);
+    split.position = Some("2q".into());
+    let after_split = split
+        .stage(doc.document.project.clone(), &doc.source)
+        .expect("split placement");
+    assert_eq!(after_split.document.project.tracks[0].placements.len(), 2);
+
+    // Duplicate the original placement (defaults to its 4q span -> places copy at [4 - 8]).
+    let dup = operation(&doc, Action::Duplicate, 0);
+    let after_dup = dup
+        .stage(doc.document.project, &doc.source)
+        .expect("duplicate placement");
+    assert_eq!(after_dup.document.project.tracks[0].placements.len(), 2);
 }
