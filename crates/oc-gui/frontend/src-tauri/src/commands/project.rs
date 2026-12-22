@@ -178,6 +178,7 @@ pub(crate) fn new_project_document(name: String) -> Project {
 /// token that installs the document, so a directory listing taken after the
 /// response names the project the panel already shows. The graph stays cold
 /// for the caller's warm-up.
+#[cfg(test)]
 pub(crate) fn create_project_in(
     inner: &mut AppStateInner,
     path: Option<PathBuf>,
@@ -767,8 +768,26 @@ pub(super) fn create_requested_project(
     if starter {
         create_starter_project_in(inner, path)
     } else {
-        create_project_in(inner, Some(path))
+        create_empty_clip_project_in(inner, path)
     }
+}
+
+pub(crate) fn create_empty_clip_project_in(
+    inner: &mut AppStateInner,
+    path: PathBuf,
+) -> Result<ProjectSnapshot, ProjectError> {
+    let name = path
+        .file_stem()
+        .map(|name| name.to_string_lossy().into_owned());
+    let lease = ProjectLease::acquire(&path).map_err(ProjectError::from_lock)?;
+    let candidate =
+        crate::state::clip_document::Candidate::from_project(oc_dsl::authored::Project {
+            name,
+            version: Some(oc_dsl::DSL_VERSION.into()),
+            ..Default::default()
+        })
+        .map_err(|error| ProjectError::other(error.message))?;
+    install_clip_project_leased(inner, path, candidate, true, lease)
 }
 
 /// Keep a recovery copy of unsaved work before a replacement destroys it.

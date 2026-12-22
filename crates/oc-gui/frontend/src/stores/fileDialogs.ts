@@ -1,5 +1,5 @@
 /** Native project file dialogs shared by the toolbar, the menus and commands. */
-import { store, type ProjectReader } from "./project";
+import { store, type ProjectTemplate } from "./project";
 import { importAlignedStems } from "./api";
 import { i18n } from "./i18n";
 import { projectPickerTarget, workspaceStore } from "./workspace";
@@ -51,8 +51,8 @@ export async function openAlignedStemsDialog() {
   }
 }
 
-export async function openFileDialog(reader: ProjectReader = "clip") {
-  await workspaceStore.openProjectFile(reader, "toolbar");
+export async function openFileDialog() {
+  await workspaceStore.openProjectFile("toolbar");
 }
 
 /** `untitled.ocp` beside the open project, or in the workspace folder. */
@@ -72,7 +72,7 @@ function projectPath(picked: string): string {
  * place. Every project has a file from the start, because its edit history is
  * kept beside it.
  */
-export async function newProjectDialog(kind: ProjectReader | "starter" = "clip") {
+export async function newProjectDialog(kind: ProjectTemplate = "clip") {
   if (workspaceStore.busy() || store.loading()) return;
   const owner = store.beginDocumentDecision({ reportBusy: true });
   if (!owner) return;
@@ -81,8 +81,7 @@ export async function newProjectDialog(kind: ProjectReader | "starter" = "clip")
     const current = projectPickerTarget();
     const { save } = await import("@tauri-apps/plugin-dialog");
     const picked = await save({
-      title: i18n.t(kind === "score" ? "workspace.newScoreProject"
-        : kind === "starter" ? "workspace.starterProject" : "workspace.newProject"),
+      title: i18n.t(kind === "starter" ? "workspace.starterProject" : "workspace.newProject"),
       defaultPath: newProjectDefaultPath(),
       filters: [{ name: "OpenCompose", extensions: ["ocp"] }],
     });

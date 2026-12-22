@@ -481,8 +481,6 @@ describe("Toolbar", () => {
     const items = [...container.querySelectorAll(".toolbar-menu-item")].map((item) => item.textContent?.trim());
     expect(items).toEqual([
       "Switch workspace…",
-      "New score project",
-      "Open score project…",
       "Save As…Cmd/Ctrl+Shift+S",
       "Move Project…",
       "Recover autosave…",

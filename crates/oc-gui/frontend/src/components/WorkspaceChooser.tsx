@@ -106,13 +106,6 @@ export function WorkspaceChooser(props: { onClose?: () => void }) {
                       >
                         <span class="workspace-project-name">{project.name}</span>
                       </button>
-                      <button
-                        type="button"
-                        class="workspace-project-score"
-                        aria-label={i18n.t("workspace.asScoreNamed", { name: project.name })}
-                        disabled={workspaceStore.busy()}
-                        onClick={() => void workspaceStore.openProject(project.path, "score")}
-                      >{i18n.t("workspace.asScore")}</button>
                     </li>
                   )}
                 </For>
@@ -189,20 +182,6 @@ export function WorkspaceChooser(props: { onClose?: () => void }) {
             disabled={workspaceStore.busy()}
             onClick={() => void workspaceStore.newProjectHere()}
           >{i18n.t("workspace.newProject")}</button>
-        </Show>
-        <button
-          type="button"
-          class="workspace-action workspace-action-open-score"
-          disabled={workspaceStore.busy()}
-          onClick={() => void workspaceStore.openProjectFile("score")}
-        >{i18n.t("workspace.openScoreProject")}</button>
-        <Show when={workspaceStore.startSurface()}>
-          <button
-            type="button"
-            class="workspace-action workspace-action-new-score"
-            disabled={workspaceStore.busy()}
-            onClick={() => void workspaceStore.newProjectHere("score")}
-          >{i18n.t("workspace.newScoreProject")}</button>
           <button
             type="button"
             class="workspace-action workspace-action-starter-project"

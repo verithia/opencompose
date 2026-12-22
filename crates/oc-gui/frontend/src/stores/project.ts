@@ -963,7 +963,7 @@ async function initStartupProject(publishWorkspace?: ProjectOpenScope["publishWo
   try {
     const path = await api.takeStartupProject();
     supplied = !!path;
-    if (path) await openFile(path, "clip", undefined, { restoreWorkspace: true, publishWorkspace });
+    if (path) await openFile(path, undefined, { restoreWorkspace: true, publishWorkspace });
   } catch (e) { setError(String(e)); }
   await recoveryStore.checkOnStartup();
   return supplied;
@@ -1036,7 +1036,7 @@ async function moveProject(to: string, base = captureDocumentBase()): Promise<bo
   } finally { release(); }
 }
 
-export type ProjectReader = "clip" | "score";
+export type ProjectTemplate = "clip" | "starter";
 
 /**
  * Create the named project at `path` in one command.
@@ -1044,10 +1044,10 @@ export type ProjectReader = "clip" | "score";
  * The name and the directory are part of the document before it is written, so
  * the workspace's New has no rename and no second save to sequence.
  */
-async function newProjectAt(path: string, template: ProjectReader | "starter" = "clip", owner?: DocumentDecision): Promise<boolean> {
+async function newProjectAt(path: string, template: ProjectTemplate = "clip", owner?: DocumentDecision): Promise<boolean> {
   if (template === "clip") return clipProject(path, true, owner);
   const base = replacementBase(Math.max(0, appliedRevision));
-  return installNewProject(() => api.newProjectAt(path, template === "starter" ? template : undefined, base), owner);
+  return installNewProject(() => api.newProjectAt(path, "starter", base), owner);
 }
 
 type ProjectOpenScope = { restoreWorkspace: boolean; publishWorkspace?: (scope: NonNullable<ProjectSnapshot["workspace_scope"]>) => void };
@@ -1104,42 +1104,9 @@ async function setProjectName(name: string): Promise<boolean> {
 }
 
 async function openFile(
-  path: string, reader: ProjectReader = "clip", owner?: DocumentDecision, scope?: ProjectOpenScope,
+  path: string, owner?: DocumentDecision, scope?: ProjectOpenScope,
 ): Promise<boolean> {
-  if (reader === "clip") return clipProject(path, false, owner, scope);
-  const expected = Math.max(0, appliedRevision);
-  const base = replacementBase(expected);
-  const loadEpoch = await prepareProjectReplacement(owner);
-  if (loadEpoch === null || loadEpoch !== projectLoadEpoch) return false;
-  setLoading(true);
-  invalidatePluginPanelCache();
-  try {
-    const started = performance.now();
-    const snap = await api.openFile(path, expected, base);
-    const fetched = performance.now();
-    if (loadEpoch !== projectLoadEpoch) return false;
-    applySnapshot(snap, loadEpoch);
-    const applied = performance.now();
-    log.info(
-      "project",
-      `gui: open ipc=${Math.round(fetched - started)}ms apply=${Math.round(applied - fetched)}ms`,
-    );
-    void restoreLoopForProject(filePath());
-    clearUndoHistory();
-    setSelectedTrackIndex(project.tracks.length > 0 ? 0 : null);
-    setEditorSelection(null);
-    setBlockSelection([]);
-    setClipClipboard(null);
-    void recoveryStore.checkAfterLoad();
-    return true;
-  } catch (e) {
-    // A refused open leaves the current document in place, so the next edit is
-    // an edit and not a load.
-    await cancelDocumentLoad(loadEpoch);
-    if (loadEpoch === projectLoadEpoch) setError(projectError(e));
-    return false;
-  }
-  finally { if (loadEpoch === projectLoadEpoch) setLoading(false); }
+  return clipProject(path, false, owner, scope);
 }
 
 let savePicker = 0;

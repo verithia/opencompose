@@ -14,7 +14,7 @@ const shortcuts = [
   ["panel.mixer", "view.toggleMixer"],
 ] as const;
 
-const start = `ocp session start --workspace "$work" --project "$work/song.ocp" --title Sketch --clips`;
+const start = `ocp session start --workspace "$work" --project "$work/song.ocp" --title Sketch`;
 const binding = `ocp session --host "$host" --session "$conversation" --workspace "$work" --project "$project"`;
 
 /** Read-only examples. Only the project editor applies text to a document. */

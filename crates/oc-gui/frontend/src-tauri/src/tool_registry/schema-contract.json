@@ -494,7 +494,7 @@
       "description": "Create a new empty project at an absolute .ocp path.",
       "properties": {
         "clips": {
-          "description": "Choose a strict clip document with true. Omitted selects the score workspace.",
+          "description": "Compatibility flag; true or omitted creates an authored clip document. False is rejected.",
           "type": "boolean"
         },
         "expected_revision": {
@@ -525,7 +525,7 @@
       "description": "Open an .ocp project from disk.",
       "properties": {
         "clips": {
-          "description": "Choose the strict clip reader with true. Omitted selects the score workspace.",
+          "description": "Compatibility flag; true or omitted opens with the authored clip reader. False is rejected.",
           "type": "boolean"
         },
         "expected_revision": {

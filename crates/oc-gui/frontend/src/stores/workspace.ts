@@ -10,7 +10,7 @@ import { admitWorkspaceView, captureDocumentDrafts, workspaceEpoch } from "./doc
  */
 import { createSignal } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
-import { store, type ProjectReader } from "./project";
+import { store, type ProjectTemplate } from "./project";
 import { i18n } from "./i18n";
 import { directoryOf } from "../ai/sessions";
 import type { ProjectWorkspaceScope } from "../types/project";
@@ -192,9 +192,9 @@ export function projectPickerTarget() {
   return () => !store.loading() && base() && store.dirty() === dirty && store.dslDraft() === draft && sameFields();
 }
 
-/** Both formats use .ocp. A rejected file never selects another reader. */
+/** Every project opens through the Authored Clip Mode reader. */
 async function openProject(
-  path: string | null, reader: ProjectReader = "clip", source: "workspace" | "toolbar" = "workspace",
+  path: string | null, source: "workspace" | "toolbar" = "workspace",
 ): Promise<boolean> {
   if (busy() || store.loading()) return false;
   const owner = store.beginDocumentDecision({ reportBusy: true });
@@ -217,7 +217,7 @@ async function openProject(
       const { open: pick } = await import("@tauri-apps/plugin-dialog");
       const defaultPath = scopePath() ?? (listed?.path || undefined);
       const picked = await pick({
-        title: i18n.t(reader === "score" ? "workspace.openScoreProject" : "workspace.openProject"),
+        title: i18n.t("workspace.openProject"),
         filters: [{ name: "OpenCompose", extensions: ["ocp"] }],
         ...(defaultPath ? { defaultPath } : {}),
       });
@@ -226,15 +226,10 @@ async function openProject(
       path = picked;
     }
     const before = store.documentIdentity().generation;
-    const opened = await store.openFile(path, reader, owner);
+    const opened = await store.openFile(path, owner);
     if (store.loading() || (store.documentIdentity().generation !== before && store.filePath() !== path)) return false;
     if (!opened) {
-      const hint = reader === "score"
-        ? i18n.t("workspace.scoreOpenFailed", { action: i18n.t("workspace.openProject") })
-        : i18n.t("workspace.clipOpenFailed", {
-          action: i18n.t("workspace.openScoreProject"),
-        });
-      return report([hint, store.error()].filter(Boolean).join(" "));
+      return report(store.error() ?? i18n.t("workspace.openFailed"));
     }
     // A rejected document must leave the conversation scope and recents alone.
     if (source === "workspace") {
@@ -257,8 +252,8 @@ async function openFolder(): Promise<void> {
   if (typeof picked === "string") await open(picked);
 }
 
-function openProjectFile(reader: ProjectReader = "clip", source: "workspace" | "toolbar" = "workspace") {
-  return openProject(null, reader, source);
+function openProjectFile(source: "workspace" | "toolbar" = "workspace") {
+  return openProject(null, source);
 }
 
 /** The first free `untitled*.ocp` name in the chosen directory. */
@@ -276,7 +271,7 @@ function freeProjectName(projects: WorkspaceProject[]): string {
  * Creates the first project in the chosen directory and opens it, so a folder
  * with no `.ocp` is a place to start rather than the end of the chooser.
  */
-async function newProjectHere(template: "starter" | ProjectReader = "clip"): Promise<boolean> {
+async function newProjectHere(template: ProjectTemplate = "clip"): Promise<boolean> {
   const current = view();
   const dir = current?.path;
   const selection = workspaceEpoch();
@@ -293,8 +288,7 @@ async function newProjectHere(template: "starter" | ProjectReader = "clip"): Pro
     const defaultPath = dir ? `${dir.replace(/[\\/]+$/, "")}/${name}` : name;
     const { save: pick } = await import("@tauri-apps/plugin-dialog");
     const picked = await pick({
-      title: i18n.t(template === "score" ? "workspace.newScoreProject"
-        : template === "starter" ? "workspace.starterProject" : "workspace.newProject"),
+      title: i18n.t(template === "starter" ? "workspace.starterProject" : "workspace.newProject"),
       defaultPath,
       filters: [{ name: "OpenCompose", extensions: ["ocp"] }],
     });

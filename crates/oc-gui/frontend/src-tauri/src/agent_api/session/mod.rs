@@ -269,7 +269,8 @@ impl Host {
             proof,
         }) = launch
         {
-            if !crate::project_data::is_sha256(&proof)
+            if !clips
+                || !crate::project_data::is_sha256(&proof)
                 || !workspace.is_absolute()
                 || !project.starts_with(&workspace)
                 || !project

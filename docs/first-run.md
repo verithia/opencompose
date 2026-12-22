@@ -129,8 +129,8 @@ original ending again.
 
 A terminal client can run project tools without a model. Follow
 [Run session tools from a terminal](terminal-sessions.md) to prepare matching
-builds and an isolated profile. `ocp session start` opens a saved clip project
-by default. Add `--score` for a score. Omit `--allow-edits` for read-only
+builds and an isolated profile. `ocp session start` opens a saved clip project.
+Omit `--allow-edits` for read-only
 access. With edit access, the windowless host saves permitted edits to that
 project.
 

@@ -1195,13 +1195,14 @@ fn desktop_terminal_rolls_back_an_exact_edit_with_a_stale_publication() {
 #[test]
 fn batch_rolls_back_failed_edits_and_redo_and_notifies_once_on_success() {
     let dir = tempfile::tempdir().unwrap();
-    let mut rig = Rig::new(dir.path(), false, None);
+    let mut rig = Rig::new(dir.path(), true, None);
     rig.as_desktop();
     let source = rig.source();
     let rev = rig.revision();
-    let name = |text: &str, revision| json!({"tool":"project_set_name","args":{"name":text,"expected_revision":revision}});
-    let calls = json!([name("First", rev), name("Last", rev)]);
-    let reply = rig.send(json!({"action":"invoke","calls":calls,"id":"pair"}));
+    let first = placement_move(&rig, "2:1");
+    let mut last = placement_move(&rig, "3:1");
+    last["args"]["expected_revision"] = json!(rev);
+    let reply = rig.send(json!({"action":"invoke","calls":[first, last],"id":"pair"}));
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(rig.revision(), rev + 1);
     assert_eq!(rig.state().lock_inner().undo.undo_entries().len(), 1);
@@ -1212,8 +1213,9 @@ fn batch_rolls_back_failed_edits_and_redo_and_notifies_once_on_success() {
     );
     let restored = rig.source();
     let revision = rig.revision();
+    let move_call = placement_move(&rig, "4:1");
     let failed = rig.send(json!({"action":"invoke","id":"invalid","calls":[
-        name("Not committed",revision),edit(&restored,"invalid",revision)]}));
+        move_call, edit(&restored, "invalid", revision)]}));
     assert_eq!(failed["ok"], false);
     assert_eq!(rig.source(), restored);
     assert_eq!(rig.revision(), revision);
@@ -1224,10 +1226,7 @@ fn batch_rolls_back_failed_edits_and_redo_and_notifies_once_on_success() {
         true
     );
     assert_ne!(rig.source(), source);
-    assert_eq!(
-        rig.state().lock_inner().project.name.as_deref(),
-        Some("Last")
-    );
+    assert!(rig.source().contains("3:1"), "{}", rig.source());
 }
 
 #[test]
@@ -1378,12 +1377,12 @@ fn cancellation_excludes_conflicts_and_checks_binding_again_before_publication()
 #[test]
 fn no_alternate_spelling_can_escape_authority_or_schema_checks() {
     let dir = tempfile::tempdir().unwrap();
-    let mut rig = Rig::new(dir.path(), false, None);
+    let mut rig = Rig::new(dir.path(), true, None);
     rig.host.edits = false;
     for tool in [
         "transport.play",
         "project.save",
-        "project_set_name",
+        "project_edit",
         "plugins.load",
         "plugin_pull",
         "sessions.new",
@@ -1394,10 +1393,6 @@ fn no_alternate_spelling_can_escape_authority_or_schema_checks() {
         assert_eq!(rig.call(tool, tool, json!({}))["code"], "unavailable");
     }
     assert_eq!(
-        rig.call("approve", "tracks.remove", json!({}))["code"],
-        "approval_required"
-    );
-    assert_eq!(
         rig.call("extra", "project.get", json!({"unexpected":true}))["code"],
         "invalid_args"
     );
@@ -1407,7 +1402,11 @@ fn no_alternate_spelling_can_escape_authority_or_schema_checks() {
     );
     rig.host.edits = true;
     assert_eq!(
-        rig.call("missing", "project.set.name", json!({"name":"Proposed"}))["code"],
+        rig.call(
+            "missing",
+            "project.edit",
+            json!({"path":"project","dsl":"@project \"x\""})
+        )["code"],
         "revision_required"
     );
     assert_eq!(
@@ -1807,72 +1806,76 @@ fn permission_updates_and_history_publication_exclude_each_other() {
 #[test]
 fn project_access_failure_before_install_leaves_no_conversation_and_allows_retry() {
     use std::io::ErrorKind;
-    for clips in [true, false] {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = dir.path().canonicalize().unwrap();
-        let project = workspace.join("song.ocp");
-        let sessions = workspace.join("sessions");
-        let store = || Store::new(sessions.clone());
-        let launch = || {
-            Some(Launch {
-                workspace: workspace.clone(),
-                project: project.clone(),
-                title: Some("Sketch".into()),
-                session: None,
-                clips,
-                allow_edits: false,
-                proof: make_token().unwrap(),
-            })
-        };
-        let state = AppState::new();
-        let revision = state.lock_inner().revision;
-        let missing = Host::open(&state, store(), launch()).err().unwrap();
-        assert_eq!(missing.startup_exit(), 6);
-        assert_eq!(missing.reply()["code"], "project_not_found");
-        assert!(!project.exists());
-        let source = if clips { CLIPS } else { SCORE };
-        fs::write(&project, source).unwrap();
-        for (kind, exit, code) in [
-            (ErrorKind::PermissionDenied, 7, "project_access_denied"),
-            (ErrorKind::TimedOut, 8, "project_access_timeout"),
-            (ErrorKind::Other, 9, "project_unavailable"),
-            (ErrorKind::NotFound, 6, "project_not_found"),
-        ] {
-            let failed = Host::open_with(&state, store(), launch(), |lease, limit| {
-                assert_eq!(lease.path(), project.as_path());
-                assert_eq!(
-                    limit,
-                    oc_dsl::source_map::SourceLimits::default()
-                        .document
-                        .max_encoded_bytes
-                );
-                Err(std::io::Error::new(kind, "private file name").into())
-            })
-            .err()
-            .unwrap();
-            assert_eq!(failed.startup_exit(), exit);
-            assert_eq!(failed.reply(), json!({"ok": false, "code":code}));
-            let inner = state.lock_inner();
-            assert_eq!(inner.revision, revision);
-            assert!(
-                inner.file_path.is_none()
-                    && inner.project_lock.is_none()
-                    && inner.session_lock.is_none()
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().canonicalize().unwrap();
+    let project = workspace.join("song.ocp");
+    let sessions = workspace.join("sessions");
+    let store = || Store::new(sessions.clone());
+    let launch_with = |clips: bool| {
+        Some(Launch {
+            workspace: workspace.clone(),
+            project: project.clone(),
+            title: Some("Sketch".into()),
+            session: None,
+            clips,
+            allow_edits: false,
+            proof: make_token().unwrap(),
+        })
+    };
+    let launch = || launch_with(true);
+    let state = AppState::new();
+    let revision = state.lock_inner().revision;
+    let rejected_score = Host::open(&state, store(), launch_with(false))
+        .err()
+        .unwrap();
+    assert_eq!(rejected_score.startup_exit(), 2);
+    assert_eq!(rejected_score.reply()["code"], "arguments");
+    let missing = Host::open(&state, store(), launch()).err().unwrap();
+    assert_eq!(missing.startup_exit(), 6);
+    assert_eq!(missing.reply()["code"], "project_not_found");
+    assert!(!project.exists());
+    let source = CLIPS;
+    fs::write(&project, source).unwrap();
+    for (kind, exit, code) in [
+        (ErrorKind::PermissionDenied, 7, "project_access_denied"),
+        (ErrorKind::TimedOut, 8, "project_access_timeout"),
+        (ErrorKind::Other, 9, "project_unavailable"),
+        (ErrorKind::NotFound, 6, "project_not_found"),
+    ] {
+        let failed = Host::open_with(&state, store(), launch(), |lease, limit| {
+            assert_eq!(lease.path(), project.as_path());
+            assert_eq!(
+                limit,
+                oc_dsl::source_map::SourceLimits::default()
+                    .document
+                    .max_encoded_bytes
             );
-            assert!(!sessions.exists());
-            assert_eq!(fs::read_to_string(&project).unwrap(), source);
-        }
-        fs::write(&project, [0xff]).unwrap();
-        let invalid = Host::open(&state, store(), launch()).err().unwrap();
-        assert_eq!(invalid.startup_exit(), 5);
-        assert!(!sessions.exists());
-        fs::write(&project, source).unwrap();
-        let host = Host::open(&state, store(), launch()).unwrap();
+            Err(std::io::Error::new(kind, "private file name").into())
+        })
+        .err()
+        .unwrap();
+        assert_eq!(failed.startup_exit(), exit);
+        assert_eq!(failed.reply(), json!({"ok": false, "code":code}));
         let inner = state.lock_inner();
-        assert_eq!(inner.file_path.as_ref(), Some(&project));
-        assert_eq!(inner.authored.is_some(), clips);
-        assert!(Binding::current(&host.id, &inner).is_ok());
+        assert_eq!(inner.revision, revision);
+        assert!(
+            inner.file_path.is_none()
+                && inner.project_lock.is_none()
+                && inner.session_lock.is_none()
+        );
+        assert!(!sessions.exists());
+        assert_eq!(fs::read_to_string(&project).unwrap(), source);
     }
+    fs::write(&project, [0xff]).unwrap();
+    let invalid = Host::open(&state, store(), launch()).err().unwrap();
+    assert_eq!(invalid.startup_exit(), 5);
+    assert!(!sessions.exists());
+    fs::write(&project, source).unwrap();
+    let host = Host::open(&state, store(), launch()).unwrap();
+    let inner = state.lock_inner();
+    assert_eq!(inner.file_path.as_ref(), Some(&project));
+    assert!(inner.authored.is_some());
+    assert!(Binding::current(&host.id, &inner).is_ok());
 }
 
 #[test]
@@ -2009,16 +2012,11 @@ fn desktop_open_after_ready(clips: bool, changed: bool) {
 }
 
 #[test]
-fn desktop_open_defers_to_late_score_edit() {
-    desktop_open_after_ready(false, true);
-}
-#[test]
 fn desktop_open_defers_to_late_clip_edit() {
     desktop_open_after_ready(true, true);
 }
 #[test]
-fn desktop_open_replaces_clean_score_and_clip() {
-    desktop_open_after_ready(false, false);
+fn desktop_open_replaces_clean_clip() {
     desktop_open_after_ready(true, false);
 }
 
@@ -2077,14 +2075,6 @@ fn changed_with_backup(clips: bool, replace: bool, existing: bool) {
     assert!(!rig.state().lock_inner().dirty);
 }
 
-#[test]
-fn standalone_score_moved_after_staging() {
-    changed_during_staging(false, false);
-}
-#[test]
-fn standalone_score_replaced_after_staging() {
-    changed_during_staging(false, true);
-}
 #[test]
 fn standalone_clips_moved_after_staging() {
     changed_during_staging(true, false);
