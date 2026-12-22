@@ -7,14 +7,18 @@ rust-version.workspace = true
 # The language components stay permissive so editors and other tools can
 # read `.ocp` projects; see README.md.
 license = "MIT OR Apache-2.0"
+homepage = "https://github.com/verithia/opencompose"
+readme = "../../README.md"
 description = "Language Server Protocol implementation for OpenCompose DSL"
+keywords = ["audio", "music", "dsl", "lsp"]
+categories = ["development-tools", "multimedia::audio"]
 
 [[bin]]
 name = "ocp-lsp"
 path = "src/main.rs"
 
 [dependencies]
-oc-dsl = { path = "../oc-dsl" }
+oc-dsl = { version = "0.1.0", path = "../oc-dsl" }
 tower-lsp = "0.20"
 tokio = { version = "1", features = ["full"] }
 serde.workspace = true

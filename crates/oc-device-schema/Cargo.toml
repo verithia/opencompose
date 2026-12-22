@@ -7,7 +7,11 @@ rust-version.workspace = true
 # The language components stay permissive so editors and other tools can
 # read `.ocp` projects; see README.md.
 license = "MIT OR Apache-2.0"
+homepage = "https://github.com/verithia/opencompose"
+readme = "../../README.md"
 description = "Typed parameter contract for the built-in mixer devices"
+keywords = ["audio", "dsp", "daw", "music", "schema"]
+categories = ["multimedia::audio"]
 
 [dependencies]
 serde.workspace = true

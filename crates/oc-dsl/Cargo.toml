@@ -8,10 +8,14 @@ rust-version.workspace = true
 # The language components stay permissive so editors and other tools can
 # read `.ocp` projects; see README.md.
 license = "MIT OR Apache-2.0"
+homepage = "https://github.com/verithia/opencompose"
+readme = "../../README.md"
 description = "OpenCompose DSL parser, AST, serializer, and validator"
+keywords = ["audio", "music", "daw", "dsl", "parser"]
+categories = ["multimedia::audio", "parser-implementations"]
 
 [dependencies]
-oc-device-schema = { path = "../oc-device-schema" }
+oc-device-schema = { version = "0.1.0", path = "../oc-device-schema" }
 pest = "2"
 pest_derive = "2"
 thiserror.workspace = true

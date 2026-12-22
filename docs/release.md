@@ -35,6 +35,9 @@ One version, **0.1.0**, lives in these files and nowhere else:
 - `crates/oc-gui/frontend/package-lock.json` — root `version` and `packages[""].version`
 - `crates/oc-gui/frontend/src-tauri/tauri.conf.json` — `version`
 - `Cargo.toml` — `[workspace.package].version` (inherited by the Rust crates)
+- `crates/oc-dsl/Cargo.toml` & `crates/oc-lsp/Cargo.toml` — pinned internal path dependency versions (`oc-device-schema`, `oc-dsl`)
+- `crates/oc-dsl/src/lib.rs` — `DSL_VERSION`
+- `editors/vscode-ocp/package.json` & `package-lock.json` — VS Code extension manifests
 - `Cargo.lock` — every `oc-*` workspace entry
 
 Checklist:
@@ -220,6 +223,31 @@ Before publishing, verify the downloads and test the installed app:
       discovery and shut it down. For the Linux check use the deb's native
       executable. See [Get a matching CLI](terminal-sessions.md#get-a-matching-cli)
       for the platform-specific host paths.
+
+### Dual release: permissive DSL crates and VS Code extension
+
+The language crates (`oc-device-schema`, `oc-dsl`, `oc-lsp`, licensed
+`MIT OR Apache-2.0`) and the VS Code extension (`editors/vscode-ocp`) share the
+same `v0.1.0` version and release alongside the desktop DAW:
+
+- **crates.io publish order:** `oc-device-schema` → `oc-dsl` → `oc-lsp`.
+  Verify packaging before publishing with:
+  ```bash
+  cargo package --no-verify --list -p oc-device-schema
+  cargo package --no-verify --list -p oc-dsl
+  cargo package --no-verify --list -p oc-lsp
+  ```
+- **VS Code extension (`.vsix`):**
+  ```bash
+  cd editors/vscode-ocp
+  npm ci
+  npm test
+  npx vsce package
+  ```
+- **Language server binary (`ocp-lsp`):**
+  ```bash
+  cargo build --release --locked -p oc-lsp --bin ocp-lsp
+  ```
 
 ### Draft release
 
