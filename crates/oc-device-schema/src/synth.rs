@@ -3505,7 +3505,7 @@ const MOD_FIELDS: &[FamilyField] = &[
         label: "synth.param.mod_destination",
         unit: SynthUnit::None,
         min: 0.0,
-        max: 34.0,
+        max: 39.0,
         step: 1.0,
         default: 0.0,
         curve: LIN,
@@ -3641,6 +3641,24 @@ const MOD_FIELDS: &[FamilyField] = &[
         dsp_runtime_bounds: None,
         kind: BOOL,
         control: TOGGLE,
+        status: WORK,
+        enum_id: None,
+    },
+    FamilyField {
+        suffix: "pitch_range",
+        label: "synth.param.mod_pitch_range",
+        unit: SynthUnit::Semitones,
+        min: 0.0,
+        max: 96.0,
+        step: 1.0,
+        default: 12.0,
+        curve: LIN,
+        dsp_normalization: Some(SynthDspLaw::Linear),
+        dsp_normalization_floor: None,
+        dsp_normalization_span: None,
+        dsp_runtime_bounds: None,
+        kind: CONT,
+        control: SLIDER,
         status: WORK,
         enum_id: None,
     },
@@ -3987,9 +4005,12 @@ const MOD_LEARN_TARGETS: &[ModLearnTarget] = &[
     ModLearnTarget::new("filter.cutoff", 0),
     ModLearnTarget::new("filter.resonance", 3),
     ModLearnTarget::new("filter.drive", 9),
+    ModLearnTarget::new("filter.wet", 38),
     ModLearnTarget::new("filter2.cutoff", 12),
     ModLearnTarget::new("filter2.resonance", 13),
     ModLearnTarget::new("filter2.drive", 14),
+    ModLearnTarget::new("filter2.wet", 39),
+    ModLearnTarget::new("osc.a.level", 35),
     ModLearnTarget::new("osc.a.pulse_width", 5),
     ModLearnTarget::new("osc.a.wavetable_position", 7),
     ModLearnTarget::new("osc.a.warp_amount", 16),
@@ -4003,11 +4024,13 @@ const MOD_LEARN_TARGETS: &[ModLearnTarget] = &[
     ModLearnTarget::new("osc.c.wavetable_position", 11),
     ModLearnTarget::new("osc.c.warp_amount", 18),
     ModLearnTarget::new("osc.c.warp2_amount", 21),
+    ModLearnTarget::new("noise.level", 36),
+    ModLearnTarget::new("sub.level", 37),
     ModLearnTarget::new("ring.level", 6),
 ];
 
-/// Numeric ids follow `mod_destination_from_value`; ids stop at 34 because the
-/// engine never maps the noise/sub/wet voice destinations.
+/// Numeric ids follow `mod_destination_from_value`; every voice destination has
+/// a stable numeric id so project routes, macro learn, and the UI match.
 const MOD_DESTINATIONS: SynthEnum = SynthEnum {
     id: "modDestination",
     label: "Modulation destination",
@@ -4047,35 +4070,15 @@ const MOD_DESTINATIONS: SynthEnum = SynthEnum {
         opt(32, "Source Bend A", WORK),
         opt(33, "Source Bend B", WORK),
         opt(34, "Source Bend C", WORK),
+        opt(35, "Oscillator A Level", WORK),
+        opt(36, "Noise Level", WORK),
+        opt(37, "Sub Level", WORK),
+        opt(38, "Filter Wet", WORK),
+        opt(39, "Filter 2 Wet", WORK),
     ],
 };
 
-const UNMAPPED_MOD_DESTINATIONS: &[SynthEnumOption] = &[
-    opt_note(
-        40,
-        "Noise Level",
-        SupportStatus::Unmapped,
-        "Typed in the engine, but mod_destination_from_value has no numeric id: project routes cannot reach it yet.",
-    ),
-    opt_note(
-        41,
-        "Sub Level",
-        SupportStatus::Unmapped,
-        "Typed in the engine, but mod_destination_from_value has no numeric id: project routes cannot reach it yet.",
-    ),
-    opt_note(
-        42,
-        "Filter Wet",
-        SupportStatus::Unmapped,
-        "Typed in the engine, but mod_destination_from_value has no numeric id: project routes cannot reach it yet.",
-    ),
-    opt_note(
-        43,
-        "Filter 2 Wet",
-        SupportStatus::Unmapped,
-        "Typed in the engine, but mod_destination_from_value has no numeric id: project routes cannot reach it yet.",
-    ),
-];
+const UNMAPPED_MOD_DESTINATIONS: &[SynthEnumOption] = &[];
 
 const FILTER_MODELS: SynthEnum = SynthEnum {
     id: "filterModel",
@@ -6022,14 +6025,14 @@ mod tests {
             assert_eq!(param.ids, &[key]);
             assert_eq!(param.default, default, "{key}");
         }
-        assert_eq!(parameter_keys().len(), 1517);
+        assert_eq!(parameter_keys().len(), 1581);
         assert_eq!(catalog.families.len(), 7);
         assert_eq!(catalog.groups.len(), 12);
         assert_eq!(catalog.mod_sources.options.len(), 29);
-        assert_eq!(catalog.mod_destinations.options.len(), 35);
+        assert_eq!(catalog.mod_destinations.options.len(), 40);
         assert_eq!(catalog.mod_aux.options.len(), 30);
-        assert_eq!(catalog.mod_learn_targets.len(), 20);
-        assert_eq!(catalog.unmapped_mod_destinations.len(), 4);
+        assert_eq!(catalog.mod_learn_targets.len(), 25);
+        assert_eq!(catalog.unmapped_mod_destinations.len(), 0);
         assert_eq!(catalog.filter_models.options.len(), 12);
         assert_eq!(catalog.filter_modes.options.len(), 4);
         assert_eq!(catalog.warp_modes.options.len(), 70);

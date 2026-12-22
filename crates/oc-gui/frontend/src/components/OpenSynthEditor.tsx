@@ -2743,6 +2743,20 @@ export function OpenSynthEditor(props: {
                           ? i18n.t("synth.attr.auxInvertDisabled")
                           : i18n.t("synth.attr.auxInvertHint"),
                     })}
+                    <Show when={Math.round(value(`mod.${slot()}.destination`, 0)) === 1}>
+                      {Range({
+                        name: `mod.${slot()}.pitch_range`,
+                        label: i18n.t("synth.attr.pitchRange"),
+                        hint: () => i18n.t("synth.attr.pitchRangeHint"),
+                      })}
+                      <span class="synth-route-depth" aria-label={i18n.t("synth.attr.pitchDepth")}>
+                        {(() => {
+                          const depth = value(`mod.${slot()}.amount`, 0) * value(`mod.${slot()}.pitch_range`, 12);
+                          const sign = depth > 0 ? "+" : "";
+                          return `${sign}${depth.toFixed(1)} st`;
+                        })()}
+                      </span>
+                    </Show>
                   </div>
                 </div>
               )}

@@ -851,6 +851,20 @@ pub struct ModRoute {
     /// One-pole fall time in seconds (0 bypasses the slew).
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub slew_down: f64,
+    /// Full-scale range in semitones when `destination == ModDestination::Pitch`.
+    #[serde(
+        default = "default_mod_route_pitch_range",
+        skip_serializing_if = "is_default_pitch_range"
+    )]
+    pub pitch_range: f64,
+}
+
+fn default_mod_route_pitch_range() -> f64 {
+    12.0
+}
+
+fn is_default_pitch_range(value: &f64) -> bool {
+    (*value - 12.0).abs() <= f64::EPSILON
 }
 
 fn is_false(value: &bool) -> bool {
@@ -873,6 +887,7 @@ impl Default for ModRoute {
             curve: schema_dsp_default("mod.1.curve"),
             slew_up: schema_dsp_default("mod.1.slew_up"),
             slew_down: schema_dsp_default("mod.1.slew_down"),
+            pitch_range: schema_dsp_default("mod.1.pitch_range"),
         }
     }
 }
@@ -2334,6 +2349,9 @@ impl SynthPatch {
                         "aux_invert" => {
                             self.mod_routes[index].auxiliary_inverted = value >= 0.5;
                         }
+                        "pitch_range" => {
+                            self.mod_routes[index].pitch_range = schema_dsp_clamp(name, value);
+                        }
                         _ => return false,
                     }
                 } else {
@@ -3443,11 +3461,11 @@ fn mod_destination_value(destination: ModDestination) -> Option<u8> {
         ModDestination::SourceBendA => 32,
         ModDestination::SourceBendB => 33,
         ModDestination::SourceBendC => 34,
-        ModDestination::OscillatorALevel
-        | ModDestination::NoiseLevel
-        | ModDestination::SubLevel
-        | ModDestination::FilterWet
-        | ModDestination::Filter2Wet => return None,
+        ModDestination::OscillatorALevel => 35,
+        ModDestination::NoiseLevel => 36,
+        ModDestination::SubLevel => 37,
+        ModDestination::FilterWet => 38,
+        ModDestination::Filter2Wet => 39,
     };
     Some(value)
 }
@@ -3491,6 +3509,11 @@ pub fn mod_destination_from_value(value: f64) -> ModDestination {
         32 => ModDestination::SourceBendA,
         33 => ModDestination::SourceBendB,
         34 => ModDestination::SourceBendC,
+        35 => ModDestination::OscillatorALevel,
+        36 => ModDestination::NoiseLevel,
+        37 => ModDestination::SubLevel,
+        38 => ModDestination::FilterWet,
+        39 => ModDestination::Filter2Wet,
         _ => ModDestination::FilterCutoff,
     }
 }
@@ -6257,7 +6280,7 @@ impl OpenSynth {
             // Pre-scale units so the voice loop is a plain multiply-add.
             let scale = match route.destination {
                 ModDestination::FilterCutoff | ModDestination::Filter2Cutoff => 11.4,
-                ModDestination::Pitch => 12.0,
+                ModDestination::Pitch => route.pitch_range.clamp(0.0, 96.0),
                 ModDestination::PulseWidthA => 0.45,
                 ModDestination::OscillatorBTuning => 24.0,
                 ModDestination::SourceDensityA

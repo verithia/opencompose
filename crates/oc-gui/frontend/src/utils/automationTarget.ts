@@ -141,7 +141,7 @@ const CURVES: Record<string, AutomationCurveSpec> = {
 
 const MOD_FIELDS: Record<string, AutomationCurveSpec> = {
   source: linear(0, 28, true),
-  destination: linear(0, 34, true),
+  destination: linear(0, 39, true),
   bipolar: identity(),
   aux: linear(0, 29, true),
   aux_invert: identity(),
@@ -307,6 +307,7 @@ const MOD_FIELD_LABELS: Record<string, string> = {
   bipolar: "bipolar",
   aux: "aux source",
   aux_invert: "invert aux",
+  pitch_range: "pitch range",
 };
 
 function fieldLabel(field: string): string {

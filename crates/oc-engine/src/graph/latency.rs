@@ -171,6 +171,10 @@ fn align_keyed_chain(
     main
 }
 
+fn is_internal_stage_bus(name: &str) -> bool {
+    name.starts_with('\u{1f}')
+}
+
 fn record_diagnostic(
     diagnostics: &mut Vec<LatencyDiagnostic>,
     source: &str,
@@ -178,6 +182,12 @@ fn record_diagnostic(
     source_latency: u32,
     destination_latency: u32,
 ) {
+    // Internal lowered stage buses carry an instrument's own serial insert
+    // chain rather than a user send into a latent destination bus; parallel
+    // paths still align at the master reference without a spurious warning.
+    if is_internal_stage_bus(destination) {
+        return;
+    }
     let delta = i64::from(source_latency) - i64::from(destination_latency);
     if delta < 0 {
         diagnostics.push(LatencyDiagnostic {
@@ -514,7 +524,10 @@ impl AudioGraph {
                             destination_referenced_delay(effective_latencies[index], reference),
                             bypass,
                         ),
-                        diagnostic_delta: (!bypass && delta < 0).then_some(delta),
+                        diagnostic_delta: (!bypass
+                            && !is_internal_stage_bus(&send.bus)
+                            && delta < 0)
+                            .then_some(delta),
                     });
                 }
             }

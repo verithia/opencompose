@@ -251,6 +251,20 @@ pub(super) fn bezier(s: &str) -> Read<'_, Bezier> {
     Ok(Bezier([number(a)?, number(b)?, number(c)?, number(d)?]))
 }
 pub(super) fn value<'s>(lengths: &mut LengthSpellings, s: &'s str) -> Read<'s, Value> {
+    if s.starts_with('[') {
+        let body = wrapped(s, '[', ']')?;
+        if body.is_empty() {
+            return Ok(Value::Array(Vec::new()));
+        }
+        let mut items = Vec::new();
+        for item in split_tokens(body, ',') {
+            if items.len() >= 256 {
+                return Err(expected(item, "at most 256 array entries"));
+            }
+            items.push(number(item)?);
+        }
+        return Ok(Value::Array(items));
+    }
     if s.starts_with('"') {
         return Ok(Value::Text(quoted(s)?));
     }

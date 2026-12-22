@@ -622,6 +622,7 @@ pub enum Value {
         gain: Level,
         frequency: BandFrequency,
     },
+    Array(Vec<f64>),
 }
 
 /// Band parameters contain a scalar frequency, never another parameter tree.

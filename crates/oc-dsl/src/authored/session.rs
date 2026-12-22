@@ -961,6 +961,7 @@ fn signs(value: &Value) -> (bool, bool) {
             frequency: BandFrequency::Hertz(v) | BandFrequency::Kilohertz(v),
         } => (level_sign(*gain), v.is_sign_negative()),
         Value::Seconds(_) | Value::Bool(_) | Value::Symbol(_) | Value::Text(_) => (false, false),
+        Value::Array(items) => (items.iter().any(|n| n.is_sign_negative()), false),
     }
 }
 
@@ -1075,7 +1076,8 @@ impl LengthSpellings {
             | Value::Symbol(_)
             | Value::Text(_)
             | Value::Ratio(..)
-            | Value::Band { .. } => Err("expected numeric value"),
+            | Value::Band { .. }
+            | Value::Array(_) => Err("expected numeric value"),
             _ => self.value(v),
         }
     }

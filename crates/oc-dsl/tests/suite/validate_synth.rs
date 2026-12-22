@@ -208,3 +208,34 @@ fn synth_receiver_keys_resolve_only_declared_identities() {
         assert_eq!(synth_receiver_key(unknown), None);
     }
 }
+
+#[test]
+fn lfo_custom_contour_arrays_and_new_mod_fields_validate_round_trip_and_lower() {
+    let source = format!(
+        "@preset contour | source: {SYNTH}\n  params: {{lfo.shape: 1, lfo.shape.points: 3, lfo.shape.x: [0, 0.25, 1], lfo.shape.y: [0.1, 1, 0.2], lfo.shape.curve: [0.5, 0.2, 0.8], mod.1.source: 0, mod.1.destination: 36, mod.1.amount: 0.8, mod.2.source: 20, mod.2.destination: 1, mod.2.amount: 1, mod.2.pitch_range: 36}}\n@clip c\n  - x | preset: contour\n    C4 w\n@track t\n  clip: c [0 - 4]"
+    );
+    let project = valid(&source);
+    let serialized = serialize(&project);
+    assert!(serialized.contains("lfo.shape.x: [0, 0.25, 1]"));
+    assert!(serialized.contains("lfo.shape.y: [0.1, 1, 0.2]"));
+    assert!(serialized.contains("lfo.shape.curve: [0.5, 0.2, 0.8]"));
+    assert!(serialized.contains("mod.1.destination: 36"));
+    assert!(serialized.contains("mod.2.pitch_range: 36"));
+
+    let lowered = project.lower().expect("lower custom contour preset");
+    let params = &lowered.presets[0].params;
+    assert!(params.iter().any(|(k, v)| k == "lfo.shape.x"
+        && matches!(v, oc_dsl::ast::ParamValue::Array(a) if a == &[0.0, 0.25, 1.0])));
+    assert!(params.iter().any(|(k, v)| k == "lfo.shape.y"
+        && matches!(v, oc_dsl::ast::ParamValue::Array(a) if a == &[0.1, 1.0, 0.2])));
+    assert!(params.iter().any(|(k, v)| k == "lfo.shape.curve"
+        && matches!(v, oc_dsl::ast::ParamValue::Array(a) if a == &[0.5, 0.2, 0.8])));
+
+    // Out-of-range array elements and destination IDs past 39 are still rejected.
+    let bad_array =
+        format!("@preset bad | source: {SYNTH}\n  params: {{lfo.shape.y: [0, 1.5, 0.2]}}");
+    one(&bad_array, "authored.invalid_value", "bad", "[0, 1.5, 0.2]");
+
+    let bad_dest = format!("@preset bad | source: {SYNTH}\n  params: {{mod.1.destination: 40}}");
+    one(&bad_dest, "authored.invalid_value", "bad", "40");
+}

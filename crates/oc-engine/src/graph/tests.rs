@@ -4304,3 +4304,68 @@ fn a_streaming_graph_build_reports_each_hosted_plugin_it_loads() {
     // bypassed slot on `pad` loads nothing and reports nothing.
     assert_eq!(pairs, [(0, 4), (1, 4), (2, 4), (3, 4), (4, 4)]);
 }
+
+#[test]
+fn parallel_dry_and_saturated_internal_stage_align_without_spurious_latency_diagnostic() {
+    let _serial = crate::render_warnings::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let frames = 256;
+    let mut sat_chain = EffectChain::new();
+    let mut sat = oc_dsp::saturator::Saturator::new();
+    sat.set_param("drive", 0.4);
+    sat.set_param("mix", 1.0);
+    let sat_latency = sat.latency_samples();
+    assert_eq!(sat_latency, 16);
+    sat_chain.effects.push(Box::new(sat));
+
+    let mut buses = HashMap::new();
+    buses.insert(
+        "\u{1f}stage.1".to_string(),
+        BusNode {
+            chain: sat_chain,
+            buffer: vec![],
+            routes: vec!["master".to_string()],
+            gain: 1.0,
+            audible: true,
+        },
+    );
+    let mut graph = staged_graph(
+        &["dry_track", "sat_track"],
+        &[0, 0],
+        buses,
+        vec![master_route(), route_into("\u{1f}stage.1", false)],
+    );
+    crate::render_warnings::clear();
+    graph.refresh_latency_compensation();
+
+    assert_eq!(graph.pre_master_latency_samples(), sat_latency);
+    assert!(
+        graph.latency_diagnostics().is_empty(),
+        "internal stage bus must not emit spurious diagnostics: {:?}",
+        graph.latency_diagnostics()
+    );
+    assert!(
+        crate::render_warnings::take().is_empty(),
+        "internal stage bus must not emit spurious render warnings"
+    );
+
+    let mut tracks = vec![impulse(frames, 0.5), impulse(frames, 0.5)];
+    let mut stems = StemCapture::default();
+    let _mixed = graph.mix_processed_with_stems(&mut tracks, None, Some(&mut stems));
+
+    let dry_peak = tap(&stems, "track:dry_track")
+        .chunks_exact(2)
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a[0].abs().total_cmp(&b[0].abs()))
+        .map(|(i, _)| i)
+        .unwrap();
+    let sat_peak = tap(&stems, "bus:\u{1f}stage.1")
+        .chunks_exact(2)
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a[0].abs().total_cmp(&b[0].abs()))
+        .map(|(i, _)| i)
+        .unwrap();
+    assert_eq!(dry_peak, sat_latency as usize);
+    assert_eq!(sat_peak, sat_latency as usize);
+}

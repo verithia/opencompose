@@ -261,6 +261,12 @@ impl PatchDocument {
                     oc_dsl::ast::ParamValue::Number(value),
                 ));
             }
+            if (route.pitch_range - 12.0).abs() > f64::EPSILON {
+                values.push((
+                    format!("mod.{}.pitch_range", index + 1),
+                    oc_dsl::ast::ParamValue::Number(route.pitch_range),
+                ));
+            }
         }
         // The FX rack is part of the portable state. Export it as the same
         // `fx.N.*` keys the project preset ABI uses so a document round-trip
