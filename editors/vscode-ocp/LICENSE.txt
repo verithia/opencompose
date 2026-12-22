@@ -1,0 +1,8 @@
+OpenCompose VS Code Extension (editors/vscode-ocp)
+
+Dual-licensed under either of:
+
+- MIT License (see LICENSE-MIT in this package)
+- Apache License, Version 2.0 (see LICENSE-APACHE in this package)
+
+at your option.

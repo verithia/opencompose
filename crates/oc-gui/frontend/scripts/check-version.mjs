@@ -131,6 +131,38 @@ for (const name of [...new Set(memberNames)]) {
   record(`Cargo.lock ${name}`, locked, version);
 }
 
+// Permissive DSL crates published to crates.io must pin matching internal
+// dependency versions alongside their workspace paths.
+for (const [crateDir, depName] of [
+  ["oc-dsl", "oc-device-schema"],
+  ["oc-lsp", "oc-dsl"],
+]) {
+  const manifestPath = join(ROOT, "crates", crateDir, "Cargo.toml");
+  const depSpec = existsSync(manifestPath)
+    ? tomlSectionValue(read(manifestPath), "dependencies", depName)
+    : null;
+  const depVersion = depSpec?.match(/\bversion\s*=\s*"([^"]+)"/)?.[1] ?? null;
+  expectFile(`crates/${crateDir}/Cargo.toml dep:${depName}`, manifestPath, depVersion, version);
+}
+
+// The DSL header constant must stay aligned with the release version.
+const dslLibPath = join(ROOT, "crates/oc-dsl/src/lib.rs");
+const dslVersion = existsSync(dslLibPath)
+  ? read(dslLibPath).match(/pub const DSL_VERSION:\s*&str\s*=\s*"([^"]+)"/)?.[1] ?? null
+  : null;
+expectFile("crates/oc-dsl/src/lib.rs DSL_VERSION", dslLibPath, dslVersion, version);
+
+// The VS Code extension ships alongside the DSL and LSP on the same version.
+const vscodePkgPath = join(ROOT, "editors/vscode-ocp/package.json");
+const vscodePkg = existsSync(vscodePkgPath) ? JSON.parse(read(vscodePkgPath)) : null;
+expectFile("editors/vscode-ocp/package.json", vscodePkgPath, vscodePkg?.version ?? null, version);
+const vscodeLockPath = join(ROOT, "editors/vscode-ocp/package-lock.json");
+if (existsSync(vscodeLockPath)) {
+  const vscodeLock = JSON.parse(read(vscodeLockPath));
+  expectFile("editors/vscode-ocp/package-lock.json", vscodeLockPath, vscodeLock.version, version);
+  record('editors/vscode-ocp/package-lock.json packages[""]', vscodeLock.packages?.[""]?.version, version);
+}
+
 // Optional: the version a user actually sees in Finder and in the About panel.
 const bundleIndex = process.argv.indexOf("--bundle");
 if (bundleIndex !== -1) {
