@@ -136,11 +136,31 @@ impl<'a> ResolvedPreview<'a> {
         placements: &[PlacementId],
         caps: &validation::Capabilities,
     ) -> std::result::Result<Option<Self>, preview::PreviewError> {
+        Self::resolve_targets_with(
+            project,
+            tracks,
+            placements,
+            preview::RootTarget::default(),
+            caps,
+        )
+    }
+
+    /// Resolve a selection with optional instrument/output root narrowing
+    /// using the same detector-only dependency graph as track preview.
+    pub fn resolve_targets_with(
+        project: &'a Project,
+        tracks: &[TrackId],
+        placements: &[PlacementId],
+        target: preview::RootTarget,
+        caps: &validation::Capabilities,
+    ) -> std::result::Result<Option<Self>, preview::PreviewError> {
         Ok(
-            preview::resolve_with(project, tracks, placements, caps)?.map(|plan| Self {
-                project,
-                capabilities: caps.clone(),
-                plan,
+            preview::resolve_targets_with(project, tracks, placements, target, caps)?.map(|plan| {
+                Self {
+                    project,
+                    capabilities: caps.clone(),
+                    plan,
+                }
             }),
         )
     }

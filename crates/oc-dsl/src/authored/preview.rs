@@ -259,6 +259,29 @@ impl<'a> Receivers<'a> {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RootTarget {
+    pub instrument: Option<InstrumentId>,
+    pub output: Option<OutputConfigurationId>,
+}
+
+impl RootTarget {
+    fn is_filtered(self) -> bool {
+        self.instrument.is_some() || self.output.is_some()
+    }
+
+    fn matches_route(self, route: &RouteRef) -> bool {
+        self.instrument
+            .is_none_or(|id| route.instrument == Some(id))
+            && self.output.is_none_or(|id| route.output == Some(id))
+    }
+
+    fn matches_receiver(self, route: &RouteRef) -> bool {
+        self.instrument
+            .is_none_or(|id| route.receiver.is_some_and(|r| r.instrument == id))
+    }
+}
+
 #[derive(Default)]
 struct Graph {
     roles: BTreeMap<Node, Participation>,
@@ -286,7 +309,7 @@ impl Graph {
         Ok(())
     }
 
-    fn mark(&mut self, roots: &BTreeSet<PlacementId>) {
+    fn mark(&mut self, roots: &BTreeSet<PlacementId>, target: RootTarget) {
         let mut incoming = BTreeMap::<Node, Vec<usize>>::new();
         let mut outgoing = BTreeMap::<Node, Vec<usize>>::new();
         for (i, edge) in self.edges.iter().enumerate() {
@@ -307,13 +330,18 @@ impl Graph {
                 }
             }
         }
-        stack.extend(
-            roots
-                .iter()
-                .copied()
-                .map(Node::Placement)
-                .filter(|n| returns.contains(n)),
-        );
+        stack.extend(roots.iter().copied().map(Node::Placement).filter(|node| {
+            if !target.is_filtered() {
+                returns.contains(node)
+            } else {
+                outgoing.get(node).into_iter().flatten().any(|&i| {
+                    let edge = &self.edges[i];
+                    edge.route.detector.is_none()
+                        && target.matches_route(&edge.route)
+                        && returns.contains(&edge.route.to)
+                })
+            }
+        }));
         let mut keys = Vec::new();
         while let Some(node) = stack.pop() {
             let role = &mut self.roles.get_mut(&node).unwrap().role;
@@ -321,16 +349,23 @@ impl Graph {
                 continue;
             }
             role.main = true;
+            let filtered_root =
+                target.is_filtered() && matches!(node, Node::Placement(p) if roots.contains(&p));
             for &i in outgoing.get(&node).into_iter().flatten() {
                 let edge = &mut self.edges[i];
-                if edge.route.detector.is_none() && returns.contains(&edge.route.to) {
+                if edge.route.detector.is_none()
+                    && returns.contains(&edge.route.to)
+                    && (!filtered_root || target.matches_route(&edge.route))
+                {
                     edge.role.main = true;
                     stack.push(edge.route.to);
                 }
             }
             for &i in incoming.get(&node).into_iter().flatten() {
                 let edge = &mut self.edges[i];
-                if edge.route.detector.is_some() {
+                if edge.route.detector.is_some()
+                    && (!filtered_root || target.matches_receiver(&edge.route))
+                {
                     edge.role.key = true;
                     keys.push(edge.from);
                 }
@@ -375,6 +410,25 @@ pub fn resolve_with(
     project: &Project,
     tracks: &[TrackId],
     placements: &[PlacementId],
+    capabilities: &validation::Capabilities,
+) -> Result<Option<Plan>> {
+    resolve_targets_with(
+        project,
+        tracks,
+        placements,
+        RootTarget::default(),
+        capabilities,
+    )
+}
+
+/// Resolve a preview selection with optional instrument/output root narrowing,
+/// keeping upstream detector-only dependencies intact without leaking their
+/// audible sends into the isolated mix.
+pub fn resolve_targets_with(
+    project: &Project,
+    tracks: &[TrackId],
+    placements: &[PlacementId],
+    target: RootTarget,
     capabilities: &validation::Capabilities,
 ) -> Result<Option<Plan>> {
     if tracks.is_empty() && placements.is_empty() {
@@ -461,7 +515,7 @@ pub fn resolve_with(
     if let Some(id) = unknown_placements.first() {
         return Err(PreviewError::Placement(*id));
     }
-    graph.mark(&roots);
+    graph.mark(&roots, target);
     if controlled.into_iter().any(|node| {
         let role = graph.roles[&node].role;
         role.main || role.key

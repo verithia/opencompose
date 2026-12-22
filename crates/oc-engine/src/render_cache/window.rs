@@ -461,7 +461,10 @@ impl RenderCache {
                         end: pass.request.end_sample,
                     }
                 } else {
-                    ScratchPurpose::Prefix { end }
+                    ScratchPurpose::Prefix {
+                        start: pass.request.start_sample,
+                        end,
+                    }
                 },
                 selected: &selected,
                 stems: false,
@@ -521,8 +524,13 @@ impl RenderCache {
         {
             self.counters.source_renders += scratch.counters.source_renders;
         }
+        let origin = scratch.spilled_window_start.unwrap_or(start);
         let output = RangeRenderOutput {
-            audio: slice_stereo_range(&master, pass.request.start_sample - start, pass.frames),
+            audio: slice_stereo_range(
+                &master,
+                pass.request.start_sample.saturating_sub(origin),
+                pass.frames,
+            ),
             stems: Vec::new(),
             sample_rate,
             frames: pass.frames,
@@ -531,7 +539,7 @@ impl RenderCache {
             window: None,
         };
         // A cropped mix cannot answer a later request for a prefix.
-        if !direct {
+        if !direct && scratch.spilled_window_start.is_none() {
             scratch.master_buffer = Some(master);
             self.remember_bounded_prefix(
                 project,
@@ -553,7 +561,9 @@ impl RenderCache {
         match result {
             Ok(rendered) => Ok(Some(rendered)),
             // The full pass can spill eligible sources and graph blocks.
-            Err(ScopedRenderError::PcmBudget(_)) if plugin_free && spill::eligible(project) => {
+            Err(ScopedRenderError::PcmBudget(_))
+                if plugin_free && (spill::eligible(project) || self.can_spool_mix(project)) =>
+            {
                 if crate::render_cancel::stopped(self.cancel.as_ref()) {
                     return Err(crate::render_cancel::cancelled());
                 }
@@ -637,12 +647,18 @@ impl RenderCache {
                 window.as_ref().expect("direct clips require a window"),
                 &self.direct_widths,
             ),
-            ScratchPurpose::Prefix { end } => RenderScope::Prefix(
-                window
-                    .as_ref()
-                    .expect("a full mix prefix has a bounded window"),
-                end,
-            ),
+            ScratchPurpose::Prefix { start, end } => {
+                if let (Ok(win_start), Ok(win_end)) = (usize::try_from(start), usize::try_from(end))
+                {
+                    scratch.spill_retain_window = Some(win_start..win_end);
+                }
+                RenderScope::Prefix(
+                    window
+                        .as_ref()
+                        .expect("a full mix prefix has a bounded window"),
+                    end,
+                )
+            }
             ScratchPurpose::Audio => match &window {
                 Some(request) => RenderScope::Window(request),
                 None => RenderScope::Tracks(selected),
@@ -910,7 +926,10 @@ mod worker_snapshot_tests {
                 rate,
                 &mut plugins,
                 ScratchRenderPass {
-                    purpose: ScratchPurpose::Prefix { end: 8_000 },
+                    purpose: ScratchPurpose::Prefix {
+                        start: 0,
+                        end: 8_000,
+                    },
                     selected: &selected,
                     stems: false,
                     window_end: Some(16_000),
@@ -1091,5 +1110,134 @@ mod worker_snapshot_tests {
         );
         assert!(matches!(prefix, Ok(None)));
         assert!(cache.master_buffer().is_none());
+    }
+
+    #[test]
+    fn late_window_on_mixed_audio_clip_sidechain_project_spills_and_matches_full_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav_path = dir.path().join("bed.wav");
+        let rate = 8_000u32;
+        let wav_samples: Vec<f32> = (0..(rate as usize * 3))
+            .flat_map(|i| {
+                let t = i as f32 / rate as f32;
+                let l = (t * 220.0 * std::f32::consts::TAU).sin() * 0.25;
+                let r = (t * 223.0 * std::f32::consts::TAU).sin() * 0.20;
+                [l, r]
+            })
+            .collect();
+        crate::wav::write_stereo_f32_wav(&wav_path, &wav_samples, rate).unwrap();
+
+        let source = r#"@project
+  tempo: 120
+@preset synth | source: builtin, plugin: "builtin.open_synth"
+  params: {osc.a.waveform: 0, osc.a.unison: 1, osc.a.detune: 0, osc.a.level: 1, osc.b.level: 0, osc.c.level: 0, amp.attack: 0.005s, amp.sustain: 1, amp.release: 0.05s, filter.cutoff: 5000Hz, output.loudness_trim_db: 0}
+@bus sum
+  effects:
+    - duck | compression: threshold=-36dB, ratio=8:1, attack=0.5ms, release=120ms, knee=0dB, makeup=0dB, mix=100%
+    - tail | reverb: mix=35%, decay=0.8s
+@track lead
+  @clip melody [0 - 12]
+    - v | preset: synth, routes: [sum]
+      A4 w
+      A4 w
+      A4 w
+@track key
+  @clip pump [0 - 12]
+    - k | preset: synth, routes: [bus(sum).fx(duck).sidechain1: 100%]
+      D3 q
+      rest q
+      D3 q
+      rest q
+      D3 q
+      rest q
+      D3 q
+      rest q
+      D3 q
+      rest q
+      D3 q
+      rest q
+@track bed
+  @clip loop [0 - 6] | sample: "bed.wav", routes: [sum]
+"#;
+        let authored = oc_dsl::authored::parse(source).unwrap();
+        let project = authored.lower().unwrap();
+        assert!(!spill::eligible(&project));
+        assert!(!project.audio_clips().is_empty());
+
+        let soundfont = Path::new("unused.sf2");
+        let mut plugins = HashMap::new();
+        let workers = crate::render_parallel::RenderWorkerOptions::from_pin(Some("1"), || 1);
+
+        let mut reference = RenderCache::new();
+        reference.set_resource_root(Some(dir.path().to_path_buf()));
+        reference.set_worker_options(workers);
+        let full = reference
+            .render_full(&project, soundfont, rate, &mut plugins)
+            .unwrap();
+
+        // Force mix-stage spill on the cold late window while keeping the
+        // budget large enough for block-streamed graph scratch + window output.
+        let mut cache = RenderCache::new();
+        cache.set_resource_root(Some(dir.path().to_path_buf()));
+        cache.set_worker_options(workers);
+        assert!(cache.can_spool_mix(&project));
+        cache.mix_pcm_budget = crate::render_memory::PcmBudget::with_limit(2 * 1024 * 1024);
+
+        let start = u64::from(rate) * 2;
+        let end = u64::from(rate) * 3;
+        let output = cache
+            .render_range(
+                &project,
+                soundfont,
+                rate,
+                &mut plugins,
+                RangeRenderRequest {
+                    start_sample: start,
+                    end_sample: end,
+                    tracks: None,
+                    stems: false,
+                },
+            )
+            .unwrap();
+        let expected = slice_stereo_range(&full, start, (end - start) as usize);
+        assert_eq!(output.audio.len(), expected.len());
+        assert!(output.audio.iter().any(|&s| s.abs() > 1e-4));
+        let max_diff = output
+            .audio
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff <= 1e-6,
+            "late spilled window diverged from full export: max_diff={max_diff}"
+        );
+        // Cropped spilled window must not publish a partial prefix as full master.
+        assert!(cache.master_buffer().is_none());
+        assert!(!cache.has_bounded_range());
+
+        // Admission budget stays intact: an impossibly small budget still fails cleanly.
+        let mut tiny = RenderCache::new();
+        tiny.set_resource_root(Some(dir.path().to_path_buf()));
+        tiny.set_worker_options(workers);
+        tiny.mix_pcm_budget = crate::render_memory::PcmBudget::with_limit(1024);
+        let err = tiny
+            .render_range(
+                &project,
+                soundfont,
+                rate,
+                &mut plugins,
+                RangeRenderRequest {
+                    start_sample: start,
+                    end_sample: end,
+                    tracks: None,
+                    stems: false,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("PCM buffer budget"),
+            "expected PCM budget refusal, got: {err}"
+        );
     }
 }

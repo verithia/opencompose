@@ -651,8 +651,19 @@ impl DrumKit {
         root: Option<&Path>,
         sample_rate: u32,
     ) -> Result<Self, String> {
+        let mut pool = SamplePool::default();
+        Self::from_params_in(params, root, sample_rate, &mut pool)
+    }
+
+    /// Build the playable kit reusing decoded samples from `pool`.
+    pub fn from_params_in(
+        params: &[(String, ParamValue)],
+        root: Option<&Path>,
+        sample_rate: u32,
+        pool: &mut SamplePool,
+    ) -> Result<Self, String> {
         let kit = kit_from_params(params, root)?;
-        Self::from_kit(&kit, sample_rate)
+        Self::from_kit_in(&kit, sample_rate, pool)
     }
 
     /// Missing or unreadable samples reported once at construction.
@@ -1283,15 +1294,110 @@ pub fn try_render_track_with_symmetry(
     root: Option<&Path>,
     context: &oc_audio::ChannelSymmetryContext<'_>,
 ) -> Result<(Vec<f32>, Vec<String>, oc_audio::ChannelSymmetry), String> {
+    let mut pool = SamplePool::default();
+    try_render_track_with_symmetry_in(
+        params,
+        events,
+        total_samples,
+        sample_rate,
+        root,
+        context,
+        &mut pool,
+    )
+}
+
+impl DrumKit {
+    /// Render `events` into a newly allocated stereo buffer of `total_samples` frames.
+    pub fn render_events_track(
+        &mut self,
+        events: &[&crate::MidiEvent],
+        total_samples: usize,
+        sample_rate: u32,
+    ) -> Result<Vec<f32>, String> {
+        if sample_rate == 0 || total_samples.checked_mul(2).is_none() {
+            return Err("invalid drum-kit render size".into());
+        }
+        let mut output = vec![0.0; total_samples * 2];
+        let mut event_index = 0usize;
+        let mut frame = 0;
+        while frame < total_samples {
+            while event_index < events.len() && events[event_index].time_samples <= frame as u64 {
+                match &events[event_index].event {
+                    crate::MidiMessage::NoteOn { note, velocity, .. } => {
+                        self.note_on(*note, *velocity);
+                    }
+                    crate::MidiMessage::NoteOff { note, .. } => self.note_off(*note),
+                    _ => {}
+                }
+                event_index += 1;
+            }
+            // Only active voices advance between events. Leave pre-zeroed
+            // spans untouched, including the gap after a one-shot decays.
+            let next = events.get(event_index).map_or(total_samples, |event| {
+                event.time_samples.min(total_samples as u64) as usize
+            });
+            while frame < next && self.is_active() {
+                let end = next.min(frame + 128);
+                self.render_into(&mut output[frame * 2..end * 2], sample_rate)
+                    .map_err(|error| error.to_string())?;
+                frame = end;
+            }
+            frame = next;
+        }
+        Ok(output)
+    }
+}
+
+/// Render and certify a kit reusing decoded samples from `pool`.
+pub fn try_render_track_with_symmetry_in(
+    params: &[(String, ParamValue)],
+    events: &[&crate::MidiEvent],
+    total_samples: usize,
+    sample_rate: u32,
+    root: Option<&Path>,
+    context: &oc_audio::ChannelSymmetryContext<'_>,
+    pool: &mut SamplePool,
+) -> Result<(Vec<f32>, Vec<String>, oc_audio::ChannelSymmetry), String> {
     if sample_rate == 0 || total_samples.checked_mul(2).is_none() {
         return Err("invalid drum-kit render size".into());
     }
-    let mut kit = DrumKit::from_params(params, root, sample_rate)?;
+    let mut kit = DrumKit::from_params_in(params, root, sample_rate, pool)?;
     let symmetry = kit.channel_symmetry(context);
     let warnings = kit.warnings().to_vec();
-    let mut output = vec![0.0; total_samples * 2];
+    let output = kit.render_events_track(events, total_samples, sample_rate)?;
+    Ok((output, warnings, symmetry))
+}
+
+/// Render only active audio spans of a kit into bounded chunks without
+/// allocating a full-timeline zero buffer. Output matches
+/// [`try_render_track_with_symmetry_in`] sample-for-sample.
+#[allow(clippy::too_many_arguments)]
+pub fn try_render_spans_in<F>(
+    params: &[(String, ParamValue)],
+    events: &[&crate::MidiEvent],
+    total_samples: usize,
+    sample_rate: u32,
+    root: Option<&Path>,
+    context: &oc_audio::ChannelSymmetryContext<'_>,
+    pool: &mut SamplePool,
+    mut on_span: F,
+) -> Result<(Vec<String>, oc_audio::ChannelSymmetry), String>
+where
+    F: FnMut(usize, &[f32]) -> Result<(), String>,
+{
+    if sample_rate == 0 || total_samples.checked_mul(2).is_none() {
+        return Err("invalid drum-kit render size".into());
+    }
+    let mut kit = DrumKit::from_params_in(params, root, sample_rate, pool)?;
+    let symmetry = kit.channel_symmetry(context);
+    let warnings = kit.warnings().to_vec();
+    if events.is_empty() || total_samples == 0 {
+        return Ok((warnings, symmetry));
+    }
+    const CHUNK_FRAMES: usize = 8192;
+    let mut chunk = vec![0.0f32; CHUNK_FRAMES * 2];
     let mut event_index = 0usize;
-    let mut frame = 0;
+    let mut frame = 0usize;
     while frame < total_samples {
         while event_index < events.len() && events[event_index].time_samples <= frame as u64 {
             match &events[event_index].event {
@@ -1303,20 +1409,31 @@ pub fn try_render_track_with_symmetry(
             }
             event_index += 1;
         }
-        // Only active voices advance between events. Leave pre-zeroed
-        // spans untouched, including the gap after a one-shot decays.
         let next = events.get(event_index).map_or(total_samples, |event| {
             event.time_samples.min(total_samples as u64) as usize
         });
         while frame < next && kit.is_active() {
-            let end = next.min(frame + 128);
-            kit.render_into(&mut output[frame * 2..end * 2], sample_rate)
-                .map_err(|error| error.to_string())?;
-            frame = end;
+            let span_start = frame;
+            let span_end = next.min(frame + CHUNK_FRAMES);
+            let mut pos = span_start;
+            while pos < span_end && kit.is_active() {
+                let end = span_end.min(pos + 128);
+                let lo = (pos - span_start) * 2;
+                let hi = (end - span_start) * 2;
+                chunk[lo..hi].fill(0.0);
+                kit.render_into(&mut chunk[lo..hi], sample_rate)
+                    .map_err(|error| error.to_string())?;
+                pos = end;
+            }
+            let rendered_frames = pos - span_start;
+            if rendered_frames > 0 {
+                on_span(span_start, &chunk[..rendered_frames * 2])?;
+            }
+            frame = pos;
         }
         frame = next;
     }
-    Ok((output, warnings, symmetry))
+    Ok((warnings, symmetry))
 }
 
 /// One-line summary for logs and the plugin index.

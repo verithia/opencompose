@@ -227,6 +227,7 @@ impl RenderCache {
         self.duration_seconds = 0.0;
         self.mark_all_dirty();
         self.master_buffer = None;
+        self.spilled_window_start = None;
         self.track_buffers
             .iter_mut()
             .for_each(|buffer| *buffer = None);
@@ -568,11 +569,12 @@ impl RenderCache {
         };
         // Certify the whole authored source program before a window truncates
         // its events. The actual prepared instrument owns the proof.
-        let mut source_programs = if scope.window().is_some() {
-            super::window::mono_proof::source_programs(&all_events, num_lanes)
-        } else {
-            vec![None; num_lanes]
-        };
+        let mut source_programs =
+            if scope.window().is_some() || matches!(scope, RenderScope::SourceBatch { .. }) {
+                super::window::mono_proof::source_programs(&all_events, num_lanes)
+            } else {
+                vec![None; num_lanes]
+            };
         for (program, performance) in source_programs.iter_mut().zip(&performance) {
             if performance.is_some() {
                 *program = None;
@@ -757,29 +759,53 @@ impl RenderCache {
             .iter()
             .try_for_each(|&frames| source_memory.stereo(frames, 1))
         {
-            if scope.is_full()
+            let spillable_prefix = self
+                .spill_retain_window
+                .as_ref()
+                .is_some_and(|win| win.start > 0)
+                && scope
+                    .tracks()
+                    .is_none_or(|tracks| tracks.len() == num_tracks);
+            if (scope.is_full() || spillable_prefix)
                 && (self.stem_capture.is_none() || self.stem_block_sink.is_some())
                 && self.can_spool_mix(project)
             {
                 // A source spill discards the stems and individual tracks. Only
                 // the final stereo mix can serve another full-mix request.
                 // Revalidate media, rates and state above before reusing it.
-                if self.master_only() {
+                if scope.is_full() && self.master_only() {
                     return Ok(RenderedMaster::Cached);
                 }
+                let batch_costs: Vec<usize> = track_frames
+                    .iter()
+                    .enumerate()
+                    .map(|(track, &frames)| {
+                        let def = &project.tracks[track];
+                        if spill::is_direct_audio_clip_track(def)
+                            || spill::is_direct_drumkit_track(project, def)
+                        {
+                            0
+                        } else {
+                            frames
+                        }
+                    })
+                    .collect();
                 let master = self.render_spilled_mix(
                     requested_project,
                     project,
                     soundfont_path,
                     spill::Plan {
                         frames: total_frames,
-                        batches: spill::batches::plan(lane_project, targets, &track_frames)
+                        batches: spill::batches::plan(lane_project, targets, &batch_costs)
                             .map_err(ScopedRenderError::PcmBudget)?,
                         plugins: plugin_instances,
                         workers: worker_options,
                     },
                 )?;
-                return Ok(self.retain_spilled_master(master, target));
+                if scope.is_full() {
+                    return Ok(self.retain_spilled_master(master, target));
+                }
+                return Ok(RenderedMaster::Owned(master));
             }
             return Err(ScopedRenderError::PcmBudget(error));
         }
@@ -1853,7 +1879,9 @@ impl RenderCache {
                     {
                         let buffer =
                             clip_buffer.get_or_insert_with(|| vec![0.0; total_samples * 2]);
-                        if scope.window().is_some() {
+                        if scope.window().is_some()
+                            || matches!(scope, RenderScope::SourceBatch { .. })
+                        {
                             crate::audio_clip::mix_into_track_window(
                                 buffer,
                                 timeline_start,
@@ -2178,7 +2206,12 @@ impl RenderCache {
             Ok(memory) => memory,
             Err(_)
                 if (stems.is_none() || self.stem_block_sink.is_some())
-                    && ((purpose == GraphMixPurpose::FullAudio && self.can_spool_mix(project))
+                    && ((matches!(
+                        purpose,
+                        GraphMixPurpose::FullAudio
+                            | GraphMixPurpose::Audio
+                            | GraphMixPurpose::SparsePrefix
+                    ) && self.can_spool_mix(project))
                         || (purpose == GraphMixPurpose::SparseSubset
                             && spill::eligible(project))) =>
             {
