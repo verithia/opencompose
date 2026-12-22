@@ -1,17 +1,32 @@
 .ce-sample-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 6em), 1fr));
-  gap: 6px;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 6.5em), 7.5em));
+  justify-content: start;
+  gap: 6px 8px;
 }
 
 .clip-editor .ce-sample-grid .synth-param-button {
-  padding: 3px;
+  min-height: 0;
+  padding: 3px 2px;
   border: 0;
   background: transparent;
   cursor: ns-resize;
 }
 
 .clip-editor .ce-sample-grid .synth-param-button:disabled { cursor: default; }
+
+/* Show resting sample values directly under each dial without requiring hover. */
+.ce-sample-grid .synth-param-value {
+  position: static;
+  transform: none;
+  display: block;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  white-space: nowrap;
+  pointer-events: auto;
+}
 
 /* Options are switches: a track with a thumb that slides on when checked. */
 .ce-sample-flags input[role="switch"] {

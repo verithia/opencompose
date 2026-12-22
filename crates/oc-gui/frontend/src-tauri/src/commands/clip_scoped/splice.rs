@@ -44,9 +44,13 @@ impl Changes {
         match (before, after) {
             (ClipContent::Instrument(a), ClipContent::Instrument(b)) => Ok(Self::instruments(a, b)),
             (ClipContent::Sample(a), ClipContent::Sample(b)) => {
-                // Only scalar edits can use this splice. The staged document
-                // round-trip rejects an unrepresented change to any other field.
-                Ok(Self::Sample(a.changed_playback_fields(b).collect()))
+                // Playback and mix keys splice directly onto the sample clip.
+                // The staged document round-trip rejects any unrepresented change.
+                Ok(Self::Sample(
+                    a.changed_playback_fields(b)
+                        .chain(a.mix.changed_fields(&b.mix))
+                        .collect(),
+                ))
             }
             (ClipContent::Automation(a), ClipContent::Automation(b)) => {
                 Ok(Self::Automation(Self::anchors(&a.points, &b.points)?))
@@ -298,14 +302,23 @@ impl Changes {
             for &key in keys {
                 let Some(updated) = new_line.property_range(key) else {
                     // The edit cleared an optional setting back to unset.
-                    edits.push((
-                        removal(source, original, key).ok_or_else(target)?,
-                        String::new(),
-                    ));
+                    let removed = removal(source, original, key)
+                        .or_else(|| {
+                            (key == "vol")
+                                .then(|| removal(source, original, "volume"))
+                                .flatten()
+                        })
+                        .ok_or_else(target)?;
+                    edits.push((removed, String::new()));
                     continue;
                 };
                 let value = &canonical[updated];
-                if let Some(range) = original.property_range(key) {
+                let prior = original.property_range(key).or_else(|| {
+                    (key == "vol")
+                        .then(|| original.property_range("volume"))
+                        .flatten()
+                });
+                if let Some(range) = prior {
                     edits.push((range, value.to_owned()));
                 } else {
                     additions.push(format!("{key}: {value}"));

@@ -6,10 +6,10 @@ import { i18n } from "../stores/i18n";
 import { isSecondaryClick } from "../stores/gesture";
 import { resolveBinding } from "../stores/keymap";
 import { store } from "../stores/project";
-import { hasNoteDraft, useDocumentDraft, type DraftReader } from "../stores/documentAdmission";
+import { hasNoteDraft, hasSampleDraft, useDocumentDraft, type DraftReader } from "../stores/documentAdmission";
 import { clipDetectorPorts, type BusTarget, type ClipEditTarget, type ClipScope, type DetectorReceiver, type EffectAction, type OutputAction,
   type RouteOptions } from "../stores/projectApi";
-import { destination, level, port, routes } from "../utils/clipInfo";
+import { destination, level, port, routes, type Sample } from "../utils/clipInfo";
 import { clipLevelDb, effectiveOutputRoutes, isAutomationHostedInsert, portKey,
   type ClipEffect, type Level, type Mix, type Output, type Part, type Preset, type Send } from "../utils/clipMusic";
 import { useDialogFocus } from "./dialogFocus";
@@ -39,7 +39,7 @@ type BusChoice = { name: string; bus?: string; context: string; to: BusTarget | 
 
 export type ClipOutputActions = { output: Output; addSend: (opener: HTMLElement) => void; resetGain: () => void };
 
-export function clipOutputMenuItems(output: Output, label: string, actions: Pick<ClipOutputActions, "addSend" | "resetGain">,
+export function clipOutputMenuItems(output: { mix: Mix }, label: string, actions: Pick<ClipOutputActions, "addSend" | "resetGain">,
   opener: HTMLElement): ContextMenuItem[] {
   const db = CLIP_CONTROLS.outputGainDb.default;
   return [
@@ -48,9 +48,20 @@ export function clipOutputMenuItems(output: Output, label: string, actions: Pick
   ];
 }
 
-type Props = { target: ClipEditTarget; clipName: string; part: Part; output: Output; preset?: Preset; hostPlacement?: number; uses: number;
-  fxScope: ClipScope; setFxScope: (scope: ClipScope) => void; fx: { chain: ClipEffect[]; namedGroups: boolean; unverified: boolean }; refreshPorts?: () => void; invalidatePorts?: () => void;
-  registerOutputActions?: (actions: ClipOutputActions) => () => void };
+type InstrumentProps = {
+  target: ClipEditTarget; clipName: string; part: Part; output: Output; preset?: Preset; hostPlacement?: number; uses: number;
+  fxScope: ClipScope; setFxScope: (scope: ClipScope) => void; fx: { chain: ClipEffect[]; namedGroups: boolean; unverified: boolean };
+  refreshPorts?: () => void; invalidatePorts?: () => void;
+  registerOutputActions?: (actions: ClipOutputActions) => () => void;
+  sample?: undefined;
+};
+type SampleProps = {
+  target: ClipEditTarget; clipName: string; sample: Sample; uses: number;
+  part?: undefined; output?: undefined; preset?: undefined; hostPlacement?: undefined;
+  fxScope?: undefined; setFxScope?: undefined; fx?: undefined;
+  refreshPorts?: undefined; invalidatePorts?: undefined; registerOutputActions?: undefined;
+};
+type Props = InstrumentProps | SampleProps;
 
 type Intent = ReturnType<typeof store.clockTarget> & { path: ReturnType<typeof store.filePath>; index?: number; target: ClipEditTarget };
 const pending = store.clipMenuPending;
@@ -74,16 +85,20 @@ function ClipLevel(props: {
 export function ClipRoutes(props: Props) {
   const source = store.authored()!;
   const { placement_id, clip_id } = props.target;
+  const sample = props.sample;
   const output = props.output;
-  const part = props.part.name;
-  const current = effectiveOutputRoutes(output.mix);
-  const outputKey = portKey(output.selector);
-  const hostedInserts = () => (output.id != null || outputKey === "out1") && props.preset?.id != null
+  const outputMix: Mix = sample ? (sample.mix ?? {}) : output!.mix;
+  const part = props.part?.name;
+  const current = effectiveOutputRoutes(outputMix);
+  const outputKey = output ? portKey(output.selector) : undefined;
+  const hostedInserts = () => !sample && output && (output.id != null || outputKey === "out1") && props.preset?.id != null
     ? props.fx.chain.flatMap((effect, slot) =>
       effect.id != null && isAutomationHostedInsert(effect.device)
         ? [{ id: effect.id, label: effect.label, plugin: effect.device.Plugin, slot }] : []) ?? []
     : [];
-  const label = () => [props.clipName, part, port(output.selector)].join(" / ");
+  const label = () => sample ? props.clipName : [props.clipName, part!, port(output!.selector)].join(" / ");
+  const levelLabel = () => sample ? t("routing.level") + " · " + props.clipName : t("routing.level") + " · " + port(output!.selector);
+  const routeTarget = () => sample ? {} : { instrument_id: output!.instrument, output_id: output!.id };
   const [intent, setIntent] = createSignal<Intent>();
   const [error, setError] = createSignal("");
   let mix!: HTMLDivElement;
@@ -105,7 +120,7 @@ export function ClipRoutes(props: Props) {
   const close = () => { setIntent(undefined); setError(""); };
   createEffect(() => {
     const target = intent();
-    if (target && (hasNoteDraft() || !currentIntent(target))) close();
+    if (target && (hasNoteDraft() || hasSampleDraft() || !currentIntent(target))) close();
   });
   function open(opener?: HTMLElement, index?: number, target: Intent = captureIntent()) {
     if (blocked() || dialogOpen() || !currentIntent(target)) return;
@@ -139,7 +154,7 @@ export function ClipRoutes(props: Props) {
     const sourceLabel = label();
     setError("");
     try {
-      const ok = await store.editOutput(revision, { ...editTarget, instrument_id: output.instrument, output_id: output.id, action }, owner);
+      const ok = await store.editOutput(revision, { ...editTarget, ...routeTarget(), action }, owner);
       if (!ok) {
         if (live && same()) setError(t("dsl.stale"));
         return false;
@@ -147,10 +162,12 @@ export function ClipRoutes(props: Props) {
       if (live) close();
       // Publication replaces the dialog and its opener. Restore focus only
       // when the operator is still in the same document, occurrence and port.
-      const pick = store.selectedClipPart();
       if (!editor?.isConnected || store.filePath() !== path ||
-        store.documentIdentity().generation !== generation || !selected() ||
-        pick?.name !== part || pick.output !== portKey(output.selector)) return true;
+        store.documentIdentity().generation !== generation || !selected()) return true;
+      if (!sample && output) {
+        const pick = store.selectedClipPart();
+        if (!pick || pick.name !== part || pick.output !== portKey(output.selector)) return true;
+      }
       const selector = action.kind === "retarget" ? '[data-route="' + action.index + '"]'
         : action.kind === "level" ? '[data-clip-level="' + action.index + '"] button'
         : action.kind === "gain" ? '[data-clip-level="gain"] button'
@@ -196,7 +213,7 @@ export function ClipRoutes(props: Props) {
   function resetGain(target = captureIntent()) {
     if (!levelBlocked()) void change({ kind: "gain", db: CLIP_CONTROLS.outputGainDb.default }, target);
   }
-  if (props.registerOutputActions) onCleanup(props.registerOutputActions({
+  if (props.registerOutputActions && output) onCleanup(props.registerOutputActions({
     output, addSend: opener => open(opener), resetGain: () => resetGain(),
   }));
 
@@ -206,7 +223,7 @@ export function ClipRoutes(props: Props) {
       const target = captureIntent();
       const available = () => !levelBlocked() && currentIntent(target);
       if (!route) return { ariaLabel: label(), available, items: (opener: HTMLElement) =>
-        clipOutputMenuItems(output, label(), { addSend: opener => open(opener, undefined, target),
+        clipOutputMenuItems({ mix: outputMix }, label(), { addSend: opener => open(opener, undefined, target),
           resetGain: () => resetGain(target) }, opener) };
       const index = route.index();
       const gain = route.send.level;
@@ -240,7 +257,7 @@ export function ClipRoutes(props: Props) {
   return <div ref={mix} class="ce-mix">
     <div class="cr-output-level" {...routeMenu()}>
       <strong>{t("routing.level")}</strong>
-      <ClipLevel label={t("routing.level") + " · " + port(output.selector)} level={output.mix.gain}
+      <ClipLevel label={levelLabel()} level={outputMix.gain}
         focus="gain" scope={props.target.scope} draftBlocked={levelBlocked}
         captureCommit={owner => captureLevel(db => ({ kind: "gain", db }), owner)} />
     </div>
@@ -254,7 +271,7 @@ export function ClipRoutes(props: Props) {
       </button>
     </div>
     <Show when={hasNoteDraft()}><small role="status">{t("clipEditor.finishNote")}</small></Show>
-    <For each={current} fallback={<div>{t("clipEditor.disconnected")}</div>}>{(send, at) => {
+    <For each={current} fallback={<div class="cr-disconnected">{t("clipEditor.disconnected")}</div>}>{(send, at) => {
       const name = () => sendName(send);
       const remove = () => t("mixer.removeSend", { target: name() });
       const fixed = send.scope?.kind === "placement";
@@ -281,21 +298,23 @@ export function ClipRoutes(props: Props) {
       </div>;
     }}</For>
     <div class="cr-extra">
-      <Show when={output.mix.pan != null}><div>{pan(output.mix.pan!)}</div></Show>
-      <strong>{t("clip.info.effects")}</strong>
-      <ClipEffects output={output} preset={props.preset} target={props.target} disabled={levelBlocked} capture={captureEffect}
-        fxScope={props.fxScope} setFxScope={props.setFxScope} fx={props.fx} refreshPorts={props.refreshPorts} />
-      <For each={props.hostPlacement === undefined ? [] : hostedInserts()}>{effect => {
-        return <details class="cr-hosted-insert">
-          <summary>{effect.label ?? effect.plugin} · {effect.slot + 1}</summary>
-          <InsertAutomationControls plugin={effect.plugin} authored={{ kind: "clip", placement_id: props.hostPlacement!,
-            clip_id, instrument_id: output.instrument, preset_id: props.preset!.id!, output_id: output.id, effect_id: effect.id }} />
-        </details>;
-      }}</For>
+      <Show when={outputMix.pan != null}><div>{pan(outputMix.pan!)}</div></Show>
+      <Show when={!sample && output}>
+        <strong>{t("clip.info.effects")}</strong>
+        <ClipEffects output={output!} preset={props.preset} target={props.target} disabled={levelBlocked} capture={captureEffect}
+          fxScope={props.fxScope!} setFxScope={props.setFxScope!} fx={props.fx!} refreshPorts={props.refreshPorts} />
+        <For each={props.hostPlacement === undefined ? [] : hostedInserts()}>{effect => {
+          return <details class="cr-hosted-insert">
+            <summary>{effect.label ?? effect.plugin} · {effect.slot + 1}</summary>
+            <InsertAutomationControls plugin={effect.plugin} authored={{ kind: "clip", placement_id: props.hostPlacement!,
+              clip_id, instrument_id: output!.instrument, preset_id: props.preset!.id!, output_id: output!.id, effect_id: effect.id }} />
+          </details>;
+        }}</For>
+      </Show>
     </div>
     <Show when={!intent() && error()}><p role="alert">{error()}</p></Show>
     <Show when={intent()} keyed>{selection =>
-      <RoutePicker {...props} project={source.project as RouteProject} label={label()} active={current} intent={selection}
+      <RoutePicker {...props} mix={outputMix} routeTarget={routeTarget()} project={source.project as RouteProject} label={label()} active={current} intent={selection}
         error={error()} close={close} clearError={() => setError("")} choose={(to, index) => {
           if (intent() !== selection || !currentIntent(selection) ||
             (selection.index != null && selection.index !== index)) return;
@@ -306,6 +325,7 @@ export function ClipRoutes(props: Props) {
 }
 
 type PickerProps = Props & {
+  mix: Mix; routeTarget: { instrument_id?: number; output_id?: number };
   project: RouteProject; label: string; active: readonly Send[]; intent: Intent; error: string;
   close: () => void; clearError: () => void; choose: (to: BusTarget, index?: number) => void;
 };
@@ -344,9 +364,9 @@ function RoutePicker(props: PickerProps) {
   onMount(() => {
     let live = true;
     onCleanup(() => { live = false; });
-    const { output, intent } = props;
+    const { routeTarget, intent } = props;
     void store.routeOptions(intent.revision, {
-      ...intent.target, instrument_id: output.instrument, output_id: output.id, replace: intent.index,
+      ...intent.target, ...routeTarget, replace: intent.index,
     }).then(result => {
       if (!live) return;
       if (result) setOptions(result);
@@ -536,7 +556,7 @@ function NewBus(props: PickerProps & {
   initial: string; scopeId: string; scopeLabel: string; cancel: () => void; create: (name: string, index?: number) => void;
 }) {
   const [draft, setDraft] = createSignal(props.initial);
-  const implicit = !props.output.mix.routes || props.output.mix.routes === "Omitted";
+  const implicit = !props.mix.routes || props.mix.routes === "Omitted";
   // An unconfigured output already feeds Master. Replace that path by
   // default so a first bus does not double the signal at the final mix.
   const [mode, setMode] = createSignal(props.intent.index ?? (implicit ? 0 : -1));

@@ -218,6 +218,24 @@ impl OutputMix {
                     && same_optional_float(a.pan, b.pan)
             })
     }
+
+    /// Return the changed mix header keys supported by the source splice.
+    pub fn changed_fields(&self, other: &Self) -> impl Iterator<Item = &'static str> {
+        [
+            ("vol", !same_level(self.gain, other.gain)),
+            ("pan", !same_optional_float(self.pan, other.pan)),
+            (
+                "routes",
+                !same_routes(&self.routes, &other.routes, |a, b| {
+                    a.same_dependencies(b)
+                        && same_level(a.level, b.level)
+                        && same_optional_float(a.pan, b.pan)
+                }),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(key, changed)| changed.then_some(key))
+    }
 }
 
 impl SampleClip {

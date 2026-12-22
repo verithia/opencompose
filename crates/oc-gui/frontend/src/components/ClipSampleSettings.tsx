@@ -7,6 +7,7 @@ import { editSampleSettings, type ClipEditTarget, type SampleSettingChanges, typ
   type SampleSettingNumber } from "../stores/projectApi";
 import type { Sample } from "../utils/clipInfo";
 import { ParameterKnob } from "./ParameterKnob";
+import { dialogOpen } from "./modalEscape";
 import "./ClipSampleSettings.css";
 
 const t = i18n.t;
@@ -66,7 +67,7 @@ export function ClipSampleSettings(props: { sample: Sample; revision: number; ta
     return Object.keys(numeric).length || Object.keys(flags).length ? { numeric, flags } : undefined;
   });
   const owner = useDocumentDraft(draftState, "sample");
-  const blocked = () => pending() || !!store.dslDraft() || store.clipEditBlocked(owner);
+  const blocked = () => pending() || dialogOpen() || !!store.dslDraft() || store.clipEditBlocked(owner);
 
   const patch = createMemo(() => {
     const draft = draftState();

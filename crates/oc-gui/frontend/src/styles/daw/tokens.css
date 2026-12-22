@@ -43,6 +43,9 @@
   /* ── Borders: barely visible, structural ── */
   --border:       rgba(255, 224, 180, 0.055);
   --border-light: rgba(255, 224, 180, 0.10);
+  --border-strong: color-mix(in srgb, var(--text-secondary) 55%, var(--bg-primary));
+  /* Shared rotary dial track and face outline (>= 3:1 against panel/face across all themes). */
+  --dial-track: color-mix(in srgb, var(--text-secondary) 85%, var(--bg-primary));
 
   /* ── Mixer ── */
   --fader-track: #0a0b0d;

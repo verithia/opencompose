@@ -61,7 +61,8 @@ export function positionLabel(clock: ProjectClock, at: number) {
 }
 
 /** Read the same authored details for both the keyboard menu and the tooltip. */
-export function clipInfo(row: ClipRow, p: ClipRowPlacement, clock: ProjectClock, count: number) {
+export function clipInfo(row: ClipRow, p: ClipRowPlacement, clock: ProjectClock, count: number,
+  options?: { omitSampleControls?: boolean }) {
   const details = [
     { label: t("panel.clips"), value: p.clipName + " · " + t("arrangement.uses", { n: count }) },
     { label: t("clip.info.track"), value: row.name },
@@ -72,10 +73,11 @@ export function clipInfo(row: ClipRow, p: ClipRowPlacement, clock: ProjectClock,
   ];
   if (p.offset) details.push({ label: t("clip.info.sourceOffset"), value: fmt(p.offset) + "q" });
   if (p.end - p.start > p.pass + 1e-9) details.push({ label: t("clip.info.loop"), value: fmt(p.pass) + "q" });
-  return [...details, ...clipContentInfo(p)];
+  return [...details, ...clipContentInfo(p, options)];
 }
 
-export function clipContentInfo(p: Pick<ClipRowPlacement, "target" | "kind" | "file" | "data">) {
+export function clipContentInfo(p: Pick<ClipRowPlacement, "target" | "kind" | "file" | "data">,
+  options?: { omitSampleControls?: boolean }) {
   const details: { label: string; value: string }[] = [];
   if (p.target) details.push({ label: t("clip.info.parameter"), value: p.target });
   if (p.kind === "notes") {
@@ -100,8 +102,10 @@ export function clipContentInfo(p: Pick<ClipRowPlacement, "target" | "kind" | "f
     ].filter(Boolean);
     if (media.bypass_processing || processing.length) details.push({ label: t("clipPlayback.mode"),
       value: media.bypass_processing ? t("clipPlayback.off") : processing.join(" · ") });
-    details.push({ label: t("clip.info.gain"), value: level(media.gain) },
-      { label: t("mixer.routesTo"), value: routes(media.mix) });
+    if (!options?.omitSampleControls) {
+      details.push({ label: t("clip.info.gain"), value: level(media.gain) },
+        { label: t("mixer.routesTo"), value: routes(media.mix) });
+    }
   }
   return details;
 }

@@ -679,3 +679,62 @@ fn warm_lowering_shares_phrase_payloads_and_preserves_score_wire_parity() {
     assert_ne!(before.controllers.as_ptr(), after.controllers.as_ptr());
     assert_ne!(before.controllers[0].channel, Some(16));
 }
+
+#[test]
+fn sample_routing_modes_lower_implicit_bus_parallel_and_disconnected_distinctly() {
+    let project = parse(concat!(
+        "@bus room\n",
+        "@clip implicit | sample: \"a.wav\"\n",
+        "@clip bus_only | sample: \"b.wav\", routes: [room]\n",
+        "@clip parallel | sample: \"c.wav\", routes: [master, room: -6dB]\n",
+        "@clip off | sample: \"d.wav\", routes: []\n",
+        "@track row\n",
+        "  clip: implicit [0 - 1]\n",
+        "  clip: bus_only [1 - 2]\n",
+        "  clip: parallel [2 - 3]\n",
+        "  clip: off [3 - 4]\n",
+    ))
+    .unwrap();
+    let lowered = project.lower().unwrap();
+    let track = |clip: &str| {
+        lowered
+            .tracks
+            .iter()
+            .find(|t| t.name == instance_key(clip, "sample"))
+            .unwrap()
+    };
+    let implicit = track("implicit");
+    assert_eq!(implicit.mix.output, None);
+    assert!(implicit.mix.sends.is_empty());
+
+    let bus_only = track("bus_only");
+    assert_eq!(bus_only.mix.sends.len(), 1);
+    assert_eq!(bus_only.mix.sends[0].target, "room");
+    assert!(
+        lowered
+            .buses
+            .iter()
+            .any(|b| Some(&b.name) == bus_only.mix.output.as_ref() && b.mute)
+    );
+
+    let parallel = track("parallel");
+    assert_eq!(parallel.mix.sends.len(), 2);
+    assert!(parallel.mix.sends.iter().any(|s| s.target == "room"));
+    assert!(
+        parallel
+            .mix
+            .sends
+            .iter()
+            .any(|s| s.target != "room"
+                && lowered.buses.iter().any(|b| b.name == s.target && !b.mute))
+    );
+
+    let off = track("off");
+    assert!(off.mix.sends.is_empty());
+    assert!(
+        lowered
+            .buses
+            .iter()
+            .any(|b| Some(&b.name) == off.mix.output.as_ref() && b.mute)
+    );
+}

@@ -32,7 +32,8 @@ pub(crate) struct OutputEdit {
     scope: Scope,
     placement_id: Option<PlacementId>,
     clip_id: ClipId,
-    instrument_id: InstrumentId,
+    #[serde(default)]
+    instrument_id: Option<InstrumentId>,
     output_id: Option<OutputConfigurationId>,
     action: Action,
 }
@@ -377,7 +378,8 @@ pub(crate) struct OptionsRequest {
     scope: Scope,
     placement_id: Option<PlacementId>,
     clip_id: ClipId,
-    instrument_id: InstrumentId,
+    #[serde(default)]
+    instrument_id: Option<InstrumentId>,
     output_id: Option<OutputConfigurationId>,
     replace: Option<usize>,
 }
@@ -451,48 +453,69 @@ fn inspect(
         clip_scoped::Target::request(request.placement_id, Some(request.clip_id), request.scope)?,
     )?;
     let project = prepared.project;
-    let ClipContent::Instrument(source) = &prepared.ids.original_definition(&project)?.content
-    else {
-        return Err(target());
+    let mut options = match (
+        &prepared.ids.original_definition(&project)?.content,
+        request.instrument_id,
+    ) {
+        (ClipContent::Instrument(source), Some(instrument_id)) => {
+            let (part, port) = resolve_output(source, instrument_id, request.output_id)?;
+            let clip = prepared.ids.selected_definition(&project)?;
+            let ClipContent::Instrument(draft) = &clip.content else {
+                return Err(target());
+            };
+            let instrument = &draft.instruments[part].name;
+            let (selector, mix) = port.map_or_else(
+                || {
+                    (
+                        OutputSelector::Main,
+                        draft.instruments[part].main_mix.as_ref(),
+                    )
+                },
+                |port| {
+                    let output = &draft.outputs[port];
+                    (output.selector.clone(), Some(&output.mix))
+                },
+            );
+            let routes = mix
+                .map_or(&AuthoredRoutes::Omitted, |mix| &mix.routes)
+                .effective();
+            companion(
+                &project,
+                prepared.ids.original,
+                prepared.selected,
+                routes,
+                request.replace,
+            )?;
+            project
+                .output_route_options(
+                    &clip.name,
+                    instrument,
+                    &selector,
+                    request.replace,
+                    capabilities,
+                )
+                .map_err(|error| Issue::from(*error))?
+                .ok_or_else(target)?
+        }
+        (ClipContent::Sample(_), None) if request.output_id.is_none() => {
+            let clip = prepared.ids.selected_definition(&project)?;
+            let ClipContent::Sample(draft) = &clip.content else {
+                return Err(target());
+            };
+            companion(
+                &project,
+                prepared.ids.original,
+                prepared.selected,
+                draft.mix.routes.effective(),
+                request.replace,
+            )?;
+            project
+                .sample_route_options(clip.id, request.replace, capabilities)
+                .map_err(|error| Issue::from(*error))?
+                .ok_or_else(target)?
+        }
+        _ => return Err(target()),
     };
-    let (part, port) = resolve_output(source, request.instrument_id, request.output_id)?;
-    let clip = prepared.ids.selected_definition(&project)?;
-    let ClipContent::Instrument(draft) = &clip.content else {
-        return Err(target());
-    };
-    let instrument = &draft.instruments[part].name;
-    let (selector, mix) = port.map_or_else(
-        || {
-            (
-                OutputSelector::Main,
-                draft.instruments[part].main_mix.as_ref(),
-            )
-        },
-        |port| {
-            let output = &draft.outputs[port];
-            (output.selector.clone(), Some(&output.mix))
-        },
-    );
-    let routes = mix
-        .map_or(&AuthoredRoutes::Omitted, |mix| &mix.routes)
-        .effective();
-    companion(
-        &project,
-        prepared.ids.original,
-        prepared.selected,
-        routes,
-        request.replace,
-    )?;
-    let mut options = project
-        .output_route_options(
-            &clip.name,
-            instrument,
-            &selector,
-            request.replace,
-            capabilities,
-        )
-        .map_err(|error| Issue::from(*error))?
-        .ok_or_else(target)?;
     if prepared.ids.original != prepared.selected {
         options.detectors.retain(|choice| {
             !matches!(
@@ -565,7 +588,7 @@ pub(super) async fn edit_mix(
         scope,
         placement_id,
         clip_id,
-        instrument_id,
+        instrument_id: Some(instrument_id),
         output_id,
         action: match action {
             MixAction::Gain { db } => Action::Gain { db },
@@ -625,16 +648,31 @@ async fn apply_guarded(
                     "Make this clip unique before selecting its own detector, or edit all source placements.",
                 ));
             }
-            let ClipContent::Instrument(source) = &ids.original_definition(project)?.content else {
-                return Err(target());
+            enum ResolvedTarget {
+                Instrument(usize, Option<usize>),
+                Sample,
+            }
+            let (resolved, had_mix, before) = match (
+                &ids.original_definition(project)?.content,
+                request.instrument_id,
+            ) {
+                (ClipContent::Instrument(source), Some(instrument_id)) => {
+                    let (part, port) = resolve_output(source, instrument_id, request.output_id)?;
+                    let original_mix = match port {
+                        Some(index) => Some(&source.outputs[index].mix),
+                        None => source.instruments[part].main_mix.as_ref(),
+                    };
+                    (
+                        ResolvedTarget::Instrument(part, port),
+                        original_mix.is_some(),
+                        original_mix.cloned().unwrap_or_default(),
+                    )
+                }
+                (ClipContent::Sample(source), None) if request.output_id.is_none() => {
+                    (ResolvedTarget::Sample, true, source.mix.clone())
+                }
+                _ => return Err(target()),
             };
-            let (part, port) = resolve_output(source, request.instrument_id, request.output_id)?;
-            let original_mix = match port {
-                Some(index) => Some(&source.outputs[index].mix),
-                None => source.instruments[part].main_mix.as_ref(),
-            };
-            let had_mix = original_mix.is_some();
-            let before = original_mix.cloned().unwrap_or_default();
             guard(project, &before, captured.capabilities())?;
             let mut mix = before.clone();
             change(&mut mix, request.action, project, ids, clip, inspected.as_ref(), captured.capabilities())?;
@@ -645,15 +683,20 @@ async fn apply_guarded(
                 && ids.original == clip
                 && had_mix
                 && captured.covers_mix_edit(&before, &mix);
-            let ClipContent::Instrument(destination) =
-                &mut ids.selected_definition_mut(project, clip)?.content
-            else {
-                return Err(target());
-            };
-            if let Some(index) = port {
-                destination.outputs[index].mix = mix;
-            } else {
-                destination.instruments[part].main_mix = Some(mix);
+            match (
+                resolved,
+                &mut ids.selected_definition_mut(project, clip)?.content,
+            ) {
+                (ResolvedTarget::Instrument(_, Some(index)), ClipContent::Instrument(dest)) => {
+                    dest.outputs[index].mix = mix;
+                }
+                (ResolvedTarget::Instrument(part, None), ClipContent::Instrument(dest)) => {
+                    dest.instruments[part].main_mix = Some(mix);
+                }
+                (ResolvedTarget::Sample, ClipContent::Sample(dest)) => {
+                    dest.mix = mix;
+                }
+                _ => return Err(target()),
             }
             let mut capabilities = Cow::Borrowed(captured.capabilities());
             if let Some((receiver, input)) = selected {

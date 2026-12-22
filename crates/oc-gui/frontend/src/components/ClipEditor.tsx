@@ -6,7 +6,7 @@ import { isSecondaryClick } from "../stores/gesture";
 import { clipEditTarget, type ClipScope } from "../stores/projectApi";
 import { store } from "../stores/project";
 import { terminalEditing } from "../stores/externalProjectChanges";
-import { hasClipDraft } from "../stores/documentAdmission";
+import { hasClipDraft, hasSampleDraft } from "../stores/documentAdmission";
 import { clipContentInfo, clipInfo, level, port, positionLabel, routes, type Sample } from "../utils/clipInfo";
 import { clipEffectName, effectChainLookup, effectPortNeedsProof, indexEffectPorts, isNamedPort, outputs, portKey, type NamedPort, type Output, type Part, type Preset, type Score } from "../utils/clipMusic";
 import { projectClock } from "../utils/projectClock";
@@ -172,6 +172,8 @@ export function ClipEditor() {
       (next.preset !== previous.preset && !isolated)) setFxScope("linked");
   }));
   const sampleKey = createMemo(() => kind() === "sample" && `${sourceKey()}/${store.documentRevision()}`);
+  const sampleRouteTarget = createMemo(() =>
+    kind() === "sample" ? { clipName: clipName(), sample: content()!.data as Sample } : undefined);
   const [column, setColumn] = createSignal<"clips" | "parts" | "outputs" | "roll">("roll");
   const [compactOutputs, setCompactOutputs] = createSignal(false);
   let editor!: HTMLDivElement;
@@ -334,8 +336,8 @@ export function ClipEditor() {
         </Show>
         <Show when={item()}>{p => <>
           <Show when={uses().length > 1 && (selected() || kind() === "sample" || kind() === "automation")}>
-            <select aria-label={t("clipEditor.scope")} value={scope()}
-              onChange={e => setScope(e.currentTarget.value === "linked" ? "linked" : "occurrence")}>
+            <select aria-label={t("clipEditor.scope")} value={scope()} disabled={hasSampleDraft()}
+              onChange={e => { if (!hasSampleDraft()) setScope(e.currentTarget.value === "linked" ? "linked" : "occurrence"); }}>
               <option value="occurrence">{t("clipEditor.single")}</option>
               <option value="linked">{t("clipEditor.linked", { n: uses().length })}</option>
             </select>
@@ -358,6 +360,11 @@ export function ClipEditor() {
             </select>
           </Show>
         </>}</Show>
+        <Show when={sampleRouteTarget()}>{target =>
+          <span class="ce-sample-dest" title={t("mixer.routesTo") + ": " + routes(target().sample.mix)}>
+            {t("clipEditor.output")}: {routes(target().sample.mix)}
+          </span>
+        }</Show>
       </div>
       <div class="ce-roll-toolbar-host" ref={rollToolbar} />
       <Show when={hasContent() && !selected()}>
@@ -384,13 +391,27 @@ export function ClipEditor() {
               timingPlacement={definition() ? placementContext()?.id : undefined}
               revision={store.documentRevision()} clock={clock()} />
           }</Show>
-          <Show when={sampleKey()} keyed>{_key =>
-            <ClipSampleSettings sample={content()!.data as Sample} target={editTarget()!} revision={store.documentRevision()} />
-          }</Show>
-          <For each={current() ? clipInfo(current()!.row, item()!, clock(), uses().length)
-            : definition() ? clipContentInfo(definition()!) : []}>{detail =>
-            <div><strong>{detail.label}</strong> {detail.value}</div>
-          }</For>
+          <Show when={kind() === "sample"}>
+            <div class="ce-sample-workspace">
+              <Show when={sampleRouteTarget()} keyed>{target =>
+                <section class="ce-sample-output" aria-label={t("clipEditor.output")}>
+                  <header class="ce-sample-section-header">{t("clipEditor.output")}</header>
+                  <ClipRoutes sample={target.sample} clipName={target.clipName} target={editTarget()!} uses={uses().length} />
+                </section>
+              }</Show>
+              <Show when={sampleKey()} keyed>{_key =>
+                <section class="ce-sample-playback" aria-label={t("clipEditor.sampleSettings")}>
+                  <ClipSampleSettings sample={content()!.data as Sample} target={editTarget()!} revision={store.documentRevision()} />
+                </section>
+              }</Show>
+            </div>
+          </Show>
+          <div classList={{ "ce-sample-meta": kind() === "sample" }}>
+            <For each={current() ? clipInfo(current()!.row, item()!, clock(), uses().length, { omitSampleControls: kind() === "sample" })
+              : definition() ? clipContentInfo(definition()!, { omitSampleControls: kind() === "sample" }) : []}>{detail =>
+              <div><strong>{detail.label}</strong> {detail.value}</div>
+            }</For>
+          </div>
         </div>
       }>
         <section class="ce-parts" aria-label={t("clipEditor.instrumentCount", { n: instruments().length })}>
