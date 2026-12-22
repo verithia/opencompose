@@ -1,5 +1,7 @@
 # OpenCompose
 
+English · [简体中文](README.zh-CN.md)
+
 OpenCompose is a desktop DAW, a text format for music projects, and an audio
 engine. Use the desktop timeline and agent tools to arrange music. Use the
 command line to check and render the clip projects in this repository.
@@ -44,6 +46,83 @@ cargo build --release -p oc-cli
 
 On Windows, run `target\release\ocp.exe`. For a standalone CLI render that
 uses a SoundFont, pass the bank with `--soundfont <path>`.
+
+## Run a session from the terminal
+
+Use the AI panel for OpenCompose's own agent loop. If your script or external
+agent chooses the tools, use `ocp session`. Tool calls work without a model
+API key. From the repository root, build both binaries and add them to
+your shell's search path. The examples use Bash and jq.
+
+```sh
+(cd crates/oc-gui/frontend && npm ci && npm run build)
+cargo build --release -p oc-cli -p oc-gui
+export PATH="$PWD/target/release:$PATH"
+```
+
+### Start without a window
+
+This example copies the showcase into a temporary workspace, starts a
+read-only host, reads the project summary and shuts down the host. The
+workspace and profile remain in the temporary directory.
+
+```bash
+(
+  set -e
+  work=$(mktemp -d)
+  export OPENCOMPOSE_CONFIG_DIR="$work/profile" OPENCOMPOSE_AGENT_PORT=0
+  cp examples/opensynth_showcase.ocp "$work/song.ocp"
+  ready=$(ocp session start --workspace "$work" --project "$work/song.ocp" --title Sketch)
+  session() {
+    ocp session --host "$(jq -r .host <<<"$ready")" --session "$(jq -r .session <<<"$ready")" \
+      --workspace "$work" --project "$work/song.ocp" "$@"
+  }
+  trap 'session shutdown' EXIT
+  session status
+  echo '{"view":"summary"}' | session call project_get --id inspect
+)
+```
+
+For ongoing work, use a saved project inside your workspace. Add
+`--allow-edits` to `start` to request write access. To resume, use
+`--session ID` in place of `--title Sketch` with the same profile and project.
+
+### Connect to the desktop
+
+Quit any existing instance. From the repository root, start the desktop with attachment enabled.
+
+```sh
+(cd crates/oc-gui/frontend && OPENCOMPOSE_SESSION_ATTACH=1 npm run tauri dev -- --release)
+```
+
+Open a saved project and select or
+create a conversation in the AI panel. In another terminal with the same
+profile and CLI on `PATH`, run the following.
+
+```bash
+ready=$(ocp session discover)
+echo "$ready" | jq '{mode, workspace, project, session, host}'
+```
+
+Check that the mode is `desktop` and the workspace, project, conversation
+and host match your selection. Then list available tools and disconnect.
+The desktop stays open and controls saving.
+
+```bash
+session() {
+  ocp session --host "$(jq -r .host <<<"$ready")" --session "$(jq -r .session <<<"$ready")" \
+    --workspace "$(jq -r .workspace <<<"$ready")" --project "$(jq -r .project <<<"$ready")" "$@"
+}
+session attach
+session tools | jq '.tools[] | select(.available) | .name'
+session detach
+```
+
+See [Terminal sessions](docs/terminal-sessions.md) for edits and audio
+artifacts. For direct integrations, see the [local HTTP and MCP server](docs/agent-surface.md).
+To run OpenCompose's agent without a window, start
+`OPENCOMPOSE_HEADLESS=1 oc-gui` and follow the
+[headless host guide](docs/agent-loop.md#headless-agent-host) for `POST /ai/turn`.
 
 ## Documentation
 
