@@ -323,7 +323,7 @@ pub(crate) fn fork_offline_plugin_instances(
 
 enum OfflinePurpose<'a> {
     Export(ExportScope),
-    Window(&'a RangeRequest),
+    Window(&'a RangeRequest, Option<&'a RangeFilter>),
 }
 
 fn fork_offline_plugin_instances_with_cancel(
@@ -385,9 +385,15 @@ fn fork_offline_plugin_instances_with_cancel(
         let project = source.project();
         let full_facts = || source.prepare(state, snapshot.sample_rate, root);
         snapshot.project = Some(match purpose {
-            OfflinePurpose::Window(request) => {
-                let (score, rows) =
-                    RangeRows::lower(project, request, snapshot.sample_rate, root, full_facts)?;
+            OfflinePurpose::Window(request, filter) => {
+                let (score, rows) = RangeRows::lower(
+                    project,
+                    request,
+                    filter,
+                    snapshot.sample_rate,
+                    root,
+                    full_facts,
+                )?;
                 snapshot.rows = Some(rows);
                 score
             }
@@ -1462,6 +1468,27 @@ pub struct RangeRequest {
     pub float_wav: bool,
 }
 
+/// Optional target-isolation and dry-signal overrides for [`audition_range`].
+/// Kept separate from [`RangeRequest`] so existing callers stay unchanged.
+#[derive(Debug, Clone, Default)]
+pub struct RangeFilter {
+    pub exclude_tracks: Option<Vec<usize>>,
+    pub clip_id: Option<u64>,
+    pub placement_id: Option<u64>,
+    pub instrument_id: Option<u64>,
+    pub output_id: Option<u64>,
+    pub dry: bool,
+}
+
+impl RangeFilter {
+    pub(super) fn is_targeted(&self) -> bool {
+        self.clip_id.is_some()
+            || self.placement_id.is_some()
+            || self.instrument_id.is_some()
+            || self.output_id.is_some()
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct RangeRenderResult {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1525,6 +1552,7 @@ fn range_seconds(project: &ast::Project, request: &RangeRequest) -> Result<(f64,
     }
 }
 
+#[cfg(test)]
 pub fn render_range(
     output_path: String,
     request: RangeRequest,
@@ -1538,26 +1566,64 @@ pub fn render_range(
 /// The agent-facing range render: the narrow-window guard runs before the
 /// window renders. `ocp render`, the panel's previews and a plain
 /// `render_range` never reach this, so nothing a human drives is counted.
+#[cfg(test)]
 pub fn render_range_for_agent(
     output_path: String,
     request: RangeRequest,
     bus: Option<String>,
     state: &AppState,
 ) -> Result<RangeRenderResult, String> {
+    render_range_for_agent_filtered(output_path, request, None, bus, state)
+}
+
+pub fn render_range_for_agent_filtered(
+    output_path: String,
+    request: RangeRequest,
+    filter: Option<&RangeFilter>,
+    bus: Option<String>,
+    state: &AppState,
+) -> Result<RangeRenderResult, String> {
     let (revision, window_s, bar_s) = {
         let inner = state.lock_inner();
-        let (start, end) = range_seconds(&inner.project, &request)?;
+        let (start, end) = if request.start_s.is_none()
+            && request.end_s.is_none()
+            && request.start_bar.is_none()
+            && request.end_bar.is_none()
+            && let Some(placement_id) = filter.and_then(|f| f.placement_id)
+            && let Some(authored) = inner.authored.as_ref()
+        {
+            let placement = authored
+                .project
+                .tracks
+                .iter()
+                .flat_map(|t| &t.placements)
+                .find(|p| p.id.0 == placement_id)
+                .ok_or_else(|| format!("placement:{placement_id} not found"))?;
+            let (start_q, end_q) = authored
+                .project
+                .placement_window(placement)
+                .ok_or_else(|| format!("placement:{placement_id} has no valid time window"))?;
+            let clock = ProjectClock::new(&authored.project.properties())?;
+            (
+                clock.seconds_at_quarter(start_q.to_f64())?,
+                clock.seconds_at_quarter(end_q.to_f64())?,
+            )
+        } else {
+            range_seconds(&inner.project, &request)?
+        };
         (inner.revision, end - start, bar_seconds(&inner.project))
     };
     state.window_guard().admit(revision, window_s, bar_s)?;
-    match bus.as_deref() {
-        None => render_range(output_path, request, state),
-        Some(bus) => Ok(
-            stage_window(Some(output_path), request, Some(bus), state, None)?
-                .publish(false)?
-                .rendered,
-        ),
-    }
+    Ok(stage_window_filtered(
+        Some(output_path),
+        request,
+        filter,
+        bus.as_deref(),
+        state,
+        None,
+    )?
+    .publish(false)?
+    .rendered)
 }
 
 /// One bar of the project at its opening tempo, for the narrow-window guard.
@@ -1586,6 +1652,7 @@ struct StagedWindow<'a> {
     revision: u64,
     epoch: u64,
     cache: RenderCache,
+    cacheable: bool,
     row_key: Option<Vec<usize>>,
     _render_guard: std::sync::MutexGuard<'a, ()>,
     native_job: crate::native_jobs::NativeJobGuard,
@@ -1627,7 +1694,7 @@ impl StagedWindow<'_> {
                 source.and_then(|source| source.map(|scratch| scratch.publish(true)).transpose())
             }
         };
-        if cache_ready {
+        if cache_ready && self.cacheable {
             self.state.store_range_cache_locked(
                 self.epoch,
                 self.rendered.sample_rate,
@@ -1653,9 +1720,21 @@ impl StagedWindow<'_> {
 
 /// Render, encode and fingerprint the mix and stems without holding the
 /// document lock. An audition also prepares its inline clip before publishing.
+#[cfg(test)]
 fn stage_window<'a>(
     output_path: Option<String>,
     request: RangeRequest,
+    bus: Option<&str>,
+    state: &'a AppState,
+    cancellation: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<StagedWindow<'a>, String> {
+    stage_window_filtered(output_path, request, None, bus, state, cancellation)
+}
+
+fn stage_window_filtered<'a>(
+    output_path: Option<String>,
+    request: RangeRequest,
+    filter: Option<&RangeFilter>,
     bus: Option<&str>,
     state: &'a AppState,
     cancellation: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -1689,7 +1768,7 @@ fn stage_window<'a>(
         state,
         cancellation.unwrap_or_default(),
         None,
-        OfflinePurpose::Window(&request),
+        OfflinePurpose::Window(&request, filter),
     )?;
     let cancel = plugins.native_job.cancel_token();
     let (
@@ -1716,7 +1795,32 @@ fn stage_window<'a>(
                 return Err(format!("track {index} out of range"));
             }
         }
-        let (start, end) = range_seconds(&project, &request)?;
+        let (start, end) = if request.start_s.is_none()
+            && request.end_s.is_none()
+            && request.start_bar.is_none()
+            && request.end_bar.is_none()
+            && let Some(placement_id) = filter.and_then(|f| f.placement_id)
+            && let Some(authored) = inner.authored.as_ref()
+        {
+            let placement = authored
+                .project
+                .tracks
+                .iter()
+                .flat_map(|t| &t.placements)
+                .find(|p| p.id.0 == placement_id)
+                .ok_or_else(|| format!("placement:{placement_id} not found"))?;
+            let (start_q, end_q) = authored
+                .project
+                .placement_window(placement)
+                .ok_or_else(|| format!("placement:{placement_id} has no valid time window"))?;
+            let clock = ProjectClock::new(&project.properties)?;
+            (
+                clock.seconds_at_quarter(start_q.to_f64())?,
+                clock.seconds_at_quarter(end_q.to_f64())?,
+            )
+        } else {
+            range_seconds(&project, &request)?
+        };
         let instances = plugins.instances;
         let resource_root = plugins.media;
         (
@@ -1755,10 +1859,41 @@ fn stage_window<'a>(
     // The authored projection has already selected placements and their
     // detector feeds. Only a score document uses physical track indices.
     let tracks = if plugins.rows.is_none() {
-        request.tracks.clone()
+        if let Some(excluded) = filter.and_then(|f| f.exclude_tracks.as_ref()) {
+            if request.tracks.is_some() {
+                return Err("provide tracks or exclude_tracks, not both".into());
+            }
+            if let Some(index) = excluded
+                .iter()
+                .find(|index| **index >= project.tracks.len())
+            {
+                return Err(format!("track {index} out of range"));
+            }
+            let kept: Vec<usize> = (0..project.tracks.len())
+                .filter(|i| !excluded.contains(i))
+                .collect();
+            if kept.is_empty() {
+                return Err("exclude_tracks removed every track".into());
+            }
+            Some(kept)
+        } else {
+            request.tracks.clone()
+        }
     } else {
         None
     };
+    let mut project = project;
+    if filter.is_some_and(|f| f.dry) && plugins.rows.is_none() {
+        for track in &mut project.tracks {
+            track.effects.clear();
+        }
+        for bus in &mut project.buses {
+            bus.effects.clear();
+        }
+        if let Some(master) = &mut project.master {
+            master.effects.clear();
+        }
+    }
 
     let render_guard = state.lock_range_render();
     let mut export_spec = EncodeSpec::for_project(&project, sample_rate);
@@ -1796,7 +1931,12 @@ fn stage_window<'a>(
         .as_ref()
         .and_then(RangeRows::cache_key)
         .map(<[_]>::to_vec);
-    let mut cache = state.take_range_cache(epoch, sample_rate, row_key.as_deref());
+    let cacheable = !filter.is_some_and(|f| f.dry || f.is_targeted());
+    let mut cache = if cacheable {
+        state.take_range_cache(epoch, sample_rate, row_key.as_deref())
+    } else {
+        RenderCache::new()
+    };
     if tapped_bus.is_some() {
         cache.capture_export_stems();
     }
@@ -1912,6 +2052,7 @@ fn stage_window<'a>(
         revision: plugins.revision,
         epoch,
         cache,
+        cacheable,
         row_key,
         _render_guard: render_guard,
         native_job: plugins.native_job,
@@ -1955,6 +2096,17 @@ pub struct AuditionRangeResult {
     /// Length of the returned clip, which is shorter than the window when the
     /// request was truncated.
     pub duration_s: f64,
+    /// End timestamp of the inline listening clip (`start_s + duration_s`).
+    pub delivered_end_s: f64,
+    /// Exact start timestamp for the next contiguous inline audition page when
+    /// `truncated` is true. The full untruncated WAV is still retained in
+    /// `source_render`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_start_s: Option<f64>,
+    /// Requested window length in seconds before inline truncation.
+    pub requested_duration_s: f64,
+    /// Frame count of the full-rate untruncated render stored in `source_render`.
+    pub full_render_frames: usize,
     pub tracks: Vec<usize>,
     /// Full-rate saved window before encoding, even when inline audio is truncated.
     pub pre_encode: RangeEncodingReport,
@@ -1981,6 +2133,7 @@ pub fn audition_range(
     audition_range_with_handoff(
         output_path,
         request,
+        None,
         channel,
         target_rate,
         state,
@@ -1989,9 +2142,11 @@ pub fn audition_range(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn audition_range_with_handoff(
     output_path: Option<String>,
     mut request: RangeRequest,
+    filter: Option<&RangeFilter>,
     channel: AuditionChannel,
     target_rate: u32,
     state: &AppState,
@@ -1999,7 +2154,7 @@ fn audition_range_with_handoff(
     cancellation: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<AuditionRangeResult, String> {
     request.stems = false;
-    let staged = stage_window(output_path, request, None, state, cancellation)?;
+    let staged = stage_window_filtered(output_path, request, filter, None, state, cancellation)?;
     // A provider that takes one channel cannot hear a stereo clip, so the
     // request is narrowed to what the surface accepts and the result says so.
     let (clip, channels, truncated) = audition_clip(
@@ -2014,6 +2169,10 @@ fn audition_range_with_handoff(
         source_render,
         source_render_unavailable,
     } = staged.publish(archive_handoff)?;
+    let duration_s = clip.len() as f64 / (f64::from(target_rate) * f64::from(channels));
+    let delivered_end_s = (rendered.start_s + duration_s).min(rendered.end_s);
+    let requested_duration_s = (rendered.end_s - rendered.start_s).max(0.0);
+    let next_start_s = truncated.then_some(delivered_end_s);
     Ok(AuditionRangeResult {
         clip_evidence: rendered.clip_evidence,
         path: rendered.path,
@@ -2021,7 +2180,11 @@ fn audition_range_with_handoff(
         source_render_unavailable,
         start_s: rendered.start_s,
         end_s: rendered.end_s,
-        duration_s: clip.len() as f64 / (f64::from(target_rate) * f64::from(channels)),
+        duration_s,
+        delivered_end_s,
+        next_start_s,
+        requested_duration_s,
+        full_render_frames: rendered.frames,
         tracks: rendered.tracks,
         pre_encode: rendered.pre_encode,
         audio: AuditionAudio {
@@ -2242,6 +2405,7 @@ pub(crate) fn read_saved_audition(
 
 /// The agent-facing audition: always renders, and clears the loop counter —
 /// listening is the remedy the refusal names.
+#[cfg(test)]
 pub fn audition_range_for_agent(
     output_path: Option<String>,
     request: RangeRequest,
@@ -2250,9 +2414,10 @@ pub fn audition_range_for_agent(
     state: &AppState,
     archive_handoff: bool,
 ) -> Result<AuditionRangeResult, String> {
-    audition_cancellable(
+    audition_cancellable_filtered(
         output_path,
         request,
+        None,
         channel,
         target_rate,
         state,
@@ -2261,9 +2426,11 @@ pub fn audition_range_for_agent(
     )
 }
 
-pub(crate) fn audition_cancellable(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn audition_cancellable_filtered(
     output_path: Option<String>,
     request: RangeRequest,
+    filter: Option<&RangeFilter>,
     channel: AuditionChannel,
     target_rate: u32,
     state: &AppState,
@@ -2273,6 +2440,7 @@ pub(crate) fn audition_cancellable(
     let result = audition_range_with_handoff(
         output_path,
         request,
+        filter,
         channel,
         target_rate,
         state,

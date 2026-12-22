@@ -212,6 +212,7 @@ const {
   toggleAudition,
   auditionAction,
   playbackPlaying,
+  authoredSelection,
   auditionPositionSeconds,
   auditionLocalBeats,
   auditionStartBeats,
@@ -253,6 +254,22 @@ const [recentClipUses, setRecentClipUses] = createSignal<readonly ClipSelection[
 const recentPlacements = initialize(() =>
   createMemo(() => new Map(recentClipUses().map(use => [use.clipId, use.placement]))),
 );
+
+/** A placement auditions only itself. A reusable resource prefers an audible
+ * occurrence. Only unplaced definitions need a private preview row. */
+function clipPreviewTarget(clipId: number, placement?: number) {
+  const uses = authoredClipUses();
+  const candidate = placement === undefined ? preferredClipUse(clipId) : uses.byPlacement.get(placement);
+  const audible = (use: NonNullable<typeof candidate>) => use.item.clipId === clipId && !use.row.muted &&
+    !use.item.muted && use.item.kind !== "automation" && Number.isFinite(use.item.start);
+  const use = candidate && audible(candidate) ? candidate :
+    placement === undefined ? uses.byClip.get(clipId)?.find(audible) : undefined;
+  if (use) return { target: { kind: "placement", id: use.item.id } as const, start: use.item.start, label: use.item.label };
+  if (placement !== undefined || uses.byClip.count(clipId)) return;
+  const clip = authoredClipDefinitions().get(clipId);
+  if (clip && clip.kind !== "automation")
+    return { target: { kind: "clip", id: clipId } as const, start: 0, label: clip.name };
+}
 
 /** A reusable clip inherits color from its most recently selected occurrence. */
 function preferredClipUse(clipId: number) {
@@ -2882,6 +2899,7 @@ export const store = {
   selectedPlacementId,
   recentClipUses,
   preferredClipUse,
+  clipPreviewTarget,
   openedClips,
   activeOpenedClip,
   selectedClipPart,
@@ -3064,6 +3082,7 @@ export const store = {
   previewBlock,
   previewAuthored,
   authoredPreviewAction,
+  authoredSelection,
   clipSoloTracks,
   clipSoloPending,
   clipSoloPendingTrack,

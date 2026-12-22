@@ -524,7 +524,7 @@ export function createPlaybackStore(
     if (playPending && playbackLoading()) { await pause(); return; }
     if (toggleStartingPreview()) return;
     if (pendingTrack?.epoch === playbackEpoch) { await toggleTrackPreview(); return; }
-    if (auditionActive()) { await toggleAudition(); return; }
+    if (auditionActive()) { await toggleAudition("global"); return; }
     // Pause is an intent even while the initial playback request is preparing.
     if (playPending) { await pause(); return; }
     if (transport().playing) {
@@ -678,9 +678,13 @@ export function createPlaybackStore(
     const generation = documentGeneration();
     let sawActive = false;
     let idlePolls = 0;
+    let inFlight = false;
     auditionPollId = setInterval(async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
         const state = await api.getTransportState();
+        if (epoch !== playbackEpoch) return;
         if (state.project && generation === documentGeneration()) applyWithUndo(state.project);
         if (epoch !== playbackEpoch) return;
         const snapshot = state.audition;
@@ -709,6 +713,8 @@ export function createPlaybackStore(
         }
       } catch (_) {
         // A transient poll failure leaves the loading indicator in place.
+      } finally {
+        inFlight = false;
       }
     }, 50);
   }
@@ -877,7 +883,7 @@ export function createPlaybackStore(
   }
 
   /** Pause/resume the current private audition without moving the arrangement cursor. */
-  async function toggleAudition(): Promise<{ restartEpoch: number } | void> {
+  async function toggleAudition(source?: "global"): Promise<{ restartEpoch: number } | void> {
     if (toggleStartingPreview()) return;
     if (auditionKind() === "track") { await toggleTrackPreview(); return; }
     if (!auditionActive()) return;
@@ -895,13 +901,16 @@ export function createPlaybackStore(
         const state = paused ? await api.pauseAudition() : await api.resumeAudition();
         if (epoch !== playbackEpoch) return;
         if (state.audition?.finished) {
-          // Explicit pause/Space never resumes the parked arrangement. Only the
-          // same-preview button consumes this restart result on a resume race.
+          // A timeline preview can finish before the poll observes it. The
+          // global toggle then belongs to the parked arrangement.
+          const playArrangement = source === "global" && auditionKind() === "clip";
           const restartRequested = !auditionDesiredPaused;
           const retirement = finishAudition(false);
           const retiredEpoch = playbackEpoch;
           await retirement;
-          if (restartRequested && retiredEpoch === playbackEpoch) return { restartEpoch: retiredEpoch };
+          if (retiredEpoch !== playbackEpoch) return;
+          if (playArrangement) await play();
+          else if (restartRequested) return { restartEpoch: retiredEpoch };
           return;
         }
         if (state.audition) setAudition(state.audition);
@@ -942,7 +951,10 @@ export function createPlaybackStore(
     const seconds = auditionPositionSeconds();
     const kind = auditionKind();
     if (seconds === null || (kind !== "clip" && kind !== "pattern")) return null;
-    return projectClock(project.properties).quarterAtSeconds(seconds);
+    const clock = projectClock(project.properties);
+    const start = auditionOriginBeats() ?? 0;
+    if (!start || !project.properties.tempo_map?.length) return clock.quarterAtSeconds(seconds);
+    return clock.quarterAtSeconds(clock.secondsAt(start) + seconds) - start;
   });
 
   /** Project beats where the previewed content starts; null for a pattern
@@ -1214,11 +1226,18 @@ export function createPlaybackStore(
     return startPrivatePreview("clip", target, label, () => api.previewBlock(trackIndex, start, end, true, audioClipName));
   }
 
+  const [authoredRequest, setAuthoredRequest] = createSignal<{ target: string; selection: api.AuthoredPreviewSelection }>();
+  const authoredSelection = createMemo(() => {
+    const request = authoredRequest();
+    return request && auditionActive() && auditionTarget() === request.target ? request.selection : undefined;
+  });
+
   function previewAuthored(
     selection: api.AuthoredPreviewSelection, base: api.ClipBase, origin: number, label: string,
   ) {
     const target = authoredPreviewTarget(selection, base);
-    setAuditionOriginBeats(origin);
+    setAuthoredRequest({ selection, target });
+    setAuditionOriginBeats(selection.kind === "clip" ? null : origin);
     return startPrivatePreview("clip", target, label, () => api.previewAuthored(selection, base, true));
   }
 
@@ -1406,6 +1425,7 @@ export function createPlaybackStore(
     auditionLocalBeats,
     auditionStartBeats,
     auditionArrangementBeats,
+    authoredSelection,
     stopAudition,
     playDryKey,
     toggleTrackPreview,

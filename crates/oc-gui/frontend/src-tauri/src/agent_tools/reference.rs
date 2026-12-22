@@ -97,6 +97,21 @@ pub(crate) fn terminal_clip_skill(skill: &mut Value, names: &std::collections::B
             tools.retain(|tool| tool.as_str().is_some_and(|name| names.contains(name)));
         }
     }
+    if names.contains("project_edit") {
+        if let Some(tools) = skill["tools"].as_array_mut() {
+            for tool in tools {
+                if tool == "edit_subtree" {
+                    *tool = serde_json::json!("project_edit");
+                }
+            }
+        }
+        if let Some(body) = skill["body"]
+            .as_str()
+            .filter(|body| body.contains("edit_subtree"))
+        {
+            skill["body"] = Value::String(body.replace("edit_subtree", "project_edit"));
+        }
+    }
     filter_clip_tools(skill, names);
 }
 

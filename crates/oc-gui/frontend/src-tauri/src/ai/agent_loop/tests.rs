@@ -887,9 +887,11 @@ fn the_round_cap_commits_and_closes_with_real_results() {
 #[test]
 fn context_share_reports_each_threshold_once_and_only_above_it() {
     let fixed = crate::ai::agent_loop::wire::offered_tool_tokens(None, true, false);
+    // Size the batch of paged tool results to cross 75% from 62% regardless of
+    // catalog growth.
     let mut second = round(&[]);
     second["tool_calls"] = json!(
-        (0..3)
+        (0..5)
             .map(|index| json!({
                 "id": format!("b{index}"),
                 "type": "function",

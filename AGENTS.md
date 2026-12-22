@@ -19,9 +19,9 @@ these rules for human contributors.
 
 ## Hard rules
 
-1. **Never launch the desktop GUI, a Vite dev server that opens a window, or
-   anything that plays audio through speakers.** Verify with headless Rust tests
-   and Vitest.
+1. **Ask the user for permission before launching the desktop GUI or a Vite dev
+   server that opens a window, and never play audio through speakers.** Default
+   to headless Rust tests and Vitest.
 2. **Nothing private goes in the repository.** Notes, review reports, task
    logs, renders, screenshots, corpora, keys and machine-specific paths or
    measurements belong in `./private/` (ignored) or outside the tree.
@@ -52,6 +52,49 @@ these rules for human contributors.
     every `unsafe` block has a `// SAFETY:` comment stating its invariant.
 11. **Comments explain why, in the present tense.** No history ("used to",
     "before this change", "fixed bug where").
+
+## Design and engineering principles
+
+1. **Symbol coherence in `.ocp`.** Each sigil, keyword and delimiter keeps a
+   small, coherent set of roles across the grammar (`@` for declarations and
+   time anchors; `|` for header properties; `:` for key-value properties and
+   bar:beat positions). Do not introduce synonym sprawl or context-dependent
+   overloading.
+2. **Incremental-by-default DSL pipeline.** Local edits (notes, points,
+   placements, parameters, scoped inserts/replacements) parse, validate,
+   reconcile, lower and project incrementally in proportion to the touched
+   owner and affected receivers. Fallbacks to full-document work must be rare,
+   explicit and observable.
+3. **Parseable implies playable (except external plugin runtime failures).**
+   Built-in constructs admitted by the `.ocp` grammar lower cleanly to audio
+   playback. Third-party plugin runtime issues (missing binary, license, host
+   failure) surface as structured diagnostics without blocking parsing or
+   editing.
+4. **Lossless formatting and semantic identity.** `ocp fmt` preserves `//`
+   comments. Strict 1:1 identity preservation applies to addressable/referenced
+   owners (`Preset`, `Clip`, `Track`, `Bus`, `Effect`, `Output`, named
+   `Placement`, `Group`); unreferenced leaves (`Event`, `AutomationPoint`)
+   allocate fresh IDs on rewrite rather than refusing valid edits. Round-trip
+   checks compare semantic content rather than transient numeric IDs.
+5. **Reuse existing components and reduce complexity.** Adapt existing domain
+   owners, widgets and pipelines through thin typed adapters instead of
+   rebuilding parallel UIs, command layers or editable document schemas.
+6. **Truthful contracts and structured errors.** Tool descriptions, skills,
+   CLI counts (`arrangement_rows` vs `render_streams`) and error payloads match
+   the active runtime schema and preserve structured cause fields (`stage`,
+   `tool`, `tool_code`, `span`, `path`, redacted `message`) across boundaries.
+7. **Parity across interactive and server modes.** External agent tool calls
+   in server mode obey the same document/session locks, workspace containment
+   and optimistic concurrency as the built-in loop, and stream live into an
+   open desktop GUI as individual unfolded tool entries.
+8. **Separation of admission, publication and persistence.** Release interactive
+   UI holds immediately after publishing a committed document—before slower
+   transcript archival or receipt fsyncs. Never advance a session's human-edit
+   watermark past unseen user edits when archiving external tool activity.
+9. **Resource and host safety.** Every process lock, session cleanup lock and
+   shutdown exit decision checks exact owner identity and generation; never
+   delete an active session or terminate a host from a rejected/competing
+   request.
 
 ## PR merge checklist
 

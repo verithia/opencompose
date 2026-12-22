@@ -1304,8 +1304,8 @@ fn run() -> Result<()> {
             };
             let project::RenderInput {
                 score: mut project,
+                document,
                 stem_groups,
-                ..
             } = project::render(&input, purpose, sample_rate)?;
             // A bare instrument family gets its built-in default only when no
             // legacy fallback is supplied; `--soundfont` must stay authoritative.
@@ -1363,11 +1363,19 @@ fn run() -> Result<()> {
                     master.loudness_target = None;
                 }
             }
-            println!(
-                "  Parsed: \"{}\" — {} tracks",
-                render_output::single_line(project.name.as_deref().unwrap_or("untitled")),
-                project.tracks.len()
-            );
+            match &document {
+                Some(doc) => println!(
+                    "  Parsed: \"{}\" — {} tracks ({} render streams)",
+                    render_output::single_line(project.name.as_deref().unwrap_or("untitled")),
+                    doc.tracks.len(),
+                    project.tracks.len()
+                ),
+                None => println!(
+                    "  Parsed: \"{}\" — {} tracks",
+                    render_output::single_line(project.name.as_deref().unwrap_or("untitled")),
+                    project.tracks.len()
+                ),
+            }
             let spec = resolve_encode_spec(
                 &project,
                 container,
@@ -1405,8 +1413,11 @@ fn run() -> Result<()> {
                 oc_engine::resample::render_quality(&project)
             );
             oc_diag::diag_info!(
-                "render: project={:?} tracks={} sample_rate={} threads={:?}",
+                "render: project={:?} arrangement_rows={} render_streams={} sample_rate={} threads={:?}",
                 project.name.as_deref().unwrap_or("untitled"),
+                document
+                    .as_ref()
+                    .map_or(project.tracks.len(), |doc| doc.tracks.len()),
                 project.tracks.len(),
                 sample_rate,
                 std::env::var("OCP_RENDER_THREADS").ok()

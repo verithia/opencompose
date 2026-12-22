@@ -73,6 +73,7 @@ describe("App", () => {
       expect(status).not.toHaveTextContent(i18n.t("status.terminalWriting"));
       await vi.advanceTimersByTimeAsync(100);
       expect(status).toHaveTextContent(i18n.t("status.terminalWriting"));
+      expect(container.querySelector(".daw-root")).not.toHaveAttribute("data-clip-write");
       expect(container.querySelector(".transport-btn.stop")?.closest("[inert]")).toBeNull();
       const end = { ...stamp, revision: 4, content_epoch: 5 };
       finish(end);
@@ -89,6 +90,46 @@ describe("App", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("keeps the shell and other track controls mounted during a local mute write", async () => {
+    const tracks = [{ id: 5, name: "Keys", placements: [] }, { id: 6, name: "Bass", placements: [] }];
+    const snapshot = {
+      ...makeSnapshot(), revision: 4, document_start: 4, content_epoch: 4, save_epoch: 0,
+      authored: { project: { tracks, buses: [] }, playback_gap: null },
+    };
+    let finish!: (value: unknown) => void;
+    invokeMock.mockImplementation(async cmd => {
+      if (cmd === "take_startup_project") return null;
+      if (cmd === "scan_plugins") return [];
+      if (cmd === "clip_label") return new Promise(resolve => { finish = resolve; });
+      return snapshot;
+    });
+    const view = render(() => <App />);
+    const mute = await view.findByRole("button", { name: "Keys · Mute" });
+    const other = view.getByRole("button", { name: "Bass · Mute" });
+    const shell = view.container.querySelector(".daw-root")!;
+    const toolbar = view.container.querySelector(".daw-toolbar")!;
+    expect(shell).not.toHaveAttribute("data-clip-write");
+    expect(other).toBeEnabled();
+    fireEvent.click(mute);
+    expect(mute).toHaveAttribute("aria-busy", "true");
+    expect(other).toBeDisabled();
+    expect(shell).toHaveAttribute("data-clip-write", "true");
+    other.click();
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "clip_label")).toHaveLength(1);
+    finish({
+      ...snapshot, revision: 5, content_epoch: 5,
+      authored: { ...snapshot.authored, project: { ...snapshot.authored.project,
+        tracks: [{ ...tracks[0], muted: true }, tracks[1]],
+      } },
+    });
+    await waitFor(() => expect(mute).toHaveAttribute("aria-pressed", "true"));
+    expect(other).toBeEnabled();
+    expect(shell).not.toHaveAttribute("data-clip-write");
+    expect(view.container.querySelector(".daw-root")).toBe(shell);
+    expect(view.container.querySelector(".daw-toolbar")).toBe(toolbar);
+    expect(view.getByRole("button", { name: "Bass · Mute" })).toBe(other);
   });
 
   it("keeps status information but no longer renders the project path", async () => {

@@ -209,19 +209,42 @@ pub(super) fn starts_turn(message: &Value) -> bool {
     message["role"] == "user" && message_protocol::kind(message) == Some(MessageKind::User)
 }
 
+/// Top-level standalone boundaries in conversations driven without human chat
+/// messages (such as external server-mode sessions), so byte limits still cap
+/// the IPC page cleanly without splitting an assistant/tool pair.
+fn standalone_boundary(message: &Value) -> bool {
+    message["role"] == "user"
+        && matches!(
+            message_protocol::kind(message),
+            Some(MessageKind::HostNotice | MessageKind::Audition)
+        )
+}
+
 /// The start of the page that ends before `before`: back to the `turns`-th
 /// turn, or fewer once the page passes [`PAGE_BYTES`], or the beginning.
 pub(super) fn page_start(view: &[Value], before: usize, turns: usize) -> usize {
     let turns = turns.clamp(1, MAX_PAGE_TURNS);
+    let end = before.min(view.len());
     let mut counted = 0;
     let mut bytes = 0usize;
-    for index in (0..before.min(view.len())).rev() {
-        bytes += serde_json::to_vec(&view[index]).map_or(0, |bytes| bytes.len());
+    for index in (0..end).rev() {
+        let row_bytes = serde_json::to_vec(&view[index]).map_or(0, |bytes| bytes.len());
+        // If adding an earlier standalone boundary would push an already
+        // non-empty page over PAGE_BYTES, stop right after it.
+        if bytes > 0
+            && bytes.saturating_add(row_bytes) > PAGE_BYTES
+            && standalone_boundary(&view[index])
+        {
+            return index + 1;
+        }
+        bytes = bytes.saturating_add(row_bytes);
         if starts_turn(&view[index]) {
             counted += 1;
             if counted >= turns || bytes >= PAGE_BYTES {
                 return index;
             }
+        } else if bytes >= PAGE_BYTES && standalone_boundary(&view[index]) {
+            return index;
         }
     }
     0
@@ -588,5 +611,47 @@ mod tests {
         // "abcd\n" + "\n" -> 6 narrow -> 2 tokens; two wide -> 2 tokens.
         assert_eq!(panel_tokens(&messages), 4);
         assert_eq!(panel_tokens(&[]), 0);
+    }
+
+    #[test]
+    fn external_only_host_notice_transcript_stays_bounded_by_page_bytes() {
+        let payload = "x".repeat(PAGE_BYTES / 8);
+        let view: Vec<Value> = (0..20)
+            .map(|i| {
+                json!({
+                    "role": "user",
+                    "content": format!("External activity #{i}: {payload}"),
+                    "message_meta": {
+                        "version": 1,
+                        "kind": "host_notice",
+                        "notice": {
+                            "kind": "external_activity",
+                            "source": "terminal",
+                            "operation": format!("{i:064x}"),
+                            "revision": i as u64,
+                            "calls": [{
+                                "tool": "project_edit",
+                                "ok": true,
+                                "warnings": 0,
+                                "changed": true
+                            }]
+                        }
+                    }
+                })
+            })
+            .collect();
+        let start = page_start(&view, view.len(), 64);
+        assert!(
+            start > 0,
+            "external-only host_notice history must split at PAGE_BYTES instead of returning 0"
+        );
+        let page_bytes: usize = view[start..]
+            .iter()
+            .map(|row| serde_json::to_vec(row).unwrap().len())
+            .sum();
+        assert!(
+            page_bytes <= PAGE_BYTES,
+            "page should stay within PAGE_BYTES ({PAGE_BYTES}), got {page_bytes}"
+        );
     }
 }

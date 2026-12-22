@@ -40,7 +40,7 @@ pub struct DocumentBase {
 }
 
 pub(crate) fn scope_schema(id: ToolId, clips: bool, schema: &mut Value) {
-    if id != ToolId::ProjectEdit {
+    if !matches!(id, ToolId::ProjectEdit | ToolId::ProjectInsert) {
         return;
     }
     if clips {
@@ -116,6 +116,10 @@ impl ClipInput {
         if self.stamp.epoch != self.published_epoch {
             return None;
         }
+        self.staged_base()
+    }
+
+    pub(crate) fn staged_base(&self) -> Option<DocumentBase> {
         Some(DocumentBase {
             document_start: self.stamp.document_start,
             revision: self.stamp.revision,
@@ -124,8 +128,16 @@ impl ClipInput {
         })
     }
 
+    fn active_base(&self) -> Option<DocumentBase> {
+        if self.stamp.transaction.is_some() {
+            self.staged_base()
+        } else {
+            self.document_base()
+        }
+    }
+
     fn with_base(&self, mut result: Value) -> Value {
-        if let Some(base) = self.document_base() {
+        if let Some(base) = self.active_base() {
             result["base"] = json!(base);
         }
         result
@@ -219,6 +231,7 @@ pub(crate) fn allowed(id: ToolId) -> bool {
             | ProjectValidate
             | ProjectExtract
             | ProjectEdit
+            | ProjectInsert
             | ProjectDiff
             | ProjectContext
             | ProjectSearch
@@ -246,10 +259,14 @@ pub(crate) fn allowed(id: ToolId) -> bool {
             | SeparateStems
             | AudioAnalyze
             | AudioCompare
+            | AudioReferenceAttach
+            | AudioClipTransients
+            | ImportAlignedStems
             | RenderRange
             | RenderOffline
             | RenderStems
             | AuditionRange
+            | AuditionClipSource
             | TransportPlay
             | TransportPause
             | TransportStop
@@ -292,6 +309,7 @@ pub(crate) fn dispatch_with_changes(
             | ToolId::ProjectValidate
             | ToolId::ProjectExtract
             | ToolId::ProjectEdit
+            | ToolId::ProjectInsert
             | ToolId::ProjectContext
             | ToolId::ProjectSearch
             | ToolId::ClipOperation
@@ -318,7 +336,11 @@ fn execute(
     expected: Option<u64>,
     attach_changes: bool,
 ) -> Result<Dispatched, Issue> {
-    use super::{project_mutation::EditArgs, project_query as query, search::SearchArgs};
+    use super::{
+        project_mutation::{EditArgs, InsertArgs},
+        project_query as query,
+        search::SearchArgs,
+    };
     let invalid = |error: crate::tool_registry::arguments::ArgumentError| {
         Issue::refusal("clip.arguments", error.to_string())
     };
@@ -441,6 +463,7 @@ fn execute(
         return Ok(result.into());
     }
 
+    let mut created_targets = None;
     let next = match id {
         ToolId::ProjectValidate => {
             let args = query::ValidateArgs::decode(args).map_err(invalid)?;
@@ -458,7 +481,7 @@ fn execute(
         ToolId::ProjectEdit => {
             let args = EditArgs::decode(args).map_err(invalid)?;
             match (args.base, args.expected_dsl.as_deref()) {
-                (Some(base), None) if input.document_base().as_ref() == Some(&base) => {}
+                (Some(base), None) if input.active_base().as_ref() == Some(&base) => {}
                 (None, Some(source)) if source == &*input.source => {}
                 (Some(_), Some(_)) => {
                     return Err(Issue::refusal(
@@ -474,6 +497,33 @@ fn execute(
                 }
             }
             input.stage_replacement(&args.path, &args.dsl)?
+        }
+        ToolId::ProjectInsert => {
+            let args = InsertArgs::decode(args).map_err(invalid)?;
+            match (args.base, args.expected_dsl.as_deref()) {
+                (Some(base), None) if input.active_base().as_ref() == Some(&base) => {}
+                (None, Some(source)) if source == &*input.source => {}
+                (Some(_), Some(_)) => {
+                    return Err(Issue::refusal(
+                        "clip.arguments",
+                        "Pass either base or expected_dsl.",
+                    ));
+                }
+                _ => {
+                    return Err(Issue::refusal(
+                        "clip.source_changed",
+                        "Pass the current inspection base or exact project_dsl text.",
+                    ));
+                }
+            }
+            let (candidate, created) = targets::insert_in_session(
+                &input.document,
+                &input.source,
+                args.after.as_deref(),
+                &args.dsl,
+            )?;
+            created_targets = Some(created);
+            candidate
         }
         ToolId::ClipOperation => {
             let request = ClipOperation::decode(args).map_err(invalid)?;
@@ -516,6 +566,7 @@ fn execute(
     receipt.placement_id = args["placement_id"]
         .as_u64()
         .filter(|_| id == ToolId::ClipOperation);
+    receipt.created = created_targets;
     Ok(Dispatched {
         value: json!(receipt),
         written: previous
@@ -555,6 +606,8 @@ struct MutationReceipt<'a> {
     placement_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created: Option<Vec<targets::Hit>>,
 }
 
 impl<'a> MutationReceipt<'a> {
@@ -571,6 +624,7 @@ impl<'a> MutationReceipt<'a> {
             warnings: WarningPage::default(),
             placement_id: None,
             path: None,
+            created: None,
         }
     }
 }

@@ -41,7 +41,7 @@ agent_api::dispatch  ◄──  POST /call, POST /mcp tools/call, panel calls
 
 ## The catalog
 
-<!-- tool-registry: mcp=129 panel=101 -->
+<!-- tool-registry: mcp=131 panel=103 -->
 
 The catalog has one entry per MCP tool. The built-in panel adds three
 panel-local tools whose handlers live in the agent loop and not in `dispatch`:
@@ -94,7 +94,9 @@ open document.
    content epoch, counts and playback gap. Pass the returned revision and epoch
    as `expected_revision` and `expected_content_epoch` on every page. Start with
    `view: "targets"` or narrow to a detail view, such as `events` with an
-   instrument's `owner_id`. Use `next_offset` as the next `offset` until it
+   instrument's `owner_id`, `active_range` for placements intersecting
+   `start_bar`..`end_bar`, or `coincident_triggers` for simultaneous triggers
+   across overlapping placements. Use `next_offset` as the next `offset` until it
    becomes null. Pages return at most 50 rows and 8,000 encoded bytes. Start a
    new summary if a page reports a stale read. A request with no fields still
    returns the full snapshot when it fits the transport limit.
@@ -103,7 +105,9 @@ open document.
 2. Choose a `path` from the targets. The supported kinds are `clip`,
    `placement`, `instrument`, `preset`, `effect`, `track` and `bus`.
    `project_extract` takes this path, for example `clip:2` when the current
-   ID is 2. Use `project` for a complete replacement.
+   ID is 2. Use `project_insert` to append or insert new top-level definitions
+   without rewriting `project`; it returns the newly allocated target IDs. Use
+   `project` only for a complete replacement.
 3. Editing a shared definition updates every use. To change one placement,
    call `clip_operation` with `action: "make_unique"`, `name`, `placement_id`,
    `expected_revision` and `expected_content_epoch`. Read the copied
@@ -120,8 +124,13 @@ open document.
    start a new summary when you need refreshed targets.
 5. A valid clip can still have a `playback_gap`. Resolve it before rendering.
    Compare the same window before and after the edit using distinct paths.
-   Save the returned paths and `clip_evidence`. Check levels with
-   `audio_analyze` and use `audition_range` for a listening excerpt.
+   Save the returned paths and `clip_evidence`. Use `audio_reference_attach`
+   to import a workspace audio file into the conversation archive for
+   `audio_analyze`, `audio_compare`, `analyze_notes`, `audition_clip_source`,
+   and `audio_clip_transients`. Check levels with `audio_analyze` and use
+   `audition_range` (with optional `tracks`, `exclude_tracks`, `clip_id`,
+   `placement_id`, `instrument_id`, `output_id`, or `dry: true`) for a
+   listening excerpt.
 
 Edit acknowledgements and validation return at most eight warnings within
 a 3 KiB array. For more, pass `next_warning_offset` as `warning_offset`

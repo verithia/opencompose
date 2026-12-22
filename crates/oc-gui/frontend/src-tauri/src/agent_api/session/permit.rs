@@ -24,6 +24,13 @@ pub(super) struct Check<'a> {
     pub(super) reply: &'a str,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AskOutcome {
+    Admitted,
+    Refused,
+    TimedOut,
+}
+
 type Release = watch::Sender<Option<Version>>;
 
 pub(super) struct Completion(watch::Receiver<Option<Version>>);
@@ -38,7 +45,7 @@ impl Completion {
 struct Pending {
     reply: String,
     deadline: Instant,
-    answer: Option<mpsc::Sender<Release>>,
+    answer: Option<mpsc::Sender<Option<Release>>>,
     completion: Option<Release>,
 }
 
@@ -56,11 +63,15 @@ impl Slot {
             return Some(Completion(release.subscribe()));
         }
         let answer = pending.answer.take()?;
-        if !accept || Instant::now() >= pending.deadline {
+        if Instant::now() >= pending.deadline {
+            return None;
+        }
+        if !accept {
+            let _ = answer.send(None);
             return None;
         }
         let (release, wait) = watch::channel(None);
-        answer.send(release.clone()).ok()?;
+        answer.send(Some(release.clone())).ok()?;
         pending.completion = Some(release);
         Some(Completion(wait))
     }
@@ -91,24 +102,34 @@ impl<'a> Scope<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn ask(
         &self,
         check: Preflight,
         timeout: Duration,
         notify: impl FnOnce(Check<'_>) -> bool,
     ) -> bool {
+        self.ask_outcome(check, timeout, notify) == AskOutcome::Admitted
+    }
+
+    pub(super) fn ask_outcome(
+        &self,
+        check: Preflight,
+        timeout: Duration,
+        notify: impl FnOnce(Check<'_>) -> bool,
+    ) -> AskOutcome {
         let Ok(nonce) = make_token() else {
-            return false;
+            return AskOutcome::TimedOut;
         };
         let reply = format!("terminal-ready-{nonce}");
         let deadline = Instant::now() + timeout;
         let (answer, vote) = mpsc::channel();
         {
             let Ok(mut slot) = self.slot.0.lock() else {
-                return false;
+                return AskOutcome::TimedOut;
             };
             if slot.is_some() || self.reply.set(reply.clone()).is_err() {
-                return false;
+                return AskOutcome::TimedOut;
             }
             *slot = Some(Pending {
                 reply: reply.clone(),
@@ -120,30 +141,41 @@ impl<'a> Scope<'a> {
         // A cancel just before registration found no pending sender to
         // drop. Check the same job's bit after registration, without taking
         // the service lock. Later cancellations can wake the receiver.
-        if check.cancel.load(Ordering::Acquire)
-            || !notify(Check {
-                version: check.version,
-                reply: &reply,
-            })
-        {
-            return false;
+        if check.cancel.load(Ordering::Acquire) {
+            return AskOutcome::Refused;
         }
-        let Ok(release) = vote.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        else {
-            return false;
-        };
-        // With no caller left at preflight, fail closed. Once admitted,
-        // subscriber loss cannot end the reservation or cancel the writer.
-        if release.is_closed() || Instant::now() >= deadline {
-            return false;
+        if !notify(Check {
+            version: check.version,
+            reply: &reply,
+        }) {
+            return AskOutcome::TimedOut;
         }
-        self.release.set(Some(release));
-        true
+        match vote.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Some(release)) => {
+                // With no caller left at preflight, fail closed. Once admitted,
+                // subscriber loss cannot end the reservation or cancel the writer.
+                if release.is_closed() || Instant::now() >= deadline {
+                    return AskOutcome::TimedOut;
+                }
+                self.release.set(Some(release));
+                AskOutcome::Admitted
+            }
+            Ok(None) => AskOutcome::Refused,
+            Err(mpsc::RecvTimeoutError::Timeout) => AskOutcome::TimedOut,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if Instant::now() >= deadline {
+                    AskOutcome::TimedOut
+                } else {
+                    AskOutcome::Refused
+                }
+            }
+        }
     }
-}
 
-impl Drop for Scope<'_> {
-    fn drop(&mut self) {
+    /// End the desktop UI hold immediately after the committed document has
+    /// been published to the window, before slower archive or receipt fsyncs.
+    /// Calling this early is idempotent with [`Drop`].
+    pub(super) fn release_now(&self) {
         let Some(reply) = self.reply.get() else {
             return;
         };
@@ -162,5 +194,11 @@ impl Drop for Scope<'_> {
             // observes the change, even when it first polls after release.
             let _ = send.send(Some(version));
         }
+    }
+}
+
+impl Drop for Scope<'_> {
+    fn drop(&mut self) {
+        self.release_now();
     }
 }

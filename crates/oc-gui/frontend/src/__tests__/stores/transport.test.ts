@@ -4,6 +4,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { nativeCommandGroups } from "../../stores/nativeMenu";
+import { createPlaybackStore } from "../../stores/playbackStore";
 import { store } from "../../stores/project";
 import { invokeMock, makeSnapshot, TRANSPORT_STOPPED, TRANSPORT_PLAYING } from "../setup";
 
@@ -146,6 +147,36 @@ describe("transport polling", () => {
     await store.stop();
   });
 
+  it("starts the arrangement when global Play reaches a finished track preview before the poll", async () => {
+    const playback = createPlaybackStore(store.project, () => {}, () => {}, store.loop, () => 0);
+    const parked = { ...TRANSPORT_STOPPED(), position_beats: 4, position_seconds: 2, duration_seconds: 16 };
+    const preview = {
+      preset: "Track", status: "ready", ready_ms: 0.2,
+      instances: 1, loads: 1, error: null, paused: false, position_seconds: 0.25,
+    };
+    invokeMock.mockImplementation(async cmd => {
+      if (cmd === "preview_authored") return undefined;
+      if (cmd === "resume_audition") return { ...parked, audition_active: true, audition: preview };
+      if (cmd === "pause_audition") return {
+        ...parked, audition: { ...preview, finished: true, position_seconds: 1 },
+      };
+      if (cmd === "transport_play") return { ...parked, playing: true };
+      if (cmd === "transport_stop") return TRANSPORT_STOPPED();
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+    playback.adoptTransport(parked);
+    await playback.previewAuthored({ kind: "track", id: 1 },
+      { document_start: 1, revision: 1, content_epoch: 1, save_epoch: 0 }, 0, "Track");
+    expect(playback.auditionActive()).toBe(true);
+
+    await playback.togglePlayPause();
+
+    expect(invokeMock.mock.calls.map(([cmd]) => cmd).slice(-2)).toEqual(["pause_audition", "transport_play"]);
+    expect(playback.auditionActive()).toBe(false);
+    expect(playback.transport()).toMatchObject({ playing: true, position_beats: 4 });
+    await playback.stop();
+  });
+
   it("keeps polling after a seek is refused by the recording backend", async () => {
     invokeMock.mockImplementation(async cmd => {
       if (cmd === "transport_seek") throw new Error("Stop recording before moving the playhead.");
@@ -244,18 +275,21 @@ describe("transport polling", () => {
     expect(store.error()).not.toBe("Old error");
   });
 
-  it("natural private completion fences older outstanding playing polls", async () => {
+  it("limits polls per preview and fences the prior target after natural completion", async () => {
     await store.stop();
     const polls: Array<(value: any) => void> = [];
     invokeMock.mockImplementation(async cmd => cmd === "get_transport_state"
       ? await new Promise(resolve => polls.push(resolve)) : TRANSPORT_STOPPED());
+    await store.previewPreset("Earlier");
+    await vi.advanceTimersByTimeAsync(200);
+    expect(polls).toHaveLength(1);
     await store.previewPreset("Ending");
     await vi.advanceTimersByTimeAsync(100);
     expect(polls).toHaveLength(2);
     const audition = { preset: "Ending", status: "ready", paused: false, ready_ms: 0, instances: 1, loads: 1, error: null };
     polls[1]({ ...TRANSPORT_STOPPED(), audition_active: false, audition });
     await Promise.resolve(); await Promise.resolve();
-    polls[0]({ ...TRANSPORT_STOPPED(), audition_active: true, audition });
+    polls[0]({ ...TRANSPORT_STOPPED(), audition_active: true, audition: { ...audition, preset: "Earlier" } });
     await Promise.resolve(); await Promise.resolve();
     expect(store.auditionActive()).toBe(false);
     expect(store.audition()).toBeNull();

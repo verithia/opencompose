@@ -17,6 +17,8 @@ pub enum View {
     Summary,
     Targets,
     Placements,
+    ActiveRange,
+    CoincidentTriggers,
     Instruments,
     Outputs,
     Routes,
@@ -39,8 +41,14 @@ pub struct GetArgs {
     pub expected_revision: Option<u64>,
     /// Content epoch returned by summary. Required on every page, including inside a batch.
     pub expected_content_epoch: Option<u64>,
-    /// Optional owner ID. Track for placements, clip for instruments or points, instrument for events, instrument or sample clip or bus for outputs and routes.
+    /// Optional owner ID. Track for placements/active_range, clip for instruments or points, instrument for events, instrument or sample clip or bus for outputs and routes.
     pub owner_id: Option<u64>,
+    /// Optional 1-indexed inclusive start bar for active_range, coincident_triggers, or placements.
+    #[schemars(range(min = 1))]
+    pub start_bar: Option<u32>,
+    /// Optional 1-indexed exclusive end bar for active_range, coincident_triggers, or placements.
+    #[schemars(range(min = 2))]
+    pub end_bar: Option<u32>,
     /// Zero-based offset in the filtered result. Continue with next_offset.
     pub offset: Option<u32>,
     /// Maximum rows on a page. Defaults to 20. The byte budget may return fewer.
@@ -73,10 +81,23 @@ impl GetArgs {
         {
             return Err("clip.stale");
         }
+        let range_view = matches!(
+            view,
+            View::ActiveRange | View::CoincidentTriggers | View::Placements
+        );
         if (!page && (self.limit.is_some() || self.offset.is_some()))
+            || (!range_view && (self.start_bar.is_some() || self.end_bar.is_some()))
+            || self.start_bar == Some(0)
+            || self
+                .end_bar
+                .is_some_and(|end| end <= self.start_bar.unwrap_or(1))
             || self.limit.is_some_and(|n| !(1..=50).contains(&n))
             || (self.owner_id.is_some()
-                && (!page || matches!(view, View::Targets | View::Automation)))
+                && (!page
+                    || matches!(
+                        view,
+                        View::Targets | View::Automation | View::CoincidentTriggers
+                    )))
         {
             return Err("clip.arguments");
         }
@@ -94,7 +115,7 @@ pub(crate) fn scope_schema(tool: &mut Value, clips: bool) {
             let properties = &mut tool["inputSchema"]["properties"];
             properties["view"]["enum"] = json!([View::Full, View::Summary]);
             if let Some(fields) = properties.as_object_mut() {
-                for key in ["owner_id", "offset", "limit"] {
+                for key in ["owner_id", "start_bar", "end_bar", "offset", "limit"] {
                     fields.remove(key);
                 }
             }

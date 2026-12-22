@@ -56,6 +56,7 @@ pub(crate) struct HandoffVersion {
 struct Destination {
     version: HandoffVersion,
     project: Project,
+    authored: Option<(oc_dsl::authored::Project, String)>,
     staged_only: bool,
 }
 
@@ -117,6 +118,21 @@ impl Destination {
         caller: Option<&str>,
     ) -> Result<Self, String> {
         let version = HandoffVersion::capture(inner, expected_revision, caller)?;
+        if let Some(doc) = inner.authored.as_ref() {
+            if !doc.project.tracks.is_empty() || !doc.project.sections.is_empty() {
+                return Err(
+                    "Import aligned stems into a saved project with no tracks or sections.".into(),
+                );
+            }
+            let mut project = crate::state::default_project();
+            project.properties = doc.project.properties();
+            return Ok(Self {
+                version,
+                project,
+                authored: Some((doc.project.clone(), inner.dsl_source.to_string())),
+                staged_only: caller.is_some(),
+            });
+        }
         if !inner.project.tracks.is_empty() || !inner.project.sections.is_empty() {
             return Err(
                 "Import aligned stems into a saved project with no tracks or sections.".into(),
@@ -125,6 +141,7 @@ impl Destination {
         Ok(Self {
             version,
             project: inner.project.clone(),
+            authored: None,
             staged_only: caller.is_some(),
         })
     }
@@ -302,6 +319,7 @@ impl Drop for HandoffMedia {
 struct Prepared {
     version: HandoffVersion,
     project: Project,
+    clip_candidate: Option<crate::state::clip_document::Candidate>,
     media: HandoffMedia,
     stem_count: usize,
     timestamped_stem_count: usize,
@@ -355,6 +373,7 @@ fn prepare(destination: Destination, paths: Vec<PathBuf>) -> Result<Prepared, St
     let Destination {
         version,
         mut project,
+        authored,
         staged_only,
     } = destination;
     let root = version.project_root()?;
@@ -392,6 +411,12 @@ fn prepare(destination: Destination, paths: Vec<PathBuf>) -> Result<Prepared, St
     if wav.iter().map(|(_, size)| u128::from(*size)).sum::<u128>() > u128::from(MAX_WAV_BYTES) {
         return Err("The selected WAV stems exceed the 2 GiB import limit.".into());
     }
+    if authored.is_some() && midi.is_some() {
+        return Err(
+            "MIDI handoff inside import_aligned_stems is not yet supported in clip projects; import WAV stems alone."
+                .into(),
+        );
+    }
 
     let midi = midi
         .as_deref()
@@ -405,6 +430,7 @@ fn prepare(destination: Destination, paths: Vec<PathBuf>) -> Result<Prepared, St
     let mut media = HandoffMedia::create(&root, version.media.clone())?;
     let stem_count = wav.len();
     let mut origins: Vec<(PathBuf, BroadcastOrigin)> = Vec::new();
+    let mut clip_stems: Vec<(String, String, String, BarBeat)> = Vec::new();
     for (index, (source, bytes)) in wav.into_iter().enumerate() {
         if version.project_root()? != root {
             return Err("The project directory moved during stem import.".into());
@@ -438,6 +464,14 @@ fn prepare(destination: Destination, paths: Vec<PathBuf>) -> Result<Prepared, St
             .map_err(|error| error.to_string())?
             .to_string_lossy()
             .replace('\\', "/");
+        if authored.is_some() {
+            clip_stems.push((
+                clip_name.clone(),
+                name.clone(),
+                relative.clone(),
+                end.clone(),
+            ));
+        }
         let mut track = sample_track(&name);
         track.mix.stereo_balance = stereo;
         project.tracks.push(track);
@@ -451,10 +485,35 @@ fn prepare(destination: Destination, paths: Vec<PathBuf>) -> Result<Prepared, St
             },
         ))?;
     }
-    oc_dsl::validate(&project).map_err(|errors| validation_text(&errors))?;
+    let clip_candidate = if let Some((authored_project, mut authored_source)) = authored {
+        if !authored_source.ends_with('\n') && !authored_source.is_empty() {
+            authored_source.push('\n');
+        }
+        for (clip_name, track_name, relative, end) in clip_stems {
+            let clip_q = serde_json::to_string(&clip_name).map_err(|e| e.to_string())?;
+            let track_q = serde_json::to_string(&track_name).map_err(|e| e.to_string())?;
+            let rel_q = serde_json::to_string(&relative).map_err(|e| e.to_string())?;
+            let end_pos = if end.subdivision == 0 {
+                format!("{}:{}", end.bar, end.beat)
+            } else {
+                format!("{}:{}:{}", end.bar, end.beat, end.subdivision)
+            };
+            authored_source.push_str(&format!(
+                "\n@clip {clip_q} | sample: {rel_q}\n@track {track_q}\n  clip: {clip_q} [1:1 - {end_pos}]\n"
+            ));
+        }
+        Some(
+            crate::state::clip_document::Candidate::parse_edit(authored_source, &authored_project)
+                .map_err(|issue| issue.message)?,
+        )
+    } else {
+        oc_dsl::validate(&project).map_err(|errors| validation_text(&errors))?;
+        None
+    };
     Ok(Prepared {
         version,
         project,
+        clip_candidate,
         media,
         stem_count,
         timestamped_stem_count: origins.len(),
@@ -581,12 +640,21 @@ fn commit(
         return Err("The project directory moved during stem import.".into());
     }
     prepared.media.check_publication(inner)?;
-    let old = std::mem::replace(&mut inner.project, prepared.project);
-    resync_with_undo(
-        inner,
-        old,
-        UndoEdit::new("Import aligned stems", UndoScope::Project),
-    )?;
+    if let Some(candidate) = prepared.clip_candidate {
+        inner.commit_clip(
+            candidate,
+            UndoEdit::new("Import aligned stems", UndoScope::Project),
+            prepared.version.revision,
+            caller,
+        )?;
+    } else {
+        let old = std::mem::replace(&mut inner.project, prepared.project);
+        resync_with_undo(
+            inner,
+            old,
+            UndoEdit::new("Import aligned stems", UndoScope::Project),
+        )?;
+    }
     if let Some(transaction) = &mut inner.transaction {
         transaction.handoff_media.push(prepared.media);
     } else {

@@ -280,6 +280,16 @@
     "handler": "backend"
   },
   {
+    "name": "project_insert",
+    "area": "project",
+    "mutation": true,
+    "approval": "automatic",
+    "panel": {
+      "enabled": true
+    },
+    "handler": "backend"
+  },
+  {
     "name": "project_extract",
     "area": "project",
     "mutation": false,
@@ -932,6 +942,16 @@
   {
     "name": "audition_clip_source",
     "area": "render",
+    "mutation": false,
+    "approval": "automatic",
+    "panel": {
+      "enabled": true
+    },
+    "handler": "backend"
+  },
+  {
+    "name": "audio_reference_attach",
+    "area": "analysis",
     "mutation": false,
     "approval": "automatic",
     "panel": {

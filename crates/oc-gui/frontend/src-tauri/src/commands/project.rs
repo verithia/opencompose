@@ -149,6 +149,7 @@ async fn create_project(
     let load_epoch = begin_project_load(&state);
     let snapshot =
         create_project_on_main_thread(app.clone(), path, load_epoch, starter, admitted).await?;
+    crate::agent_api::session::conversation_changed(&app);
     // The document is on screen; the graph and the device open behind it.
     warm_preload_later(&app, snapshot.revision);
     Ok(snapshot)
@@ -355,6 +356,7 @@ pub async fn clip_project(
         Ok(())
     })
     .await?;
+    crate::agent_api::session::conversation_changed(&app);
     warm_preload_later(&app, result.revision);
     Ok(result)
 }
@@ -596,6 +598,7 @@ pub async fn open_file(
         started.elapsed() - parsed,
         started.elapsed()
     );
+    crate::agent_api::session::conversation_changed(&app);
     // The document is on screen; the graph and the device open behind it.
     warm_preload_later(&app, snapshot.revision);
     Ok(snapshot)
@@ -1210,6 +1213,7 @@ pub async fn save_file(
     // Save As moved the resources: point playback at the copy behind the
     // response, exactly as opening a project warms its graph.
     if saved.repointed {
+        crate::agent_api::session::conversation_changed(&app);
         warm_preload_later(&app, saved.revision);
     }
     Ok(saved)
@@ -1772,6 +1776,7 @@ pub async fn move_project(
     })
     .await
     .map_err(|error| ProjectError::other(format!("Background task failed: {error}")))??;
+    crate::agent_api::session::conversation_changed(&app);
     if repointed {
         warm_preload_later(&app, snapshot.revision());
     }

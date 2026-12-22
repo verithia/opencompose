@@ -253,19 +253,23 @@ mod tests {
         assert_eq!(new.source, expected);
         assert_eq!(new.document.project, cold.document.project);
         assert_eq!(new.prepared_score(), cold.prepared_score());
-        // Two adjacent note replacements cannot be paired unambiguously.
-        // The indexed path must reject the same edit as the cold reader.
-        let ambiguous = before.replace("C4", "E4").replace("D4", "F4");
-        let cold_error = Candidate::parse_edit(ambiguous, &doc.project)
-            .err()
-            .unwrap();
+        // Two adjacent unreferenced note edits allocate fresh event identities
+        // cleanly on both the cold reader and the indexed path.
+        let both_notes = before.replace("C4", "E4").replace("D4", "F4");
+        let cold_both = Candidate::parse_edit(both_notes.clone(), &doc.project).unwrap();
         let second = before.find("D4").unwrap();
         let edit = make(vec![
             (start, 1, "E".into()),
             (second - first - 1, 1, "F".into()),
         ]);
-        let indexed = ClipInput::capture(&inner, None, Some(edit)).unwrap();
-        assert_eq!(indexed.prepare(doc).err().unwrap(), cold_error.message);
+        let indexed_both = ClipInput::capture(&inner, None, Some(edit))
+            .unwrap()
+            .prepare(doc)
+            .unwrap()
+            .unwrap();
+        assert_eq!(indexed_both.source, both_notes);
+        assert_eq!(indexed_both.document.project, cold_both.document.project);
+        assert_eq!(indexed_both.prepared_score(), cold_both.prepared_score());
         for invalid in [4, usize::MAX] {
             let bad = ClipInput::capture(&inner, None, Some(make(vec![(invalid, 1, "E".into())])))
                 .unwrap();
@@ -278,6 +282,37 @@ mod tests {
                 .unwrap()
                 .prepare(doc)
                 .is_err()
+        );
+        // Duplicate unnamed effects remain ambiguous addressable owners: the
+        // indexed path must reject the same edit as the cold reader.
+        let fx_before = format!(
+            "// {}\r\n@bus b\r\n  effects:\r\n    - compression: ratio=2:1\r\n    - compression: ratio=2:1\r\n",
+            "🎼".repeat(64)
+        );
+        crate::commands::install_clip_project(
+            &mut inner,
+            directory.path().join("Effects.ocp"),
+            Candidate::parse(fx_before.clone()).unwrap(),
+            true,
+        )
+        .unwrap();
+        let fx_doc = inner.authored.as_ref().unwrap();
+        let second_ratio = fx_before.rfind("2:1").unwrap();
+        let mut fx_ambiguous = fx_before.clone();
+        fx_ambiguous.replace_range(second_ratio..second_ratio + 3, "4:1");
+        let cold_error = Candidate::parse_edit(fx_ambiguous, &fx_doc.project)
+            .err()
+            .unwrap();
+        let fx_start = fx_before[..second_ratio].encode_utf16().count();
+        let fx_edit = SourcePatch {
+            base: DocumentBase::capture(&inner),
+            source_units: fx_before.encode_utf16().count(),
+            edits: vec![(fx_start, 3, "4:1".into())],
+        };
+        let fx_indexed = ClipInput::capture(&inner, None, Some(fx_edit)).unwrap();
+        assert_eq!(
+            fx_indexed.prepare(fx_doc).err().unwrap(),
+            cold_error.message
         );
     }
 

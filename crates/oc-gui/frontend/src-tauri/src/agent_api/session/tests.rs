@@ -115,7 +115,7 @@ impl Rig {
         id: ToolId,
         args: &Value,
         owner: &str,
-    ) -> Result<crate::ai::agent_loop::Dispatched> {
+    ) -> std::result::Result<crate::ai::agent_loop::Dispatched, DispatchFailure> {
         let state = self.state();
         if let Some(reply) =
             crate::agent_tools::clips::dispatch_with_changes(state, id, args, owner, false)
@@ -123,18 +123,28 @@ impl Rig {
             return Ok(reply);
         }
         if let Some(reply) = super::super::dispatch_skill(id, args) {
-            return reply.map(Into::into).map_err(|_| Error::ToolFailed);
+            return reply
+                .map(Into::into)
+                .map_err(|error| DispatchFailure::tool("dispatch", None, error));
         }
         use crate::agent_tools::project_mutation::{Request, execute};
-        let request = Request::decode(id, args).map_err(|_| Error::InvalidArgs)?;
+        let request =
+            Request::decode(id, args).map_err(|_| DispatchFailure::Protocol(Error::InvalidArgs))?;
         execute(self.app.state(), request)
             .map(Into::into)
-            .map_err(|_| Error::ToolFailed)
+            .map_err(|error| DispatchFailure::tool("dispatch", None, error))
     }
 
     fn client<'a>(
         &'a self,
-        dispatch: &'a dyn Fn(ToolId, &Value, &str) -> Result<crate::ai::agent_loop::Dispatched>,
+        dispatch: &'a dyn Fn(
+            ToolId,
+            &Value,
+            &str,
+        ) -> std::result::Result<
+            crate::ai::agent_loop::Dispatched,
+            DispatchFailure,
+        >,
         ready: &'a dyn Fn(permit::Preflight) -> bool,
         notify: &'a dyn Fn(&DesktopProjectNotification) -> bool,
     ) -> Client<'a> {
@@ -143,8 +153,37 @@ impl Rig {
             state: self.state(),
             requests: self.app.state::<Requests>().inner(),
             dispatch,
-            ready,
+            ready: ReadyFn::Bool(ready),
             notify,
+            release_ui: &|| {},
+            emit_activity: &|_| {},
+        }
+    }
+
+    fn client_full<'a>(
+        &'a self,
+        dispatch: &'a dyn Fn(
+            ToolId,
+            &Value,
+            &str,
+        ) -> std::result::Result<
+            crate::ai::agent_loop::Dispatched,
+            DispatchFailure,
+        >,
+        ready: &'a dyn Fn(permit::Preflight) -> permit::AskOutcome,
+        notify: &'a dyn Fn(&DesktopProjectNotification) -> bool,
+        release_ui: &'a dyn Fn(),
+        emit_activity: &'a dyn Fn(Value),
+    ) -> Client<'a> {
+        Client {
+            host: &self.host,
+            state: self.state(),
+            requests: self.app.state::<Requests>().inner(),
+            dispatch,
+            ready: ReadyFn::Outcome(ready),
+            notify,
+            release_ui,
+            emit_activity,
         }
     }
 
@@ -577,6 +616,7 @@ fn standalone_owns_history_and_persisted_audio_across_restarts() {
     let rig = Rig::new(dir.path(), true, None);
     let start = rig.send(json!({"action":"discover"}));
     assert_eq!(start["mode"], "standalone");
+    assert!(start["workflow"][0].as_str().unwrap().contains("persist"));
     assert_eq!(start["session"], rig.binding.session);
     assert!(start.get("proof").is_none());
     assert_eq!(
@@ -1213,9 +1253,15 @@ fn cancelled_audio_compare_skips_retained_archive_resolution() {
             &flag,
         )
     };
-    assert!(matches!(compare(), Err(Error::Cancelled)));
+    assert!(matches!(
+        compare(),
+        Err(DispatchFailure::Protocol(Error::Cancelled))
+    ));
     flag.store(false, Ordering::Release);
-    assert!(matches!(compare(), Err(Error::Archive)));
+    assert!(matches!(
+        compare(),
+        Err(DispatchFailure::Protocol(Error::Archive))
+    ));
 }
 
 #[test]
@@ -2185,8 +2231,10 @@ fn desktop_discovery_waits_for_panel_selection_without_disclosing_a_saved_sessio
         state: &state,
         requests: &requests,
         dispatch: &|_, _, _| panic!("discovery cannot run a tool"),
-        ready: &|_| panic!("discovery cannot call the webview"),
+        ready: ReadyFn::Bool(&|_| panic!("discovery cannot call the webview")),
         notify: &|_| panic!("discovery cannot publish an edit"),
+        release_ui: &|| {},
+        emit_activity: &|_| {},
     };
     let discover = || client.handle(br#"{"action":"discover"}"#);
     let unbound = json!({"ok":false, "code":"binding"});
@@ -2707,6 +2755,8 @@ fn check_clip_inspection_pages(attached: bool) {
     assert!(kinds.contains(&json!("placement")));
     assert!(!kinds.contains(&json!("phrase")));
     rig.host.edits = false;
+    let read_only = rig.send(json!({"action":"discover"}));
+    assert!(!read_only["workflow"].to_string().contains("project_edit"));
     let skill = rig.call("read-only", "read_skill", json!({"id":"dsl-subtree-paths"}));
     let tools = skill["result"]["tools"].as_array().unwrap();
     assert!(!tools.contains(&json!("clip_operation")));
@@ -2751,6 +2801,20 @@ fn check_clip_inspection_pages(attached: bool) {
     );
     let event = &page["result"]["items"][0]["event"];
     assert_eq!(event["kind"]["Notes"]["pitches"][0]["note"], "G", "{page}");
+    let entry = rig.send(json!({"action": if attached { "attach" } else { "discover" }}));
+    let guide = entry["workflow"].to_string();
+    assert!(
+        guide.contains("project_extract") && guide.contains("clip_operation"),
+        "{entry}"
+    );
+    assert!(
+        rig.send(json!({"action":"status"}))
+            .get("workflow")
+            .is_none()
+    );
+    let notes = rig.call("notes-guide", "read_skill", json!({"id":"writing-notes"}));
+    let body = notes["result"]["body"].as_str().unwrap();
+    assert!(body.contains("project_edit") && !body.contains("edit_subtree"));
     let skill = rig.call("editing", "read_skill", json!({"id":"dsl-subtree-paths"}));
     let instructions = skill["result"]["body"].as_str().unwrap();
     assert!(
@@ -2841,4 +2905,760 @@ fn structured_unmute_refuses_new_gaps_but_source_repair_reports_the_final_gap() 
         .send(json!({"action":"invoke","id":"restore","calls":[placement_toggle(&rig, "mute")]}));
     assert_eq!(restored["ok"], true, "{restored}");
     assert!(restored.get("playback_gap_code").is_none());
+}
+
+#[test]
+fn concurrent_shutdown_exits_only_the_succeeding_shutdown_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let proof = rig.host.proof.clone().unwrap();
+    let shutdown_body = json!({
+        "action": "shutdown",
+        "proof": proof,
+        "binding": rig.binding,
+    })
+    .to_string();
+    let status_body = json!({"action": "status", "binding": rig.binding}).to_string();
+    let invoke_body = json!({
+        "action": "invoke",
+        "id": "during-shutdown",
+        "binding": rig.binding,
+        "calls": [{"tool": "project_get", "args": {"view": "summary"}}]
+    })
+    .to_string();
+
+    let entered = Arc::new(Barrier::new(2));
+    let resume = Arc::new(Barrier::new(2));
+    std::thread::scope(|threads| {
+        let entered_bg = Arc::clone(&entered);
+        let resume_bg = Arc::clone(&resume);
+        let first_shutdown = threads.spawn(|| {
+            BEFORE_FLUSH.set(Some(Box::new(move || {
+                entered_bg.wait();
+                resume_bg.wait();
+                Err(Error::SaveFailed)
+            })));
+            rig.client(
+                &|id, args, owner| rig.dispatch(id, args, owner),
+                &|_| true,
+                &|_| true,
+            )
+            .handle_outcome(shutdown_body.as_bytes())
+        });
+        entered.wait();
+        let status_outcome = rig
+            .client(
+                &|id, args, owner| rig.dispatch(id, args, owner),
+                &|_| true,
+                &|_| true,
+            )
+            .handle_outcome(status_body.as_bytes());
+        let invoke_outcome = rig
+            .client(
+                &|id, args, owner| rig.dispatch(id, args, owner),
+                &|_| true,
+                &|_| true,
+            )
+            .handle_outcome(invoke_body.as_bytes());
+        assert_eq!(status_outcome.reply["code"], "busy");
+        assert!(!status_outcome.should_exit);
+        assert_eq!(invoke_outcome.reply["code"], "busy");
+        assert!(!invoke_outcome.should_exit);
+        resume.wait();
+        let failed = first_shutdown.join().unwrap();
+        assert_eq!(failed.reply["code"], "save_failed");
+        assert!(!failed.should_exit);
+        assert!(!rig.host.stopping());
+    });
+
+    // Retry shutdown cleanly: only this succeeding request sets should_exit.
+    let second = rig
+        .client(
+            &|id, args, owner| rig.dispatch(id, args, owner),
+            &|_| true,
+            &|_| true,
+        )
+        .handle_outcome(shutdown_body.as_bytes());
+    assert_eq!(second.reply["shutdown"], true);
+    assert!(second.should_exit);
+}
+
+#[test]
+fn session_owner_cleanup_removes_only_matching_owned_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let owner_path = root.join("session-owner.json");
+
+    // Non-matching PID is never removed.
+    fs::write(
+        &owner_path,
+        json!({"host": "host-a", "pid": std::process::id() + 99999, "proof": "a".repeat(64)})
+            .to_string(),
+    )
+    .unwrap();
+    assert!(!super::super::remove_owned_session_owner(&owner_path, "host-a").unwrap());
+    assert!(owner_path.exists());
+
+    // Non-matching host is never removed.
+    fs::write(
+        &owner_path,
+        json!({"host": "host-b", "pid": std::process::id(), "proof": "a".repeat(64)}).to_string(),
+    )
+    .unwrap();
+    assert!(!super::super::remove_owned_session_owner(&owner_path, "host-a").unwrap());
+    assert!(owner_path.exists());
+
+    // Matching PID and host is removed.
+    assert!(super::super::remove_owned_session_owner(&owner_path, "host-b").unwrap());
+    assert!(!owner_path.exists());
+}
+
+#[test]
+fn structured_tool_failure_preserves_cause_and_redacts_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let rev = rig.revision();
+
+    // Validation failure from a tool returning ok: false preserves structured fields.
+    let bad_edit = json!({
+        "action": "invoke",
+        "id": "bad-validate",
+        "binding": rig.binding,
+        "calls": [edit(CLIPS, "@track broken\n  @clip x [0 - 1] | ???", rev)]
+    });
+    let reply = rig.send(bad_edit);
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["code"], "tool_failed");
+    assert_eq!(reply["stage"], "validate");
+    assert_eq!(reply["tool"], "project_edit");
+    assert!(reply["message"].as_str().is_some_and(|m| !m.is_empty()));
+
+    // Dispatch failure redacts absolute filesystem paths.
+    let req = json!({
+        "action": "invoke",
+        "id": "dispatch-fail",
+        "binding": rig.binding,
+        "calls": [{"tool": "project_get", "args": {"view": "summary"}}]
+    });
+    let fail_reply = rig
+        .client(
+            &|_, _, _| {
+                Err(DispatchFailure::tool(
+                    "render",
+                    Some("render_error".into()),
+                    "failed to open /Users/alice/private/secret.wav while rendering",
+                ))
+            },
+            &|_| true,
+            &|_| true,
+        )
+        .handle(req.to_string().as_bytes());
+    assert_eq!(fail_reply["ok"], false, "{fail_reply}");
+    assert_eq!(fail_reply["code"], "tool_failed");
+    assert_eq!(fail_reply["stage"], "render");
+    assert_eq!(fail_reply["tool_code"], "render_error");
+    let msg = fail_reply["message"].as_str().unwrap();
+    assert!(msg.contains("[path]"), "{msg}");
+    assert!(!msg.contains("/Users/alice"), "{msg}");
+}
+
+#[test]
+fn desktop_preflight_timeout_reports_ui_unresponsive_distinct_from_pending_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let rev = rig.revision();
+    let next = CLIPS.replace("C4 q", "G4 q");
+    let req = |id: &str| {
+        json!({
+            "action": "invoke",
+            "id": id,
+            "binding": rig.binding,
+            "calls": [edit(CLIPS, &next, rev)]
+        })
+    };
+
+    let refused = rig
+        .client_full(
+            &|id, args, owner| rig.dispatch(id, args, owner),
+            &|_| permit::AskOutcome::Refused,
+            &|_| true,
+            &|| {},
+            &|_| {},
+        )
+        .handle(req("refused").to_string().as_bytes());
+    assert_eq!(refused["code"], "pending_draft", "{refused}");
+
+    let timed_out = rig
+        .client_full(
+            &|id, args, owner| rig.dispatch(id, args, owner),
+            &|_| permit::AskOutcome::TimedOut,
+            &|_| true,
+            &|| {},
+            &|_| {},
+        )
+        .handle(req("timed-out").to_string().as_bytes());
+    assert_eq!(timed_out["code"], "ui_unresponsive", "{timed_out}");
+    assert_eq!(rig.source(), CLIPS);
+}
+
+#[test]
+fn live_external_activity_streams_and_releases_ui_before_archival() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let rev = rig.revision();
+    let next = CLIPS.replace("C4 q", "G4 q");
+
+    let order = Mutex::new(Vec::<String>::new());
+    let events = Mutex::new(Vec::<Value>::new());
+    let req = json!({
+        "action": "invoke",
+        "id": "live-edit",
+        "binding": rig.binding,
+        "calls": [edit(CLIPS, &next, rev)]
+    });
+    let reply = rig
+        .client_full(
+            &|id, args, owner| rig.dispatch(id, args, owner),
+            &|_| permit::AskOutcome::Admitted,
+            &|_| {
+                order.lock().unwrap().push("notify".into());
+                true
+            },
+            &|| {
+                order.lock().unwrap().push("release_ui".into());
+            },
+            &|payload| {
+                let status = payload["external_activity"]["status"]
+                    .as_str()
+                    .unwrap_or("unknown");
+                order.lock().unwrap().push(format!("activity:{status}"));
+                events.lock().unwrap().push(payload);
+            },
+        )
+        .handle(req.to_string().as_bytes());
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["changed"], true);
+
+    // Order must be: activity:running -> notify -> release_ui -> activity:done (from archive).
+    let log = order.lock().unwrap().clone();
+    assert_eq!(
+        log,
+        vec!["activity:running", "notify", "release_ui", "activity:done"],
+        "expected UI release immediately after notify and before archival"
+    );
+
+    let captured = events.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0]["external_activity"]["status"], "running");
+    assert_eq!(captured[1]["external_activity"]["status"], "done");
+    assert_eq!(
+        captured[1]["external_activity"]["calls"][0]["tool"],
+        "project_edit"
+    );
+    // Raw DSL must be redacted in args preview.
+    let preview = captured[1]["external_activity"]["calls"][0]["args_preview"]
+        .as_str()
+        .unwrap();
+    assert!(preview.contains("[dsl:"), "{preview}");
+    assert!(!preview.contains("G4 q"), "{preview}");
+
+    // Archived row persists structured ExternalActivity and updates
+    // acknowledged_history_ids without advancing history_mark.
+    let (_, meta) = rig.host.store.find(&rig.binding.session).unwrap();
+    assert!(meta.history_mark.is_none());
+    assert_eq!(meta.acknowledged_history_ids.len(), 1);
+    let rows = rig.host.store.view(&rig.binding.session).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0]["message_meta"]["notice"]["kind"],
+        "external_activity"
+    );
+}
+
+#[test]
+fn startup_busy_causes_distinguish_project_in_use_and_session_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().canonicalize().unwrap();
+    let project = workspace.join("song.ocp");
+    fs::write(&project, CLIPS).unwrap();
+    let sessions = workspace.join("sessions");
+    let store = Store::new(sessions.clone());
+    let existing = store
+        .create(Some(&workspace), Some(&project), Some("Existing"), None)
+        .unwrap();
+
+    // 1. Hold project lock from an independent owner -> ProjectInUse (exit 10).
+    let state_a = AppState::new();
+    let project_key = crate::project_data::path_key(&project);
+    let _proj_lock = crate::process_lock::CleanupLock::for_key(&project_key).unwrap();
+    let err = Host::open(
+        &state_a,
+        Store::new(sessions.clone()),
+        Some(Launch {
+            workspace: workspace.clone(),
+            project: project.clone(),
+            title: None,
+            session: Some(existing.id.clone()),
+            clips: true,
+            allow_edits: true,
+            proof: make_token().unwrap(),
+        }),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(err, Error::ProjectInUse);
+    assert_eq!(err.startup_exit(), 10);
+    drop(_proj_lock);
+
+    // 2. Hold session lock from an independent owner -> SessionInUse (exit 11).
+    let state_b = AppState::new();
+    let _sess_lock =
+        crate::process_lock::SessionCleanupLock::for_path(&store.lock_path(&existing.id))
+            .expect("foreign session lock");
+    let err = Host::open(
+        &state_b,
+        Store::new(sessions),
+        Some(Launch {
+            workspace,
+            project,
+            title: None,
+            session: Some(existing.id),
+            clips: true,
+            allow_edits: true,
+            proof: make_token().unwrap(),
+        }),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(err, Error::SessionInUse);
+    assert_eq!(err.startup_exit(), 11);
+}
+
+#[test]
+fn project_insert_and_chained_project_edit_batch_and_range_inspection() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let inspected = rig.call("inspect-1", "project_get", json!({}));
+    let base = inspected["result"]["base"].clone();
+    let rev = rig.revision();
+
+    // 1. project_insert adds new top-level definitions without rewriting root project,
+    //    and returns the newly created target IDs.
+    let insert_reply = rig.call(
+        "insert-1",
+        "project_insert",
+        json!({
+            "dsl": "@preset extra_synth | source: builtin\n@clip extra | length: 4q\n  - lead | preset: extra_synth\n    E4 q\n    G4 q\n@track Counter\n  clip: extra [1:1 - 2:1]\n  clip: extra [1:1 - 2:1]",
+            "expected_revision": rev,
+            "base": base,
+        }),
+    );
+    assert_eq!(insert_reply["ok"], true, "{insert_reply}");
+    assert_eq!(insert_reply["changed"], true);
+    let created = insert_reply["result"]["created"].as_array().unwrap();
+    assert!(
+        created
+            .iter()
+            .any(|h| h["kind"] == "clip" && h["name"] == "extra"),
+        "{created:?}"
+    );
+    assert!(
+        created
+            .iter()
+            .any(|h| h["kind"] == "track" && h["name"] == "Counter"),
+        "{created:?}"
+    );
+
+    // 2. active_range and coincident_triggers inspect the inserted overlapping clips.
+    let summary = rig.call("sum-2", "project_get", json!({"view": "summary"}));
+    let rev2 = summary["result"]["revision"].as_u64().unwrap();
+    let epoch2 = summary["result"]["content_epoch"].as_u64().unwrap();
+    let active = rig.call(
+        "active-1",
+        "project_get",
+        json!({
+            "view": "active_range",
+            "start_bar": 1,
+            "end_bar": 2,
+            "expected_revision": rev2,
+            "expected_content_epoch": epoch2,
+        }),
+    );
+    assert_eq!(active["ok"], true, "{active}");
+    let active_items = active["result"]["items"].as_array().unwrap();
+    assert!(
+        active_items
+            .iter()
+            .any(|row| row["track"] == "Counter" && row["same_row_overlap"] == true),
+        "{active_items:?}"
+    );
+
+    let triggers = rig.call(
+        "triggers-1",
+        "project_get",
+        json!({
+            "view": "coincident_triggers",
+            "start_bar": 1,
+            "end_bar": 2,
+            "expected_revision": rev2,
+            "expected_content_epoch": epoch2,
+        }),
+    );
+    assert_eq!(triggers["ok"], true, "{triggers}");
+    let collisions = triggers["result"]["items"].as_array().unwrap();
+    assert!(
+        !collisions.is_empty() && collisions[0]["count"].as_u64().unwrap() >= 2,
+        "{collisions:?}"
+    );
+
+    // 3. Multi-call project_edit batch chains the staged base cleanly across steps.
+    let extra_id = created
+        .iter()
+        .find(|h| h["kind"] == "clip" && h["name"] == "extra")
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let counter_id = created
+        .iter()
+        .find(|h| h["kind"] == "track" && h["name"] == "Counter")
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let extra_extract = rig.call(
+        "ext-1",
+        "project_extract",
+        json!({"path": format!("clip:{extra_id}")}),
+    );
+    let batch_base = extra_extract["result"]["base"].clone();
+    let batch_rev = rig.revision();
+    let batch = rig.send(json!({
+        "action": "invoke",
+        "id": "chained-edits",
+        "calls": [
+            {
+                "tool": "project_edit",
+                "args": {
+                    "path": format!("clip:{extra_id}"),
+                    "dsl": "@clip extra | length: 4q\n  - lead | preset: extra_synth\n    F4 q\n    A4 q",
+                    "expected_revision": batch_rev,
+                    "base": batch_base,
+                }
+            },
+            {
+                "tool": "project_edit",
+                "args": {
+                    "path": format!("track:{counter_id}"),
+                    "dsl": "@track Counter\n  clip: extra [1:1 - 2:1]\n  clip: extra [2:1 - 3:1]",
+                    "expected_revision": batch_rev,
+                    "base": batch_base,
+                }
+            }
+        ]
+    }));
+    assert_eq!(batch["ok"], true, "{batch}");
+    assert_eq!(batch["changed"], true);
+    assert!(rig.source().contains("F4 q"));
+    assert!(rig.source().contains("clip: extra [2:1 - 3:1]"));
+}
+
+#[test]
+fn reference_attach_enforces_workspace_containment_and_unlocks_analysis_tools() {
+    let outside = tempfile::tempdir().unwrap();
+    let outside_wav = outside.path().join("outside.wav");
+    let samples = vec![0.25f32; 44100 * 2];
+    oc_engine::wav::write_stereo_f32_wav(&outside_wav, &samples, 44100).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let inside_wav = dir.path().join("reference.wav");
+    oc_engine::wav::write_stereo_f32_wav(&inside_wav, &samples, 44100).unwrap();
+
+    // 1. Outside-workspace reference is refused.
+    let refused = rig.call(
+        "ref-outside",
+        "audio_reference_attach",
+        json!({"path": outside_wav.display().to_string()}),
+    );
+    assert_eq!(refused["ok"], false, "{refused}");
+
+    // 2. Workspace-relative reference succeeds and returns a retained source_render.
+    let attached = rig.call(
+        "ref-inside",
+        "audio_reference_attach",
+        json!({"path": "reference.wav"}),
+    );
+    assert_eq!(attached["ok"], true, "{attached}");
+    let retained = attached["result"]["source_render"].as_str().unwrap();
+    assert!(retained.ends_with(".wav"), "{attached}");
+    assert!((attached["result"]["duration_s"].as_f64().unwrap() - 1.0).abs() < 0.05);
+
+    // 3. audio_analyze, audition_clip_source, and audio_clip_transients all accept the attached reference.
+    let analysis = rig.call("ref-analyze", "audio_analyze", json!({"path": retained}));
+    assert_eq!(analysis["ok"], true, "{analysis}");
+    let clip_src = rig.call(
+        "ref-listen",
+        "audition_clip_source",
+        json!({"path": retained, "source_start_seconds": 0.0, "duration_seconds": 0.5}),
+    );
+    assert_eq!(clip_src["ok"], true, "{clip_src}");
+    assert_eq!(clip_src["result"]["archived_render"], true);
+    let transients = rig.call(
+        "ref-transients",
+        "audio_clip_transients",
+        json!({"path": retained, "source_start_seconds": 0.0, "duration_seconds": 0.5}),
+    );
+    assert_eq!(transients["ok"], true, "{transients}");
+
+    // 4. render_range refuses paths escaping the bound workspace.
+    let escape = rig.call(
+        "render-escape",
+        "render_range",
+        json!({"path": outside.path().join("escape.wav").display().to_string(), "start": 0.0, "end": 1.0}),
+    );
+    assert_eq!(escape["code"], "unavailable", "{escape}");
+
+    // 5. Targeted audition_range with placement_id (auto-window) + dry + paging metadata.
+    let placement_id = rig
+        .state()
+        .lock_inner()
+        .authored
+        .as_ref()
+        .unwrap()
+        .project
+        .tracks[0]
+        .placements[0]
+        .id
+        .0;
+    let audition = rig.call(
+        "audition-targeted",
+        "audition_range",
+        json!({"placement_id": placement_id, "dry": true}),
+    );
+    assert_eq!(audition["ok"], true, "{audition}");
+    assert!(audition["result"]["full_render_frames"].as_u64().unwrap() > 0);
+    assert!(audition["result"]["delivered_end_s"].as_f64().unwrap() > 0.0);
+
+    // 6. Session catalog admits the expanded clip media/editing toolset when allow_edits=true,
+    //    and withholds workspace-writing tools when allow_edits=false.
+    let tools = rig.send(json!({"action": "tools"}));
+    let available = |name: &str| {
+        tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .and_then(|t| t["available"].as_bool())
+            .unwrap_or(false)
+    };
+    for expected in [
+        "project_insert",
+        "audio_reference_attach",
+        "audition_clip_source",
+        "audio_clip_transients",
+        "render_range",
+        "sample_search",
+        "sample_pull",
+        "separate_stems",
+    ] {
+        assert!(
+            available(expected),
+            "expected {expected} to be available in clip session"
+        );
+    }
+}
+
+#[test]
+fn truncated_audition_continues_contiguously_and_keeps_full_source_render() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    // Stereo 44.1 kHz inline WAV caps at ~8.9162 s; a 10 s window must report
+    // truncated=true, an exact next_start_s, and keep the full 10 s source_render.
+    let first = rig.call(
+        "audition-page-1",
+        "audition_range",
+        json!({
+            "start": 0.0,
+            "end": 10.0,
+            "channel": "stereo",
+            "clip_sample_rate": 44100,
+        }),
+    );
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(first["result"]["truncated"], true, "{first}");
+    let next_start = first["result"]["next_start_s"]
+        .as_f64()
+        .expect("truncated audition must supply next_start_s");
+    assert!(
+        next_start > 8.5 && next_start < 9.5,
+        "unexpected next_start_s={next_start}"
+    );
+    let full_frames = first["result"]["full_render_frames"].as_u64().unwrap();
+    assert!(
+        full_frames >= 400_000,
+        "full_render_frames should cover full 10 s window, got {full_frames}"
+    );
+
+    // Contiguous continuation from next_start_s finishes the remaining tail without truncation.
+    let second = rig.call(
+        "audition-page-2",
+        "audition_range",
+        json!({
+            "start": next_start,
+            "end": 10.0,
+            "channel": "stereo",
+            "clip_sample_rate": 44100,
+        }),
+    );
+    assert_eq!(second["ok"], true, "{second}");
+    assert!(
+        second["result"].get("truncated") != Some(&json!(true)),
+        "tail page should not truncate: {second}"
+    );
+    assert!(second["result"].get("next_start_s").is_none());
+
+    // The first call's retained source_render keeps the full 10 s untruncated render.
+    let source_render = first["result"]["source_render"].as_str().unwrap();
+    let analyzed = rig.call(
+        "analyze-full",
+        "audio_analyze",
+        json!({"path": source_render}),
+    );
+    assert_eq!(analyzed["ok"], true, "{analyzed}");
+    let dur = analyzed["result"]["duration_seconds"]
+        .as_f64()
+        .or_else(|| analyzed["result"]["duration_s"].as_f64())
+        .unwrap();
+    assert!(dur >= 9.9, "expected full 10 s source_render, got {dur}");
+}
+
+#[test]
+fn clip_project_imports_aligned_stems_and_enforces_policy_description_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty_clip = "@project \"Stems\"\n  tempo: 120\n";
+    fs::write(dir.path().join("Empty.ocp"), empty_clip).unwrap();
+    let mut rig = Rig::with_project(dir.path(), true, None, "Empty.ocp");
+
+    // Stage two aligned WAV stems inside handoff/.
+    let handoff = dir.path().join("handoff");
+    fs::create_dir_all(&handoff).unwrap();
+    let samples = vec![0.1f32; 8000];
+    fs::write(
+        handoff.join("kick.wav"),
+        oc_engine::wav::mono_wav_bytes(&samples, 8000).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        handoff.join("bass.wav"),
+        oc_engine::wav::mono_wav_bytes(&samples, 8000).unwrap(),
+    )
+    .unwrap();
+
+    // Direct clip-mode import_aligned_stems creates authored sample clips & tracks.
+    let rev = rig.revision();
+    let summary = crate::commands::import_aligned_stems_for_agent(
+        rig.state(),
+        vec!["handoff/kick.wav".into(), "handoff/bass.wav".into()],
+        rev,
+        "agent",
+    )
+    .unwrap();
+    assert_eq!(serde_json::to_value(&summary).unwrap()["stem_count"], 2);
+    assert_eq!(
+        rig.state()
+            .lock_inner()
+            .authored
+            .as_ref()
+            .unwrap()
+            .project
+            .tracks
+            .len(),
+        2
+    );
+    assert!(rig.source().contains("@clip \"kick\""));
+    assert!(rig.source().contains("@track \"bass\""));
+
+    // Targeted render_range writes a workspace-contained WAV file with placement_id + dry.
+    let placement_id = rig
+        .state()
+        .lock_inner()
+        .authored
+        .as_ref()
+        .unwrap()
+        .project
+        .tracks[0]
+        .placements[0]
+        .id
+        .0;
+    let out_wav = dir.path().join("kick-dry.wav");
+    let rendered = crate::commands::render_range_for_agent_filtered(
+        out_wav.display().to_string(),
+        crate::commands::RangeRequest::default(),
+        Some(&crate::commands::RangeFilter {
+            placement_id: Some(placement_id),
+            dry: true,
+            ..Default::default()
+        }),
+        None,
+        rig.state(),
+    )
+    .unwrap();
+    assert!(out_wav.is_file());
+    assert!(rendered.frames > 0);
+
+    // T10 policy/description parity: stripped parameters (audio_compare.listen)
+    // must not appear in tool descriptions, and read-only workflow never names
+    // unavailable write tools.
+    let catalog_rw = rig.send(json!({"action": "tools"}));
+    let compare = catalog_rw["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "audio_compare")
+        .unwrap();
+    assert!(
+        !compare["description"]
+            .as_str()
+            .unwrap()
+            .contains("listen=true"),
+        "audio_compare description leaked excluded parameter: {compare}"
+    );
+    assert!(
+        compare["inputSchema"]["properties"].get("listen").is_none(),
+        "{compare}"
+    );
+
+    rig.host.edits = false;
+    let ro_discover = rig.send(json!({"action": "discover"}));
+    let ro_workflow = ro_discover["workflow"].to_string();
+    for write_tool in [
+        "project_edit",
+        "project_insert",
+        "render_range",
+        "sample_pull",
+    ] {
+        assert!(
+            !ro_workflow.contains(write_tool),
+            "read-only workflow mentioned unavailable tool {write_tool}: {ro_workflow}"
+        );
+    }
+    let catalog_ro = rig.send(json!({"action": "tools"}));
+    for write_tool in [
+        "project_insert",
+        "render_range",
+        "sample_pull",
+        "separate_stems",
+    ] {
+        let entry = catalog_ro["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == write_tool)
+            .unwrap();
+        assert_eq!(
+            entry["available"], false,
+            "expected {write_tool} unavailable in read-only session"
+        );
+    }
 }

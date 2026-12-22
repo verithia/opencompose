@@ -727,6 +727,55 @@ fn pending_restart_ignores_the_ready_buffer_of_the_previous_document() {
 }
 
 #[test]
+fn preview_switches_live_tracks_without_parking_the_replacement() {
+    use crate::commands::DocumentBase;
+    use crate::commands::transport::{AuthoredPreview, preview_authored_inner};
+    use crate::state::clip_document::Candidate;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new();
+    let source = r#"@project
+@preset tone | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 200, amplitude: 0.25}
+@track first
+  @clip one [0 - 8]
+    - lead | preset: tone
+      E4 w
+@track second
+  @clip two [4 - 12]
+    - lead | preset: tone
+      C4 w
+"#;
+    let (base, ids) = {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        crate::commands::install_clip_project(
+            &mut inner,
+            dir.path().join("Switch.ocp"),
+            Candidate::parse(source.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+        let tracks = &inner.authored.as_ref().unwrap().project.tracks;
+        (DocumentBase::capture(&inner), [tracks[0].id, tracks[1].id])
+    };
+    for i in [0, 1, 0, 1] {
+        preview_authored_inner(AuthoredPreview::Track(ids[i]), base, true, &state).unwrap();
+        assert_eq!(state.lock_inner().audio.heard_audition_blocks(), 0);
+        state.lock_inner().audio.resume_private_audition().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while state.lock_inner().audio.heard_audition_peak() < 0.01 {
+            assert!(Instant::now() < deadline, "silent after switching to {i}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            state.audition.snapshot().preset.as_deref(),
+            Some(["first", "second"][i])
+        );
+    }
+}
+
+#[test]
 fn preview_authored_stream_starts_paused_and_refuses_a_stale_base() {
     let source = r#"@project
   tempo: 120
@@ -745,6 +794,77 @@ fn preview_authored_stream_starts_paused_and_refuses_a_stale_base() {
         "@control_link volume | from: cc(74)\n  -> target: clip(earlier).lead.mix.vol, formula: linear\n",
     ] {
         check_preview_stream(&format!("{source}{controls}"), !controls.is_empty());
+    }
+}
+
+#[test]
+fn finished_authored_track_hands_output_back_to_the_parked_arrangement() {
+    use crate::commands::DocumentBase;
+    use crate::commands::transport::{AuthoredPreview, preview_authored_inner};
+    use crate::state::clip_document::Candidate;
+
+    let source = r#"@project
+  tempo: 120
+@preset tone | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 200, amplitude: 0.25}
+@track preview
+  @clip opening [0 - 1]
+    - lead | preset: tone
+      C4 q
+@track arrangement
+  @clip later [2 - 4]
+    - lead | preset: tone
+      E4 h
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new();
+    let (base, track) = {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        crate::commands::install_clip_project(
+            &mut inner,
+            dir.path().join("Preview.ocp"),
+            Candidate::parse(source.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+        let row = &inner.authored.as_ref().unwrap().project.tracks[0];
+        (DocumentBase::capture(&inner), row.id)
+    };
+    seek_inner(2.0, &state).unwrap();
+    preview_authored_inner(AuthoredPreview::Track(track), base, false, &state).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snapshot = transport_state_inner(&state).unwrap();
+        if snapshot.audition.unwrap().finished {
+            assert!(!snapshot.audition_active);
+            assert!(!snapshot.playing);
+            assert_eq!(snapshot.position_beats, 2.0);
+            break;
+        }
+        assert!(Instant::now() < deadline, "track preview never finished");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let heard = state.lock_inner().audio.simulated_output_heard_blocks();
+    let start = play_inner(&state).unwrap();
+    assert!(start.playing || start.starting, "{start:?}");
+    assert_eq!(start.position_beats, 2.0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snapshot = transport_state_inner(&state).unwrap();
+        assert!(!snapshot.audition_active);
+        assert!(snapshot.audition.unwrap().preset.is_none());
+        if snapshot.position_beats > 2.0
+            && state.lock_inner().audio.simulated_output_heard_blocks() > heard
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "arrangement never reached output"
+        );
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -979,4 +1099,41 @@ fn changing_output_retires_only_the_preview_for_the_previous_spec() {
         state.audition.snapshot().preset.as_deref(),
         Some("New output")
     );
+}
+
+#[test]
+fn unplaced_definition_previews_without_editing_the_document() {
+    use crate::commands::DocumentBase;
+    use crate::commands::transport::{AuthoredPreview, preview_authored_inner};
+    use crate::state::clip_document::Candidate;
+
+    let source = r#"@project
+  tempo: 120
+@preset tone | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 200, amplitude: 0.25}
+@clip isolated
+  - lead | preset: tone
+    @0 C4 q mf
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new();
+    let (base, id) = {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        crate::commands::install_clip_project(
+            &mut inner,
+            dir.path().join("Preview.ocp"),
+            Candidate::parse(source.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+        (
+            DocumentBase::capture(&inner),
+            inner.authored.as_ref().unwrap().project.clips[0].id,
+        )
+    };
+    preview_authored_inner(AuthoredPreview::Clip(id), base, true, &state).unwrap();
+    let inner = state.lock_inner();
+    assert!(base.matches(&inner));
+    assert!(inner.authored.as_ref().unwrap().project.tracks.is_empty());
 }

@@ -95,13 +95,16 @@ export function AuthoredMixerInserts() {
     // Reconciliation updates the presentation in place. Keep snapshot data
     // independent of the editable graph and its inspector.
     const model = structuredClone(bindAuthoredMixerPorts(authored.topology, number));
-    const nodes = new Map(model.nodes.map(node => [node.id, node]));
+    // Keep every source in the inspector. Only bus and master endpoints
+    // participate in graph layout, even when a bus sends to a clip detector.
+    const visible = model.nodes.filter(node => node.kind !== "output");
+    const nodes = new Map(visible.map(node => [node.id, node]));
     const display: GraphModel = {
-      nodes: model.nodes.map(node => ({ id: node.id, kind: node.kind,
-        label: node.owner && node.kind === "output" ? `${node.port} · ${node.name}` : channelLabel(node), effects: [],
+      nodes: visible.map(node => ({ id: node.id, kind: node.kind,
+        label: name(node), effects: [],
         authoredEffects: node.effects.map(effect => typeof effect.device === "object" ? { ...effect.device } : effect.device),
         volumeDb: clipLevelDb(node.gain), mute: node.muted })),
-      edges: model.edges.map(edge => {
+      edges: model.edges.filter(edge => nodes.has(edge.from) && nodes.has(edge.to)).map(edge => {
         const detector = sidechain(edge);
         return { id: edge.id, from: edge.from, to: edge.to, kind: detector ? "sidechain" : "main",
           target: detector ? detectorLabel(detector) : routeLabel(edge),

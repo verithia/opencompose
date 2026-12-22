@@ -72,6 +72,25 @@ typed_arguments! {
         #[schemars(schema_with = "clip_base_schema")]
         pub base: Option<super::clips::DocumentBase>,
     }
+    /// Insert one or more new top-level DSL definitions (@preset, @clip, @track, @bus, @section, @group, @master) into a clip project without rewriting the root project.
+    pub struct InsertArgs => ProjectInsert {
+        /// One or more top-level DSL declarations to insert.
+        pub dsl: String,
+        /// Optional existing top-level target path (e.g. clip:12, track:3, preset:2) to insert immediately after. Omit to append at the end of the project.
+        #[serde(default)]
+        #[schemars(schema_with = "optional_subtree_path_schema")]
+        pub after: Option<String>,
+        /// Exact project_dsl text, a legacy alternative to base in clip documents.
+        pub expected_dsl: Option<String>,
+        /// Published base supplied by clip document inspection.
+        #[serde(default)]
+        #[schemars(schema_with = "clip_base_schema")]
+        pub base: Option<super::clips::DocumentBase>,
+    }
+}
+
+fn optional_subtree_path_schema(generator: &mut SchemaGenerator) -> Schema {
+    crate::tool_registry::arguments::subtree_path_schema(generator)
 }
 
 fn clip_base_schema(generator: &mut SchemaGenerator) -> Schema {

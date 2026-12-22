@@ -1,11 +1,16 @@
 //! External activity is host context, never an assistant reply or a human
 //! prompt. Archive audio and append its references under the same store lock.
 use super::{
-    MessageKind, Store, journal::TerminalLookup, message_meta, now, read_view, saved_message,
-    turn_record, write_meta,
+    MessageKind, SessionMeta, Store, journal::TerminalLookup, message_meta, now, read_view,
+    saved_message, turn_record, write_meta,
 };
+use crate::ai::host_notice::{ExternalCallEntry, ExternalSource, HostNotice, notice_row};
 use serde_json::{Value, json};
 use std::path::Path;
+
+/// Maximum acknowledged external history IDs retained in `SessionMeta` before
+/// the next panel turn advances `history_mark` and clears them.
+const MAX_ACKNOWLEDGED_HISTORY_IDS: usize = 256;
 
 fn attach_result(result: &mut Value, row: &Value) {
     result["clip"] = row["media"][0].clone();
@@ -14,18 +19,24 @@ fn attach_result(result: &mut Value, row: &Value) {
 }
 
 pub(crate) enum TerminalArchive {
-    Recorded,
+    Recorded {
+        rows: Vec<Value>,
+        meta: Box<SessionMeta>,
+    },
     AudioExpired,
     Unconfirmed,
 }
 
 impl Store {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_terminal_once(
         &self,
         session: &str,
         operation: &str,
         tools: &str,
+        calls: &[ExternalCallEntry],
         revision: u64,
+        history_id: Option<u64>,
         mut audition: Option<&mut Value>,
         recovery: bool,
     ) -> Result<TerminalArchive, String> {
@@ -35,12 +46,22 @@ impl Store {
             match super::journal::find_terminal_operation(&dir, operation)? {
                 TerminalLookup::Recorded(row) => {
                     if let Some(result) = &mut audition {
-                        if row["media"][0].is_null() {
+                        let Some(clip_path) = row["media"][0]["path"].as_str() else {
+                            return Ok(TerminalArchive::AudioExpired);
+                        };
+                        // Verify the archived audio clip is still present on
+                        // disk before claiming recovery succeeded.
+                        if crate::commands::read_saved_audition(&self.root, Path::new(clip_path))
+                            .is_err()
+                        {
                             return Ok(TerminalArchive::AudioExpired);
                         }
                         attach_result(result, &row);
                     }
-                    return Ok(TerminalArchive::Recorded);
+                    return Ok(TerminalArchive::Recorded {
+                        rows: vec![row],
+                        meta: Box::new(meta),
+                    });
                 }
                 TerminalLookup::Unconfirmed => return Ok(TerminalArchive::Unconfirmed),
                 // Only a live render handoff can reconstruct the audio.
@@ -57,7 +78,16 @@ impl Store {
         let closed = !rows.is_empty();
         super::turns::check_pairing(&view).map_err(|error| format!("sessions: {error}"))?;
         let text = format!("External terminal activity at revision {revision}: {tools}.");
-        let mut row = json!({"role":"user","message_meta":message_meta(MessageKind::HostNotice),"content":text});
+        let mut row = if !calls.is_empty() && audition.is_none() {
+            notice_row(&HostNotice::ExternalActivity {
+                source: ExternalSource::Terminal,
+                operation: operation.to_owned(),
+                revision,
+                calls: calls.to_vec(),
+            })
+        } else {
+            json!({"role":"user","message_meta":message_meta(MessageKind::HostNotice),"content":text})
+        };
         if let Some(result) = audition {
             row = crate::ai::agent_loop::wire::delivered_audio(result, false)
                 .ok_or("Missing audio")?;
@@ -88,14 +118,26 @@ impl Store {
         rows.push(saved);
         super::turns::check_pairing(&view).map_err(|error| format!("sessions: {error}"))?;
         let stamp = now();
-        let written = self.append(&dir, &[turn_record(&stamp, rows)])?;
+        let written = self.append(&dir, &[turn_record(&stamp, rows.clone())])?;
         if closed {
             super::turns::spend_started(&dir, &Default::default());
+        }
+        if let Some(entry_id) = history_id
+            && !meta.acknowledged_history_ids.contains(&entry_id)
+        {
+            meta.acknowledged_history_ids.push(entry_id);
+            if meta.acknowledged_history_ids.len() > MAX_ACKNOWLEDGED_HISTORY_IDS {
+                let overflow = meta.acknowledged_history_ids.len() - MAX_ACKNOWLEDGED_HISTORY_IDS;
+                meta.acknowledged_history_ids.drain(..overflow);
+            }
         }
         meta.tokens = written.kept_tokens(&view);
         meta.updated = self.recency_stamp();
         write_meta(&dir, &meta)?;
-        Ok(TerminalArchive::Recorded)
+        Ok(TerminalArchive::Recorded {
+            rows,
+            meta: Box::new(meta),
+        })
     }
 
     fn terminal_rows(
@@ -142,6 +184,66 @@ impl Store {
         found.ok_or_else(|| "Missing render".into())
     }
 
+    /// Import a workspace-contained audio file into this conversation's
+    /// retained audio archive so `audio_analyze`, `audio_compare`,
+    /// `analyze_notes`, `audio_clip_transients`, and `audition_clip_source`
+    /// can read it safely without exposing arbitrary filesystem paths.
+    pub(crate) fn attach_reference_audio(
+        &self,
+        session: &str,
+        workspace: &Path,
+        raw_path: &str,
+    ) -> Result<Value, String> {
+        let canonical_ws = workspace
+            .canonicalize()
+            .map_err(|_| "Workspace is unavailable".to_owned())?;
+        let candidate = Path::new(raw_path);
+        let joined = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            canonical_ws.join(candidate)
+        };
+        let canonical = joined
+            .canonicalize()
+            .map_err(|_| "Reference audio file was not found".to_owned())?;
+        if !canonical.starts_with(&canonical_ws) || !canonical.is_file() {
+            return Err(
+                "Reference audio path must be a regular file inside the project workspace".into(),
+            );
+        }
+        let _lock = self.mutation_lock()?;
+        let (dir, mut meta) = self.find(session)?;
+        let mut sweep = super::audition_archive::ArchiveSweep::new(&self.root);
+        let (retained, duration_s, sample_rate, channels) = sweep.attach_reference(&canonical)?;
+        let retained_str = retained.display().to_string();
+        let file_name = canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("reference");
+        let (mut view, _) = read_view(&dir)?;
+        let row = json!({
+            "role": "user",
+            "message_meta": message_meta(MessageKind::HostNotice),
+            "content": format!("Attached workspace reference audio '{file_name}' ({duration_s:.2}s, {sample_rate} Hz)."),
+            "source_render": retained_str,
+        });
+        let saved = saved_message(&row).ok_or("Invalid reference notice")?;
+        view.push(saved.clone());
+        let stamp = now();
+        let written = self.append(&dir, &[turn_record(&stamp, vec![saved])])?;
+        meta.tokens = written.kept_tokens(&view);
+        meta.updated = self.recency_stamp();
+        write_meta(&dir, &meta)?;
+        Ok(json!({
+            "ok": true,
+            "source_render": retained_str,
+            "file_name": file_name,
+            "duration_s": duration_s,
+            "sample_rate": sample_rate,
+            "channels": channels,
+        }))
+    }
+
     /// Resolve only a retained descriptor. A receipt cannot turn an arbitrary
     /// path into a file read, even if someone changes the saved JSON.
     pub(crate) fn terminal_artifact(&self, session: &str, result: &Value) -> Result<Value, String> {
@@ -180,13 +282,13 @@ mod tests {
         let torn = "c".repeat(64);
 
         store
-            .record_terminal_once(&id, &earlier, "project_edit", 1, None, false)
+            .record_terminal_once(&id, &earlier, "project_edit", &[], 1, None, None, false)
             .unwrap();
         let original = std::fs::read(&path).unwrap();
         std::fs::write(&path, original.strip_suffix(b"\n").unwrap()).unwrap();
         assert!(matches!(
-            store.record_terminal_once(&id, &resumed, "project_edit", 2, None, true),
-            Ok(TerminalArchive::Recorded)
+            store.record_terminal_once(&id, &resumed, "project_edit", &[], 2, None, None, true),
+            Ok(TerminalArchive::Recorded { .. })
         ));
 
         let mut file = std::fs::OpenOptions::new()
@@ -197,8 +299,8 @@ mod tests {
         drop(file);
         for _ in 0..2 {
             assert!(matches!(
-                store.record_terminal_once(&id, &torn, "project_edit", 3, None, true),
-                Ok(TerminalArchive::Recorded)
+                store.record_terminal_once(&id, &torn, "project_edit", &[], 3, None, None, true),
+                Ok(TerminalArchive::Recorded { .. })
             ));
         }
         let rows = store.view(&id).unwrap();
@@ -221,7 +323,7 @@ mod tests {
         let cleared = "a".repeat(64);
         let retained = "b".repeat(64);
         store
-            .record_terminal_once(&id, &cleared, "project_edit", 1, None, false)
+            .record_terminal_once(&id, &cleared, "project_edit", &[], 1, None, None, false)
             .unwrap();
         let compaction = |stamp| {
             let mut record = turn_record(stamp, Vec::new());
@@ -234,21 +336,219 @@ mod tests {
         let cleared_report = store.clear_old_history_guarded(&id, &|| Ok(())).unwrap();
         assert!(cleared_report.dropped_records > 0);
         store
-            .record_terminal_once(&id, &retained, "project_edit", 2, None, false)
+            .record_terminal_once(&id, &retained, "project_edit", &[], 2, None, None, false)
             .unwrap();
 
         let before = std::fs::read(dir.join(MESSAGES_FILE)).unwrap();
         assert!(matches!(
-            store.record_terminal_once(&id, &cleared, "project_edit", 1, None, true),
+            store.record_terminal_once(&id, &cleared, "project_edit", &[], 1, None, None, true),
             Ok(TerminalArchive::Unconfirmed)
         ));
         assert!(matches!(
-            store.record_terminal_once(&id, &retained, "project_edit", 2, None, true),
-            Ok(TerminalArchive::Recorded)
+            store.record_terminal_once(&id, &retained, "project_edit", &[], 2, None, None, true),
+            Ok(TerminalArchive::Recorded { .. })
         ));
         assert_eq!(std::fs::read(dir.join(MESSAGES_FILE)).unwrap(), before);
         let rows = store.view(&id).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["terminal_operation"], retained);
+    }
+
+    #[test]
+    fn store_prune_skips_same_process_and_foreign_locked_sessions() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let store = Store::new(root.path().join("sessions"));
+
+        // Create two oldest sessions and lock them: one via same-process
+        // acquire_lock, one via an independent cleanup lock (simulating a
+        // foreign holder).
+        let locked_same = store
+            .create(Some(&workspace), None, Some("SameProc"), None)
+            .unwrap()
+            .id;
+        let locked_foreign = store
+            .create(Some(&workspace), None, Some("Foreign"), None)
+            .unwrap()
+            .id;
+        let _same_guard = store.acquire_lock(&locked_same).unwrap();
+        let _foreign_guard =
+            crate::process_lock::SessionCleanupLock::for_path(&store.lock_path(&locked_foreign))
+                .expect("foreign lock");
+
+        // Create enough additional unlocked sessions to exceed MAX_PER_WORKSPACE (32).
+        let mut unlocked = Vec::new();
+        for i in 0..34 {
+            let meta = store
+                .create(Some(&workspace), None, Some(&format!("S{i}")), None)
+                .unwrap();
+            unlocked.push(meta.id);
+        }
+
+        // Both locked oldest sessions must still exist untouched.
+        assert!(store.find(&locked_same).is_ok());
+        assert!(store.find(&locked_foreign).is_ok());
+        // The oldest unlocked sessions were pruned instead.
+        assert!(store.find(&unlocked[0]).is_err());
+        assert!(store.find(&unlocked[1]).is_err());
+        // The newest unlocked session survives.
+        assert!(store.find(unlocked.last().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn unseen_human_edits_survive_archived_external_terminal_edits() {
+        use crate::edit_history::{Author, act_as};
+        use crate::state::{UndoEdit, UndoScope, UndoStack};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path().join("sessions"));
+        let id = store.create(None, None, Some("History"), None).unwrap().id;
+
+        let mut undo = UndoStack::new();
+        let mut project = oc_dsl::parse("@project\n  tempo: 120\n").unwrap();
+        let before = project.clone();
+        project.properties.tempo = 122.0;
+        {
+            let _acting = act_as(Author::Person);
+            undo.push(
+                before,
+                &project,
+                UndoEdit::new("human seed", UndoScope::Transport),
+            )
+            .unwrap();
+        }
+        let mark = undo.mark();
+
+        // Human makes an unseen edit after the mark.
+        let before = project.clone();
+        project.properties.tempo = 124.0;
+        {
+            let _acting = act_as(Author::Person);
+            undo.push(
+                before,
+                &project,
+                UndoEdit::new("human edit", UndoScope::Transport),
+            )
+            .unwrap();
+        }
+        // External terminal agent makes an edit after the human edit.
+        let before = project.clone();
+        project.properties.tempo = 126.0;
+        {
+            let _acting = act_as(Author::Client {
+                owner: crate::state::terminal_owner(&id),
+            });
+            undo.push(
+                before,
+                &project,
+                UndoEdit::new("terminal edit", UndoScope::Transport),
+            )
+            .unwrap();
+        }
+        let terminal_entry_id = undo.mark().at.unwrap();
+
+        let op = "d".repeat(64);
+        let call = ExternalCallEntry {
+            tool: "project_edit".into(),
+            args_preview: Some("{\"path\":\"project\"}".into()),
+            ok: true,
+            error_code: None,
+            error_message: None,
+            result_preview: None,
+            result_sha: None,
+            warnings: 0,
+            changed: true,
+        };
+        let archived = store
+            .record_terminal_once(
+                &id,
+                &op,
+                "project_edit",
+                &[call],
+                3,
+                Some(terminal_entry_id),
+                None,
+                false,
+            )
+            .unwrap();
+        let TerminalArchive::Recorded { meta, .. } = archived else {
+            panic!("expected recorded");
+        };
+        assert_eq!(meta.history_mark, None, "must not advance history_mark");
+        assert_eq!(meta.acknowledged_history_ids, vec![terminal_entry_id]);
+
+        // Unseen human edit is preserved; archived external edit is suppressed.
+        let report = undo
+            .since_excluding(
+                &mark,
+                &id,
+                &project.properties,
+                &meta.acknowledged_history_ids,
+            )
+            .expect("human edit must still be reported");
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.entries[0].author, Author::Person);
+    }
+
+    #[test]
+    fn recovery_returns_audio_expired_when_archived_clip_file_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path().join("sessions"));
+        let id = store.create(None, None, Some("Audio"), None).unwrap().id;
+        let op = "e".repeat(64);
+
+        // Minimal valid WAV bytes encoded as base64.
+        let wav = vec![0u8; 64];
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &wav);
+        let mut result = json!({
+            "start_s": 0.0,
+            "end_s": 1.0,
+            "truncated": false,
+            "audio": {
+                "format": "wav",
+                "base64": b64,
+                "duration_s": 1.0,
+                "sample_rate": 44100,
+                "channels": 2,
+                "peak_db": -6.0,
+                "rms_db": -12.0,
+                "clipped": false
+            }
+        });
+        let archived = store
+            .record_terminal_once(
+                &id,
+                &op,
+                "audition_range",
+                &[],
+                1,
+                None,
+                Some(&mut result),
+                false,
+            )
+            .unwrap();
+        assert!(matches!(archived, TerminalArchive::Recorded { .. }));
+
+        // Delete the archived clip file on disk, then attempt recovery.
+        let clip_rel = result["clip"]["path"].as_str().unwrap();
+        let clip_abs = store.root.join(clip_rel);
+        assert!(clip_abs.exists());
+        std::fs::remove_file(&clip_abs).unwrap();
+
+        let mut retry_result = json!({ "start_s": 0.0, "end_s": 1.0 });
+        let recovered = store
+            .record_terminal_once(
+                &id,
+                &op,
+                "audition_range",
+                &[],
+                1,
+                None,
+                Some(&mut retry_result),
+                true,
+            )
+            .unwrap();
+        assert!(matches!(recovered, TerminalArchive::AudioExpired));
     }
 }

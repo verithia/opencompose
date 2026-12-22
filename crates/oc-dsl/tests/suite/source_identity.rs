@@ -288,3 +288,41 @@ fn a_scoped_effect_replacement_identifies_which_identical_insert_changes() {
     assert_eq!(next.buses[0].effects[0].id, old[0].id);
     assert_eq!(next.buses[0].effects[1].id, old[1].id);
 }
+
+#[test]
+fn unreferenced_leaf_edits_allocate_fresh_ids_without_ambiguity_refusal() {
+    // 1. Adding/changing multiple unpositioned/identical events inside an instrument clip.
+    let before_notes =
+        "@preset p | source: builtin\n@clip melody\n  - lead | preset: p\n    C4 q\n    C4 q\n";
+    let after_notes = "@preset p | source: builtin\n@clip melody\n  - lead | preset: p\n    C4 q\n    D4 q\n    E4 q\n    C4 q\n";
+    let base = parse(before_notes).unwrap();
+    let parsed = parse(after_notes).unwrap();
+    let next = reconcile_identity(&base, &parsed).unwrap();
+    assert_eq!(next.clips[0].id, base.clips[0].id);
+    if let (ClipContent::Instrument(old), ClipContent::Instrument(new)) =
+        (&base.clips[0].content, &next.clips[0].content)
+    {
+        assert_eq!(new.instruments[0].id, old.instruments[0].id);
+        assert_eq!(new.instruments[0].events.len(), 4);
+    } else {
+        panic!("expected instrument clip");
+    }
+
+    // 2. Adding/changing multiple automation points.
+    let before_auto = "@clip env | automation: master.vol\n  @1 50%\n  @2 50%\n";
+    let after_auto =
+        "@clip env | automation: master.vol\n  @1 25%\n  @2 75%\n  @3 100%\n  @4 100%\n";
+    let base = parse(before_auto).unwrap();
+    let parsed = parse(after_auto).unwrap();
+    let next = reconcile_identity(&base, &parsed).unwrap();
+    assert_eq!(next.clips[0].id, base.clips[0].id);
+
+    // 3. Adding/editing multiple unnamed placements on a track row.
+    let before_track = "@preset p | source: builtin\n@clip hit\n  - kick | preset: p\n    C2 q\n@track drums\n  clip: hit [1:1 - 2:1]\n  clip: hit [2:1 - 3:1]\n";
+    let after_track = "@preset p | source: builtin\n@clip hit\n  - kick | preset: p\n    C2 q\n@track drums\n  clip: hit [1:1 - 2:1]\n  clip: hit [3:1 - 4:1]\n  clip: hit [5:1 - 6:1]\n  clip: hit [7:1 - 8:1]\n";
+    let base = parse(before_track).unwrap();
+    let parsed = parse(after_track).unwrap();
+    let next = reconcile_identity(&base, &parsed).unwrap();
+    assert_eq!(next.tracks[0].id, base.tracks[0].id);
+    assert_eq!(next.tracks[0].placements.len(), 4);
+}

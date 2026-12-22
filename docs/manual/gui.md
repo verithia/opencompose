@@ -528,13 +528,14 @@ grid step, and Shift+Left/Right by one beat.
 
 ## Mixer
 
-In a clip project, the mixer graph shows instrument output ports, sample
-outputs, buses and master. Shared placements use the same output nodes. Click
-a bus, master or a connection to see the receiving node's incoming streams.
-Each input shows its source, output port and tap, with a separate fader for its
+In a clip project, the mixer graph shows only buses, the master and the
+connections between them. Select a bus or the master to adjust its **Incoming
+streams** in the sidebar. Selecting a connection opens its destination.
+Projects without buses show just the master, with all direct inputs in its
+sidebar. Each input shows its source, output port and tap and has a separate
 send level. Dashed sidechain connections identify the receiving effect and
-input. An instrument output that receives a sidechain lists those inputs too,
-including sends limited to one placement. The output fader above the list
+input. Use **Channel** to inspect an instrument port or sample output directly,
+including sidechains limited to a single placement. The output fader above the list
 adjusts the selected node's own level; for a sample it sets the output volume,
 not the clip's own gain. Every fader is the same dial as the clip editor's level
 controls, and each move is one undoable edit of the definition, so every

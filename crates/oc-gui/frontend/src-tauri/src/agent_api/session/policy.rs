@@ -55,10 +55,16 @@ pub(super) struct Checked {
 
 pub(super) fn access(id: ToolId, meta: &SessionMeta, clips: bool, edits: bool) -> Result<()> {
     use ToolId::*;
-    if (clips && !crate::agent_tools::clips::allowed(id)) || (!clips && id == ClipOperation) {
+    if (clips && !crate::agent_tools::clips::allowed(id))
+        || (!clips && matches!(id, ClipOperation | ProjectInsert))
+    {
         return Err(Error::Unavailable);
     }
-    let offered = if id == ProjectEdit { EditSubtree } else { id };
+    let offered = if matches!(id, ProjectEdit | ProjectInsert) {
+        EditSubtree
+    } else {
+        id
+    };
     if meta
         .tool_surface
         .as_ref()
@@ -69,7 +75,8 @@ pub(super) fn access(id: ToolId, meta: &SessionMeta, clips: bool, edits: bool) -
     if gate(id.name(), meta.permission, &[]).need != Need::None {
         return Err(Error::ApprovalRequired);
     }
-    if id.metadata().mutation && !edits {
+    let effects = id.effects();
+    if (effects.document_write || effects.workspace_write) && !edits {
         return Err(Error::Unavailable);
     }
     match id {
@@ -93,13 +100,22 @@ pub(super) fn access(id: ToolId, meta: &SessionMeta, clips: bool, edits: bool) -
         | AudioClipsList
         | ContentLibraries
         | SoundfontsList
+        | SampleSearch
+        | SamplePull
         | AnalyzeNotes
         | AudioAnalyze
         | AudioCompare
+        | AudioReferenceAttach
+        | AudioClipTransients
+        | SeparateStems
+        | RenderRange
         | AuditionRange
+        | AuditionClipSource
+        | ImportAlignedStems
         | ProjectSetTempo
         | ProjectSetName
         | ProjectEdit
+        | ProjectInsert
         | ClipOperation
         | Undo
         | Redo
@@ -187,9 +203,28 @@ fn describe(spec: &ToolSpec, meta: &SessionMeta, clips: bool, edits: bool) -> Va
         ToolId::AudioAnalyze | ToolId::AnalyzeNotes | ToolId::AudioCompare => {
             for key in &["path", "reference", "candidate"] {
                 if let Some(field) = value["inputSchema"]["properties"].get_mut(*key) {
-                    field["description"] =
-                        json!("Retained source_render from an audition in this conversation.");
+                    field["description"] = json!(
+                        "Retained source_render from an audition or audio_reference_attach in this conversation."
+                    );
                 }
+            }
+            if spec.id == ToolId::AudioCompare {
+                // Keep description truthful to the session schema: `listen`,
+                // `listening_only`, `channel`, and `clip_sample_rate` are
+                // excluded in terminal sessions.
+                value["description"] = json!(
+                    "Compare two retained conversation audio files (reference and candidate from audition_range or audio_reference_attach): LUFS delta, per-octave and body deltas, envelope and waveform correlation, max sample difference, level-matched log-mel error, tilt, crest/attack, bass harmonics and headline score. Both signals must share a sample rate and frame count unless allow_mismatch=true. For a passage, pass duration (up to 30 seconds) with reference_start and candidate_start in source seconds."
+                );
+            }
+        }
+        ToolId::AuditionRange => {
+            value["description"] = json!(
+                "Render a bounded window and return inline listening audio plus a retained full-rate source_render for analysis tools. Supports tracks, exclude_tracks, clip_id, placement_id (auto-windowing when start/end are omitted), instrument_id, output_id, and dry. If truncated is true, continue contiguous listening from next_start_s while source_render keeps the full untruncated window."
+            );
+        }
+        ToolId::RenderRange => {
+            if let Some(field) = value["inputSchema"]["properties"].get_mut("path") {
+                field["description"] = json!("Output WAV path inside the bound project workspace.");
             }
         }
         _ => {}

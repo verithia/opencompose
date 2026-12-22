@@ -79,6 +79,28 @@ pub(crate) struct CleanupLock {
     _local: Reservation,
 }
 
+/// Exclusive nonblocking reservation for removing a saved conversation.
+/// Unlike [`ProcessLock::acquire`], this conflicts with same-process owners as
+/// well as other processes so pruning cannot delete an active conversation.
+pub(crate) struct SessionCleanupLock {
+    _reservation: Reservation,
+}
+
+impl SessionCleanupLock {
+    pub(crate) fn for_path(path: &Path) -> Result<Self, LockError> {
+        let held = held().lock().unwrap_or_else(|error| error.into_inner());
+        if held.contains_key(path) {
+            return Err(LockError::InUse);
+        }
+        // `lock_file` is nonblocking, so holding `held` across it prevents a
+        // same-process `ProcessLock::acquire` from racing the file lock.
+        let reservation = lock_file(path)?;
+        Ok(Self {
+            _reservation: reservation,
+        })
+    }
+}
+
 impl CleanupLock {
     pub(crate) fn for_key(key: &str) -> Result<Self, LockError> {
         if !crate::project_data::is_path_key(key) {
@@ -322,6 +344,34 @@ mod tests {
         let foreign = other_process(&path);
         assert!(matches!(ProcessLock::acquire(&path), Err(LockError::InUse)));
         drop(foreign);
+        assert!(ProcessLock::acquire(&path).is_ok());
+    }
+
+    #[test]
+    fn session_cleanup_lock_conflicts_with_same_process_and_foreign_owners() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locks/session-active.lock");
+        let same_process = ProcessLock::acquire(&path).unwrap();
+        assert!(matches!(
+            SessionCleanupLock::for_path(&path),
+            Err(LockError::InUse)
+        ));
+        drop(same_process);
+
+        let foreign = other_process(&path);
+        assert!(matches!(
+            SessionCleanupLock::for_path(&path),
+            Err(LockError::InUse)
+        ));
+        drop(foreign);
+
+        let cleanup = SessionCleanupLock::for_path(&path).unwrap();
+        assert!(matches!(ProcessLock::acquire(&path), Err(LockError::InUse)));
+        assert!(matches!(
+            SessionCleanupLock::for_path(&path),
+            Err(LockError::InUse)
+        ));
+        drop(cleanup);
         assert!(ProcessLock::acquire(&path).is_ok());
     }
 }

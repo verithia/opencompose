@@ -9,6 +9,18 @@ pub enum Handler {
     PanelLocal,
     HiddenBackend,
 }
+/// Orthogonal side-effect classification for session policy, retry safety, and
+/// workspace containment checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolEffects {
+    /// Mutates the in-memory authored/score project document.
+    pub document_write: bool,
+    /// Writes audio, stem, or media files into the project workspace.
+    pub workspace_write: bool,
+    /// Performs network I/O (catalog search or media/plugin download).
+    pub network: bool,
+}
+
 /// Static metadata for one tool.
 #[derive(Debug)]
 pub struct ToolMetadata {
@@ -35,6 +47,38 @@ macro_rules! tool_ids {
             }
             /// Wire name of this tool.
             pub const fn name(self) -> &'static str { self.metadata().name }
+            /// Orthogonal side effects used by session policy and confinement.
+            pub const fn effects(self) -> ToolEffects {
+                let document_write = self.metadata().mutation;
+                let workspace_write = matches!(
+                    self,
+                    Self::SamplePull
+                        | Self::RenderRange
+                        | Self::RenderOffline
+                        | Self::RenderStems
+                        | Self::SeparateStems
+                        | Self::MidiExport
+                        | Self::MidiExportHandoff
+                        | Self::PresetBundleExport
+                        | Self::ProjectSave
+                        | Self::ProjectNew
+                        | Self::ImportAlignedStems
+                );
+                let network = matches!(
+                    self,
+                    Self::SampleSearch
+                        | Self::SamplePull
+                        | Self::PluginSearch
+                        | Self::PluginPull
+                        | Self::PluginIndexRefresh
+                        | Self::SoundfontInstall
+                );
+                ToolEffects {
+                    document_write,
+                    workspace_write,
+                    network,
+                }
+            }
         }
     }
 }
@@ -68,6 +112,7 @@ tool_ids! {
     ProjectGenerateContext => ("project_generate_context", "project", Panel::Enabled, false, Automatic, Backend),
     ProjectValidate => ("project_validate", "project", Panel::Enabled, false, Automatic, Backend),
     ProjectEdit => ("project_edit", "project", Panel::Excluded("whole-subtree replacement goes through the edit_subtree proposal"), true, Automatic, Backend),
+    ProjectInsert => ("project_insert", "project", Panel::Enabled, true, Automatic, Backend),
     ProjectExtract => ("project_extract", "project", Panel::Enabled, false, Automatic, Backend),
     ProjectDiff => ("project_diff", "project", Panel::Enabled, false, Automatic, Backend),
     ProjectSearch => ("project_search", "project", Panel::Enabled, false, Automatic, Backend),
@@ -134,6 +179,7 @@ tool_ids! {
     RenderStems => ("render_stems", "render", Panel::Excluded("renders the mix and every stem of the whole song, the same unbounded cost the panel refuses for render_offline; render_range with stems covers a window"), false, Automatic, Backend),
     AuditionRange => ("audition_range", "render", Panel::Enabled, false, Automatic, Backend),
     AuditionClipSource => ("audition_clip_source", "render", Panel::Enabled, false, Automatic, Backend),
+    AudioReferenceAttach => ("audio_reference_attach", "analysis", Panel::Enabled, false, Automatic, Backend),
     AudioAnalyze => ("audio_analyze", "analysis", Panel::Enabled, false, Automatic, Backend),
     AnalyzeNotes => ("analyze_notes", "analysis", Panel::Enabled, false, Automatic, Backend),
     SeparateStems => ("separate_stems", "analysis", Panel::Enabled, false, Automatic, Backend),

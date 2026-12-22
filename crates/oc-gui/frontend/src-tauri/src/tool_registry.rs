@@ -364,6 +364,9 @@ pub fn catalog() -> Vec<ToolSpec> {
         arguments::tool::<crate::agent_tools::project_mutation::EditArgs>(
             "Apply one complete DSL subtree replacement. Returns a compact receipt. Clip projects accept an inspection base or exact expected_dsl. See `read_skill dsl-subtree-paths` for path grammar.",
         ),
+        arguments::tool::<crate::agent_tools::project_mutation::InsertArgs>(
+            "Insert one or more new top-level DSL definitions (@preset, @clip, @track, @bus, @section, @group, @master) into a clip project without rewriting the root project. Returns the created target IDs.",
+        ),
         arguments::tool::<crate::agent_tools::project_query::ExtractArgs>(
             "Extract a DSL subtree without changing the project; path grammar is described by `read_skill dsl-subtree-paths`.",
         ),
@@ -548,7 +551,10 @@ pub fn catalog() -> Vec<ToolSpec> {
             "Render a time window exactly like render_range and return a WAV of it inline, so you can listen to the part you are working on. The clip is shaped for the model's audio input: mono at 16 kHz by default (the rate and channel count the provider keeps), and `channel` selects which side you hear — mono is the equal-weight downmix, left or right isolates one side, stereo keeps both when the model accepts two channels. `clip_sample_rate` overrides the inline rate (8000..48000). Use tracks to select zero-based positions in project order. In a clip project you hear all placements and instruments on each selected visible row, with other rows isolated from the mix while detector feeds are retained. A window longer than 30 s returns the first 30 s with truncated=true. The full render is written to the requested path or temporary scratch. The pre_encode measurements describe that full-rate window and its saved format, even when the inline clip is truncated. A saved panel session may keep an operator copy subject to its archive format and storage limits.",
         ),
         arguments::tool::<crate::agent_tools::render::AuditionClipSourceArgs>(
-            "Hear a bounded window from an unprocessed clip source, an attached audio reference, or a saved arrangement render. Use exactly one of clip_index from audio_clips_list or an exact path from the current AI conversation. Times are relative to the source file, including for saved renders. Compare with audition_range for the current edited arrangement. Returns inline WAV and the actual source range heard. Does not write the project.",
+            "Hear a bounded window from an unprocessed clip source, an attached audio reference, or a saved arrangement render. Use exactly one of clip_index, clip_id (for clip-project sample clips), or an exact retained path from the current conversation. Times are relative to the source file. Returns inline WAV and the actual source range heard. Does not write the project.",
+        ),
+        arguments::tool::<crate::agent_tools::render::AudioReferenceAttachArgs>(
+            "Import a workspace-contained audio file (WAV, MP3, FLAC, OGG, AIFF) into the conversation's retained audio archive and return its source_render path for audio_analyze, audio_compare, analyze_notes, audio_clip_transients, and audition_clip_source.",
         ),
         arguments::tool::<crate::agent_tools::audio_analysis::AnalyzeArgs>(
             "Analyze audio levels, spectrum and silence. Peaks and levels are not notes; for note events (start, end, midi, name, cents, confidence) call `analyze_notes`, and use `audition_range` to hear a project render. Set beat_grid for pulse evidence only: tempo candidates and observed attack anchors in a 4–30 second passage. Confirm meter and downbeat before editing. Use transients instead to measure attacks in a bounded source or rendered file passage. Results are in file seconds. Use level_window for raw sample peak and RMS on a short window, such as the last 40 ms before a hit. Use mono_fold for unlevelled octave-band loss when stereo is folded to (L+R)/2.",
@@ -761,7 +767,7 @@ mod tests {
     #[test]
     fn mcp_surface_is_pinned() {
         let tools = mcp_tools();
-        assert_eq!(tools.len(), 129);
+        assert_eq!(tools.len(), 131);
         assert_eq!(tools[0]["name"], "system_capabilities");
         for tool in &tools {
             let mut keys: Vec<_> = tool.as_object().unwrap().keys().cloned().collect();
@@ -1695,7 +1701,7 @@ mod tests {
         }
         assert_eq!(enabled, panel_daw_names().len());
         assert_eq!(enabled + excluded, catalog().len());
-        assert_eq!(enabled, 101);
+        assert_eq!(enabled, 103);
         assert_eq!(excluded, 28);
         let unique: std::collections::HashSet<_> = panel_daw_names().into_iter().collect();
         assert_eq!(unique.len(), enabled);

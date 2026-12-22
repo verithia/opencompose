@@ -350,12 +350,16 @@ it("auditions stable authored placement and row IDs through the same paused hand
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("preview_authored", {
       selection: { kind: "placement", id: 6 }, base, startPaused: true,
     }));
+    await waitFor(() => expect(placement(4)).toHaveClass("inactive"));
+    expect(placement(6)).not.toHaveClass("inactive");
     await pauseFromTimeline(1);
     fireEvent.contextMenu(root.getByRole("button", { name: /Opening$/ }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Preview" }));
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("preview_authored", {
       selection: { kind: "track", id: 5 }, base, startPaused: true,
     }));
+    await waitFor(() => expect(placement(4)).not.toHaveClass("inactive"));
+    expect(root.container.querySelector('[data-clip-row="7"]')).toHaveAttribute("data-isolation-muted", "true");
     await pauseFromTimeline(2);
   } finally {
     await store.stop();
@@ -426,9 +430,10 @@ it("offers New clip on an empty arrangement and opens one creation request at th
 });
 
 it("pauses and resumes the same track preview from the header", async () => {
+  store.adoptTransport({ ...TRANSPORT_STOPPED(), position_beats: 2.5 });
   const regular = invokeMock.getMockImplementation()!;
   const audition = (paused: boolean) => ({ ...TRANSPORT_STOPPED(),
-    audition: { paused, label: "Opening", status: "playing", position_seconds: 0, duration_seconds: 1 } });
+    audition: { paused, label: "Opening", status: "playing", position_seconds: 0.5, duration_seconds: 1 } });
   invokeMock.mockImplementation(async (command, args) => {
     if (command === "preview_authored" || command === "stop_audition") return;
     if (command === "resume_audition") return audition(false);
@@ -440,15 +445,21 @@ it("pauses and resumes the same track preview from the header", async () => {
   const control = (row: string, name: string) => root.getByRole("button", { name: row + " · " + name });
   try {
     expect(control("Empty", "Preview")).toBeDisabled();
+    const line = root.container.querySelector<HTMLElement>(".clip-lines b")!;
+    const parked = line.style.left;
     fireEvent.click(control("Opening", "Preview"));
     await waitFor(() => expect(control("Opening", "Pause preview")).toHaveAttribute("aria-pressed", "true"));
     expect(dispatchKeydown(new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true }))).toBe(true);
     await waitFor(() => expect(control("Opening", "Resume preview")).toHaveAttribute("aria-pressed", "false"));
+    expect(line.style.left).not.toBe(parked);
+    expect(root.container.querySelector<HTMLElement>(".clip-cursor-head")!.style.left).toBe(line.style.left);
+    expect(store.transport().position_beats).toBe(2.5);
     fireEvent.click(control("Opening", "Resume preview"));
     await waitFor(() => expect(control("Opening", "Pause preview")).toHaveAttribute("aria-pressed", "true"));
     expect(invokeMock.mock.calls.filter(([command]) => command === "preview_authored")).toHaveLength(1);
   } finally {
     await store.stop();
+    expect(root.container.querySelector<HTMLElement>(".clip-lines b")!.style.left).toBe("0px");
   }
 });
 
@@ -1893,7 +1904,7 @@ it.each(["start", "end"])("previews a placement %s trim, cancels, then commits o
   } finally { Reflect.deleteProperty(document, "elementFromPoint"); }
 });
 
-it("keeps both trim grips on a placement too short for a caption and trims it", async () => {
+it("keeps a compact caption and both trim grips on a 14px placement", async () => {
   // Two sixteenths over the shared placements: half a quarter, 14 px at the default zoom.
   const short = { ...snapshot.authored.project.tracks[0].placements[0], id: 9,
     pass: { start: { bar: 1, beat: 1, subdivision: 0, authored: "1:1" }, end: { bar: 1, beat: 1, subdivision: 2, authored: "1:1:2" } } };
@@ -1903,7 +1914,7 @@ it("keeps both trim grips on a placement too short for a caption and trims it", 
     authored: { ...snapshot.authored, project: { ...project, tracks } } })).toBe(true);
   const root = render(() => <ClipTimeline />);
   const block = placement(9);
-  expect(block.querySelector("span")).toBeNull();
+  expect(block.querySelector("span.compact")?.textContent).toHaveLength(1);
   const grips = [...block.querySelectorAll<HTMLElement>(".clip-trim")].map(grip => grip.dataset.trim);
   expect(grips).toEqual(["start", "end"]);
   const band = root.container.querySelector('[data-clip-row="5"] .clip-band');
@@ -2054,4 +2065,32 @@ it("reconciles the selected part when recovery adopts a later committed clip pub
   expect(store.selectedClipPart()).toBeUndefined();
   expect(store.documentRevision()).toBe(2);
   expect(edits()).toHaveLength(1);
+});
+
+it("detaches on user pan, follows a scrub temporarily, and reattaches on fresh Play", async () => {
+  const { viewport } = await scrollAwayFromFocus();
+  const follow = screen.getByLabelText(i18n.t("command.view.followPlayhead"));
+  const play = (position_beats: number) => store.adoptTransport({ ...TRANSPORT_STOPPED(), playing: true, position_beats });
+  try {
+    play(400);
+    fireEvent.scroll(viewport);
+    expect(follow).toHaveAttribute("aria-pressed", "true");
+    viewport.scrollLeft = 100;
+    fireEvent.scroll(viewport);
+    play(390);
+    expect(viewport.scrollLeft).toBe(100);
+    expect(follow).toHaveAttribute("aria-pressed", "false");
+    store.setScrubPosition(380);
+    expect(viewport.scrollLeft).toBeGreaterThan(100);
+    fireEvent.scroll(viewport);
+    store.setScrubPosition(null);
+    expect(follow).toHaveAttribute("aria-pressed", "false");
+    store.adoptTransport(TRANSPORT_STOPPED());
+    play(0);
+    expect(follow).toHaveAttribute("aria-pressed", "true");
+    expect(viewport.scrollLeft).toBe(0);
+  } finally {
+    store.setScrubPosition(null);
+    store.adoptTransport(TRANSPORT_STOPPED());
+  }
 });

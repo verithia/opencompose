@@ -66,6 +66,16 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The port this process bound, or zero before the listener is available.
 static ENDPOINT_PORT: AtomicU16 = AtomicU16::new(0);
+/// The standalone session host generation written to `session-owner.json`.
+static SESSION_OWNER_HOST: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn record_session_owner_host(host: String) {
+    let slot = SESSION_OWNER_HOST.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(host);
+    }
+}
 
 pub(crate) fn audition_render_url(path: &std::path::Path) -> Result<String, String> {
     let port = ENDPOINT_PORT.load(Ordering::Relaxed);
@@ -278,11 +288,51 @@ pub fn shutdown() {
     if port == 0 {
         return;
     }
-    match remove_owned_endpoint(&endpoint_path(), port) {
+    let endpoint = endpoint_path();
+    match remove_owned_endpoint(&endpoint, port) {
         Ok(true) => log::debug!("[agent] removed the endpoint file"),
         Ok(false) => log::debug!("[agent] endpoint file was not this process's to remove"),
         Err(error) => log::warn!("[agent] could not remove ~/.opencompose/agent.json: {error}"),
     }
+    if let Some(host) = SESSION_OWNER_HOST
+        .get()
+        .and_then(|slot| slot.lock().ok())
+        .and_then(|guard| guard.clone())
+    {
+        let owner_path = endpoint.with_file_name("session-owner.json");
+        match remove_owned_session_owner(&owner_path, &host) {
+            Ok(true) => log::debug!("[agent] removed the session owner file"),
+            Ok(false) => {
+                log::debug!("[agent] session owner file was not this host's to remove")
+            }
+            Err(error) => {
+                log::warn!("[agent] could not remove session-owner.json: {error}")
+            }
+        }
+    }
+}
+
+/// Remove `session-owner.json` only when it still records this process and the
+/// exact standalone host generation published by this instance.
+fn remove_owned_session_owner(path: &std::path::Path, host: &str) -> std::io::Result<bool> {
+    #[derive(Deserialize)]
+    struct Owner {
+        host: String,
+        pid: u32,
+    }
+    let body = match std::fs::read(path) {
+        Ok(body) => body,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let Ok(owner) = serde_json::from_slice::<Owner>(&body) else {
+        return Ok(false);
+    };
+    if owner.pid != std::process::id() || owner.host != host {
+        return Ok(false);
+    }
+    std::fs::remove_file(path)?;
+    Ok(true)
 }
 
 /// Remove `path` only when it still records this process on `port`: a later
@@ -347,15 +397,11 @@ impl From<std::io::Error> for RequestError {
 fn handle_connection(stream: &mut TcpStream, app: &AppHandle, token: &str) -> std::io::Result<()> {
     let mut stop = false;
     let result = handle_connection_with(stream, |request| {
-        let reply = route(app, request, token);
-        if request.path.split('?').next() == Some("/session")
-            && app
-                .try_state::<session::Host>()
-                .is_some_and(|host| host.stopping())
-        {
+        let (status, body, should_exit) = route_with_exit(app, request, token);
+        if should_exit {
             stop = true;
         }
-        reply
+        (status, body)
     });
     if stop {
         app.exit(0);
@@ -519,6 +565,27 @@ fn write_frame(
     stream.flush()
 }
 
+fn route_with_exit(app: &AppHandle, request: &Request, token: &str) -> (u16, String, bool) {
+    let path = request.path.split('?').next().unwrap_or(&request.path);
+    if request.method == "POST" && path == "/session" {
+        if !authorized(&request.headers, token) {
+            return (401, error_body("unauthorized"), false);
+        }
+        let outcome = session::route(app, &request.body);
+        let body = outcome.reply.to_string();
+        if body.contains(token) {
+            return (
+                200,
+                json!({"ok":false,"code":"indeterminate"}).to_string(),
+                outcome.should_exit,
+            );
+        }
+        return (200, body, outcome.should_exit);
+    }
+    let (status, body) = route(app, request, token);
+    (status, body, false)
+}
+
 fn route(app: &AppHandle, request: &Request, token: &str) -> (u16, String) {
     let path = request.path.split('?').next().unwrap_or(&request.path);
     if request.method == "GET"
@@ -538,7 +605,7 @@ fn route(app: &AppHandle, request: &Request, token: &str) -> (u16, String) {
         if !authorized(&request.headers, token) {
             return (401, error_body("unauthorized"));
         }
-        let reply = session::route(app, &request.body);
+        let reply = session::route(app, &request.body).reply;
         let body = reply.to_string();
         if body.contains(token) {
             return (200, json!({"ok":false,"code":"indeterminate"}).to_string());
@@ -1151,6 +1218,105 @@ fn tool_response(result: Value) -> Value {
     envelope
 }
 
+fn emit_http_external_activity(
+    app: &AppHandle,
+    bound_session: Option<&str>,
+    operation: &str,
+    tool: &str,
+    args: &Value,
+    status: &str,
+    outcome: Option<&Result<Value, ToolError>>,
+) {
+    if app
+        .try_state::<session::Host>()
+        .is_some_and(|host| host.standalone())
+    {
+        return;
+    }
+    let (session_id, revision) = {
+        let state = app.state::<AppState>();
+        let inner = state.lock_inner();
+        let session = bound_session
+            .map(str::to_owned)
+            .or_else(|| inner.session_lock.as_ref().map(|lock| lock.id.clone()));
+        (session, inner.revision)
+    };
+    let Some(session_id) = session_id else {
+        return;
+    };
+    let args_preview = session::bounded_args_preview(args);
+    let call = match outcome {
+        None => crate::ai::host_notice::ExternalCallEntry {
+            tool: tool.to_owned(),
+            args_preview,
+            ok: true,
+            error_code: None,
+            error_message: None,
+            result_preview: None,
+            result_sha: None,
+            warnings: 0,
+            changed: false,
+        },
+        Some(Ok(value)) => {
+            let ok = value["ok"] != false && value["valid"] != false;
+            let error_code =
+                (!ok).then(|| value["code"].as_str().unwrap_or("tool_failed").to_owned());
+            let error_message = (!ok)
+                .then(|| {
+                    value["error"]
+                        .as_str()
+                        .or_else(|| value["message"].as_str())
+                        .map(session::sanitize_error_message)
+                })
+                .flatten();
+            crate::ai::host_notice::ExternalCallEntry {
+                tool: tool.to_owned(),
+                args_preview,
+                ok,
+                error_code,
+                error_message,
+                result_preview: session::bounded_result_preview(value),
+                result_sha: None,
+                warnings: value["warnings"].as_array().map_or(0, Vec::len),
+                changed: value["changed"].as_bool().unwrap_or(false),
+            }
+        }
+        Some(Err(error)) => crate::ai::host_notice::ExternalCallEntry {
+            tool: tool.to_owned(),
+            args_preview,
+            ok: false,
+            error_code: error
+                .kind
+                .map(str::to_owned)
+                .or_else(|| Some("tool_failed".into())),
+            error_message: Some(session::sanitize_error_message(&error.message)),
+            result_preview: None,
+            result_sha: None,
+            warnings: 0,
+            changed: false,
+        },
+    };
+    let _ = app.emit(
+        crate::commands::AUTO_SESSION_EVENT,
+        json!({
+            "external_activity": {
+                "session_id": session_id,
+                "operation": operation,
+                "source": "http",
+                "status": status,
+                "revision": revision,
+                "calls": [call],
+            }
+        }),
+    );
+}
+
+fn next_http_operation_id() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("http-{}-{seq}", std::process::id())
+}
+
 fn handle_call(app: &AppHandle, body: &[u8]) -> (u16, String) {
     let value: Value = match serde_json::from_slice(body) {
         Ok(value) => value,
@@ -1172,6 +1338,7 @@ fn handle_call(app: &AppHandle, body: &[u8]) -> (u16, String) {
         Ok(binding) => binding,
         Err(error) => return (400, error_body(error)),
     };
+    let bound_session = binding.as_ref().map(|b| b.id().to_owned());
     let (caller, _session_lock) = match binding {
         Some(binding) => {
             let caller = match binding.caller(app) {
@@ -1189,7 +1356,31 @@ fn handle_call(app: &AppHandle, body: &[u8]) -> (u16, String) {
         }
         None => (HTTP_BATCH_OWNER.to_owned(), None),
     };
-    match dispatch(app, tool, &args, &caller) {
+    let operation = next_http_operation_id();
+    emit_http_external_activity(
+        app,
+        bound_session.as_deref(),
+        &operation,
+        tool,
+        &args,
+        "running",
+        None,
+    );
+    let outcome = dispatch(app, tool, &args, &caller);
+    let status = match &outcome {
+        Ok(val) if val["ok"] != false && val["valid"] != false => "done",
+        _ => "failed",
+    };
+    emit_http_external_activity(
+        app,
+        bound_session.as_deref(),
+        &operation,
+        tool,
+        &args,
+        status,
+        Some(&outcome),
+    );
+    match outcome {
         Ok(result) => (200, ok_body(result)),
         Err(error) => (error.status(), error.body()),
     }
@@ -1231,7 +1422,15 @@ fn handle_mcp(app: &AppHandle, body: &[u8]) -> (u16, String) {
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            match dispatch(app, name, &args, HTTP_BATCH_OWNER) {
+            let operation = next_http_operation_id();
+            emit_http_external_activity(app, None, &operation, name, &args, "running", None);
+            let outcome = dispatch(app, name, &args, HTTP_BATCH_OWNER);
+            let status = match &outcome {
+                Ok(val) if val["ok"] != false && val["valid"] != false => "done",
+                _ => "failed",
+            };
+            emit_http_external_activity(app, None, &operation, name, &args, status, Some(&outcome));
+            match outcome {
                 Ok(result) => {
                     let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(true);
                     let text = match result {
@@ -1811,7 +2010,11 @@ fn guard_mutation(state: &AppState, tool: &str, args: &Value, caller: &str) -> R
     if inner.authored.is_some()
         && matches!(
             id,
-            ToolId::ProjectEdit | ToolId::ClipOperation | ToolId::Undo | ToolId::Redo
+            ToolId::ProjectEdit
+                | ToolId::ProjectInsert
+                | ToolId::ClipOperation
+                | ToolId::Undo
+                | ToolId::Redo
         )
     {
         // The clip adapter checks the revision while committing and returns
@@ -3129,6 +3332,21 @@ fn dispatch_audition(
         pre_roll: None,
         float_wav: request.float_wav.unwrap_or(false),
     };
+    let filter = commands::RangeFilter {
+        exclude_tracks: request.exclude_tracks,
+        clip_id: request.clip_id,
+        placement_id: request.placement_id,
+        instrument_id: request.instrument_id,
+        output_id: request.output_id,
+        dry: request.dry.unwrap_or(false),
+    };
+    let filter_ref = (filter.exclude_tracks.is_some()
+        || filter.clip_id.is_some()
+        || filter.placement_id.is_some()
+        || filter.instrument_id.is_some()
+        || filter.output_id.is_some()
+        || filter.dry)
+        .then_some(&filter);
     let channel =
         commands::AuditionChannel::parse(&request.channel.unwrap_or_else(|| "mono".into()))?;
     // The clip is shaped for the active model's audio input: a provider
@@ -3138,24 +3356,15 @@ fn dispatch_audition(
         .clip_sample_rate
         .unwrap_or(commands::AUDITION_SAMPLE_RATE);
     let handoff = crate::state::caller_conversation(caller).is_some();
-    if let Some(cancel) = cancel {
-        return to_value(commands::audition_cancellable(
-            request.path,
-            range,
-            channel,
-            target_rate.clamp(8_000, 48_000),
-            state,
-            handoff,
-            Some(cancel),
-        )?);
-    }
-    to_value(commands::audition_range_for_agent(
+    to_value(commands::audition_cancellable_filtered(
         request.path,
         range,
+        filter_ref,
         channel,
         target_rate.clamp(8_000, 48_000),
         state,
         handoff,
+        cancel,
     )?)
 }
 
@@ -3374,16 +3583,23 @@ fn dispatch_builtin_tool(
             let request = crate::agent_tools::render::AuditionClipSourceArgs::decode(args)
                 .map_err(|error| error.to_string())?;
             let clip_index = request.clip_index;
-            let (path, archived) = match (clip_index, request.path.as_deref()) {
-                (Some(index), None) => (
+            let (path, archived) = match (clip_index, request.clip_id, request.path.as_deref()) {
+                (Some(index), None, None) => (
                     commands::audio_clip_source_path(state(app).inner(), index)?,
                     false,
                 ),
-                (None, Some(path)) => {
+                (None, Some(clip_id), None) => (
+                    commands::clip_sample_source_path(state(app).inner(), clip_id)?,
+                    false,
+                ),
+                (None, None, Some(path)) => {
                     conversation_audio_source(&crate::ai::sessions::Store::config(), caller, path)?
                 }
                 _ => {
-                    return Err("Use exactly one of clip_index or a conversation audio path".into());
+                    return Err(
+                        "Use exactly one of clip_index, clip_id, or a conversation audio path"
+                            .into(),
+                    );
                 }
             };
             let start = request.source_start_seconds.unwrap_or(0.0);
@@ -3405,11 +3621,57 @@ fn dispatch_builtin_tool(
             }
             Ok(result)
         }
+        ToolId::AudioReferenceAttach => {
+            use crate::tool_registry::arguments::ToolArguments;
+            let request = crate::agent_tools::render::AudioReferenceAttachArgs::decode(args)
+                .map_err(|error| error.to_string())?;
+            let (workspace, session_id) = {
+                let st = state(app);
+                let inner = st.lock_inner();
+                let workspace = match &inner.workspace {
+                    Some(crate::state::WorkspaceChoice::Folder(root)) => root.clone(),
+                    _ => inner
+                        .file_path
+                        .as_deref()
+                        .and_then(std::path::Path::parent)
+                        .map(std::path::Path::to_path_buf)
+                        .ok_or(
+                            "Open a saved project before attaching a workspace audio reference",
+                        )?,
+                };
+                let session_id = crate::state::caller_conversation(caller)
+                    .map(str::to_owned)
+                    .or_else(|| inner.session_lock.as_ref().map(|lock| lock.id.clone()))
+                    .ok_or("Select a conversation before attaching a workspace audio reference")?;
+                (workspace, session_id)
+            };
+            let store = crate::ai::sessions::Store::config();
+            store
+                .attach_reference_audio(&session_id, &workspace, &request.path)
+                .map_err(ToolError::from)
+        }
         ToolId::AudioClipTransients => {
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::audio_clip::AudioClipTransientsArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            let path = commands::audio_clip_source_path(state(app).inner(), request.clip_index)?;
+            let path = match (request.clip_index, request.clip_id, request.path.as_deref()) {
+                (Some(index), None, None) => {
+                    commands::audio_clip_source_path(state(app).inner(), index)?
+                }
+                (None, Some(clip_id), None) => {
+                    commands::clip_sample_source_path(state(app).inner(), clip_id)?
+                }
+                (None, None, Some(path)) => {
+                    conversation_audio_source(&crate::ai::sessions::Store::config(), caller, path)?
+                        .0
+                }
+                _ => {
+                    return Err(
+                        "Use exactly one of clip_index, clip_id, or a conversation audio path"
+                            .into(),
+                    );
+                }
+            };
             let result = commands::measure_audio_clip_transients(
                 &path,
                 request.source_start_seconds.unwrap_or(0.0),
@@ -3525,6 +3787,10 @@ fn dispatch_builtin_tool(
                 app.clone(),
             ))?)
         }
+        ToolId::ProjectInsert => Err(ToolError::new(
+            "unsupported",
+            "project_insert is only available for clip projects.",
+        )),
         ToolId::ProjectSetTempo
         | ToolId::ProjectSetName
         | ToolId::ProjectEdit
@@ -4237,9 +4503,25 @@ fn dispatch_builtin_tool(
                 pre_roll: request.pre_roll.or(request.pre_roll_alias),
                 float_wav: request.float_wav.unwrap_or(false),
             };
-            to_value(commands::render_range_for_agent(
+            let filter = commands::RangeFilter {
+                exclude_tracks: request.exclude_tracks,
+                clip_id: request.clip_id,
+                placement_id: request.placement_id,
+                instrument_id: request.instrument_id,
+                output_id: request.output_id,
+                dry: request.dry.unwrap_or(false),
+            };
+            let filter_ref = (filter.exclude_tracks.is_some()
+                || filter.clip_id.is_some()
+                || filter.placement_id.is_some()
+                || filter.instrument_id.is_some()
+                || filter.output_id.is_some()
+                || filter.dry)
+                .then_some(&filter);
+            to_value(commands::render_range_for_agent_filtered(
                 request.path,
                 range,
+                filter_ref,
                 request.bus,
                 &state(app),
             )?)
@@ -6517,6 +6799,7 @@ providers:
             "audio_compare",
             "audio_config",
             "audio_devices",
+            "audio_reference_attach",
             "audition_clip_source",
             "audition_range",
             "buses_add",
@@ -6577,6 +6860,7 @@ providers:
             "project_extract",
             "project_generate_context",
             "project_get",
+            "project_insert",
             "project_new",
             "project_open",
             "project_save",

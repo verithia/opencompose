@@ -585,6 +585,22 @@ fn mixed_time_positions_use_each_pass_clock() {
 }
 
 #[test]
+fn same_row_placement_overlap_emits_warning_only_for_active_non_automation_clips() {
+    let overlapping = "@preset p | source: builtin\n@clip a | length: 4q\n  - v | preset: p\n    C4 w\n@track lead\n  clip: a [1:1 - 3:1]\n  clip: a [2:1 - 4:1]\n";
+    let findings = validate(&parse_document(overlapping).unwrap());
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0].code(), "authored.placement_overlap");
+    assert_eq!(findings[0].severity(), Severity::Warning);
+    assert!(!findings[0].related.is_empty());
+
+    // Muting one placement or separating them clears the warning.
+    let muted = overlapping.replace("clip: a [2:1 - 4:1]", "clip: a [2:1 - 4:1], mute");
+    assert!(validate(&parse_document(&muted).unwrap()).is_empty());
+    let separate = overlapping.replace("clip: a [2:1 - 4:1]", "clip: a [3:1 - 5:1]");
+    assert!(validate(&parse_document(&separate).unwrap()).is_empty());
+}
+
+#[test]
 fn native_effect_inputs_and_ids_come_from_loaded_capabilities() {
     let s = "@bus a | routes: [b.fx1.sidechain2]\n@bus b\n  effects:\n    - plugin(\"hosted\"): \"Gain\"#7=0.5";
     let doc = parse_document(s).unwrap();

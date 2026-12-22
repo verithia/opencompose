@@ -351,6 +351,12 @@ pub enum FindingKind {
         first: Writer,
         second: Writer,
     },
+    #[error("overlapping placements on track '{track}': placement:{first} and placement:{second}", first = first.0, second = second.0)]
+    PlacementOverlap {
+        track: String,
+        first: PlacementId,
+        second: PlacementId,
+    },
     #[error("held value from {first:?} yields to {second:?} on '{target}'")]
     HoldSuperseded {
         target: Address,
@@ -502,6 +508,11 @@ impl Finding {
                 Automation,
                 "Separate or mute the overlapping writers.",
             ),
+            PlacementOverlap { .. } => (
+                "authored.placement_overlap",
+                Timing,
+                "Separate, trim, or mute one of the overlapping placements on this track row.",
+            ),
             HoldSuperseded { .. } => (
                 "authored.hold_superseded",
                 Automation,
@@ -538,6 +549,7 @@ impl Finding {
             self.kind,
             ShortLength
                 | PresetUnused { .. }
+                | PlacementOverlap { .. }
                 | HoldSuperseded { .. }
                 | HostedReceiverChanged { .. }
                 | OutputFacts { .. }

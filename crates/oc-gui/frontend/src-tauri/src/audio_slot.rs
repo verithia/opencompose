@@ -206,8 +206,18 @@ impl OutputSlot {
     }
 
     pub(crate) fn close(&self) {
-        let previous = self.lock().sink.take();
-        drop(previous);
+        drop(self.detach());
+    }
+
+    /// Unpublish both halves together. Device teardown can wait for a callback,
+    /// so the caller may defer dropping the sink until after releasing app state.
+    pub(crate) fn detach(&self) -> Option<StreamSink> {
+        let (source, sink) = {
+            let mut state = self.lock();
+            (state.source.take(), state.sink.take())
+        };
+        drop(source);
+        sink
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, SlotState> {

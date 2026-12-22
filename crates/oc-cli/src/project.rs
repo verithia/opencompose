@@ -129,11 +129,95 @@ pub fn render(
     })
 }
 
+/// Strip transient sequential editor IDs so semantic round-trip comparison
+/// checks authored content rather than post-edit allocation watermarks.
+fn strip_transient_ids(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.remove("id");
+            map.remove("identity_high_water");
+            for child in map.values_mut() {
+                strip_transient_ids(child);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                strip_transient_ids(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn first_json_diff(a: &serde_json::Value, b: &serde_json::Value, path: &str) -> Option<String> {
+    if a == b {
+        return None;
+    }
+    match (a, b) {
+        (serde_json::Value::Object(ma), serde_json::Value::Object(mb)) => {
+            for (k, va) in ma {
+                let child = if path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{path}.{k}")
+                };
+                match mb.get(k) {
+                    Some(vb) => {
+                        if let Some(diff) = first_json_diff(va, vb, &child) {
+                            return Some(diff);
+                        }
+                    }
+                    None => return Some(format!("{child}: dropped on reopen")),
+                }
+            }
+            for k in mb.keys() {
+                if !ma.contains_key(k) {
+                    let child = if path.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{path}.{k}")
+                    };
+                    return Some(format!("{child}: added on reopen"));
+                }
+            }
+        }
+        (serde_json::Value::Array(aa), serde_json::Value::Array(ab)) => {
+            if aa.len() != ab.len() {
+                return Some(format!("{path}: length {} != {}", aa.len(), ab.len()));
+            }
+            for (i, (va, vb)) in aa.iter().zip(ab.iter()).enumerate() {
+                let child = format!("{path}[{i}]");
+                if let Some(diff) = first_json_diff(va, vb, &child) {
+                    return Some(diff);
+                }
+            }
+        }
+        _ => {}
+    }
+    Some(format!("{path}: {a} != {b}"))
+}
+
 pub fn canonical(project: &Project) -> Result<String> {
     diagnostics::require_valid(&project.validate())?;
     let (text, reopened) = authored::serialize_and_reopen(project, Default::default())?;
-    if project != &reopened || authored::serialize(&reopened) != text {
-        bail!("Project state is not exactly representable as canonical OCP");
+    let canonical_reopened = authored::serialize(&reopened);
+    if canonical_reopened != text {
+        bail!("Project state serialization is not idempotent");
+    }
+    if project != &reopened {
+        // Reconcile transient numeric editor IDs against the input project so
+        // edited documents with non-dense IDs or higher watermarks round-trip
+        // cleanly while real semantic differences still fail with a field path.
+        let comparable = authored::reconcile_identity(project, &reopened).unwrap_or(reopened);
+        let mut lhs = serde_json::to_value(project)?;
+        let mut rhs = serde_json::to_value(&comparable)?;
+        strip_transient_ids(&mut lhs);
+        strip_transient_ids(&mut rhs);
+        if let Some(diff) = first_json_diff(&lhs, &rhs, "project") {
+            bail!(
+                "Project state is not exactly representable as canonical OCP (first mismatch at {diff})"
+            );
+        }
     }
     Ok(text)
 }
@@ -549,4 +633,25 @@ pub fn level_source(project: &Project, score: &mut ast::Project, row: usize) -> 
     }
     source.effects = std::mem::take(&mut stage.effects);
     Ok(source.name.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_roundtrip_accepts_reindexed_edited_project() {
+        let before = "@preset p | source: builtin\n@clip a\n  - v | preset: p\n    C4 q\n@track t\n  clip: a [1:1 - 2:1]\n";
+        let after = "@preset p | source: builtin\n@clip a\n  - v | preset: p\n    C4 q\n    D4 q\n    E4 q\n@track t\n  clip: a [1:1 - 2:1]\n  clip: a [3:1 - 4:1]\n";
+        let initial = authored::parse(before).unwrap();
+        let parsed = authored::parse(after).unwrap();
+        // Reconciling assigns non-dense IDs above the initial watermark.
+        let edited = authored::reconcile_identity(&initial, &parsed).unwrap();
+        assert!(edited.identity_high_water > 0);
+        let text = canonical(&edited).expect("reindexed edited project must compile canonically");
+        let reparsed = authored::parse(&text).unwrap();
+        assert_eq!(reparsed.clips[0].name, "a");
+        assert_eq!(reparsed.tracks[0].name, "t");
+        assert_eq!(reparsed.tracks[0].placements.len(), 2);
+    }
 }

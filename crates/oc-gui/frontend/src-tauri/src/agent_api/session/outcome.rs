@@ -4,7 +4,10 @@ use super::{
     execution::{Version, idle},
     json,
 };
-use crate::{ai::sessions::TerminalArchive, state::HistoryCursor};
+use crate::{
+    ai::{host_notice::ExternalCallEntry, sessions::TerminalArchive},
+    state::HistoryCursor,
+};
 use std::path::PathBuf;
 
 #[cfg(test)]
@@ -54,6 +57,10 @@ pub(super) struct Commit {
     pub destination: PathBuf,
     #[serde(default)]
     pub document: Option<DocumentEvidence>,
+    #[serde(default)]
+    pub calls: Vec<ExternalCallEntry>,
+    #[serde(default)]
+    pub history_entry_id: Option<u64>,
     pub version: Version,
     pub acknowledged: Stage,
     pub audition: bool,
@@ -235,7 +242,15 @@ impl Client<'_> {
         result: &mut Value,
         recovery: bool,
     ) {
+        let mut recorded_gui = None;
         if commit.archived.unfinished() {
+            let history_id = commit.history_entry_id.or_else(|| {
+                commit
+                    .document
+                    .as_ref()
+                    .and_then(|document| document.history.as_ref())
+                    .and_then(HistoryCursor::entry_id)
+            });
             let archive = self
                 .host
                 .store
@@ -243,11 +258,16 @@ impl Client<'_> {
                     &binding.session,
                     operation,
                     tools,
+                    &commit.calls,
                     commit.version.revision(),
+                    history_id,
                     commit.audition.then_some(&mut *result),
                     recovery,
                 )
-                .map_err(|_| Error::SessionStore);
+                .map_err(|error| {
+                    log::warn!("[session] archive failed for {operation}: {error}");
+                    Error::SessionStore
+                });
             #[cfg(test)]
             let archive = if FAIL_ARCHIVE_ACK.replace(false) {
                 Err(Error::SessionStore)
@@ -255,7 +275,10 @@ impl Client<'_> {
                 archive
             };
             commit.archived = match archive {
-                Ok(TerminalArchive::Recorded) => Stage::Done,
+                Ok(TerminalArchive::Recorded { rows, meta }) => {
+                    recorded_gui = Some((rows, meta));
+                    Stage::Done
+                }
                 Ok(TerminalArchive::AudioExpired) => Stage::Failed(Error::ResultExpired),
                 Ok(TerminalArchive::Unconfirmed) => Stage::Unconfirmed,
                 Err(error) => Stage::Failed(error),
@@ -263,6 +286,30 @@ impl Client<'_> {
         }
         if commit.audition && commit.archived != Stage::Done {
             *result = archive_preview(result);
+        }
+        if let Some((rows, meta)) = recorded_gui {
+            let auditions: Vec<Value> = rows
+                .into_iter()
+                .filter(|row| {
+                    crate::ai::sessions::message_kind(row)
+                        == Some(crate::ai::sessions::MessageKind::Audition)
+                })
+                .collect();
+            (self.emit_activity)(json!({
+                "external_activity": {
+                    "session_id": binding.session,
+                    "operation": operation,
+                    "source": "terminal",
+                    "status": "done",
+                    "revision": commit.version.revision(),
+                    "calls": commit.calls,
+                    "auditions": auditions,
+                    "meta": {
+                        "updated": meta.updated,
+                        "tokens": meta.tokens,
+                    }
+                }
+            }));
         }
     }
 }

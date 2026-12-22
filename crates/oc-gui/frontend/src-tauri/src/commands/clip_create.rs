@@ -216,6 +216,55 @@ fn automation(ids: &mut Ids, target: Address, value: Value) -> Result<ClipConten
     })))
 }
 
+/// Preview uses a private project snapshot. Reuse the editor's placement
+/// rules without serializing a document or publishing a temporary edit.
+pub(super) fn preview_definition(project: &mut Project, id: ClipId) -> Result<PlacementId, Issue> {
+    let clip = project
+        .clips
+        .iter()
+        .find(|clip| clip.id == id)
+        .ok_or_else(target)?;
+    if matches!(clip.content, ClipContent::Automation(_)) {
+        return Err(target());
+    }
+    let start = Rational::zero();
+    let extent = clip
+        .extent()
+        .map_err(|error| range_error(error.to_string()))?;
+    let length = clip_length(project, start, None, Some(extent))?;
+    let name = clip.name.clone();
+    let mut ids = Ids::for_project(project, ClipId(0), None)?;
+    let row = row(project, &mut ids, None, "Preview")?;
+    place_definition(project, &mut ids, row, id, name, start, length)
+}
+
+fn place_definition(
+    project: &mut Project,
+    ids: &mut Ids,
+    row: usize,
+    clip_id: ClipId,
+    name: String,
+    start: Rational,
+    length: Rational,
+) -> Result<PlacementId, Issue> {
+    let placement_id = PlacementId(ids.next()?);
+    let end = start
+        .checked_add(length)
+        .map_err(|error| range_error(error.to_string()))?;
+    project.tracks[row].make_mut().placements.push(placement(
+        placement_id,
+        PlacedContent::Shared(ClipReference {
+            name,
+            id: Some(clip_id),
+        }),
+        ProjectRange {
+            start: Position::from_quarters(start),
+            end: Position::from_quarters(end),
+        },
+    ));
+    Ok(placement_id)
+}
+
 pub(super) fn stage(
     mut project: Project,
     text: &str,
@@ -300,21 +349,7 @@ pub(super) fn stage(
         (clip_id, length, name)
     };
     let row = row(&mut project, &mut ids, track_id, "Track")?;
-    let placement_id = PlacementId(ids.next()?);
-    let end = start
-        .checked_add(length)
-        .map_err(|error| range_error(error.to_string()))?;
-    project.tracks[row].make_mut().placements.push(placement(
-        placement_id,
-        PlacedContent::Shared(ClipReference {
-            name,
-            id: Some(clip_id),
-        }),
-        ProjectRange {
-            start: Position::from_quarters(start),
-            end: Position::from_quarters(end),
-        },
-    ));
+    let placement_id = place_definition(&mut project, &mut ids, row, clip_id, name, start, length)?;
     let track_id = project.tracks[row].id;
     let append_new = project.clips.len() != clips || project.presets.len() != presets;
     project.revision = project

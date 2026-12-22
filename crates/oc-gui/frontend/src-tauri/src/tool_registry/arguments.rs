@@ -36,6 +36,14 @@ impl ArgumentError {
             ),
         }
     }
+    pub(crate) fn missing_field(tool: ToolId, field: &'static str) -> Self {
+        Self {
+            tool,
+            code: ArgumentErrorCode::Missing,
+            field: Some(field.to_owned()),
+            source: <serde_json::Error as serde::de::Error>::missing_field(field),
+        }
+    }
     pub(crate) fn decode<A: ToolArguments>(value: &Value, source: serde_json::Error) -> Self {
         let schema = schema::<A>();
         let required: Vec<_> = schema["required"]

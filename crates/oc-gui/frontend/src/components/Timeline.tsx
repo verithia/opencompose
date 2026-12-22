@@ -1,3 +1,4 @@
+import { createPlayheadFollow } from "../utils/playheadFollow";
 import { focusAfterZoom } from "../utils/editorFocus";
 import { gainEnvelopeWindow } from "../stores/gainEnvelopeWindow";
 import { For, Show, createSignal, createMemo, createEffect, on, onMount, onCleanup } from "solid-js";
@@ -73,7 +74,7 @@ import { previewStore } from "../stores/preview";
 import { beginBlockGesture, endBlockGesture, isSecondaryClick, withUndoGesture } from "../stores/gesture";
 import { bindingFromEvent, registerCommand, runCommand } from "../stores/commands";
 import { resolveBinding } from "../stores/keymap";
-import { beginPointerDrag } from "../utils/pointerDrag";
+import { createRulerScrub } from "../utils/rulerScrub";
 import { cursorBeat } from "../utils/cursorPosition";
 
 /** Every lane block that can be dragged: named clips, inline notes and drum patterns. */
@@ -1585,34 +1586,9 @@ export function Timeline() {
 
 
 
-  const [followPlayback, setFollowPlayback] = createSignal(true);
-  let wasPlaying = false;
-  let autoScrollLeft: number | null = null;
-  createEffect(() => {
-    const playing = store.transport().playing;
-    if (playing && !wasPlaying) setFollowPlayback(true);
-    wasPlaying = playing;
-  });
-  // A fresh Play attaches; user scrolling detaches until the next Play.
-  // Scrubbing always follows so the dragged playhead cannot leave the viewport.
-  createEffect(() => {
-    const cx = cursorX();
-    const t = store.transport();
-    const scrubbing = store.scrubPosition() !== null;
-    if (!scrubbing && (!t.playing || !followPlayback())) return;
-    if (cx < 0 || !lanesRef) return;
-    // Beat 0 is offset by the sticky header column in shared content coords.
-    const headerWidth = headersRef?.offsetWidth ?? 0;
-    const contentX = headerWidth + cx;
-    const viewLeft = lanesRef.scrollLeft;
-    const viewRight = viewLeft + lanesRef.clientWidth;
-    if (contentX > viewRight - 40) {
-      lanesRef.scrollLeft = contentX - lanesRef.clientWidth * 0.7;
-      autoScrollLeft = lanesRef.scrollLeft;
-    } else if (contentX < viewLeft + headerWidth + 20) {
-      lanesRef.scrollLeft = Math.max(0, contentX - headerWidth - 40);
-      autoScrollLeft = lanesRef.scrollLeft;
-    }
+  const { setFollow: setFollowPlayback, scrolled } = createPlayheadFollow({
+    viewport: () => lanesRef, width: () => (lanesRef?.clientWidth ?? 0) - (headersRef?.offsetWidth ?? 0),
+    cursor: cursorX, playing: () => store.transport().playing, scrubbing: () => store.scrubPosition() !== null,
   });
 
   // Timeline-local commands: the zoom and follow state lives here, and the
@@ -2018,46 +1994,8 @@ export function Timeline() {
     }
   };
 
-  // Drag on the ruler previews the playhead, then commits a single seek on release.
-  // The gesture runs muted, so it has to end even when no release arrives: the
-  // shared drag helper also ends it on a cancelled pointer, a lost capture, a
-  // blur, Escape and unmount. A gesture that a newer one replaced must not
-  // unmute over it, so only the newest settle touches the mute.
-  let stopRulerScrub: (() => void) | null = null;
-  let rulerScrubEpoch = 0;
-  const handleRulerPointerDown = (e: PointerEvent) => {
-    if (e.button !== 0) return;
-    if (recordStore.recording()) {
-      store.setError(i18n.t("toolbar.recordingPlaybackLocked"));
-      return;
-    }
-    e.preventDefault();
-    e.stopPropagation();
-    focusTimeline();
-    void api.transportMute().catch((error) => store.setError(String(error)));
-    store.setScrubPosition(beatFromClientX(e.clientX));
-    const epoch = ++rulerScrubEpoch;
-    let lastX = e.clientX;
-    stopRulerScrub = beginPointerDrag({
-      element: e.currentTarget as HTMLElement,
-      pointerId: e.pointerId,
-      onMove: (clientX) => {
-        lastX = clientX;
-        store.setScrubPosition(beatFromClientX(clientX));
-      },
-      onEnd: (committed) => {
-        stopRulerScrub = null;
-        const settle = () => {
-          if (epoch !== rulerScrubEpoch) return;
-          store.setScrubPosition(null);
-          api.transportUnmute();
-        };
-        // The drag position holds until the seek lands, then the transport does.
-        if (committed) void store.seek(beatFromClientX(lastX)).then(settle, settle);
-        else settle();
-      },
-    });
-  };
+  const scrub = createRulerScrub(beatFromClientX, focusTimeline);
+  const handleRulerPointerDown = (e: PointerEvent) => scrub.start(e, e.currentTarget as HTMLElement);
 
   const handlePatternDrop = async (e: DragEvent) => {
     if (showPlaylist()) return;
@@ -2758,7 +2696,7 @@ export function Timeline() {
   onCleanup(() => endMarquee());
   onCleanup(() => endClipDrag());
   onCleanup(() => endBlockResize());
-  onCleanup(() => stopRulerScrub?.());
+
 
   const openPlaylistPhrase = (event: MouseEvent, group: PlaylistGroup) => {
     const identity = store.documentIdentity();
@@ -2954,12 +2892,7 @@ export function Timeline() {
         onScroll={() => {
           if (!lanesRef) return;
           invalidateLaneBounds();
-          if (autoScrollLeft !== null && Math.abs(lanesRef.scrollLeft - autoScrollLeft) < 1) {
-            autoScrollLeft = null;
-            return;
-          }
-          autoScrollLeft = null;
-          setFollowPlayback(false);
+          scrolled();
         }}>
         <div class="timeline-scroll-content">
           {/* Track headers — sticky left, scrolling vertically with the lanes */}

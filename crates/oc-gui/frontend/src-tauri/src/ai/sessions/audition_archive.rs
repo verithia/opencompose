@@ -337,6 +337,93 @@ impl<'a> ArchiveSweep<'a> {
         self.render_file(source, settings, expected)
     }
 
+    /// Import a workspace-contained reference audio file into the session's
+    /// `audition-renders` archive under the same content-addressed budget.
+    /// `.wav` and `.mp3` files are copied verbatim; other supported formats
+    /// (`.flac`, `.ogg`, `.aiff`, `.m4a`) are decoded to stereo float32 WAV.
+    pub(super) fn attach_reference(
+        &mut self,
+        source: &Path,
+    ) -> Result<(PathBuf, f64, u32, u16), String> {
+        let ext = source
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .ok_or("Reference audio file must have an audio extension")?;
+        if !matches!(
+            ext.as_str(),
+            "wav" | "mp3" | "flac" | "ogg" | "aiff" | "aif" | "m4a"
+        ) {
+            return Err(format!("Unsupported reference audio format '.{ext}'"));
+        }
+        let meta = std::fs::metadata(source)
+            .map_err(|error| format!("Could not read reference audio: {error}"))?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err("Reference audio path must be a non-empty regular file".into());
+        }
+        if meta.len() > AUDITION_ARCHIVE_BUDGET {
+            return Err(format!(
+                "Reference audio exceeds the {} MiB session archive budget",
+                AUDITION_ARCHIVE_BUDGET / (1024 * 1024)
+            ));
+        }
+        let passage = oc_engine::audio_clip::read_source_passage(source, 0.0, 0.1)
+            .map_err(|error| format!("Could not decode reference audio: {error}"))?;
+        let sample_rate = passage.audio.sample_rate;
+        let channels = 2u16;
+        let duration_s = passage
+            .source_frames
+            .map(|frames| frames as f64 / f64::from(sample_rate))
+            .unwrap_or_else(|| passage.audio.frames() as f64 / f64::from(sample_rate));
+
+        let media_dir = render_dir(self.root);
+        private_fs::ensure_dir(&media_dir)
+            .map_err(|error| format!("Could not prepare audition archive: {error}"))?;
+
+        if matches!(ext.as_str(), "wav" | "mp3") {
+            let bytes = std::fs::read(source)
+                .map_err(|error| format!("Could not read reference audio: {error}"))?;
+            let hash = format!("{:x}", Sha256::digest(&bytes));
+            let dest = media_dir.join(format!("{hash}.{ext}"));
+            self.protected.insert(hash);
+            if !dest.is_file() {
+                self.room(bytes.len() as u64)?;
+                private_fs::write_atomic(&dest, &bytes)
+                    .map_err(|error| format!("Could not save reference audio: {error}"))?;
+            }
+            return Ok((dest, duration_s, sample_rate, channels));
+        }
+
+        // Decode non-WAV/MP3 reference into stereo WAV so saved_audition_render_path
+        // and every analysis tool can read it without external codecs.
+        let decoded = oc_engine::media_cache::shared()
+            .decoded(source)
+            .map_err(|error| format!("Could not decode reference audio: {error}"))?;
+        let frames = decoded.frames();
+        let estimated = (frames as u64).saturating_mul(8).saturating_add(4096);
+        if estimated > AUDITION_ARCHIVE_BUDGET {
+            return Err(format!(
+                "Decoded reference audio exceeds the {} MiB session archive budget",
+                AUDITION_ARCHIVE_BUDGET / (1024 * 1024)
+            ));
+        }
+        let samples = decoded.read_window(0..frames)?;
+        let stage = media_dir.join(format!(".ref-{}.part", std::process::id()));
+        oc_engine::wav::write_stereo_f32_wav(&stage, &samples, decoded.sample_rate())?;
+        let bytes = std::fs::read(&stage)
+            .map_err(|error| format!("Could not read staged reference WAV: {error}"))?;
+        let _ = std::fs::remove_file(&stage);
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let dest = media_dir.join(format!("{hash}.wav"));
+        self.protected.insert(hash);
+        if !dest.is_file() {
+            self.room(bytes.len() as u64)?;
+            private_fs::write_atomic(&dest, &bytes)
+                .map_err(|error| format!("Could not save reference audio: {error}"))?;
+        }
+        Ok((dest, duration_s, decoded.sample_rate(), channels))
+    }
+
     fn render_file(
         &mut self,
         source: &Path,

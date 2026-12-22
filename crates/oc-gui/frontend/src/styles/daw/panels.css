@@ -1749,6 +1749,11 @@ button:disabled {
 @media (prefers-reduced-motion: reduce) {
   button { transition: none !important; }
 }
+/* Short local writes keep the previous opacity. A longer write dims the
+   affected buttons once, with no animation even when motion is allowed. */
+.daw-root[data-clip-write] button:disabled {
+  transition: opacity 0s 150ms !important;
+}
 
 /* Add-provider modal: the wide surface for provider fields and one single-line
    row per model, so the AI sidebar only carries a summary and the button. */

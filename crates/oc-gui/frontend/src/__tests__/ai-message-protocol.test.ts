@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { WireMessage } from "../ai/wire";
 import { messageKind, messageMeta, sessionState as sessionStateOf, tagNewMessage, trimStateText } from "../ai/messageProtocol";
-import { restoredTranscript, userTurnOf } from "../ai/transcript";
+import { restoredTranscript, stepTranscript, userTurnOf } from "../ai/transcript";
 import { auditionLabel, type MediaAttachment } from "../ai/media";
 import { loadedPage } from "../ai/sessions";
 
@@ -150,5 +150,55 @@ describe("versioned local message semantics", () => {
     expect(rows[2].auditionRenderPath).toBe("/saved/full.wav");
     expect(JSON.stringify(rows)).not.toContain("private");
     expect(messages[0].thinking?.[0].signature).toBe("signature");
+  });
+
+  it("decodes structured and legacy external activity and keeps external toolcalls unfolded", () => {
+    const messages: WireMessage[] = [
+      {
+        role: "user",
+        content: "External terminal activity at revision 4: project_edit, clip_operation.",
+        message_meta: {
+          ...messageMeta("host_notice"),
+          notice: {
+            kind: "external_activity",
+            source: "terminal",
+            operation: "op-1",
+            revision: 4,
+            calls: [
+              { tool: "project_edit", args_preview: "{\"path\":\"clip:2\"}", ok: true, result_preview: "{\"changed\":true}", changed: true },
+              { tool: "clip_operation", args_preview: "{\"action\":\"move\"}", ok: false, error_code: "clip.stale", error_message: "Read the current document." },
+            ],
+          },
+        },
+      },
+      {
+        role: "user",
+        content: "External terminal activity at revision 5: undo.",
+        message_meta: messageMeta("host_notice"),
+        terminal_operation: "legacy-op-5",
+      } as WireMessage,
+      {
+        role: "assistant",
+        content: null,
+        message_meta: messageMeta("assistant"),
+        tool_calls: [{ id: "inapp-1", type: "function", function: { name: "project_get", arguments: "{}" } }],
+      },
+      { role: "tool", content: "{\"ok\":true}", tool_call_id: "inapp-1", message_meta: messageMeta("tool") },
+    ];
+    const rows = restoredTranscript(messages);
+    expect(rows).toHaveLength(4);
+    expect(rows[0].role).toBe("tool");
+    expect(rows[0].tool?.name).toBe("project_edit");
+    expect(rows[0].external).toEqual({ source: "terminal", operation: "op-1" });
+    expect(rows[0].error).toBe(false);
+    expect(rows[1].tool?.name).toBe("clip_operation");
+    expect(rows[1].error).toBe(true);
+    expect(rows[2].tool?.name).toBe("ocp_session");
+    expect(rows[2].external).toEqual({ source: "terminal", operation: "legacy-op-5" });
+    expect(rows[3].external).toBeUndefined();
+
+    // External tool calls stay unfolded at top level; in-app calls fold into a step group.
+    const entries = stepTranscript(rows, false);
+    expect(entries.map(entry => entry.kind)).toEqual(["message", "message", "message", "step"]);
   });
 });

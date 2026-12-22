@@ -117,6 +117,17 @@ function enterSample(name: string, value: string) {
   fireEvent.keyDown(field, { key: "Enter" });
 }
 
+it("auditions the selected occurrence from the editor without changing its scope", () => {
+  store.applyPreviewSnapshot(fixture());
+  store.setSelectedPlacementId(3);
+  const preview = vi.spyOn(store, "previewAuthored").mockImplementation(() => undefined);
+  onTestFinished(() => preview.mockRestore());
+  render(() => <ClipEditor />);
+  fireEvent.click(screen.getByRole("button", { name: "Preview clip" }));
+  expect(preview).toHaveBeenCalledWith({ kind: "placement", id: 3 }, expect.any(Number), expect.any(String));
+  expect(store.selectedPlacementId()).toBe(3);
+});
+
 it("keeps the open roll's note projection when only instrument gain changes", () => {
   const initial = fixture();
   store.applyPreviewSnapshot(initial);
