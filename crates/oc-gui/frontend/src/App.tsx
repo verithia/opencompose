@@ -902,6 +902,8 @@ function BottomPanelSwitch(props: { mode: BottomMode }) {
   return (
     <Switch>
       <Match when={store.authored() && props.mode === "mixer"}><AuthoredMixerInserts /></Match>
+      <Match when={store.authored() && props.mode === "presets"}><PresetEditor /></Match>
+      <Match when={store.authored() && props.mode === "drumpads"}><DrumKitPanel /></Match>
       <Match when={store.authored() && props.mode !== "history"}>
         <div class="clip-empty">
           {i18n.t("arrangement.scoreOnly")}

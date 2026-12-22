@@ -493,3 +493,106 @@ fn mixer_edits_only_the_qualified_receiver_with_current_output_facts() {
     inner.audio.sample_rate += 1;
     assert!(apply(&inner, 0).is_err());
 }
+
+#[tokio::test]
+async fn clip_manage_bus_creates_mutes_deletes_and_refuses_in_use_bus() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = opened(SOURCE, &dir.path().join("BusManage.ocp"));
+
+    // Create a new bus.
+    let base = Base::capture(&state.lock_inner());
+    let req: ManageBusRequest = serde_json::from_value(json!({
+        "base": base,
+        "action": { "kind": "create", "name": "fx_return" }
+    }))
+    .unwrap();
+    clip_manage_bus_inner(&state, req)
+        .await
+        .expect("create bus");
+    let fx_bus_id = state
+        .lock_inner()
+        .authored
+        .as_ref()
+        .unwrap()
+        .project
+        .buses
+        .iter()
+        .find(|b| b.name == "fx_return")
+        .expect("fx_return exists")
+        .id;
+
+    // Duplicate bus name is refused.
+    let base = Base::capture(&state.lock_inner());
+    let dup: ManageBusRequest = serde_json::from_value(json!({
+        "base": base,
+        "action": { "kind": "create", "name": "fx_return" }
+    }))
+    .unwrap();
+    let err = clip_manage_bus_inner(&state, dup).await.unwrap_err();
+    assert_eq!(err.code, "clip.bus_exists");
+
+    // Mute and unmute the bus.
+    let base = Base::capture(&state.lock_inner());
+    let mute: ManageBusRequest = serde_json::from_value(json!({
+        "base": base,
+        "action": { "kind": "set_mute", "bus_id": fx_bus_id, "muted": true }
+    }))
+    .unwrap();
+    clip_manage_bus_inner(&state, mute).await.expect("mute bus");
+    assert!(
+        state
+            .lock_inner()
+            .authored
+            .as_ref()
+            .unwrap()
+            .project
+            .buses
+            .iter()
+            .find(|b| b.id == fx_bus_id)
+            .unwrap()
+            .muted
+    );
+
+    // Deleting a bus that other buses route to is refused cleanly with `clip.bus_in_use`.
+    let room_id = state
+        .lock_inner()
+        .authored
+        .as_ref()
+        .unwrap()
+        .project
+        .buses
+        .iter()
+        .find(|b| b.name == "room")
+        .unwrap()
+        .id;
+    let base = Base::capture(&state.lock_inner());
+    let del_in_use: ManageBusRequest = serde_json::from_value(json!({
+        "base": base,
+        "action": { "kind": "delete", "bus_id": room_id }
+    }))
+    .unwrap();
+    let err = clip_manage_bus_inner(&state, del_in_use).await.unwrap_err();
+    assert_eq!(err.code, "clip.bus_in_use");
+
+    // Deleting the unused bus succeeds.
+    let base = Base::capture(&state.lock_inner());
+    let del_unused: ManageBusRequest = serde_json::from_value(json!({
+        "base": base,
+        "action": { "kind": "delete", "bus_id": fx_bus_id }
+    }))
+    .unwrap();
+    clip_manage_bus_inner(&state, del_unused)
+        .await
+        .expect("delete unused bus");
+    assert!(
+        !state
+            .lock_inner()
+            .authored
+            .as_ref()
+            .unwrap()
+            .project
+            .buses
+            .iter()
+            .any(|b| b.id == fx_bus_id)
+    );
+}

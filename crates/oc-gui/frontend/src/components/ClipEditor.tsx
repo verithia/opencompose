@@ -2,6 +2,7 @@ import { ClipAutomationEditor } from "./ClipAutomationEditor";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show } from "solid-js";
 import { pluginFormatLabel } from "../devices/labels";
 import { i18n } from "../stores/i18n";
+import { panelStore } from "../stores/panels";
 import { isSecondaryClick } from "../stores/gesture";
 import { clipEditTarget, type ClipScope } from "../stores/projectApi";
 import { store } from "../stores/project";
@@ -209,6 +210,11 @@ export function ClipEditor() {
   function reveal(id: number) {
     window.dispatchEvent(new CustomEvent("oc:reveal-placement", { detail: { id } }));
   }
+  function editVoicePreset(preset?: Preset) {
+    if (!preset) return;
+    store.focusPresetInEditor(preset.name);
+    panelStore.openBottom(preset.source.Kit ? "drumpads" : "presets");
+  }
   function openInstrumentPicker(opener: HTMLElement, part?: Part) {
     // WebKit does not focus a button on pointer activation.
     opener.focus({ preventScroll: true });
@@ -236,6 +242,10 @@ export function ClipEditor() {
         ariaLabel: t("clipEditor.instrumentMenu", { name: part.name }),
         available: () => !!currentVoice(),
         items: opener => [
+          { label: t("clipEditor.editPreset"), disabled: preset == null, onSelect: () => {
+            const entry = currentVoice();
+            if (opener.isConnected && entry?.preset) editVoicePreset(entry.preset);
+          } },
           { label: t("clipEditor.changePreset"), disabled: preset?.id == null, onSelect: () => {
             const entry = currentVoice();
             if (opener.isConnected && entry?.preset?.id != null) openInstrumentPicker(opener, entry.part);
@@ -441,6 +451,7 @@ export function ClipEditor() {
               return <button type="button" aria-pressed={active()} tabIndex={active() ? 0 : -1}
                 aria-haspopup="menu" aria-keyshortcuts="Shift+F10 ContextMenu" {...instrumentMenu(voice)}
                 onClick={event => { if (!active() && !isSecondaryClick(event)) selectPart(voice().part); }}
+                onDblClick={() => editVoicePreset(voice().preset)}
                 {...useTooltip(() => {
                   const lookup = active() ? effectChain() : effectChainLookup(indexEffectPorts(voice().preset), portFacts.number());
                   const preset = voice().part.preset;
@@ -454,6 +465,14 @@ export function ClipEditor() {
               </button>;
             }}</For>
           </div>
+          <Show when={selected()?.preset}>{preset =>
+            <button type="button" class="ce-edit-preset" disabled={picker.blocked()}
+              title={t("clipEditor.editPreset") + " · " + preset().name}
+              aria-label={t("clipEditor.editPreset") + " · " + preset().name}
+              onClick={() => editVoicePreset(preset())}>
+              {t("clipEditor.editPreset")}
+            </button>
+          }</Show>
           <Show when={hosted() && placementContext()}>{placement =>
             <ClipHostedControls placement={placement().id} clip={placement().clipId} instrument={selected()!.part.id} />
           }</Show>

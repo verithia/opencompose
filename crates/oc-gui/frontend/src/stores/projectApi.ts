@@ -316,3 +316,45 @@ export const makePlacementUnique = (placement: number, name: string, expectedRev
 export const updateDsl = (edit: string | SourcePatch) => invoke<EditReply>("update_dsl", sourceArgs(edit));
 export const previewDrumPad = (presetName: string, note: number, velocity: number | undefined, startPaused: boolean) =>
   startNativeAudio(() => invoke<void>("preview_drum_pad", { presetName, note, velocity: velocity ?? null, startPaused }));
+
+export type AuthoredEffectInput = {
+  effect_type: string;
+  bypass?: boolean;
+  params?: [string, string][];
+};
+
+export type ClipPresetAction =
+  | { kind: "set_params"; params: [string, string | null][]; replace_synth?: boolean; effects?: AuthoredEffectInput[]; patch_label?: string | null }
+  | { kind: "set_program"; program: number }
+  | { kind: "set_file"; file: string | null }
+  | { kind: "randomize"; seed: number };
+
+export const editClipPreset = (base: ClipBase, preset_name: string, action: ClipPresetAction) =>
+  invoke<EditReply>("clip_edit_preset", { request: { base, preset_name, action } });
+
+export const clipMacroLearn = (base: ClipBase, presetName: string, macroIndex: number, control: string) =>
+  invoke<{ reply: EditReply; result: import("./trackApi").MacroLearnResult }>("clip_macro_learn", {
+    base,
+    presetName,
+    macroIndex,
+    control,
+  });
+
+export type ClipEffectAction =
+  | { kind: "append"; effect_type: string }
+  | { kind: "remove"; index: number }
+  | { kind: "move"; from: number; to: number }
+  | { kind: "set_bypass"; index: number; bypass: boolean }
+  | { kind: "set_params"; index: number; params: [string, string][] }
+  | { kind: "apply_device_preset"; index: number; preset_id: string; device: string };
+
+export const editClipEffect = (base: ClipBase, target: string, action: ClipEffectAction, output?: Port) =>
+  invoke<EditReply>("clip_edit_effect", { request: { base, target, output, action } });
+
+export type ClipBusAction =
+  | { kind: "create"; name: string }
+  | { kind: "delete"; bus_id: number }
+  | { kind: "set_mute"; bus_id: number; muted: boolean };
+
+export const manageClipBus = (base: ClipBase, action: ClipBusAction) =>
+  invoke<EditReply>("clip_manage_bus", { request: { base, action } });

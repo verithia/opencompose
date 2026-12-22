@@ -7,6 +7,7 @@ import { store } from "../stores/project";
 import { i18n } from "../stores/i18n";
 import { midiStore } from "../stores/midiLive";
 import type { PresetDef } from "../types/project";
+import { authoredPresetsToDefs } from "../utils/authoredAdapters";
 import {
   DEFAULT_PAD_NOTES,
   isDrumKitPreset,
@@ -36,18 +37,23 @@ export function DrumKitPanel() {
   const flashTimers = new Map<number, number>();
   let lastMidiMillis = 0;
 
+  const allPresets = createMemo(() =>
+    store.authored() ? authoredPresetsToDefs(store.authored()) : store.project.presets,
+  );
+
   const preset = createMemo<PresetDef | null>(() => {
+    const list = allPresets();
     const track = store.selectedTrack();
     if (track?.preset) {
-      const candidate = store.project.presets.find((entry) => entry.name === track.preset);
+      const candidate = list.find((entry) => entry.name === track.preset);
       if (candidate && isDrumKitPreset(candidate)) return candidate;
     }
     const selected = store.selectedPresetName();
     if (selected) {
-      const candidate = store.project.presets.find((entry) => entry.name === selected);
+      const candidate = list.find((entry) => entry.name === selected);
       if (candidate && isDrumKitPreset(candidate)) return candidate;
     }
-    return store.project.presets.find((entry) => isDrumKitPreset(entry)) ?? null;
+    return list.find((entry) => isDrumKitPreset(entry)) ?? null;
   });
 
   const kit = createMemo(() => {

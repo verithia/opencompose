@@ -667,6 +667,140 @@ pub(crate) fn apply_preset_params(
     Ok(())
 }
 
+/// Resolve a preset for live audition, checking authored definitions first so
+/// newly-created or unplaced presets in clip mode can still be auditioned.
+fn resolve_audition_preset(
+    inner: &crate::state::AppStateInner,
+    preset_name: &str,
+) -> Result<ast::PresetDef, String> {
+    if let Ok(preset) = oc_dsl::preset::resolve_preset(&inner.project.presets, preset_name) {
+        return Ok(preset);
+    }
+    let Some(doc) = inner.authored.as_ref() else {
+        return Err(format!("Preset '{preset_name}' not found"));
+    };
+    let def = doc
+        .project
+        .presets
+        .iter()
+        .find(|p| p.name == preset_name)
+        .ok_or_else(|| format!("Preset '{preset_name}' not found"))?;
+    let mut params: Vec<(String, ast::ParamValue)> = def
+        .params
+        .iter()
+        .filter_map(|(k, v)| {
+            super::clip_effects::authored_to_param_value(v).map(|pv| (k.canonical_text(), pv))
+        })
+        .collect();
+    let (source, plugin, program, file) = match &def.source {
+        oc_dsl::authored::PresetSource::Device {
+            kind,
+            plugin,
+            program,
+            file,
+            ..
+        } => {
+            let kind_str = match kind {
+                oc_dsl::authored::DeviceKind::Builtin => "builtin",
+                oc_dsl::authored::DeviceKind::Soundfont => "soundfont",
+                oc_dsl::authored::DeviceKind::Sample => "sample",
+                oc_dsl::authored::DeviceKind::Clap => "clap",
+                oc_dsl::authored::DeviceKind::Vst3 => "vst3",
+                oc_dsl::authored::DeviceKind::Vst2 => "vst2",
+                oc_dsl::authored::DeviceKind::Au => "au",
+                oc_dsl::authored::DeviceKind::Lv2 => "lv2",
+            };
+            (
+                Some(kind_str.to_owned()),
+                plugin.clone(),
+                *program,
+                file.clone(),
+            )
+        }
+        oc_dsl::authored::PresetSource::Kit {
+            max_voices,
+            pads,
+            layers,
+        } => {
+            if let Some(voices) = max_voices {
+                params.push((
+                    "kit.max_voices".into(),
+                    ast::ParamValue::Number(f64::from(*voices)),
+                ));
+            }
+            for pad in pads {
+                if let Some(midi) = pad.note.checked_to_midi() {
+                    params.push((
+                        format!("pad.{}.note", pad.name),
+                        ast::ParamValue::Number(f64::from(midi)),
+                    ));
+                }
+                if let Some(oc_dsl::authored::Level::Db(db)) = pad.gain {
+                    params.push((format!("pad.{}.gain", pad.name), ast::ParamValue::Db(db)));
+                }
+                if let Some(decay) = pad.decay {
+                    params.push((
+                        format!("pad.{}.decay", pad.name),
+                        ast::ParamValue::Time(decay.to_f64()),
+                    ));
+                }
+                if let Some(one_shot) = pad.one_shot {
+                    params.push((
+                        format!("pad.{}.one_shot", pad.name),
+                        ast::ParamValue::Bool(one_shot),
+                    ));
+                }
+                if let Some(choke) = pad.choke {
+                    params.push((
+                        format!("pad.{}.choke", pad.name),
+                        ast::ParamValue::Number(f64::from(choke)),
+                    ));
+                }
+            }
+            let mut pad_counts: std::collections::HashMap<&str, usize> =
+                std::collections::HashMap::new();
+            for layer in layers {
+                let idx = pad_counts.entry(&layer.pad).or_insert(0);
+                let n = *idx;
+                *idx += 1;
+                params.push((
+                    format!("layer.{}.{n}.sample", layer.pad),
+                    ast::ParamValue::String(layer.sample.clone()),
+                ));
+                params.push((
+                    format!("layer.{}.{n}.low", layer.pad),
+                    ast::ParamValue::Number(f64::from(layer.low)),
+                ));
+                params.push((
+                    format!("layer.{}.{n}.high", layer.pad),
+                    ast::ParamValue::Number(f64::from(layer.high)),
+                ));
+            }
+            (
+                Some("builtin".to_owned()),
+                Some(oc_synth::drumkit::PLUGIN_ID.to_owned()),
+                None,
+                None,
+            )
+        }
+    };
+    Ok(ast::PresetDef {
+        name: def.name.clone(),
+        source,
+        plugin,
+        program,
+        bend_range: def.bend_range,
+        patch: None,
+        file,
+        root_note: None,
+        params,
+        effects: Vec::new(),
+        extends: None,
+        create_from: def.create_from.clone(),
+        state: def.state.clone(),
+    })
+}
+
 /// Prepare the selected patch without claiming the audio device.
 #[tauri::command]
 pub async fn warm_open_synth_keyboard(
@@ -675,7 +809,7 @@ pub async fn warm_open_synth_keyboard(
 ) -> Result<(), String> {
     let preset = {
         let inner = state.lock_inner();
-        oc_dsl::preset::resolve_preset(&inner.project.presets, &preset_name)?
+        resolve_audition_preset(&inner, &preset_name)?
     };
     crate::live_synth::warm_keyboard_trim(preset).await;
     Ok(())
@@ -693,7 +827,7 @@ pub fn open_synth_note_on(
     inner
         .audio
         .refuse_during_take("starting a synth audition")?;
-    let preset = oc_dsl::preset::resolve_preset(&inner.project.presets, &preset_name)?;
+    let preset = resolve_audition_preset(&inner, &preset_name)?;
     if preset.plugin.as_deref() != Some(oc_synth::synth::PLUGIN_ID) {
         // A hosted VST3 preset is audible through the instance its editor owns.
         if preset.source.as_deref() == Some("vst3") {
@@ -782,16 +916,11 @@ fn preview_drum_pad_inner(
     let started_ns = crate::first_block::now_ns();
     let (generation, params, root, io, spec) = {
         let mut inner = state.lock_inner();
-        let preset = inner
-            .project
-            .presets
-            .iter()
-            .find(|preset| preset.name == preset_name)
-            .ok_or_else(|| format!("Preset '{preset_name}' not found"))?;
+        let preset = resolve_audition_preset(&inner, &preset_name)?;
         if preset.plugin.as_deref() != Some(oc_synth::drumkit::PLUGIN_ID) {
             return Err(format!("Preset '{preset_name}' is not a drum kit"));
         }
-        let params = preset.params.clone();
+        let params = preset.params;
         let root = inner
             .file_path
             .as_deref()

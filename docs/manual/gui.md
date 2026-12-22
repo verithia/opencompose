@@ -546,9 +546,17 @@ adjusts the selected node's own level; for a sample it sets the output volume,
 not the clip's own gain. Every fader is the same dial as the clip editor's level
 controls, and each move is one undoable edit of the definition, so every
 placement of a shared clip hears it. A sidechain into a clip that has no
-placement has no node; the inspector lists it with an explanation instead. The
-effects section lists the selected node's inserts, and supported plug-in
-inserts expose their automation controls there.
+placement has no node; the inspector lists it with an explanation instead. Use
+**+ Bus** next to the channel selector to create a project bus, or mute and
+delete an unused bus from its channel inspector. On **Master** and buses, the
+effects section embeds the full device rack so you can add, reorder, bypass,
+edit, and load presets for any built-in DSP device or plugin effect, and open
+automation controls for supported inserts.
+
+Presets and drum kits in a clip project are editable in the bottom **Presets**
+and **Drum Pads** tabs, from the **Presets** category in the left Resources
+panel, or directly from an instrument row in the Clip Editor (**Edit preset**
+or double-click).
 
 To automate a plug-in on a secondary output, select that output in the
 mixer or the clip editor, then choose the control on its insert. The lane

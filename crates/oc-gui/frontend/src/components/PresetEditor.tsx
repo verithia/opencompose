@@ -26,6 +26,7 @@ import { addPresetTrack, PRESET_DOCUMENT_TYPE, presetInstrument } from "./preset
 import { PresetPicker, type SoundSource } from "./PresetPicker";
 import { useTooltip } from "./Tooltip";
 import { resolvePresetForDisplay } from "../utils/presetInheritance";
+import { authoredPresetsToDefs, authoredPresetUsage } from "../utils/authoredAdapters";
 import { automationClipRange } from "../utils/automationClipRange";
 
 /** Human name of the instrument a preset belongs to, e.g. a VST3 name or `OpenSynth`. */
@@ -119,6 +120,17 @@ export function PresetEditor() {
   const [renamePreset, setRenamePreset] = createSignal<string | null>(null);
   const [selectedPreset, setSelectedPresetLocal] = createSignal<string | null>(null);
 
+  // Sync explicit editor-focus requests (Edit Preset from ClipEditor or ResourcesPanel)
+  // without instantiating a plugin from audition-only selectedPresetName changes.
+  createEffect(() => {
+    const req = store.presetFocusRequest();
+    if (req) {
+      store.consumePresetFocus();
+      setPicking(false);
+      setSelectedPresetLocal(req.name);
+    }
+  });
+
   // Keep store in sync so Space bar can preview the selected preset
   const setSelectedPreset = (name: string | null) => {
     setSelectedPresetLocal(name);
@@ -126,7 +138,9 @@ export function PresetEditor() {
     panelStore.setActiveRegion("bottom");
   };
 
-  const presets = () => store.project.presets;
+  const presets = createMemo(() =>
+    store.authored() ? authoredPresetsToDefs(store.authored()) : store.project.presets,
+  );
   const auditioning = () => {
     const state = store.audition();
     return state?.status === "loading" ? state.preset : null;
@@ -139,6 +153,7 @@ export function PresetEditor() {
   });
 
   const presetUsage = createMemo(() => {
+    if (store.authored()) return authoredPresetUsage(store.authored());
     const usage: Record<string, string[]> = {};
     for (const p of presets()) usage[p.name] = [];
     for (const t of store.project.tracks) {
