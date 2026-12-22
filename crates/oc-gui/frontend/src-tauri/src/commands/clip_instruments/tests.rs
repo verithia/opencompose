@@ -587,3 +587,375 @@ fn replace_preset_keeps_an_unchanged_playback_gap() {
     assert_eq!(inner.undo.applied_level(), 1);
     assert_eq!(performance(&doc.project, 0).instruments[1].preset, "new");
 }
+
+#[test]
+fn inspect_preset_replacement_classifies_all_presets_kits_bindings_and_used_pads() {
+    let source = r#"@kit big
+  pad kick | note: C2
+  pad snare | note: D2
+  pad hat | note: F#2
+  pad extra | note: G2
+@kit subset
+  pad kick | note: C2
+  pad snare | note: D2
+@kit different
+  pad bd | note: C2
+  pad snare | note: E2
+@preset lead | source: builtin, plugin: "builtin.open_synth"
+@preset aux | source: clap, plugin: "keys"
+  effects:
+    out(2):
+      - gain: factor=0.5
+@clip groove
+  - drums | preset: big
+    kick q
+    snare q
+@track row
+  clip: groove [0 - 1]
+"#;
+    let (_dir, state) = opened(source);
+    let reply = {
+        let inner = state.lock_inner();
+        let project = &inner.authored.as_ref().unwrap().project;
+        let part = &performance(project, 0).instruments[0];
+        let req: plan::InspectRequest = serde_json::from_value(json!({
+            "base": Base::capture(&inner),
+            "placement_id": project.tracks[0].placements[0].id,
+            "clip_id": project.clips[0].id,
+            "instrument_id": part.id,
+            "scope": "linked",
+        }))
+        .unwrap();
+        plan::inspect(
+            project,
+            inner.authored.as_ref().unwrap().session.as_ref(),
+            &req,
+        )
+        .unwrap()
+    };
+    assert_eq!(reply.presets.len(), 5);
+    let by_name = |name: &str| reply.presets.iter().find(|p| p.name == name).unwrap();
+    assert_eq!(
+        by_name("big").impact.status,
+        plan::ReplacementStatus::Current
+    );
+    assert_eq!(by_name("big").use_count, 1);
+    // `subset` has fewer pads than `big`, yet covers every pad actually used (`kick`, `snare`) -> Compatible!
+    assert_eq!(
+        by_name("subset").impact.status,
+        plan::ReplacementStatus::Compatible
+    );
+    assert_eq!(by_name("subset").use_count, 0);
+    // `different` is missing `kick` and changed `snare` note -> NeedsMapping with 2 affected notes.
+    let diff = by_name("different");
+    assert_eq!(diff.impact.status, plan::ReplacementStatus::NeedsMapping);
+    assert_eq!(diff.impact.affected_notes, 2);
+    assert_eq!(diff.impact.mismatched_pads.len(), 2);
+    assert_eq!(diff.impact.target_pads, vec!["bd", "snare"]);
+    // Melodic device and aux-output preset are Incompatible for a populated kit clip.
+    assert_eq!(
+        by_name("lead").impact.status,
+        plan::ReplacementStatus::Incompatible
+    );
+    assert!(by_name("lead").impact.family_change);
+    assert_eq!(
+        by_name("aux").impact.status,
+        plan::ReplacementStatus::Incompatible
+    );
+    assert!(by_name("aux").impact.has_aux_effects);
+}
+
+#[test]
+fn replace_preset_creates_new_synth_and_maps_kit_pads_atomically_in_one_undo() {
+    // 1. Replace a melodic preset by creating a fresh OpenSynth atomically (no second instrument added).
+    let (_dir, state) = opened(CHANGE);
+    let create_swap = {
+        let inner = state.lock_inner();
+        let project = &inner.authored.as_ref().unwrap().project;
+        let part = &performance(project, 0).instruments[1];
+        json!({
+            "base": Base::capture(&inner),
+            "placement_id": project.tracks[0].placements[0].id,
+            "clip_id": project.clips[0].id,
+            "instrument_id": part.id,
+            "from_preset_id": project.presets[0].id,
+            "source": {"kind": "synth"},
+            "scope": "linked",
+        })
+    };
+    let updated = change(&state, create_swap).unwrap();
+    assert_eq!(performance(&updated, 0).instruments.len(), 2);
+    assert_eq!(updated.presets.len(), 3);
+    assert_eq!(performance(&updated, 0).instruments[1].preset, "OpenSynth");
+    {
+        let mut inner = state.lock_inner();
+        assert_eq!(inner.undo.applied_level(), 1);
+        inner.undo_step().unwrap();
+        assert_eq!(inner.authored.as_ref().unwrap().project.presets.len(), 2);
+        assert_eq!(inner.dsl_source, CHANGE);
+    }
+
+    // 2. Replace a kit with a different-pad kit via explicit pad_map; incomplete map refuses cleanly.
+    let kit_song = r#"@kit old
+  pad kick | note: C2
+  pad snare | note: D2
+@kit alt
+  pad bd | note: C2
+  pad sd | note: E2
+@clip groove
+  - drums | preset: old
+    kick q v=95
+    snare q v=80
+@track row
+  clip: groove [0 - 1]
+"#;
+    let (_dir2, kit_state) = opened(kit_song);
+    let make_kit_swap = |pad_map: Value| {
+        let inner = kit_state.lock_inner();
+        let project = &inner.authored.as_ref().unwrap().project;
+        let part = &performance(project, 0).instruments[0];
+        json!({
+            "base": Base::capture(&inner),
+            "placement_id": project.tracks[0].placements[0].id,
+            "clip_id": project.clips[0].id,
+            "instrument_id": part.id,
+            "from_preset_id": project.presets[0].id,
+            "source": {"kind": "reuse", "preset_id": project.presets[1].id},
+            "pad_map": pad_map,
+            "scope": "linked",
+        })
+    };
+    // Missing `snare` mapping -> refused with zero mutation.
+    let err = change(&kit_state, make_kit_swap(json!({"kick": "bd"}))).unwrap_err();
+    assert_eq!(err.code, "clip.preset_incompatible");
+    assert_eq!(kit_state.lock_inner().undo.applied_level(), 0);
+    assert_eq!(kit_state.lock_inner().dsl_source, kit_song);
+
+    // Complete pad_map -> remaps both hits, preserves velocities, single undo restores original.
+    let mapped = change(
+        &kit_state,
+        make_kit_swap(json!({"kick": "bd", "snare": "sd"})),
+    )
+    .unwrap();
+    let part = &performance(&mapped, 0).instruments[0];
+    assert_eq!(part.preset, "alt");
+    assert!(matches!(
+        &part.events[0].kind,
+        oc_dsl::authored::EventKind::Hits { pads, performance }
+            if pads == &["bd"] && performance.velocity == Some(95)
+    ));
+    assert!(matches!(
+        &part.events[1].kind,
+        oc_dsl::authored::EventKind::Hits { pads, performance }
+            if pads == &["sd"] && performance.velocity == Some(80)
+    ));
+    {
+        let mut inner = kit_state.lock_inner();
+        assert_eq!(inner.undo.applied_level(), 1);
+        inner.undo_step().unwrap();
+        assert_eq!(inner.dsl_source, kit_song);
+    }
+}
+
+#[test]
+fn external_project_preset_inspect_and_copy_copies_assets_and_reopens_offline() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let media_dir = source_dir.path().join("samples");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    std::fs::write(media_dir.join("kick.wav"), b"RIFFfakewavdata").unwrap();
+    std::fs::write(media_dir.join("tone.wav"), b"RIFFfaketonedata").unwrap();
+    std::fs::write(
+        source_dir.path().join("piano.sfz"),
+        "<region> sample=samples/tone.wav key=60\n",
+    )
+    .unwrap();
+    let ext_ocp = source_dir.path().join("SourceSong.ocp");
+    std::fs::write(
+        &ext_ocp,
+        r#"@project "SourceSong"
+@preset synth_ext | source: builtin, plugin: "builtin.open_synth"
+  params: {osc1_level: 0.75}
+@preset sfz_ext | source: sample, file: "piano.sfz"
+@preset broken_ext | source: sample, file: "missing.wav"
+@kit kit_ext
+  pad kick | note: C2
+  layer kick | low: 1, high: 127, sample: "samples/kick.wav"
+"#,
+    )
+    .unwrap();
+
+    let catalog = external::inspect_external_project(&ext_ocp).unwrap();
+    assert_eq!(catalog.project_name, "SourceSong");
+    assert_eq!(catalog.presets.len(), 4);
+    let broken = catalog
+        .presets
+        .iter()
+        .find(|p| p.name == "broken_ext")
+        .unwrap();
+    assert_eq!(broken.missing_assets, vec!["missing.wav"]);
+    let sfz = catalog
+        .presets
+        .iter()
+        .find(|p| p.name == "sfz_ext")
+        .unwrap();
+    assert!(sfz.missing_assets.is_empty());
+    assert_eq!(sfz.assets.len(), 2);
+
+    let (dest_dir, state) = opened(SONG);
+    // Refusing a broken preset copies zero files and records zero undo.
+    let bad = submit(
+        &state,
+        request(
+            &state,
+            "linked",
+            json!({"kind": "external_project", "path": ext_ocp.to_string_lossy(), "preset_name": "broken_ext"}),
+        ),
+    )
+    .unwrap_err();
+    assert_eq!(bad.code, "clip.external_asset_missing");
+    assert_eq!(state.lock_inner().undo.applied_level(), 0);
+
+    // Copy SFZ preset into destination project via clip_add_instrument.
+    let snap = submit(
+        &state,
+        request(
+            &state,
+            "linked",
+            json!({"kind": "external_project", "path": ext_ocp.to_string_lossy(), "preset_name": "sfz_ext"}),
+        ),
+    )
+    .unwrap();
+    let project = snap.authored.unwrap().project;
+    let imported = project
+        .presets
+        .iter()
+        .find(|p| p.name == "sfz_ext")
+        .unwrap();
+    let PresetSource::Device {
+        file: Some(sfz_rel),
+        ..
+    } = &imported.source
+    else {
+        panic!("expected copied SFZ preset");
+    };
+    assert!(sfz_rel.starts_with("media/imported/"));
+    assert!(dest_dir.path().join(sfz_rel).is_file());
+    let copied_sfz_parent = dest_dir
+        .path()
+        .join(sfz_rel)
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    assert!(copied_sfz_parent.join("samples/tone.wav").is_file());
+
+    // Source directory path never appears in destination .ocp; deleting source leaves destination intact.
+    let dsl = state.lock_inner().dsl_source.clone();
+    assert!(!dsl.contains(&source_dir.path().to_string_lossy().to_string()));
+    drop(source_dir);
+    let reopened = oc_dsl::authored::parse(&dsl).unwrap();
+    assert!(reopened.presets.iter().any(|p| p.name == "sfz_ext"));
+}
+
+#[test]
+fn manage_preset_renames_duplicates_and_safely_deletes_unused_presets() {
+    let source = r#"// Top comment
+@preset used | source: builtin, plugin: "builtin.open_synth"
+@preset spare | source: builtin, plugin: "builtin.open_synth"
+  effects:
+    - gain: factor=0.5
+@clip motif
+  - lead | preset: used
+    C4 q
+@track row
+  clip: motif [0 - 1]
+"#;
+    let (_dir, state) = opened(source);
+    let run = |action: Value| {
+        let req: manage::ManageRequest = {
+            let inner = state.lock_inner();
+            serde_json::from_value(json!({
+                "base": Base::capture(&inner),
+                "action": action,
+            }))
+            .unwrap()
+        };
+        tauri::async_runtime::block_on(manage::apply(&state, req))
+    };
+
+    let (used_id, spare_id) = {
+        let inner = state.lock_inner();
+        let p = &inner.authored.as_ref().unwrap().project;
+        (p.presets[0].id, p.presets[1].id)
+    };
+
+    // 1. Delete in-use preset -> refused cleanly.
+    let err = run(json!({"kind": "delete", "preset_id": used_id})).unwrap_err();
+    assert_eq!(err.code, "clip.preset_in_use");
+    assert_eq!(state.lock_inner().undo.applied_level(), 0);
+
+    // 2. Duplicate `spare` -> creates `spare 2` in one undo step.
+    run(json!({"kind": "duplicate", "preset_id": spare_id})).unwrap();
+    assert_eq!(
+        state
+            .lock_inner()
+            .authored
+            .as_ref()
+            .unwrap()
+            .project
+            .presets
+            .len(),
+        3
+    );
+    assert_eq!(state.lock_inner().undo.applied_level(), 1);
+
+    // 3. Rename `used` -> `warm_lead` updates both preset and clip instrument reference.
+    let used_id_now = state
+        .lock_inner()
+        .authored
+        .as_ref()
+        .unwrap()
+        .project
+        .presets[0]
+        .id;
+    run(json!({"kind": "rename", "preset_id": used_id_now, "name": "warm_lead"})).unwrap();
+    {
+        let inner = state.lock_inner();
+        let p = &inner.authored.as_ref().unwrap().project;
+        assert_eq!(p.presets[0].name, "warm_lead");
+        assert_eq!(performance(p, 0).instruments[0].preset, "warm_lead");
+    }
+
+    // 4. Delete unused `spare 2` succeeds cleanly and undoes back.
+    let dup_id = state
+        .lock_inner()
+        .authored
+        .as_ref()
+        .unwrap()
+        .project
+        .presets[2]
+        .id;
+    run(json!({"kind": "delete", "preset_id": dup_id})).unwrap();
+    assert_eq!(
+        state
+            .lock_inner()
+            .authored
+            .as_ref()
+            .unwrap()
+            .project
+            .presets
+            .len(),
+        2
+    );
+    state.lock_inner().undo_step().unwrap();
+    assert_eq!(
+        state
+            .lock_inner()
+            .authored
+            .as_ref()
+            .unwrap()
+            .project
+            .presets
+            .len(),
+        3
+    );
+}

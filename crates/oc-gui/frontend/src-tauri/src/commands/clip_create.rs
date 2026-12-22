@@ -344,7 +344,9 @@ pub(super) fn stage(
                 index: clips,
                 id: clip_id,
             };
-            clip_instruments::add(&mut project, definition, &mut ids, instrument, font)?;
+            let mut staged =
+                clip_instruments::add(&mut project, definition, &mut ids, instrument, font, None)?;
+            staged.clear_keep();
         }
         (clip_id, length, name)
     };

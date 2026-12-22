@@ -223,14 +223,20 @@ You can enable it for several tracks. The selection applies to arrangement
 playback for the current session and keeps sidechain inputs available.
 
 To change a sound, select the instrument and choose **Change preset** in
-the instrument header. Pick a compatible preset from this project. For a
-shared clip, choose **This occurrence** first to change only the selected
-block. The notes and routes stay in place. The replacement supplies its own
-sound and effects. Undo reverses the change in one step.
+the instrument header. The unified picker lets you choose a preset from
+**This project**, create a new sound under **Create from…**, or copy a
+self-contained preset from **Another project…**. Every preset in the current
+project is listed with its compatibility status (**Current**, **Compatible**,
+**Needs mapping**, **Bound**, or **Unavailable**). For a shared clip, choose
+**This occurrence** first to change only the selected block. Notes, velocities,
+timing and routes stay in place while the replacement supplies its own sound
+and effects. Undo reverses the change—including any newly created preset or
+kit pad remapping—in one step.
 
-Finish any pending note or route edit first. The picker supports main
-outputs and kits with matching pad names and notes. If automation, a
-control link or an incoming sidechain depends on the old sound, check its
+Finish any pending note or route edit first. Replacing a kit with a kit that
+uses different pad names or notes opens an inline **Map kit pads** step so no
+hits are silently dropped. If automation, a control link or an incoming
+sidechain depends on the old sound, check its target in the source first.
 target in the source before changing the preset.
 
 Right-click a block or press **Shift+F10** on a focused block or track header.
@@ -880,9 +886,18 @@ move through matches and press **Enter** to add the selected sound. **Page Up**
 and **Page Down** jump between sections. **Escape** returns to the opener.
 After closing the picker with Escape, press **Tab** again to leave the block.
 
-- **Create from…** adds an Instrument Preset and its first instrument together.
+- **Create from…** adds an Instrument Preset and assigns it atomically.
   Choose OpenSynth, a seven-pad synthesized drum kit, a program in the current
   SoundFont or an installed instrument plugin's initial sound. The plugin list
+  comes from the published scan; built-in and project presets remain available
+  offline.
+- **This project / Reuse…** lists every preset and kit in the project,
+  including unused definitions. Right-click a project preset to rename,
+  duplicate, or safely delete it when unused.
+- **Another project…** browses workspace projects or any `.ocp` file and copies
+  the chosen preset together with its required media, SFZ, and state files into
+  this project so it reopens cleanly offline without linking back to the source
+  project.
   uses the published inventory. If some folders could not be read, the picker
   shows the available plugins and keeps built-in sources selectable. If the list
   changes while you choose, it refreshes without clearing your search.

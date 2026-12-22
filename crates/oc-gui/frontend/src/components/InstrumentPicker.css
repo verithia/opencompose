@@ -96,7 +96,32 @@
 .ce-dialog footer span, .ce-dialog p { overflow-wrap: anywhere; }
 .ce-dialog p { margin: 0; padding: 4px 12px; }
 .ce-dialog [role=alert] { color: var(--stop-red); }
-.ce-dialog button:disabled { cursor: default; opacity: .65; }
+.ce-dialog button:disabled,
+.ce-dialog .ce-results button[aria-disabled="true"] { cursor: default; opacity: .65; }
+.ce-external-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 14px;
+  background: var(--bg-secondary);
+  border-bottom: 1px solid var(--border);
+  font-size: var(--font-size-xs);
+}
+.ce-external-bar select { flex: 1; min-width: 0; }
+.ce-pad-map { display: flex; flex-direction: column; min-width: 0; }
+.ce-pad-map-rows {
+  display: grid;
+  gap: 6px;
+  padding: 8px 14px;
+  max-height: 45vh;
+  overflow: auto;
+}
+.ce-pad-map-rows label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
 @media (max-height: 430px) {
   .ce-dialog { max-height: 96%; }
   .ce-dialog footer span:last-child { display: none; }
