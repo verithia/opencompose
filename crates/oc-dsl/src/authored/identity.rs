@@ -11,7 +11,9 @@ use visit::{for_each_clip_id, for_each_clip_ref, for_each_id, for_each_ref};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum IdentityError {
-    #[error("Cannot preserve identity of ambiguous {owner} at index {index}")]
+    #[error(
+        "Cannot preserve identity of ambiguous {owner} at index {index}; label duplicate effects or edit the specific target path"
+    )]
     Ambiguous { owner: &'static str, index: usize },
     #[error("This source edit would retarget an unchanged {owner} reference")]
     ReferenceRebound { owner: &'static str },
@@ -324,8 +326,8 @@ impl IdMap {
             PlacedContent::Inline(clip) => Some(clip.name.clone()),
             PlacedContent::Shared(_) => None,
         });
-        matched.content("placement", |p| key(&placement_key(p)))?;
-        matched.local_pair("placement")?;
+        matched.content_best_effort(|p| key(&placement_key(p)));
+        matched.local_pair_if_unique();
         for (old, new) in matched.pairs() {
             self.placement(old, new)?;
         }
@@ -357,12 +359,12 @@ impl IdMap {
                     self.keep(old.id.0, new.id.0);
                     let mut matched = Matches::new(&old.events, &new.events);
                     matched.handles(|event| event.position.as_ref().and_then(key));
-                    matched.content("event", |event| {
+                    matched.content_best_effort(|event| {
                         let mut event = event.clone();
                         event.id = EventId(0);
                         key(&event)
-                    })?;
-                    matched.local_pair("event")?;
+                    });
+                    matched.local_pair_if_unique();
                     for (old, new) in matched.pairs() {
                         self.keep(old.id.0, new.id.0);
                     }
@@ -383,12 +385,12 @@ impl IdMap {
             (ClipContent::Automation(old), ClipContent::Automation(new)) => {
                 let mut matched = Matches::new(&old.points, &new.points);
                 matched.handles(|point| point.position.as_ref().and_then(key));
-                matched.content("automation point", |point| {
+                matched.content_best_effort(|point| {
                     let mut point = point.clone();
                     point.id = PointId(0);
                     key(&point)
-                })?;
-                matched.local_pair("automation point")?;
+                });
+                matched.local_pair_if_unique();
                 for (old, new) in matched.pairs() {
                     self.keep(old.id.0, new.id.0);
                 }
@@ -536,6 +538,31 @@ impl<'a, T> Matches<'a, T> {
             }
         }
         Ok(())
+    }
+
+    /// Pair equal-content items in source order without failing when items are
+    /// added or removed; unpaired new items allocate fresh monotonic IDs.
+    fn content_best_effort(&mut self, key: impl Fn(&T) -> Option<String>) {
+        let old = keyed(self.old, &self.old_used, &key);
+        for (key, new) in keyed(self.new, &self.new_used, &key) {
+            let Some(old) = old.get(&key) else { continue };
+            for (&old, new) in old.iter().zip(new) {
+                self.pair(old, new);
+            }
+        }
+    }
+
+    /// Pair the sole remaining unmatched old/new item if unambiguous; leave
+    /// multiple unmatched items unpaired so they receive fresh IDs.
+    fn local_pair_if_unique(&mut self) {
+        let mut old = self.old_used.iter().enumerate().filter(|(_, used)| !**used);
+        let mut new = self.new_used.iter().enumerate().filter(|(_, used)| !**used);
+        if let (Some((first, _)), Some((second, _))) = (old.next(), new.next())
+            && old.next().is_none()
+            && new.next().is_none()
+        {
+            self.pair(first, second);
+        }
     }
 
     fn local_pair(&mut self, owner: &'static str) -> Result<(), IdentityError> {

@@ -6,7 +6,7 @@
  */
 import type { ToolCall, TurnStop, WireMessage } from "./wire";
 import type { MediaAttachment } from "./media";
-import { isAuditionKind, messageKind, projectBoundNotice, sessionState as sessionStateOf, toolSurfaceNotice, type HostNotice, type MessageMeta, type ProjectBoundNotice, type SessionState } from "./messageProtocol";
+import { externalActivityNotice, isAuditionKind, messageKind, projectBoundNotice, sessionState as sessionStateOf, toolSurfaceNotice, type ExternalCallEntry, type ExternalSource, type HostNotice, type MessageMeta, type ProjectBoundNotice, type SessionState } from "./messageProtocol";
 import { parseChangeSet, type ChangeSet } from "../types/change";
 
 export interface DiffResult {
@@ -96,6 +96,60 @@ export interface ChatMessage {
   state?: SessionState;
   /** A compaction summary the store kept in place of older turns. */
   checkpoint?: boolean;
+  /** An external server-mode tool call, rendered unfolded outside step groups. */
+  external?: {
+    source: ExternalSource;
+    operation: string;
+    running?: boolean;
+  };
+}
+
+/** Live or persisted payload for external server-mode tool calls. */
+export interface ExternalActivityPayload {
+  source: ExternalSource;
+  operation: string;
+  status?: "running" | "done" | "failed" | "cancelled";
+  revision?: number;
+  calls: ExternalCallEntry[];
+}
+
+/** Convert an external server-mode activity payload into unfolded tool rows. */
+export function externalActivityRows(
+  activity: ExternalActivityPayload,
+  extra?: { wireIndex?: number; dslSha?: string; timestamp?: number },
+): ChatMessage[] {
+  const running = activity.status === "running";
+  return activity.calls.map((call, index) => {
+    const failed = !call.ok || activity.status === "failed" || activity.status === "cancelled";
+    const content = call.result_preview
+      ?? (failed
+        ? JSON.stringify({
+          ok: false,
+          code: call.error_code ?? (activity.status === "cancelled" ? "cancelled" : "tool_failed"),
+          ...(call.error_message ? { error: call.error_message } : {}),
+        })
+        : running ? "" : JSON.stringify({ ok: true, ...(call.changed ? { changed: true } : {}) }));
+    return {
+      role: "tool",
+      content,
+      error: failed,
+      tool: {
+        name: call.tool,
+        call_id: activity.calls.length > 1 ? `${activity.operation}#${index}` : activity.operation,
+        ...(call.args_preview ? { args: call.args_preview } : {}),
+        result: content,
+      },
+      external: {
+        source: activity.source,
+        operation: activity.operation,
+        ...(running ? { running: true } : {}),
+      },
+      ...(call.result_sha ? { resultSha: call.result_sha } : {}),
+      ...(extra?.wireIndex !== undefined ? { wireIndex: extra.wireIndex } : {}),
+      ...(extra?.dslSha ? { dslSha: extra.dslSha } : {}),
+      ...(extra?.timestamp !== undefined ? { timestamp: extra.timestamp } : {}),
+    };
+  });
 }
 
 /** The two internal rows the transcript renders besides the conversation. */
@@ -286,6 +340,11 @@ export function restoredTranscript(messages: WireMessage[] | null | undefined, s
     const kind = messageKind(message);
     if (kind === "round_budget") continue;
     if (kind === "host_notice" || message.message_meta?.kind === "host_notice") {
+      const external = externalActivityNotice(message.message_meta);
+      if (external) {
+        rows.push(...externalActivityRows(external, { wireIndex, ...snapshot }));
+        continue;
+      }
       const binding = projectBoundNotice(message.message_meta);
       const surface = toolSurfaceNotice(message.message_meta);
       if (binding || surface) {
@@ -295,6 +354,19 @@ export function restoredTranscript(messages: WireMessage[] | null | undefined, s
           ...(binding ? { binding } : {}),
           ...(surface ? { surface } : {}),
           ...(message.message_meta ? { messageMeta: message.message_meta } : {}),
+          wireIndex,
+          ...snapshot,
+        });
+        continue;
+      }
+      // Legacy untyped terminal activity rows saved before structured notices.
+      const legacyOp = (message as { terminal_operation?: unknown }).terminal_operation;
+      if (typeof legacyOp === "string" && legacyOp.length > 0) {
+        rows.push({
+          role: "tool",
+          content,
+          tool: { name: "ocp_session", call_id: legacyOp, result: content },
+          external: { source: "terminal", operation: legacyOp },
           wireIndex,
           ...snapshot,
         });
@@ -471,7 +543,9 @@ export function stepTranscript(rows: ChatMessage[], loading: boolean): Transcrip
     const reasoning = row.role === "assistant" && !!row.reasoning && !row.content.trim()
       && !row.diff && !row.warning;
     const delivery = row.role === "context" && row.context === "audition";
-    if (row.role === "tool" || reasoning || (delivery && step.length > 0)) {
+    // External server-mode tool calls reflect directly in the transcript and
+    // stay unfolded outside in-app step groups.
+    if ((row.role === "tool" && !row.external) || reasoning || (delivery && step.length > 0)) {
       if (step.length === 0) {
         // The group starts at the user (or assistant) message that opened it,
         // so its clock includes the model's thinking before the first call.

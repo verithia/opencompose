@@ -218,7 +218,7 @@ pub(super) fn read(
         if let Some(index) = targets {
             target_page(index, &mut page);
         } else {
-            collect(p, view, args.owner_id, &mut page);
+            collect(p, view, args, &mut page);
         }
         let count = page.rows.len();
         json!({"owner_id":args.owner_id, "offset":offset, "count":count, "items":page.rows,
@@ -261,11 +261,164 @@ fn target_page(index: &TargetIndex, page: &mut Page) {
     }
 }
 
-fn collect(p: &Project, view: View, owner: Option<u64>, page: &mut Page) {
+fn bar_beat_window(
+    p: &Project,
+    start_bar: Option<u32>,
+    end_bar: Option<u32>,
+) -> Option<(Option<f64>, Option<f64>)> {
+    if start_bar.is_none() && end_bar.is_none() {
+        return Some((None, None));
+    }
+    let clock = oc_dsl::timing::ProjectClock::new(&p.properties()).ok()?;
+    let start = match start_bar {
+        Some(bar) => Some(
+            clock
+                .quarter_notes_at(&oc_dsl::ast::BarBeat::new(bar, 1, 0))
+                .ok()?,
+        ),
+        None => None,
+    };
+    let end = match end_bar {
+        Some(bar) => Some(
+            clock
+                .quarter_notes_at(&oc_dsl::ast::BarBeat::new(bar, 1, 0))
+                .ok()?,
+        ),
+        None => None,
+    };
+    Some((start, end))
+}
+
+fn bar_label(clock: &oc_dsl::timing::ProjectClock, beat: f64) -> String {
+    match clock.bar_beat_at_quarter(beat.max(0.0)) {
+        Ok(bb) if bb.subdivision == 0 => format!("{}:{}", bb.bar, bb.beat),
+        Ok(bb) => format!("{}:{}:{}", bb.bar, bb.beat, bb.subdivision),
+        Err(_) => format!("{beat:.3}q"),
+    }
+}
+
+fn collect(p: &Project, view: View, args: &GetArgs, page: &mut Page) {
+    let owner = args.owner_id;
     let include = |id| owner.is_none_or(|wanted| wanted == id);
-    if view == View::Placements {
+    if matches!(view, View::ActiveRange | View::Placements) {
+        let Some((range_start, range_end)) = bar_beat_window(p, args.start_bar, args.end_bar)
+        else {
+            return;
+        };
+        let clock = oc_dsl::timing::ProjectClock::new(&p.properties()).ok();
+        let clips_by_id: HashMap<ClipId, &oc_dsl::authored::ClipDefinition> =
+            p.definitions().map(|c| (c.id, c)).collect();
+        if view == View::ActiveRange {
+            for track in p.tracks.iter().filter(|t| include(t.id.0)) {
+                // Compute active non-automation intervals on this row to flag
+                // same-row overlaps directly in active_range inspection.
+                let mut active_intervals: Vec<(f64, f64, u64)> = Vec::new();
+                for item in &track.placements {
+                    if item.muted || track.muted {
+                        continue;
+                    }
+                    let clip_def = match &item.content {
+                        PlacedContent::Inline(c) => Some(c.as_ref()),
+                        PlacedContent::Shared(r) => {
+                            r.id.and_then(|id| clips_by_id.get(&id).copied())
+                        }
+                    };
+                    if clip_def.is_some_and(|c| matches!(c.content, ClipContent::Automation(_))) {
+                        continue;
+                    }
+                    if let Some((s, e)) = p.placement_window(item) {
+                        active_intervals.push((s.to_f64(), e.to_f64(), item.id.0));
+                    }
+                }
+                for item in &track.placements {
+                    let Some((start_r, end_r)) = p.placement_window(item) else {
+                        continue;
+                    };
+                    let start = start_r.to_f64();
+                    let end = end_r.to_f64();
+                    if range_start.is_some_and(|rs| end <= rs)
+                        || range_end.is_some_and(|re| start >= re)
+                    {
+                        continue;
+                    }
+                    let (clip_id, clip_name, clip_kind, shared) = match &item.content {
+                        PlacedContent::Inline(c) => (
+                            Some(c.id),
+                            label(&c.name),
+                            match &c.content {
+                                ClipContent::Instrument(_) => "instrument",
+                                ClipContent::Sample(_) => "sample",
+                                ClipContent::Automation(_) => "automation",
+                            },
+                            false,
+                        ),
+                        PlacedContent::Shared(r) => {
+                            let kind =
+                                r.id.and_then(|id| clips_by_id.get(&id))
+                                    .map(|c| match &c.content {
+                                        ClipContent::Instrument(_) => "instrument",
+                                        ClipContent::Sample(_) => "sample",
+                                        ClipContent::Automation(_) => "automation",
+                                    })
+                                    .unwrap_or("unknown");
+                            (r.id, label(&r.name), kind, true)
+                        }
+                    };
+                    let same_row_overlap = !item.muted
+                        && !track.muted
+                        && clip_kind != "automation"
+                        && active_intervals
+                            .iter()
+                            .any(|&(s, e, id)| id != item.id.0 && s < end && e > start);
+                    let start_pos = clock.as_ref().map(|c| bar_label(c, start));
+                    let end_pos = clock.as_ref().map(|c| bar_label(c, end));
+                    page.push(|| {
+                        json!({
+                            "track_id": track.id,
+                            "track": label(&track.name),
+                            "placement_id": item.id,
+                            "path": format!("placement:{}", item.id.0),
+                            "clip_id": clip_id,
+                            "clip": clip_name,
+                            "clip_kind": clip_kind,
+                            "shared": shared,
+                            "name": item.name.as_deref().map(label),
+                            "start_beat": start,
+                            "end_beat": end,
+                            "start_pos": start_pos,
+                            "end_pos": end_pos,
+                            "muted": item.muted,
+                            "track_muted": track.muted,
+                            "same_row_overlap": same_row_overlap,
+                        })
+                    });
+                    if page.more {
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+        // View::Placements (optionally range-filtered when start_bar/end_bar is set).
+        let has_range = range_start.is_some() || range_end.is_some();
         for track in p.tracks.iter().filter(|t| include(t.id.0)) {
-            for item in &track.placements[page.start(track.placements.len())..] {
+            let slice = if has_range {
+                &track.placements[..]
+            } else {
+                &track.placements[page.start(track.placements.len())..]
+            };
+            for item in slice {
+                if has_range {
+                    let Some((start_r, end_r)) = p.placement_window(item) else {
+                        continue;
+                    };
+                    let (start, end) = (start_r.to_f64(), end_r.to_f64());
+                    if range_start.is_some_and(|rs| end <= rs)
+                        || range_end.is_some_and(|re| start >= re)
+                    {
+                        continue;
+                    }
+                }
                 page.push(|| {
                     let (clip, shared) = match &item.content {
                         PlacedContent::Inline(c) => (Some(c.id),false),
@@ -281,6 +434,112 @@ fn collect(p: &Project, view: View, owner: Option<u64>, page: &mut Page) {
                 if page.more {
                     return;
                 }
+            }
+        }
+        return;
+    }
+    if view == View::CoincidentTriggers {
+        let Some((range_start, range_end)) = bar_beat_window(p, args.start_bar, args.end_bar)
+        else {
+            return;
+        };
+        let Ok(schedule) = p.schedule() else {
+            return;
+        };
+        let clock = oc_dsl::timing::ProjectClock::new(&p.properties()).ok();
+        let track_by_placement: HashMap<u64, &str> = p
+            .tracks
+            .iter()
+            .flat_map(|t| {
+                t.placements
+                    .iter()
+                    .map(move |pl| (pl.id.0, t.name.as_str()))
+            })
+            .collect();
+        // Quantize start beat to 1/64 quarter-note grid so exact and micro-offset
+        // duplicate triggers on the same preset + pitch/pad are grouped together.
+        type Key = (i64, String, String);
+        #[derive(Clone)]
+        struct Source {
+            track: String,
+            placement_id: u64,
+            clip: String,
+            instrument: String,
+        }
+        let mut buckets: std::collections::BTreeMap<Key, (f64, Vec<Source>)> =
+            std::collections::BTreeMap::new();
+        for inst in schedule.instances.values() {
+            let preset = inst.preset.name.clone();
+            let track = track_by_placement
+                .get(&inst.placement.id.0)
+                .copied()
+                .unwrap_or("")
+                .to_owned();
+            for ev in &inst.events {
+                let beat = ev.start.to_f64();
+                if range_start.is_some_and(|rs| beat < rs) || range_end.is_some_and(|re| beat >= re)
+                {
+                    continue;
+                }
+                let triggers: Vec<String> = match &ev.event.kind {
+                    oc_dsl::authored::EventKind::Notes { pitches, .. } => {
+                        pitches.iter().map(|p| format!("{p:?}")).collect()
+                    }
+                    oc_dsl::authored::EventKind::Hits { pads, .. } => {
+                        pads.iter().cloned().collect()
+                    }
+                    _ => Vec::new(),
+                };
+                if triggers.is_empty() {
+                    continue;
+                }
+                let q = (beat * 64.0).round() as i64;
+                for trigger in triggers {
+                    let entry = buckets
+                        .entry((q, preset.clone(), trigger))
+                        .or_insert_with(|| (beat, Vec::new()));
+                    entry.1.push(Source {
+                        track: track.clone(),
+                        placement_id: inst.placement.id.0,
+                        clip: inst.clip.name.clone(),
+                        instrument: inst.instrument.name.clone(),
+                    });
+                }
+            }
+        }
+        for ((_, preset, trigger), (beat, sources)) in buckets {
+            // Report collisions across distinct placements (double-triggered
+            // voices/pads from overlapping placements or duplicate clips).
+            let distinct: HashSet<u64> = sources.iter().map(|s| s.placement_id).collect();
+            if distinct.len() < 2 {
+                continue;
+            }
+            let pos = clock.as_ref().map(|c| bar_label(c, beat));
+            let count = sources.len();
+            let listed: Vec<Value> = sources
+                .iter()
+                .take(8)
+                .map(|s| {
+                    json!({
+                        "track": label(&s.track),
+                        "placement_id": s.placement_id,
+                        "clip": label(&s.clip),
+                        "instrument": label(&s.instrument),
+                    })
+                })
+                .collect();
+            page.push(|| {
+                json!({
+                    "beat": beat,
+                    "pos": pos,
+                    "preset": label(&preset),
+                    "trigger": trigger,
+                    "count": count,
+                    "sources": listed,
+                })
+            });
+            if page.more {
+                return;
             }
         }
         return;

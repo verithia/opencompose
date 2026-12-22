@@ -55,10 +55,16 @@ pub(super) struct Checked {
 
 pub(super) fn access(id: ToolId, meta: &SessionMeta, clips: bool, edits: bool) -> Result<()> {
     use ToolId::*;
-    if (clips && !crate::agent_tools::clips::allowed(id)) || (!clips && id == ClipOperation) {
+    if (clips && !crate::agent_tools::clips::allowed(id))
+        || (!clips && matches!(id, ClipOperation | ProjectInsert))
+    {
         return Err(Error::Unavailable);
     }
-    let offered = if id == ProjectEdit { EditSubtree } else { id };
+    let offered = if matches!(id, ProjectEdit | ProjectInsert) {
+        EditSubtree
+    } else {
+        id
+    };
     if meta
         .tool_surface
         .as_ref()
@@ -69,7 +75,8 @@ pub(super) fn access(id: ToolId, meta: &SessionMeta, clips: bool, edits: bool) -
     if gate(id.name(), meta.permission, &[]).need != Need::None {
         return Err(Error::ApprovalRequired);
     }
-    if id.metadata().mutation && !edits {
+    if (id.metadata().mutation || matches!(id, SamplePull | RenderRange | SeparateStems)) && !edits
+    {
         return Err(Error::Unavailable);
     }
     match id {
@@ -93,13 +100,22 @@ pub(super) fn access(id: ToolId, meta: &SessionMeta, clips: bool, edits: bool) -
         | AudioClipsList
         | ContentLibraries
         | SoundfontsList
+        | SampleSearch
+        | SamplePull
         | AnalyzeNotes
         | AudioAnalyze
         | AudioCompare
+        | AudioReferenceAttach
+        | AudioClipTransients
+        | SeparateStems
+        | RenderRange
         | AuditionRange
+        | AuditionClipSource
+        | ImportAlignedStems
         | ProjectSetTempo
         | ProjectSetName
         | ProjectEdit
+        | ProjectInsert
         | ClipOperation
         | Undo
         | Redo
@@ -187,9 +203,15 @@ fn describe(spec: &ToolSpec, meta: &SessionMeta, clips: bool, edits: bool) -> Va
         ToolId::AudioAnalyze | ToolId::AnalyzeNotes | ToolId::AudioCompare => {
             for key in &["path", "reference", "candidate"] {
                 if let Some(field) = value["inputSchema"]["properties"].get_mut(*key) {
-                    field["description"] =
-                        json!("Retained source_render from an audition in this conversation.");
+                    field["description"] = json!(
+                        "Retained source_render from an audition or audio_reference_attach in this conversation."
+                    );
                 }
+            }
+        }
+        ToolId::RenderRange => {
+            if let Some(field) = value["inputSchema"]["properties"].get_mut("path") {
+                field["description"] = json!("Output WAV path inside the bound project workspace.");
             }
         }
         _ => {}

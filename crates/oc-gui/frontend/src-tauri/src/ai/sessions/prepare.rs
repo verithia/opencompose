@@ -208,6 +208,12 @@ fn claim(
             meta.history_mark = Some(saved);
             changed = true;
         }
+        let before = meta.acknowledged_history_ids.len();
+        meta.acknowledged_history_ids
+            .retain(|id| *id > history.max_id);
+        if meta.acknowledged_history_ids.len() != before {
+            changed = true;
+        }
     }
     Ok(Claimed {
         pending_binding,

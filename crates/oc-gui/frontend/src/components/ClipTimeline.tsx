@@ -1,3 +1,5 @@
+import { createRulerScrub } from "../utils/rulerScrub";
+import { createPlayheadFollow } from "../utils/playheadFollow";
 import { musicalGrid } from "../utils/musicalGrid";
 import { focusAfterZoom, focusEditorSelection } from "../utils/editorFocus";
 import { For, Show, batch, createEffect, createMemo, createRenderEffect, createSelector, createSignal, mapArray, on, onCleanup, onMount, untrack, type JSX } from "solid-js";
@@ -36,6 +38,10 @@ const caption = (p: ClipRowPlacement, width: number) => {
     // Preserve the distinguishing number when adjacent numbered clips have
     // only enough room for the same truncated prefix.
     const name = p.label;
+    if (width < 32) {
+      const suffix = name.match(/(\d+)$/u)?.[1];
+      return (suffix ?? Array.from(name)[0] ?? "").slice(-Math.max(1, Math.floor((width - 4) / 6)));
+    }
     if (width >= name.length * 6 + 8) return name;
     const sequence = name.match(/^(.+?)\s+(#?\d+)(?:\s+·\s+.+)?$/u);
     if (!sequence) return name;
@@ -156,7 +162,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
   // Equal-length placements cross these thresholds together. The selectors
   // check one key per subscribed duration and only notify on a crossing.
   const showsPicture = createSelector(scale, (duration: number, zoom) => duration * zoom >= 8);
-  const showsCaption = createSelector(scale, (duration: number, zoom) => duration * zoom >= 24);
+  const showsCaption = createSelector(scale, (duration: number, zoom) => duration * zoom >= 12);
   const showsInstrumentCount = createSelector(scale, (duration: number, zoom) => duration * zoom > 105);
   const widthAt = (zoom: number) => Math.max(available(), Math.ceil(total() * zoom) + cursorWing);
   const width = () => widthAt(scale());
@@ -164,7 +170,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
   const [dragging, setDragging] = createSignal(false);
   const [heldByRow, setHeldByRow] = createStore<Record<number, number | undefined>>({});
   const [bounds, setBounds] = createSignal({ left: 0, right: 0 });
-  const [follow, setFollow] = createSignal(true);
+
   const [prompt, setPrompt] = createSignal<{ placement: ClipRowPlacement; unique: boolean; track: number }>();
   const [rename, setRename] = createSignal<RenameTarget>();
   const [menuRow, setMenuRow] = createSignal<number>();
@@ -200,9 +206,11 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
   });
   const [ghost, setGhost] = createSignal<PlacementPreview | undefined>(undefined, { equals: samePreview });
   const showsGhost = createSelector(createMemo(() => ghost()?.row));
-  const [seeking, setSeeking] = createSignal<number>();
+  const seeking = store.scrubPosition;
   const cursor = () => store.transport().playing ? store.smoothPositionBeats() : store.transport().position_beats;
-  const playheadX = () => (seeking() ?? cursor()) * scale();
+  // Preview time is visible without moving the arrangement's insertion point.
+  const displayedBeat = () => seeking() ?? store.auditionArrangementBeats() ?? cursor();
+  const playheadX = () => displayedBeat() * scale();
   const cursorOffset = () => playheadX() - scrollLeft();
   // Only the handle straddling the divider needs to escape the isolated
   // document layer. Keep normal scrolling and dragging local to the ruler.
@@ -309,6 +317,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
     applyZoom(next, Math.min(widthAt(next) - available(), Math.max(0, beat * next - anchor)));
   }
   function wheel(e: WheelEvent) {
+    if (e.ctrlKey || e.metaKey) setFollow(false);
     if (!e.ctrlKey && !e.metaKey) return;
     e.preventDefault();
     zoom(e.deltaY < 0 ? 1.2 : 1 / 1.2, Math.max(0, e.clientX - ruler.getBoundingClientRect().left - viewport.scrollLeft));
@@ -329,10 +338,16 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
     setPrompt(undefined);
     if (viewport) { viewport.scrollTop = 0; fit(); }
   }, { defer: true }));
-  createEffect(() => {
-    if (!viewport || !follow() || !store.transport().playing) return;
-    const x = cursor() * scale() - viewport.scrollLeft;
-    if (x < 0 || x > available()) viewport.scrollLeft += x - available() / 6;
+  const { follow, setFollow, scrolled: observeScroll } = createPlayheadFollow({
+    viewport: () => viewport, width: available, cursor: playheadX,
+    playing: () => store.transport().playing ||
+      (store.auditionArrangementBeats() !== null && store.playbackPlaying()),
+    scrubbing: () => seeking() !== null,
+  });
+  const previewRow = createMemo(() => {
+    const target = store.authoredSelection();
+    if (target?.kind === "clip") return null;
+    return target?.kind === "placement" ? uses().byPlacement.get(target.id)?.row.id : target?.id;
   });
   const blocked = (owner?: DraftReader) => terminalEditing() || store.documentDecisionActive() || store.documentLoadPending ||
     !!store.dslDraft() || store.clipEditBlocked(owner);
@@ -430,6 +445,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
     }
   }
   const at = (clientX: number) => Math.max(0, (clientX - ruler.getBoundingClientRect().left) / scale());
+  const scrubAt = (clientX: number) => Math.min(total(), at(clientX));
   function snappedAt(x: number) {
     return snappedQuarterText(at(x), gridDivision());
   }
@@ -454,15 +470,24 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
   let cancel: (() => void) | undefined;
   createEffect(on(rows, () => {
     cancel?.();
+    scrub.cancel();
     clearReveal();
     setRename(undefined);
     setPrompt(undefined);
   }, { defer: true }));
   createEffect(() => { if (terminalEditing() && dragging()) cancel?.(); });
+  const scrub = createRulerScrub(scrubAt, () => viewport.focus({ preventScroll: true }));
   function gesture(e: PointerEvent & { currentTarget: Element }, row?: ClipRow, p?: ClipRowPlacement) {
     if (e.button !== 0 || isSecondaryClick(e) || store.documentLoadPending) return;
+    if (!p || !row) {
+      cancel?.();
+      const initialScale = scale();
+      const revision = store.documentRevision();
+      scrub.start(e, ruler, () => initialScale === scale() && revision === store.documentRevision());
+      return;
+    }
     // Selecting a different placement can drop the active editor fields.
-    if (p && (blocked() || !store.selectPlacement(p.id))) return;
+    if (blocked() || !store.selectPlacement(p.id)) return;
     const revision = store.documentRevision();
     const generation = store.documentIdentity().generation;
     const grip = (e.target as HTMLElement).dataset?.trim;
@@ -489,21 +514,15 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
     };
     let owner: number | undefined;
     cancel?.();
-    if (!p) {
-      e.preventDefault();
-      viewport.focus({ preventScroll: true });
-      setSeeking(start);
-    } else if (row) batch(() => {
+    batch(() => {
       setHeldByRow(row.id, p.id);
       setDragging(true);
     });
-    const releaseDrag = p ? holdDocumentWrite(() => generation === store.documentIdentity().generation) : undefined;
+    const releaseDrag = holdDocumentWrite(() => generation === store.documentIdentity().generation);
     cancel = beginPointerDrag({
-      // The handle changes layers when a drag crosses the divider.
-      element: row ? e.currentTarget : ruler, pointerId: e.pointerId, cursor: edge ? "ew-resize" : undefined,
+      element: e.currentTarget, pointerId: e.pointerId, cursor: edge ? "ew-resize" : undefined,
       onMove(x, y) {
         if (!current()) { cancel?.(); return; }
-        if (!p) { setSeeking(at(x)); return; }
         if (!owner && Math.hypot(x - e.clientX, y - e.clientY) < 5) return;
         owner ??= beginBlockGesture(edge ? "resize" : "move");
         setGhost(dropTarget(x, y));
@@ -516,10 +535,8 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
           setDragging(false);
         });
         setGhost(undefined);
-        setSeeking(undefined);
         try {
           if (!committed || !release || !current()) return;
-          if (!p) { void store.seek(at(release.clientX)); return; }
           if (owner === undefined) return;
           // Pointer capture can deliver a release after scrolling or crossing
           // a row boundary without another move. The ghost is only a preview.
@@ -632,7 +649,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
   onMount(() => {
     resizeViewport();
     // Register after the shared observer so both read scrollLeft before any writes.
-    const scrolled = () => scroll();
+    const scrolled = () => { observeScroll(); scroll(); };
     viewport.addEventListener("scroll", scrolled, { passive: true });
     const fromEditor = (event: Event) => {
       const id = (event as CustomEvent<{id: number}>).detail?.id;
@@ -678,8 +695,8 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
         <div class="clip-axis">
           <div ref={gutter} class="clip-gutter" aria-hidden="true" />
           <div ref={ruler} class="clip-bars" role="slider" tabIndex={0}
-            aria-label={t("arrangement.seek")} aria-valuemin={0} aria-valuemax={Math.max(total(), cursor())}
-            aria-valuenow={seeking() ?? cursor()} aria-valuetext={positionLabel(clock(), seeking() ?? cursor())}
+            aria-label={t("arrangement.seek")} aria-valuemin={0} aria-valuemax={Math.max(total(), displayedBeat())}
+            aria-valuenow={displayedBeat()} aria-valuetext={positionLabel(clock(), displayedBeat())}
             onPointerDown={e => gesture(e)}
             onKeyDown={e => {
               const step = 1 / gridDivision();
@@ -743,7 +760,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
           const previewLabel = () => t(previewAction() === "pause" ? "tooltip.previewPause"
             : previewAction() === "resume" ? "tooltip.previewResume" : "tooltip.preview");
           const muteLabel = () => t(muted() ? "menu.track.unmute" : "menu.track.mute");
-          const sessionMuted = createMemo(() => hasIsolation() && !isIsolated(id));
+          const sessionMuted = createMemo(() => previewRow() !== undefined ? previewRow() !== id : hasIsolation() && !isIsolated(id));
           const isolationMuted = () => sessionMuted() ? t("menu.track.isolationMuted") : undefined;
           const isolationStatus = () => isIsolated(id) ? t("menu.track.isolationActive") : isolationMuted();
           const shown = createMemo(() => nearby() || focused() !== undefined || revealedByRow[id] !== undefined ||
@@ -844,7 +861,8 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
                 const badge = () => count() > 1 && showsInstrumentCount(duration());
                 const title = () => count() > 1 ? t("timeline.playlistNoteGroup", { name: p().label, count: count() }) : p().label;
                 const missing = () => !!p().file && peaksMissing(p().file!);
-                const inactive = () => muted() || p().muted || isDormant(p().clipId);
+                const inactive = () => muted() || p().muted || isDormant(p().clipId) ||
+                  (store.authoredSelection()?.kind === "placement" && store.authoredSelection()?.id !== placementId);
                 const left = () => `${p().start * 100 / total()}%`;
                 const ink = () => p().color || "var(--row-ink)";
                 const seam = createMemo<AutomationSeam | undefined>(() => {
@@ -903,7 +921,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
                   <i class="clip-trim" data-trim="start" aria-hidden="true" />
                   <i class="clip-trim" data-trim="end" aria-hidden="true" />
                   <Show when={showsCaption(duration())}>
-                    <span>{caption(p(), duration() * scale() - (badge() ? 29 : 0))}</span>
+                    <span classList={{ compact: duration() * scale() < 32 }}>{caption(p(), duration() * scale() - (badge() ? 29 : 0))}</span>
                     <Show when={badge()}><small>♪ {count()}</small></Show>
                   </Show>
                   <Show when={nearby() && showsPicture(duration())}>

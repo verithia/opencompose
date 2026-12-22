@@ -103,6 +103,9 @@
   flex: 0 0 var(--clip-caption-height); font-size: 11px; line-height: var(--clip-caption-height); font-weight: 550; color: var(--text-primary);
   padding-inline: 7px; text-align: left; max-width: 100%; box-sizing: border-box;
 }
+.clip-use span.compact {
+  align-self: stretch; padding-inline: 1px; text-align: center; font-size: 10px; text-overflow: clip;
+}
 .clip-picture {
   position: relative; min-height: 0; flex: 1; width: 100%;
   padding: var(--picture-top) 0 var(--picture-bottom);

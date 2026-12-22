@@ -111,6 +111,7 @@ impl<'a> Context<'a> {
         }
         let clock = Clock::new(&self.project.properties()).ok();
         for t in &self.project.tracks {
+            let mut row_windows: Vec<(Rational, Rational, PlacementId)> = Vec::new();
             for p in &t.placements {
                 let site = r.site(p.id.0, &t.name);
                 let clip = match &p.content {
@@ -166,7 +167,30 @@ impl<'a> Context<'a> {
                                 placement: p,
                                 window,
                             });
+                    } else {
+                        row_windows.push((window.0, window.1, p.id));
                     }
+                }
+            }
+            if row_windows.len() > 1 {
+                row_windows.sort_by(|a, b| (a.0, a.1, a.2.0).cmp(&(b.0, b.1, b.2.0)));
+                let mut prior = row_windows[0];
+                for next in row_windows.into_iter().skip(1) {
+                    if prior.1 > next.0 {
+                        r.related(
+                            r.site(next.2.0, &t.name),
+                            F::PlacementOverlap {
+                                track: t.name.clone(),
+                                first: prior.2,
+                                second: next.2,
+                            },
+                            r.line(prior.2.0).map(|l| l.span),
+                        )?;
+                        if prior.1 > next.1 {
+                            continue;
+                        }
+                    }
+                    prior = next;
                 }
             }
         }

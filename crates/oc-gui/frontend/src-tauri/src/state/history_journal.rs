@@ -420,6 +420,20 @@ impl UndoStack {
         session_id: &str,
         properties: &ProjectProperties,
     ) -> Option<OutsideChanges> {
+        self.since_excluding(mark, session_id, properties, &[])
+    }
+
+    /// What changed since `mark` by anyone but `session_id`, skipping exact
+    /// history entry IDs already archived in this conversation (such as an
+    /// attached terminal edit) without hiding unseen human edits that preceded
+    /// or followed them.
+    pub fn since_excluding(
+        &self,
+        mark: &HistoryMark,
+        session_id: &str,
+        properties: &ProjectProperties,
+        acknowledged: &[u64],
+    ) -> Option<OutsideChanges> {
         let applied = self.applied_level();
         let found = match mark.at {
             None => Some(0),
@@ -493,11 +507,18 @@ impl UndoStack {
         }
         let mut listed = Vec::new();
         let mut read = 0;
+        let mut remaining = positions.len();
         for &position in &positions {
             if listed.len() == MAX_OUTSIDE_ENTRIES {
                 break;
             }
             read += 1;
+            if let Some(id) = self.id_at_level(position)
+                && acknowledged.contains(&id)
+            {
+                remaining = remaining.saturating_sub(1);
+                continue;
+            }
             let Some((author, cause, forward, inverse)) = self.applied_entry_at(position) else {
                 log::warn!("[history] cannot read an entry for the outside-changes notice");
                 return None;
@@ -510,7 +531,7 @@ impl UndoStack {
         // edits outside the conversation costs index lookups only, while the
         // state lock is held. The count may include the conversation's own
         // edits from calls outside a turn.
-        let more = positions.len() - read;
+        let more = remaining.saturating_sub(read.min(remaining));
         let entries: Vec<OutsideEntry> = listed
             .into_iter()
             .map(|(author, cause, forward, inverse)| OutsideEntry {
@@ -1042,6 +1063,10 @@ impl HistoryCursor {
                 .and_then(|index| undo.id_at_level(index)),
             after: undo.id_at_level(applied),
         })
+    }
+
+    pub(crate) fn entry_id(&self) -> Option<u64> {
+        self.before
     }
 
     /// Match the journal state validated on open. A journal repaired against

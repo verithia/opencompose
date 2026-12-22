@@ -102,7 +102,7 @@ export const previewBlock = (
 ) => startNativeAudio(() => invoke<string[]>("preview_block", {
   trackIndex, start, end, startPaused, audioClipName,
 }));
-export type AuthoredPreviewSelection = { kind: "track" | "placement"; id: number };
+export type AuthoredPreviewSelection = { kind: "track" | "placement" | "clip"; id: number };
 export const previewAuthored = (selection: AuthoredPreviewSelection, base: ClipBase, startPaused: boolean) =>
   startNativeAudio(() => invoke<void>("preview_authored", { selection, base, startPaused }));
 export class RenderAudioError extends Error {

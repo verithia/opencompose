@@ -117,11 +117,17 @@ impl JsonSchema for WarpMarkersSchema {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-/// Estimate attack times in the original media of a project clip, before offset, stretch, or warp. Returns source duration, timing resolution, analyzed end, and candidate source_seconds ranked by strength. Use source_seconds for warp anchors and audition to verify musical placement.
+/// Estimate attack times in the original media of a project clip or retained conversation audio file, before offset, stretch, or warp. Returns source duration, timing resolution, analyzed end, and candidate source_seconds ranked by strength. Supply exactly one of clip_index, clip_id (for clip-project sample clips), or path (retained render/reference).
 pub struct AudioClipTransientsArgs {
-    #[schemars(with = "i64")]
+    #[schemars(with = "Option<i64>")]
     #[schemars(description = "Zero-based clip index from audio_clips_list")]
-    pub clip_index: usize,
+    pub clip_index: Option<usize>,
+    #[schemars(description = "Authored sample clip ID from project_get in a clip project")]
+    pub clip_id: Option<u64>,
+    #[schemars(
+        description = "Retained source_render or attached reference audio path from this conversation"
+    )]
+    pub path: Option<String>,
     #[schemars(description = "Nonnegative source time to start searching, default 0")]
     pub source_start_seconds: Option<f64>,
     #[schemars(
@@ -137,10 +143,27 @@ impl ToolArguments for AudioClipTransientsArgs {
     const ID: ToolId = ToolId::AudioClipTransients;
     const FIELD_ORDER: &'static [&'static str] = &[
         "clip_index",
+        "clip_id",
+        "path",
         "source_start_seconds",
         "duration_seconds",
         "limit",
     ];
+
+    fn decode(value: &Value) -> Result<Self, crate::tool_registry::arguments::ArgumentError> {
+        let decoded = <Self as serde::Deserialize>::deserialize(value).map_err(|error| {
+            crate::tool_registry::arguments::ArgumentError::decode::<Self>(value, error)
+        })?;
+        if decoded.clip_index.is_none() && decoded.clip_id.is_none() && decoded.path.is_none() {
+            return Err(
+                crate::tool_registry::arguments::ArgumentError::missing_field(
+                    Self::ID,
+                    "clip_index",
+                ),
+            );
+        }
+        Ok(decoded)
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -347,7 +370,7 @@ mod tests {
             "extension": true,
         }))
         .unwrap();
-        assert_eq!(transients.clip_index, 2);
+        assert_eq!(transients.clip_index, Some(2));
         assert!(transients.source_start_seconds.is_none());
         assert_eq!(transients.duration_seconds, Some(1.5));
         assert!(transients.limit.is_none());

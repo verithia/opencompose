@@ -102,8 +102,7 @@ fn a_later_shared_placement_keeps_repeats_and_absolute_time() {
     assert!(slice.audio == actual.audio[2 * QUARTER + 1200..4 * QUARTER + 1200]);
 }
 
-#[test]
-fn sample_selection_preserves_the_active_bus_envelope_and_omits_other_audio() {
+fn sample_root() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let mut file = hound::WavWriter::create(
         dir.path().join("take.wav"),
@@ -120,6 +119,45 @@ fn sample_selection_preserves_the_active_bus_envelope_and_omits_other_audio() {
             .unwrap();
     }
     file.finalize().unwrap();
+    dir
+}
+
+#[test]
+fn a_kit_auditions_its_own_relative_pad_on_track_and_placement() {
+    let dir = sample_root();
+    let doc = parse(
+        r#"@project
+  tempo: 120
+@kit sounds
+  pad kick | note: C2, one_shot: true
+  layer kick | low: 1, high: 127, sample: "take.wav"
+@track drums
+  @clip beat [0 - 1]
+    - hits | preset: sounds, ch: 10
+      @0 kick 16th v=116
+"#,
+    )
+    .unwrap();
+    let row = &doc.tracks[0];
+    assert!(matches!(
+        prepare(&doc, &[row.id], &[], None, None),
+        Err(Error::ResourceRoot)
+    ));
+    let rooted = || Window {
+        resource_root: Some(dir.path()),
+        ..window()
+    };
+    let track = render(&doc, &[row.id], &[], rooted()).unwrap().unwrap();
+    let placement = render(&doc, &[], &[row.placements[0].id], rooted())
+        .unwrap()
+        .unwrap();
+    assert!(energy(&track.audio) > 0.1);
+    assert_eq!(track.audio, placement.audio);
+}
+
+#[test]
+fn sample_selection_preserves_the_active_bus_envelope_and_omits_other_audio() {
+    let dir = sample_root();
     let doc = parse(
         r#"@project
   tempo: 120

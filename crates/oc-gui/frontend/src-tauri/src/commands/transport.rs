@@ -627,6 +627,7 @@ fn preview_block_inner(
 #[derive(Clone, Copy, serde::Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
 pub enum AuthoredPreview {
+    Clip(oc_dsl::authored::ClipId),
     Track(oc_dsl::authored::TrackId),
     Placement(oc_dsl::authored::PlacementId),
 }
@@ -654,11 +655,13 @@ pub(super) fn preview_authored_inner(
     const STALE: &str = "The project changed during preview preparation. Select it again.";
     let started = std::time::Instant::now();
     let started_ns = crate::first_block::now_ns();
-    let (tracks, placements) = match selection {
+    let (tracks, mut placements) = match selection {
+        AuthoredPreview::Clip(_) => (None, None),
         AuthoredPreview::Track(id) => (Some(id), None),
         AuthoredPreview::Placement(id) => (None, Some(id)),
     };
-    let (input, media, output, io, generation, cancel, epoch) = {
+    let previous_output;
+    let (mut input, media, output, io, generation, cancel, epoch) = {
         let mut inner = state.lock_inner();
         if !base.matches(&inner) || inner.transaction.is_some() {
             return Err(STALE.into());
@@ -667,6 +670,12 @@ pub(super) fn preview_authored_inner(
         inner.audio.refuse_during_take("starting an audition")?;
         let document = inner.authored.as_ref().ok_or("Expected a clip document")?;
         let label = match selection {
+            AuthoredPreview::Clip(id) => document
+                .project
+                .clips
+                .iter()
+                .find(|clip| clip.id == id)
+                .map(|clip| clip.name.as_str()),
             AuthoredPreview::Track(id) => document
                 .project
                 .tracks
@@ -693,6 +702,7 @@ pub(super) fn preview_authored_inner(
         .ok_or(STALE)?
         .to_owned();
         let input = document.project.clone();
+        previous_output = inner.audio.detach_audition_output();
         let (generation, cancel) = inner.begin_authored_audition(&label, start_paused)?;
         (
             input,
@@ -704,9 +714,16 @@ pub(super) fn preview_authored_inner(
             state.audition.epoch(),
         )
     };
+    drop(previous_output);
     let spec = &output.0;
     let current = || state.audition.is_current(generation) && state.audition.epoch() == epoch;
     let result: Result<(), String> = (|| {
+        if let AuthoredPreview::Clip(id) = selection {
+            placements = Some(
+                super::clip_create::preview_definition(&mut input, id)
+                    .map_err(|issue| issue.message)?,
+            );
+        }
         let prepared = oc_engine::clip_preview::prepare(
             &input,
             tracks.as_slice(),

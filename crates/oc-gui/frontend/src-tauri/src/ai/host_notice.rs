@@ -19,6 +19,98 @@ pub const MAX_TOOL_SURFACE_NAMES: usize = 512;
 pub const MAX_TOOL_NAME_CHARS: usize = 128;
 /// Highest remaining-round count a saved budget row may carry.
 pub const MAX_BUDGET_ROUNDS: u32 = 10_000;
+/// Most tool call summaries one external activity notice may carry.
+pub const MAX_EXTERNAL_CALLS: usize = 16;
+/// Longest bounded argument or result preview in one external call record.
+pub const MAX_EXTERNAL_PREVIEW_CHARS: usize = 2048;
+/// Longest bounded error code or message in one external call record.
+pub const MAX_EXTERNAL_ERROR_CHARS: usize = 240;
+
+/// Which server-mode surface invoked an external tool call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalSource {
+    Terminal,
+    Http,
+}
+
+/// One bounded tool call record emitted by an external agent framework.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalCallEntry {
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args_preview: Option<String>,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_sha: Option<String>,
+    #[serde(default)]
+    pub warnings: usize,
+    #[serde(default)]
+    pub changed: bool,
+}
+
+impl ExternalCallEntry {
+    pub fn valid(&self) -> bool {
+        valid_name(&self.tool)
+            && self
+                .args_preview
+                .as_ref()
+                .is_none_or(|s| s.chars().count() <= MAX_EXTERNAL_PREVIEW_CHARS)
+            && self
+                .result_preview
+                .as_ref()
+                .is_none_or(|s| s.chars().count() <= MAX_EXTERNAL_PREVIEW_CHARS)
+            && self
+                .error_code
+                .as_ref()
+                .is_none_or(|s| !s.is_empty() && s.chars().count() <= MAX_TOOL_NAME_CHARS)
+            && self
+                .error_message
+                .as_ref()
+                .is_none_or(|s| s.chars().count() <= MAX_EXTERNAL_ERROR_CHARS)
+            && self
+                .result_sha
+                .as_ref()
+                .is_none_or(|s| crate::project_data::is_sha256(s))
+    }
+
+    pub fn bounded(&self) -> Self {
+        Self {
+            tool: clip_chars(&self.tool, MAX_TOOL_NAME_CHARS),
+            args_preview: self
+                .args_preview
+                .as_deref()
+                .map(|s| clip_chars(s, MAX_EXTERNAL_PREVIEW_CHARS)),
+            ok: self.ok,
+            error_code: self
+                .error_code
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|s| clip_chars(s, MAX_TOOL_NAME_CHARS)),
+            error_message: self
+                .error_message
+                .as_deref()
+                .map(|s| clip_chars(s, MAX_EXTERNAL_ERROR_CHARS)),
+            result_preview: self
+                .result_preview
+                .as_deref()
+                .map(|s| clip_chars(s, MAX_EXTERNAL_PREVIEW_CHARS)),
+            result_sha: self
+                .result_sha
+                .as_deref()
+                .filter(|s| crate::project_data::is_sha256(s))
+                .map(str::to_owned),
+            warnings: self.warnings,
+            changed: self.changed,
+        }
+    }
+}
 
 /// A host notice a saved conversation carries. New variants extend this enum;
 /// each kind states whether a fold and a compaction keep it.
@@ -64,6 +156,13 @@ pub enum HostNotice {
         /// Measured share of the model's input window, in percent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context_share: Option<u8>,
+    },
+    /// Bounded tool calls made by an external agent in server mode.
+    ExternalActivity {
+        source: ExternalSource,
+        operation: String,
+        revision: u64,
+        calls: Vec<ExternalCallEntry>,
     },
 }
 
@@ -115,6 +214,7 @@ impl HostNotice {
             Self::OutsideChanges { .. } => "outside_changes",
             Self::ToolSurface { .. } => "tool_surface",
             Self::Budget { .. } => "budget",
+            Self::ExternalActivity { .. } => "external_activity",
         }
     }
 
@@ -165,6 +265,15 @@ impl HostNotice {
             } => {
                 rounds_left.is_none_or(|rounds| rounds <= MAX_BUDGET_ROUNDS)
                     && context_share.is_none_or(|share| share <= 100)
+            }
+            Self::ExternalActivity {
+                operation, calls, ..
+            } => {
+                !operation.is_empty()
+                    && operation.chars().count() <= MAX_TOOL_NAME_CHARS
+                    && !calls.is_empty()
+                    && calls.len() <= MAX_EXTERNAL_CALLS
+                    && calls.iter().all(ExternalCallEntry::valid)
             }
         }
     }
@@ -286,6 +395,22 @@ impl HostNotice {
                 }
                 text
             }
+            Self::ExternalActivity {
+                source,
+                revision,
+                calls,
+                ..
+            } => {
+                let surface = match source {
+                    ExternalSource::Terminal => "terminal",
+                    ExternalSource::Http => "HTTP",
+                };
+                let tools: Vec<&str> = calls.iter().map(|call| call.tool.as_str()).collect();
+                format!(
+                    "External {surface} activity at revision {revision}: {}.",
+                    tools.join(", ")
+                )
+            }
         }
     }
 
@@ -335,6 +460,21 @@ impl HostNotice {
             } => Self::Budget {
                 rounds_left: rounds_left.map(|rounds| rounds.min(MAX_BUDGET_ROUNDS)),
                 context_share: context_share.map(|share| share.min(100)),
+            },
+            Self::ExternalActivity {
+                source,
+                operation,
+                revision,
+                calls,
+            } => Self::ExternalActivity {
+                source: *source,
+                operation: clip_chars(operation, MAX_TOOL_NAME_CHARS),
+                revision: *revision,
+                calls: calls
+                    .iter()
+                    .take(MAX_EXTERNAL_CALLS)
+                    .map(ExternalCallEntry::bounded)
+                    .collect(),
             },
         }
     }
@@ -432,6 +572,15 @@ fn more_edits(count: usize) -> &'static str {
     } else {
         "edits are not listed"
     }
+}
+
+fn clip_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut clipped: String = text.chars().take(max.saturating_sub(1)).collect();
+    clipped.push('…');
+    clipped
 }
 
 fn bounded_path(path: &str) -> String {

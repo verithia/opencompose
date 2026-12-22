@@ -25,6 +25,22 @@ export type SessionState =
   | { kind: "goal_cleared"; author: StateAuthor }
   | { kind: "plan_set"; items: PlanItem[] };
 
+/** Which server-mode surface invoked an external tool call. */
+export type ExternalSource = "terminal" | "http";
+
+/** One bounded tool call record emitted by an external agent framework. */
+export interface ExternalCallEntry {
+  tool: string;
+  args_preview?: string;
+  ok: boolean;
+  error_code?: string;
+  error_message?: string;
+  result_preview?: string;
+  result_sha?: string;
+  warnings?: number;
+  changed?: boolean;
+}
+
 /** A typed host notice. Only a `host_notice` row carries one. */
 export type HostNotice =
   | {
@@ -39,7 +55,17 @@ export type HostNotice =
     added: string[];
     removed: string[];
     permission?: PermissionChange;
+  }
+  | {
+    kind: "external_activity";
+    source: ExternalSource;
+    operation: string;
+    revision: number;
+    calls: ExternalCallEntry[];
   };
+
+/** The typed external-activity notice a saved host-notice row carries. */
+export type ExternalActivityNotice = Extract<HostNotice, { kind: "external_activity" }>;
 
 /** The typed binding a saved host-notice row carries. */
 export type ProjectBoundNotice = Extract<HostNotice, { kind: "project_bound" }>;
@@ -193,12 +219,63 @@ export function sessionState(value: unknown): SessionState | null {
   return { kind: "plan_set", items };
 }
 
+const MAX_EXTERNAL_CALLS = 16;
+const MAX_EXTERNAL_PREVIEW_CHARS = 2048;
+const MAX_EXTERNAL_ERROR_CHARS = 240;
+
+function validExternalCall(value: unknown): ExternalCallEntry | null {
+  if (!isRecord(value) || !validToolName(value.tool) || typeof value.ok !== "boolean") return null;
+  const optStr = (field: unknown, max: number): string | undefined | null => {
+    if (field === undefined || field === null) return undefined;
+    if (typeof field !== "string" || [...field].length > max) return null;
+    return field;
+  };
+  const args_preview = optStr(value.args_preview, MAX_EXTERNAL_PREVIEW_CHARS);
+  const error_code = optStr(value.error_code, MAX_TOOL_NAME_CHARS);
+  const error_message = optStr(value.error_message, MAX_EXTERNAL_ERROR_CHARS);
+  const result_preview = optStr(value.result_preview, MAX_EXTERNAL_PREVIEW_CHARS);
+  const result_sha = optStr(value.result_sha, 64);
+  if (args_preview === null || error_code === null || error_message === null
+    || result_preview === null || result_sha === null) return null;
+  if (result_sha !== undefined && !/^[a-f0-9]{64}$/.test(result_sha)) return null;
+  const warnings = typeof value.warnings === "number" && Number.isInteger(value.warnings) && value.warnings >= 0
+    ? value.warnings : undefined;
+  const changed = typeof value.changed === "boolean" ? value.changed : undefined;
+  return {
+    tool: value.tool,
+    ok: value.ok,
+    ...(args_preview !== undefined ? { args_preview } : {}),
+    ...(error_code !== undefined ? { error_code } : {}),
+    ...(error_message !== undefined ? { error_message } : {}),
+    ...(result_preview !== undefined ? { result_preview } : {}),
+    ...(result_sha !== undefined ? { result_sha } : {}),
+    ...(warnings !== undefined ? { warnings } : {}),
+    ...(changed !== undefined ? { changed } : {}),
+  };
+}
+
 /** Validate an untrusted typed notice; unknown kinds read as no notice. */
 export function hostNotice(value: unknown): HostNotice | null {
   if (!isRecord(value)) return null;
   // The transcript hides an outside-changes row until a view renders its
   // entries, so only the notice kind is recognized here.
   if (value.kind === "outside_changes") return { kind: "outside_changes" };
+  if (value.kind === "external_activity") {
+    const source = value.source === "terminal" || value.source === "http" ? value.source : null;
+    const operation = typeof value.operation === "string" && value.operation.length > 0
+      && [...value.operation].length <= MAX_TOOL_NAME_CHARS ? value.operation : null;
+    const revision = typeof value.revision === "number" && Number.isSafeInteger(value.revision) && value.revision >= 0
+      ? value.revision : null;
+    if (!source || !operation || revision === null || !Array.isArray(value.calls)
+      || value.calls.length === 0 || value.calls.length > MAX_EXTERNAL_CALLS) return null;
+    const calls: ExternalCallEntry[] = [];
+    for (const entry of value.calls) {
+      const valid = validExternalCall(entry);
+      if (!valid) return null;
+      calls.push(valid);
+    }
+    return { kind: "external_activity", source, operation, revision, calls };
+  }
   if (value.kind === "tool_surface") {
     const names = (list: unknown): string[] | null => {
       if (!Array.isArray(list) || list.length > MAX_TOOL_SURFACE_NAMES) return null;
@@ -245,6 +322,12 @@ export function projectBoundNotice(meta: MessageMeta | undefined): ProjectBoundN
 export function toolSurfaceNotice(meta: MessageMeta | undefined): Extract<HostNotice, { kind: "tool_surface" }> | null {
   const notice = hostNotice(meta?.notice);
   return notice?.kind === "tool_surface" ? notice : null;
+}
+
+/** The external-activity notice a saved row carries, for the transcript. */
+export function externalActivityNotice(meta: MessageMeta | undefined): ExternalActivityNotice | null {
+  const notice = hostNotice(meta?.notice);
+  return notice?.kind === "external_activity" ? notice : null;
 }
 
 export function messageKind(message: MessageLike): MessageKind {

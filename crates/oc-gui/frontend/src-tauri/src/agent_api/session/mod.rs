@@ -29,6 +29,7 @@ mod receipt;
 #[cfg(test)]
 mod tests;
 
+pub(super) use execution::{bounded_args_preview, bounded_result_preview, sanitize_error_message};
 pub(crate) use panel::{DesktopSelection, desktop_requested, start_conversation};
 
 pub(crate) const MAX_RESULT_BYTES: usize = 12 * 1024 * 1024;
@@ -58,6 +59,9 @@ enum Error {
     ToolFailed,
     TooLarge,
     PendingDraft,
+    UiUnresponsive,
+    ProjectInUse,
+    SessionInUse,
     Project,
     ProjectNotFound,
     ProjectAccessDenied,
@@ -88,6 +92,8 @@ impl Error {
             Self::ProjectAccessDenied => 7,
             Self::ProjectAccessTimeout => 8,
             Self::ProjectUnavailable => 9,
+            Self::ProjectInUse => 10,
+            Self::SessionInUse => 11,
             _ => 2,
         }
     }
@@ -291,7 +297,7 @@ impl Host {
                 .map_err(|error| match error {
                     TerminalOpenError::Access(access) => Error::access(access),
                     TerminalOpenError::Project(commands::ProjectError::ProjectInUse { .. }) => {
-                        Error::Busy
+                        Error::ProjectInUse
                     }
                     TerminalOpenError::Project(_) => Error::Project,
                 })?;
@@ -310,7 +316,10 @@ impl Host {
                         .id
                 }
             };
-            let guard = host.store.acquire_lock(&session).map_err(|_| Error::Busy)?;
+            let guard = host
+                .store
+                .acquire_lock(&session)
+                .map_err(|_| Error::SessionInUse)?;
             inner.session_lock = Some(OpenSessionLock {
                 id: session,
                 _guard: guard,
@@ -340,7 +349,9 @@ impl Host {
         crate::private_fs::write_atomic(
             &root.join("session-owner.json"),
             owner.to_string().as_bytes(),
-        )
+        )?;
+        super::record_session_owner_host(binding.host.clone());
+        Ok(())
     }
 
     fn clear_stale_attachment(&self, state: &AppState) -> bool {
@@ -376,11 +387,49 @@ impl Host {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn stopping(&self) -> bool {
         self.control.lock().is_ok_and(|control| control.stopping)
     }
     pub(super) fn standalone(&self) -> bool {
         self.proof.is_some()
+    }
+
+    fn workflow(&self, inner: &AppStateInner, meta: &SessionMeta) -> Value {
+        use crate::tool_registry::ToolId;
+        let clips = inner.authored.is_some();
+        let can = |id| policy::access(id, meta, clips, self.edits).is_ok();
+        let mut guide = vec![
+            if self.standalone() {
+                "Standalone is already attached. Successful writes persist to disk. Only the owner should shut down the server."
+            } else {
+                "Desktop: attach before using tools. Work on the live document including unsaved changes. Leave saving to the user. Detach when finished."
+            },
+            include_str!("workflow.md"),
+        ];
+        if clips {
+            guide.push(r#"Read dsl-subtree-paths. Call project_get with {"view":"summary"}, then {"view":"targets","expected_revision":R,"expected_content_epoch":E}. Use next_offset or narrow by owner. Use IDs, not display names. A shared clip edit affects every placement."#);
+            if can(ToolId::ClipOperation) {
+                guide.push("For placement changes use clip_operation with placement_id, expected_revision and expected_content_epoch. Use make_unique before changing one use of a shared clip.");
+            }
+        }
+        if can(ToolId::ProjectEdit) {
+            guide.push("Use project_extract on the smallest owner. Edit its dsl_text. Validate with project_validate at the same path. Refresh the target after each change.");
+            if clips {
+                guide.push(r#"Call project_edit with {"path":PATH,"dsl":REPLACEMENT,"expected_revision":R,"base":BASE}. Copy BASE from the extraction result. Check playback_gap even if validation succeeds."#);
+                if can(ToolId::ProjectInsert) {
+                    guide.push(r#"Use project_insert to add new top-level @preset, @clip, @track, @bus, or @section definitions without rewriting root project."#);
+                }
+            } else {
+                guide.push("Call project_edit with path, dsl and expected_revision. Score edits do not accept a clip base.");
+            }
+        } else {
+            guide.push("Project replacement is unavailable. Respect the current permissions. Do not bypass them.");
+        }
+        if can(ToolId::RenderRange) {
+            guide.push("For untruncated workspace WAV or stem exports, use render_range with a workspace-contained path.");
+        }
+        json!(guide)
     }
 
     fn status(&self, binding: &Binding, inner: &AppStateInner, meta: &SessionMeta) -> Value {
@@ -450,6 +499,53 @@ fn same_authority(before: &SessionMeta, after: &SessionMeta) -> bool {
         && before.tool_surface == after.tool_surface
 }
 
+#[cfg(test)]
+thread_local! {
+    static BEFORE_FLUSH: std::cell::Cell<Option<Box<dyn FnOnce() -> Result<()>>>> = const { std::cell::Cell::new(None) };
+}
+
+#[derive(Debug)]
+enum DispatchFailure {
+    Protocol(Error),
+    Tool {
+        stage: &'static str,
+        code: Option<String>,
+        message: String,
+    },
+}
+
+impl DispatchFailure {
+    fn tool(stage: &'static str, code: Option<String>, message: impl Into<String>) -> Self {
+        Self::Tool {
+            stage,
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+enum ReadyFn<'a> {
+    Outcome(&'a dyn Fn(permit::Preflight) -> permit::AskOutcome),
+    #[cfg(test)]
+    Bool(&'a dyn Fn(permit::Preflight) -> bool),
+}
+
+impl ReadyFn<'_> {
+    pub(super) fn call(&self, check: permit::Preflight) -> permit::AskOutcome {
+        match self {
+            Self::Outcome(f) => f(check),
+            #[cfg(test)]
+            Self::Bool(f) => {
+                if f(check) {
+                    permit::AskOutcome::Admitted
+                } else {
+                    permit::AskOutcome::Refused
+                }
+            }
+        }
+    }
+}
+
 struct Client<'a> {
     host: &'a Host,
     state: &'a AppState,
@@ -458,9 +554,19 @@ struct Client<'a> {
         crate::tool_registry::ToolId,
         &Value,
         &str,
-    ) -> Result<crate::ai::agent_loop::Dispatched>,
-    ready: &'a dyn Fn(permit::Preflight) -> bool,
+    )
+        -> std::result::Result<crate::ai::agent_loop::Dispatched, DispatchFailure>,
+    ready: ReadyFn<'a>,
     notify: &'a dyn Fn(&DesktopProjectNotification) -> bool,
+    release_ui: &'a dyn Fn(),
+    emit_activity: &'a dyn Fn(Value),
+}
+
+/// Explicit session route outcome so only the request that completed a clean
+/// shutdown can terminate the standalone host process.
+pub(super) struct RouteOutcome {
+    pub(super) reply: Value,
+    pub(super) should_exit: bool,
 }
 
 impl Client<'_> {
@@ -496,6 +602,10 @@ impl Client<'_> {
     /// A completed standalone publication is already durable and must not
     /// be repeated on exit after a file was removed or externally replaced.
     fn flush_standalone(&self, binding: &Binding) -> Result<()> {
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_FLUSH.take() {
+            hook()?;
+        }
         if !self.host.standalone() || !self.state.lock_inner().dirty {
             return Ok(());
         }
@@ -516,7 +626,12 @@ impl Client<'_> {
         Ok(())
     }
 
+    #[cfg(test)]
     fn handle(&self, body: &[u8]) -> Value {
+        self.handle_outcome(body).reply
+    }
+
+    fn handle_outcome(&self, body: &[u8]) -> RouteOutcome {
         let reply = if body.len() > 4 * 1024 * 1024 + 65536 {
             Err(Error::TooLarge)
         } else {
@@ -524,10 +639,13 @@ impl Client<'_> {
                 .map_err(|_| Error::Arguments)
                 .and_then(|action| self.route(action))
         };
-        reply.unwrap_or_else(Error::reply)
+        reply.unwrap_or_else(|error| RouteOutcome {
+            reply: error.reply(),
+            should_exit: false,
+        })
     }
 
-    fn route(&self, action: Action) -> Result<Value> {
+    fn route(&self, action: Action) -> Result<RouteOutcome> {
         if let Action::Invoke { calls, .. } = &action {
             policy::check_envelope(calls)?;
         }
@@ -541,7 +659,10 @@ impl Client<'_> {
                 if result.is_ok() && matches!(action, Action::Cancel { .. }) {
                     self.host.desktop.cancel_pending();
                 }
-                return result;
+                return result.map(|reply| RouteOutcome {
+                    reply,
+                    should_exit: false,
+                });
             }
             control.attached.clone()
         };
@@ -556,8 +677,25 @@ impl Client<'_> {
             Binding::installed(&self.host.id, &inner)?
         };
         if let Action::Shutdown { binding, proof } = &action {
-            return self.shutdown(binding, proof, &selected, attached.as_ref());
+            let reply = self.shutdown(binding, proof, &selected, attached.as_ref())?;
+            return Ok(RouteOutcome {
+                reply,
+                should_exit: true,
+            });
         }
+        self.route_non_shutdown(action, selected, attached)
+            .map(|reply| RouteOutcome {
+                reply,
+                should_exit: false,
+            })
+    }
+
+    fn route_non_shutdown(
+        &self,
+        action: Action,
+        selected: Binding,
+        attached: Option<Arc<Binding>>,
+    ) -> Result<Value> {
         // Recovery can describe the installed standalone session without
         // granting any tool access to a moved or redirected project.
         let resolved = selected.clone().canonical();
@@ -613,6 +751,9 @@ impl Client<'_> {
                 let mut status = self.host.status(&binding, &inner, &meta);
                 status["attached"] = json!(control.attached.as_deref() == Some(&binding));
                 status["project_available"] = json!(!unavailable);
+                if !matches!(action, Action::Status { .. }) {
+                    status["workflow"] = self.host.workflow(&inner, &meta);
+                }
                 Ok(status)
             }
             Action::Attach { .. } => {
@@ -622,6 +763,7 @@ impl Client<'_> {
                 control.attached = Some(Arc::new(binding.clone()));
                 let mut status = self.host.status(&binding, &inner, &meta);
                 status["attached"] = json!(true);
+                status["workflow"] = self.host.workflow(&inner, &meta);
                 Ok(status)
             }
             Action::Detach { .. } => {
@@ -851,9 +993,12 @@ pub(crate) async fn terminal_edit_answer(
     released.wait().await
 }
 
-pub(super) fn route(app: &AppHandle, body: &[u8]) -> Value {
+pub(super) fn route(app: &AppHandle, body: &[u8]) -> RouteOutcome {
     let Some(host) = app.try_state::<Host>() else {
-        return Error::Unavailable.reply();
+        return RouteOutcome {
+            reply: Error::Unavailable.reply(),
+            should_exit: false,
+        };
     };
     let state = app.state::<AppState>();
     let permit = permit::Scope::new(&host.desktop, &state);
@@ -876,20 +1021,33 @@ pub(super) fn route(app: &AppHandle, body: &[u8]) -> Value {
                 crate::state::TransactionBaseMode::Close,
             )
             .map(|routed| routed.dispatched)
-            .map_err(|_| Error::ToolFailed)
+            .map_err(|error| {
+                DispatchFailure::tool("dispatch", error.kind.map(str::to_owned), error.message)
+            })
         },
-        ready: &|check| {
-            host.standalone()
-                || permit.ask(check, std::time::Duration::from_secs(3), |check| {
+        ready: ReadyFn::Outcome(&|check| {
+            if host.standalone() {
+                permit::AskOutcome::Admitted
+            } else {
+                permit.ask_outcome(check, std::time::Duration::from_secs(3), |check| {
                     app.emit_to("main", "terminal_edit_check", check).is_ok()
                 })
-        },
+            }
+        }),
         notify: &|payload| host.standalone() || app.emit("agent_project_changed", payload).is_ok(),
+        release_ui: &|| permit.release_now(),
+        emit_activity: &|payload| {
+            if !host.standalone() {
+                let _ = app.emit(crate::commands::AUTO_SESSION_EVENT, payload);
+            }
+        },
     };
-    let reply = client.handle(body);
+    let outcome = client.handle_outcome(body);
     drop(permit);
-    if !host.standalone() && (reply["attached"] == true || reply["detached"] == true) {
+    if !host.standalone()
+        && (outcome.reply["attached"] == true || outcome.reply["detached"] == true)
+    {
         host.publish_attachment(app);
     }
-    reply
+    outcome
 }

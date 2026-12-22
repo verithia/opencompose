@@ -215,6 +215,11 @@ pub struct SessionMeta {
     /// so the next turn can tell the model what changed outside it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_mark: Option<SavedHistoryMark>,
+    /// Exact history entry IDs already archived by external activity in this
+    /// conversation, so the next turn suppresses only those entries without
+    /// advancing `history_mark` past unseen human edits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acknowledged_history_ids: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
     /// What a call that changes the project DSL may do without asking. A
@@ -714,6 +719,7 @@ impl Store {
             pending_binding,
             pending_state: None,
             history_mark: None,
+            acknowledged_history_ids: Vec::new(),
             workspace: workspace.map(|path| canonical_dir(path).to_string_lossy().to_string()),
             // A fork keeps the mode the conversation was working under.
             permission: parent
@@ -772,23 +778,36 @@ impl Store {
                 .then_with(|| left.id.cmp(&right.id))
         });
         let mut excess = sessions.len() - MAX_SESSIONS_PER_WORKSPACE;
-        let before = excess;
+        let mut removed = 0usize;
         for meta in sessions {
             if excess == 0 {
                 break;
             }
-            if meta.id == keep {
+            if meta.id == keep || !is_valid_id(&meta.id) {
                 continue;
             }
+            // Reserve the session exclusively without waiting so pruning never
+            // deletes a conversation held by this process or another host.
+            let Ok(_cleanup) =
+                crate::process_lock::SessionCleanupLock::for_path(&self.lock_path(&meta.id))
+            else {
+                continue;
+            };
             let dir = self.root.join(key).join(&meta.id);
-            if dir.starts_with(&self.root) && dir.is_dir() {
-                let _ = std::fs::remove_dir_all(&dir);
+            if !dir.starts_with(&self.root) || !dir.is_dir() {
+                continue;
+            }
+            if read_meta(&dir.join(META_FILE)).is_none_or(|live| live.id != meta.id) {
+                continue;
+            }
+            if std::fs::remove_dir_all(&dir).is_ok() {
                 excess -= 1;
+                removed += 1;
             }
         }
         // The shared audition files only the pruned conversations named go
         // with them.
-        if excess < before {
+        if removed > 0 {
             self.collect_unreferenced_locked();
         }
         Ok(())
@@ -1440,7 +1459,12 @@ pub fn absorb(view: &mut Vec<Value>, incoming: &[Value]) -> (usize, usize) {
 }
 
 pub(crate) fn audition_render_reference(message: &Value) -> Option<&str> {
-    if message["role"] != "user" || !is_audition(message) {
+    if message["role"] != "user"
+        || !matches!(
+            message_protocol::kind(message),
+            Some(MessageKind::Audition | MessageKind::HostNotice)
+        )
+    {
         return None;
     }
     message["source_render"]

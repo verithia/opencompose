@@ -2328,6 +2328,16 @@ impl AudioState {
     }
 
     /// Silence a preset audition; the transport cursor and state stay untouched.
+    pub(crate) fn detach_audition_output(&self) -> Option<StreamSink> {
+        if let Some(render) = &self.audition_render {
+            render
+                .playback
+                .output_suspended
+                .store(true, Ordering::Release);
+        }
+        self.audition_slot.detach()
+    }
+
     pub fn stop_audition(&mut self) {
         self.authored_audition = false;
         self.audition_output_error = None;
@@ -2357,7 +2367,10 @@ impl AudioState {
                 && frames < playback.active_buffer().len() as u64 / 2;
         }
         if let Some(render) = &self.audition_render {
-            return render.playback.active.load(Ordering::Acquire);
+            // The render gate stays open to drain the ring at the end of a
+            // run. Only the consumed output position confirms completion.
+            return render.playback.active.load(Ordering::Acquire)
+                && !self.private_audition_finished();
         }
         false
     }

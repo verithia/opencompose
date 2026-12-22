@@ -34,7 +34,11 @@ it("retains topology across consecutive exact event edits and rebuilds for chang
   await store.initProject();
   const topology = vi.spyOn(mixer, "authoredMixerTopology");
   onTestFinished(() => topology.mockRestore());
-  render(() => <AuthoredMixerInserts />);
+  const { container } = render(() => <AuthoredMixerInserts />);
+  expect(container.querySelectorAll("[data-node]")).toHaveLength(1);
+  expect(container.querySelector('[data-node="master"]')).not.toBeNull();
+  const direct = within(screen.getByRole("region", { name: "Incoming streams" }));
+  expect(direct.getAllByRole("button")).toHaveLength(2);
   expect(topology).toHaveBeenCalledTimes(1);
   const field = (key: string, change: Change): Change => ({ Fields: { remove: [], put: [[key, change]] } });
   const atFirst = (change: Change, len = 2): Change => ({ Items: { len, put: [[0, change]] } });
@@ -210,18 +214,16 @@ it("routes shared instrument outputs once and edits every fader through the mixe
   };
   await store.initProject();
   const { container } = render(() => <AuthoredMixerInserts />);
-  expect(container.querySelectorAll('[data-node="output:3:13:main"]')).toHaveLength(1);
-  expect(container.querySelectorAll('[data-node="output:3:13:30"]')).toHaveLength(1);
-  expect(container.querySelectorAll('[data-node^="track:"]')).toHaveLength(0);
+  expect(Array.from(container.querySelectorAll("[data-node]"), node => node.getAttribute("data-node")).sort())
+    .toEqual(["bus:8", "bus:9", "master"]);
+  expect(Array.from(container.querySelectorAll("[data-edge-hit]"), edge => edge.getAttribute("data-edge-hit")).sort())
+    .toEqual(["bus:8:0", "bus:9:0"]);
   expect(screen.queryByText("Arrangement only")).toBeNull();
   // A sidechain into a clip without a placement has no receiving node; say why.
   const unplaced = screen.getByRole("region", { name: "Sidechains to unplaced clips" });
   expect(unplaced).toHaveTextContent("Return feeds a sidechain in Spare, which is not on the timeline.");
   expect(within(unplaced).getAllByRole("note")).toHaveLength(1);
-  const audioEdge = container.querySelector('[data-edge-hit="output:3:13:main:0"]')!;
-  const detectorEdge = container.querySelector('[data-edge-hit="output:3:13:main:1"]')!;
-  expect(audioEdge.getAttribute("d")).not.toEqual(detectorEdge.getAttribute("d"));
-  fireEvent.click(detectorEdge);
+  fireEvent.click(container.querySelector('[data-node="bus:8"]')!);
   const channel = screen.getByRole<HTMLSelectElement>("combobox", { name: "Channel" });
   expect(channel).toHaveValue("bus:8");
   const inputs = within(screen.getByRole("region", { name: "Incoming streams" }));
@@ -266,7 +268,7 @@ it("routes shared instrument outputs once and edits every fader through the mixe
   expect(edits().at(-1)).toMatchObject({ change: { kind: "gain", db: -8.125 } });
   expect(returnFader).toBeEnabled();
 
-  fireEvent.change(channel, { target: { value: "master" } });
+  fireEvent.click(container.querySelector('[data-node="master"]')!);
   const masterInputs = within(screen.getByRole("region", { name: "Incoming streams" }));
   expect(masterInputs.getByRole("button", { name: /Dry · Tone · out1 · POST/ })).toHaveAccessibleDescription("0 dB");
   await step(masterInputs.getByRole("button", { name: /Break · out1 · POST/ }), "ArrowLeft", {
@@ -349,13 +351,16 @@ it("keeps an unverified authored sidechain selectable until current port facts b
     }
     throw new Error(`Unexpected command ${command}`);
   });
-  const selectEdge = (container: HTMLElement) => fireEvent.click(container.querySelector('[data-edge-hit="bus:8:0"]')!);
+
   const unrelated = (container: HTMLElement) => container.querySelectorAll('[data-edge-hit="bus:9:0"]');
   const fader = () => screen.queryByRole("button", { name: /^Key · out1 · PRE FX.*Named duck.*first/ });
   await store.initProject();
   const first = render(() => <AuthoredMixerInserts />);
   await waitFor(() => expect(read).toBe(1));
-  selectEdge(first.container);
+  const channel = screen.getByRole<HTMLSelectElement>("combobox", { name: "Channel" });
+  const unresolved = Array.from(channel.options).find(option => option.value.startsWith("unverified:"))!;
+  fireEvent.change(channel, { target: { value: unresolved.value } });
+  expect(first.container.querySelector('[data-edge-hit="bus:8:0"]')).toBeNull();
   expect(screen.getByLabelText("Authored send level")).toHaveTextContent("-8 dB");
   expect(fader()).toBeNull();
   expect(unrelated(first.container)).toHaveLength(1);
@@ -375,7 +380,7 @@ it("keeps an unverified authored sidechain selectable until current port facts b
   await waitFor(() => expect(fader()).toHaveAccessibleDescription("-8 dB"));
   expect(screen.getByRole("combobox", { name: "Channel" })).toHaveValue("output:3:13:30");
   expect(unrelated(first.container)).toHaveLength(1);
-  expect(first.container.querySelectorAll('[data-edge-hit="bus:8:0"]')).toHaveLength(1);
+  expect(first.container.querySelector('[data-edge-hit="bus:8:0"]')).toBeNull();
   const chain = within(screen.getByRole("region", { name: "Effects Chain" }));
   expect(chain.getByText("Named duck")).toBeInTheDocument();
 

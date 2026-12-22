@@ -4,6 +4,17 @@ Use `ocp session` to give a script or external model one workspace, project
 and conversation. You control the reasoning loop. Tool calls need no model,
 provider key, microphone or playback device.
 
+## First contact
+
+Read the `workflow` array in the successful `start`, `discover` or `attach`
+reply before requesting tools. Pass it to the model in order if a harness
+consumes the JSON. The guide reflects the current host, project kind and edit
+policy. Regular status polls omit it. Run discovery again if you need it.
+
+For local changes, extract and replace one owner. Keep the server as the
+source of truth. Avoid generating a parallel copy of the song in a script.
+Use the root for initial creation or an intentional whole-project replacement.
+
 ## Get a matching CLI
 
 Download `OpenCompose-CLI-<version>-<platform>.zip` from the same release as
@@ -91,7 +102,7 @@ export OPENCOMPOSE_CONFIG_DIR="$work/profile"
 cp crates/oc-gui/frontend/src/ai/clip-example.ocp "$work/song.ocp"
 ready=$(ocp session start --workspace "$work" --project "$work/song.ocp" \
     --title Sketch --allow-edits) || exit 1
-printf '%s\n' "$ready" | jq '{version,protocol,mode,session,revision,clips}'
+printf '%s\n' "$ready" | jq '{version,protocol,mode,session,revision,clips,workflow}'
 ocp session discover
 
 # Pin all later requests to the selection you made.
@@ -203,10 +214,21 @@ def run(*args, body=None):
 def call(name, **args):
     return run("call", name, "--id", uuid.uuid4().hex, body=args)
 
-current = call("project_dsl")
-source = current["result"]["dsl"]
-edit = call("project_edit", path="project", expected_revision=current["revision"],
-            base=current["result"]["base"], dsl=source.replace("C4 q", "F4 q"))
+summary = call("project_get", view="summary")["result"]
+page = call("project_get", view="targets", expected_revision=summary["revision"],
+            expected_content_epoch=summary["content_epoch"])["result"]
+# The small example has one page and one instrument.
+path = next(row["path"] for row in page["items"] if row["kind"] == "instrument")
+current = call("project_extract", path=path)["result"]
+source = current["dsl_text"]
+replacement = source.replace("C4 q", "F4 q", 1)
+if replacement == source:
+    raise RuntimeError("Expected the original example")
+check = call("project_validate", path=path, dsl=replacement)["result"]
+if not check["valid"] or check.get("playback_gap"):
+    raise RuntimeError(check)
+edit = call("project_edit", path=path, expected_revision=summary["revision"],
+            base=current["base"], dsl=replacement)
 print(edit["revision"], edit["changed"])
 audition_id = uuid.uuid4().hex
 run("call", "audition_range", "--id", audition_id, body={"start": 0, "end": 2})

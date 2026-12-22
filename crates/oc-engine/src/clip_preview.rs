@@ -88,7 +88,9 @@ fn requires_media_root(score: &oc_dsl::ast::Project) -> Result<bool, Error> {
         p.source.as_deref() != Some("builtin")
             || !matches!(
                 p.plugin.as_deref(),
-                Some(oc_synth::synth::PLUGIN_ID | "builtin.test_tone")
+                Some(
+                    oc_synth::synth::PLUGIN_ID | oc_synth::drumkit::PLUGIN_ID | "builtin.test_tone"
+                )
             )
             || p.file.is_some()
             || p.state.is_some()
@@ -121,15 +123,18 @@ fn requires_media_root(score: &oc_dsl::ast::Project) -> Result<bool, Error> {
     {
         return Err(Error::Device);
     }
-    // Only timeline samples have explicit preview ownership. In particular
-    // a built-in insert can still need an external transfer curve.
+    // The drum sampler resolves optional pad layers against the same root
+    // as timeline samples. Keep unrelated preset and insert assets gated.
     let mut relative = false;
     for media in oc_dsl::media::declarations(score) {
-        if !matches!(
-            media.subject.owner,
-            oc_dsl::source_map::SourceOwner::AudioClip(_)
-        ) {
-            return Err(Error::Device);
+        use oc_dsl::source_map::SourceOwner;
+        match media.subject.owner {
+            SourceOwner::AudioClip(_) => {}
+            SourceOwner::Preset(i)
+                if media.optional
+                    && score.presets[i].plugin.as_deref() == Some(oc_synth::drumkit::PLUGIN_ID) => {
+            }
+            _ => return Err(Error::Device),
         }
         relative |= Path::new(&media.path).is_relative();
     }

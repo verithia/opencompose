@@ -776,6 +776,95 @@ describe("AI panel session announcements", () => {
     await new Promise(resolve => setTimeout(resolve, 10));
     expect(view.container.textContent ?? "").not.toContain("Conversation compacted");
   });
+
+  it("renders live external agent toolcalls unfolded and updates in place by operation id", async () => {
+    aiSession.setOpen("s1");
+    const view = await mountPanel();
+    await waitFor(() => expect(openTitle()).toBe("intro idea"));
+    await waitFor(() => expect(handlers.ai_session?.length).toBe(1));
+
+    // Unrelated session activity is ignored.
+    emitSession({
+      external_activity: {
+        session_id: "s2",
+        operation: "op-other",
+        source: "terminal",
+        status: "running",
+        revision: 1,
+        calls: [{ tool: "project_get", ok: true, warnings: 0, changed: false }],
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(view.container.querySelectorAll(".ai-tool-source-badge")).toHaveLength(0);
+
+    // Live running external toolcall appears immediately, unfolded (not in .ai-step-group).
+    emitSession({
+      external_activity: {
+        session_id: "s1",
+        operation: "op-1",
+        source: "terminal",
+        status: "running",
+        revision: 3,
+        calls: [{ tool: "project_edit", args_preview: '{"path":"project"}', ok: true, warnings: 0, changed: false }],
+      },
+    });
+    await waitFor(() =>
+      expect(view.container.querySelectorAll(".ai-tool-source-badge")).toHaveLength(1),
+    );
+    expect(view.container.querySelectorAll(".ai-step-group")).toHaveLength(0);
+    expect(view.container.querySelectorAll(".ai-tool-running-label")).toHaveLength(1);
+    expect(view.container.textContent).toContain("[ocp]");
+    expect(view.container.textContent).toContain("Edit");
+
+    // Completion with the same operation id updates in place rather than duplicating.
+    emitSession({
+      external_activity: {
+        session_id: "s1",
+        operation: "op-1",
+        source: "terminal",
+        status: "done",
+        revision: 4,
+        calls: [{
+          tool: "project_edit",
+          args_preview: '{"path":"project"}',
+          ok: true,
+          result_preview: '{"changed":true}',
+          warnings: 0,
+          changed: true,
+        }],
+      },
+    });
+    await waitFor(() =>
+      expect(view.container.querySelectorAll(".ai-tool-running-label")).toHaveLength(0),
+    );
+    expect(view.container.querySelectorAll(".ai-tool-source-badge")).toHaveLength(1);
+    expect(view.container.querySelectorAll(".ai-step-group")).toHaveLength(0);
+
+    // A second HTTP call renders as its own separate unfolded card (never folded into a step group).
+    emitSession({
+      external_activity: {
+        session_id: "s1",
+        operation: "http-1",
+        source: "http",
+        status: "failed",
+        revision: 4,
+        calls: [{
+          tool: "audition_range",
+          ok: false,
+          error_code: "render_failed",
+          error_message: "clip out of range",
+          warnings: 0,
+          changed: false,
+        }],
+      },
+    });
+    await waitFor(() =>
+      expect(view.container.querySelectorAll(".ai-tool-source-badge")).toHaveLength(2),
+    );
+    expect(view.container.querySelectorAll(".ai-step-group")).toHaveLength(0);
+    expect(view.container.textContent).toContain("[http]");
+    expect(view.container.textContent).toMatch(/audition/i);
+  });
 });
 
 describe("session permission", () => {

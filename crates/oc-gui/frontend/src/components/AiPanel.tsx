@@ -64,6 +64,7 @@ import {
   canContinue,
   canRetry,
   elapsedLabel,
+  externalActivityRows,
   restoredTranscript,
   savedWireIndex,
   stopStalled,
@@ -71,6 +72,7 @@ import {
   stepTranscript,
   type ChatMessage,
   type DiffResult,
+  type ExternalActivityPayload,
   type TranscriptMessage,
   type TranscriptStep,
   type StoppedTurn,
@@ -1730,6 +1732,40 @@ export function AiPanel(props: { onClose?: () => void }) {
     // A compacted conversation is reported in the transcript, so the summary is
     // never a silent loss of what the user saw.
     stopSessionEvents = await aiApi.listenSession(payload => {
+      const externalPayload = (payload as {
+        external_activity?: ExternalActivityPayload & {
+          session_id?: string;
+          auditions?: WireMessage[];
+          meta?: { updated?: string; tokens?: number };
+        };
+      } | null)?.external_activity;
+      if (externalPayload && externalPayload.session_id === openId() && Array.isArray(externalPayload.calls)) {
+        const nextRows = externalActivityRows(externalPayload, { timestamp: Date.now() });
+        const auditionRows = Array.isArray(externalPayload.auditions) && externalPayload.auditions.length > 0
+          ? restoredTranscript(externalPayload.auditions)
+            .filter(row => row.context === "audition")
+            .map(row => ({ ...row, wireIndex: undefined, timestamp: Date.now() }))
+          : [];
+        const combined = [...nextRows, ...auditionRows];
+        setMessages(previous => {
+          const op = externalPayload.operation;
+          const first = previous.findIndex(row => row.external?.operation === op);
+          if (first === -1) return [...previous, ...combined];
+          const kept = previous.filter(row => row.external?.operation !== op);
+          return [...kept.slice(0, first), ...combined, ...kept.slice(first)];
+        });
+        if (externalPayload.meta) {
+          const metaUpdate = externalPayload.meta;
+          setSessions(list => list.map(item => item.id === externalPayload.session_id
+            ? {
+              ...item,
+              ...(metaUpdate.updated ? { updated: metaUpdate.updated } : {}),
+              ...(typeof metaUpdate.tokens === "number" ? { tokens: metaUpdate.tokens } : {}),
+            } : item));
+        }
+        transcriptFollow?.resume();
+        return;
+      }
       const saved = payload as { request_id?: string; session_id?: string; saved_auditions?: WireMessage[] } | null;
       if (saved?.request_id && saved.request_id === requestId && saved.session_id === openId()
           && Array.isArray(saved.saved_auditions)) {
@@ -1855,7 +1891,26 @@ export function AiPanel(props: { onClose?: () => void }) {
       return;
     }
     const turn = turnEvents;
-    if (!turn || event.request_id !== turn.id || !liveTurn(turn.token)) return;
+    if (!turn || event.request_id !== turn.id || !liveTurn(turn.token)) {
+      // Server-mode `POST /ai/turn` runs outside this panel's local turn state:
+      // follow its saved messages live when they belong to the open session.
+      if (!turn && !inherited && event.session_id === openId() && event.type === "message") {
+        const externalRows = restoredTranscript([event.message])
+          .map(row => ({
+            ...row,
+            wireIndex: undefined,
+            timestamp: Date.now(),
+            ...(row.role === "tool" ? {
+              external: { source: "http" as const, operation: event.request_id },
+            } : {}),
+          }));
+        if (externalRows.length > 0) {
+          setMessages(prev => [...prev, ...externalRows]);
+          transcriptFollow?.resume();
+        }
+      }
+      return;
+    }
     switch (event.type) {
       case "message":
         paintSaved(turn, event.message);
@@ -2894,7 +2949,11 @@ export function AiPanel(props: { onClose?: () => void }) {
                     classList={{ error: msg.error }}
                     summary={<>
                       <span class="ai-tool-icon"><ToolIcon name={msg.tool!.name} /></span>
+                      <Show when={msg.external}>
+                        <span class="ai-tool-source-badge">{msg.external!.source === "terminal" ? "[ocp]" : "[http]"}</span>
+                      </Show>
                       <span class="ai-tool-name">{activitySummary(msg.tool!, msg.content, { properties: store.project.properties })}</span>
+                      <Show when={msg.external?.running}><span class="ai-tool-running-label"> · …</span></Show>
                       <Show when={msg.error}><span class="ai-tool-error-label"> · {i18n.t("ai.activity.failed")}</span></Show>
                     </>}
                   >

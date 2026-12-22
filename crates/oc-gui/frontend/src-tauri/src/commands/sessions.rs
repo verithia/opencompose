@@ -190,11 +190,14 @@ pub fn sessions_new(
 #[tauri::command]
 pub fn sessions_bind(
     id: String,
+    app: tauri::AppHandle,
     state: State<AppState>,
     requests: State<crate::ai_service::Requests>,
 ) -> Result<SessionMeta, SessionError> {
     let _lock = acquire_session_lock(&store(), &id)?;
-    bind_if_idle(&state, &id, &requests).map_err(SessionError::from)
+    let meta = bind_if_idle(&state, &id, &requests).map_err(SessionError::from)?;
+    crate::agent_api::session::conversation_changed(&app);
+    Ok(meta)
 }
 
 /// Bind a conversation to the open project. A turn that is still running owns
@@ -1071,13 +1074,14 @@ fn outside_changes(
     if mark.project != sessions::BoundProject::of(project?) {
         return None;
     }
-    let changes = inner.undo.since(
+    let changes = inner.undo.since_excluding(
         &HistoryMark {
             at: mark.at,
             max_id: mark.max_id,
         },
         session_id,
         &inner.project.properties,
+        &meta.acknowledged_history_ids,
     )?;
     Some(HostNotice::OutsideChanges {
         entries: changes.entries,

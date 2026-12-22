@@ -92,3 +92,9 @@ the same time in every hosted format, offline and in streaming playback.
 Right-click a track to solo it or a clip to preview just that placement. The preview keeps the selected bus paths and their sidechain detectors. A detector alone adds no dry sound to the master. Editing ends the preview and leaves the arrangement cursor parked. For external instruments, plug-in effects or separate processing histories, play the project instead.
 
 Clip projects with control sources or control links cannot yet play or export the arrangement. The editor keeps those declarations when you save. You can audition a clip or track if none of the controls can affect its audible or sidechain paths. For a wider audition, remove the sources and links in a copy of the project. The copy will lack the modulation they would have supplied.
+
+### Following and previewing
+
+Play follows the cursor. Scrolling horizontally detaches the view so you can inspect another passage. Use Follow the playhead to reattach immediately, or start playback again. Dragging either ruler temporarily brings the cursor into view even while detached. Release to seek once, or press Escape to cancel.
+
+Use the track header to preview a track. The Clip editor preview button plays the selected placement, including its trim. Other rows dim during the preview. For a reusable clip, Resources prefers the most recent audible placement. If the clip has never been placed, preview plays it privately from its start without adding a track to your project or writing an undo step.

@@ -76,6 +76,16 @@ export function ClipEditor() {
     const clip = definition();
     return item() ?? (clip && store.preferredClipUse(clip.id)?.item);
   });
+  const previewUse = createMemo(() => {
+    const id = clipId();
+    return id === undefined ? undefined : store.clipPreviewTarget(id, item()?.id);
+  });
+  const previewAction = () => {
+    const use = previewUse();
+    return use && store.authoredPreviewAction(use.target);
+  };
+  const previewLabel = () => t(previewAction() === "pause" ? "tooltip.previewPause"
+    : previewAction() === "resume" ? "tooltip.previewResume" : "menu.clip.preview");
   const origin = () => {
     const placement = placementContext();
     return placement ? placement.start - placement.offset : 0;
@@ -311,6 +321,15 @@ export function ClipEditor() {
     <div class="ce-heading">
       <div class="ce-identity">
         <Show when={hasContent()} fallback={<span>{t("clipEditor.empty")}</span>}>
+          <Show when={previewUse()}>{use =>
+            <button type="button" title={previewLabel()} aria-label={previewLabel()} aria-pressed={previewAction() === "pause"}
+              disabled={!!store.documentLoadPending || store.documentDecisionActive()}
+              onClick={e => {
+                e.currentTarget.blur();
+                const { target, start, label } = use();
+                void store.previewAuthored(target, start, label);
+              }}>{previewAction() === "pause" ? "Ⅱ" : "▶"}</button>
+          }</Show>
           <strong title={clipName()}>{clipName()}</strong>
         </Show>
         <Show when={item()}>{p => <>

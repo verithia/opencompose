@@ -123,6 +123,24 @@ pub struct AuditionRangeArgs {
     )]
     pub tracks: Option<Vec<usize>>,
     #[schemars(
+        description = "Optional zero-based track positions to exclude from the mix (complementary to tracks; do not combine with tracks)"
+    )]
+    pub exclude_tracks: Option<Vec<usize>>,
+    #[schemars(
+        description = "Optional authored clip ID to isolate across its placements in a clip project"
+    )]
+    pub clip_id: Option<u64>,
+    #[schemars(
+        description = "Optional authored placement ID to isolate in a clip project; when start/end and start_bar/end_bar are omitted, auditions the placement's full span"
+    )]
+    pub placement_id: Option<u64>,
+    #[schemars(description = "Optional authored instrument ID to isolate in a clip project")]
+    pub instrument_id: Option<u64>,
+    #[schemars(
+        description = "Bypass track, bus and master insert effects to hear the dry signal. Default false"
+    )]
+    pub dry: Option<bool>,
+    #[schemars(
         description = "Save the full-rate output as 32-bit float WAV. The inline listening format stays the same"
     )]
     pub float_wav: Option<bool>,
@@ -141,6 +159,11 @@ impl ToolArguments for AuditionRangeArgs {
         "start_bar",
         "end_bar",
         "tracks",
+        "exclude_tracks",
+        "clip_id",
+        "placement_id",
+        "instrument_id",
+        "dry",
         "float_wav",
         "channel",
         "clip_sample_rate",
@@ -148,12 +171,14 @@ impl ToolArguments for AuditionRangeArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-/// Hear a bounded window from an unprocessed clip source, an attached audio reference, or a saved arrangement render. Use exactly one of clip_index from audio_clips_list or an exact path from the current AI conversation. Times are relative to the source file, including for saved renders. Compare with audition_range for the current edited arrangement. Returns inline WAV and the actual source range heard. Does not write the project.
+/// Hear a bounded window from an unprocessed clip source, an attached audio reference, or a saved arrangement render. Use exactly one of clip_index, clip_id (for clip-project sample clips), or an exact retained path from the current AI conversation. Times are relative to the source file, including for saved renders. Compare with audition_range for the current edited arrangement. Returns inline WAV and the actual source range heard. Does not write the project.
 pub struct AuditionClipSourceArgs {
     #[schemars(description = "Zero-based clip index from audio_clips_list")]
     pub clip_index: Option<usize>,
+    #[schemars(description = "Authored sample clip ID from project_get in a clip project")]
+    pub clip_id: Option<u64>,
     #[schemars(
-        description = "Exact absolute path of an attached local audio reference or saved arrangement render from the current AI conversation; omit when using clip_index"
+        description = "Exact absolute path of an attached local audio reference or saved arrangement render from the current AI conversation; omit when using clip_index or clip_id"
     )]
     pub path: Option<String>,
     #[schemars(description = "Nonnegative source time, default 0")]
@@ -170,10 +195,25 @@ impl ToolArguments for AuditionClipSourceArgs {
     const ID: ToolId = ToolId::AuditionClipSource;
     const FIELD_ORDER: &'static [&'static str] = &[
         "clip_index",
+        "clip_id",
         "path",
         "source_start_seconds",
         "duration_seconds",
         "channel",
         "clip_sample_rate",
     ];
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+/// Import a workspace-contained audio file into the conversation's retained audio archive so audio_analyze, audio_compare, analyze_notes, audio_clip_transients, and audition_clip_source can inspect it safely.
+pub struct AudioReferenceAttachArgs {
+    #[schemars(
+        description = "Workspace-relative or workspace-contained absolute path to a local audio file (.wav, .mp3, .flac, .ogg, .aiff)"
+    )]
+    pub path: String,
+}
+
+impl ToolArguments for AudioReferenceAttachArgs {
+    const ID: ToolId = ToolId::AudioReferenceAttach;
+    const FIELD_ORDER: &'static [&'static str] = &["path"];
 }

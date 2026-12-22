@@ -587,7 +587,7 @@ it("previews an audible shared use while reveal keeps the muted preferred placem
   } finally { await store.stopAudition(); }
 });
 
-it("does not offer previews for muted, unplaced, or automation clips", async () => {
+it("offers standalone preview only for unplaced audible definitions", async () => {
   const fade = { id: 5, name: "Fade", content: { Automation: { target: { MasterMix: { control: "Vol" } } } } };
   const spare = { ...dawn, id: 6, name: "Spare" };
   const muted = { ...placed(10, dawn), muted: true };
@@ -596,13 +596,17 @@ it("does not offer previews for muted, unplaced, or automation clips", async () 
   await store.initProject();
   render(() => <><ResourcesToggle /><ResourcesDock /><ContextMenuLayer /></>);
   fireEvent.click(screen.getByRole("button", { name: "Resources" }));
-  for (const name of [/^Dawn,/, /^Fade,/, /^Spare,/]) {
+  for (const name of [/^Dawn,/, /^Fade,/]) {
     fireEvent.contextMenu(screen.getByRole("button", { name }));
     expect(screen.getByRole("menu")).toBeVisible();
     expect(screen.queryByRole("menuitem", { name: /preview/i })).toBeNull();
     closeContextMenu();
   }
   expect(calls("preview_authored")).toBe(0);
+  fireEvent.contextMenu(screen.getByRole("button", { name: /^Spare,/ }));
+  expect(screen.getByRole("menuitem", { name: "Preview clip" })).toBeEnabled();
+  expect(store.clipPreviewTarget(6)?.target).toEqual({ kind: "clip", id: 6 });
+  closeContextMenu();
 });
 
 it("copies a local path and stops only the resource audition when leaving Samples", async () => {

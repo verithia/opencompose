@@ -1,3 +1,5 @@
+import { createPlayheadFollow } from "../utils/playheadFollow";
+import { createRulerScrub } from "../utils/rulerScrub";
 import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import type { ProjectClock } from "../utils/projectClock";
 import { musicalGrid } from "../utils/musicalGrid";
@@ -15,12 +17,22 @@ export function createClipRollGrid(elements: () => { viewport: HTMLElement; grid
   clock: () => ProjectClock, origin: () => number, length: () => number,
   placement: () => PlacementEnd | undefined = () => undefined) {
   const [windowSize, setWindowSize] = createSignal({ width: 0, left: 0, right: 0 });
+  const [usableWidth, setUsableWidth] = createSignal(0);
   let cancel: (() => void) | undefined;
   onCleanup(() => cancel?.());
   onMount(() => {
     const { viewport, grid } = elements();
+    const scrolled = () => { follow.scrolled(); measure(); };
+    const follow = createPlayheadFollow({
+      viewport: () => viewport,
+      width: usableWidth,
+      cursor: () => visible(cursor()) ? (cursor() - origin()) * scale() : -1,
+      playing: () => store.transport().playing || (store.auditionLocalBeats() !== null && store.playbackPlaying()),
+      scrubbing: () => seeking() !== null,
+    });
     function measure() {
       const size = viewport.clientWidth;
+      setUsableWidth(size - grid.offsetLeft);
       const x = viewport.scrollLeft;
       const width = grid.offsetWidth;
       const current = windowSize();
@@ -30,9 +42,9 @@ export function createClipRollGrid(elements: () => { viewport: HTMLElement; grid
     const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(measure);
     observer?.observe(grid);
     observer?.observe(viewport);
-    viewport.addEventListener("scroll", measure, { passive: true });
+    viewport.addEventListener("scroll", scrolled, { passive: true });
     measure();
-    onCleanup(() => { observer?.disconnect(); viewport.removeEventListener("scroll", measure); });
+    onCleanup(() => { observer?.disconnect(); viewport.removeEventListener("scroll", scrolled); });
   });
   const scale = () => windowSize().width / length();
   const marks = createMemo(() => {
@@ -52,9 +64,11 @@ export function createClipRollGrid(elements: () => { viewport: HTMLElement; grid
       <For each={marks().beats}>{q => <span class="ce-beat" style={{ left: left(q) }} />}</For>
     </>;
   }
-  const [seeking, setSeeking] = createSignal<number>();
+  const seeking = store.scrubPosition;
   const [trimming, setTrimming] = createSignal<number>();
-  const cursor = () => seeking() ?? (store.transport().playing ? store.smoothPositionBeats() : store.transport().position_beats);
+  const cursor = () => seeking() ?? store.auditionArrangementBeats() ??
+    (store.authoredSelection()?.kind === "clip" && store.authoredSelection()?.id === store.activeOpenedClip() ? origin() + (store.auditionLocalBeats() ?? 0) :
+      store.transport().playing ? store.smoothPositionBeats() : store.transport().position_beats);
   const visible = (q: number) => q >= origin() && q <= origin() + length();
   // Scrubbing previews only the head. The transport seeks once on release,
   // so a drag never renders or plays anything on the way.
@@ -64,6 +78,10 @@ export function createClipRollGrid(elements: () => { viewport: HTMLElement; grid
       const rect = ruler.getBoundingClientRect();
       return snapQuarterToGrid((x - rect.left) * length() / rect.width, gridDivision());
     };
+    const scrub = createRulerScrub(
+      x => Math.max(0, origin() + Math.min(local(x), length())),
+      () => elements().viewport.focus({ preventScroll: true }),
+    );
     function trim(e: PointerEvent) {
       const edge = placement();
       if (e.button !== 0 || isSecondaryClick(e) || !edge || store.documentLoadPending) return;
@@ -100,23 +118,13 @@ export function createClipRollGrid(elements: () => { viewport: HTMLElement; grid
     return <div class="ce-ruler" ref={ruler} title={i18n.t("arrangement.seek")}
       onContextMenu={event => event.preventDefault()} onPointerDown={e => {
       if (e.button !== 0 || isSecondaryClick(e) || store.documentLoadPending) return;
-      const generation = store.documentIdentity().generation;
       const start = origin();
-      const at = (x: number) => Math.max(0, start + Math.min(local(x), length()));
       cancel?.();
-      setSeeking(at(e.clientX));
-      cancel = beginPointerDrag({ element: ruler, pointerId: e.pointerId, onMove: x => setSeeking(at(x)),
-        onEnd(ok, release) {
-          cancel = undefined;
-          setSeeking(undefined);
-          if (ok && release && generation === store.documentIdentity().generation && start === origin())
-            void store.seek(at(release.clientX));
-        },
-      });
+      scrub.start(e, ruler, () => origin() === start);
     }}>
       <Lines label />
       <Show when={visible(cursor())}>
-        <span class="ce-play-head" classList={{ "ce-seeking": seeking() !== undefined }} style={{ left: left(cursor()) }} />
+        <span class="ce-play-head" classList={{ "ce-seeking": seeking() !== null }} style={{ left: left(cursor()) }} />
       </Show>
       <Show when={placement()}>{edge =>
         <span class="ce-clip-end" role="separator" aria-orientation="vertical" aria-label={i18n.t("pianoroll.resizeEnd")}

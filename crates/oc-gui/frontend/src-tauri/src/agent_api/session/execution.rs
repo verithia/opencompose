@@ -1,12 +1,20 @@
 //! The service slot stays owned through rollback, history sync, publication,
 //! activity recording and the durable final receipt, even after a disconnect.
 use super::{
-    Action, AppState, AppStateInner, Binding, Client, Error, Host, Result, SessionMeta, Value,
-    json,
+    Action, AppState, AppStateInner, Binding, Client, DispatchFailure, Error, Host, Result,
+    SessionMeta, Value, json,
     outcome::{Commit, DocumentEvidence, Stage, archive_preview},
     policy, receipt,
 };
-use crate::{ai::agent_loop::Dispatched, commands::DocumentBase, state, tool_registry::ToolId};
+use crate::{
+    ai::{
+        agent_loop::Dispatched,
+        host_notice::{ExternalCallEntry, MAX_EXTERNAL_ERROR_CHARS, MAX_EXTERNAL_PREVIEW_CHARS},
+    },
+    commands::DocumentBase,
+    state,
+    tool_registry::ToolId,
+};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -191,6 +199,206 @@ enum Delivery {
     Committed { commit: Commit, recorded: bool },
 }
 
+/// Sanitize and bound a backend failure message before sending it across the
+/// session boundary or recording it in GUI activity. Absolute filesystem paths
+/// and line breaks are redacted so host paths or raw DSL are never echoed.
+pub(in crate::agent_api) fn sanitize_error_message(raw: &str) -> String {
+    let collapsed = raw
+        .split_whitespace()
+        .map(|token| {
+            let trimmed = token.trim_matches(|c: char| {
+                matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']')
+            });
+            let is_unix_path = trimmed.starts_with('/') && trimmed.len() > 2;
+            let is_win_path = trimmed.len() > 3
+                && trimmed.as_bytes()[0].is_ascii_alphabetic()
+                && trimmed.as_bytes()[1] == b':'
+                && matches!(trimmed.as_bytes()[2], b'\\' | b'/');
+            if is_unix_path || is_win_path {
+                "[path]"
+            } else {
+                token
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    clip_chars(&collapsed, MAX_EXTERNAL_ERROR_CHARS)
+}
+
+fn clip_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut clipped: String = text.chars().take(max.saturating_sub(1)).collect();
+    clipped.push('…');
+    clipped
+}
+
+fn safe_dsl_path(value: &Value) -> Option<&str> {
+    let path = value.as_str()?;
+    if path.is_empty()
+        || path.len() > 128
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.contains("..")
+    {
+        return None;
+    }
+    Some(path)
+}
+
+pub(in crate::agent_api) fn bounded_args_preview(args: &Value) -> Option<String> {
+    let Some(map) = args.as_object() else {
+        return None;
+    };
+    if map.is_empty() {
+        return None;
+    }
+    let mut redacted = serde_json::Map::new();
+    for (key, value) in map {
+        if matches!(key.as_str(), "dsl" | "expected_dsl" | "new_dsl") {
+            let len = value.as_str().map_or(0, str::len);
+            redacted.insert(key.clone(), json!(format!("[dsl: {len} bytes]")));
+        } else if matches!(key.as_str(), "path" | "reference" | "candidate")
+            && let Some(raw) = value.as_str()
+            && (raw.starts_with('/') || raw.contains('\\'))
+        {
+            let name = std::path::Path::new(raw)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("[path]");
+            redacted.insert(key.clone(), json!(name));
+        } else {
+            redacted.insert(key.clone(), value.clone());
+        }
+    }
+    serde_json::to_string(&Value::Object(redacted))
+        .ok()
+        .map(|s| clip_chars(&s, MAX_EXTERNAL_PREVIEW_CHARS))
+}
+
+pub(in crate::agent_api) fn bounded_result_preview(result: &Value) -> Option<String> {
+    let preview = archive_preview(result);
+    serde_json::to_string(&preview)
+        .ok()
+        .map(|s| clip_chars(&s, MAX_EXTERNAL_PREVIEW_CHARS))
+}
+
+fn structured_tool_failure(
+    index: usize,
+    tool: &str,
+    stage: &'static str,
+    tool_code: Option<&str>,
+    message: Option<String>,
+    result: Option<&Value>,
+) -> Value {
+    let mut reply = json!({
+        "ok": false,
+        "code": Error::ToolFailed,
+        "index": index,
+        "tool": tool,
+        "stage": stage,
+        "tool_code": tool_code,
+    });
+    if let Some(message) = message.filter(|m| !m.is_empty()) {
+        reply["message"] = json!(message);
+    }
+    if let Some(result) = result {
+        if let Some(skill) = result.get("skill").filter(|v| !v.is_null()) {
+            reply["skill"] = skill.clone();
+        }
+        if let Some(path) = result.get("path").and_then(safe_dsl_path) {
+            reply["path"] = json!(path);
+        }
+        if let Some(span) = result
+            .pointer("/diagnostic/span")
+            .or_else(|| result.get("span"))
+            .filter(|v| v.is_object())
+        {
+            reply["span"] = span.clone();
+        }
+        for key in ["expected_revision", "actual_revision", "placement_id"] {
+            if let Some(value) = result.get(key).filter(|v| v.is_u64() || v.is_i64()) {
+                reply[key] = value.clone();
+            }
+        }
+    }
+    reply
+}
+
+fn has_parent_dir(path: &std::path::Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+fn resolve_workspace_input(
+    workspace: &std::path::Path,
+    raw: &str,
+) -> std::result::Result<std::path::PathBuf, DispatchFailure> {
+    if raw.is_empty() {
+        return Err(DispatchFailure::Protocol(Error::InvalidArgs));
+    }
+    let candidate = std::path::Path::new(raw);
+    if has_parent_dir(candidate) {
+        return Err(DispatchFailure::Protocol(Error::Unavailable));
+    }
+    let canonical_ws = workspace
+        .canonicalize()
+        .map_err(|_| DispatchFailure::Protocol(Error::Binding))?;
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        canonical_ws.join(candidate)
+    };
+    let canonical = joined
+        .canonicalize()
+        .map_err(|_| DispatchFailure::Protocol(Error::Archive))?;
+    if !canonical.starts_with(&canonical_ws) || !canonical.is_file() {
+        return Err(DispatchFailure::Protocol(Error::Unavailable));
+    }
+    Ok(canonical)
+}
+
+fn resolve_workspace_output(
+    workspace: &std::path::Path,
+    raw: &str,
+) -> std::result::Result<std::path::PathBuf, DispatchFailure> {
+    if raw.is_empty() {
+        return Err(DispatchFailure::Protocol(Error::InvalidArgs));
+    }
+    let candidate = std::path::Path::new(raw);
+    if has_parent_dir(candidate) {
+        return Err(DispatchFailure::Protocol(Error::Unavailable));
+    }
+    let canonical_ws = workspace
+        .canonicalize()
+        .map_err(|_| DispatchFailure::Protocol(Error::Binding))?;
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        canonical_ws.join(candidate)
+    };
+    // Verify the nearest existing ancestor stays inside the bound workspace
+    // so symlinks or out-of-workspace paths can never be targeted.
+    let mut probe = joined.as_path();
+    while !probe.exists() {
+        let Some(parent) = probe.parent() else {
+            return Err(DispatchFailure::Protocol(Error::Unavailable));
+        };
+        probe = parent;
+    }
+    let canonical_ancestor = probe
+        .canonicalize()
+        .map_err(|_| DispatchFailure::Protocol(Error::Unavailable))?;
+    if !canonical_ancestor.starts_with(&canonical_ws) {
+        return Err(DispatchFailure::Protocol(Error::Unavailable));
+    }
+    let remainder = joined
+        .strip_prefix(probe)
+        .map_err(|_| DispatchFailure::Protocol(Error::Unavailable))?;
+    Ok(canonical_ancestor.join(remainder))
+}
+
 impl Client<'_> {
     fn checkpoint(&self, completed: usize, finalizing: bool) -> Result<Arc<AtomicBool>> {
         let mut control = self.host.control.lock().map_err(|_| Error::Busy)?;
@@ -287,28 +495,119 @@ impl Client<'_> {
         binding: &Binding,
         owner: &str,
         cancel: &AtomicBool,
-    ) -> Result<Dispatched> {
+    ) -> std::result::Result<Dispatched, DispatchFailure> {
         use crate::{content_library, soundfont_store};
         if cancel.load(Ordering::Acquire) {
-            return Err(Error::Cancelled);
+            return Err(DispatchFailure::Protocol(Error::Cancelled));
         }
         match id {
             ToolId::ContentLibraries => {
                 let listing = content_library::list(&content_library::default_catalogue_path())
-                    .map_err(|_| Error::ToolFailed)?;
+                    .map_err(|error| DispatchFailure::tool("catalog", None, error))?;
                 let mut listing = json!(listing);
                 listing["soundfonts"] = json!(
                     soundfont_store::installed(&soundfont_store::dir())
-                        .map_err(|_| Error::ToolFailed)?
+                        .map_err(|error| DispatchFailure::tool("catalog", None, error))?
                 );
                 listing["discovered_soundfonts"] = json!([]);
                 Ok(listing.into())
             }
             ToolId::SoundfontsList => Ok(json!(
                 soundfont_store::registered_listing(&soundfont_store::dir(), &[])
-                    .map_err(|_| Error::ToolFailed)?
+                    .map_err(|error| DispatchFailure::tool("catalog", None, error))?
             )
             .into()),
+            ToolId::AudioReferenceAttach => {
+                let path = args["path"]
+                    .as_str()
+                    .ok_or(DispatchFailure::Protocol(Error::InvalidArgs))?;
+                self.host
+                    .store
+                    .attach_reference_audio(&binding.session, &binding.workspace, path)
+                    .map(Dispatched::from)
+                    .map_err(|error| DispatchFailure::tool("reference", None, error))
+            }
+            ToolId::AuditionClipSource | ToolId::AudioClipTransients => {
+                if let Some(path) = args.get("path").and_then(Value::as_str) {
+                    let retained = self
+                        .host
+                        .store
+                        .terminal_render(&binding.session, path)
+                        .map_err(|_| DispatchFailure::Protocol(Error::Archive))?;
+                    let mut scoped = args.clone();
+                    scoped["path"] = json!(retained);
+                    if id == ToolId::AuditionClipSource {
+                        let start = scoped["source_start_seconds"].as_f64().unwrap_or(0.0);
+                        let duration = scoped["duration_seconds"].as_f64().unwrap_or(8.0);
+                        let channel = crate::commands::AuditionChannel::parse(
+                            scoped["channel"].as_str().unwrap_or("mono"),
+                        )
+                        .map_err(|error| DispatchFailure::tool("audition", None, error))?;
+                        let target_rate = scoped["clip_sample_rate"]
+                            .as_u64()
+                            .and_then(|v| u32::try_from(v).ok())
+                            .unwrap_or(crate::commands::AUDITION_SAMPLE_RATE)
+                            .clamp(8_000, 48_000);
+                        let mut result = serde_json::to_value(
+                            crate::commands::audition_source_window(
+                                &retained,
+                                None,
+                                start,
+                                duration,
+                                channel,
+                                target_rate,
+                            )
+                            .map_err(|error| DispatchFailure::tool("audition", None, error))?,
+                        )
+                        .map_err(|error| {
+                            DispatchFailure::tool("audition", None, error.to_string())
+                        })?;
+                        result["archived_render"] = json!(true);
+                        return Ok(Dispatched::from(result));
+                    }
+                    let result = crate::commands::measure_audio_clip_transients(
+                        &retained,
+                        scoped["source_start_seconds"].as_f64().unwrap_or(0.0),
+                        scoped["duration_seconds"].as_f64().unwrap_or(30.0),
+                        scoped["limit"]
+                            .as_u64()
+                            .and_then(|v| usize::try_from(v).ok())
+                            .unwrap_or(24),
+                    )
+                    .map_err(|error| DispatchFailure::tool("analysis", None, error))?;
+                    return serde_json::to_value(result)
+                        .map(Dispatched::from)
+                        .map_err(|error| {
+                            DispatchFailure::tool("analysis", None, error.to_string())
+                        });
+                }
+                (self.dispatch)(id, args, owner)
+            }
+            ToolId::RenderRange => {
+                let raw_path = args["path"]
+                    .as_str()
+                    .ok_or(DispatchFailure::Protocol(Error::InvalidArgs))?;
+                let resolved = resolve_workspace_output(&binding.workspace, raw_path)?;
+                let mut scoped = args.clone();
+                scoped["path"] = json!(resolved);
+                (self.dispatch)(id, &scoped, owner)
+            }
+            ToolId::SeparateStems => {
+                let raw_path = args["path"]
+                    .as_str()
+                    .ok_or(DispatchFailure::Protocol(Error::InvalidArgs))?;
+                let input = match self.host.store.terminal_render(&binding.session, raw_path) {
+                    Ok(retained) => retained,
+                    Err(_) => resolve_workspace_input(&binding.workspace, raw_path)?,
+                };
+                let mut scoped = args.clone();
+                scoped["path"] = json!(input);
+                if let Some(raw_out) = args.get("out_dir").and_then(Value::as_str) {
+                    let out = resolve_workspace_output(&binding.workspace, raw_out)?;
+                    scoped["out_dir"] = json!(out);
+                }
+                (self.dispatch)(id, &scoped, owner)
+            }
             ToolId::AnalyzeNotes | ToolId::AudioAnalyze | ToolId::AudioCompare => {
                 let keys: &[&str] = if id == ToolId::AudioCompare {
                     &["reference", "candidate"]
@@ -318,19 +617,21 @@ impl Client<'_> {
                 let mut scoped = args.clone();
                 for &key in keys {
                     if cancel.load(Ordering::Acquire) {
-                        return Err(Error::Cancelled);
+                        return Err(DispatchFailure::Protocol(Error::Cancelled));
                     }
-                    let path = args[key].as_str().ok_or(Error::InvalidArgs)?;
+                    let path = args[key]
+                        .as_str()
+                        .ok_or(DispatchFailure::Protocol(Error::InvalidArgs))?;
                     let retained = self
                         .host
                         .store
                         .terminal_render(&binding.session, path)
-                        .map_err(|_| Error::Archive)?;
+                        .map_err(|_| DispatchFailure::Protocol(Error::Archive))?;
                     scoped[key] = json!(retained);
                 }
                 crate::agent_tools::audio_analysis::dispatch_cancellable(id, &scoped, Some(cancel))
                     .map(Dispatched::from)
-                    .map_err(|_| Error::ToolFailed)
+                    .map_err(|error| DispatchFailure::tool("analysis", None, error))
             }
             _ => (self.dispatch)(id, args, owner),
         }
@@ -367,22 +668,27 @@ impl Client<'_> {
         let audition = first == ToolId::AuditionRange;
         let owner = state::terminal_owner(&binding.session);
         if edit {
-            let ready = (self.ready)(super::permit::Preflight {
+            let outcome = self.ready.call(super::permit::Preflight {
                 version,
                 cancel: self.checkpoint(0, false)?,
             });
             self.checkpoint(0, false)?;
-            if !ready {
-                return Err(Error::PendingDraft);
+            match outcome {
+                super::permit::AskOutcome::Admitted => {}
+                super::permit::AskOutcome::Refused => return Err(Error::PendingDraft),
+                super::permit::AskOutcome::TimedOut => return Err(Error::UiUnresponsive),
             }
         }
         let writing = edit.then(|| self.state.terminal_edit());
         let desktop = !self.host.standalone();
-        let (mut before, base) = {
+        let (mut before, base, initial_clip_base) = {
             let inner = self.checked_document(binding, version, meta, false)?;
             (
                 (history && desktop).then(|| super::super::DesktopProjectBase::capture(&inner)),
                 DocumentBase::capture(&inner),
+                crate::agent_tools::clips::ClipInput::capture(&inner)
+                    .and_then(|input| input.staged_base())
+                    .map(|b| json!(b)),
             )
         };
         if edit && self.host.standalone() {
@@ -394,8 +700,34 @@ impl Client<'_> {
         } else {
             None
         };
+        let operation = receipt.operation();
+        let started_calls: Vec<ExternalCallEntry> = calls
+            .iter()
+            .map(|call| ExternalCallEntry {
+                tool: call.id.name().to_owned(),
+                args_preview: bounded_args_preview(&call.args),
+                ok: true,
+                error_code: None,
+                error_message: None,
+                result_preview: None,
+                result_sha: None,
+                warnings: 0,
+                changed: false,
+            })
+            .collect();
+        (self.emit_activity)(json!({
+            "external_activity": {
+                "session_id": binding.session,
+                "operation": operation,
+                "source": "terminal",
+                "status": "running",
+                "revision": revision,
+                "calls": started_calls,
+            }
+        }));
         let mut handoff = Handoff::default();
         let mut results = Vec::new();
+        let mut call_entries = Vec::with_capacity(calls.len());
         let mut size = 0usize;
         let mut staged_epoch = version.epoch;
         let mut clip_edit = None;
@@ -406,12 +738,25 @@ impl Client<'_> {
                 // The client sees only the batch base. A no-op can leave the
                 // provisional epoch unchanged, so carry it from the last result.
                 call.args["expected_content_epoch"] = json!(staged_epoch);
+            } else if index > 0
+                && matches!(call.id, ToolId::ProjectEdit | ToolId::ProjectInsert)
+                && let Some(ref initial) = initial_clip_base
+                && call.args.get("base") == Some(initial)
+                && let Some(provisional) =
+                    crate::agent_tools::clips::ClipInput::capture(&self.state.lock_inner())
+                        .and_then(|input| input.staged_base())
+            {
+                // Multi-call batches pass the published base from before step 0.
+                // Advance it to the exact live provisional base so sequential
+                // scoped edits/inserts compose atomically without a stale error.
+                call.args["base"] = json!(provisional);
             }
             super::super::guard_mutation(self.state, call.id.name(), &call.args, &owner)
                 .map_err(|_| Error::Busy)?;
             if history {
                 receipt.start()?;
             }
+            let args_preview = bounded_args_preview(&call.args);
             let result = if audition {
                 super::super::dispatch_audition(
                     self.state,
@@ -420,7 +765,9 @@ impl Client<'_> {
                     Some(cancel.clone()),
                 )
                 .map(Dispatched::from)
-                .map_err(|_| Error::ToolFailed)
+                .map_err(|error| {
+                    DispatchFailure::tool("render", error.kind.map(str::to_owned), error.message)
+                })
             } else {
                 self.dispatch_scoped(call.id, &call.args, binding, &owner, &cancel)
             };
@@ -428,9 +775,84 @@ impl Client<'_> {
                 handoff.0 = delivery.value["source_render"].as_str().map(Into::into);
             }
             if cancel.load(Ordering::Acquire) {
+                (self.emit_activity)(json!({
+                    "external_activity": {
+                        "session_id": binding.session,
+                        "operation": operation,
+                        "source": "terminal",
+                        "status": "cancelled",
+                        "revision": revision,
+                        "calls": started_calls,
+                    }
+                }));
                 return Err(Error::Cancelled);
             }
-            let dispatched = result?;
+            let dispatched = match result {
+                Ok(dispatched) => dispatched,
+                Err(DispatchFailure::Protocol(error)) => {
+                    let message = format!("{error:?}");
+                    call_entries.push(ExternalCallEntry {
+                        tool: call.id.name().to_owned(),
+                        args_preview,
+                        ok: false,
+                        error_code: serde_json::to_value(error)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_owned)),
+                        error_message: Some(sanitize_error_message(&message)),
+                        result_preview: None,
+                        result_sha: None,
+                        warnings: 0,
+                        changed: false,
+                    });
+                    (self.emit_activity)(json!({
+                        "external_activity": {
+                            "session_id": binding.session,
+                            "operation": operation,
+                            "source": "terminal",
+                            "status": "failed",
+                            "revision": revision,
+                            "calls": call_entries,
+                        }
+                    }));
+                    return Err(error);
+                }
+                Err(DispatchFailure::Tool {
+                    stage,
+                    code,
+                    message,
+                }) => {
+                    let safe = sanitize_error_message(&message);
+                    call_entries.push(ExternalCallEntry {
+                        tool: call.id.name().to_owned(),
+                        args_preview,
+                        ok: false,
+                        error_code: code.clone().or_else(|| Some("tool_failed".into())),
+                        error_message: Some(safe.clone()),
+                        result_preview: None,
+                        result_sha: None,
+                        warnings: 0,
+                        changed: false,
+                    });
+                    (self.emit_activity)(json!({
+                        "external_activity": {
+                            "session_id": binding.session,
+                            "operation": operation,
+                            "source": "terminal",
+                            "status": "failed",
+                            "revision": revision,
+                            "calls": call_entries,
+                        }
+                    }));
+                    return Ok(Delivery::Reply(structured_tool_failure(
+                        index,
+                        call.id.name(),
+                        stage,
+                        code.as_deref(),
+                        Some(safe),
+                        None,
+                    )));
+                }
+            };
             if keep_edit_receipt {
                 clip_edit = dispatched.clip_edit;
             }
@@ -447,28 +869,73 @@ impl Client<'_> {
                 return Err(Error::TooLarge);
             }
             if result["ok"] == false || result["valid"] == false {
-                // A failure is a typed refusal. Never echo user DSL or
-                // untrusted text from an exception as a transport diagnostic.
-                return Ok(Delivery::Reply(
-                    json!({"ok":false,"code":Error::ToolFailed,"index":index,
-                    "tool_code":result["code"],"skill":result["skill"]}),
-                ));
+                let tool_code = result["code"].as_str().map(str::to_owned);
+                let raw_msg = result["error"]
+                    .as_str()
+                    .or_else(|| {
+                        result
+                            .pointer("/diagnostic/message")
+                            .and_then(Value::as_str)
+                    })
+                    .or_else(|| result["message"].as_str());
+                let safe = raw_msg.map(sanitize_error_message);
+                call_entries.push(ExternalCallEntry {
+                    tool: call.id.name().to_owned(),
+                    args_preview,
+                    ok: false,
+                    error_code: tool_code.clone().or_else(|| Some("tool_failed".into())),
+                    error_message: safe.clone(),
+                    result_preview: None,
+                    result_sha: None,
+                    warnings: 0,
+                    changed: false,
+                });
+                (self.emit_activity)(json!({
+                    "external_activity": {
+                        "session_id": binding.session,
+                        "operation": operation,
+                        "source": "terminal",
+                        "status": "failed",
+                        "revision": revision,
+                        "calls": call_entries,
+                    }
+                }));
+                return Ok(Delivery::Reply(structured_tool_failure(
+                    index,
+                    call.id.name(),
+                    "validate",
+                    tool_code.as_deref(),
+                    safe,
+                    Some(&result),
+                )));
             }
             if placements {
                 staged_epoch = result["content_epoch"].as_u64().ok_or(Error::ToolFailed)?;
             }
+            let warnings = result["warnings"].as_array().map_or(0, Vec::len);
             if edit {
                 // Mutation snapshots belong to the GUI event. The caller
                 // receives the final revision, never a provisional snapshot.
                 let mut receipt =
                     json!({"tool":call.id.name(),"warnings":result["warnings"].take()});
-                for key in ["warning_count", "next_warning_offset"] {
+                for key in ["warning_count", "next_warning_offset", "created"] {
                     if let Some(value) = result.get_mut(key) {
                         receipt[key] = value.take();
                     }
                 }
                 result = receipt;
             }
+            call_entries.push(ExternalCallEntry {
+                tool: call.id.name().to_owned(),
+                args_preview,
+                ok: true,
+                error_code: None,
+                error_message: None,
+                result_preview: bounded_result_preview(&result),
+                result_sha: None,
+                warnings,
+                changed: edit,
+            });
             size = size.saturating_add(result.to_string().len());
             if size > receipt::MAX_RESULT - 4096 {
                 return Err(Error::TooLarge);
@@ -528,6 +995,7 @@ impl Client<'_> {
         let history = changed
             .then(|| state::HistoryCursor::captured(&inner.undo))
             .flatten();
+        let history_entry_id = changed.then(|| inner.undo.mark().at).flatten();
         // A clip batch can return to its original text and IDs with a new
         // epoch. The desktop still needs the committed base for its next edit.
         let refresh_base = edit && inner.authored.is_some() && current.epoch != version.epoch;
@@ -575,9 +1043,24 @@ impl Client<'_> {
 
         if !edit && !audition {
             reply["result"] = result;
+            (self.emit_activity)(json!({
+                "external_activity": {
+                    "session_id": binding.session,
+                    "operation": operation,
+                    "source": "terminal",
+                    "status": "done",
+                    "revision": current.revision,
+                    "calls": call_entries,
+                }
+            }));
             return Ok(Delivery::Reply(reply));
         }
 
+        if !changed {
+            for entry in &mut call_entries {
+                entry.changed = false;
+            }
+        }
         if audition {
             receipt.start()?;
         }
@@ -599,6 +1082,8 @@ impl Client<'_> {
             host: binding.host.clone(),
             destination,
             document,
+            calls: call_entries,
+            history_entry_id,
             version: current,
             acknowledged: Stage::Pending,
             audition,
@@ -623,14 +1108,23 @@ impl Client<'_> {
         }
         drop(writing);
         commit.reply["ui_synced"] = json!(update.as_ref().is_none_or(self.notify));
-        self.settle_archive(
-            binding,
-            &receipt.operation(),
-            tools,
-            &mut commit,
-            &mut result,
-            false,
-        );
+        // End the desktop UI hold immediately after publishing the committed
+        // document so slower `.sessions.lock` archival or receipt fsyncs never
+        // stall interactive editing or trigger false timeout banners.
+        (self.release_ui)();
+        self.settle_archive(binding, &operation, tools, &mut commit, &mut result, false);
+        if commit.archived == Stage::Skipped {
+            (self.emit_activity)(json!({
+                "external_activity": {
+                    "session_id": binding.session,
+                    "operation": operation,
+                    "source": "terminal",
+                    "status": "done",
+                    "revision": current.revision,
+                    "calls": commit.calls,
+                }
+            }));
+        }
         commit.reply["result"] = result;
         Ok(Delivery::Committed { commit, recorded })
     }

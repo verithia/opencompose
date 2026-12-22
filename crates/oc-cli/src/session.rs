@@ -507,6 +507,8 @@ fn launch_failure(exit: Option<i32>) -> &'static str {
         Some(7) => access_error(FileAccess::Denied),
         Some(8) => access_error(FileAccess::TimedOut),
         Some(9) => access_error(FileAccess::Unavailable),
+        Some(10) => "project_in_use",
+        Some(11) => "session_in_use",
         _ => "start_failed",
     }
 }
@@ -655,6 +657,8 @@ mod tests {
         assert_eq!(launch_failure(Some(3)), "busy");
         assert_eq!(launch_failure(Some(4)), "binding");
         assert_eq!(launch_failure(Some(5)), "project");
+        assert_eq!(launch_failure(Some(10)), "project_in_use");
+        assert_eq!(launch_failure(Some(11)), "session_in_use");
         assert_eq!(launch_failure(None), "start_failed");
         std::fs::create_dir(&project).unwrap();
         assert_eq!(session().run(|_, _| panic!()), Err("path"));

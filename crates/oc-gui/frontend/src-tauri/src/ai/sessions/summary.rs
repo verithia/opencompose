@@ -125,12 +125,25 @@ pub(super) fn compaction_input(view: &[Value], split: usize) -> String {
 fn input_line(view: &[Value], index: usize, message: &Value) -> Option<String> {
     let line = match message["role"].as_str() {
         Some("user") => {
-            let plain = plain_message(message)?;
-            let content = collapse(plain["content"].as_str().unwrap_or_default());
-            if content.is_empty() {
+            if let Some(plain) = plain_message(message) {
+                let content = collapse(plain["content"].as_str().unwrap_or_default());
+                if content.is_empty() {
+                    return None;
+                }
+                format!("User: {content}")
+            } else if matches!(
+                super::message_protocol::notice(message),
+                Some(crate::ai::host_notice::HostNotice::ExternalActivity { .. })
+            ) || message["terminal_operation"].is_string()
+            {
+                let content = collapse(message["content"].as_str().unwrap_or_default());
+                if content.is_empty() {
+                    return None;
+                }
+                format!("External: {content}")
+            } else {
                 return None;
             }
-            format!("User: {content}")
         }
         Some("assistant") => {
             let mut line = String::new();

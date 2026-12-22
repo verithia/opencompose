@@ -89,8 +89,18 @@
           "type": "integer"
         },
         "owner_id": {
-          "description": "Optional owner ID. Track for placements, clip for instruments or points, instrument for events, instrument or sample clip or bus for outputs and routes.",
+          "description": "Optional owner ID. Track for placements/active_range, clip for instruments or points, instrument for events, instrument or sample clip or bus for outputs and routes.",
           "minimum": 0.0,
+          "type": "integer"
+        },
+        "start_bar": {
+          "description": "Optional 1-indexed inclusive start bar for active_range, coincident_triggers, or placements.",
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "end_bar": {
+          "description": "Optional 1-indexed exclusive end bar for active_range, coincident_triggers, or placements.",
+          "minimum": 2.0,
           "type": "integer"
         },
         "offset": {
@@ -110,6 +120,8 @@
             "summary",
             "targets",
             "placements",
+            "active_range",
+            "coincident_triggers",
             "instruments",
             "outputs",
             "routes",
@@ -139,8 +151,13 @@
     "description": "Estimate attack times in the original media of a project clip, before offset, stretch, or warp. Returns source duration, timing resolution, analyzed end, and candidate source_seconds ranked by strength. Use source_seconds for warp anchors and audition to verify musical placement.",
     "inputSchema": {
       "additionalProperties": false,
-      "description": "Estimate attack times in the original media of a project clip, before offset, stretch, or warp. Returns source duration, timing resolution, analyzed end, and candidate source_seconds ranked by strength. Use source_seconds for warp anchors and audition to verify musical placement.",
+      "description": "Estimate attack times in the original media of a project clip or retained conversation audio file, before offset, stretch, or warp. Returns source duration, timing resolution, analyzed end, and candidate source_seconds ranked by strength. Supply exactly one of clip_index, clip_id (for clip-project sample clips), or path (retained render/reference).",
       "properties": {
+        "clip_id": {
+          "description": "Authored sample clip ID from project_get in a clip project",
+          "minimum": 0.0,
+          "type": "integer"
+        },
         "clip_index": {
           "description": "Zero-based clip index from audio_clips_list",
           "type": "integer"
@@ -153,14 +170,16 @@
           "description": "Maximum candidates, 1–128, default 24",
           "type": "integer"
         },
+        "path": {
+          "description": "Retained source_render or attached reference audio path from this conversation",
+          "type": "string"
+        },
         "source_start_seconds": {
           "description": "Nonnegative source time to start searching, default 0",
           "type": "number"
         }
       },
-      "required": [
-        "clip_index"
-      ],
+      "required": [],
       "type": "object"
     },
     "name": "audio_clip_transients"
@@ -1379,6 +1398,66 @@
       "type": "object"
     },
     "name": "project_edit"
+  },
+  {
+    "description": "Insert one or more new top-level DSL definitions (@preset, @clip, @track, @bus, @section, @group, @master) into a clip project without rewriting the root project. Returns the created target IDs.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "description": "Insert one or more new top-level DSL definitions (@preset, @clip, @track, @bus, @section, @group, @master) into a clip project without rewriting the root project.",
+      "properties": {
+        "after": {
+          "default": null,
+          "description": "Optional existing top-level target path (e.g. clip:12, track:3, preset:2) to insert immediately after. Omit to append at the end of the project.",
+          "type": "string"
+        },
+        "base": {
+          "additionalProperties": false,
+          "default": null,
+          "description": "Published base supplied by clip document inspection.",
+          "properties": {
+            "content_epoch": {
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "document_start": {
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "revision": {
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "source_sha256": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "content_epoch",
+            "document_start",
+            "revision",
+            "source_sha256"
+          ],
+          "type": "object"
+        },
+        "dsl": {
+          "description": "One or more top-level DSL declarations to insert.",
+          "type": "string"
+        },
+        "expected_dsl": {
+          "description": "Exact project_dsl text, a legacy alternative to base in clip documents.",
+          "type": "string"
+        },
+        "expected_revision": {
+          "description": "Project revision guard; the call fails if the project moved to another revision",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "dsl"
+      ],
+      "type": "object"
+    },
+    "name": "project_insert"
   },
   {
     "description": "Extract a DSL subtree without changing the project; path grammar is described by `read_skill dsl-subtree-paths`.",
@@ -3026,10 +3105,19 @@
           "description": "Which side to hear: mono (downmix, default), left, right or stereo",
           "type": "string"
         },
+        "clip_id": {
+          "description": "Optional authored clip ID to isolate across its placements in a clip project",
+          "minimum": 0.0,
+          "type": "integer"
+        },
         "clip_sample_rate": {
           "description": "Inline clip rate in Hz, 8000..48000; default 16000",
           "minimum": 0.0,
           "type": "integer"
+        },
+        "dry": {
+          "description": "Bypass track, bus and master insert effects to hear the dry signal. Default false",
+          "type": "boolean"
         },
         "end": {
           "description": "Range end in seconds; at most 600 s after start",
@@ -3040,13 +3128,31 @@
           "minimum": 0.0,
           "type": "integer"
         },
+        "exclude_tracks": {
+          "description": "Optional zero-based track positions to exclude from the mix (complementary to tracks; do not combine with tracks)",
+          "items": {
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
         "float_wav": {
           "description": "Save the full-rate output as 32-bit float WAV. The inline listening format stays the same",
           "type": "boolean"
         },
+        "instrument_id": {
+          "description": "Optional authored instrument ID to isolate in a clip project",
+          "minimum": 0.0,
+          "type": "integer"
+        },
         "path": {
           "description": "Output master WAV path; omit for a bounded scratch path the app may reclaim",
           "type": "string"
+        },
+        "placement_id": {
+          "description": "Optional authored placement ID to isolate in a clip project; when start/end and start_bar/end_bar are omitted, auditions the placement's full span",
+          "minimum": 0.0,
+          "type": "integer"
         },
         "start": {
           "description": "Range start in seconds; use with end",
@@ -3072,14 +3178,19 @@
     "name": "audition_range"
   },
   {
-    "description": "Hear a bounded window from an unprocessed clip source, an attached audio reference, or a saved arrangement render. Use exactly one of clip_index from audio_clips_list or an exact path from the current AI conversation. Times are relative to the source file, including for saved renders. Compare with audition_range for the current edited arrangement. Returns inline WAV and the actual source range heard. Does not write the project.",
+    "description": "Hear a bounded window from an unprocessed clip source, an attached audio reference, or a saved arrangement render. Use exactly one of clip_index, clip_id (for clip-project sample clips), or an exact retained path from the current conversation. Times are relative to the source file. Returns inline WAV and the actual source range heard. Does not write the project.",
     "inputSchema": {
       "additionalProperties": false,
-      "description": "Hear a bounded window from an unprocessed clip source, an attached audio reference, or a saved arrangement render. Use exactly one of clip_index from audio_clips_list or an exact path from the current AI conversation. Times are relative to the source file, including for saved renders. Compare with audition_range for the current edited arrangement. Returns inline WAV and the actual source range heard. Does not write the project.",
+      "description": "Hear a bounded window from an unprocessed clip source, an attached audio reference, or a saved arrangement render. Use exactly one of clip_index, clip_id (for clip-project sample clips), or an exact retained path from the current AI conversation. Times are relative to the source file, including for saved renders. Compare with audition_range for the current edited arrangement. Returns inline WAV and the actual source range heard. Does not write the project.",
       "properties": {
         "channel": {
           "description": "Mono (default), left, right, or stereo",
           "type": "string"
+        },
+        "clip_id": {
+          "description": "Authored sample clip ID from project_get in a clip project",
+          "minimum": 0.0,
+          "type": "integer"
         },
         "clip_index": {
           "description": "Zero-based clip index from audio_clips_list",
@@ -3096,7 +3207,7 @@
           "type": "number"
         },
         "path": {
-          "description": "Exact absolute path of an attached local audio reference or saved arrangement render from the current AI conversation; omit when using clip_index",
+          "description": "Exact absolute path of an attached local audio reference or saved arrangement render from the current AI conversation; omit when using clip_index or clip_id",
           "type": "string"
         },
         "source_start_seconds": {
@@ -3108,6 +3219,24 @@
       "type": "object"
     },
     "name": "audition_clip_source"
+  },
+  {
+    "description": "Import a workspace-contained audio file (WAV, MP3, FLAC, OGG, AIFF) into the conversation's retained audio archive and return its source_render path for audio_analyze, audio_compare, analyze_notes, audio_clip_transients, and audition_clip_source.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "description": "Import a workspace-contained audio file into the conversation's retained audio archive so audio_analyze, audio_compare, analyze_notes, audio_clip_transients, and audition_clip_source can inspect it safely.",
+      "properties": {
+        "path": {
+          "description": "Workspace-relative or workspace-contained absolute path to a local audio file (.wav, .mp3, .flac, .ogg, .aiff)",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "name": "audio_reference_attach"
   },
   {
     "description": "Analyze audio levels, spectrum and silence. Peaks and levels are not notes; for note events (start, end, midi, name, cents, confidence) call `analyze_notes`, and use `audition_range` to hear a project render. Set beat_grid for pulse evidence only: tempo candidates and observed attack anchors in a 4–30 second passage. Confirm meter and downbeat before editing. Use transients instead to measure attacks in a bounded source or rendered file passage. Results are in file seconds. Use level_window for raw sample peak and RMS on a short window, such as the last 40 ms before a hit. Use mono_fold for unlevelled octave-band loss when stereo is folded to (L+R)/2.",

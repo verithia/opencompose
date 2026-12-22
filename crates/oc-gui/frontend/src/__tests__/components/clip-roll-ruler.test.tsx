@@ -93,7 +93,7 @@ it("keeps every line in place through zoom and scroll and bounds work to the vis
   expect(beats()).toEqual([]);
 });
 
-it("drags the play head silently and seeks once on release", () => {
+it("drags the play head silently and seeks once on release", async () => {
   const seek = vi.spyOn(store, "seek").mockResolvedValue(true);
   store.adoptTransport({ playing: false, position_beats: 4.5, position_seconds: 0, duration_seconds: 30 });
   const { ruler } = mount();
@@ -111,6 +111,8 @@ it("drags the play head silently and seeks once on release", () => {
   fireEvent.pointerUp(window, { pointerId: 9, clientX: 905 });
   expect(seek).toHaveBeenCalledTimes(1);
   expect(seek).toHaveBeenCalledWith(origin + 9);
+  expect(head()).toHaveClass("ce-seeking");
+  await Promise.resolve();
   expect(head()).not.toHaveClass("ce-seeking");
   // A cancelled scrub seeks nothing.
   fireEvent.pointerDown(head(), { button: 0, pointerId: 10, clientX: 300 });
@@ -186,4 +188,19 @@ it("discards a held trim when a newer resize leaves the placement origin unchang
   fireEvent.pointerMove(window, { pointerId: 8, clientX: 1010 });
   fireEvent.pointerUp(window, { pointerId: 8, clientX: 1010 });
   expect(trim).toHaveBeenCalledExactlyOnceWith(origin + 10, live.revision);
+});
+
+it("shares the timeline scrub cursor and keeps it visible across both roll edges", () => {
+  const { viewport, ruler } = mount(4800);
+  try {
+    store.setScrubPosition(origin + 10);
+    expect(viewport.scrollLeft).toBeGreaterThan(0);
+    expect(ruler.querySelector(".ce-play-head")).toHaveClass("ce-seeking");
+    store.setScrubPosition(origin);
+    expect(viewport.scrollLeft).toBe(0);
+    store.setScrubPosition(origin - 1);
+    expect(ruler.querySelector(".ce-play-head")).toBeNull();
+  } finally {
+    store.setScrubPosition(null);
+  }
 });

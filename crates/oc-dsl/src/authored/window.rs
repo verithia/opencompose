@@ -37,6 +37,15 @@ impl Project {
             ..defaults
         }
     }
+
+    /// Resolve a placement's musical `[start, end)` quarter-note window using
+    /// the project clock, matching the validator's exact window calculation.
+    pub fn placement_window(&self, placement: &Placement) -> Option<(Rational, Rational)> {
+        let clock = Clock::new(&self.properties()).ok()?;
+        let (start, _period, total) = clock.span(placement).ok()?;
+        let end = start.checked_add(total).ok()?;
+        Some((start, end))
+    }
 }
 
 pub(super) struct Clock(pub ProjectClock);

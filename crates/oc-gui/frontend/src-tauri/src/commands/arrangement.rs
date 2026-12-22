@@ -992,6 +992,31 @@ pub(crate) fn audio_clip_source_path(
     oc_engine::audio_clip::resolve_path(&clip.file, root)
 }
 
+/// Resolve the source media path of an authored sample clip by typed clip ID.
+pub(crate) fn clip_sample_source_path(
+    state: &AppState,
+    clip_id: u64,
+) -> Result<std::path::PathBuf, String> {
+    let inner = state.lock_inner();
+    let doc = inner
+        .authored
+        .as_ref()
+        .ok_or("clip_id is only available in clip projects")?;
+    let clip = doc
+        .project
+        .definitions()
+        .find(|def| def.id.0 == clip_id)
+        .ok_or_else(|| format!("Clip {clip_id} not found"))?;
+    let oc_dsl::authored::ClipContent::Sample(sample) = &clip.content else {
+        return Err(format!(
+            "Clip {clip_id} ('{}') is not a sample clip",
+            clip.name
+        ));
+    };
+    let root = inner.file_path.as_deref().and_then(std::path::Path::parent);
+    oc_engine::audio_clip::resolve_path(&sample.sample, root)
+}
+
 pub(crate) fn measure_audio_clip_transients(
     path: &std::path::Path,
     source_start_seconds: f64,

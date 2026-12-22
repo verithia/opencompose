@@ -334,6 +334,92 @@ pub(super) fn replacement_in_session(
     Ok((candidate, original))
 }
 
+/// Insert one or more top-level DSL declarations (`@preset`, `@clip`, `@track`,
+/// `@bus`, `@section`, `@group`, `@master`) at end of file or immediately after
+/// a named top-level target, returning the reconciled candidate and every newly
+/// allocated target hit.
+pub(super) fn insert_in_session(
+    document: &ClipDocument,
+    source: &str,
+    after: Option<&str>,
+    dsl: &str,
+) -> Result<(Candidate, Vec<Hit>), Issue> {
+    let snippet = dsl.trim();
+    if snippet.is_empty() {
+        return Err(Issue::refusal(
+            "clip.scope",
+            "Pass one or more top-level DSL blocks (starting with @preset, @clip, @track, @bus, @section, @group, or @master).",
+        ));
+    }
+    let first_non_comment = snippet
+        .lines()
+        .map(str::trim_end)
+        .find(|line| !line.trim().is_empty() && !line.trim_start().starts_with("//"));
+    let Some(header) = first_non_comment else {
+        return Err(Issue::refusal(
+            "clip.scope",
+            "Insert snippet must contain at least one top-level declaration.",
+        ));
+    };
+    if !header.starts_with('@') {
+        return Err(Issue::refusal(
+            "clip.scope",
+            "Top-level declarations in project_insert must start at column 0 with '@'.",
+        ));
+    }
+    let insert_at = if let Some(after_path) = after {
+        let readback = document.session.as_ref().and_then(|s| s.readback(source));
+        let region = locate_for_edit(
+            &document.project,
+            source,
+            after_path,
+            readback,
+            document.session.as_ref(),
+        )?;
+        let at_col_zero =
+            region.bytes.start == 0 || source.as_bytes()[region.bytes.start - 1] == b'\n';
+        if !at_col_zero {
+            return Err(Issue::refusal(
+                "clip.scope",
+                "The 'after' anchor must be a top-level declaration (track, clip, preset, bus, or master).",
+            ));
+        }
+        region.bytes.end
+    } else {
+        source.len()
+    };
+
+    let mut next_source = String::with_capacity(source.len() + snippet.len() + 4);
+    let head = source[..insert_at].trim_end_matches('\n');
+    let tail = &source[insert_at..];
+    next_source.push_str(head);
+    if !head.is_empty() {
+        next_source.push_str("\n\n");
+    }
+    next_source.push_str(snippet);
+    if tail.trim().is_empty() {
+        next_source.push('\n');
+    } else {
+        next_source.push_str("\n\n");
+        next_source.push_str(tail.trim_start_matches('\n'));
+    }
+
+    let candidate = Candidate::parse_edit(next_source, &document.project)?;
+    let mut existing = std::collections::HashSet::new();
+    let _ = visit(&document.project, |hit| {
+        existing.insert((hit.kind, hit.id));
+        Ok::<(), ()>(())
+    });
+    let mut created = Vec::new();
+    let _ = visit(&candidate.document.project, |hit| {
+        if !existing.contains(&(hit.kind, hit.id)) {
+            created.push(hit);
+        }
+        Ok::<(), ()>(())
+    });
+    Ok((candidate, created))
+}
+
 fn replace_region(
     source: &str,
     bytes: Range<usize>,
