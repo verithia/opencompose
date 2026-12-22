@@ -248,9 +248,7 @@ fn safe_dsl_path(value: &Value) -> Option<&str> {
 }
 
 pub(in crate::agent_api) fn bounded_args_preview(args: &Value) -> Option<String> {
-    let Some(map) = args.as_object() else {
-        return None;
-    };
+    let map = args.as_object()?;
     if map.is_empty() {
         return None;
     }

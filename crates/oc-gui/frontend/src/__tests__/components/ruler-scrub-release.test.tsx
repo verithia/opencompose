@@ -53,7 +53,22 @@ it.each([[".timeline-ruler", Timeline], [".pianoroll-ruler", PianoRoll]] as cons
 );
 
 describe("timeline ruler scrub", () => {
+  it("does not mute when scrubbing while transport is stopped", () => {
+    const { container } = render(() => <Timeline />);
+    const ruler = container.querySelector(".timeline-ruler") as HTMLElement;
+
+    fireEvent.pointerDown(ruler, { button: 0, pointerId: 4, clientX: 48 });
+    expect(store.scrubPosition()).toBe(2);
+    expect(count("transport_mute")).toBe(0);
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(store.scrubPosition()).toBeNull();
+    expect(count("transport_unmute")).toBe(0);
+    expect(count("transport_seek")).toBe(0);
+  });
+
   it("drops the scrub and unmutes once when the pointer capture is lost", () => {
+    store.adoptTransport({ ...TRANSPORT_STOPPED(), playing: true });
     const { container } = render(() => <Timeline />);
     const ruler = container.querySelector(".timeline-ruler") as HTMLElement;
 
@@ -75,6 +90,7 @@ describe("timeline ruler scrub", () => {
   });
 
   it("drops the scrub and unmutes once when the window loses focus", () => {
+    store.adoptTransport({ ...TRANSPORT_STOPPED(), playing: true });
     const { container } = render(() => <Timeline />);
     const ruler = container.querySelector(".timeline-ruler") as HTMLElement;
 
@@ -89,6 +105,7 @@ describe("timeline ruler scrub", () => {
   });
 
   it("drops the scrub and unmutes once on Escape", () => {
+    store.adoptTransport({ ...TRANSPORT_STOPPED(), playing: true });
     const { container } = render(() => <Timeline />);
     const ruler = container.querySelector(".timeline-ruler") as HTMLElement;
 

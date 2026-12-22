@@ -173,7 +173,7 @@ impl<'a> Context<'a> {
                 }
             }
             if row_windows.len() > 1 {
-                row_windows.sort_by(|a, b| (a.0, a.1, a.2.0).cmp(&(b.0, b.1, b.2.0)));
+                row_windows.sort_by_key(|a| (a.0, a.1, a.2.0));
                 let mut prior = row_windows[0];
                 for next in row_windows.into_iter().skip(1) {
                     if prior.1 > next.0 {

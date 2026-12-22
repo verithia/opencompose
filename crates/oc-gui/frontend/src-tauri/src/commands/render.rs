@@ -1552,6 +1552,7 @@ fn range_seconds(project: &ast::Project, request: &RangeRequest) -> Result<(f64,
     }
 }
 
+#[cfg(test)]
 pub fn render_range(
     output_path: String,
     request: RangeRequest,
@@ -1565,6 +1566,7 @@ pub fn render_range(
 /// The agent-facing range render: the narrow-window guard runs before the
 /// window renders. `ocp render`, the panel's previews and a plain
 /// `render_range` never reach this, so nothing a human drives is counted.
+#[cfg(test)]
 pub fn render_range_for_agent(
     output_path: String,
     request: RangeRequest,
@@ -1718,6 +1720,7 @@ impl StagedWindow<'_> {
 
 /// Render, encode and fingerprint the mix and stems without holding the
 /// document lock. An audition also prepares its inline clip before publishing.
+#[cfg(test)]
 fn stage_window<'a>(
     output_path: Option<String>,
     request: RangeRequest,
@@ -2402,6 +2405,7 @@ pub(crate) fn read_saved_audition(
 
 /// The agent-facing audition: always renders, and clears the loop counter —
 /// listening is the remedy the refusal names.
+#[cfg(test)]
 pub fn audition_range_for_agent(
     output_path: Option<String>,
     request: RangeRequest,

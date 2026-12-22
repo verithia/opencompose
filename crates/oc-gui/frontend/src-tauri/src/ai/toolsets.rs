@@ -42,6 +42,7 @@ const BUNDLED: &[(&str, &str, &str, &[ToolId], bool)] = &[
         "Read a subtree, propose one whole-subtree replacement, and keep the goal and plan",
         &[
             ToolId::ProjectGet,
+            ToolId::ProjectInsert,
             ToolId::ClipOperation,
             ToolId::PictureTimecode,
             ToolId::ProjectDsl,
@@ -136,6 +137,7 @@ const BUNDLED: &[(&str, &str, &str, &[ToolId], bool)] = &[
             ToolId::AnalyzeNotes,
             ToolId::SeparateStems,
             ToolId::AudioCompare,
+            ToolId::AudioReferenceAttach,
             ToolId::MeterSnapshot,
         ],
         true,

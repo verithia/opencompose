@@ -414,6 +414,7 @@ impl UndoStack {
     /// What changed since `mark` by anyone but `session_id`: the applied
     /// entries after its position, the steps undo took back, or the applied
     /// entries newer than a mark whose entry is gone.
+    #[cfg(test)]
     pub fn since(
         &self,
         mark: &HistoryMark,

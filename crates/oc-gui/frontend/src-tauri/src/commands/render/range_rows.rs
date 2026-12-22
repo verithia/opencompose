@@ -83,11 +83,11 @@ fn filter_authored_target(
     }
     if let Some(target_inst) = instrument_id {
         for clip in &mut filtered.clips {
-            if let ClipContent::Instrument(body) = &mut clip.make_mut().content {
-                if body.instruments.iter().any(|i| i.id.0 == target_inst) {
-                    body.instruments.retain(|i| i.id.0 == target_inst);
-                    body.outputs.retain(|o| o.instrument.0 == target_inst);
-                }
+            if let ClipContent::Instrument(body) = &mut clip.make_mut().content
+                && body.instruments.iter().any(|i| i.id.0 == target_inst)
+            {
+                body.instruments.retain(|i| i.id.0 == target_inst);
+                body.outputs.retain(|o| o.instrument.0 == target_inst);
             }
         }
         for track in &mut filtered.tracks {

@@ -485,9 +485,7 @@ fn collect(p: &Project, view: View, args: &GetArgs, page: &mut Page) {
                     oc_dsl::authored::EventKind::Notes { pitches, .. } => {
                         pitches.iter().map(|p| format!("{p:?}")).collect()
                     }
-                    oc_dsl::authored::EventKind::Hits { pads, .. } => {
-                        pads.iter().cloned().collect()
-                    }
+                    oc_dsl::authored::EventKind::Hits { pads, .. } => pads.to_vec(),
                     _ => Vec::new(),
                 };
                 if triggers.is_empty() {

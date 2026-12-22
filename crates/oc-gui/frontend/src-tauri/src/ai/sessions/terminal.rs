@@ -19,7 +19,10 @@ fn attach_result(result: &mut Value, row: &Value) {
 }
 
 pub(crate) enum TerminalArchive {
-    Recorded { rows: Vec<Value>, meta: SessionMeta },
+    Recorded {
+        rows: Vec<Value>,
+        meta: Box<SessionMeta>,
+    },
     AudioExpired,
     Unconfirmed,
 }
@@ -57,7 +60,7 @@ impl Store {
                     }
                     return Ok(TerminalArchive::Recorded {
                         rows: vec![row],
-                        meta,
+                        meta: Box::new(meta),
                     });
                 }
                 TerminalLookup::Unconfirmed => return Ok(TerminalArchive::Unconfirmed),
@@ -131,7 +134,10 @@ impl Store {
         meta.tokens = written.kept_tokens(&view);
         meta.updated = self.recency_stamp();
         write_meta(&dir, &meta)?;
-        Ok(TerminalArchive::Recorded { rows, meta })
+        Ok(TerminalArchive::Recorded {
+            rows,
+            meta: Box::new(meta),
+        })
     }
 
     fn terminal_rows(

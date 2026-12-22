@@ -500,8 +500,11 @@ fn same_authority(before: &SessionMeta, after: &SessionMeta) -> bool {
 }
 
 #[cfg(test)]
+type FlushHook = Box<dyn FnOnce() -> Result<()>>;
+
+#[cfg(test)]
 thread_local! {
-    static BEFORE_FLUSH: std::cell::Cell<Option<Box<dyn FnOnce() -> Result<()>>>> = const { std::cell::Cell::new(None) };
+    static BEFORE_FLUSH: std::cell::Cell<Option<FlushHook>> = const { std::cell::Cell::new(None) };
 }
 
 #[derive(Debug)]
