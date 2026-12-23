@@ -614,7 +614,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
       { type: "heading", label: p.label }, ...labels, { type: "separator" },
       { label: t("clipEditor.open"), disabled: !canSelectPlacement(p.id),
         onSelect: () => { if (current() && canSelectPlacement(p.id)) showClipEditor(p.id); } },
-      { label: t("menu.clip.preview"), disabled: row.muted || p.muted || p.kind === "automation",
+      { label: t("menu.clip.previewPlacement"), disabled: row.muted || p.muted || p.kind === "automation",
         onSelect: () => preview({ kind: "placement", id: p.id }, p.start, p.label) },
       { label: t("arrangement.seek"), onSelect: () => { if (current()) void store.seek(p.start); } },
       { label: t("dsl.move"), disabled: blocked(), onSelect: () => {

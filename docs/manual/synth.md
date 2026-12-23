@@ -207,7 +207,7 @@ There are two filters, each with its own model and mode, plus a filter envelope.
 |---|---|
 | `filter.cutoff` | 20 Hz–20 kHz |
 | `filter.resonance` | 0–1 |
-| `filter.drive`, `filter.wet` | pre-filter drive, dry/wet |
+| `filter.drive`, `filter.wet` | pre-filter saturation drive, dry/wet |
 | `filter.mode` | `0` low-pass, `1` band-pass, `2` high-pass, `3` notch |
 | `filter.model` | see below |
 | `filter.keytrack`, `filter.keytrack.origin` | cutoff follows pitch; origin in MIDI notes |

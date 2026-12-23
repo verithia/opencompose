@@ -777,3 +777,27 @@ it("trims the edited placement's end from the roll ruler as one placement edit",
   expect(trim.mock.calls).toEqual([[3, "end", "12/4q", 1]]);
   expect(requests).toEqual([]);
 });
+
+it("shows localized piano-roll transform labels, tooltips, and horizontal zoom copy across language switches", () => {
+  i18n.setLocale("zh-Hans");
+  try {
+    board();
+    const quantise = screen.getByRole("button", { name: "对齐网格" });
+    const humanise = screen.getByRole("button", { name: "随机微调" });
+    const legato = screen.getByRole("button", { name: "连奏" });
+    expect(quantise).toHaveAttribute("title", expect.stringContaining("将音符起点对齐到最近的网格线，保留音符长度。"));
+    expect(humanise).toHaveAttribute("title", expect.stringContaining("轻微随机调整音符的起始时间和力度，让演奏更自然。"));
+    expect(legato).toHaveAttribute("title", expect.stringContaining("调整音符长度，使其与下一个音符相接。"));
+
+    expect(screen.getByRole("button", { name: /^横向缩小/ })).toHaveAttribute("title", expect.stringContaining("Ctrl/⌘"));
+    expect(screen.getByRole("button", { name: /^横向放大/ })).toHaveAttribute("title", expect.stringContaining("Ctrl/⌘"));
+    expect(screen.getByRole("button", { name: "横向显示完整乐段" })).toBeVisible();
+
+    i18n.setLocale("en");
+    expect(screen.getByRole("button", { name: "Quantize notes" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Humanize notes" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Legato notes" })).toBeVisible();
+  } finally {
+    i18n.setLocale("en");
+  }
+});

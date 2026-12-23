@@ -323,9 +323,10 @@ it("opens project samples with no sound folders and refreshes browse when folder
   expect(inlineEntry.draggable).toBe(false);
   fireEvent.contextMenu(inlineEntry);
   const inlineMenu = within(screen.getByRole("menu", { name: "Pickup" }));
-  expect(inlineMenu.getAllByRole("menuitem").map(item => item.textContent)).toEqual([
+  expect(inlineMenu.getAllByRole("menuitem").map(item => item.querySelector(".context-menu-label")?.textContent)).toEqual([
     "Open clip editor", "Show in timeline", "Preview clip",
   ]);
+  expect(inlineMenu.getAllByRole("menuitem")[2].querySelector(".context-menu-hint")?.textContent).toBe("Plays Pickup");
   closeContextMenu();
   fireEvent.dblClick(inlineEntry);
   expect(store.selectedPlacementId()).toBe(16);
@@ -534,7 +535,9 @@ it("previews and stops the resource's audible placement through the private tran
   try {
     fireEvent.contextMenu(clip);
     expect(calls("preview_authored")).toBe(0);
-    fireEvent.click(screen.getByRole("menuitem", { name: "Preview clip" }));
+    const previewItem = screen.getByRole("menuitem", { name: /^Preview clip/ });
+    expect(previewItem.querySelector(".context-menu-hint")?.textContent).toBe("Plays Dawn");
+    fireEvent.click(previewItem);
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("preview_authored", {
       selection: { kind: "placement", id: 10 },
       base: { document_start: 1, revision: 1, content_epoch: 1, save_epoch: 1 }, startPaused: true,
@@ -574,7 +577,7 @@ it("previews an audible shared use while reveal keeps the muted preferred placem
   const clip = screen.getByRole("button", { name: "Dawn, Instrument" });
   try {
     fireEvent.contextMenu(clip);
-    fireEvent.click(screen.getByRole("menuitem", { name: "Preview clip" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Preview clip/ }));
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("preview_authored", {
       selection: { kind: "placement", id: 13 },
       base: { document_start: 1, revision: 1, content_epoch: 1, save_epoch: 1 },
@@ -604,7 +607,9 @@ it("offers standalone preview only for unplaced audible definitions", async () =
   }
   expect(calls("preview_authored")).toBe(0);
   fireEvent.contextMenu(screen.getByRole("button", { name: /^Spare,/ }));
-  expect(screen.getByRole("menuitem", { name: "Preview clip" })).toBeEnabled();
+  const sparePreview = screen.getByRole("menuitem", { name: /^Preview clip/ });
+  expect(sparePreview).toBeEnabled();
+  expect(sparePreview.querySelector(".context-menu-hint")?.textContent).toBe("Plays Spare");
   expect(store.clipPreviewTarget(6)?.target).toEqual({ kind: "clip", id: 6 });
   closeContextMenu();
 });

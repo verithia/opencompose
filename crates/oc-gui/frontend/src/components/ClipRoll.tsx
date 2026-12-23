@@ -843,13 +843,13 @@ export function ClipRoll(props: Props) {
             <button type="button" aria-pressed={velocityOpen()} onClick={() => setVelocityOpen(v => !v)}>
               {t("menu.note.velocity")}
             </button>
-            <button type="button" disabled={mutationBlocked() || !transformNotes().length} onClick={runQuantise}>
+            <button type="button" disabled={mutationBlocked() || !transformNotes().length} title={t("clipEditor.quantiseHint")} onClick={runQuantise}>
               {t("command.pattern.quantise")}
             </button>
-            <button type="button" disabled={mutationBlocked() || !transformNotes().length} onClick={runHumanise}>
+            <button type="button" disabled={mutationBlocked() || !transformNotes().length} title={t("clipEditor.humaniseHint")} onClick={runHumanise}>
               {t("command.pattern.humanise")}
             </button>
-            <button type="button" disabled={mutationBlocked() || transformNotes().length < 2} onClick={runLegato}>
+            <button type="button" disabled={mutationBlocked() || transformNotes().length < 2} title={t("clipEditor.legatoHint")} onClick={runLegato}>
               {t("command.pattern.legato")}
             </button>
             <button type="button" aria-pressed={inspecting()} disabled={!!insertion() || hasClipDraft()}

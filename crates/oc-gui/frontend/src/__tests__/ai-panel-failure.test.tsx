@@ -261,7 +261,7 @@ describe("a cancelled turn", () => {
     expect(systemRows()).toHaveLength(1);
     const notice = systemRows()[0].textContent ?? "";
     // The stop names what it kept: nothing is undone behind the reader's back.
-    expect(notice).toContain("Cancelled. Edits applied: 2; they stay in the project.");
+    expect(notice).toContain("Cancelled. Right-click your message to rewind.");
     // A cancelled turn is a notice, not an answer, and not an error bubble.
     expect(answers()).toHaveLength(0);
     expect(document.body.textContent).not.toContain("Request cancelled");

@@ -95,4 +95,4 @@ armed, pressing **Play** jumps back to the region start.
 
 ## Sections, placements and the loop
 
-`@section` labels a range. To play a part twice in the project, add `x2` to its [placement](../arrangement.md). For rehearsal, set a transport loop. If the loop covers only the end of the second pass, the transport repeats just that passage. Both written passes remain when you disable the loop.
+`@section` labels a structural range and does not schedule audio. To repeat a clip within one [placement](../arrangement.md) (which still counts as a single placement), add `x2`. For rehearsal, set a transport loop. If the loop covers only the end of the second pass, the transport repeats just that passage. Both written passes remain when you disable the loop.

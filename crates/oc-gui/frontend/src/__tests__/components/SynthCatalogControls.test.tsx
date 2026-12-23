@@ -7,6 +7,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/te
 import { OpenSynthEditor } from "../../components/OpenSynthEditor";
 import { i18n } from "../../stores/i18n";
 import { paramLabel, specForConcreteKey } from "../../data/synthCatalog";
+import { synthOptionLabel } from "../../utils/synthOptionLabel";
 import { openDialogMock } from "../setup";
 import { uiScaleStore } from "../../stores/uiScale";
 import type { PresetDef } from "../../types/project";
@@ -24,10 +25,10 @@ const PRESET: PresetDef = {
   effects: [],
 };
 
-function setup(refreshPreset = false) {
+function setup(refreshPreset = false, initialParams: PresetDef["params"] = []) {
   store.applyAiSnapshot(makeSnapshot());
   const calls: [string, string][] = [];
-  const [preset, setPreset] = createSignal(PRESET);
+  const [preset, setPreset] = createSignal({ ...PRESET, params: initialParams });
   render(() => (
     <OpenSynthEditor
       preset={preset()}
@@ -69,9 +70,10 @@ function control(key: string): HTMLElement | null {
 
 /** The filter controls live on the FILTER sub-page of the sound view. */
 function openFilterPage() {
+  const label = i18n.t("synth.ui.filter").toUpperCase();
   const tab = Array.from(document.querySelectorAll(".synth-subtabs button"))
-    .find((button) => button.textContent === "FILTER");
-  expect(tab, "FILTER subtab").toBeTruthy();
+    .find((button) => button.textContent === label);
+  expect(tab, `${label} subtab`).toBeTruthy();
   fireEvent.click(tab!);
 }
 
@@ -288,7 +290,7 @@ describe("localized OpenSynth controls", () => {
     for (const locale of i18n.locales) {
       i18n.setLocale(locale);
       fireEvent.click(screen.getByRole("button", { name: i18n.t("synth.ui.voice").toUpperCase() }));
-      expect(within(workbench as HTMLElement).getByText(i18n.t("synth.ui.voicePolyphony").toUpperCase())).toBeVisible();
+      expect(within(workbench.querySelector(".synth-voice-readout") as HTMLElement).getByText(i18n.t("synth.ui.voicePolyphony").toUpperCase())).toBeVisible();
       expect(workbench).not.toHaveTextContent(/deterministic release|POLYBLEP|PER-VOICE SVF/);
       fireEvent.click(screen.getByRole("button", { name: i18n.t("synth.ui.fx").toUpperCase() }));
       expect(screen.getByRole("button", { name: i18n.t("synth.ui.fxAdd") })).toBeVisible();
@@ -333,5 +335,46 @@ describe("localized OpenSynth controls", () => {
     const bank = screen.getByLabelText("低频振荡器编辑器");
     expect(bank).not.toHaveTextContent(/writes lfo|retrigger mirror/);
     expect(within(bank).getByText("低频振荡器组")).toBeVisible();
+  });
+
+  it("distinguishes polyphony, unison layers, and each Drive meaning across language switches", () => {
+    i18n.setLocale("zh-Hans");
+    setup(false, [
+      ["voice.polyphony", { Number: 16 }],
+      ["unison.voices", { Number: 4 }],
+      ["fx.count", { Number: 2 }],
+      ["fx.1.type", { String: "drive" }],
+      ["fx.1.enabled", { Number: 1 }],
+      ["fx.1.drive", { Number: 0.4 }],
+      ["fx.2.type", { String: "distortion" }],
+      ["fx.2.enabled", { Number: 1 }],
+      ["fx.2.drive", { Number: 0.6 }],
+    ]);
+
+    fireEvent.click(screen.getByRole("button", { name: "发声" }));
+    expect(control("voice.polyphony")?.textContent).toContain("最大复音数");
+    expect(control("voice.polyphony")?.textContent).toContain("16 复音");
+    expect(control("unison.voices")?.textContent).toContain("齐奏层数");
+    expect(control("unison.voices")?.textContent).toContain("4 层");
+
+    fireEvent.click(screen.getByRole("button", { name: "音色" }));
+    openFilterPage();
+    expect(control("filter.drive")?.textContent).toContain("饱和度");
+    expect(control("filter2.drive")?.textContent).toContain("饱和度");
+    expect(synthOptionLabel("Filter Drive")).toBe("滤波器 · 饱和度");
+    expect(synthOptionLabel("Filter 2 Drive")).toBe("滤波器 2 · 饱和度");
+
+    fireEvent.click(screen.getByRole("button", { name: "效果" }));
+    const fxRack = document.querySelector(".synth-fx-rack") as HTMLElement;
+    expect(fxRack.textContent).toContain("过载失真");
+    expect(fxRack.textContent).toContain("驱动量");
+    expect(fxRack.textContent).toContain("失真强度");
+
+    // Switching languages while open updates controls without losing parameter identity.
+    i18n.setLocale("en");
+    expect(fxRack.textContent).toContain("Drive");
+    fireEvent.click(screen.getByRole("button", { name: "VOICE" }));
+    expect(control("voice.polyphony")?.textContent).toContain("16 voices");
+    expect(control("unison.voices")?.textContent).toContain("4 layers");
   });
 });

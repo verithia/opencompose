@@ -74,8 +74,9 @@ Follow [docs/compatibility.md](docs/compatibility.md).
 ## Documentation
 
 - `docs/` is the mdBook source. Every page is listed in `docs/SUMMARY.md` and
-  follows [docs/style.md](docs/style.md): English, second person, present
-  tense, no changelog voice.
+  follows [docs/style.md](docs/style.md). Write in English, in the second
+  person and present tense, without a changelog voice. Keep translated
+  terms and examples in [docs/localization.md](docs/localization.md).
 - `docs-zh/` is the Simplified Chinese book, published at `/zh/`. It
   translates the chapters in `docs-zh/src/SUMMARY.md` at the same paths as
   their English sources. When you change a translated English page, update its

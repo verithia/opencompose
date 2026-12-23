@@ -2833,7 +2833,7 @@ export function OpenSynthEditor(props: {
               {Toggle({ name: "voice.legato", label: paramLabel("voice.legato"), fallback: 1 })}
               {Range({ name: "voice.glide", label: paramLabel("voice.glide") })}
               <Select name="quality.oversampling" label={paramLabel("quality.oversampling")} options={["Eco · 1×", "Studio · 2×", "Ultra · 4×"]} fallback={1} />
-              <ValueSelect name="unison.voices" label={paramLabel("unison.voices")} options={Array.from({ length: 16 }, (_, index) => [index + 1, i18n.t(index === 0 ? "synth.ui.voiceOne" : "synth.ui.voiceMany", { n: index + 1 })] as [number, string])} fallback={2} />
+              <ValueSelect name="unison.voices" label={paramLabel("unison.voices")} options={Array.from({ length: 16 }, (_, index) => [index + 1, i18n.t(index === 0 ? "synth.ui.unisonOne" : "synth.ui.unisonMany", { n: index + 1 })] as [number, string])} fallback={2} />
               {Range({ name: "unison.detune", label: paramLabel("unison.detune") })}
               {Range({ name: "unison.width", label: paramLabel("unison.width") })}
               {Range({ name: "osc.start_phase", label: paramLabel("osc.start_phase") })}

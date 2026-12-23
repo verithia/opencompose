@@ -36,6 +36,7 @@
 - [oc-data](../components/oc-data.html)
 - [Navigating the API reference](../api-reference.html)
 - [Documentation style](../style.html)
+- [Localization](../localization.html)
 
 ## 功能说明
 

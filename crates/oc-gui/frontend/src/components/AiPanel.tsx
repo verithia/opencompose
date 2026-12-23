@@ -10,7 +10,7 @@ import { AiToolArguments, AiToolResult } from "./AiToolResult";
 import { AiStepGroup } from "./AiStepGroup";
 import { AiAudition } from "./AiAudition";
 import { LazyDetails } from "./LazyDetails";
-import { openContextMenu } from "./ContextMenu";
+import { openContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { For, Index, Show, batch, createEffect, createSignal, createMemo, on, onMount, onCleanup, untrack } from "solid-js";
 import { aiApi } from "../stores/api";
 import { store } from "../stores/project";
@@ -1162,7 +1162,7 @@ export function AiPanel(props: { onClose?: () => void }) {
       let outcome = await aiApi.recall(id, keep, undoEdits, false);
       if (outcome.status === "needs_confirmation") {
         const confirmed = await confirm(recallConfirmText(outcome.others, outcome.more_edits), {
-          title: i18n.t("ai.recall.andUndoEdits"),
+          title: i18n.t("ai.recall.confirmTitle"),
         });
         if (!confirmed) return;
         outcome = await aiApi.recall(id, keep, true, true, outcome.token);
@@ -2037,7 +2037,7 @@ export function AiPanel(props: { onClose?: () => void }) {
     }
     if (stop.cancelled) {
       return stop.edits > 0
-        ? i18n.t("ai.cancel.kept", { edits: stop.edits })
+        ? i18n.t("ai.cancel.kept")
         : i18n.t("ai.cancel.keptNone");
     }
     if (stop.failure_kept) return i18n.t("ai.failure.kept", { edits: stop.edits });
@@ -2856,7 +2856,7 @@ export function AiPanel(props: { onClose?: () => void }) {
               onContextMenu={msg.role === "context" ? undefined : (event) => {
                 event.preventDefault();
                 const busy = loading() || !!reattached() || !!stoppingInherited();
-                const items = [
+                const items: ContextMenuItem[] = [
                   ...(msg.role === "assistant" && !msg.checkpoint && endsTurn(msg) ? [{
                     label: i18n.t("ai.fork.here"),
                     disabled: busy || originalView() || sessionBusy(),
@@ -2870,12 +2870,15 @@ export function AiPanel(props: { onClose?: () => void }) {
                   // Only a person's message is a point to recall to: the
                   // backend cuts there and can move the history cursor back.
                   ...(msg.role === "user" ? [{
+                    type: "heading" as const,
+                    label: i18n.t("ai.recall.heading"),
+                  }, {
                     label: i18n.t("ai.recall.message"),
                     // A running turn keeps writing into the history this
                     // rewrites, so the item is withheld until it settles.
                     disabled: busy || originalView(),
                     hint: busy
-                      ? i18n.t("ai.revert.turnRunning")
+                      ? i18n.t("ai.recall.turnRunning")
                       : originalView()
                         ? i18n.t("ai.revert.originalView")
                         : i18n.t("ai.recall.messageHint"),
@@ -2886,7 +2889,7 @@ export function AiPanel(props: { onClose?: () => void }) {
                     // one is refused there with a typed reason.
                     disabled: busy || originalView(),
                     hint: busy
-                      ? i18n.t("ai.revert.turnRunning")
+                      ? i18n.t("ai.recall.turnRunning")
                       : originalView()
                         ? i18n.t("ai.revert.originalView")
                         : i18n.t("ai.recall.andUndoEditsHint"),

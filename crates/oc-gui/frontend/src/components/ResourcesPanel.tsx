@@ -102,10 +102,16 @@ type ResourceSelection = { selected: () => ResourceKey | undefined; select: (key
 type PreviewAction = ReturnType<typeof store.localSampleAction>;
 type ResourcePreview = { action: () => PreviewAction; toggle: () => void; stop: () => void };
 
-function previewActions(preview: ResourcePreview, label: "sample.preview" | "menu.clip.preview", current: () => boolean): ContextMenuItem[] {
+function previewActions(
+  preview: ResourcePreview,
+  label: "sample.preview" | "menu.clip.preview",
+  current: () => boolean,
+  hint?: string,
+): ContextMenuItem[] {
   const action = preview.action();
   const items: ContextMenuItem[] = [{
     label: t(action === "pause" ? "tooltip.previewPause" : action === "resume" ? "tooltip.previewResume" : label),
+    hint: action ? undefined : hint,
     onSelect: () => { if (current() && preview.action() === action) preview.toggle(); },
   }];
   if (action) items.push({
@@ -169,7 +175,7 @@ function ResourceRow(props: {
               void store.previewAuthored(target, start, label);
             },
             stop: () => void store.stopAudition(),
-          }, "menu.clip.preview", current));
+          }, "menu.clip.preview", current, t("resources.previewTargetHint", { target: label })));
         }
         if (props.previewSample) {
           const sample = props.previewSample;

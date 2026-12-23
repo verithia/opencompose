@@ -130,4 +130,59 @@ describe("i18n dictionaries", () => {
       expect(label, key).toMatch(/^[\x20-\x7e]+$/);
     }
   });
+
+  it("enforces agreed Simplified and Traditional Chinese terminology and splits", () => {
+    i18n.setLocale("zh-Hans");
+    expect(i18n.t("arrangement.placementLabel")).toBe("重命名此处实例…");
+    expect(i18n.t("arrangement.renameClip")).toBe("重命名乐段…");
+    expect(i18n.t("ai.result.clipShort")).toBe("本次试听只返回了所选范围的一部分。");
+    expect(i18n.t("preferences.storage.folder.sample_providers")).toBe("采样来源");
+    expect(i18n.t("ai.settings.instructions.hint")).toBe("每轮对话都会在系统提示中加入一次这份说明。它只对当前工程生效。");
+    expect(i18n.t("ai.recall.heading")).toBe("撤回本条及后续消息");
+    expect(i18n.t("ai.recall.message")).toBe("保留工程编辑");
+    expect(i18n.t("ai.recall.andUndoEdits")).toBe("同时撤销相关编辑");
+    expect(i18n.t("ai.cancel.kept")).toBe("已取消。右键点击消息可回退。");
+    expect(i18n.t("command.pattern.quantise")).toBe("对齐网格");
+    expect(i18n.t("command.pattern.humanise")).toBe("随机微调");
+    expect(i18n.t("command.pattern.legato")).toBe("连奏");
+    expect(i18n.t("pianoroll.quantiseStrength")).toBe("对齐强度");
+    expect(i18n.t("synth.param.filter_drive")).toBe("饱和度");
+    expect(i18n.t("synth.param.distortion_drive")).toBe("失真强度");
+    expect(i18n.t("synth.param.drive")).toBe("驱动量");
+    expect(i18n.t("synth.ui.drive")).toBe("过载失真");
+    expect(i18n.t("synth.param.polyphony")).toBe("最大复音数");
+    expect(i18n.t("synth.param.unison")).toBe("齐奏层数");
+    expect(i18n.t("plugin.addEffect")).toBe("添加到效果器链");
+    expect(i18n.t("plugin.addEffectToTrack", { name: "EQ" })).toBe("将 EQ 添加到所选轨道的效果器链");
+    expect(i18n.t("plugin.addEffectNoTrack", { name: "EQ" })).toBe("请先选择轨道，再将 EQ 添加到效果器链。");
+    expect(i18n.t("clipEditor.addFx")).toBe("+ FX");
+    expect(i18n.t("menu.clip.preview")).toBe("试听乐段");
+    expect(i18n.t("menu.clip.previewPlacement")).toBe("试听此处");
+    expect(i18n.t("command.pattern.add")).toBe("添加音型");
+
+    i18n.setLocale("zh-Hant");
+    expect(i18n.t("arrangement.placementLabel")).toBe("重新命名此處實例…");
+    expect(i18n.t("synth.param.filter_drive")).toBe("飽和度");
+    expect(i18n.t("synth.param.distortion_drive")).toBe("失真強度");
+    expect(i18n.t("synth.param.drive")).toBe("驅動量");
+    expect(i18n.t("synth.ui.drive")).toBe("過載失真");
+    expect(i18n.t("plugin.addEffect")).toBe("加入到效果器鏈");
+  });
+
+  it("preserves English, Japanese, and Spanish audio and AI wording fixes", () => {
+    i18n.setLocale("en");
+    expect(i18n.t("sample.licenseRefusedHint")).toBe("Accept the license before downloading the sample.");
+
+    i18n.setLocale("ja");
+    expect(i18n.t("toolbar.audioDeviceBuffer")).toBe("バッファサイズはデバイスが決めます。");
+    expect(i18n.t("ai.limits.over")).toContain("プロバイダーがリクエストを拒否する可能性があります。");
+    expect(i18n.t("ai.recall.refused.previewOpen")).not.toContain("取り消し付きで取り消す");
+    expect(i18n.t("toolbar.audioLatencyUnavailable")).not.toContain("デバイスがバッファサイズを取得できませんでした");
+
+    i18n.setLocale("es");
+    expect(i18n.t("toolbar.audioBufferUnsupported", { requested: 256 }))
+      .toContain("El tamaño de búfer de 256 muestras por canal");
+    expect(i18n.t("toolbar.audioBufferClamped", { requested: 64, min: 128, max: 1024, chosen: 128 }))
+      .toContain("El tamaño de búfer de 64 muestras por canal");
+  });
 });

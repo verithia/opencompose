@@ -28,7 +28,7 @@ const rows = {
   "ai.result.cand_lufs": ["Candidate (LUFS)", "对比音频（LUFS）", "比較音訊（LUFS）", "比較対象（LUFS）", "Candidato (LUFS)"],
   "ai.result.candidate": ["Candidate", "对比音频", "比較音訊", "比較対象", "Candidato"],
   "ai.result.characters": ["Characters", "字符数", "字元數", "文字数", "Caracteres"],
-  "ai.result.clipShort": ["The clip is shorter than the requested range.", "乐段短于请求的范围。", "樂段短於要求的範圍。", "クリップが指定された範囲より短くなっています。", "El clip es más corto que el intervalo solicitado."],
+  "ai.result.clipShort": ["This audition returned only part of the selected range.", "本次试听只返回了所选范围的一部分。", "本次試聽只傳回了所選範圍的一部分。", "この試聴では選択範囲の一部のみが返されました。", "Esta escucha devolvió solo una parte del intervalo seleccionado."],
   "ai.result.confidence": ["Confidence", "置信度", "信心", "信頼度", "Confianza"],
   "ai.result.confirmation": ["Confirmation needed", "需要确认", "需要確認", "確認が必要", "Requiere confirmación"],
   "ai.result.contribution": ["Contribution", "贡献", "貢獻", "寄与", "Contribución"],

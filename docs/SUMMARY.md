@@ -60,6 +60,7 @@
   - [oc-data](components/oc-data.md)
 - [Navigating the API reference](api-reference.md)
 - [Documentation style](style.md)
+- [Localization](localization.md)
 
 # Explanation
 

@@ -27,7 +27,7 @@ export function synthOptionLabel(label: string): string {
   const filter = /^Filter (2 )?(Cutoff|Resonance|Drive)$/.exec(label);
   if (filter) {
     const name = i18n.t(filter[1] ? "synth.ui.secondFilter" : "synth.ui.filter");
-    const key = filter[2] === "Cutoff" ? "cutoff" : filter[2] === "Resonance" ? "resonance" : "drive";
+    const key = filter[2] === "Cutoff" ? "cutoff" : filter[2] === "Resonance" ? "resonance" : "filter_drive";
     return `${name} · ${i18n.t(`synth.param.${key}`)}`;
   }
   if (label === "Resonance") return i18n.t("synth.param.resonance");

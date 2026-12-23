@@ -134,7 +134,7 @@ describe("OpenSynth integration", () => {
     fireEvent.click(voice("voice.mono", "input"));
     chooseDropdown(voice("voice.polyphony", ".oc-dropdown-trigger"), "24 voices");
     const unison = voice("unison.voices", ".oc-dropdown-trigger");
-    chooseDropdown(unison, "7 voices");
+    chooseDropdown(unison, "7 layers");
     // The menu must offer every count the engine accepts (1..16), not stop at 7.
     const voiceOptions = dropdownOptionValues(unison);
     expect(voiceOptions).toEqual(Array.from({ length: 16 }, (_, index) => String(index + 1)));
