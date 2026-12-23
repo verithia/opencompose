@@ -432,30 +432,48 @@ fn resolve_sample(raw: &str, root: Option<&Path>) -> PathBuf {
 /// Longest sample or synthesised tail declared by a kit, capped by the
 /// renderer's bound.
 pub fn params_tail_seconds(params: &[(String, ParamValue)], root: Option<&Path>) -> Option<f64> {
-    let kit = kit_from_params(params, root).ok()?;
-    let mut longest: f64 = 0.0;
-    for pad in &kit.pads {
-        let mut sample_tail: f64 = 0.0;
-        for layer in &pad.layers {
-            if layer.sample.as_os_str().is_empty() {
-                continue;
+    SampleDurations::default().tail_seconds(params, root)
+}
+
+/// Per-preparation metadata shared across kit lanes. Never retain PCM or
+/// durations beyond the render pass. Sample paths identify lengths only,
+/// since each kit can apply a different release and fallback voice.
+#[derive(Default)]
+pub struct SampleDurations(HashMap<PathBuf, Option<f64>>);
+
+impl SampleDurations {
+    pub fn tail_seconds(
+        &mut self,
+        params: &[(String, ParamValue)],
+        root: Option<&Path>,
+    ) -> Option<f64> {
+        let kit = kit_from_params(params, root).ok()?;
+        let mut longest: f64 = 0.0;
+        for pad in &kit.pads {
+            let mut sample_tail: f64 = 0.0;
+            for layer in &pad.layers {
+                if layer.sample.as_os_str().is_empty() {
+                    continue;
+                }
+                let duration = self.0.entry(layer.sample.clone()).or_insert_with(|| {
+                    let sample = decode_sample(&layer.sample).ok()?;
+                    (sample.rate() > 0)
+                        .then(|| sample.frame_count() as f64 / f64::from(sample.rate()))
+                });
+                if let Some(seconds) = *duration {
+                    sample_tail = sample_tail.max(seconds + pad.release);
+                }
             }
-            if let Ok(sample) = decode_sample(&layer.sample)
-                && sample.rate() > 0
+            longest = longest.max(sample_tail);
+            // Only pads that would actually fall back keep the synth tail.
+            if sample_tail == 0.0
+                && let Some(kind) = pad_voice(pad)
             {
-                let seconds = sample.frame_count() as f64 / f64::from(sample.rate());
-                sample_tail = sample_tail.max(seconds + pad.release);
+                longest = longest.max(kind.tail_seconds() + pad.release);
             }
         }
-        longest = longest.max(sample_tail);
-        // Only pads that would actually fall back keep the synth tail.
-        if sample_tail == 0.0
-            && let Some(kind) = pad_voice(pad)
-        {
-            longest = longest.max(kind.tail_seconds() + pad.release);
-        }
+        Some(longest.min(30.0))
     }
-    Some(longest.min(30.0))
 }
 
 // ============================================================================
@@ -1677,6 +1695,29 @@ mod tests {
         samples
             .iter()
             .fold(0.0f32, |peak, value| peak.max(value.abs()))
+    }
+
+    #[test]
+    fn kit_lanes_share_durations_only_within_one_preparation() {
+        let dir = TempDir::new("durations");
+        let path = dir.join("layer.wav");
+        write_dc(&path, 24_000, 0.5, 48_000);
+        let mut entries = params(&pad_params(36, true, 0));
+        entries.push((
+            "layer.kick.0.sample".into(),
+            ParamValue::String(path.display().to_string()),
+        ));
+        let mut pass = SampleDurations::default();
+        let tail = pass.tail_seconds(&entries, None).unwrap();
+        assert!((tail - 0.51).abs() < 1e-6);
+        write_dc(&path, 48_000, 0.5, 48_000);
+        entries
+            .iter_mut()
+            .find(|(k, _)| k == "pad.kick.release")
+            .unwrap()
+            .1 = ParamValue::Time(0.02);
+        assert!((pass.tail_seconds(&entries, None).unwrap() - 0.52).abs() < 1e-6);
+        assert!((params_tail_seconds(&entries, None).unwrap() - 1.02).abs() < 1e-6);
     }
 
     #[test]

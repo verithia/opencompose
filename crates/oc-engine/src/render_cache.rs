@@ -64,6 +64,7 @@ mod event_sink;
 #[cfg(target_os = "macos")]
 pub(crate) use event_sink::vst3_performance_event;
 mod helpers;
+mod master;
 mod offline_warmup;
 mod patterns;
 mod plugin_tracks;
@@ -380,6 +381,8 @@ pub struct RenderCache {
     source_clock: Option<u64>,
     mix_dirty: bool,
     master_buffer: Option<Vec<f32>>,
+    // A stereo result may outlive the source buffers that produced it.
+    master_identity: Option<Box<master::MasterIdentity>>,
     stem_capture: Option<crate::graph::StemCapture>,
     consume_source_buffers: bool,
     mix_pcm_budget: crate::render_memory::PcmBudget,
@@ -432,6 +435,8 @@ pub struct RenderCache {
 pub(crate) struct RenderCounters {
     /// Whole-project renders (a missing or stale cache being refreshed).
     pub full_render_calls: usize,
+    #[cfg(test)]
+    pub instrument_tail_passes: usize,
     /// Tracks whose source was rendered.
     pub source_renders: usize,
     /// Graph passes over the whole cached timeline.
@@ -492,6 +497,7 @@ impl RenderCache {
             source_clock: None,
             mix_dirty: true,
             master_buffer: None,
+            master_identity: None,
             stem_capture: None,
             consume_source_buffers: false,
             mix_pcm_budget: crate::render_memory::PcmBudget::default(),

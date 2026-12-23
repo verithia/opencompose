@@ -20,7 +20,7 @@ const BLOCK: usize = 32_768;
 // Simultaneous lane buffers plus routing scratch, independent of the retained
 // history and decoded media. Reject excessive fanout before building the graph.
 const BLOCK_PCM_BYTES: usize = 64 * 1024 * 1024;
-const MAX_SFZ_BYTES: usize = 16 * 1024 * 1024;
+pub(in crate::render_cache) const MAX_SFZ_BYTES: usize = 16 * 1024 * 1024;
 
 pub(in crate::render_cache) fn eligible(project: &Project, rate: u32) -> bool {
     let effects = project

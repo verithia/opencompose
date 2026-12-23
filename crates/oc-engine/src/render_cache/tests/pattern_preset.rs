@@ -169,3 +169,21 @@ fn a_changed_pattern_preset_does_not_reuse_the_cached_track() {
         "both of the shared track's lanes re-render and nothing else does"
     );
 }
+
+#[test]
+fn a_hosted_pattern_insert_excludes_both_native_master_paths() {
+    let mut project = project(Some("dark"));
+    let mut effect = oc_dsl::parse(
+        "@project\n@master\n  effects:\n    - plugin(\"vst2.fixture\"): vst2_state_file=\"fx.bank\"\n",
+    ).unwrap().master.unwrap().effects;
+    project.patterns[0].effects.push(effect.remove(0));
+    let native = |project: &Project| super::super::master::native_master(project, true);
+    assert!(!native(&project));
+    let moved = project.patterns.remove(0);
+    project.tracks[0].inline_patterns.push(moved);
+    assert!(!native(&project));
+    assert_eq!(
+        oc_dsl::media::insert_state_files(&project).collect::<Vec<_>>(),
+        ["fx.bank"]
+    );
+}

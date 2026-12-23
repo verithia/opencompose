@@ -654,7 +654,7 @@ impl StagedRender {
             .begin_publish()
             .map_err(|error| export_admission_error(error, "publishing"))?;
         self.pending.publish(&self.output)?;
-        if !self.cache.is_dirty() {
+        if self.cache.retains_range_audio() {
             state.store_range_cache_locked(
                 self.content_epoch,
                 self.spec.sample_rate,
@@ -1697,7 +1697,7 @@ impl StagedWindow<'_> {
             Ok(None)
         };
 
-        let cache_ready = !self.cache.is_dirty() || self.cache.has_bounded_range();
+        let cache_ready = self.cache.retains_range_audio();
         let inner = self.state.lock_inner();
         if self.native_job.cancel_token().is_cancelled() {
             return Err(oc_engine::render_cancel::CANCELLED_MESSAGE.into());
@@ -1973,6 +1973,8 @@ fn stage_window_filtered<'a>(
     cache.set_worker_options(crate::gui_settings::load().worker_options());
     cache.set_resource_root(resource_root.for_score(&project)?.map(Path::to_owned));
     cache.set_cancel_token(cancel.clone());
+    // An export can leave an explicit arrangement floor on this cache.
+    cache.set_minimum_duration(0.0)?;
     cache.set_pre_roll_seconds(request.pre_roll.unwrap_or(0.0))?;
     let mut rendered = cache.render_range(
         &project,

@@ -18,6 +18,7 @@ pub(super) fn instrument_tails_by_lane(
 ) -> Result<Vec<u64>, String> {
     let mut tails = vec![0; project.tracks.len()];
     let mut shared_tails = HashMap::new();
+    let mut kit_durations = oc_synth::drumkit::SampleDurations::default();
     for (index, track) in project.tracks.iter().enumerate() {
         // MIDI-only lanes never create an audio source in the render plan;
         // their preset state therefore cannot contribute an instrument tail.
@@ -112,7 +113,7 @@ pub(super) fn instrument_tails_by_lane(
                 let params =
                     crate::preset::builtin_track_params_untrimmed(project, Some(preset), track);
                 let seconds = if preset.plugin.as_deref() == Some(oc_synth::drumkit::PLUGIN_ID) {
-                    oc_synth::drumkit::params_tail_seconds(&params, resource_root)
+                    kit_durations.tail_seconds(&params, resource_root)
                 } else {
                     oc_synth::sampler::params_tail_seconds(&params, resource_root)
                 };

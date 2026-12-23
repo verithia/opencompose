@@ -71,7 +71,16 @@ impl From<ScopedRenderError> for String {
 /// the caller. Range reads only copy the requested frames in either case.
 pub(super) enum RenderedMaster {
     Cached,
+    Reused,
     Owned(Vec<f32>),
+}
+
+// A spill releases the previous PCM while building a replacement. Publish
+// new identities only after the pass has actually retained its master.
+#[derive(Default)]
+struct PreparedInputs {
+    state_files: VstStateFiles,
+    master: Option<Box<master::MasterIdentity>>,
 }
 
 impl RenderCache {
@@ -158,7 +167,9 @@ impl RenderCache {
             plugin_instances,
             pass,
         )? {
-            RenderedMaster::Cached => Ok(self.master_buffer.clone().unwrap_or_default()),
+            RenderedMaster::Cached | RenderedMaster::Reused => {
+                Ok(self.master_buffer.clone().unwrap_or_default())
+            }
             RenderedMaster::Owned(master) => Ok(master),
         }
     }
@@ -179,19 +190,22 @@ impl RenderCache {
                 return Err(error.to_string().into());
             }
         }
-        let mut state_files = VstStateFiles::default();
+        let mut inputs = PreparedInputs::default();
         let result = self.render_scoped_inner(
             project,
             soundfont_path,
             sample_rate,
             plugin_instances,
             pass,
-            &mut state_files,
+            &mut inputs,
         );
         if result.is_err() {
             self.discard_cached_pcm();
         } else {
-            self.vst_state_files = state_files;
+            self.vst_state_files = inputs.state_files;
+            if matches!(result, Ok(RenderedMaster::Cached | RenderedMaster::Reused)) {
+                self.master_identity = inputs.master;
+            }
         }
         result
     }
@@ -227,6 +241,7 @@ impl RenderCache {
         self.duration_seconds = 0.0;
         self.mark_all_dirty();
         self.master_buffer = None;
+        self.master_identity = None;
         self.spilled_window_start = None;
         self.track_buffers
             .iter_mut()
@@ -248,8 +263,9 @@ impl RenderCache {
         sample_rate: u32,
         plugin_instances: &mut HashMap<String, ClapInstance>,
         pass: RenderPass<'_>,
-        state_files: &mut VstStateFiles,
+        inputs: &mut PreparedInputs,
     ) -> Result<RenderedMaster, ScopedRenderError> {
+        let state_files = &mut inputs.state_files;
         project
             .properties
             .checked_automation_normalization()
@@ -262,6 +278,7 @@ impl RenderCache {
         } = pass;
         let requested_project = project;
         let authored_presets = &project.presets;
+        let fingerprints_ready = scope.is_full() && timeline.is_some();
         let timeline = match timeline {
             Some(prepared) => std::borrow::Cow::Borrowed(prepared),
             None => render_timeline(project)?,
@@ -293,32 +310,22 @@ impl RenderCache {
         let targets = &lanes.targets;
         let num_tracks = project.tracks.len();
         let num_lanes = targets.len();
-        let mut source_chains = lane_project
-            .tracks
-            .iter()
-            .map(|lane| {
-                crate::source_lanes::effect_chain_with_resources(
-                    project,
-                    lane,
-                    sample_rate,
-                    self.resource_root.as_deref(),
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        self.track_source_tails = vec![0; num_tracks];
-        for (lane, chain) in source_chains.iter().enumerate() {
-            let target = targets[lane];
-            self.track_source_tails[target] =
-                self.track_source_tails[target].max(chain.tail_samples());
-        }
-        let progress_total = num_tracks.max(1);
-        let mut progress_done = 0usize;
         if self.lane_targets != *targets {
             self.lane_targets.clone_from(targets);
             self.mark_all_dirty();
             self.aux_buffers.clear();
         }
+        let cache_master = scope.is_full()
+            && matches!(target, RenderTarget::Cache)
+            && !self.consume_source_buffers
+            && self.stem_capture.is_none()
+            && self.stem_block_sink.is_none()
+            && plugin_instances.is_empty();
+        let mut sampler_files = cache_master.then(master::SamplerFiles::default);
         let mut stamps = HashMap::new();
+        if cache_master && let Ok(stamp) = native_state_stamp(soundfont_path) {
+            stamps.insert(soundfont_path.to_owned(), stamp);
+        }
         for file in oc_dsl::media::insert_state_files(project) {
             let path = self.resource_root.as_deref().map_or_else(
                 || PathBuf::from(file),
@@ -355,6 +362,9 @@ impl RenderCache {
             }
         }
         for track in &lane_project.tracks {
+            if crate::render_cancel::stopped(cancel.as_ref()) {
+                return Err(ScopedRenderError::Cancelled);
+            }
             let preset = lane_project
                 .presets
                 .iter()
@@ -372,6 +382,24 @@ impl RenderCache {
                 stamps.insert(path, stamp);
             }
             let params = crate::preset::builtin_track_params_untrimmed(lane_project, preset, track);
+            // Imported patches may read sibling assets outside the declared
+            // document. They still require normal instrument preparation.
+            if params.iter().any(|(name, _)| {
+                matches!(
+                    name.as_str(),
+                    "open_synth_state_file" | "serum_file" | "serum_root"
+                )
+            }) {
+                sampler_files = None;
+            }
+            if preset.and_then(|p| p.plugin.as_deref()) == Some(oc_synth::sampler::PLUGIN_ID)
+                && let Some(files) = &mut sampler_files
+                && files
+                    .observe(&params, self.resource_root.as_deref(), &mut stamps)
+                    .is_none()
+            {
+                sampler_files = None;
+            }
             if preset.and_then(|p| p.plugin.as_deref()) == Some(oc_synth::audio_region::PLUGIN_ID) {
                 let (document, path) =
                     oc_synth::audio_region::load_document(&params, self.resource_root.as_deref())?;
@@ -425,17 +453,56 @@ impl RenderCache {
                             .join(path)
                     };
                     // A missing sample is reported by the instrument and stays silent.
-                    if resolved.is_file() {
+                    if !stamps.contains_key(&resolved) && resolved.is_file() {
                         stamps.insert(resolved.clone(), native_state_stamp(&resolved)?);
                     }
                 }
             }
         }
-        if stamps != self.native_state_stamps {
+        if stamps != self.native_state_stamps || (cache_master && sampler_files.is_none()) {
             self.mark_all_dirty();
             self.native_state_stamps = stamps;
         }
 
+        // A range already refreshed the exact played timeline before choosing
+        // a full or subset request. Direct renders need the same validation.
+        if !fingerprints_ready {
+            self.refresh_clip_fingerprints(project, sample_rate);
+        }
+        if scope.is_full()
+            && self.reuse_native_master(
+                requested_project,
+                project,
+                soundfont_path,
+                sampler_files,
+                &mut inputs.master,
+            )
+        {
+            if crate::render_cancel::stopped(cancel.as_ref()) {
+                return Err(ScopedRenderError::Cancelled);
+            }
+            return Ok(RenderedMaster::Reused);
+        }
+        let mut source_chains = lane_project
+            .tracks
+            .iter()
+            .map(|lane| {
+                crate::source_lanes::effect_chain_with_resources(
+                    project,
+                    lane,
+                    sample_rate,
+                    self.resource_root.as_deref(),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.track_source_tails = vec![0; num_tracks];
+        for (lane, chain) in source_chains.iter().enumerate() {
+            let target = targets[lane];
+            self.track_source_tails[target] =
+                self.track_source_tails[target].max(chain.tail_samples());
+        }
+        let progress_total = num_tracks.max(1);
+        let mut progress_done = 0usize;
         crate::render::validate_gain_project(project)?;
         // A clean source buffer must not hide an invalid instrument edit.
         for track in &lane_project.tracks {
@@ -496,9 +563,6 @@ impl RenderCache {
         self.track_ramp_fingerprints.truncate(num_tracks);
         self.aux_pairs.truncate(num_tracks);
         self.aux_buffers.retain(|(track, _), _| *track < num_tracks);
-
-        // A changed clip invalidates its track even when no dirty flag was set.
-        self.refresh_clip_fingerprints(project, sample_rate);
 
         // A changed hairpin changes the sampler's layer mix, so its track must
         // re-render even when no caller cleared a dirty flag.
@@ -693,6 +757,10 @@ impl RenderCache {
                     *end = (*end).max(last.sample);
                 }
             }
+            #[cfg(test)]
+            {
+                self.counters.instrument_tail_passes += 1;
+            }
             let tails = instrument_tails_by_lane(
                 state_files,
                 lane_project,
@@ -795,7 +863,7 @@ impl RenderCache {
                 // the final stereo mix can serve another full-mix request.
                 // Revalidate media, rates and state above before reusing it.
                 if scope.is_full() && self.master_only() {
-                    return Ok(RenderedMaster::Cached);
+                    return Ok(RenderedMaster::Reused);
                 }
                 let batch_costs: Vec<usize> = track_frames
                     .iter()
@@ -2030,7 +2098,7 @@ impl RenderCache {
             );
             Ok(result)
         } else {
-            Ok(RenderedMaster::Cached)
+            Ok(RenderedMaster::Reused)
         }
     }
 
@@ -2594,13 +2662,10 @@ impl RenderCache {
             frames,
             workers,
         } = pass;
-        let clean = (!self.is_dirty() && self.master_buffer.is_some()) || self.master_only();
         if request.stems {
             self.capture_stems(true);
         }
-        let cache_hit = clean && (!self.is_dirty() || self.master_only());
-        let previous_files = cache_hit.then(|| self.vst_state_files.clone());
-        if !cache_hit {
+        if !self.has_master_audio() {
             match self.try_cold_full_window(
                 project,
                 soundfont_path,
@@ -2633,8 +2698,9 @@ impl RenderCache {
             Err(ScopedRenderError::Empty) => RenderedMaster::Owned(Vec::new()),
             Err(error) => return Err(error.into()),
         };
+        let cache_hit = matches!(master, RenderedMaster::Reused);
         let (audio, owned_master) = match master {
-            RenderedMaster::Cached => (
+            RenderedMaster::Cached | RenderedMaster::Reused => (
                 slice_stereo_range(
                     self.master_buffer.as_deref().unwrap_or_default(),
                     request.start_sample,
@@ -2678,7 +2744,7 @@ impl RenderCache {
             sample_rate,
             frames,
             tracks: (0..project.tracks.len()).collect(),
-            cache_hit: previous_files.as_ref() == Some(&self.vst_state_files),
+            cache_hit,
             window: None,
         })
     }
@@ -2870,7 +2936,11 @@ fn a_retained_master_stays_in_the_cache_for_cold_and_warm_range_reads() {
                 },
             )
             .unwrap();
-        assert!(matches!(master, RenderedMaster::Cached));
+        assert_eq!(
+            matches!(master, RenderedMaster::Reused),
+            allocation.is_some()
+        );
+        assert!(!matches!(master, RenderedMaster::Owned(_)));
         let pcm = cache.master_buffer.as_ref().unwrap();
         let before = pcm.as_ptr();
         assert_eq!(*allocation.get_or_insert(before), before);

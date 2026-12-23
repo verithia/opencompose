@@ -100,6 +100,17 @@ pub fn normalized_plugin_state_parameter(
 
 /// The file used by this insert, after precedence across state aliases.
 fn effect_state_file(effect: &Effect) -> Option<&str> {
+    if effect.effect_type == EffectType::TransferShaper {
+        return effect
+            .params
+            .iter()
+            .find_map(|(key, value)| match (key.as_str(), value) {
+                ("curve_file", ParamValue::String(path)) if !path.trim().is_empty() => {
+                    Some(path.as_str())
+                }
+                _ => None,
+            });
+    }
     if !matches!(effect.effect_type, EffectType::Plugin(_)) {
         return None;
     }
@@ -114,16 +125,28 @@ fn effect_state_file(effect: &Effect) -> Option<&str> {
     }
 }
 
-/// Sidecars that may be read by the project's effect chains.
-pub fn insert_state_files(project: &Project) -> impl Iterator<Item = &str> {
+/// All insert owners, including pattern inserts lowered into source lanes.
+pub fn inserts(project: &Project) -> impl Iterator<Item = &Effect> {
     project
         .presets
         .iter()
         .flat_map(|preset| &preset.effects)
         .chain(project.tracks.iter().flat_map(|track| &track.effects))
         .chain(project.patterns.iter().flat_map(|pattern| &pattern.effects))
+        .chain(
+            project
+                .tracks
+                .iter()
+                .flat_map(|track| &track.inline_patterns)
+                .flat_map(|pattern| &pattern.effects),
+        )
         .chain(project.buses.iter().flat_map(|bus| &bus.effects))
         .chain(project.master.iter().flat_map(|master| &master.effects))
+}
+
+/// Sidecars that may be read by the project's effect chains.
+pub fn insert_state_files(project: &Project) -> impl Iterator<Item = &str> {
+    inserts(project)
         .filter(|effect| !effect.bypass)
         .filter_map(effect_state_file)
 }
@@ -194,20 +217,7 @@ fn push_effect_assets(
     effects: &[Effect],
 ) {
     for (index, effect) in effects.iter().enumerate() {
-        let path = if effect.effect_type == EffectType::TransferShaper {
-            effect
-                .params
-                .iter()
-                .find_map(|(key, value)| match (key.as_str(), value) {
-                    ("curve_file", ParamValue::String(path)) if !path.trim().is_empty() => {
-                        Some(path.as_str())
-                    }
-                    _ => None,
-                })
-        } else {
-            effect_state_file(effect)
-        };
-        if let Some(path) = path {
+        if let Some(path) = effect_state_file(effect) {
             out.push(MediaDeclaration {
                 owner: format!("{owner} effect {}", index + 1),
                 subject: SourceSubject {
@@ -514,6 +524,14 @@ mod tests {
             ["track.bank"]
         );
         assert!(super::declarations(&project)[1].optional);
+
+        let curve = &mut project.tracks[0].effects[0];
+        curve.effect_type = EffectType::TransferShaper;
+        curve.params = vec![("curve_file".into(), ParamValue::String("shape.txt".into()))];
+        assert_eq!(
+            insert_state_files(&project).collect::<Vec<_>>(),
+            ["shape.txt"]
+        );
     }
 
     #[test]

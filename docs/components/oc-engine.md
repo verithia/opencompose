@@ -189,6 +189,24 @@ serial bus pass, a route can sum directly into a complete destination.
 Capturing the delayed signal separately still needs scratch. A missing or
 short destination must advance the same number of frames.
 
+## Reusing an audition
+
+A complete stereo master can survive a source spill. The session asks the
+engine whether it retained usable range audio before publishing a cache under
+the current content epoch and sample rate. Dirty source flags stay set when
+a spill released the individual buffers. A subset, stem request or changed
+routing still needs its own inputs. A cache hit reports actual reuse of the
+previous audio after validation.
+
+For a native full mix, check the played timeline, source fingerprints, project
+settings, resolved files and cancellation before preparing instruments. The
+exact project witness has a 24 MiB debug-text admission limit. SFZ resolution
+tracks region paths and patch text as well as the files themselves. Hosted
+processors and imports with unresolved dependencies use normal preparation.
+A verified master can answer overlapping windows without interpreting notes
+or decoding kit samples. During a cold preparation, kit lanes share only the
+measured durations of their sample files. Release and fallback stay per pad.
+
 ## Direct clip windows
 
 A direct range render is eligible only when source clips can be summed
