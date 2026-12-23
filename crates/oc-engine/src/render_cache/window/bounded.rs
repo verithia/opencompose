@@ -5,6 +5,7 @@ use std::fmt::Write;
 const AUDIO_BUDGET: usize = 128 * 1024 * 1024;
 const PROJECT_TEXT_BUDGET: usize = 1024 * 1024;
 const MASTER_TEXT_BUDGET: usize = 4 * PROJECT_TEXT_BUDGET;
+pub(super) const PREFIX_MASTER_BUDGET: usize = AUDIO_BUDGET - MASTER_TEXT_BUDGET;
 
 /// A cache owns at most one partial timeline. Both forms share every
 /// invalidation point, including capture changes and failed renders.
@@ -17,6 +18,7 @@ pub(in crate::render_cache) struct BoundedPrefix {
     project: Project,
     audio: PrefixAudio,
     rate: u32,
+    start: u64,
     end: u64,
     soundfont: PathBuf,
     soundfont_stamp: Option<(u64, std::time::SystemTime)>,
@@ -172,6 +174,41 @@ fn eligible(project: &Project, selected: Option<&[usize]>) -> bool {
         })
 }
 
+/// Plugin-free mixed projects (including audio clips, SoundFonts, drum kits,
+/// audio regions, and built-in sidechain/delay/tail effects) can safely retain
+/// their exact stereo master prefix/slice because `PrefixAudio::Master` only
+/// serves the identical selection and revalidates every media stamp on disk.
+/// Sampler presets stay on `BoundedRange::Sampler`, which owns their SFZ zone
+/// content hashing.
+fn eligible_master(project: &Project) -> bool {
+    let Ok(expanded) = render_timeline(project) else {
+        return false;
+    };
+    let project = expanded.as_ref();
+    project.presets.iter().all(|preset| {
+        matches!(
+            (preset.source.as_deref(), preset.plugin.as_deref()),
+            (None | Some("soundfont"), None)
+                | (
+                    Some("builtin"),
+                    Some(
+                        oc_synth::synth::PLUGIN_ID
+                            | "builtin.test_tone"
+                            | oc_synth::drumkit::PLUGIN_ID
+                            | oc_synth::audio_region::PLUGIN_ID
+                    )
+                )
+        )
+    }) && project
+        .tracks
+        .iter()
+        .flat_map(|track| &track.effects)
+        .chain(project.presets.iter().flat_map(|preset| &preset.effects))
+        .chain(project.buses.iter().flat_map(|bus| &bus.effects))
+        .chain(project.master.iter().flat_map(|master| &master.effects))
+        .all(|effect| effect.effect_type.device_id().is_some())
+}
+
 fn audio_bytes(source: &RenderCache) -> Option<usize> {
     source
         .track_buffers
@@ -221,11 +258,12 @@ impl RenderCache {
         &mut self,
         project: &Project,
         soundfont: &Path,
+        start: u64,
         end: u64,
         selected: Option<Vec<usize>>,
         mut source: RenderCache,
     ) {
-        if source.stem_capture.is_some() || source.master_buffer.is_none() {
+        if source.stem_capture.is_some() || source.master_buffer.is_none() || end < start {
             return;
         }
         let rate = source.sample_rate;
@@ -233,12 +271,17 @@ impl RenderCache {
         // the requested output is short. Charge its description once and
         // keep only the stereo result if the sources would exceed the cap.
         let mut metadata = MetadataBudget(MASTER_TEXT_BUDGET);
-        if write!(&mut metadata, "{project:?}").is_err() || !eligible(project, selected.as_deref())
-        {
+        if write!(&mut metadata, "{project:?}").is_err() {
+            return;
+        }
+        let full_eligible = start == 0 && eligible(project, selected.as_deref());
+        let master_eligible = full_eligible || eligible_master(project);
+        if !master_eligible {
             return;
         }
         let description = MASTER_TEXT_BUDGET - metadata.0;
-        let audio = if selected.is_none()
+        let audio = if full_eligible
+            && selected.is_none()
             && description <= PROJECT_TEXT_BUDGET
             && !source.is_dirty()
             && audio_bytes(&source).is_some_and(|bytes| bytes <= AUDIO_BUDGET - description)
@@ -249,7 +292,7 @@ impl RenderCache {
             let master = source.master_buffer.take().expect("checked master");
             if master.is_empty()
                 || !native_states_current(&source.native_state_stamps)
-                || master.capacity() > (AUDIO_BUDGET - MASTER_TEXT_BUDGET) / size_of::<f32>()
+                || master.capacity() > PREFIX_MASTER_BUDGET / size_of::<f32>()
             {
                 return;
             }
@@ -263,6 +306,7 @@ impl RenderCache {
             project: project.clone(),
             audio,
             rate,
+            start,
             end,
             soundfont: soundfont.to_path_buf(),
             soundfont_stamp: native_state_stamp(soundfont).ok(),
@@ -316,6 +360,7 @@ impl RenderCache {
             || entry.pre_roll != self.pre_roll_seconds
             || entry.minimum_duration != self.minimum_duration_seconds
             || !entry.audio.current()
+            || pass.request.start_sample < entry.start
             || pass.request.end_sample > entry.end
             || pass.request.stems
             || self.stem_capture.is_some()
@@ -340,7 +385,11 @@ impl RenderCache {
                     PrefixAudio::Master { master, .. } => master,
                 };
                 RangeRenderOutput {
-                    audio: slice_stereo_range(master, pass.request.start_sample, pass.frames),
+                    audio: slice_stereo_range(
+                        master,
+                        pass.request.start_sample.saturating_sub(entry.start),
+                        pass.frames,
+                    ),
                     stems: Vec::new(),
                     sample_rate: rate,
                     frames: pass.frames,
@@ -699,7 +748,7 @@ mod tests {
         oversized.push(0.0);
         source.master_buffer = Some(oversized);
         assert!(!source.fits_selection_cache());
-        owner.remember_bounded_prefix(&project, Path::new("unused.sf2"), 3000, None, source);
+        owner.remember_bounded_prefix(&project, Path::new("unused.sf2"), 0, 3000, None, source);
         assert!(!owner.has_bounded_range());
         let mut source = RenderCache::new();
         source.mix_dirty = false;
@@ -710,7 +759,7 @@ mod tests {
             .track_buffers
             .push(Some(Vec::with_capacity(AUDIO_BUDGET / size_of::<f32>())));
         assert!(!source.fits_selection_cache());
-        owner.remember_bounded_prefix(&project, Path::new("unused.sf2"), 3000, None, source);
+        owner.remember_bounded_prefix(&project, Path::new("unused.sf2"), 0, 3000, None, source);
         assert!(
             matches!(owner.bounded_range.take(), Some(BoundedRange::Rendered(entry))
             if matches!(entry.audio, PrefixAudio::Master { tracks: None, .. }))
@@ -721,7 +770,149 @@ mod tests {
         source.master_buffer = Some(vec![0.0; 2]);
         let mut huge = project.clone();
         huge.name = Some("x".repeat(MASTER_TEXT_BUDGET + 1));
-        owner.remember_bounded_prefix(&huge, Path::new("unused.sf2"), 3000, None, source);
+        owner.remember_bounded_prefix(&huge, Path::new("unused.sf2"), 0, 3000, None, source);
         assert!(!owner.has_bounded_range());
+    }
+
+    #[test]
+    fn mixed_audio_clip_and_synth_reuses_master_prefix_and_invalidates_on_media_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("bed.wav");
+        let write_wav = |amp: f32| {
+            let samples: Vec<f32> = (0..16_000)
+                .flat_map(|i| {
+                    let s = amp * (i as f32 * 0.05).sin();
+                    [s, s]
+                })
+                .collect();
+            crate::wav::write_stereo_f32_wav(&wav, &samples, 8000).unwrap();
+        };
+        write_wav(0.25);
+        let dsl = r#"@project "Mixed reuse"
+  tempo: 120
+@preset tone | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 220, amplitude: 0.08}
+@track synth
+  @clip lead [0 - 8]
+    - v | preset: tone
+      C4 w
+      E4 w
+@track bed
+  @clip take [0 - 4] | sample: "bed.wav"
+@master
+  effects:
+    - reverb: decay=0.4s, mix=20%
+"#;
+        let song = oc_dsl::authored::parse(dsl).unwrap().lower().unwrap();
+        let mut reference = RenderCache::new();
+        reference.set_resource_root(Some(dir.path().to_path_buf()));
+        reference.set_pattern_previews(false);
+        let full = reference
+            .render_full(&song, Path::new("unused.sf2"), 8000, &mut HashMap::new())
+            .unwrap();
+
+        let mut cache = RenderCache::new();
+        cache.set_resource_root(Some(dir.path().to_path_buf()));
+        let first = range(
+            &mut cache,
+            &song,
+            RangeRenderRequest {
+                start_sample: 2000,
+                end_sample: 6000,
+                tracks: None,
+                stems: false,
+            },
+        );
+        assert!(!first.cache_hit);
+        assert_eq!(first.audio, slice_stereo_range(&full, 2000, 4000));
+        assert!(cache.has_bounded_range());
+
+        // Exact repeat and overlapping sub-range both hit the cached master prefix.
+        let repeat = range(
+            &mut cache,
+            &song,
+            RangeRenderRequest {
+                start_sample: 2000,
+                end_sample: 6000,
+                tracks: None,
+                stems: false,
+            },
+        );
+        assert!(repeat.cache_hit);
+        assert_eq!(repeat.audio, first.audio);
+
+        let overlap = range(
+            &mut cache,
+            &song,
+            RangeRenderRequest {
+                start_sample: 1000,
+                end_sample: 4000,
+                tracks: None,
+                stems: false,
+            },
+        );
+        assert!(overlap.cache_hit);
+        assert_eq!(overlap.audio, slice_stereo_range(&full, 1000, 3000));
+
+        // Modifying the on-disk audio clip invalidates the cached master prefix.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_wav(0.6);
+        let after_edit = range(
+            &mut cache,
+            &song,
+            RangeRenderRequest {
+                start_sample: 2000,
+                end_sample: 6000,
+                tracks: None,
+                stems: false,
+            },
+        );
+        assert!(!after_edit.cache_hit);
+        assert_ne!(after_edit.audio, first.audio);
+    }
+
+    #[test]
+    fn cropped_exact_range_master_answers_contained_requests_only() {
+        let song = project();
+        let mut owner = RenderCache::new();
+        let mut source = RenderCache::new();
+        source.sample_rate = 8000;
+        source.mix_dirty = false;
+        // 1000 stereo frames covering [4000, 5000).
+        let mut master = Vec::with_capacity(2000);
+        for i in 0..1000 {
+            let v = i as f32 * 0.001;
+            master.push(v);
+            master.push(-v);
+        }
+        source.master_buffer = Some(master.clone());
+        owner.remember_bounded_prefix(&song, Path::new("unused.sf2"), 4000, 5000, None, source);
+        assert!(owner.has_bounded_range());
+
+        let hit = range(
+            &mut owner,
+            &song,
+            RangeRenderRequest {
+                start_sample: 4200,
+                end_sample: 4600,
+                tracks: None,
+                stems: false,
+            },
+        );
+        assert!(hit.cache_hit);
+        assert_eq!(hit.audio, slice_stereo_range(&master, 200, 400));
+
+        // A request starting before the cropped origin misses and re-renders cleanly.
+        let before = range(
+            &mut owner,
+            &song,
+            RangeRenderRequest {
+                start_sample: 1000,
+                end_sample: 3000,
+                tracks: None,
+                stems: false,
+            },
+        );
+        assert!(!before.cache_hit);
     }
 }

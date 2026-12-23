@@ -372,6 +372,7 @@ impl RenderCache {
         self.remember_bounded_prefix(
             project,
             soundfont_path,
+            0,
             request.end_sample,
             Some(selected.to_vec()),
             scratch,
@@ -437,6 +438,33 @@ impl RenderCache {
         let sampler = candidate && !direct && sampler::eligible(project, sample_rate);
         let sampler_only = terminal && !direct;
         if sampler_only && !sampler {
+            return Ok(None);
+        }
+        // When a late full-mix request would spill track sources anyway and
+        // already covers at least half the song, a single `RenderScope::Full`
+        // spilled pass avoids a redundant whole-song width-resolution pass and
+        // retains the full stereo master for repeated, overlapping, and
+        // adjacent auditions.
+        if !direct
+            && !sampler
+            && self.can_spool_mix(project)
+            && content_end > 0
+            && pass.request.end_sample >= content_end / 2
+            && usize::try_from(end).ok().is_some_and(|frames| {
+                let mut mix_check = self.mix_pcm_budget;
+                crate::render_memory::PcmBudget::default()
+                    .stereo(frames, project.tracks.len())
+                    .is_err()
+                    || mix_check.stereo(frames, project.tracks.len()).is_err()
+            })
+            && usize::try_from(content_end).ok().is_some_and(|frames| {
+                let mut check = self.mix_pcm_budget;
+                check.stereo(frames, 2).is_ok()
+                    && check
+                        .stereo(crate::render_memory::BLOCK_FRAMES, project.tracks.len() + 2)
+                        .is_ok()
+            })
+        {
             return Ok(None);
         }
         let selected: Vec<_> = (0..project.tracks.len()).collect();
@@ -538,12 +566,15 @@ impl RenderCache {
             cache_hit: false,
             window: None,
         };
-        // A cropped mix cannot answer a later request for a prefix.
-        if !direct && scratch.spilled_window_start.is_none() {
+        // Cache either the full prefix (origin == 0) or a bounded exact-range
+        // master slice (origin > 0) so repeated and overlapping requests reuse
+        // the rendered audio without repeating the prefix mix.
+        if !direct {
             scratch.master_buffer = Some(master);
             self.remember_bounded_prefix(
                 project,
                 soundfont_path,
+                origin,
                 pass.request.end_sample,
                 None,
                 scratch,
@@ -648,7 +679,26 @@ impl RenderCache {
                 &self.direct_widths,
             ),
             ScratchPurpose::Prefix { start, end } => {
-                if let (Ok(win_start), Ok(win_end)) = (usize::try_from(start), usize::try_from(end))
+                // Retain the full 0..end stereo prefix whenever it fits in the
+                // bounded master cache so earlier, repeated, and overlapping
+                // requests are instant hits; crop to start..end only when the
+                // full prefix itself exceeds the bounded master budget.
+                let retain_start = if usize::try_from(end).ok().is_some_and(|frames| {
+                    let mut check = self.mix_pcm_budget;
+                    frames
+                        .checked_mul(2 * size_of::<f32>())
+                        .is_some_and(|bytes| bytes <= bounded::PREFIX_MASTER_BUDGET)
+                        && check.stereo(frames, 1).is_ok()
+                        && check
+                            .stereo(crate::render_memory::BLOCK_FRAMES, selected.len() + 2)
+                            .is_ok()
+                }) {
+                    0
+                } else {
+                    start
+                };
+                if let (Ok(win_start), Ok(win_end)) =
+                    (usize::try_from(retain_start), usize::try_from(end))
                 {
                     scratch.spill_retain_window = Some(win_start..win_end);
                 }
@@ -1212,9 +1262,49 @@ mod worker_snapshot_tests {
             max_diff <= 1e-6,
             "late spilled window diverged from full export: max_diff={max_diff}"
         );
-        // Cropped spilled window must not publish a partial prefix as full master.
+        // A partial prefix must not publish as the full master buffer, while
+        // retaining its bounded master prefix so repeated and overlapping
+        // auditions hit the cache without re-rendering.
         assert!(cache.master_buffer().is_none());
-        assert!(!cache.has_bounded_range());
+        assert!(cache.has_bounded_range());
+        let repeat = cache
+            .render_range(
+                &project,
+                soundfont,
+                rate,
+                &mut plugins,
+                RangeRenderRequest {
+                    start_sample: start,
+                    end_sample: end,
+                    tracks: None,
+                    stems: false,
+                },
+            )
+            .unwrap();
+        assert!(repeat.cache_hit);
+        assert_eq!(repeat.audio, output.audio);
+
+        // Extending past the cached prefix misses cleanly and still matches full export.
+        let later_end = u64::from(rate) * 4;
+        let extended = cache
+            .render_range(
+                &project,
+                soundfont,
+                rate,
+                &mut plugins,
+                RangeRenderRequest {
+                    start_sample: start,
+                    end_sample: later_end,
+                    tracks: None,
+                    stems: false,
+                },
+            )
+            .unwrap();
+        assert!(!extended.cache_hit);
+        assert_eq!(
+            extended.audio,
+            slice_stereo_range(&full, start, (later_end - start) as usize)
+        );
 
         // Admission budget stays intact: an impossibly small budget still fails cleanly.
         let mut tiny = RenderCache::new();
@@ -1239,5 +1329,87 @@ mod worker_snapshot_tests {
             err.contains("PCM buffer budget"),
             "expected PCM budget refusal, got: {err}"
         );
+    }
+
+    #[test]
+    fn spilled_late_audition_builds_master_once_and_serves_adjacent_requests_from_cache() {
+        use std::sync::{Arc, Mutex};
+        let mut src = String::from(
+            "@project \"Late spilled master reuse\"\n  tempo: 120\n\
+             @preset tone | source: builtin, plugin: \"builtin.test_tone\"\n  params: {frequency: 220, amplitude: 0.02}\n\
+             @master\n  effects:\n    - reverb: decay=0.4s, mix=20%\n",
+        );
+        for i in 0..20 {
+            src.push_str(&format!(
+                "@track t{i}\n  @clip c{i} [0 - 8]\n    - v | preset: tone\n      C4 w\n      E4 w\n"
+            ));
+        }
+        let project = oc_dsl::authored::parse(&src).unwrap().lower().unwrap();
+        let rate = 8_000u32;
+        let soundfont = Path::new("unused.sf2");
+        let mut plugins = HashMap::new();
+        let workers = crate::render_parallel::RenderWorkerOptions::from_pin(Some("1"), || 1);
+
+        let mut reference = RenderCache::new();
+        reference.set_worker_options(workers);
+        let full = reference
+            .render_full(&project, soundfont, rate, &mut plugins)
+            .unwrap();
+
+        // 20 tracks * 25_600 frames * 8 bytes = 4.096 MB > 2.5 MB budget,
+        // while the 4s full stereo master (32_000 * 8 = 256 KB) plus spilled
+        // block scratch (21 * 8192 * 8 = 1.38 MB) fits cleanly.
+        let mut cache = RenderCache::new();
+        cache.set_worker_options(workers);
+        cache.mix_pcm_budget = crate::render_memory::PcmBudget::with_limit(2_500_000);
+        let mix_passes = Arc::new(Mutex::new(0usize));
+        let counter = Arc::clone(&mix_passes);
+        cache.set_progress(Box::new(move |event| {
+            if event.stage == crate::render_cancel::RenderStage::Mixing && event.fraction == 0.0 {
+                *counter.lock().unwrap() += 1;
+            }
+        }));
+
+        // First late audition: 3.0s..3.2s (end >= content_end / 2).
+        let first = cache
+            .render_range(
+                &project,
+                soundfont,
+                rate,
+                &mut plugins,
+                RangeRenderRequest {
+                    start_sample: 24_000,
+                    end_sample: 25_600,
+                    tracks: None,
+                    stems: false,
+                },
+            )
+            .unwrap();
+        assert!(!first.cache_hit);
+        assert_eq!(first.audio, slice_stereo_range(&full, 24_000, 1_600));
+        assert!(
+            cache.master_only() || cache.has_bounded_range(),
+            "spilled full master should be retained for subsequent auditions"
+        );
+        assert_eq!(*mix_passes.lock().unwrap(), 1);
+
+        // Adjacent extended audition (3.0s..4.0s) hits the cached master with zero re-renders.
+        let extended = cache
+            .render_range(
+                &project,
+                soundfont,
+                rate,
+                &mut plugins,
+                RangeRenderRequest {
+                    start_sample: 24_000,
+                    end_sample: 32_000,
+                    tracks: None,
+                    stems: false,
+                },
+            )
+            .unwrap();
+        assert!(extended.cache_hit);
+        assert_eq!(extended.audio, slice_stereo_range(&full, 24_000, 8_000));
+        assert_eq!(*mix_passes.lock().unwrap(), 1);
     }
 }
