@@ -123,24 +123,28 @@ struct FfmpegBinary {
     video_encoder: &'static str,
 }
 
-fn candidate_ffmpeg_paths() -> Vec<PathBuf> {
-    let mut paths = vec![PathBuf::from("ffmpeg")];
+fn candidate_ffmpeg_paths() -> &'static [&'static str] {
     #[cfg(target_os = "macos")]
     {
-        paths.push(PathBuf::from("/opt/homebrew/bin/ffmpeg"));
-        paths.push(PathBuf::from("/usr/local/bin/ffmpeg"));
+        &[
+            "ffmpeg",
+            "/opt/homebrew/bin/ffmpeg",
+            "/usr/local/bin/ffmpeg",
+        ]
     }
     #[cfg(target_os = "linux")]
     {
-        paths.push(PathBuf::from("/usr/bin/ffmpeg"));
-        paths.push(PathBuf::from("/usr/local/bin/ffmpeg"));
+        &["ffmpeg", "/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
     }
-    paths
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        &["ffmpeg"]
+    }
 }
 
 fn probe_ffmpeg() -> Result<FfmpegBinary, String> {
-    for candidate in candidate_ffmpeg_paths() {
-        let Ok(output) = Command::new(&candidate)
+    for &candidate in candidate_ffmpeg_paths() {
+        let Ok(output) = Command::new(candidate)
             .args(["-hide_banner", "-encoders"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -163,7 +167,7 @@ fn probe_ffmpeg() -> Result<FfmpegBinary, String> {
             continue;
         };
         return Ok(FfmpegBinary {
-            path: candidate,
+            path: PathBuf::from(candidate),
             video_encoder,
         });
     }
