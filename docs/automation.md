@@ -53,7 +53,7 @@ An ordinary placement releases its target at the end. Add `hold` to retain its l
 | Bus insert | `bus(hall).fx(air).mix` |
 | Master fader | `master.vol` |
 
-See [Addresses](manual/syntax.md#addresses) for other spellings. The playback adapter rejects auxiliary output automation, route levels and pan. Pitch-bend points need `st` or `ct`. Continuous pitch ramps can also prevent playback.
+See [Addresses](manual/syntax.md#addresses) for other spellings. The playback adapter rejects auxiliary output automation, route levels and pan. Pitch-bend points need `st` or `ct` within the preset's `bend_range:`; both stepped and continuous curves play back smoothly across direct MIDI and MPE channels.
 
 ### Capture a hosted instrument control
 

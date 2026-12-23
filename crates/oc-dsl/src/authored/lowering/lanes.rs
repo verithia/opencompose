@@ -622,9 +622,7 @@ pub(super) fn project(
             // A projected write can add a base reset. For n previous
             // writes the new pair checks cost at most 2*(2*n)+1.
             let prior = groups.get(&binding).map_or(0, Vec::len);
-            if !is_pitch_bend_lane(&binding.parameter) {
-                plan.budget.charge(4 * prior + 1)?;
-            }
+            plan.budget.charge(4 * prior + 1)?;
             for p in &c.points {
                 if let Value::Text(text) | Value::Symbol(text) = &p.value {
                     plan.budget.payload(text.len())?;
@@ -652,7 +650,6 @@ pub(super) fn project(
     for (binding, mut writes) in groups {
         writes.sort_by_key(|w| w.window.start);
         let mut writes = writes.into_iter().peekable();
-        let mut bends = Vec::new();
         while let Some(mut w) = writes.next() {
             let next = writes.peek();
             if let Some(other) = next
@@ -685,55 +682,48 @@ pub(super) fn project(
                         return Err(gap(&binding.parameter, PlaybackGap::AutomationWindow));
                     }
                     if is_pitch_bend_lane(&binding.parameter) {
-                        pitch(&mut bends, w, stop)?;
-                    } else {
+                        if w.lane.value_mapping.is_some() {
+                            return Err(gap(&binding.parameter, PlaybackGap::AutomationWindow));
+                        }
                         if end < stop {
-                            // The patch writer keeps its last value. An
-                            // ordinary end needs a reproducible base write.
-                            let name = crate::automation::decode_plugin_automation_param(
-                                &binding.parameter,
-                            )
-                            .ok_or(LowerError::InvalidProject)?;
-                            let base = output.presets[i]
-                                .params
-                                .iter()
-                                .find(|(key, _)| *key == name)
-                                .ok_or_else(|| gap(&name, PlaybackGap::AutomationWindow))?;
                             let mut reset = w.lane.clone();
                             reset.time_range = Some(range(end, stop));
-                            let native = base
-                                .1
-                                .as_f64()
-                                .ok_or_else(|| gap(&name, PlaybackGap::ParameterValue))?;
-                            reset.points =
-                                vec![point(end, patch::PatchControl::new(&name)?.point(native)?)];
+                            reset.mode = LaneMode::Envelope;
+                            reset.lfo = Default::default();
+                            reset.smoothing_ms = 0.0;
+                            reset.value_mapping = None;
+                            reset.points = vec![point(end, ParamValue::Cents(0.0))];
                             output.tracks[i].push_automation(w.lane);
                             output.tracks[i].push_automation(reset);
                         } else {
-                            output.tracks[i].push_automation(w.lane)
+                            output.tracks[i].push_automation(w.lane);
                         }
+                    } else if end < stop {
+                        // The patch writer keeps its last value. An
+                        // ordinary end needs a reproducible base write.
+                        let name =
+                            crate::automation::decode_plugin_automation_param(&binding.parameter)
+                                .ok_or(LowerError::InvalidProject)?;
+                        let base = output.presets[i]
+                            .params
+                            .iter()
+                            .find(|(key, _)| *key == name)
+                            .ok_or_else(|| gap(&name, PlaybackGap::AutomationWindow))?;
+                        let mut reset = w.lane.clone();
+                        reset.time_range = Some(range(end, stop));
+                        let native = base
+                            .1
+                            .as_f64()
+                            .ok_or_else(|| gap(&name, PlaybackGap::ParameterValue))?;
+                        reset.points =
+                            vec![point(end, patch::PatchControl::new(&name)?.point(native)?)];
+                        output.tracks[i].push_automation(w.lane);
+                        output.tracks[i].push_automation(reset);
+                    } else {
+                        output.tracks[i].push_automation(w.lane)
                     }
                 }
             }
-        }
-        if let Owner::Track(i) = binding.owner
-            && !bends.is_empty()
-        {
-            output.tracks[i].push_automation(AutomationLane {
-                param: binding.parameter,
-                address: None,
-                playlist_lane: None,
-                time_range: None,
-                muted: false,
-                ppq: 0,
-                hold: false,
-                mode: LaneMode::Envelope,
-                lfo: Default::default(),
-                smoothing_ms: 0.0,
-                preserve_discontinuities: false,
-                value_mapping: None,
-                points: bends,
-            });
         }
     }
     Ok(())
@@ -793,43 +783,6 @@ fn effect_lane(
         lanes.push(reset);
     } else {
         lanes.push(lane)
-    }
-    Ok(())
-}
-
-fn pitch(bends: &mut Vec<score::AutomationPoint>, write: Write, next: Rational) -> Result<()> {
-    let w = write.window;
-    // Wheel messages in this adapter hold until the next write. Include
-    // the right endpoint when deciding whether the segment needs a ramp.
-    if write
-        .lane
-        .points
-        .windows(2)
-        .any(|pair| pair[0].value != pair[1].value && pair[0].curve != Curve::Stairs)
-    {
-        return Err(gap(&write.lane.param, PlaybackGap::PitchRamp));
-    }
-    let start = bends.len();
-    let first = write
-        .lane
-        .points
-        .first()
-        .ok_or(LowerError::InvalidProject)?;
-    bends.push(point(w.start, first.value.clone()));
-    for p in write.lane.points {
-        let t = p
-            .position
-            .exact()
-            .ok_or(LowerError::InvalidProject)?
-            .musical;
-        if t <= w.start {
-            bends[start].value = p.value
-        } else if t < w.end || (write.lane.hold && t == w.end && t < next) {
-            bends.push(point(t, p.value));
-        }
-    }
-    if !write.lane.hold && w.end < next {
-        bends.push(point(w.end, ParamValue::Cents(0.0)))
     }
     Ok(())
 }

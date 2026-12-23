@@ -649,12 +649,58 @@ fn authored_sample_crop_and_direction_precede_processed_offsets() {
 }
 
 #[test]
-fn a_pitch_ramp_cannot_become_a_held_wheel_event() {
-    let text = "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip tone\n  - x | preset: p\n    C4 w\n@clip a | automation: clip(tone).x.pitch_bend\n  @0 1st\n  @1 2st\n@track t\n  clip: tone [0 - 4]\n  clip: a [1 - 2]";
+fn continuous_pitch_ramp_lowers_with_curves_reset_and_range_validation() {
+    let text = "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip tone\n  - x | preset: p\n    C4 w\n@clip a | automation: clip(tone).x.pitch_bend\n  @0 1st curve=linear\n  @1 2st\n@track t\n  clip: tone [0 - 4]\n  clip: a [1 - 2]";
+    let score = parse(text).unwrap().lower().unwrap();
+    let bend_lanes: Vec<_> = score.tracks[0]
+        .automation()
+        .filter(|lane| oc_dsl::automation::is_pitch_bend_lane(&lane.param))
+        .collect();
+    assert_eq!(
+        bend_lanes.len(),
+        2,
+        "non-hold pitch ramp must emit its scoped ramp lane plus a 0ct reset lane"
+    );
+    assert_eq!(bend_lanes[0].points.len(), 2);
+    assert_eq!(bend_lanes[0].points[0].curve, oc_dsl::ast::Curve::Linear);
+    assert_eq!(bend_lanes[1].points.len(), 1);
+    assert_eq!(
+        bend_lanes[1].points[0].value,
+        oc_dsl::ast::ParamValue::Cents(0.0)
+    );
+
+    // Wide ramp within explicit bend_range lowers cleanly; exceeding default ±2st
+    // still reports BendRange rather than refusing ramps categorically.
+    let wide = "@preset p | source: builtin, plugin: \"builtin.open_synth\", bend_range: 12\n@clip tone\n  - x | preset: p\n    @0 B5 12q\n@clip bend | automation: clip(tone).x.pitch_bend\n  @0 -18ct curve=linear\n  @12 499ct\n@track t\n  clip: tone [0 - 12]\n  clip: bend [0 - 12]";
+    parse(wide).unwrap().lower().unwrap();
+    let default_range = wide.replace(", bend_range: 12", "");
     assert!(matches!(
-        parse(text).unwrap().lower(),
+        parse(&default_range).unwrap().lower(),
         Err(LowerError::NotYetPlayable {
-            form: PlaybackGap::PitchRamp,
+            form: PlaybackGap::BendRange,
+            ..
+        })
+    ));
+
+    // MPE combined note + continuous ramp range check catches mid-ramp overflow.
+    let mpe_overflow = "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip a\n  - x | preset: p\n    @1 A4 h bend=50ct\n@clip ramp | automation: clip(a).x.pitch_bend\n  @0 0st curve=linear\n  @4 2st\n@track t\n  clip: a [0 - 4]\n  clip: ramp [0 - 4]";
+    let zone = oc_dsl::ast::MpeConfig {
+        lower: Some(oc_dsl::ast::MpeMemberRange { first: 2, last: 3 }),
+        upper: None,
+        bend_range: Some(2.0),
+    };
+    // At t=3 (note end), ramp reaches 1.5st; +0.5st note bend = 2.0st (fits).
+    parse(mpe_overflow)
+        .unwrap()
+        .lower_with_mpe(Some(zone))
+        .unwrap();
+    // With bend=75ct, at t=3 combined = 2.25st > 2.0st -> BendRange.
+    assert!(matches!(
+        parse(&mpe_overflow.replace("bend=50ct", "bend=75ct"))
+            .unwrap()
+            .lower_with_mpe(Some(zone)),
+        Err(LowerError::NotYetPlayable {
+            form: PlaybackGap::BendRange,
             ..
         })
     ));
