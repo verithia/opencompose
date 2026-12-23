@@ -15,6 +15,7 @@ import { store } from "../stores/project";
 import { panelStore } from "../stores/panels";
 import { midiDialogStore } from "../stores/midiUi";
 import { exportAudioStore } from "../stores/exportAudio";
+import { playthroughStore } from "../stores/playthrough";
 import { bounceStore } from "../stores/bounce";
 import { workspaceStore } from "../stores/workspace";
 import { themeStore } from "../stores/theme";
@@ -261,6 +262,7 @@ export function observableState(exclude?: HTMLElement) {
       midiDialogStore.importRequest(),
       midiDialogStore.exportRequest(),
       exportAudioStore.dialogRequest(),
+      playthroughStore.open(),
       workspaceStore.chooserOpen(),
       store.error(),
       store.filePath(),
@@ -436,6 +438,7 @@ export function resetSurface() {
   preferencesUi.close();
   document.body.innerHTML = "";
   exportAudioStore.close();
+  playthroughStore.close();
   bounceStore.close();
 }
 
