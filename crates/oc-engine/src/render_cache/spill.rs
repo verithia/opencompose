@@ -827,7 +827,7 @@ impl RenderCache {
         self.master_latency_samples = layout.master_latency as u32;
         *capture = None;
         if let Some(win) = retained {
-            self.spilled_window_start = Some(win.start as u64);
+            self.spilled_window_start = (win.start > 0).then_some(win.start as u64);
         } else {
             master.copy_within(layout.master_latency * 2.., 0);
             master.truncate(layout.output_total * 2);

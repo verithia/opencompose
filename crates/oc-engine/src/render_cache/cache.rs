@@ -330,6 +330,30 @@ impl RenderCache {
                 stamps.insert(path, stamp);
             }
         }
+        for clip in project.audio_clips() {
+            if let Ok(path) =
+                crate::audio_clip::resolve_path(&clip.file, self.resource_root.as_deref())
+                && !stamps.contains_key(&path)
+                && let Ok(stamp) = native_state_stamp(&path)
+            {
+                stamps.insert(path, stamp);
+            }
+        }
+        for preset in &lane_project.presets {
+            if matches!(preset.source.as_deref(), None | Some("soundfont"))
+                && let Some(file) = preset.file.as_deref()
+            {
+                let path = self.resource_root.as_deref().map_or_else(
+                    || PathBuf::from(file),
+                    |root| oc_dsl::media::resolve(root, Path::new(file)),
+                );
+                if !stamps.contains_key(&path)
+                    && let Ok(stamp) = native_state_stamp(&path)
+                {
+                    stamps.insert(path, stamp);
+                }
+            }
+        }
         for track in &lane_project.tracks {
             let preset = lane_project
                 .presets
@@ -759,10 +783,7 @@ impl RenderCache {
             .iter()
             .try_for_each(|&frames| source_memory.stereo(frames, 1))
         {
-            let spillable_prefix = self
-                .spill_retain_window
-                .as_ref()
-                .is_some_and(|win| win.start > 0)
+            let spillable_prefix = self.spill_retain_window.is_some()
                 && scope
                     .tracks()
                     .is_none_or(|tracks| tracks.len() == num_tracks);
@@ -2612,9 +2633,19 @@ impl RenderCache {
             Err(ScopedRenderError::Empty) => RenderedMaster::Owned(Vec::new()),
             Err(error) => return Err(error.into()),
         };
-        let master = match &master {
-            RenderedMaster::Cached => self.master_buffer.as_deref().unwrap_or_default(),
-            RenderedMaster::Owned(master) => master.as_slice(),
+        let (audio, owned_master) = match master {
+            RenderedMaster::Cached => (
+                slice_stereo_range(
+                    self.master_buffer.as_deref().unwrap_or_default(),
+                    request.start_sample,
+                    frames,
+                ),
+                None,
+            ),
+            RenderedMaster::Owned(master) => (
+                slice_stereo_range(&master, request.start_sample, frames),
+                Some(master),
+            ),
         };
         let mut stems = Vec::new();
         if request.stems
@@ -2628,8 +2659,21 @@ impl RenderCache {
                 ));
             }
         }
+        if let Some(master) = owned_master
+            && !master.is_empty()
+            && !request.stems
+            && self.stem_capture.is_none()
+            && plugin_instances.is_empty()
+        {
+            let full_frames = (master.len() / 2) as u64;
+            let mut holder = RenderCache::new();
+            holder.sample_rate = sample_rate;
+            holder.native_state_stamps = self.native_state_stamps.clone();
+            holder.master_buffer = Some(master);
+            self.remember_bounded_prefix(project, soundfont_path, 0, full_frames, None, holder);
+        }
         Ok(RangeRenderOutput {
-            audio: slice_stereo_range(master, request.start_sample, frames),
+            audio,
             stems,
             sample_rate,
             frames,
