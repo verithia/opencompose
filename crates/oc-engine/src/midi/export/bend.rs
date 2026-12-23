@@ -47,7 +47,11 @@ fn sampled_lane_ticks(
     if lane.muted {
         return Ok(Vec::new());
     }
-    let Some(time_range) = &lane.time_range else {
+    let Some(time_range) = lane
+        .continuous_pitch
+        .then_some(lane.time_range.as_ref())
+        .flatten()
+    else {
         let mut out = Vec::new();
         for (tick, point) in lane_ticks(clock, lane, ppq)? {
             let interval = BendInterval::from_point(&point.value)

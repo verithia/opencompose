@@ -3036,7 +3036,8 @@ fn validate_automation_lanes<'a>(
         };
         let encoded_parameter =
             crate::automation::decode_plugin_automation_param(&lane.param).is_some();
-        let pitch_bend = crate::automation::is_pitch_bend_lane(&lane.param);
+        let pitch_bend =
+            lane.continuous_pitch && crate::automation::is_pitch_bend_lane(&lane.param);
         if !typed_address
             && ((lane.value_mapping.is_some() && !effect_target)
                 || (compact_curve && !effect_target && !encoded_parameter && !pitch_bend))

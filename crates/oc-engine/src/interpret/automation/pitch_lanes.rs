@@ -51,7 +51,12 @@ pub(in crate::interpret) fn sample_lane(
     if lane.points.len() > MAX_LANE_EVENTS {
         return Err("pitch bend lane exceeds its point budget".into());
     }
-    let Some((start, end)) = lane_span(lane, clock, sample_rate)? else {
+    let Some((start, end)) = lane
+        .continuous_pitch
+        .then(|| lane_span(lane, clock, sample_rate))
+        .transpose()?
+        .flatten()
+    else {
         let anchors = lane_points(lane, clock, sample_rate)?;
         let mut out = Vec::with_capacity(anchors.len());
         for (sample, point) in anchors {
@@ -149,7 +154,7 @@ pub(super) fn push(
     events: &mut Vec<MidiEvent>,
 ) -> Result<(), String> {
     let sampled = sample_lane(lane, context.clock, context.settings.sample_rate)?;
-    let continuous = lane.time_range.is_some();
+    let continuous = lane.continuous_pitch && lane.time_range.is_some();
     let mut staged = Vec::with_capacity(sampled.len());
     let mut prev_wire: Option<i16> = None;
     for (index, (time_samples, interval)) in sampled.into_iter().enumerate() {

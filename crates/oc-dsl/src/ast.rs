@@ -3220,6 +3220,10 @@ pub struct AutomationLane {
     /// Retain coincident envelope knots as an explicit left-limit/right-write jump.
     #[serde(default, skip_serializing_if = "is_false")]
     pub preserve_discontinuities: bool,
+    /// True when a pitch-bend lane interpolates continuous segments across its
+    /// active span rather than acting as a legacy discrete event step list.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub continuous_pitch: bool,
     /// Value transfer after conversion to the recipient domain and interpolation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_mapping: Option<AutomationValueMapping>,

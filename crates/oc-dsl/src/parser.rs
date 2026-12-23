@@ -5836,6 +5836,7 @@ fn parse_automation(pair: Pair, env: &ParseEnv) -> Result<AutomationLane, ParseE
     }
     Ok(AutomationLane {
         preserve_discontinuities,
+        continuous_pitch: false,
         value_mapping,
         param,
         address,

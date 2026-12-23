@@ -511,6 +511,7 @@ fn prepare(
         lfo,
         smoothing_ms: c.smoothing.map_or(0.0, |t| t.to_f64() * 1000.0),
         preserve_discontinuities: false,
+        continuous_pitch: false,
         value_mapping: c.value_mapping,
         points: points.into_iter().map(|(_, p)| p).collect(),
     })
@@ -685,6 +686,7 @@ pub(super) fn project(
                         if w.lane.value_mapping.is_some() {
                             return Err(gap(&binding.parameter, PlaybackGap::AutomationWindow));
                         }
+                        w.lane.continuous_pitch = true;
                         if end < stop {
                             let mut reset = w.lane.clone();
                             reset.time_range = Some(range(end, stop));

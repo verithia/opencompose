@@ -74,6 +74,7 @@ struct WheelPoint {
 }
 
 struct WheelLane {
+    continuous: bool,
     start: Option<Rational>,
     end: Option<Rational>,
     points: Vec<WheelPoint>,
@@ -96,7 +97,11 @@ impl WheelLane {
         let Some(to) = self.points.get(index) else {
             return from.semitones;
         };
-        if from.curve == Curve::Stairs || self.start.is_none() || to.at <= from.at {
+        if from.curve == Curve::Stairs
+            || !self.continuous
+            || self.start.is_none()
+            || to.at <= from.at
+        {
             return from.semitones;
         }
         let span = to.at.to_f64() - from.at.to_f64();
@@ -217,7 +222,12 @@ pub(super) fn check(
             });
         }
         points.sort_by_key(|p| p.at);
-        wheel_lanes.push(WheelLane { start, end, points });
+        wheel_lanes.push(WheelLane {
+            continuous: lane.continuous_pitch,
+            start,
+            end,
+            points,
+        });
     }
     let zones = mpe.filter(|z| {
         z.enabled() && preset.plugin.as_deref() == Some(oc_device_schema::synth::SYNTH_PLUGIN_ID)
