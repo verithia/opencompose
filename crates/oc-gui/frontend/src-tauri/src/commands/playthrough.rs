@@ -502,7 +502,14 @@ fn encode_playthrough_mp4(
         let next_sec = ((frame_index + 1) as f64 / f64::from(spec.fps)).min(duration_seconds);
         let (peak_l, peak_r) =
             audio_slice_peaks(audio, total_audio_frames, sample_rate, time_sec, next_sec);
-        let pixels = renderer.render_frame(time_sec, peak_l, peak_r);
+        // The final encoded frame holds the end position. Keep audio and
+        // meter windows on the original half-open sample intervals.
+        let cursor = if frame_index + 1 == video_frames && frame_index != 0 {
+            duration_seconds
+        } else {
+            time_sec
+        };
+        let pixels = renderer.render_frame(cursor, peak_l, peak_r);
         if let Err(error) = stdin.write_all(pixels) {
             write_error = Some(format!("failed streaming video frame to FFmpeg: {error}"));
             break;
@@ -883,6 +890,13 @@ struct PlaythroughRenderer<'a> {
     clip_lookups: usize,
 }
 
+/// Keep the leading and trailing views stationary. During the pan, the
+/// timeline advances at playback speed under the two-thirds mark. Derive
+/// the origin from the clock so seeking or skipping a frame cannot drift.
+fn playthrough_origin(cursor: f64, length: f64, visible: f64) -> f64 {
+    (cursor - visible * (2.0 / 3.0)).clamp(0.0, (length - visible).max(0.0))
+}
+
 impl<'a> PlaythroughRenderer<'a> {
     fn new(
         width: u32,
@@ -934,8 +948,7 @@ impl<'a> PlaythroughRenderer<'a> {
 
     fn render_frame(&mut self, time_sec: f64, peak_l: f32, peak_r: f32) -> &[u8] {
         let (view_start, view_end) = if self.scrolling {
-            let max_start = (self.duration_seconds - SCROLL_WINDOW_SECONDS).max(0.0);
-            let start = (time_sec - SCROLL_WINDOW_SECONDS * 0.25).clamp(0.0, max_start);
+            let start = playthrough_origin(time_sec, self.duration_seconds, SCROLL_WINDOW_SECONDS);
             let end = (start + SCROLL_WINDOW_SECONDS).min(self.duration_seconds);
             draw_timeline_background(
                 &mut self.frame,
@@ -1431,6 +1444,26 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_playthrough_enters_holds_and_leaves_the_two_thirds_mark() {
+        let length = 120.0;
+        for fps in [15, 24, 30, 60] {
+            for n in 0..=120 * fps {
+                let time = f64::from(n) / f64::from(fps);
+                let start = playthrough_origin(time, length, 30.0);
+                let x = time - start;
+                if time <= 20.0 {
+                    assert_eq!(start, 0.0);
+                } else if time <= 110.0 {
+                    assert!((x - 20.0).abs() < 1e-9);
+                } else {
+                    assert_eq!(start, 90.0);
+                }
+            }
+        }
+        assert_eq!(playthrough_origin(8.0, 8.0, 30.0), 0.0);
+    }
+
+    #[test]
     fn playthrough_renderer_sweeps_playhead_from_start_to_end() {
         let authored = oc_dsl::authored::parse(
             r#"@project "Playthrough Test"
@@ -1469,6 +1502,19 @@ mod tests {
             x0 < x1 && x1 < x2,
             "playhead must sweep left to right: {x0} < {x1} < {x2}"
         );
+
+        // The two-thirds mark belongs to the timeline, excluding track names.
+        let mut long = PlaythroughRenderer::new(640, 360, &timeline, 120.0);
+        let mut at = |time| find_playhead_x(long.render_frame(time, 0.0, 0.0));
+        assert_eq!(at(0.0), TRACK_COL_W);
+        assert!(at(10.0) < at(20.0));
+        let lock = TRACK_COL_W + ((639 - TRACK_COL_W) * 2 + 1) / 3;
+        for t in [20.0, 21.25, 90.0, 110.0] {
+            assert_eq!(at(t), lock);
+        }
+        assert!(at(115.0) > lock);
+        assert_eq!(at(120.0), 639);
+        assert!(at(5.0) < lock);
     }
 
     #[tokio::test]
@@ -2308,13 +2354,13 @@ mod tests {
             tl.finish_for_duration(120.0);
             let mut renderer = PlaythroughRenderer::new(1280, 720, &tl, 120.0);
             assert!(renderer.scrolling);
-            let _ = renderer.render_frame(10.0, 0.2, 0.2);
+            let _ = renderer.render_frame(30.0, 0.2, 0.2);
             let shapes_after_warm = renderer.shape_calls();
             // Render 29 more scrolling frames: clip labels shaped once at full
             // width must not re-shape as clips slide across viewport edges; at
             // most a handful of newly entering bar/clip labels may shape once.
             for f in 1..30 {
-                let _ = renderer.render_frame(10.0 + f as f64 * 0.05, 0.2, 0.2);
+                let _ = renderer.render_frame(30.0 + f as f64 * 0.05, 0.2, 0.2);
             }
             let shapes_after_30 = renderer.shape_calls();
             assert!(
@@ -2331,7 +2377,7 @@ mod tests {
             );
             // Re-rendering the exact same 30 timestamps performs ZERO new shapes.
             for f in 0..30 {
-                let _ = renderer.render_frame(10.0 + f as f64 * 0.05, 0.2, 0.2);
+                let _ = renderer.render_frame(30.0 + f as f64 * 0.05, 0.2, 0.2);
             }
             assert_eq!(renderer.shape_calls(), shapes_after_30);
         }

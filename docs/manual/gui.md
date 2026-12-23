@@ -114,6 +114,12 @@ The playthrough dialog estimates the arrangement length before recording and
 reports the finished duration after export. Rendered audio tails can extend
 the video past the arrangement.
 
+Videos up to one minute show the whole arrangement. Longer videos start
+with a still timeline. When the playhead reaches two thirds of the way
+across the timeline, the music scrolls under it at playback speed. Once the
+end comes into view, the timeline stops and the playhead moves to the right
+edge.
+
 A project has a file from the moment it exists. **New** asks where to put the
 project, writes the file there and refuses a path that already holds a file.
 With no project open, the start surface offers to open or create one. **Move

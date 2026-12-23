@@ -467,6 +467,17 @@ mix. At an untouched origin, a clip-gain edit refreshes clip media while
 keeping the mixer and instruments. An instrument's declared release extends
 playback from that lane's last event.
 
+## Playthrough video
+
+The MP4 encoder takes its clock from the rendered audio duration, including
+tails. For a scrolling export, the viewport starts at the cursor time minus
+two thirds of its 30-second span, clamped to the first and last complete
+windows. Track labels sit outside this span. Deriving the origin from each
+timestamp keeps the result independent of frame rate and rendering order.
+The last frame shows the end position. The meter continues to use the audio
+samples for that frame. Interactive follow, manual scrolling and scrubbing
+keep their own state.
+
 ## Key types
 
 | Type | Role |
