@@ -175,6 +175,7 @@ export interface PlaythroughResult {
   fps: number;
   frames: number;
   sample_rate: number;
+  track_count?: number;
 }
 
 export const PLAYTHROUGH_RESOLUTIONS = [

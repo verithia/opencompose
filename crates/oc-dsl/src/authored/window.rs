@@ -38,13 +38,40 @@ impl Project {
         }
     }
 
+    /// Prepare the project clock once for resolving many placement windows
+    /// without rebuilding meter and tempo tables per placement.
+    pub fn prepared_clock(&self) -> Option<PreparedClock> {
+        Clock::new(&self.properties()).ok().map(PreparedClock)
+    }
+
     /// Resolve a placement's musical `[start, end)` quarter-note window using
     /// the project clock, matching the validator's exact window calculation.
     pub fn placement_window(&self, placement: &Placement) -> Option<(Rational, Rational)> {
-        let clock = Clock::new(&self.properties()).ok()?;
-        let (start, _period, total) = clock.span(placement).ok()?;
+        self.prepared_clock()?.placement_window(placement)
+    }
+}
+
+/// Prepared timeline clock for bulk resolution of authored placement windows
+/// and elapsed-time coordinates.
+pub struct PreparedClock(Clock);
+
+impl PreparedClock {
+    /// Resolve a placement's musical `[start, end)` quarter-note window,
+    /// including `loop:` repeats, fractional last passes, and time-unit loops.
+    pub fn placement_window(&self, placement: &Placement) -> Option<(Rational, Rational)> {
+        let (start, _period, total) = self.0.span(placement).ok()?;
         let end = start.checked_add(total).ok()?;
         Some((start, end))
+    }
+
+    /// Convert an exact musical quarter-note position to elapsed seconds.
+    pub fn seconds_at(&self, quarter: Rational) -> Option<f64> {
+        self.0.seconds(quarter).ok()
+    }
+
+    /// Underlying `ProjectClock` for bar/beat and reverse time conversions.
+    pub fn project_clock(&self) -> &ProjectClock {
+        &self.0.0
     }
 }
 
