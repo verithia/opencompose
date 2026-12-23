@@ -47,6 +47,7 @@ that log. `ocp` prints the log path on stderr.
 | `compile-project` | Compile a complete project JSON to canonical OCP. |
 | `plugin-index` | Build, verify or key-sign the remote plugin index. |
 | `sample` | Search a sample catalogue and pull one sample. |
+| `session` | Discover, start, attach to, and call tools on a desktop or standalone agent host ([Terminal sessions](../terminal-sessions.md)). |
 
 ## Inspect and check
 
@@ -64,7 +65,8 @@ ocp fmt -w song.ocp
 and the number of placements on each row. `--json` prints the project data.
 Use `check` while editing, even when samples or plugins are unavailable.
 
-`validate` also prepares playback, checks media references, decodes sample
+`validate` also prepares playback, checks media references (including missing
+`sample=` assets referenced by active SFZ presets), decodes sample
 clips and checks effect parameters. For example, a controller event can be
 valid to save while playback still refuses it. Keep the source, remove the
 unsupported event from a copy and run the check again. A successful preflight
@@ -75,8 +77,8 @@ On success `check` and `validate` print `Valid:` and the input path. With
 When present, `start` and `end` mark a half-open range of UTF-8 bytes.
 `project.preflight` means the document passed and playback preparation failed.
 
-`fmt` writes canonical text to stdout. With `-w` it rewrites the file. Keep
-the original first because canonical text discards comments and manual layout.
+`fmt` writes canonical text to stdout while preserving `//` comments and
+normalizing whitespace and declaration order. With `-w` it rewrites the file.
 
 ## Export
 
@@ -149,7 +151,8 @@ ocp render song.ocp -o /tmp/song.wav --reruns 3 --require-identical
 | `--report` | Print peak, true peak, RMS, crest and integrated loudness of the rendered file. |
 | `--allow-partial` | Allow exporting when an active SFZ sampler references missing sample files, printing a partial-export notice. |
 
-One arrangement track can feed several playback channels. Placements of the same
+One arrangement track can feed several playback channels, so `render` reports
+arrangement rows and render streams separately. Placements of the same
 clip instrument share a channel stem, after their independent audio and tails
 have been processed. Instrument inserts can also generate extra bus stems. Use `mix_sum_member` in `stems.json` to choose
 which files to sum and avoid doubling a source and its processed signal.

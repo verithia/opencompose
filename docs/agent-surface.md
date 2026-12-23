@@ -83,12 +83,13 @@ tool result and conversation turn.
 
 ## Clip projects
 
-Both readers use `.ocp`. Desktop New and Open use the clip reader. Choose
-**New score project** or **Open score project** for a score. A parser failure
-never retries under the other reader. In an external client set
-`clips: true` on `project_new` or `project_open`, with an absolute path and
-the current revision. A new clip project starts empty. The panel edits the
-open document.
+All `.ocp` projects use Authored Clip Mode. Desktop **New project**,
+**Create starter sketch**, and **Open project file…** open and create authored
+clip documents. In an external client, `project_new` and `project_open` default
+to Authored Clip Mode (with an absolute path and the current revision;
+`clips: true` is accepted for compatibility and `clips: false` is rejected). A
+new project starts empty unless `template: "starter"` is supplied. The panel
+edits the open document.
 
 1. Start with `project_get` using `{"view":"summary"}` for the revision,
    content epoch, counts and playback gap. Pass the returned revision and epoch
@@ -113,7 +114,9 @@ open document.
    `expected_revision` and `expected_content_epoch`. Read the copied
    definition's ID before editing it. To move a placement, use
    `action: "move"` with `track_id` and `start` such as `3:1` in place of
-   `name`. This moves one whole placement including its repeats.
+   `name`. `clip_operation` also supports `action: "mute"`, `"unmute"`,
+   `"trim"`, `"split"` (at `at` beat/bar), and `"duplicate"` (with optional
+   `delta_quarters`).
 4. Validate the replacement with `project_validate` using `path` and `dsl`.
    Check `valid` and inspect the diagnostic span on failure. In the panel,
    propose `edit_subtree` with `path` and `new_dsl`. Check `applied`.
@@ -130,7 +133,8 @@ open document.
    and `audio_clip_transients`. Check levels with `audio_analyze` and use
    `audition_range` (with optional `tracks`, `exclude_tracks`, `clip_id`,
    `placement_id`, `instrument_id`, `output_id`, or `dry: true`) for a
-   listening excerpt.
+   listening excerpt; when truncated, `audition_range` returns `next_start_s`
+   for contiguous paging and retains the full render in `source_render`.
 
 Edit acknowledgements and validation return at most eight warnings within
 a 3 KiB array. For more, pass `next_warning_offset` as `warning_offset`
@@ -138,10 +142,7 @@ to `project_validate` with the same path and replacement. Compare revisions
 between pages and restart after any change. The total is `warning_count`
 when paged. A single oversized clip warning keeps its code and source span
 with `oversized: true`. Use the span to inspect the source. Errors still
-refuse the edit. Score warnings count only issues introduced by a
-proposal. Page them during validation, before committing a score edit.
-A committed score receipt omits the continuation because the comparison
-baseline has changed.
+refuse the edit.
 
 For hosted instrument automation, keep the native parameter ID and
 `receiver:` class selector when editing a captured clip. Changing the label
@@ -165,14 +166,14 @@ A complete replacement for `project` follows. The track plays two passes.
   clip: line [1:1 - 2:1], x2
 ```
 
-The clip workspace uses the source editor and its placement control. Score-only
-arrangement gestures, recording, score effects commands and import tools are
-unavailable. The panel groups clip edits in a batch and offers `undo`.
+The desktop provides visual editing (Clip Editor, Presets, Drum Pads, Mixer
+with 34 built-in devices, Tempo/Meter lane, and Markers) alongside DSL source
+editing. The panel groups clip edits in a batch and offers `undo`.
 External clients can also call `redo` outside a batch. A read in the same
 model reply as an edit cannot refresh a stale proposal. Read the current
 project and use that result in the next reply. `GET /ai/tools` applies the same workspace and tool set filters
-as the panel. The full MCP catalog remains discoverable. A score-only request
-against a clip document returns a refusal.
+as the panel. The full MCP catalog remains discoverable, and legacy score-only
+tool requests return a refusal.
 
 ## What the panel may call
 

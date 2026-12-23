@@ -76,8 +76,8 @@ creation, including a new track. Reuse the new clip from Resources.
 ## Transport
 
 The toolbar holds stop and play/pause, a beat-position readout, a tempo field
-and a meter menu. The tempo field accepts 1–999 BPM in clip documents and
-20–999 BPM in score documents. Press **Space** to start and stop playback.
+and a meter menu. The tempo field accepts 1–999 BPM. Press **Space** to start
+and stop playback.
 Click the timeline ruler to scrub and seek. The timeline follows the cursor
 during playback until you scroll it by hand; the next play resumes following.
 
@@ -237,7 +237,6 @@ Finish any pending note or route edit first. Replacing a kit with a kit that
 uses different pad names or notes opens an inline **Map kit pads** step so no
 hits are silently dropped. If automation, a control link or an incoming
 sidechain depends on the old sound, check its target in the source first.
-target in the source before changing the preset.
 
 Right-click a block or press **Shift+F10** on a focused block or track header.
 When blocks overlap, choose one in the menu, then press **Shift+F10** to edit it.
@@ -460,7 +459,7 @@ height. The sticky header shows the tempo and meter at the playhead.
   modifier turns snapping off here. Bar numbers come from the meter map, so the
   ruler numbers bars the same way the engine counts them.
 - Double-click a point, or right-click it and choose **Set value…**, to type a
-  value. The score tempo lane accepts 20–999 BPM. A meter numerator is 1–32, and the
+  value. Tempo points accept 1–999 BPM. A meter numerator is 1–32, and the
   denominator is 1, 2, 4, 8, 16 or 32. Invalid values and duplicate positions
   are refused and the project is left untouched.
 - Delete removes the focused point, and the context menu can also clear a whole
@@ -718,7 +717,7 @@ text field has focus.
 | Mod+E | Export audio |
 | Mod+Z / Mod+Shift+Z | Undo / redo |
 | C | Toggle the Clips panel |
-| R | Start or stop recording when armed. Otherwise toggle Resources in a clip project or Piano Roll in a score project |
+| R | Start or stop recording when armed; otherwise toggle Resources |
 | P | Toggle the Presets panel |
 | M | Toggle the Mixer |
 | K | Toggle the Drum Kit panel |
@@ -780,9 +779,9 @@ reads. The other files the app uses:
 
 ## Opening project files from the desktop
 
-Desktop New and Open use clip projects. Both clip projects and scores use
-`.ocp`. Choose **New score project** or **Open score project** for scores.
-Opening a file uses only the selected reader, even if parsing fails.
+Desktop **New project**, **Create starter sketch**, and **Open project file…**
+all use Authored Clip Mode (`.ocp`). Opening a file refuses invalid syntax
+cleanly without leaving partial state.
 
 OpenCompose registers `.ocp` files with the operating system. Opening a project
 in Finder, Explorer or a desktop file manager brings the document window to the
@@ -913,12 +912,8 @@ After closing the picker with Escape, press **Tab** again to leave the block.
 - **Another project…** browses workspace projects or any `.ocp` file and copies
   the chosen preset together with its required media, SFZ, and state files into
   this project so it reopens cleanly offline without linking back to the source
-  project.
-  uses the published inventory. If some folders could not be read, the picker
-  shows the available plugins and keeps built-in sources selectable. If the list
-  changes while you choose, it refreshes without clearing your search.
-- **Reuse…** adds an instrument that shares a preset and its effects with other
-  users of that preset in this project. The picker shows the project name.
+  project. If the scan inventory changes while the picker is open, it refreshes
+  without clearing your search.
 
 For repeated placements, check the scope before adding. **This occurrence**
 isolates the placement. Select **Add to all** to edit every use of the clip.
@@ -1000,7 +995,7 @@ replacing the project.
 
 Choose **Play test sound** to hear a quiet built-in phrase, **Stop test sound**
 to end it, or **Audio settings** to choose the output. You need no API key and
-no plugins. In the workspace chooser, **Create starter sketch (score)** asks for a new
+no plugins. In the workspace chooser, **Create starter sketch** asks for a new
 file name and writes a complete built-in example; it refuses to overwrite an
 existing file.
 

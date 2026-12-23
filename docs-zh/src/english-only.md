@@ -11,6 +11,7 @@
 ## 参考
 
 - [Saved conversations](../ai-sessions.html)
+- [Run session tools from a terminal](../terminal-sessions.html)
 - [Agent feedback loop](../agent-loop.html)
 - [Component reference](../components/index.html)
 - [oc-build-parity](../components/oc-build-parity.html)

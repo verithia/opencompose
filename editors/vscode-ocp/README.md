@@ -1,45 +1,55 @@
 # OpenCompose DSL for VS Code
 
-Syntax highlighting for `.ocp` (OpenCompose) music description files.
+Syntax highlighting, live diagnostics, hover documentation, and completion for
+`.ocp` (OpenCompose) music project files.
 
 ## Features
 
-- Full syntax highlighting for all DSL constructs
-- Comment toggling (`Cmd+/`)
-- Bracket matching and auto-closing
-- Folding on `@` blocks
-- Smart indentation
+- Syntax highlighting for authored `.ocp` projects (`@project`, `@preset`,
+  `@clip`, `@track`, `@bus`, `@master`, `@section`, `@group`)
+- Live diagnostics, hover help, and code completion powered by `ocp-lsp`
+- Comment toggling (`Cmd+/` / `Ctrl+/`)
+- Bracket matching, auto-closing, smart indentation, and `@` block folding
 
 ## Highlighted elements
 
-| Element | Example | Color |
-|---------|---------|-------|
-| Keywords | `@project` `@track` `@phrase` `@preset` | Pink/Magenta |
-| Properties | `tempo:` `instrument:` `mix:` `source:` | Cyan |
-| Pitches | `C4` `Bb3` `F#5` | Green |
-| Durations | `q` `h.` `8th` `16th~q` | Purple |
-| Dynamics | `pp` `mf` `ff` | Orange |
-| Articulations | `legato` `staccato` `pizzicato` | Red |
-| Drums | `kick` `snare` `hihat` | Cyan bold |
-| Strings | `"My Song"` | Yellow |
-| Numbers | `-3dB` `25%` `440Hz` `100ms` | Purple |
-| Comments | `// comment` | Gray italic |
-| Bar lines | `\|` | Dim gray |
+| Element | Example |
+|---|---|
+| Declarations | `@project` `@preset` `@clip` `@track` `@bus` `@master` `@section` `@group` |
+| Properties | `tempo:` `source:` `plugin:` `volume:` `pan:` `send:` |
+| Pitches | `C4` `Bb3` `F#5` |
+| Durations | `q` `h.` `8th` `16th~q` |
+| Dynamics | `pp` `mf` `ff` |
+| Articulations | `legato` `staccato` `pizzicato` |
+| Drums | `kick` `snare` `hat_closed` |
+| Strings | `"My Song"` |
+| Numbers & units | `-3dB` `25%` `440Hz` `100ms` |
+| Comments | `// comment` |
 
-## Install
+## Language server (`ocp-lsp`)
 
-### From source (development)
+Build the language server from the repository root and place it on `PATH`, or
+set `opencompose.lsp.path` in VS Code settings:
 
-```bash
-# From the repo root
+```sh
+cargo build --release -p oc-lsp --bin ocp-lsp
+```
+
+When `opencompose.lsp.path` is empty, the extension checks local repository
+builds (`target/release/ocp-lsp`, `target/debug/ocp-lsp`) and then falls back
+to `ocp-lsp` on `PATH`.
+
+## Build, test, and package
+
+```sh
 cd editors/vscode-ocp
-code --install-extension .
+npm ci
+npm test
+npx vsce package
+code --install-extension opencompose-0.1.0.vsix
 ```
 
-### Or symlink for development
+## License
 
-```bash
-ln -s $(pwd)/editors/vscode-ocp ~/.vscode/extensions/opencompose-0.1.0
-```
-
-Then reload VS Code.
+Dual-licensed under either [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE),
+at your option.

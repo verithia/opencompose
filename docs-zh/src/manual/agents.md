@@ -34,13 +34,13 @@
 
 ## 编辑片段工程
 
-桌面应用默认新建和打开片段工程。使用乐谱时，请选择“新建乐谱工程”或“打开乐谱工程”。两种工程都使用 `.ocp` 扩展名。可以在源码编辑器中编辑片段或移动单个实例。如果有人同时修改了工程，编辑器会保留你的草稿，方便你在重新加载前复制。出现播放警告时，可以保存源码，但当前混音暂时无法渲染。
+所有 `.ocp` 工程均使用片段工程模式。你可以在时间线、片段编辑器、预设编辑器和混音器中可视化编辑，也可以在 DSL 侧栏直接修改源码。如果有人同时修改了工程，编辑器会保留你的草稿，方便你在重新加载前复制。出现播放警告时，可以保存源码，但当前混音暂时无法渲染。
 
-外部助手调用 `project_new` 或 `project_open` 时可传入 `clips: true` 选择片段读取器。可以让它先用 `project_get` 检查工程，提取片段，验证改动，再对比修改前后同一时段的声音。如果只想修改一个实例，请先让它针对该实例调用 `clip_operation` 并指定 `action: "make_unique"`。在同一轮中追加指令后，后续修改会单独组成一个撤销步骤。
+`project_new` 与 `project_open` 默认创建和打开片段工程。你可以让助手先用 `project_get` 检查工程、用 `project_extract` 提取最小子树、用 `project_insert` 添加新顶层定义、校验改动，再对比修改前后同一时段的声音。对单个放置实例可执行 `clip_operation`（支持 `action: "mute"`、`"unmute"`、`"move"`、`"trim"`、`"split"`、`"duplicate"` 以及 `"make_unique"`，附带 `placement_id`、`expected_revision` 和 `expected_content_epoch`）。轨道静音仍然生效。在同一轮中追加指令后，后续修改会单独组成一个撤销步骤。
 
-### 乐谱中的音频片段
+### 采样片段
 
-对于音频片段，`audio_clips_list` 返回片段列表和工程修订号。`audio_clip_set_playback` 编辑速度、音高、共振峰和变速锚点；传入 `stretch_to` 可以缩放映射，并让片段终点随之移动。`audio_clip_edit_range` 用于切分或裁剪，不缩放映射。比例示例见 `align-and-stretch-audio` 技能。编辑前后请试听同一段范围。
+对于采样片段，可通过 `project_get` 和 `project_extract` 查看片段目标，用 `audio_clip_transients` 检测瞬态切片，用 `audition_clip_source` 试听原始采样，并通过 `edit_subtree` 与 `clip_operation` 编辑速度、音高、共振峰、变速锚点、裁剪或输出路由。比例示例见 `align-and-stretch-audio` 技能。编辑前后请试听同一段范围。
 
 ## 可以让它做什么
 

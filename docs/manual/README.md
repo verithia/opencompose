@@ -3,9 +3,9 @@
 OpenCompose is a digital audio workstation that stores a song as a text file.
 A `.ocp` document lists the tracks, clips, notes, mixer settings and effects
 as readable lines. In the desktop app, choose **Open project file** for the
-repository's clip examples or **New project** for an empty clip project.
-For a score, choose **Create starter sketch (score)** or **Open score project**.
-Use the [command line](cli.md) to check and render the clip examples.
+repository's examples, **New project** for an empty project, or **Create starter
+sketch** for a ready-to-play built-in synth sketch.
+Use the [command line](cli.md) to check and render `.ocp` projects.
 
 ## What you work with
 

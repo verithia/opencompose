@@ -60,31 +60,30 @@ A partial topic returns the matching labels.
 
 ## Editing a clip project
 
-Desktop New and Open use the clip reader. Choose **New score project** or
-**Open score project** to work with a score. Both kinds use `.ocp`.
-Use the source editor to edit a clip or move one placement. A concurrent edit
-leaves your draft available to copy before you reload. A playback warning
-means the source can be saved but the current mix cannot be rendered.
+All `.ocp` projects use Authored Clip Mode. You can edit visually in the
+timeline, clip editor, preset editor, and mixer, or edit `.ocp` text directly
+in the DSL sidebar. A concurrent edit leaves your draft available to copy
+before you reload. A playback warning means the source can be saved but the
+current mix cannot be rendered.
 
-An external agent selects the clip reader with `clips: true` on `project_new`
-or `project_open`. Ask it to inspect `project_get`, extract the clip, validate
-the proposed change and compare the same listening window before and after.
-To silence one placement including all its repeats without changing other uses, use `clip_operation`
-with `action: "mute"`, the current `placement_id` and `expected_revision`.
-Use `"unmute"` to clear that flag. Track mute still applies.
+`project_new` and `project_open` open and create authored clip projects by
+default. Ask the assistant to inspect `project_get`, extract the target clip or
+owner with `project_extract`, insert new top-level definitions with
+`project_insert`, validate the proposed change, and compare the same listening
+window before and after. Use `clip_operation` with `action: "mute"`,
+`"unmute"`, `"move"`, `"trim"`, `"split"`, `"duplicate"`, or `"make_unique"`
+(plus `placement_id`, `expected_revision`, and `expected_content_epoch`) for
+single-placement operations. Track mute still applies. A steering message
+starts a new undo group for the next edits in the same turn.
 
-To change only one occurrence, have it call `clip_operation` with
-`action: "make_unique"` on that placement first. A steering message starts a
-new undo group for the next edits in the same turn.
+### Sample clips
 
-### Audio clips in a score
-
-For audio clips, `audio_clips_list` returns the clips and the project revision.
-`audio_clip_set_playback` edits speed, pitch, formants and warp anchors; pass
-`stretch_to` to scale the mapping and move the clip end with it.
-`audio_clip_edit_range` splits or trims without scaling the mapping. The
-`align-and-stretch-audio` skill has ratio examples. Audition the same range
-before and after the edit.
+For sample clips, inspect the clip target with `project_get` and
+`project_extract`, detect beat or onset slices with `audio_clip_transients`,
+audition the raw file with `audition_clip_source`, and edit speed, pitch,
+formants, warp anchors, trim, or output routes through `edit_subtree` and
+`clip_operation`. The `align-and-stretch-audio` skill has ratio examples.
+Audition the same range before and after the edit.
 
 ## What you can ask for
 

@@ -41,16 +41,15 @@ npm run tauri dev -- --release
 
 With a project open, choose **File → Switch workspace…** to return to the folder
 and project lists from startup. Closing the chooser leaves your project open.
-**File → Create starter sketch (score)** also works from the editor.
+**File → Create starter sketch** also works from the editor.
 
-In the workspace chooser, click **Create starter sketch (score)** and choose a new
+In the workspace chooser, click **Create starter sketch** and choose a new
 file name. The sketch uses built-in instruments. Press **Space** to play.
 The chooser refuses to overwrite an existing file.
 
-Choose **Open score project** to reopen the sketch. The standard **Open project
-file** action opens clip projects, including the repository's `.ocp` examples.
-To check and render them, build the CLI from the repository root in a
-separate terminal.
+Choose **Open project file** to reopen the sketch or open any of the
+repository's `.ocp` examples. To check and render them, build the CLI from the
+repository root in a separate terminal.
 
 ```sh
 # CLI
@@ -116,8 +115,8 @@ scripts/docs.sh serve    # the book on http://127.0.0.1:3000
 5. Export stems. `ocp render examples/opensynth_showcase.ocp -o /tmp/mix.wav
    --stems /tmp/stems` writes channel and bus signals before master processing,
    plus a `stems.json` manifest. For this example, expect three instrument
-   stems and two additional buses for insert processing. Check stderr for
-   latency compensation warnings before combining files.
+   stems and two additional buses for insert processing. Check stderr for any
+   render or latency warnings before combining files.
 
 Next, read [The .ocp file](dsl.md). If you prefer to start in the app, read
 [The window](gui.md).
