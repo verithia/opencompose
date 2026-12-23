@@ -285,7 +285,7 @@
 .ce-resize {
   position: absolute;
   inset: 0 0 0 auto;
-  width: min(35%, 6px);
+  width: min(25%, 6px);
   cursor: ew-resize;
   background: color-mix(in srgb, currentColor 28%, transparent);
 }

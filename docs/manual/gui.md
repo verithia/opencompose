@@ -102,13 +102,17 @@ gets one on its first recorded point.
 
 The toolbar also has the file actions (new, open, save, save as, move
 project), MIDI import and export, offline render to WAV, stems export,
-**Record project playthrough** (renders a start-to-end timeline preview video
-with a moving playhead and rendered stereo audio saved as `.mp4`), the
-**AI** button and the **Preferences** button. **Preferences** opens a window
+**Record project playthrough** (renders a timeline preview as `.mp4` with a
+moving playhead, the tempo and meter at that position, and rendered stereo
+audio), the **AI** button and the **Preferences** button. **Preferences** opens a window
 with the pages **Display** (theme family and variant), **Audio** (output device
 and live MIDI input), **Keymap** (the shortcut list), **Performance**,
 **Storage**, **Network**, **External Sources**, **AI** and **Help & About**
 (diagnostics export).
+
+The playthrough dialog estimates the arrangement length before recording and
+reports the finished duration after export. Rendered audio tails can extend
+the video past the arrangement.
 
 A project has a file from the moment it exists. **New** asks where to put the
 project, writes the file there and refuses a path that already holds a file.

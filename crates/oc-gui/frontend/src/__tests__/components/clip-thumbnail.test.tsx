@@ -425,3 +425,51 @@ it("thins authored dots closer than four screen pixels and bounds their count at
   // Every dot is an authored anchor: x positions fall on the authored grid.
   for (const { x } of dots(96)) expect(Math.abs(x / 0.48 - Math.round(x / 0.48))).toBeLessThan(0.02);
 });
+
+it("draws a trimmed pitch envelope with the tempo seam of each placement", () => {
+  const clock = createProjectClock({ ...makeSnapshot().project.properties, tempo: 120,
+    tempo_map: [{ position: { bar: 1, beat: 3, subdivision: 0 }, bpm: 60 }] });
+  const data = {
+    target: { ClipParameter: { parameter: { SchemaPath: ["pitch_bend"] } } },
+    points: [
+      { position: at(0), value: { Cents: 0 }, curve: "linear" },
+      { position: at(4), value: { Semitones: 6 } },
+    ],
+  };
+  const { container } = render(() => <>
+    <ClipThumbnail {...placement} clock={clock} start={1} offset={1} pass={3} duration={3} kind="automation" data={data} />
+    <ClipThumbnail {...placement} clock={clock} start={5} offset={1} pass={3} duration={3} kind="automation" data={data} />
+    <ClipThumbnail {...placement} clock={clock} start={1} offset={1} pass={3} duration={300} kind="automation" data={data} />
+  </>);
+  const [early, late] = Array.from(container.querySelectorAll("svg > path:not(.clip-automation-anchors)"), p => p.getAttribute("d"));
+  expect(early).toContain("64.00,20.60");
+  expect(late).not.toMatch(/(?:^| )64\.00,/);
+  expect(early).toContain("192.00,2.21");
+  expect(late).toContain("192.00,2.21");
+  const patterns = Array.from(container.querySelectorAll("pattern path"), p => p.getAttribute("d"));
+  expect(patterns).toEqual([early, late]);
+  const regions = [...container.querySelectorAll('rect[fill^="url"]')];
+  expect(regions.map(region => [region.getAttribute("x"), region.getAttribute("width")]))
+    .toEqual([["0", "192"], ["192", String(99 * 192)]]);
+  expect(container.querySelectorAll("pattern")).toHaveLength(2);
+});
+
+it("re-resolves an elapsed-time slip for every pitch-bend run", () => {
+  const clock = createProjectClock({ ...makeSnapshot().project.properties, tempo: 120,
+    tempo_map: [{ position: { bar: 2, beat: 2, subdivision: 0 }, bpm: 60 }] });
+  const data = {
+    target: { ClipParameter: { parameter: { SchemaPath: ["pitch_bend"] } } },
+    points: [
+      { position: at(0), value: { Cents: 0 }, curve: "linear" },
+      { position: at(2), value: { Cents: 600 } },
+    ],
+  };
+  const { container } = render(() =>
+    <ClipThumbnail {...placement} clock={clock} start={2} offset={1} offsetSeconds={0.5}
+      pass={1} duration={100} kind="automation" data={data} />);
+  const patterns = [...container.querySelectorAll("pattern")];
+  expect(patterns.length).toBeGreaterThan(2);
+  expect(patterns.length).toBeLessThan(16);
+  expect(patterns[0].querySelector("path")?.getAttribute("d")).toContain("-192.00,29.79");
+  expect(patterns.at(-1)?.querySelector("path")?.getAttribute("d")).toContain("-96.00,29.79");
+});

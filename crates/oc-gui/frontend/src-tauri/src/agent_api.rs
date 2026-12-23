@@ -2261,7 +2261,7 @@ pub(crate) fn audio_compare_cancellable_request(
     let candidate = args.candidate;
     let options = oc_engine::analysis::CompareOptions {
         stems: args.stems.unwrap_or(false),
-        allow_mismatch: args.allow_mismatch.unwrap_or(false),
+        allow_mismatch: args.allow_mismatch.unwrap_or(args.duration.is_some()),
     };
     let reference_start = args.reference_start;
     let candidate_start = args.candidate_start;

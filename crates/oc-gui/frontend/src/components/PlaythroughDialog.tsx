@@ -67,7 +67,8 @@ export function PlaythroughDialog(props: PlaythroughDialogProps) {
     () => PLAYTHROUGH_RESOLUTIONS.find((entry) => entry.id === resolutionId()) ?? PLAYTHROUGH_RESOLUTIONS[0],
   );
   const suggestedName = () => `${stemSlug(store.project.name ?? "", "untitled")}-playthrough.mp4`;
-  const durationSeconds = () => store.transport().duration_seconds;
+  const arrangementEstimate = () =>
+    store.previewTrackIndex() === null ? store.transport().duration_seconds : 0;
 
   const dismiss = () => {
     if (dismissed) return;
@@ -341,10 +342,10 @@ export function PlaythroughDialog(props: PlaythroughDialogProps) {
                   {i18n.t("export.audio.choose")}
                 </button>
               </div>
-              <Show when={durationSeconds() > 0}>
+              <Show when={arrangementEstimate() > 0}>
                 <p class="midi-muted">
                   {i18n.t("playthrough.durationHint", {
-                    duration: formatDuration(durationSeconds()),
+                    duration: formatDuration(arrangementEstimate()),
                   })}
                 </p>
               </Show>

@@ -1004,6 +1004,7 @@ fn replace_project_unchecked_with_lease(
     fresh_history: bool,
     mut lease: Option<ProjectLease>,
 ) -> Result<ProjectSnapshot, ProjectError> {
+    oc_dsl::timing::ProjectClock::new(&project.properties).map_err(ProjectError::other)?;
     // The target's lock is taken before the outgoing document is touched and
     // kept in a local guard until the switch commits, so a refusal elsewhere
     // leaves both documents and their histories as they were. An open request

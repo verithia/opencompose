@@ -89,7 +89,7 @@ function sameSpans(a: readonly ClipRowPlacement[], b: readonly ClipRowPlacement[
 
 function sameThumbnail(a: ClipRowPlacement, b: ClipRowPlacement) {
   return a.data === b.data && a.kind === b.kind && a.file === b.file && a.pass === b.pass &&
-    a.offset === b.offset && a.stereoOffset === b.stereoOffset && a.start === b.start && a.end === b.end;
+    a.offset === b.offset && a.offsetSeconds === b.offsetSeconds && a.stereoOffset === b.stereoOffset && a.start === b.start && a.end === b.end;
 }
 
 // A keyed For may detach and reinsert a retained button as siblings enter
@@ -1004,7 +1004,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
                   <Show when={nearby() && showsPicture(duration())}>
                     <div class="clip-picture" classList={{ "no-media": missing() }}>
                       <ClipThumbnail placement={picture()} kind={picture().kind} file={picture().file} data={picture().data} start={picture().start}
-                        stereoOffset={picture().stereoOffset} duration={picture().end - picture().start} pass={picture().pass}
+                        offsetSeconds={picture().offsetSeconds} stereoOffset={picture().stereoOffset} duration={picture().end - picture().start} pass={picture().pass}
                         offset={picture().offset} clock={clock()} pixelsPerQuarter={scale()} seam={seam()} />
                     </div>
                   </Show>

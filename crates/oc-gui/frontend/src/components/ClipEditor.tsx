@@ -54,6 +54,8 @@ function navigate(event: KeyboardEvent & { currentTarget: HTMLElement }) {
 }
 
 export function ClipEditor() {
+  const rollScroll = new Map<string, { left: number; top: number }>();
+  createEffect(on(() => store.documentIdentity().generation, () => rollScroll.clear(), { defer: true }));
   createEffect(on([() => store.documentIdentity().generation, () => store.documentLoadPending],
     () => store.initializeOpenedClips()));
   const clock = createMemo(() => projectClock(store.project.properties));
@@ -529,7 +531,7 @@ export function ClipEditor() {
             </button>
           </div>
         </Show>
-        <Show when={selected()}>{voice => <ClipRoll toolbarHost={rollToolbar} showSource={showClipSource} target={editTarget()!} part={voice().part} preset={voice().preset} step={score()?.step}
+        <Show when={selected()}>{voice => <ClipRoll toolbarHost={rollToolbar} scrollPositions={rollScroll} showSource={showClipSource} target={editTarget()!} part={voice().part} preset={voice().preset} step={score()?.step}
           clock={clock()} origin={origin()} length={length()} placement={item() && { id: item()!.id, start: item()!.start, end: item()!.end }} />}</Show>
       </Show>
     </div>

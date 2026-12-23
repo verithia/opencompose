@@ -3384,6 +3384,16 @@ fn reference_attach_enforces_workspace_containment_and_unlocks_analysis_tools() 
     assert!(retained.ends_with(".wav"), "{attached}");
     assert!((attached["result"]["duration_s"].as_f64().unwrap() - 1.0).abs() < 0.05);
 
+    let mut truncated = fs::read(&inside_wav).unwrap();
+    truncated.truncate(100);
+    fs::write(dir.path().join("truncated.wav"), truncated).unwrap();
+    let refused = rig.call(
+        "ref-truncated",
+        "audio_reference_attach",
+        json!({"path": "truncated.wav"}),
+    );
+    assert_eq!(refused["ok"], false, "{refused}");
+
     // 3. audio_analyze, audition_clip_source, and audio_clip_transients all accept the attached reference.
     let analysis = rig.call("ref-analyze", "audio_analyze", json!({"path": retained}));
     assert_eq!(analysis["ok"], true, "{analysis}");
@@ -3460,6 +3470,106 @@ fn reference_attach_enforces_workspace_containment_and_unlocks_analysis_tools() 
 }
 
 #[test]
+fn retained_audition_reports_file_geometry_and_compares_to_a_48k_reference() {
+    use base64::Engine as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    rig.state().lock_inner().audio.sample_rate = 48_000;
+    crate::commands::render_range(
+        dir.path().join("reference.wav").display().to_string(),
+        crate::commands::RangeRequest {
+            start_s: Some(0.0),
+            end_s: Some(0.5),
+            ..Default::default()
+        },
+        rig.state(),
+    )
+    .unwrap();
+    let attached = rig.call(
+        "attach-reference",
+        "audio_reference_attach",
+        json!({"path": "reference.wav"}),
+    );
+    assert_eq!(attached["ok"], true, "{attached}");
+    let reference = &attached["result"]["source_render"];
+    assert_eq!(
+        attached["result"]["source_render_format"]["sample_rate"],
+        48_000
+    );
+    assert_eq!(attached["result"]["source_render_format"]["frames"], 24_000);
+
+    for rate in [16_000, 44_100, 48_000] {
+        let id = format!("listen-{rate}");
+        let reply = rig.call(
+            &id,
+            "audition_range",
+            json!({"start": 0.25, "end": 0.5, "channel": "stereo", "clip_sample_rate": rate}),
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        let result = &reply["result"];
+        assert_eq!(result["full_render_format"]["sample_rate"], 48_000);
+        assert_eq!(result["full_render_format"]["frames"], 12_000);
+        assert_eq!(result["full_render_frames"], 12_000);
+        let candidate = result["source_render"].as_str().unwrap();
+        let wav = hound::WavReader::open(candidate).unwrap();
+        let retained = &result["source_render_format"];
+        assert_eq!(retained["frames"], 11_025);
+        assert_eq!(retained["frames"], wav.duration());
+        assert_eq!(retained["sample_rate"], wav.spec().sample_rate);
+        assert_eq!(retained["channels"], wav.spec().channels);
+        assert_eq!(retained["start_s"], 0.25);
+        assert_eq!(retained["end_s"], 0.5);
+        let artifact = rig.send(json!({"action":"artifact","id":id}));
+        assert_eq!(artifact["ok"], true, "{artifact}");
+        assert_eq!(artifact["source_render_format"], *retained);
+        let inline = &artifact["inline_audio_format"];
+        assert_eq!(inline, &result["inline_audio_format"]);
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(artifact["audio"]["base64"].as_str().unwrap())
+            .unwrap();
+        let clip = hound::WavReader::new(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!(inline["frames"], clip.duration());
+        assert_eq!(inline["sample_rate"], rate);
+        assert_eq!(inline["sample_rate"], clip.spec().sample_rate);
+        assert_eq!(inline["channels"], clip.spec().channels);
+    }
+
+    let last = rig.send(json!({"action":"artifact","id":"listen-48000"}));
+    let mut args = json!({
+        "reference": reference, "candidate": last["source_render"],
+        "reference_start": 0.25, "candidate_start": 0.0, "duration": 0.25,
+    });
+    let compared = rig.call("compare-passage", "audio_compare", args.clone());
+    assert_eq!(compared["ok"], true, "{compared}");
+    assert_eq!(compared["result"]["comparison_sample_rate"], 48_000);
+    assert_eq!(compared["result"]["candidate_source_sample_rate"], 44_100);
+    assert_eq!(compared["result"]["window"]["reference_start_s"], 0.25);
+    assert_eq!(compared["result"]["window"]["candidate_start_s"], 0.0);
+    assert!(
+        compared["result"]["sample"]["correlation"]
+            .as_f64()
+            .unwrap()
+            > 0.99
+    );
+    args["allow_mismatch"] = json!(false);
+    let strict = rig.call("compare-strict", "audio_compare", args);
+    assert_eq!(strict["code"], "tool_failed", "{strict}");
+    assert!(
+        strict.to_string().contains("sample-rate mismatch"),
+        "{strict}"
+    );
+
+    fs::remove_file(last["source_render"].as_str().unwrap()).unwrap();
+    let expired = rig.send(json!({"action":"artifact","id":"listen-48000"}));
+    assert_eq!(expired["ok"], true, "{expired}");
+    assert_eq!(expired["source_render_unavailable"], true);
+    assert!(expired["source_render"].is_null());
+    assert!(expired["source_render_format"].is_null());
+    assert_eq!(expired["inline_audio_format"], last["inline_audio_format"]);
+}
+
+#[test]
 fn truncated_audition_continues_contiguously_and_keeps_full_source_render() {
     let dir = tempfile::tempdir().unwrap();
     let rig = Rig::new(dir.path(), true, None);
@@ -3507,6 +3617,15 @@ fn truncated_audition_continues_contiguously_and_keeps_full_source_render() {
         "tail page should not truncate: {second}"
     );
     assert!(second["result"].get("next_start_s").is_none());
+
+    let first_artifact = rig.send(json!({"action":"artifact","id":"audition-page-1"}));
+    assert_eq!(first_artifact["next_start_s"], next_start);
+    assert_eq!(first_artifact["inline_audio_format"]["end_s"], next_start);
+    assert_eq!(first_artifact["source_render_format"]["duration_s"], 10.0);
+    assert_eq!(
+        second["result"]["inline_audio_format"]["start_s"],
+        second["result"]["start_s"]
+    );
 
     // The first call's retained source_render keeps the full 10 s untruncated render.
     let source_render = first["result"]["source_render"].as_str().unwrap();
@@ -3617,6 +3736,10 @@ fn clip_project_imports_aligned_stems_and_enforces_policy_description_parity() {
     assert!(
         compare["inputSchema"]["properties"].get("listen").is_none(),
         "{compare}"
+    );
+    assert_eq!(
+        compare["description"],
+        compare["inputSchema"]["description"]
     );
 
     rig.host.edits = false;

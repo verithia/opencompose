@@ -116,6 +116,19 @@ view temporarily—release to seek, or press **Escape** to cancel.
 
 Use the track header to preview a track, or the Clip Editor preview button to
 play the selected placement with its trim (other tracks dim while previewing).
+During a placed preview, the toolbar and status bar follow its position in the
+arrangement, including while paused. An unplaced preview shows its own elapsed
+time in the status bar.
+
+The note roll brings the first occupied lane into view when you open an
+instrument for the first time. Returning to an instrument restores its scroll
+position. Drag the center of a note to move it or an edge horizontally to
+resize it. A vertical drag from the edge of a short note also moves it between
+lanes. Pitch-bend editors and thumbnails keep a quarter-note horizontal
+axis and interpolate in elapsed time at the placement. Double-clicking on a
+linear bend adds an anchor on the existing curve at the snapped position.
+Repeated pitch-bend thumbnails draw each tempo-dependent pass with its own
+clock. Dense repeats can show a subset of the curves.
 For a reusable clip, Resources prefers its most recent audible placement; if
 the clip has not been placed yet, preview plays it directly from its start
 without adding a track or creating an undo entry.

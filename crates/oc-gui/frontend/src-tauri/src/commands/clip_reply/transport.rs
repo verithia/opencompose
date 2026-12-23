@@ -149,6 +149,7 @@ impl Serialize for PackedReply<'_> {
             authored: _,
             clip_solo_tracks: _,
             project: _,
+            resolved_clock,
             dsl_source: _,
             file_path,
             dirty,
@@ -175,6 +176,7 @@ impl Serialize for PackedReply<'_> {
         map.serialize_entry("revision", revision)?;
         map.serialize_entry("parameter_target_stamp", parameter_target_stamp)?;
         map.serialize_entry("duration_seconds", duration_seconds)?;
+        map.serialize_entry("resolved_clock", resolved_clock)?;
         map.serialize_entry("restored_from", restored_from)?;
         map.serialize_entry("settled_transport", settled_transport)?;
         map.serialize_entry("build_generation", build_generation)?;

@@ -97,7 +97,7 @@ function laneErrorText(error: LaneError): string {
 }
 
 function formatPointPosition(point: TempoPoint): string {
-  const { bar, beat, subdivision } = point.position;
+  const { bar, beat, subdivision } = clock().barBeatAt(tempoPointQuarter(clock(), point));
   return `${bar}:${beat}${subdivision ? `.${subdivision}` : ""}`;
 }
 

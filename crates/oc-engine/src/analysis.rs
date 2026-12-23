@@ -2150,6 +2150,10 @@ pub struct Score {
 pub struct CompareReport {
     pub reference: FileInfo,
     pub candidate: FileInfo,
+    /// Native rate of the candidate before any compatibility conversion.
+    pub candidate_source_sample_rate: u32,
+    /// Rate shared by both PCM buffers for comparison.
+    pub comparison_sample_rate: u32,
     pub aligned_duration_s: f64,
     pub alignment: Alignment,
     pub sample: SampleMetrics,
@@ -3606,6 +3610,7 @@ pub fn compare_buffers_cancellable(
         channels: reference.channel_count(),
         duration_s: reference.duration_s(),
     };
+    let candidate_source_sample_rate = candidate.sample_rate;
     let mut candidate_info = FileInfo {
         path: candidate_path.to_string(),
         sample_rate: candidate.sample_rate,
@@ -3783,6 +3788,8 @@ pub fn compare_buffers_cancellable(
     Ok(CompareReport {
         reference: reference_info,
         candidate: candidate_info,
+        candidate_source_sample_rate,
+        comparison_sample_rate: reference.sample_rate,
         aligned_duration_s: frames as f64 / f64::from(reference.sample_rate),
         alignment,
         sample,

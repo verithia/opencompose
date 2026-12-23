@@ -181,6 +181,8 @@ pub struct ProjectSnapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clip_solo_tracks: Vec<oc_dsl::authored::TrackId>,
     pub project: ast::Project,
+    #[serde(default)]
+    pub resolved_clock: Option<oc_dsl::timing::ClockProjection>,
     pub dsl_source: String,
     pub file_path: Option<String>,
     pub dirty: bool,
@@ -273,6 +275,61 @@ pub(super) fn snapshot_projection(
         .project(project, authored, source, patch)
 }
 
+/// Keep one resolved clock for unchanged timing inputs across editor replies.
+pub(crate) struct SnapshotClock {
+    tempo: f64,
+    meter: ast::TimeSignature,
+    tempo_map: Vec<ast::TempoPoint>,
+    meter_map: Vec<ast::TimeSigPoint>,
+    projection: Option<oc_dsl::timing::ClockProjection>,
+}
+
+impl SnapshotClock {
+    fn capture(
+        inner: &crate::state::AppStateInner,
+        properties: &ast::ProjectProperties,
+    ) -> Option<oc_dsl::timing::ClockProjection> {
+        let mut cached = inner.snapshot_clock.borrow_mut();
+        if let Some(clock) = &*cached
+            && clock.tempo == properties.tempo
+            && clock.meter == properties.time_signature
+            && clock.tempo_map.len() == properties.tempo_map.len()
+            && clock.meter_map.len() == properties.time_sig_map.len()
+            && clock
+                .tempo_map
+                .iter()
+                .zip(&properties.tempo_map)
+                .all(|(a, b)| {
+                    a.bpm == b.bpm
+                        && a.offset_quarters == b.offset_quarters
+                        && a.position.same_spelling(&b.position)
+                })
+            && clock
+                .meter_map
+                .iter()
+                .zip(&properties.time_sig_map)
+                .all(|(a, b)| {
+                    a.numerator == b.numerator
+                        && a.denominator == b.denominator
+                        && a.position.same_spelling(&b.position)
+                })
+        {
+            return clock.projection.clone();
+        }
+        let projection = oc_dsl::timing::ProjectClock::new(properties)
+            .ok()
+            .map(oc_dsl::timing::ProjectClock::into_projection);
+        *cached = Some(Self {
+            tempo: properties.tempo,
+            meter: properties.time_signature,
+            tempo_map: properties.tempo_map.clone(),
+            meter_map: properties.time_sig_map.clone(),
+            projection: projection.clone(),
+        });
+        projection
+    }
+}
+
 /// Capture the live fields once. The document trees can then be projected
 /// from an owned publication view after releasing the document lock.
 pub(super) struct SnapshotMetadata {
@@ -287,6 +344,7 @@ pub(super) struct SnapshotMetadata {
     build_generation: u64,
     installed_duration: Option<f64>,
     authored_revision: Option<u64>,
+    resolved_clock: Option<oc_dsl::timing::ClockProjection>,
 }
 
 impl SnapshotMetadata {
@@ -314,6 +372,7 @@ impl SnapshotMetadata {
             installed_duration: installed_duration
                 .filter(|_| std::ptr::eq(project, &inner.project)),
             authored_revision: authored.map(|doc| doc.project.revision),
+            resolved_clock: SnapshotClock::capture(inner, &project.properties),
         }
     }
 
@@ -340,6 +399,7 @@ impl SnapshotMetadata {
                 view
             }),
             clip_solo_tracks: self.clip_solo_tracks,
+            resolved_clock: self.resolved_clock,
             project: patch.map_or_else(|| project.clone(), |p| p.score_view(project)),
             dsl_source: patch
                 .map_or(source, |p| &source[p.source.clone()])

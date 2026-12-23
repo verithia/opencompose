@@ -172,13 +172,33 @@ async fn clip_set_clock_map_inner(
         move |mut project, session, _, _| {
             let proof = session.map(|s| &**s);
             match request.change {
-                ClockMapChange::TempoMap { points } => {
-                    for p in &points {
+                ClockMapChange::TempoMap { mut points } => {
+                    let clock = oc_dsl::timing::ProjectClock::new(&project.properties())
+                        .map_err(|message| Issue::refusal("clip.position", message))?;
+                    for p in &mut points {
                         if !p.bpm.is_finite() || !(20.0..=999.0).contains(&p.bpm) {
                             return Err(Issue::refusal(
                                 "clip.tempo_range",
                                 "Tempo map BPM must be between 20 and 999.",
                             ));
+                        }
+                        if p.position.exact().is_none() && p.position.subdivision != 0 {
+                            clock
+                                .quarter_notes_at(&p.position)
+                                .map_err(|message| Issue::refusal("clip.position", message))?;
+                            let meter = clock
+                                .meter_at_bar(p.position.bar)
+                                .map_err(|message| Issue::refusal("clip.position", message))?;
+                            let residual = oc_dsl::units::Rational::new(
+                                i128::from(p.position.subdivision),
+                                i128::from(meter.denominator),
+                            )
+                            .map_err(|error| Issue::refusal("clip.position", error.to_string()))?;
+                            p.position = oc_dsl::position::Position::anchored_quarters(
+                                p.position.bar,
+                                p.position.beat,
+                                residual,
+                            );
                         }
                     }
                     if project.clock.tempo_map == points {
@@ -506,6 +526,71 @@ mod tests {
         assert!(shorter.stage(&previous, source.into()).is_err());
         assert_eq!(inner.dsl_source, SONG);
         assert_eq!(inner.undo.applied_level(), 0);
+    }
+
+    #[tokio::test]
+    async fn resolved_clock_survives_equivalent_forms_map_edits_and_reopen() {
+        let (dir, state) = opened();
+        let render = |first: &str| {
+            SONG.replace("94.00", "120")
+                .replace("@8:1 115", &format!("@{first} 60\n    @6 90"))
+                .replace("4/4\n", "2/4\n    @2:1 6/8\n")
+        };
+        let mut candidates = ["2", "2:1"]
+            .map(|form| Candidate::parse(render(form)).unwrap())
+            .into_iter();
+        let absolute = candidates.next().unwrap();
+        let anchored = candidates.next().unwrap();
+        let projection = |c: &Candidate| {
+            let clock =
+                oc_dsl::timing::ProjectClock::new(&c.document.project.properties()).unwrap();
+            assert_eq!(clock.seconds_at_quarter(4.0), Ok(3.0));
+            assert!((clock.quarter_at_seconds(3.1).unwrap() - 4.1).abs() < 1e-12);
+            let wire = serde_json::to_value(clock.into_projection()).unwrap();
+            assert_eq!(wire["meters"][1]["quarter"], 2.0);
+            assert_eq!(wire["tempos"][1]["quarter"], 2.0);
+            assert_eq!(wire["tempos"][2]["quarter"], 6.0);
+            wire
+        };
+        let expected = projection(&absolute);
+        assert_eq!(expected, projection(&anchored));
+        for form in ["2", "1:3"] {
+            let source = render(form).replace("2/4\n", "4/4\n");
+            let document = Candidate::parse(source).unwrap().document;
+            let clock = oc_dsl::timing::ProjectClock::new(&document.project.properties()).unwrap();
+            let wire = serde_json::to_value(clock.into_projection()).unwrap();
+            assert_eq!(wire["tempos"], expected["tempos"]);
+        }
+        let path = dir.path().join("Tempo map.ocp");
+        let (base, mut points) = {
+            let mut inner = state.lock_inner();
+            let snapshot = install_clip_project(&mut inner, path, absolute, true).unwrap();
+            assert_eq!(
+                serde_json::to_value(snapshot.resolved_clock).unwrap(),
+                expected
+            );
+            let points = snapshot.project.properties.tempo_map;
+            let points: Vec<oc_dsl::ast::TempoPoint> =
+                serde_json::from_value(serde_json::to_value(points).unwrap()).unwrap();
+            (super::super::clip_scoped::Base::capture(&inner), points)
+        };
+        points[0].bpm = 75.0;
+        clip_set_clock_map_inner(
+            &state,
+            ClipClockMapRequest {
+                base,
+                change: ClockMapChange::TempoMap { points },
+            },
+        )
+        .await
+        .unwrap();
+        let inner = state.lock_inner();
+        assert!(inner.dsl_source.contains("@2 75\n    @6 90"));
+        let reopened = Candidate::parse(inner.dsl_source.to_string()).unwrap();
+        let clock =
+            oc_dsl::timing::ProjectClock::new(&reopened.document.project.properties()).unwrap();
+        assert_eq!(clock.tempo_at_quarter(2.0), Ok(75.0));
+        assert_eq!(clock.tempo_at_quarter(6.0), Ok(90.0));
     }
 
     #[test]

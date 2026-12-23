@@ -5,6 +5,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { invokeMock, makeSnapshot, expectInvoked, getLastCallArgs } from "./setup";
 import { store } from "../stores/project";
+import { installProjectClock, projectClock } from "../utils/projectClock";
 import type { ProjectProperties, TempoPoint, TimeSigPoint } from "../types/project";
 import {
   barMarks,
@@ -69,6 +70,27 @@ beforeEach(async () => {
 });
 
 describe("tempo lane geometry", () => {
+  it("uses resolved absolute points for duplicate detection, ordering, and tempo changes", () => {
+    const points = [60, 90].map((bpm, index) => ({
+      bpm, position: { bar: 1, beat: 1, subdivision: 0, exact: {}, authored: index ? "6" : "2" },
+    }));
+    const p = properties({ tempo_map: points });
+    installProjectClock(p, {
+      meters: [{ bar: 1, quarter: 0, signature: p.time_signature }],
+      tempos: [{ quarter: 0, seconds: 0, bpm: 120 }, { quarter: 2, seconds: 1, bpm: 60 },
+        { quarter: 6, seconds: 5, bpm: 90 }],
+    });
+    expect(projectClock(p).tempoQuartersBetween(0, 7)).toEqual([2, 6]);
+    expect(projectClock(p).tempoQuartersBetween(2, 6)).toEqual([]);
+    expect(insertTempoPoint(p, 6, 80, 4)).toEqual({ ok: false, error: "duplicatePosition" });
+    const inserted = insertTempoPoint(p, 4, 80, 4);
+    expect(inserted.ok && inserted.points.map(point => point.bpm)).toEqual([60, 80, 90]);
+    const moved = moveTempoPoint(p, 0, 7, 4);
+    expect(moved.ok && moved.points.map(point => point.position.authored)).toEqual(["6", undefined]);
+    const adjusted = setTempoPointBpm(p, 0, 75);
+    expect(adjusted.ok && adjusted.points[0].position).toEqual(points[0].position);
+  });
+
   it("relabels bar starts from the meter map the way the engine counts", () => {
     const p = properties({
       time_signature: { numerator: 7, denominator: 8 },

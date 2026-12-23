@@ -219,6 +219,7 @@ impl EditReply {
             authored: after.authored.as_ref().map(|doc| patch.authored_view(doc)),
             clip_solo_tracks: after.clip_solo_tracks.clone(),
             project: patch.score_view(&after.project),
+            resolved_clock: after.resolved_clock.clone(),
             dsl_source: after.dsl_source[patch.source.clone()].into(),
             file_path: after.file_path.clone(),
             dirty: after.dirty,

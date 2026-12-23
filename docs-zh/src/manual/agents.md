@@ -51,9 +51,9 @@
 
 `audio_analyze` 返回采样峰值、RMS、峰值因数、综合 LUFS（无定义时为 null）、真峰值、十个倍频程频段、频谱峰、立体声相关性、中/侧比、静音区域及发声段落。
 
-`audio_compare` 返回电平和各倍频程差值、三分之一倍频程、MFCC 与 LSD 形态项、最大采样差、相关性与对齐延迟、带状 DTW 摘要、音高诊断以及起音强度/事件率指标。默认拒绝采样率或长度不同的文件，传 `allow_mismatch: true` 可强制比较。
+`audio_compare` 返回电平和各倍频程差值、三分之一倍频程、MFCC 与 LSD 形态项、最大采样差、相关性与对齐延迟、带状 DTW 摘要、音高诊断以及起音强度/事件率指标。整文件比较默认要求采样率和帧数相同。传入 `allow_mismatch: true` 可转换采样率并比较对齐后的重叠部分。
 
-比较长文件时，用 `duration` 指定秒数（最多 30 秒），并用 `reference_start` 和 `candidate_start` 对齐两份录音中的同一乐句。若仅需试听对比而不打分，同时设置 `listen: true` 和 `listening_only: true`（时长 0.4–8 秒）。
+比较长文件时，用 `duration` 指定秒数（最多 30 秒），并用 `reference_start` 和 `candidate_start` 对齐两份录音中的同一乐句。两个文件都必须包含整个片段。片段比较默认按参考文件的采样率重采样候选音频，并通过 `comparison_sample_rate` 报告所用的采样率。传入 `allow_mismatch: false` 可要求采样率和帧数相同。若仅需试听对比而不打分，同时设置 `listen: true` 和 `listening_only: true`（时长 0.4–8 秒）。
 
 ## 原子批次与撤销
 

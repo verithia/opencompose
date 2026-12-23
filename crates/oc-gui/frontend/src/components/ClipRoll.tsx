@@ -49,6 +49,7 @@ let clipboard: Copied[] = [];
 
 interface Props {
   toolbarHost: HTMLElement;
+  scrollPositions: Map<string, { left: number; top: number }>;
   showSource: () => void;
   target: ClipEditTarget;
   part: Part;
@@ -119,7 +120,9 @@ function performance(entries: TimedEntry[], projection: ReturnType<typeof notePr
   notes.sort((a, b) => a.start - b.start);
   const lanes: Lane[] = [...pads];
   for (let pitch = high; pitch >= low; pitch--) if (!keys.has(pitch)) lanes.push(pitch);
-  return { notes, lanes, flats, pads: [...pads], end: Math.max(1, end), indices: new Map(lanes.map((lane, i) => [lane, i])) };
+  const indices = new Map(lanes.map((lane, i) => [lane, i]));
+  const firstOccupied = notes.reduce((row, note) => Math.min(row, indices.get(note.lane)!), Infinity);
+  return { notes, lanes, flats, pads: [...pads], end: Math.max(1, end), indices, firstOccupied };
 }
 
 function description(note: Note) {
@@ -346,20 +349,33 @@ export function ClipRoll(props: Props) {
   const [revealRequest, setRevealRequest] = createSignal(0);
   const requestReveal = () => setRevealRequest(value => value + 1);
   // An isolated occurrence can acquire fresh IDs while keeping this instrument open.
-  const revealOwner = createMemo(() => `${props.target.placement_id ?? props.target.clip_id}/${props.part.name}`);
+  const revealOwner = createMemo(() => JSON.stringify([generation(), props.target.placement_id === undefined ? "clip" : "placement",
+    props.target.placement_id ?? props.target.clip_id, props.part.name]));
+  let laidOutOwner: string | undefined;
   let revealObserver: ResizeObserver | undefined;
   function stopReveal() {
     revealObserver?.disconnect();
     revealObserver = undefined;
   }
-  function revealTarget(mayReveal?: () => boolean) {
+  function revealTarget(mayReveal?: () => boolean, entering = false) {
     if (mayReveal && !mayReveal()) return;
     stopReveal();
     const reveal = () => {
       const height = viewport.clientHeight, width = viewport.clientWidth - grid.offsetLeft;
       if (height <= 0 || width <= 0) return false;
-      const key = selected() ? selectedKey() : undefined;
-      const row = key === undefined ? roll().indices.get(defaultLane()) : undefined;
+      const owner = revealOwner();
+      laidOutOwner = owner;
+      const saved = entering && props.scrollPositions.get(owner);
+      if (saved) {
+        viewport.scrollLeft = saved.left;
+        viewport.scrollTop = saved.top;
+        return true;
+      }
+      const key = !entering && selected() ? selectedKey() : undefined;
+      const { firstOccupied, indices } = roll();
+      const row = key === undefined
+        ? (Number.isFinite(firstOccupied) ? firstOccupied : indices.get(defaultLane()))
+        : undefined;
       const target = row == null ? active() : lanes.children.item(row);
       if (!(target instanceof HTMLElement)) return false;
       const top = target.offsetTop, left = key === undefined ? 0 : target.offsetLeft;
@@ -380,7 +396,13 @@ export function ClipRoll(props: Props) {
     observer.observe(viewport);
   }
   onCleanup(stopReveal);
-  createEffect(on([revealOwner, generation, revealRequest], () => revealTarget()));
+  createEffect(on([revealOwner, revealRequest], ([owner], before) => revealTarget(undefined, owner !== before?.[0])));
+  function rememberScroll() {
+    const owner = revealOwner();
+    if (laidOutOwner === owner) {
+      props.scrollPositions.set(owner, { left: viewport.scrollLeft, top: viewport.scrollTop });
+    }
+  }
 
   function navigateTo(note: Note) {
     select(note);
@@ -878,7 +900,7 @@ export function ClipRoll(props: Props) {
         </div>
       </div>
     </Portal>
-    <div class="ce-roll" ref={viewport} onKeyDown={shortcuts} tabIndex={-1} style={{ "--ce-height": zoom.height() }}>
+    <div class="ce-roll" ref={viewport} onScroll={rememberScroll} onKeyDown={shortcuts} tabIndex={-1} style={{ "--ce-height": zoom.height() }}>
       <div class="ce-board" style={zoom.board()}>
         <div class="ce-ruler-corner" aria-hidden="true" />
         <timeline.Ruler />

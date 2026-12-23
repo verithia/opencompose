@@ -1564,6 +1564,7 @@ pub struct AppStateInner {
     pub dsl_source: oc_dsl::authored::Shared<String>,
     pub(crate) score_edit_reply:
         std::cell::RefCell<Option<crate::commands::shared::ScoreEditReceipt>>,
+    pub(crate) snapshot_clock: std::cell::RefCell<Option<crate::commands::shared::SnapshotClock>>,
     pub file_path: Option<PathBuf>,
     /// Installation revision, stable through saves and edits.
     pub(crate) document_start: u64,
@@ -1897,6 +1898,7 @@ impl AppState {
                 project,
                 dsl_source: dsl_source.into(),
                 score_edit_reply: Default::default(),
+                snapshot_clock: Default::default(),
                 file_path: None,
                 document_start: 0,
                 save_epoch: 0,

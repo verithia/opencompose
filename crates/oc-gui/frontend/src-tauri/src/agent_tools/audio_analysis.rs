@@ -114,7 +114,7 @@ typed_arguments! {
         #[schemars(description = "Optional .ocp path to read tempo and time_signature from when the WAV is not a render_range output") ]
         pub project: Option<String>,
     }
-    /// Compare two audio files (WAV or supported compressed media such as MP3/FLAC) using shared comparison definitions: LUFS delta, per-octave and body deltas, envelope and waveform correlation, max sample difference, level-matched log-mel error, tilt, crest/attack, bass harmonics and headline score. Compressed media is decoded to stereo at its native sample rate. Both analyzed signals must share a sample rate and frame count; render both sides at the same rate, which is the app's current output rate (Preferences → Audio). Different lengths or sample rates are refused unless allow_mismatch=true. For a passage, specify duration (up to 30 seconds) and independent reference_start and candidate_start in source seconds. A passage must fit both files. Set listen=true with a 0.4–8 second passage to receive two level-matched listening copies when measurable. They preserve source timing; the report verifies the actual delivered PCM. The listening comparison is labeled, so it is open rather than blind.
+    /// Compare two audio files (WAV or supported compressed media such as MP3/FLAC) using shared comparison definitions: LUFS delta, per-octave and body deltas, envelope and waveform correlation, max sample difference, level-matched log-mel error, tilt, crest/attack, bass harmonics and headline score. Compressed media is decoded to stereo at its native sample rate. For a passage, specify duration (up to 30 seconds) and independent reference_start and candidate_start in source seconds. A passage must fit both files. Passage comparisons resample the candidate to the reference rate by default and report comparison_sample_rate. Set allow_mismatch=false to require equal rates and frame counts. Whole-file comparisons are strict by default. Set listen=true with a 0.4–8 second passage to receive two level-matched listening copies when measurable. They preserve source timing; the report verifies the actual delivered PCM. The listening comparison is labeled, so it is open rather than blind.
     pub struct CompareArgs => AudioCompare {
         #[schemars(description = "Reference audio file path (WAV, MP3, FLAC, or other supported media)") ]
         pub reference: String,
@@ -137,7 +137,7 @@ typed_arguments! {
         pub clip_sample_rate: Option<u32>,
         #[schemars(description = "Use the narrower stem alignment window (default false)") ]
         pub stems: Option<bool>,
-        #[schemars(description = "Resample and trim unequal lengths/rates instead of refusing (default false)") ]
+        #[schemars(description = "Allow resampling to the reference rate and analysis of the overlap. Defaults to true for bounded passages and false for whole files. Set false for strict matching.") ]
         pub allow_mismatch: Option<bool>,
     }
 }

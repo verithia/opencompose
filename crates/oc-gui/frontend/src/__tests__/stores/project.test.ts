@@ -5,6 +5,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { captureScoreEditReply, store } from "../../stores/project";
 import { i18n } from "../../stores/i18n";
 import { log } from "../../stores/log";
+import { projectClock } from "../../utils/projectClock";
 import { createRoot } from "solid-js";
 import { holdDocumentWrite, useDocumentDraft } from "../../stores/documentAdmission";
 import { updateOwnedEffectParamWrite } from "../../stores/effectsApi";
@@ -1016,6 +1017,54 @@ describe("document identity", () => {
     expect(store.selectedTrackIndex()).toBe(1);
     expect(store.editorSelection()).toEqual({ trackIndex: 1, startBeat: 8, patternName: null });
     expect(store.blockSelection()).toEqual([{ kind: "clip", trackIndex: 0, index: 0 }]);
+  });
+
+  it("keeps the current document and clock when an open replies with an invalid projection", async () => {
+    const opened = documentAt("/a.ocp");
+    const replacement = documentAt("/mapped.ocp");
+    replacement.project.properties.tempo = 120;
+    replacement.project.properties.tempo_map = [60, 90].map(bpm => ({
+      position: { bar: 1, beat: 1, subdivision: 0, exact: {}, authored: bpm === 60 ? "2" : "6" },
+      bpm,
+    }));
+    replacement.resolved_clock = {
+      meters: [{ bar: 1, quarter: 0, signature: { numerator: 4, denominator: 4 } }],
+      tempos: [{ quarter: 0, seconds: 0, bpm: 120 }, { quarter: 2, seconds: 1, bpm: 60 },
+        { quarter: 6, seconds: 5, bpm: 90 }],
+    };
+    let badReply = true;
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "clip_project") {
+        if ((args as { path: string }).path === "/a.ocp") return opened;
+        return badReply ? { ...replacement, resolved_clock: null } : replacement;
+      }
+      if (cmd === "get_project") return opened;
+      if (cmd === "transport_seek") return { ...TRANSPORT_STOPPED(), position_beats: 4, position_seconds: 2 };
+      return TRANSPORT_STOPPED();
+    });
+    expect(await store.openFile("/a.ocp")).toBe(true);
+    await store.seek(4);
+    selectPicks();
+    const identity = store.documentIdentity();
+    const clock = projectClock(store.project.properties);
+
+    expect(await store.openFile("/mapped.ocp")).toBe(false);
+    expect(store.error()).toBe(i18n.t("project.invalidClock"));
+    expect(store.documentIdentity()).toBe(identity);
+    expect(store.selectedTrackIndex()).toBe(1);
+    expect(projectClock(store.project.properties)).toBe(clock);
+    expect(store.transport().position_beats).toBe(4);
+    expect(store.documentLoadPending).toBe(false);
+
+    badReply = false;
+    expect(await store.openFile("/mapped.ocp")).toBe(true);
+    expect(store.documentIdentity().path).toBe("/mapped.ocp");
+    expect(store.transport().position_beats).toBe(0);
+    const mapped = projectClock(store.project.properties);
+    expect(mapped.tempoAt(0)).toBe(120);
+    expect(mapped.tempoPointQuarters).toEqual([2, 6]);
+    expect(mapped.secondsAt(4)).toBe(3);
+    expect(mapped.quarterAtSeconds(3.1)).toBeCloseTo(4.1);
   });
 
   it("treats the edit after a refused open as an edit", async () => {

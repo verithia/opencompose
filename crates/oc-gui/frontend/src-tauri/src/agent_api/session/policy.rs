@@ -213,14 +213,16 @@ fn describe(spec: &ToolSpec, meta: &SessionMeta, clips: bool, edits: bool) -> Va
                 // `listening_only`, `channel`, and `clip_sample_rate` are
                 // excluded in terminal sessions.
                 value["description"] = json!(
-                    "Compare two retained conversation audio files (reference and candidate from audition_range or audio_reference_attach): LUFS delta, per-octave and body deltas, envelope and waveform correlation, max sample difference, level-matched log-mel error, tilt, crest/attack, bass harmonics and headline score. Both signals must share a sample rate and frame count unless allow_mismatch=true. For a passage, pass duration (up to 30 seconds) with reference_start and candidate_start in source seconds."
+                    "Compare two retained conversation audio files (reference and candidate from audition_range or audio_reference_attach): LUFS delta, per-octave and body deltas, envelope and waveform correlation, max sample difference, level-matched log-mel error, tilt, crest/attack, bass harmonics and headline score. For a passage, specify duration (up to 30 seconds) and independent reference_start and candidate_start in source seconds. A passage must fit both files. Passage comparisons resample the candidate to the reference rate by default and report comparison_sample_rate. Set allow_mismatch=false to require equal rates and frame counts. Whole-file comparisons are strict by default."
                 );
+                value["inputSchema"]["description"] = value["description"].clone();
             }
         }
         ToolId::AuditionRange => {
             value["description"] = json!(
-                "Render a bounded window and return inline listening audio plus a retained full-rate source_render for analysis tools. Supports tracks, exclude_tracks, clip_id, placement_id (auto-windowing when start/end are omitted), instrument_id, output_id, and dry. If truncated is true, continue contiguous listening from next_start_s while source_render keeps the full untruncated window."
+                "Render a window and return a bounded listening clip plus an optional source_render for analysis of the full window. The original render, retained file and inline audio have separate format and span metadata. Supports tracks, exclude_tracks, clip_id, placement_id (auto-windowing when start/end are omitted), instrument_id, output_id, and dry. If truncated is true, continue contiguous listening from next_start_s."
             );
+            value["inputSchema"]["description"] = value["description"].clone();
         }
         ToolId::RenderRange => {
             if let Some(field) = value["inputSchema"]["properties"].get_mut("path") {

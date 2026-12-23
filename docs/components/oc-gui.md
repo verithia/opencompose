@@ -567,6 +567,13 @@ requires a fresh projection. Transport requests reuse the current
 project clock until the revision changes or a rollback replaces the
 document.
 
+Project replies carry the Rust clock’s resolved meter and tempo segment
+origins for the ruler, transport readouts and editors. You can write a
+tempo change as an absolute quarter or a bar and beat and see it at the
+same place. Tempo map edits preserve the position expression on retained
+points. The desktop checks the incoming clock before switching documents.
+A refused open leaves the current document and its clock available.
+
 The clip-use index keeps placement bindings and group order when the
 changed slots retain their placement and clip IDs. Lookups materialize
 immutable views of the current rows. Placement views use weak row keys,

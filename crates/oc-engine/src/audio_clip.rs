@@ -317,6 +317,71 @@ pub fn probe_seconds(path: &Path) -> Option<f64> {
     declared_seconds(&*format)
 }
 
+/// Audio geometry available from the container without decoding PCM.
+#[derive(Debug, Clone, Copy)]
+pub struct ProbedAudio {
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// The container's reported length, when available.
+    pub frames: Option<u64>,
+}
+
+/// Probe on an already-open file. For tagged MP3 the frame count accounts for
+/// encoder delay and padding. Stream-style MP3 lengths can be estimates.
+pub fn probe_audio(path: &Path, file: std::fs::File) -> Result<ProbedAudio, String> {
+    probed_audio(&*probe_file(path, file, true)?)
+}
+
+/// Read the first tenth of a second from the pinned reference, retaining its
+/// native format details. Audio shorter than that is allowed when it contains
+/// valid samples and its declared extent fits.
+pub fn validate_audio_prefix(path: &Path, file: std::fs::File) -> Result<ProbedAudio, String> {
+    let format = probe_file(path, file, true)?;
+    let mut info = probed_audio(&*format)?;
+    let minimum = u64::from(info.sample_rate.div_ceil(10));
+    let checked = info.frames.unwrap_or(minimum).min(minimum);
+    let decoded = decode_reader(
+        PacketReader::from_format(format)?,
+        DecodeLimit::Clip,
+        || Ok(()),
+        |samples, rate, offset| {
+            if rate != info.sample_rate || samples.iter().any(|sample| !sample.is_finite()) {
+                return Err("invalid reference audio samples".into());
+            }
+            Ok(((offset + samples.len() / 2) as u64) < checked)
+        },
+    )?;
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+        && let Some(expected) = info.frames
+        && (decoded.decoded_frames as u64) < expected.min(minimum)
+    {
+        return Err("Reference audio ended before its declared passage".into());
+    }
+    info.frames = decoded
+        .reached_eof
+        .then_some(decoded.decoded_frames as u64)
+        .or(info.frames);
+    Ok(info)
+}
+
+fn probed_audio(format: &dyn FormatReader) -> Result<ProbedAudio, String> {
+    let params = &format.default_track().ok_or("No audio track")?.codec_params;
+    Ok(ProbedAudio {
+        sample_rate: params
+            .sample_rate
+            .filter(|rate| *rate > 0)
+            .ok_or("Unknown audio rate")?,
+        channels: params
+            .channels
+            .map(|channels| channels.count() as u16)
+            .filter(|channels| *channels > 0)
+            .ok_or("Unknown audio channel count")?,
+        frames: params.n_frames,
+    })
+}
+
 /// Measure a staged sample on the handle verified by its owner. The path
 /// supplies only a format hint. For streams without a declared length, count
 /// packets without allocating a whole-file PCM buffer or reopening the name.

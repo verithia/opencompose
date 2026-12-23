@@ -654,7 +654,7 @@ impl StagedRender {
             .begin_publish()
             .map_err(|error| export_admission_error(error, "publishing"))?;
         self.pending.publish(&self.output)?;
-        if !self.cache.is_dirty() {
+        if self.cache.retains_range_audio() {
             state.store_range_cache_locked(
                 self.content_epoch,
                 self.spec.sample_rate,
@@ -1697,7 +1697,7 @@ impl StagedWindow<'_> {
             Ok(None)
         };
 
-        let cache_ready = !self.cache.is_dirty() || self.cache.has_bounded_range();
+        let cache_ready = self.cache.retains_range_audio();
         let inner = self.state.lock_inner();
         if self.native_job.cancel_token().is_cancelled() {
             return Err(oc_engine::render_cancel::CANCELLED_MESSAGE.into());
@@ -1973,6 +1973,8 @@ fn stage_window_filtered<'a>(
     cache.set_worker_options(crate::gui_settings::load().worker_options());
     cache.set_resource_root(resource_root.for_score(&project)?.map(Path::to_owned));
     cache.set_cancel_token(cancel.clone());
+    // An export can leave an explicit arrangement floor on this cache.
+    cache.set_minimum_duration(0.0)?;
     cache.set_pre_roll_seconds(request.pre_roll.unwrap_or(0.0))?;
     let mut rendered = cache.render_range(
         &project,
@@ -2113,6 +2115,31 @@ pub struct AuditionAudio {
     pub base64: String,
 }
 
+/// File geometry with its origin on the project (or reference) timeline.
+#[derive(Debug, Serialize)]
+pub struct AuditionSpan {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub frames: Option<u64>,
+    pub start_s: f64,
+    pub end_s: Option<f64>,
+    pub duration_s: Option<f64>,
+}
+
+impl AuditionSpan {
+    pub(crate) fn new(sample_rate: u32, channels: u16, frames: Option<u64>, start_s: f64) -> Self {
+        let duration_s = frames.map(|frames| frames as f64 / f64::from(sample_rate));
+        Self {
+            sample_rate,
+            channels,
+            frames,
+            start_s,
+            end_s: duration_s.map(|duration| start_s + duration),
+            duration_s,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct AuditionRangeResult {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2137,8 +2164,15 @@ pub struct AuditionRangeResult {
     pub next_start_s: Option<f64>,
     /// Requested window length in seconds before inline truncation.
     pub requested_duration_s: f64,
-    /// Frame count of the full-rate untruncated render stored in `source_render`.
+    /// Frame count of the original untruncated render at the engine rate.
     pub full_render_frames: usize,
+    /// Original untruncated render and bounded listening clip, respectively.
+    pub full_render_format: AuditionSpan,
+    pub inline_audio_format: AuditionSpan,
+    /// Format of the current source_render. Archiving can change the encoding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_render_format: Option<AuditionSpan>,
+    pub cache_hit: bool,
     pub tracks: Vec<usize>,
     /// Full-rate saved window before encoding, even when inline audio is truncated.
     pub pre_encode: RangeEncodingReport,
@@ -2212,6 +2246,14 @@ fn audition_range_with_handoff(
     Ok(AuditionRangeResult {
         clip_evidence: rendered.clip_evidence,
         path: rendered.path,
+        source_render_format: source_render.as_ref().map(|_| {
+            AuditionSpan::new(
+                rendered.sample_rate,
+                2,
+                Some(rendered.frames as u64),
+                rendered.start_s,
+            )
+        }),
         source_render,
         source_render_unavailable,
         start_s: rendered.start_s,
@@ -2221,6 +2263,19 @@ fn audition_range_with_handoff(
         next_start_s,
         requested_duration_s,
         full_render_frames: rendered.frames,
+        full_render_format: AuditionSpan::new(
+            rendered.sample_rate,
+            2,
+            Some(rendered.frames as u64),
+            rendered.start_s,
+        ),
+        inline_audio_format: AuditionSpan::new(
+            target_rate,
+            channels,
+            Some((clip.len() / usize::from(channels)) as u64),
+            rendered.start_s,
+        ),
+        cache_hit: rendered.cache_hit,
         tracks: rendered.tracks,
         pre_encode: rendered.pre_encode,
         audio: AuditionAudio {

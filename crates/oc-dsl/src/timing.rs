@@ -32,18 +32,25 @@ pub fn swing_offset_quarters(
     (percent / 100.0 - 0.5) * scale
 }
 
-#[derive(Debug, Clone)]
-struct MeterSegment {
-    bar: u32,
-    quarter: f64,
-    signature: TimeSignature,
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct MeterSegment {
+    pub bar: u32,
+    pub quarter: f64,
+    pub signature: TimeSignature,
 }
 
-#[derive(Debug, Clone)]
-struct TempoSegment {
-    quarter: f64,
-    seconds: f64,
-    bpm: f64,
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TempoSegment {
+    pub quarter: f64,
+    pub seconds: f64,
+    pub bpm: f64,
+}
+
+/// Segment origins for clients on the continuous (pre-sample-quantized) clock.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ClockProjection {
+    pub meters: Vec<MeterSegment>,
+    pub tempos: Vec<TempoSegment>,
 }
 
 /// Checked, immutable piecewise clock. Building this object does not imply that
@@ -191,6 +198,14 @@ impl ProjectClock {
             builder.tempo(point)?;
         }
         Ok(builder.clock)
+    }
+
+    /// Move the resolved segment origins into a presentation projection.
+    pub fn into_projection(self) -> ClockProjection {
+        ClockProjection {
+            meters: self.meters,
+            tempos: self.tempos,
+        }
     }
 
     pub(crate) fn exact_meters(&self) -> &ExactMeterMap {

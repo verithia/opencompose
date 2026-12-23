@@ -95,13 +95,16 @@ mid/side ratio, silent regions and sounding sections.
 
 `audio_compare` returns level and per-octave deltas, third-octave, MFCC, and
 LSD shape terms, maximum sample difference, correlation and alignment lag,
-banded-DTW summary, pitch diagnostics, and onset/event-rate metrics. By default
-it refuses two files whose sample rates or lengths differ; pass
-`allow_mismatch: true` to compare them anyway.
+banded-DTW summary, pitch diagnostics, and onset/event-rate metrics.
+Whole-file comparisons require equal sample rates and frame counts by default.
+Pass `allow_mismatch: true` to allow conversion and compare the aligned overlap.
 
 For long files, compare passages. Set `duration` in seconds (up to 30) and
 use `reference_start` and `candidate_start` to line up the same phrase.
-Both files must contain the entire passage. If the comparison exceeds its
+Both files must contain the entire passage. The candidate is resampled to the
+reference rate when needed, and `comparison_sample_rate` reports the rate used.
+Set `allow_mismatch: false` to require equal sample rates and frame counts for
+passages too. If the comparison exceeds its
 memory or analysis limits, shorten the passage. For matched listening without
 scores, set `listen: true` and `listening_only: true` with a duration of
 0.4 to 8 seconds.

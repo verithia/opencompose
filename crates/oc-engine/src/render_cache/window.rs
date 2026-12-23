@@ -1393,6 +1393,9 @@ mod worker_snapshot_tests {
         );
         assert_eq!(*mix_passes.lock().unwrap(), 1);
 
+        assert!(cache.retains_range_audio());
+        let prepared = cache.render_counters().instrument_tail_passes;
+        assert!(prepared > 0);
         // Adjacent extended audition (3.0s..4.0s) hits the cached master with zero re-renders.
         let extended = cache
             .render_range(
@@ -1410,6 +1413,7 @@ mod worker_snapshot_tests {
             .unwrap();
         assert!(extended.cache_hit);
         assert_eq!(extended.audio, slice_stereo_range(&full, 24_000, 8_000));
+        assert_eq!(cache.render_counters().instrument_tail_passes, prepared);
         assert_eq!(*mix_passes.lock().unwrap(), 1);
     }
 }

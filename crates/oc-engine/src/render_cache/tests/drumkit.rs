@@ -184,3 +184,61 @@ fn sample_less_kit_renders_the_same_bytes_twice() {
         "two renders must be byte-identical"
     );
 }
+
+#[test]
+fn complete_master_checks_media_mix_rate_and_cancellation_before_a_hit() {
+    let dir = TempDir::new("complete");
+    let sample = dir.join("hit.wav");
+    write_dc(&sample, 12_000, 0.5);
+    let mut project = oc_dsl::parse(
+        r#"@project "Shared media"
+  tempo: 120
+@kit basic
+  pad kick | note: C2, one_shot: true
+  layer kick | low: 1, high: 127, sample: "hit.wav"
+@track drums | instrument: drumkit, preset: basic
+  @pattern beat [1:1 - 2:1]
+    kick 1:0 ff
+"#,
+    )
+    .unwrap();
+    let mut cache = RenderCache::new();
+    cache.set_resource_root(Some(dir.0.clone()));
+    let font = Path::new("unused.sf2");
+    let full = cache
+        .render_full(&project, font, 48_000, &mut HashMap::new())
+        .unwrap();
+    let read = |cache: &mut RenderCache, project: &Project, rate: u32| {
+        cache.render_range(
+            project,
+            font,
+            rate,
+            &mut HashMap::new(),
+            RangeRenderRequest {
+                start_sample: 200,
+                end_sample: 800,
+                tracks: None,
+                stems: false,
+            },
+        )
+    };
+    let probes = cache.render_counters().instrument_tail_passes;
+    let warm = read(&mut cache, &project, 48_000).unwrap();
+    assert!(warm.cache_hit);
+    assert_eq!(warm.audio, full[400..1600]);
+    assert_eq!(cache.render_counters().instrument_tail_passes, probes);
+    project.tracks[0].mix.pan = 0.75;
+    let moved = read(&mut cache, &project, 48_000).unwrap();
+    assert!(!moved.cache_hit);
+    assert_ne!(warm.audio, moved.audio);
+    write_dc(&sample, 14_000, 0.2);
+    let changed = read(&mut cache, &project, 48_000).unwrap();
+    assert!(!changed.cache_hit);
+    assert_ne!(changed.audio, moved.audio);
+    assert!(!read(&mut cache, &project, 44_100).unwrap().cache_hit);
+    let token = crate::render_cancel::CancelToken::new();
+    token.cancel();
+    cache.set_cancel_token(token);
+    assert!(read(&mut cache, &project, 44_100).is_err());
+    assert!(!cache.retains_range_audio());
+}

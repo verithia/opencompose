@@ -3376,3 +3376,22 @@ fn direct_clip_tape_seek_keeps_stereo_evidence_across_long_silent_gaps() {
     assert!(result.audio.iter().any(|&sample| sample != 0.0));
     assert_eq!(result.audio, full[4_480_020..4_484_020]);
 }
+
+#[test]
+fn native_master_follows_the_sample_inside_an_unchanged_sfz() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let project = window_sampler_project(root);
+    let mut cache = RenderCache::new();
+    cache.set_resource_root(Some(root.into()));
+    let full = cache
+        .render_full(&project, Path::new("unused.sf2"), 8000, &mut HashMap::new())
+        .unwrap();
+    let before = sample_window(&mut cache, &project, 0, 2048).unwrap();
+    assert!(before.cache_hit);
+    assert_eq!(before.audio, full[..4096]);
+    window_sample(root, 8200, 0.5, 0);
+    let changed = sample_window(&mut cache, &project, 0, 2048).unwrap();
+    assert!(!changed.cache_hit);
+    assert_ne!(before.audio, changed.audio);
+}

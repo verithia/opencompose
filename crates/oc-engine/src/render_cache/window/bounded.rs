@@ -50,7 +50,7 @@ impl PrefixAudio {
 
 /// Limit metadata before taking its typed, exact-equality snapshot. Debug text
 /// only limits admission size; it never identifies a project or a cache hit.
-pub(super) struct MetadataBudget(pub(super) usize);
+pub(in crate::render_cache) struct MetadataBudget(pub(in crate::render_cache) usize);
 impl std::fmt::Write for MetadataBudget {
     fn write_str(&mut self, text: &str) -> std::fmt::Result {
         self.0 = self.0.checked_sub(text.len()).ok_or(std::fmt::Error)?;
@@ -62,7 +62,7 @@ impl std::fmt::Write for MetadataBudget {
 /// The wire shape also retains the actual expressions and subdivisions,
 /// which can resolve differently under another meter or lane PPQ. Keep the
 /// typed check for fields omitted from the wire representation.
-pub(super) fn same_project(saved: &Project, requested: &Project) -> bool {
+pub(in crate::render_cache) fn same_project(saved: &Project, requested: &Project) -> bool {
     saved == requested
         && serde_json::to_vec(saved)
             .is_ok_and(|wire| serde_json::to_vec(requested).is_ok_and(|other| wire == other))
@@ -118,20 +118,13 @@ fn eligible(project: &Project, selected: Option<&[usize]>) -> bool {
                     .flatten()
                     .any(|(_, value)| matches!(value, ParamValue::String(_)))
         })
-        || project
-            .tracks
-            .iter()
-            .flat_map(|track| &track.effects)
-            .chain(project.presets.iter().flat_map(|preset| &preset.effects))
-            .chain(project.buses.iter().flat_map(|bus| &bus.effects))
-            .chain(project.master.iter().flat_map(|master| &master.effects))
-            .any(|effect| {
-                effect.effect_type.device_id().is_none()
-                    || effect
-                        .params
-                        .iter()
-                        .any(|(_, value)| matches!(value, ParamValue::String(_)))
-            })
+        || oc_dsl::media::inserts(project).any(|effect| {
+            effect.effect_type.device_id().is_none()
+                || effect
+                    .params
+                    .iter()
+                    .any(|(_, value)| matches!(value, ParamValue::String(_)))
+        })
     {
         return false;
     }
@@ -184,29 +177,7 @@ fn eligible_master(project: &Project) -> bool {
     let Ok(expanded) = render_timeline(project) else {
         return false;
     };
-    let project = expanded.as_ref();
-    project.presets.iter().all(|preset| {
-        matches!(
-            (preset.source.as_deref(), preset.plugin.as_deref()),
-            (None | Some("soundfont"), None)
-                | (
-                    Some("builtin"),
-                    Some(
-                        oc_synth::synth::PLUGIN_ID
-                            | "builtin.test_tone"
-                            | oc_synth::drumkit::PLUGIN_ID
-                            | oc_synth::audio_region::PLUGIN_ID
-                    )
-                )
-        )
-    }) && project
-        .tracks
-        .iter()
-        .flat_map(|track| &track.effects)
-        .chain(project.presets.iter().flat_map(|preset| &preset.effects))
-        .chain(project.buses.iter().flat_map(|bus| &bus.effects))
-        .chain(project.master.iter().flat_map(|master| &master.effects))
-        .all(|effect| effect.effect_type.device_id().is_some())
+    crate::render_cache::master::native_master(&expanded, false)
 }
 
 fn audio_bytes(source: &RenderCache) -> Option<usize> {
