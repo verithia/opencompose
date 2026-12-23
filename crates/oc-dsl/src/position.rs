@@ -944,6 +944,7 @@ fn check_hard_bounds(value: Rational, decimal: bool, offset: usize) -> Result<()
 
 fn warn_decimal_coefficient(
     coefficient: Rational,
+    resolved_quarters: Rational,
     text: &str,
     start: usize,
     end: usize,
@@ -951,33 +952,43 @@ fn warn_decimal_coefficient(
     warnings: &mut Vec<WarningHit>,
 ) {
     let places = decimal_scale(text).unwrap_or(0);
-    if coefficient.denominator() > MAX_DENOMINATOR {
-        warnings.push(WarningHit::new(
-            start,
-            end.saturating_sub(start),
-            kind,
-            wide_denominator_decimal_hint(coefficient),
-        ));
-    } else if places > MAX_DECIMAL_PLACES {
-        warnings.push(WarningHit::new(
-            start,
-            end.saturating_sub(start),
-            kind,
-            DECIMAL_MUSICAL_HINT,
-        ));
+    if coefficient.denominator() <= MAX_DENOMINATOR && places <= MAX_DECIMAL_PLACES {
+        return;
+    }
+    let hint = if resolved_quarters.denominator() > MAX_DENOMINATOR {
+        wide_denominator_decimal_hint(resolved_quarters)
+    } else if coefficient.denominator() > MAX_DENOMINATOR {
+        let exact = format_quarter_fraction(resolved_quarters);
+        format!("write exact `{exact}` (`a/bq`) or a time term")
+    } else {
+        DECIMAL_MUSICAL_HINT.to_string()
+    };
+    warnings.push(WarningHit::new(
+        start,
+        end.saturating_sub(start),
+        kind,
+        hint,
+    ));
+}
+
+fn format_quarter_fraction(value: Rational) -> String {
+    if value.denominator() == 1 {
+        format!("{}q", value.numerator())
+    } else {
+        format!("{}/{}q", value.numerator(), value.denominator())
     }
 }
 
 /// Explain when an exact reduced fraction exceeds the authoring denominator
 /// limit of 128 and offer a nearby grid fraction with its signed offset as an
 /// explicit choice rather than suggesting a rewrite that still warns.
-fn wide_denominator_decimal_hint(coefficient: Rational) -> String {
-    let target = coefficient.to_f64();
-    let mut best_num = target.round() as i64;
-    let mut best_den = 1_i64;
+fn wide_denominator_decimal_hint(resolved_quarters: Rational) -> String {
+    let target = resolved_quarters.to_f64();
+    let mut best_num = target.round() as i128;
+    let mut best_den = 1_i128;
     let mut best_err = (best_num as f64 - target).abs();
-    for den in 1..=(MAX_DENOMINATOR as i64) {
-        let num = (target * den as f64).round() as i64;
+    for den in 1..=MAX_DENOMINATOR {
+        let num = (target * den as f64).round() as i128;
         let err = (num as f64 / den as f64 - target).abs();
         if err + 1e-15 < best_err {
             best_err = err;
@@ -985,18 +996,24 @@ fn wide_denominator_decimal_hint(coefficient: Rational) -> String {
             best_den = den;
         }
     }
-    let exact = format!("{}/{}q", coefficient.numerator(), coefficient.denominator());
-    let nearest = Rational::new(best_num.into(), best_den.into()).expect("bounded denominator");
-    let grid = if nearest.denominator() == 1 {
-        format!("{}q", nearest.numerator())
-    } else {
-        format!("{}/{}q", nearest.numerator(), nearest.denominator())
-    };
+    let exact = format_quarter_fraction(resolved_quarters);
+    if !resolved_quarters.is_zero() && best_num == 0 {
+        return format!(
+            "exact `{exact}` still warns (denominator > {MAX_DENOMINATOR}); use a time term, or choose a supported `a/bq` grid"
+        );
+    }
+    let nearest = Rational::new(best_num, best_den).expect("bounded denominator");
+    let grid = format_quarter_fraction(nearest);
     let delta = nearest.to_f64() - target;
     let sign = if delta >= 0.0 { "+" } else { "-" };
     let abs_delta = delta.abs();
+    let delta_text = if abs_delta >= 1e-5 {
+        format!("{sign}{abs_delta:.5}q")
+    } else {
+        format!("{sign}{abs_delta:.7}q")
+    };
     format!(
-        "exact `{exact}` still warns (denominator > {MAX_DENOMINATOR}); use a time term, or choose a nearby grid `a/bq` such as `{grid}` ({sign}{abs_delta:.5}q)"
+        "exact `{exact}` still warns (denominator > {MAX_DENOMINATOR}); use a time term, or choose a nearby grid `a/bq` such as `{grid}` ({delta_text})"
     )
 }
 
@@ -1383,9 +1400,11 @@ fn parse_one_term(
             check_hard_bounds(number, decimal, cursor)?;
             let (unit, end, dots, canonical_unit, raw_unit) =
                 parse_unit_and_modifiers(text, suffix_start)?;
+            let value = apply_unit_coefficient(unit, number, dots, &raw_unit, cursor)?;
             if decimal && matches!(unit, UnitKind::Musical(_)) {
                 warn_decimal_coefficient(
                     number,
+                    value.parsed.0,
                     &text[cursor..after_number],
                     start,
                     end,
@@ -1393,7 +1412,6 @@ fn parse_one_term(
                     warnings,
                 );
             }
-            let value = apply_unit_coefficient(unit, number, dots, &raw_unit, cursor)?;
             let normalized = if canonical_unit != raw_unit || value.normalize_rewrite.is_some() {
                 Some(format_term_after_rational(
                     number.numerator(),
@@ -2092,6 +2110,7 @@ pub(crate) fn parse_position_cached(
             check_hard_bounds(number, decimal, 0)?;
             if decimal {
                 warn_decimal_coefficient(
+                    number,
                     number,
                     &input[..after],
                     0,
@@ -2814,9 +2833,15 @@ fn parse_duration_atom(
         if bytes.get(end) == Some(&b'/') {
             return Err(PositionError::new(end, "dividing by a unit is refused"));
         }
+        let quotient = unit_value
+            .checked_mul(coefficient)
+            .and_then(|value| dotted(value, dots))
+            .and_then(|value| value.checked_div(Rational::from_i128(divisor)))
+            .map_err(|error| PositionError::new(start, error.message))?;
         if let Some((number, coeff_start, coeff_end)) = decimal_warning {
             warn_decimal_coefficient(
                 number,
+                quotient,
                 &token[coeff_start..coeff_end],
                 start,
                 end,
@@ -2830,11 +2855,6 @@ fn parse_duration_atom(
         if divisor > MAX_DENOMINATOR {
             warn_unit_denominator(start, end, false, warnings);
         }
-        let quotient = unit_value
-            .checked_mul(coefficient)
-            .and_then(|value| dotted(value, dots))
-            .and_then(|value| value.checked_div(Rational::from_i128(divisor)))
-            .map_err(|error| PositionError::new(start, error.message))?;
         let normalized = (canonical_unit != raw_unit).then(|| {
             format!(
                 "{}{}{}/{divisor_text}",
@@ -2934,6 +2954,7 @@ fn parse_duration_atom(
     if let Some((number, coeff_start, coeff_end)) = decimal_warning {
         warn_decimal_coefficient(
             number,
+            quarters,
             &token[coeff_start..coeff_end],
             start,
             end,
@@ -3257,6 +3278,344 @@ mod tests {
             parse_position_with_warnings("0.12500q", PositionContext::Clip, None).unwrap();
         assert_eq!(clean_warnings.len(), 1);
         assert_eq!(clean_warnings[0].hint, DECIMAL_MUSICAL_HINT);
+    }
+
+    #[test]
+    fn decimal_unit_warnings_preserve_unit_dots_and_safe_rounding() {
+        // Table of explicit-unit and dotted terms: exact rational and span must
+        // reflect the resolved musical duration of the warned term, never the
+        // bare coefficient.
+        for (input, expected_q, flagged, exact_token, expect_still_warns) in [
+            (
+                "0.014",
+                Rational::new(7, 500).unwrap(),
+                "0.014",
+                "7/500q",
+                true,
+            ),
+            (
+                "0.014q",
+                Rational::new(7, 500).unwrap(),
+                "0.014q",
+                "7/500q",
+                true,
+            ),
+            (
+                "0.014h",
+                Rational::new(7, 250).unwrap(),
+                "0.014h",
+                "7/250q",
+                true,
+            ),
+            (
+                "0.014w",
+                Rational::new(7, 125).unwrap(),
+                "0.014w",
+                "7/125q",
+                false,
+            ),
+            (
+                "0.014h.",
+                Rational::new(21, 500).unwrap(),
+                "0.014h.",
+                "21/500q",
+                true,
+            ),
+            (
+                "1q+0.014h",
+                Rational::new(257, 250).unwrap(),
+                "0.014h",
+                "7/250q",
+                true,
+            ),
+        ] {
+            let (pos, warnings) =
+                parse_position_with_warnings(input, PositionContext::Clip, None).unwrap();
+            assert_eq!(pos.exact().unwrap().musical, expected_q, "{input}");
+            assert_eq!(warnings.len(), 1, "{input}: {warnings:?}");
+            let w = &warnings[0];
+            assert_eq!(w.span.text(input), Some(flagged), "{input}");
+            assert!(
+                w.hint.contains(exact_token),
+                "{input}: expected `{exact_token}` in {:?}",
+                w.hint
+            );
+            assert_eq!(
+                w.hint.contains("still warns"),
+                expect_still_warns,
+                "{input}: {:?}",
+                w.hint
+            );
+            // Reparsing the exact token in the same context reproduces the
+            // exact term duration.
+            let (reparsed, reparse_warnings) =
+                parse_position_with_warnings(exact_token, PositionContext::Clip, None).unwrap();
+            let expected_term = if input == "1q+0.014h" {
+                Rational::new(7, 250).unwrap()
+            } else {
+                expected_q
+            };
+            assert_eq!(reparsed.exact().unwrap().musical, expected_term, "{input}");
+            if !expect_still_warns {
+                assert!(reparse_warnings.is_empty(), "{input}: {reparse_warnings:?}");
+            }
+            // Any offered grid approximation parses with zero warnings.
+            if let Some(after) = w.hint.split("such as `").nth(1)
+                && let Some(grid) = after.split('`').next()
+            {
+                let (grid_pos, grid_warnings) =
+                    parse_position_with_warnings(grid, PositionContext::Clip, None).unwrap();
+                assert!(
+                    grid_warnings.is_empty(),
+                    "{input} grid {grid}: {grid_warnings:?}"
+                );
+                assert!(
+                    !grid_pos.exact().unwrap().musical.is_zero(),
+                    "{input} grid must stay nonzero"
+                );
+            }
+        }
+
+        // Seconds stay in time domain with no musical-fraction warning.
+        let (_, sec_warnings) =
+            parse_position_with_warnings("0.014s", PositionContext::Clip, None).unwrap();
+        assert!(sec_warnings.is_empty(), "{sec_warnings:?}");
+
+        // Boundary denominators 127, 128 clean; 129 warns under authored parsing.
+        for (den, should_warn) in [(127, false), (128, false), (129, true)] {
+            let doc = format!(
+                "@project \"B\"\n  tempo: 120\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@track T\n  @clip C [0 - 4]\n    - I | preset: p\n      @1/{den}q C4 q\n"
+            );
+            let parsed = crate::authored::parse_document(&doc).unwrap();
+            assert_eq!(
+                parsed
+                    .warnings
+                    .iter()
+                    .any(|w| w.kind == ParseWarningKind::UnitDenominator),
+                should_warn,
+                "den={den}: {:?}",
+                parsed.warnings
+            );
+        }
+
+        // Note gates and durations preserve unit/dots and withhold 0q for tiny
+        // positive durations.
+        let (gate_w, gate_w_warnings) = parse_event_duration_with_warnings("0.014w").unwrap();
+        assert_eq!(gate_w.quarters, Rational::new(7, 125).unwrap());
+        assert!(gate_w_warnings[0].hint.contains("7/125q"));
+        assert!(!gate_w_warnings[0].hint.contains("still warns"));
+
+        let (gate_h, gate_h_warnings) = parse_event_duration_with_warnings("0.014h").unwrap();
+        assert_eq!(gate_h.quarters, Rational::new(7, 250).unwrap());
+        assert!(gate_h_warnings[0].hint.contains("7/250q"));
+        assert!(gate_h_warnings[0].hint.contains("still warns"));
+
+        let (tiny_gate, tiny_warnings) = parse_event_duration_with_warnings("0.001q").unwrap();
+        assert_eq!(tiny_gate.quarters, Rational::new(1, 1000).unwrap());
+        assert_eq!(tiny_warnings.len(), 1);
+        assert!(tiny_warnings[0].hint.contains("1/1000q"));
+        assert!(
+            !tiny_warnings[0].hint.contains("`0q`"),
+            "tiny positive gate must never suggest 0q: {}",
+            tiny_warnings[0].hint
+        );
+
+        // Both positive and negative signed deltas are formatted with the right sign.
+        let (_, pos_delta) =
+            parse_position_with_warnings("0.014q", PositionContext::Clip, None).unwrap();
+        assert!(
+            pos_delta[0].hint.contains("(+0.00008q)"),
+            "{}",
+            pos_delta[0].hint
+        );
+        let (_, neg_delta) =
+            parse_position_with_warnings("0.015q", PositionContext::Clip, None).unwrap();
+        assert!(neg_delta[0].hint.contains("(-"), "{}", neg_delta[0].hint);
+
+        let unicode_doc = "@project \"测试\"\n  tempo: 120\n// keep leading comment\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@track \"主唱\"\n  @clip \"乐段\" [0.014h - 4] | step: 0.014w\n    - \"音色\" | preset: p\n      @0.014h C4 0.014w // keep inline comment\n";
+        let parsed = crate::authored::parse_document(unicode_doc).unwrap();
+        assert_eq!(parsed.warnings.len(), 4, "{:?}", parsed.warnings);
+        assert_eq!(parsed.warnings[0].span.text(unicode_doc), Some("0.014h"));
+        assert!(parsed.warnings[0].hint.contains("7/250q"));
+        assert_eq!(parsed.warnings[1].span.text(unicode_doc), Some("0.014w"));
+        assert!(parsed.warnings[1].hint.contains("7/125q"));
+        assert_eq!(parsed.warnings[2].span.text(unicode_doc), Some("0.014h"));
+        assert!(parsed.warnings[2].hint.contains("7/250q"));
+        assert_eq!(parsed.warnings[3].span.text(unicode_doc), Some("0.014w"));
+        assert!(parsed.warnings[3].hint.contains("7/125q"));
+
+        // Unsupported grammar stays rejected in clip position context.
+        assert!(parse_position_with_warnings("0.014q/2", PositionContext::Clip, None).is_err());
+
+        // Divided, double-dotted, tuplet, and tied durations resolve their full
+        // musical value before computing exact/grid suggestions.
+        for (input, expected_q, exact_token, expect_still_warns) in [
+            ("0.014q/2", Rational::new(7, 1000).unwrap(), "7/1000q", true),
+            ("0.014w/2", Rational::new(7, 250).unwrap(), "7/250q", true),
+            ("0.014w/1", Rational::new(7, 125).unwrap(), "7/125q", false),
+            ("0.014w..", Rational::new(49, 500).unwrap(), "49/500q", true),
+            ("0.014wt", Rational::new(14, 375).unwrap(), "14/375q", true),
+            (
+                "0.014w3:2",
+                Rational::new(14, 375).unwrap(),
+                "14/375q",
+                true,
+            ),
+            (
+                "0.014q.",
+                Rational::new(21, 1000).unwrap(),
+                "21/1000q",
+                true,
+            ),
+            (
+                "0.014h..",
+                Rational::new(49, 1000).unwrap(),
+                "49/1000q",
+                true,
+            ),
+        ] {
+            let (dur, dur_warnings) = parse_event_duration_with_warnings(input).unwrap();
+            assert_eq!(dur.quarters, expected_q, "{input}");
+            assert_eq!(dur_warnings.len(), 1, "{input}: {dur_warnings:?}");
+            assert_eq!(dur_warnings[0].span.text(input), Some(input), "{input}");
+            assert!(
+                dur_warnings[0].hint.contains(exact_token),
+                "{input}: {:?}",
+                dur_warnings[0].hint
+            );
+            assert_eq!(
+                dur_warnings[0].hint.contains("still warns"),
+                expect_still_warns,
+                "{input}: {:?}",
+                dur_warnings[0].hint
+            );
+            let (reparsed, _) = parse_event_duration_with_warnings(exact_token).unwrap();
+            assert_eq!(reparsed.quarters, expected_q, "{input}");
+        }
+
+        // Valid clean unit division stays warning-free.
+        let (clean_div, clean_div_warnings) = parse_event_duration_with_warnings("q./3").unwrap();
+        assert_eq!(clean_div.quarters, Rational::new(1, 2).unwrap());
+        assert!(clean_div_warnings.is_empty(), "{clean_div_warnings:?}");
+
+        // Tied duration warns each flagged atom with its own exact resolved value
+        // and span; replacing each span in-place preserves the exact sum.
+        let tied = "0.014w~0.014h";
+        let (tied_dur, tied_warnings) = parse_event_duration_with_warnings(tied).unwrap();
+        assert_eq!(tied_dur.quarters, Rational::new(21, 250).unwrap());
+        assert_eq!(tied_warnings.len(), 2, "{tied_warnings:?}");
+        assert_eq!(tied_warnings[0].span.text(tied), Some("0.014w"));
+        assert!(tied_warnings[0].hint.contains("7/125q"));
+        assert_eq!(tied_warnings[1].span.text(tied), Some("0.014h"));
+        assert!(tied_warnings[1].hint.contains("7/250q"));
+        let replaced_tied = format!(
+            "{}7/125q{}7/250q{}",
+            &tied[..tied_warnings[0].span.start()],
+            &tied[tied_warnings[0].span.end()..tied_warnings[1].span.start()],
+            &tied[tied_warnings[1].span.end()..],
+        );
+        let (reparsed_tied, _) = parse_event_duration_with_warnings(&replaced_tied).unwrap();
+        assert_eq!(reparsed_tied.quarters, tied_dur.quarters);
+
+        // Mixed expressions (including subtraction, bar:beat anchor, and two
+        // warned terms) preserve prefixes and resolve each flagged term.
+        let expr = "1w-0.014h";
+        let (sub_pos, sub_warnings) =
+            parse_position_with_warnings(expr, PositionContext::Clip, None).unwrap();
+        assert_eq!(sub_warnings.len(), 1);
+        assert_eq!(sub_warnings[0].span.text(expr), Some("0.014h"));
+        assert!(sub_warnings[0].hint.contains("7/250q"));
+        let replaced_sub = format!(
+            "{}7/250q{}",
+            &expr[..sub_warnings[0].span.start()],
+            &expr[sub_warnings[0].span.end()..],
+        );
+        let (reparsed_sub, _) =
+            parse_position_with_warnings(&replaced_sub, PositionContext::Clip, None).unwrap();
+        assert_eq!(
+            reparsed_sub.exact().unwrap().musical,
+            sub_pos.exact().unwrap().musical
+        );
+
+        let anchored_expr = "2:1+0.014w";
+        let (anc_pos, anc_warnings) =
+            parse_position_with_warnings(anchored_expr, PositionContext::Project, None).unwrap();
+        assert_eq!(anc_warnings.len(), 1);
+        assert_eq!(anc_warnings[0].span.text(anchored_expr), Some("0.014w"));
+        assert!(anc_warnings[0].hint.contains("7/125q"));
+        assert!(!anc_warnings[0].hint.contains("still warns"));
+        let replaced_anc = format!(
+            "{}7/125q{}",
+            &anchored_expr[..anc_warnings[0].span.start()],
+            &anchored_expr[anc_warnings[0].span.end()..],
+        );
+        let (reparsed_anc, reparsed_anc_warnings) =
+            parse_position_with_warnings(&replaced_anc, PositionContext::Project, None).unwrap();
+        assert!(reparsed_anc_warnings.is_empty());
+        assert_eq!(
+            reparsed_anc.exact().unwrap().musical,
+            anc_pos.exact().unwrap().musical
+        );
+
+        // Range parser reports resolved hints for both endpoints.
+        let (_, range_warnings) =
+            parse_position_range_with_warnings("0.014h - 0.014w", None).unwrap();
+        assert_eq!(range_warnings.len(), 2, "{range_warnings:?}");
+        assert!(range_warnings[0].hint.contains("7/250q"));
+        assert!(range_warnings[1].hint.contains("7/125q"));
+
+        // Near-integer, close-fraction, and very small positive positions/gates:
+        // verify reported signed delta matches actual (grid - exact) shift and
+        // tiny positive values never suggest 0q.
+        for (input, expect_grid) in [
+            ("0.999q", Some("1q")),
+            ("1.001q", Some("1q")),
+            ("0.004q", Some("1/128q")),
+            ("0.001w", Some("1/128q")),
+            ("0.003q", None),
+            ("0.001h", None),
+        ] {
+            let (pos, warnings) =
+                parse_position_with_warnings(input, PositionContext::Clip, None).unwrap();
+            assert_eq!(warnings.len(), 1, "{input}: {warnings:?}");
+            let hint = &warnings[0].hint;
+            match expect_grid {
+                Some(expected_grid) => {
+                    assert!(
+                        hint.contains(&format!("`{expected_grid}`")),
+                        "{input}: expected `{expected_grid}` in {hint:?}"
+                    );
+                    let (grid_pos, grid_warnings) =
+                        parse_position_with_warnings(expected_grid, PositionContext::Clip, None)
+                            .unwrap();
+                    assert!(grid_warnings.is_empty(), "{input}: {grid_warnings:?}");
+                    let delta_str = hint
+                        .rsplit('(')
+                        .next()
+                        .unwrap()
+                        .trim_end_matches("q)")
+                        .trim_end_matches(')');
+                    let reported_delta: f64 = delta_str.parse().unwrap();
+                    let actual_delta = grid_pos.exact().unwrap().musical.to_f64()
+                        - pos.exact().unwrap().musical.to_f64();
+                    assert!(
+                        (reported_delta - actual_delta).abs() <= 1e-5,
+                        "{input}: reported {reported_delta} vs actual {actual_delta} in {hint:?}"
+                    );
+                    assert_eq!(
+                        reported_delta.is_sign_positive(),
+                        actual_delta >= 0.0,
+                        "{input}: sign mismatch in {hint:?}"
+                    );
+                }
+                None => {
+                    assert!(
+                        !hint.contains("such as `") && !hint.contains("`0q`"),
+                        "{input}: tiny positive value must withhold 0q: {hint:?}"
+                    );
+                }
+            }
+        }
     }
 }
 
