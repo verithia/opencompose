@@ -47,10 +47,10 @@ pub(crate) struct OfflineRenderSnapshot {
     pub(crate) cancel: Option<oc_engine::render_cancel::CancelToken>,
     /// Where the engine reports completed source tracks.
     pub(crate) progress: Option<oc_engine::render_cancel::ProgressCallback>,
-    export: Arc<AudioExport>,
+    pub(super) export: Arc<AudioExport>,
     // MUST remain last: Rust drops fields in declaration order. Native owners
     // and progress closures retire before shutdown observes this job as finished.
-    native_job: Arc<crate::native_jobs::NativeJobGuard>,
+    pub(super) native_job: Arc<crate::native_jobs::NativeJobGuard>,
 }
 
 /// Per-call export choices layered over the project's `export:` block.
@@ -430,7 +430,7 @@ pub(crate) fn capture_offline_snapshot(
         .map_err(String::from)
 }
 
-fn capture_export_snapshot(
+pub(super) fn capture_export_snapshot(
     state: &AppState,
     pre_roll: Option<f64>,
     overrides: &ExportOverrides,
@@ -494,9 +494,9 @@ fn capture_export_snapshot(
     })
 }
 
-/// Output WAV staged beside the target; only a publish renames it into place.
-struct PendingOutput {
-    path: PathBuf,
+/// Output file staged beside the target; only a publish renames it into place.
+pub(super) struct PendingOutput {
+    pub(super) path: PathBuf,
     published: bool,
 }
 
@@ -519,7 +519,7 @@ impl PendingOutput {
     ///
     /// The empty file created here is the one the encoder later truncates; a
     /// cancelled or failed render drops it with `PendingOutput`.
-    fn stage(output: &Path, generation: u64) -> Result<Self, String> {
+    pub(super) fn stage(output: &Path, generation: u64) -> Result<Self, String> {
         let pending = Self::new(output, generation)?;
         let parent = pending
             .path
@@ -555,7 +555,7 @@ impl PendingOutput {
         }
     }
 
-    fn publish(&mut self, output: &Path) -> Result<(), String> {
+    pub(super) fn publish(&mut self, output: &Path) -> Result<(), String> {
         move_into_place(&self.path, output)?;
         self.published = true;
         Ok(())
@@ -580,7 +580,7 @@ impl Drop for PendingOutput {
 }
 
 /// Fail unless no edit or newer render won since the snapshot was taken.
-fn check_publish_guard(
+pub(super) fn check_publish_guard(
     inner: &crate::state::AppStateInner,
     content_epoch: u64,
     generation: u64,
@@ -667,7 +667,7 @@ impl StagedRender {
 }
 
 /// Report a phase and its completed fraction to the window, when one listens.
-fn progress_reporter(
+pub(super) fn progress_reporter(
     app: Option<tauri::AppHandle>,
     export_id: String,
     generation: u64,
@@ -744,14 +744,14 @@ impl From<oc_engine::render_cancel::RenderError> for ExportError {
 }
 
 impl ExportError {
-    fn cancelled(checkpoint: &str) -> Self {
+    pub(super) fn cancelled(checkpoint: &str) -> Self {
         Self::Cancelled(format!(
             "Export cancelled at the {checkpoint} checkpoint; nothing was published"
         ))
     }
 }
 
-fn export_admission_error(error: ExportAdmission, phase: &str) -> ExportError {
+pub(super) fn export_admission_error(error: ExportAdmission, phase: &str) -> ExportError {
     match error {
         ExportAdmission::Cancelled => ExportError::cancelled(phase),
         ExportAdmission::Superseded => {
@@ -773,7 +773,7 @@ fn export_encoding_error(
     }
 }
 
-fn check_export_cancel(
+pub(super) fn check_export_cancel(
     cancel: Option<&oc_engine::render_cancel::CancelToken>,
     phase: &str,
 ) -> Result<(), ExportError> {

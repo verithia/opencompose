@@ -101,7 +101,9 @@ ordinary edit and creates no automation lane. A parameter with no automation
 gets one on its first recorded point.
 
 The toolbar also has the file actions (new, open, save, save as, move
-project), MIDI import and export, offline render to WAV, stems export, the
+project), MIDI import and export, offline render to WAV, stems export,
+**Record project playthrough** (renders a start-to-end timeline preview video
+with a moving playhead and rendered stereo audio saved as `.mp4`), the
 **AI** button and the **Preferences** button. **Preferences** opens a window
 with the pages **Display** (theme family and variant), **Audio** (output device
 and live MIDI input), **Keymap** (the shortcut list), **Performance**,

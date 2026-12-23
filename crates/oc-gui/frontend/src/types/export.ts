@@ -150,3 +150,36 @@ export interface ExportProgress {
   fraction: number;
   elapsed_ms: number;
 }
+
+/** Whether this system can encode MP4 project playthrough videos. */
+export interface PlaythroughCapabilities {
+  available: boolean;
+  encoder?: string | null;
+  reason?: string | null;
+}
+
+export interface PlaythroughRequest {
+  output_path: string;
+  export_id?: string;
+  width?: number;
+  height?: number;
+  fps?: number;
+}
+
+export interface PlaythroughResult {
+  path: string;
+  bytes: number;
+  duration_seconds: number;
+  width: number;
+  height: number;
+  fps: number;
+  frames: number;
+  sample_rate: number;
+}
+
+export const PLAYTHROUGH_RESOLUTIONS = [
+  { id: "720p", label: "1280 × 720 (720p)", width: 1280, height: 720 },
+  { id: "1080p", label: "1920 × 1080 (1080p)", width: 1920, height: 1080 },
+] as const;
+
+export const PLAYTHROUGH_FPS_OPTIONS = [30, 60] as const;

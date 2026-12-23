@@ -48,6 +48,7 @@ one example here so the next contributor can apply the same distinction.
 | Output / bus / master | 输出 / 总线 / 主输出 | An instrument or sample output sends audio. A bus receives and processes it. Name the owner when adding a processor or changing a send. |
 | Project / workspace | 工程 / 工作区 | A project is one document. A workspace groups projects and conversations. Use 文件 → 切换工作区… in setup instructions. |
 | Preview / playback | 试听 / 播放 | Identify the source or placement you will hear. Distinguish pausing a preview from stopping project playback. |
+| Project Playthrough | 工程走带 | Recording a start-to-end timeline preview video with a moving playhead and rendered audio saved as MP4. Use 录制工程走带 for the command and button. |
 | Audio excerpt / clipping | 试听片段 / 削波 | A returned excerpt can span multiple tracks. In an export warning, clipping means the signal has reached its level limit. |
 | Recall / undo / cancel | 撤回 / 撤销 / 取消 | Distinguish removing messages, undoing project edits and stopping a request. |
 

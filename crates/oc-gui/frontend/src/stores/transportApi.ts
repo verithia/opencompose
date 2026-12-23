@@ -18,6 +18,9 @@ import type {
 } from "../types/project";
 import type {
   ExportCapabilities,
+  PlaythroughCapabilities,
+  PlaythroughRequest,
+  PlaythroughResult,
   RenderAudioRequest,
   RenderAudioResult,
 } from "../types/export";
@@ -130,6 +133,19 @@ export const exportTargetExists = (path: string) =>
   invoke<boolean>("export_target_exists", { path });
 /** Containers this build can encode; the dialog disables the rest. */
 export const exportCapabilities = () => invoke<ExportCapabilities>("export_capabilities");
+/** Whether FFmpeg is available on this system to record a project playthrough MP4. */
+export const playthroughCapabilities = () =>
+  invoke<PlaythroughCapabilities>("playthrough_capabilities");
+export async function exportPlaythrough(request: PlaythroughRequest): Promise<PlaythroughResult> {
+  try {
+    return await invoke<PlaythroughResult>("export_playthrough", { request });
+  } catch (cause) {
+    const error = cause as { code?: unknown; message?: unknown } | null;
+    const code = error?.code === "cancelled" ? "cancelled" : "failed";
+    const message = typeof error?.message === "string" ? error.message : String(cause);
+    throw new RenderAudioError(code, message);
+  }
+}
 export const revealExport = (path: string) => invoke<void>("reveal_export", { path });
 export const setExportSettings = (settings: ExportSettings) =>
   scoreEdit("set_export_settings", { settings });

@@ -468,7 +468,7 @@ describe("Toolbar", () => {
     }
     // The compact icon actions carry no text label; their names come from
     // aria-label and tooltips. Preferences and Browse name themselves.
-    for (const selector of [".render-btn", ".midi-toolbar-import", ".midi-toolbar-export", ".dsl-btn"]) {
+    for (const selector of [".render-btn", ".playthrough-btn", ".midi-toolbar-import", ".midi-toolbar-export", ".dsl-btn"]) {
       expect(container.querySelector(`${selector} .toolbar-btn-label`)).toBeFalsy();
     }
     expect(container.querySelector(".preferences-btn .toolbar-btn-label")).toBeTruthy();
@@ -488,6 +488,7 @@ describe("Toolbar", () => {
       "Import Aligned Stems…",
       "Export MIDI…",
       "Export audio…Cmd/Ctrl+E",
+      "Record project playthrough…",
     ]);
   });
 
@@ -495,6 +496,7 @@ describe("Toolbar", () => {
     const { baseElement: container } = render(() => <Toolbar />);
     const names = [
       ".render-btn",
+      ".playthrough-btn",
       ".midi-toolbar-import",
       ".midi-toolbar-export",
       ".dsl-btn",

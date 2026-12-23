@@ -1046,6 +1046,8 @@ fn clip_command(name: &str) -> bool {
                 | "cancel_export"
                 | "export_target_exists"
                 | "export_capabilities"
+                | "playthrough_capabilities"
+                | "export_playthrough"
                 | "reveal_export"
                 | "get_ab_audition_state"
                 | "project_build_progress"
