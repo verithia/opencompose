@@ -1,7 +1,12 @@
 //! The score receiver releases by channel and MIDI key. A wheel also belongs
 //! to a channel, even when a note in the authored document owns the interval.
 use super::*;
-use crate::{automation::is_pitch_bend_lane, controller::BendInterval, midi};
+use crate::{
+    automation::{TimeCurve, TimePoint, is_pitch_bend_lane, stationary_phases},
+    controller::BendInterval,
+    midi,
+    timing::ProjectClock,
+};
 
 #[derive(Default)]
 struct Channel {
@@ -65,58 +70,37 @@ fn release(e: &Span, note: &score::NoteEvent) -> Result<Rational> {
     Ok(e.start.checked_add(gate)?.min(e.window_end))
 }
 
-struct WheelPoint {
-    at: Rational,
-    semitones: f64,
-    curve: Curve,
-    tension: f64,
-    curvature: f64,
-}
-
 struct WheelLane {
     continuous: bool,
     start: Option<Rational>,
     end: Option<Rational>,
-    points: Vec<WheelPoint>,
+    /// Musical positions paired with elapsed-time curve anchors.
+    quarters: Vec<Rational>,
+    curve: TimeCurve,
 }
 
 impl WheelLane {
-    fn value_at(&self, at: Rational, open_right: bool) -> f64 {
-        let Some(first) = self.points.first() else {
+    fn value_at(&self, clock: &ProjectClock, at: Rational, open_right: bool) -> f64 {
+        let Some(first) = self.curve.points().first() else {
             return 0.0;
         };
-        let index = if open_right {
-            self.points.partition_point(|p| p.at < at)
-        } else {
-            self.points.partition_point(|p| p.at <= at)
+        if !self.continuous || self.start.is_none() {
+            let index = if open_right {
+                self.quarters.partition_point(|&q| q < at)
+            } else {
+                self.quarters.partition_point(|&q| q <= at)
+            };
+            if index == 0 {
+                return first.value;
+            }
+            return self.curve.points()[index - 1].value;
+        }
+        let Ok(seconds) = clock.seconds_at_quarter(at.to_f64()) else {
+            return first.value;
         };
-        if index == 0 {
-            return first.semitones;
-        }
-        let from = &self.points[index - 1];
-        let Some(to) = self.points.get(index) else {
-            return from.semitones;
-        };
-        if from.curve == Curve::Stairs
-            || !self.continuous
-            || self.start.is_none()
-            || to.at <= from.at
-        {
-            return from.semitones;
-        }
-        let span = to.at.to_f64() - from.at.to_f64();
-        if span <= 0.0 {
-            return from.semitones;
-        }
-        let position = ((at.to_f64() - from.at.to_f64()) / span).clamp(0.0, 1.0);
-        from.semitones
-            + (to.semitones - from.semitones)
-                * crate::automation::segment_shape(
-                    from.curve,
-                    from.tension,
-                    from.curvature,
-                    position,
-                )
+        self.curve
+            .value_at_seconds(seconds, open_right)
+            .unwrap_or(0.0)
     }
 
     fn overlaps(&self, start: Rational, end: Rational) -> Option<(Rational, Rational)> {
@@ -125,17 +109,40 @@ impl WheelLane {
         (lo < hi).then_some((lo, hi))
     }
 
-    fn samples_in(&self, lo: Rational, hi: Rational) -> impl Iterator<Item = f64> + '_ {
-        let head = self.value_at(lo, false);
-        let tail = self.value_at(hi, true);
-        let interior = self
-            .points
-            .iter()
-            .filter(move |p| p.at > lo && p.at < hi)
-            .map(|p| p.semitones);
-        std::iter::once(head)
-            .chain(interior)
-            .chain(std::iter::once(tail))
+    fn samples_in(&self, clock: &ProjectClock, lo: Rational, hi: Rational) -> Vec<f64> {
+        let mut values = Vec::new();
+        values.push(self.value_at(clock, lo, false));
+        let points = self.curve.points();
+        for (&q, p) in self.quarters.iter().zip(points.iter()) {
+            if q > lo && q < hi {
+                values.push(p.value);
+            }
+        }
+        if self.continuous
+            && self.start.is_some()
+            && let (Ok(lo_sec), Ok(hi_sec)) = (
+                clock.seconds_at_quarter(lo.to_f64()),
+                clock.seconds_at_quarter(hi.to_f64()),
+            )
+        {
+            for pair in points.windows(2) {
+                let (from, to) = (&pair[0], &pair[1]);
+                if to.seconds <= from.seconds || to.seconds <= lo_sec || from.seconds >= hi_sec {
+                    continue;
+                }
+                for phase in stationary_phases(from.curve, from.tension)
+                    .into_iter()
+                    .flatten()
+                {
+                    let sec = from.seconds + phase * (to.seconds - from.seconds);
+                    if sec > lo_sec && sec < hi_sec {
+                        values.push(TimeCurve::eval_segment(from, to, sec));
+                    }
+                }
+            }
+        }
+        values.push(self.value_at(clock, hi, true));
+        values
     }
 }
 
@@ -145,6 +152,7 @@ pub(super) fn check(
     instance: &Instance,
     mpe: Option<score::MpeConfig>,
     fragment: Option<&cache::Fragment>,
+    clock: &ProjectClock,
 ) -> Result<()> {
     let fail = |form| gap(instance.label(), form);
     let pitch_lanes: Vec<_> = track
@@ -203,30 +211,38 @@ pub(super) fn check(
             ),
             None => (None, None),
         };
-        let mut points = Vec::with_capacity(lane.points.len());
+        let mut anchored = Vec::with_capacity(lane.points.len());
         for point in &lane.points {
             let at = point
                 .position
                 .exact()
                 .ok_or(LowerError::InvalidProject)?
                 .musical;
+            let seconds = clock
+                .seconds_at_quarter(at.to_f64())
+                .map_err(|_| LowerError::InvalidProject)?;
             let interval = BendInterval::from_point(&point.value)
                 .map_err(|_| fail(PlaybackGap::ParameterValue))?;
             validate(interval)?;
-            points.push(WheelPoint {
+            anchored.push((
                 at,
-                semitones: interval.semitones(),
-                curve: point.curve,
-                tension: point.tension.unwrap_or(1.0),
-                curvature: point.curvature.unwrap_or(0.0),
-            });
+                TimePoint {
+                    seconds,
+                    value: interval.semitones(),
+                    curve: point.curve,
+                    tension: point.tension.unwrap_or(1.0),
+                    curvature: point.curvature.unwrap_or(0.0),
+                },
+            ));
         }
-        points.sort_by_key(|p| p.at);
+        anchored.sort_by_key(|(at, _)| *at);
+        let (quarters, points): (Vec<_>, Vec<_>) = anchored.into_iter().unzip();
         wheel_lanes.push(WheelLane {
             continuous: lane.continuous_pitch,
             start,
             end,
-            points,
+            quarters,
+            curve: TimeCurve::new(points),
         });
     }
     let zones = mpe.filter(|z| {
@@ -312,7 +328,7 @@ pub(super) fn check(
             validate(offset)?;
             for lane in &wheel_lanes {
                 if let Some((lo, hi)) = lane.overlaps(start, end) {
-                    for value in lane.samples_in(lo, hi) {
+                    for value in lane.samples_in(clock, lo, hi) {
                         validate(BendInterval::from_semitones(value + offset.semitones()))?;
                     }
                 }
@@ -324,12 +340,12 @@ pub(super) fn check(
                 && wheel_lanes.iter().any(|lane| {
                     lane.start == Some(start)
                         || lane
-                            .points
+                            .quarters
                             .iter()
-                            .any(|p| lane.start.is_none() && p.at == start)
-                        || lane
-                            .overlaps(start, end)
-                            .is_some_and(|(lo, hi)| lane.samples_in(lo, hi).any(|v| v != 0.0))
+                            .any(|&at| lane.start.is_none() && at == start)
+                        || lane.overlaps(start, end).is_some_and(|(lo, hi)| {
+                            lane.samples_in(clock, lo, hi).into_iter().any(|v| v != 0.0)
+                        })
                 })
             {
                 return Err(fail(PlaybackGap::WheelOwnership));

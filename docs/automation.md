@@ -278,8 +278,12 @@ points against the project clock and returns the value at a quarter-note
 position, covering the supported curves, per-point tension, the LFO phase and its
 cycle controls. It returns no value wherever the lane writes nothing: on a muted
 lane, before the first point of a whole-timeline lane and outside a clip's span.
-The renderer samples the same curve code. Only the one-pole smoother and the
-LFO's sample clock hold state, and they stay in the renderer. A lane's
+The renderer samples the same curve code. Continuous envelope segments
+(including continuous pitch-bend lanes) interpolate along elapsed time resolved
+through `ProjectClock` rather than raw beats or MIDI ticks, so playback,
+`value_at` readback, lowering ownership validation, and Standard MIDI File
+export follow the same curve across tempo changes. Only the one-pole smoother
+and the LFO's sample clock hold state, and they stay in the renderer. A lane's
 smoothing therefore applies to what the renderer outputs; the value that
 `value_at` returns is the unsmoothed target.
 

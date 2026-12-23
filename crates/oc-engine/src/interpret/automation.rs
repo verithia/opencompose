@@ -108,6 +108,7 @@ pub(super) struct AutomationContext<'a> {
 pub(super) fn interpret_automation(
     track: &Track,
     context: AutomationContext<'_>,
+    pitch_budget: &mut pitch_lanes::PitchBudget,
     events: &mut Vec<MidiEvent>,
 ) -> Result<(), String> {
     let AutomationContext {
@@ -164,6 +165,7 @@ pub(super) fn interpret_automation(
                     clock,
                     settings,
                 },
+                pitch_budget,
                 events,
             )?;
             continue;

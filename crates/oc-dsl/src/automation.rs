@@ -1040,6 +1040,134 @@ impl LaneCurve {
     }
 }
 
+/// One anchor on an elapsed-time automation envelope.
+#[derive(Debug, Clone, Copy)]
+pub struct TimePoint {
+    pub seconds: f64,
+    pub value: f64,
+    pub curve: Curve,
+    pub tension: f64,
+    pub curvature: f64,
+}
+
+/// Stateless elapsed-time interpolation of an envelope lane's authored anchors.
+///
+/// Playback, `value_at` readback, lowering ownership checks, and Standard MIDI
+/// File export all interpolate continuous lanes along elapsed time from
+/// `ProjectClock` so curves crossing tempo changes share one trajectory.
+#[derive(Debug, Clone)]
+pub struct TimeCurve {
+    points: Vec<TimePoint>,
+}
+
+impl TimeCurve {
+    /// Prepare a time-domain curve from anchors, sorting stably by elapsed time
+    /// so later coincident anchors override earlier ones at the exact timestamp.
+    pub fn new(mut points: Vec<TimePoint>) -> Self {
+        points.sort_by(|a, b| a.seconds.total_cmp(&b.seconds));
+        Self { points }
+    }
+
+    /// Anchors in non-decreasing elapsed-time order.
+    pub fn points(&self) -> &[TimePoint] {
+        &self.points
+    }
+
+    /// Evaluate the curve at `seconds`.
+    ///
+    /// When `open_right` is true, returns the left-hand limit just before any
+    /// discontinuity at `seconds` (matching half-open interval bounds).
+    pub fn value_at_seconds(&self, seconds: f64, open_right: bool) -> Option<f64> {
+        let first = self.points.first()?;
+        let index = if open_right {
+            self.points.partition_point(|p| p.seconds < seconds)
+        } else {
+            self.points.partition_point(|p| p.seconds <= seconds)
+        };
+        if index == 0 {
+            return Some(first.value);
+        }
+        let from = &self.points[index - 1];
+        let Some(to) = self.points.get(index) else {
+            return Some(from.value);
+        };
+        Some(Self::eval_segment(from, to, seconds))
+    }
+
+    /// Evaluate one segment `(from, to)` directly at elapsed `seconds`.
+    #[inline]
+    pub fn eval_segment(from: &TimePoint, to: &TimePoint, seconds: f64) -> f64 {
+        if from.curve == Curve::Stairs || to.seconds <= from.seconds {
+            return from.value;
+        }
+        let span = to.seconds - from.seconds;
+        let progress = ((seconds - from.seconds) / span).clamp(0.0, 1.0);
+        from.value
+            + (to.value - from.value)
+                * segment_shape(from.curve, from.tension, from.curvature, progress)
+    }
+}
+
+/// Interior normalized phases in `(0, 1)` where a segment shape can reverse
+/// direction. Monotone curves (`Linear`, `Exponential`, `HalfSine`, `Stairs`,
+/// and standard `Smooth` with `tension` in `0..=1`) return `[None, None]`.
+pub fn stationary_phases(curve: Curve, tension: f64) -> [Option<f64>; 2] {
+    let mut out = [None, None];
+    let mut count = 0usize;
+    let mut push = |phase: f64| {
+        if phase.is_finite() && phase > 1e-9 && phase < 1.0 - 1e-9 && count < 2 {
+            out[count] = Some(phase);
+            count += 1;
+        }
+    };
+    match curve {
+        Curve::Linear | Curve::Exponential | Curve::Stairs | Curve::HalfSine => {}
+        Curve::Smooth => {
+            if tension.is_finite() && tension.abs() > 1e-12 {
+                // Derivative of u + (3u^2 - 2u^3 - u)*t is -6tu^2 + 6tu + (1 - t).
+                let disc = 12.0 * tension * (tension + 2.0);
+                if disc > 0.0 {
+                    let root = disc.sqrt();
+                    let denom = 12.0 * tension;
+                    push((6.0 * tension - root) / denom);
+                    push((6.0 * tension + root) / denom);
+                }
+            }
+        }
+        Curve::Bezier(controls) => {
+            let [x1, y1, x2, y2] = controls.coordinates();
+            // y'(u)/3 = (1 - 3*y2 + 3*y1)*u^2 + 2*(y2 - 2*y1)*u + y1
+            let a = 1.0 - 3.0 * y2 + 3.0 * y1;
+            let b = 2.0 * (y2 - 2.0 * y1);
+            let c = y1;
+            if a.abs() <= 1e-12 {
+                if b.abs() > 1e-12 {
+                    let u = -c / b;
+                    if u > 0.0 && u < 1.0 {
+                        push(unit_cubic(u, x1, x2));
+                    }
+                }
+            } else {
+                let disc = b * b - 4.0 * a * c;
+                if disc > 0.0 {
+                    let root = disc.sqrt();
+                    for u in [(-b - root) / (2.0 * a), (-b + root) / (2.0 * a)] {
+                        if u > 0.0 && u < 1.0 {
+                            push(unit_cubic(u, x1, x2));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let (Some(a), Some(b)) = (out[0], out[1])
+        && a > b
+    {
+        out.swap(0, 1);
+    }
+    out
+}
+
 /// Stateless value of `lane` at `quarter`, before the renderer's smoothing.
 ///
 /// `value_of` converts one authored point into the parameter's own unit, so a

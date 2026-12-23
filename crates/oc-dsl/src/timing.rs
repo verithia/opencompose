@@ -196,6 +196,12 @@ impl ProjectClock {
     pub(crate) fn exact_meters(&self) -> &ExactMeterMap {
         &self.exact_meters
     }
+
+    /// Quarter-note positions of tempo changes after the initial tempo, in
+    /// strictly ascending order.
+    pub fn tempo_change_quarters(&self) -> impl Iterator<Item = f64> + '_ {
+        self.tempos.iter().skip(1).map(|segment| segment.quarter)
+    }
 }
 
 /// Append validated points in score order, making the clock up to each

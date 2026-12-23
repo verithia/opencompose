@@ -425,7 +425,7 @@ impl CheckedProject<'_> {
                 .as_ref()
                 .and_then(|f| f.next.get(&instance.id))
                 .map(AsRef::as_ref);
-            ownership::check(track, &output.presets[i], instance, mpe, fragment)?;
+            ownership::check(track, &output.presets[i], instance, mpe, fragment, &clock.0)?;
         }
         match fill {
             Some(fill) => fill.validate(&output)?,
