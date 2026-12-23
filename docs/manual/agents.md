@@ -1,80 +1,45 @@
-# Drawing from an agent
+# AI assistant and agent API
 
-While the GUI runs, it serves a loopback HTTP API. An external agent uses it to
-read and edit the open project without screen automation. The built-in AI panel
-uses the same tool catalog.
+While the desktop app (or headless host) runs, it serves a loopback HTTP and
+MCP API. External scripts and agents use it to inspect and edit the open
+project without screen automation, while the built-in AI panel uses the same
+tool catalog.
 
 ## Connecting
 
-The GUI starts the server at launch:
+The app starts the loopback server on launch (`http://127.0.0.1:38642` by
+default, or the first free port among the next 20; override with
+`OPENCOMPOSE_AGENT_PORT`). Connection details (`port`, `token`, `pid`,
+`version`) are written to `~/.opencompose/agent.json`; send the token as
+`X-OpenCompose-Token: <token>` or `Authorization: Bearer <token>`.
 
-- Address: `http://127.0.0.1:38642`, or the first free port among the next 20.
-  `OPENCOMPOSE_AGENT_PORT` changes the base port.
-- Credentials: `~/.opencompose/agent.json` holds
-  `{ "port", "token", "pid", "version" }`. Send the token as
-  `X-OpenCompose-Token: <token>` or `Authorization: Bearer <token>`.
+- **Terminal & external agent workflows:** use `ocp session` to start a
+  windowless host or attach to a live desktop session (see
+  [Run session tools from a terminal](../terminal-sessions.md)).
+- **Direct HTTP & MCP integration:** see [Agent surface](../agent-surface.md)
+  for the complete HTTP routes (`/health`, `/tools`, `/call`, `/mcp`,
+  `/ai/turn`, `/ai/steer`, `/ai/cancel`), 409 lock semantics, and MCP protocol
+  details.
 
-| Route | Purpose |
-|---|---|
-| `GET /health` | Liveness and version; no token required. |
-| `GET /tools` | The tool catalog as JSON. |
-| `POST /call` | Call one tool: `{"tool": "...", "args": { ... }}`. |
-| `POST /mcp` | JSON-RPC 2.0 MCP: `initialize`, `tools/list`, `tools/call`. |
-| `GET /ai/tools` | The panel's tools, narrowed by `?toolsets=a,b`. |
-| `GET /ai/toolsets` | The bundled and user tool sets. |
-| `POST /ai/complete` | One provider turn on the panel's behalf, for a headless driver. |
-| `POST /ai/turn` | One whole agent turn on the backend loop, with nobody to ask. |
-| `POST /ai/steer` | Deliver a person's message into a running turn. |
-| `POST /ai/cancel` | Stop a running turn: `{request_id, session_id}`. |
+To browse production guides and listening exercises, call `read_skill` with
+`id: "production-curriculum"` (optionally filtered by `topic`).
 
-If another process holds the project you ask to open, the call answers 409 with
-`kind` `project_in_use`, and your own document is not replaced. If another
-process has a saved conversation open, the call answers 409 with `kind`
-`session_in_use`. That rule covers `/ai/complete`, a `/call` envelope that names
-a session, and `POST /ai/turn`.
+## Editing a project
 
-To run a full turn, send `POST /ai/turn` with `provider`, `messages` (system
-messages and at most one message from the person), `session_id` and the
-absolute `project_path`. `toolsets`, `label` and `request_id` are optional. If
-you name the turn with a `request_id`, you can steer and stop it while it runs.
-Nobody is there to answer, so a `Confirm` call is refused and the turn carries
-on, and a validated `edit_subtree` applies inside the turn. The response is the
-turn outcome with `ok`.
+You can edit visually in the timeline, clip editor, preset editor, and mixer,
+or edit `.ocp` text directly in the **DSL** sidebar. If an external or agent
+edit updates the project while you have an unapplied draft, the editor keeps
+your draft available to copy before reloading. A playback warning means the
+source can be saved even though the current mix cannot yet be rendered.
 
-`/call` answers `{"ok": true, "result": ...}` or
-`{"ok": false, "error": "..."}`. When one of the bundled skills explains a
-refusal, the answer also carries `"skill": "<id>"`, and `read_skill` with that
-id returns the note. The `error` text is the same either way. The MCP route
-answers standard JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`) at
-protocol `2024-11-05`, and a failed call carries the same hint as a second
-`text` block.
-
-The catalog endpoint reports the current tools. Reads, edits, transport, render
-and analysis share their implementation with the AI panel, which offers a
-subset under its tool policy.
-
-To browse production fields, call `read_skill` with
-`id: "production-curriculum"`. Add `topic: "Singeli"`, or another genre, scene,
-field or technique, to read that topic's session exercise and listening check.
-A partial topic returns the matching labels.
-
-## Editing a clip project
-
-All `.ocp` projects use Authored Clip Mode. You can edit visually in the
-timeline, clip editor, preset editor, and mixer, or edit `.ocp` text directly
-in the DSL sidebar. A concurrent edit leaves your draft available to copy
-before you reload. A playback warning means the source can be saved but the
-current mix cannot be rendered.
-
-`project_new` and `project_open` open and create authored clip projects by
-default. Ask the assistant to inspect `project_get`, extract the target clip or
-owner with `project_extract`, insert new top-level definitions with
-`project_insert`, validate the proposed change, and compare the same listening
-window before and after. Use `clip_operation` with `action: "mute"`,
-`"unmute"`, `"move"`, `"trim"`, `"split"`, `"duplicate"`, or `"make_unique"`
-(plus `placement_id`, `expected_revision`, and `expected_content_epoch`) for
-single-placement operations. Track mute still applies. A steering message
-starts a new undo group for the next edits in the same turn.
+`project_new` and `project_open` create and open `.ocp` projects. Ask the
+assistant to inspect `project_get`, extract the target clip or owner with
+`project_extract`, insert new top-level definitions with `project_insert`,
+validate the change, and compare the same listening window before and after.
+Use `clip_operation` with `action: "mute"`, `"unmute"`, `"move"`, `"trim"`,
+`"split"`, `"duplicate"`, or `"make_unique"` for single-placement operations.
+Sending a follow-up steering message starts a new undo group for subsequent
+edits in the same turn.
 
 ### Sample clips
 
@@ -115,12 +80,11 @@ To pick files from another folder yourself, use
   tails that started before the window. Give either `start`/`end` in seconds or
   `start_bar`/`end_bar` (counted from one), never both. The window is at most
   600 s. Bars resolve through the written tempo and meter maps.
-- With `tracks`, use zero-based track positions in project order. In a clip
-  project these are visible rows, with every placement and instrument on each
-  selected row. Other rows are isolated from the mix, while their sidechain
-  detector feeds still work where needed. Use the order of
-  `authored.project.tracks` from `project_get`; `tracks_list` is unavailable
-  for clip projects. `audition_range` uses the same selection.
+- With `tracks`, use zero-based track indices in project order (matching
+  `authored.project.tracks` from `project_get`). Selected tracks are rendered
+  with all their placements and instruments while other tracks are isolated
+  (retaining required sidechain feeds). `audition_range` uses the same
+  selection.
 - `stems: true` combines the source taps for each visible track. If a sample
   shared by several rows cannot be attributed to a single row, the stem
   request is refused. Omit `tracks` to capture stems from the full mix.
@@ -129,13 +93,11 @@ To pick files from another folder yourself, use
 undefined), true peak, ten octave bands, spectral peaks, stereo correlation and
 mid/side ratio, silent regions and sounding sections.
 
-`audio_compare` returns level and per-octave deltas, third-octave, MFCC and LSD
-shape terms, the largest sample difference over the aligned overlap, correlation
-and an alignment lag, a banded-DTW summary, a YIN-style pitch diagnostic, and
-separate onset-strength and events-per-second terms. By default it refuses two
-files whose sample rates or lengths differ; pass `allow_mismatch: true` to
-compare them anyway. The absolute score's `value` uses the v1.3.0 formula, and
-`previous_value` reproduces the v1.2.0 number.
+`audio_compare` returns level and per-octave deltas, third-octave, MFCC, and
+LSD shape terms, maximum sample difference, correlation and alignment lag,
+banded-DTW summary, pitch diagnostics, and onset/event-rate metrics. By default
+it refuses two files whose sample rates or lengths differ; pass
+`allow_mismatch: true` to compare them anyway.
 
 For long files, compare passages. Set `duration` in seconds (up to 30) and
 use `reference_start` and `candidate_start` to line up the same phrase.
@@ -144,96 +106,51 @@ memory or analysis limits, shorten the passage. For matched listening without
 scores, set `listen: true` and `listening_only: true` with a duration of
 0.4 to 8 seconds.
 
-## The transaction model
+## Atomic batches and undo
 
-A batch of edits reaches the project as one change, or not at all.
+A batch of agent edits lands in the project as a single undoable change, or not
+at all:
 
-- `transaction_begin` snapshots the project, DSL text, dirty flag, file path and
-  undo mark, and returns the base revision.
-- Inside an open batch, edits do not publish their own revisions. The first
-  mutation marks the transaction and the revision stays at the base, and
-  `expected_revision` accepts that base for every call in the batch.
-- `transaction_commit` publishes a changed batch as one revision and one undo
-  entry that records the typed changes between its base and final state. One
-  undo restores the project as it was before the batch, and one redo applies
-  the whole batch again. A clip batch that returns to its starting source can
-  advance `content_epoch` with the same revision and no new undo entry.
-- `transaction_rollback` restores the starting document and history. Rolling
-  back changes can advance the revision so that stale guards fail.
-- A failed mutation changes nothing and leaves the batch open. `dispatch`
-  returns the error as the result of the call, and the earlier edits stay in the
-  batch. A batch that a client owns directly is discarded only by an explicit
-  `transaction_rollback`. A failed commit leaves the batch open for its owner.
-- A panel turn or a headless agent turn owns its batch. The loop commits it
-  however the turn ends (answer, cancel, failure, timeout or round cap), so the
-  edits that landed before a stop are kept. A batch left open by a turn that no
-  longer exists (`panel:` or `turn:`) is committed and never rolled back: the
-  next turn commits it, and so does `ai_batch_recover`.
-- Recall is `ai_recall {session_id, index, undo_edits, confirmed, token?}`. It is
-  offered only on a message the person sent. It cuts the conversation before
-  that message and returns the message's text and attachments.
-  - With `undo_edits`, it also moves the project history cursor back to the
-    position the message recorded. This is one history jump, and a redo reverses
-    it.
-  - If edits by anyone other than this conversation's agent would be undone, the
-    first call names a token, and a second call that echoes the token confirms.
-  - If the cut fails, the cursor, the document and its history are restored
-    exactly.
-  - Recall is refused while a turn runs or a batch is open. `undo_edits` is
-    refused for a message sent against another project file, or one with no
-    recorded position.
-- Normal desktop history controls, saving and redo are available after the
-  batch closes. The batch owner can use `undo` to rewind a working edit.
-  The desktop shows a panel's working edits as they land. Updates from an
-  attached terminal or headless agent appear when the transaction closes.
-  Close the batch before you open or create another project. `project_new`
-  takes an absolute `.ocp` path and an optional `starter` template, writes the
-  file, and refuses a path that already exists.
-- `transaction_begin` counts as a mutation for `expected_revision`.
-
-On mutation tools, pass the revision you last saw as `expected_revision`. If it
-does not match, the call fails and newer work is not overwritten. The full
-contract is in [Agent feedback loop](../agent-loop.md).
+- `transaction_begin` snapshots the current document and returns the base
+  revision. `transaction_commit` publishes the accumulated changes as one
+  revision and one undo entry; `transaction_rollback` discards them and
+  restores the starting document.
+- A failed mutation leaves earlier edits in the batch untouched and returns an
+  error to the caller.
+- Each AI panel turn or headless turn commits its edits when the turn finishes
+  (including on cancel, timeout, or round cap), so completed work is preserved.
+- In the AI panel, recalling one of your messages cuts the conversation before
+  that message and optionally rewinds the project history back to that point
+  (asking for confirmation if non-agent edits would also be undone).
+- Mutation tools accept `expected_revision` so stale edits fail safely without
+  overwriting newer work. For full transaction and recovery details, see
+  [Agent feedback loop](../agent-loop.md).
 
 ## The built-in AI panel
 
-The **AI** sidebar tab is a chat client with the same tools, minus the ones that
-reach outside the panel.
+The **AI** sidebar tab is a chat client with the same tools, minus host-level
+operations that reach outside the project.
 
 - It offers every catalog tool the panel policy enables, plus three panel-local
-  tools: `edit_subtree`, `plan_update` and `ask_user`. The enabled set follows
-  the catalog.
-- The panel does not offer: plugin scan and load, native plugin windows, writing
-  plugin state to a file, SoundFont install and removal, content-library writes,
-  `render_offline` and `render_stems`, host audio device configuration,
-  device-level mute, tools that list filesystem paths, and host capability
-  queries. `render_offline` and `render_stems` render the whole song with no
-  bound, which is too slow for the panel; use `render_range`, with `stems` when
-  you want the parts. The panel can install a plugin with `plugin_pull`, but
-  only a native plugin archive (VST3, VST2, CLAP or LV2) or a managed separator
-  runtime that the signed index pins by checksum and size.
-- `edit_subtree` replaces one complete subtree. It validates the replacement
-  first, and then the conversation's permission mode decides what happens.
-  Under **Ask** (`require_approval`) the change appears as a diff row and the card
-  asks you. Under **Review** (`autoreview`) the diff row is recorded and the change
-  applies. Under **Auto** (`write`) the change applies. An applied replacement is
-  one undo entry inside the turn's batch. A headless turn, with nobody to ask,
-  applies a validated replacement itself in the same turn (see
-  [Agent feedback loop](../agent-loop.md)).
-- Type `/goal <text>` to set the goal of the conversation, and use the clear
-  button on the goal chip to remove it. The goal and the plan are saved with the
-  conversation. The model reads them every round, the composer shows the goal
-  and a plan strip, and the agent updates them through `plan_update`. Rewinding
-  to before a goal or plan change restores the earlier one, and a fork keeps the
-  state it copied.
-- `ask_user` asks you one question when the decision is yours, with at most six
-  short options or a free-text answer. An answer must name one of the offered
-  options. Free text is accepted only when the question offers it, and only up to
-  4,000 characters. A headless turn has nobody to answer and continues with
-  `answered: false`.
-- Before it guesses a name, the agent searches the project with
-  `project_search` (tracks, presets, patterns, buses, sections, markers, effects
-  and phrases) and gets back addressable paths.
+  tools: `edit_subtree`, `plan_update`, and `ask_user`.
+- The panel does not offer plugin scan/load, native plugin windows, writing
+  plugin state to disk, SoundFont install/removal, content-library writes,
+  unbounded whole-song `render_offline`/`render_stems` (use `render_range` with
+  `stems` instead), audio device configuration, device-level mute, filesystem
+  listings, or host capability queries. The panel can install signed catalog
+  plugins or managed separator runtimes via `plugin_pull`.
+- `edit_subtree` validates and replaces one complete subtree according to the
+  conversation's permission mode: **Ask** waits for your approval on a diff
+  card, **Review** records the diff and applies it, and **Auto** applies it
+  directly. Each applied replacement is one undo entry inside the turn's batch.
+- Type `/goal <text>` to set the conversation goal, and use the clear button on
+  the goal chip to remove it. The goal and plan are saved with the conversation,
+  restored when rewinding, and copied when branching.
+- `ask_user` asks a focused question (up to six short options or optional free
+  text up to 4,000 characters) when a decision is yours.
+- Before guessing a name, the agent searches the project with `project_search`
+  (tracks, presets, clips, buses, sections, markers, and effects) to obtain
+  exact addressable paths.
 - A turn is limited to 64 model rounds and 32 tool calls per round. A turn that
   reaches the round cap commits the edits it applied. A budget row appears for
   the last four rounds, and when the context share reaches 60 % and 75 %.

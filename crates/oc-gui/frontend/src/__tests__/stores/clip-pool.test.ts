@@ -169,7 +169,7 @@ describe("clip menu", () => {
       "Preview clip",
       "Open editor",
       "Rename pattern",
-      "Colour",
+      "Color",
       "Edit",
       "Clip content",
       "Selection",

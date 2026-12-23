@@ -32,7 +32,7 @@
 - [OpenSynth factory presets](factory-presets.md)
 - [Plugins](manual/plugins.md)
 - [Agent surface](agent-surface.md)
-  - [Drawing from an agent](manual/agents.md)
+  - [AI assistant and agent API](manual/agents.md)
   - [AI and plugins](ai-and-plugins.md)
   - [Saved conversations](ai-sessions.md)
   - [Run session tools from a terminal](terminal-sessions.md)

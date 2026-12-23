@@ -1,8 +1,8 @@
 # OpenCompose documentation
 
 OpenCompose is a digital audio workstation that stores a song as a text file.
-An `.ocp` document lists the tracks, clips, notes, mixer settings and effects
-as readable lines. In the desktop app, choose **Open project file** for the
+An `.ocp` document lists the tracks, clips, notes, mixer settings, and effects
+as readable lines. In the desktop app, choose **Open project file…** for the
 repository's examples, **New project** for an empty project, or **Create starter
 sketch** for a ready-to-play built-in synth sketch.
 Use the [command line](manual/cli.md) to check and render `.ocp` projects.
@@ -13,31 +13,28 @@ The `.ocp` language is the project format. It is plain text that you can read
 and diff in version control, and it does not depend on one engine. See
 [The .ocp file](manual/dsl.md).
 
-The `ocp` command line parses, validates, formats, exports and renders a
-project. It also analyses audio and converts MIDI. See
+The `ocp` command line parses, validates, formats, exports, and renders a
+project. It also analyzes audio and converts MIDI. See
 [Command line](manual/cli.md).
 
-The desktop app is a Tauri 2 window over the same engine. It has a timeline,
-piano roll, mixer, device rack, patch editor, plugin browser, DSL editor and AI
+The desktop app runs over the same audio engine. It provides a timeline, piano
+roll, mixer, device rack, synth editor, plugin browser, DSL editor, and AI
 panel. See [The window](manual/gui.md).
 
-The twenty crates of the Rust workspace implement the language, the command
-line and the app. See [Component reference](components/index.md).
+## How this site is organized
 
-## How this site is organised
+The sidebar groups pages by purpose:
 
-The sidebar groups pages by the four documentation kinds of
-[Diátaxis](https://diataxis.fr), so you can tell what a page is for before you
-open it. Tutorials take you from a fresh checkout to a working render. How-to
-guides solve one concrete problem, such as a blank window, a failing render or
-a broken check. Reference pages give the exact syntax, control name,
-subcommand, type or tool. Explanation pages describe why the engine is built
-the way it is.
+- **Tutorials** take you from installation or a source checkout to your first
+  rendered song.
+- **How-to guides** solve specific tasks and troubleshooting issues.
+- **Reference** documents exact `.ocp` syntax, controls, CLI subcommands, built-in
+  devices, plugins, and agent tools.
+- **Explanation** describes the audio engine, synthesis, DSP, and routing design.
 
-`cargo doc` generates the API reference from the source, and the site publishes
-it at [`api/`](api/index.html). The API reference is the authority for every
-public type and function. The written pages describe behaviour and link into
-it.
+For contributors and integrators, see the [Component reference](components/index.md),
+[Navigating the API reference](api-reference.md), and the generated Rust
+[`api/`](api/index.html) docs.
 
 ## Where to go next
 
@@ -56,13 +53,9 @@ it.
 
 ## The full map
 
-The tables below list the product and design documents in `docs/`. Each one is
-also a chapter of this site. A design document says how a feature works and
-why, and is meant to be read next to the code. Measurement logs and design
-provenance stay outside the repository.
-
-Read [Compatibility and originality](compatibility.md) first. It sets what may
-be written where, and every synthesis and device document assumes it.
+The tables below list the feature and design documents in `docs/`. Each entry is
+also a chapter of this site. For contributor rules on compatibility and
+originality, see [Compatibility and originality](compatibility.md).
 
 ### Sound and instruments
 
@@ -78,7 +71,7 @@ be written where, and every synthesis and device document assumes it.
 | [`fx-hyperd-conv.md`](fx-hyperd-conv.md) | The widener and the convolution insert. |
 | [`fx-utils-split-bode.md`](fx-utils-split-bode.md) | Utility processing, signal splits and frequency shifting. |
 | [`drum-kit.md`](drum-kit.md) | The pad-grid instrument: layers, choke groups, round-robin. |
-| [`drum-synthesis.md`](drum-synthesis.md) | Synthesized drum voices: what a pad without a sample layer does today, and the voice design that replaces it. |
+| [`drum-synthesis.md`](drum-synthesis.md) | Synthesized drum voices for pads without a sample layer. |
 | [`sampler.md`](sampler.md) | The sampler and multisample engine. |
 | [`sf2-player.md`](sf2-player.md) | The SoundFont 2 reader and player: chunks, generator subset, level laws, what it does not do. |
 | [`factory-presets.md`](factory-presets.md) | The 66 OpenSynth factory patches and what each one is built from. |
@@ -105,7 +98,7 @@ be written where, and every synthesis and device document assumes it.
 | [`breath-split.md`](breath-split.md) | The breath splitter: a complementary linear-phase split plus the detector that decides which path dominates. |
 | [`tuner.md`](tuner.md) | The scale-snapped pitch corrector: YIN detection, note tracking and resynthesis. |
 | [`reverb-fdn.md`](reverb-fdn.md) | The long-form FDN reverb: two networks, per-band decay and the early-reflection table. |
-| [`plugin-support.md`](plugin-support.md) | Hosted plugins: how parameters are discovered and modelled, what "verified" means, and the verified list. |
+| [`plugin-support.md`](plugin-support.md) | Hosted plugins: how parameters are discovered and modeled, what "verified" means, and the verified list. |
 | [`devices/params/compression.md`](devices/params/compression.md) | Per-device parameter tables for the seven long-form signal devices: name, unit, range, default and scale. |
 
 ### Projects, arrangement and editing
@@ -132,9 +125,9 @@ be written where, and every synthesis and device document assumes it.
 | Doc | What it answers |
 |---|---|
 | [`branding.md`](branding.md) | The mark, the window chrome and the wordmark. |
-| [`plugin-index.md`](plugin-index.md) | The remote plugin catalogue: format, signing, publishing. |
+| [`plugin-index.md`](plugin-index.md) | The remote plugin catalog: format, signing, publishing. |
 | [`security.md`](security.md) | Credential storage and the agent's permission model. |
-| [`release.md`](release.md) | How to build the bundle, smoke test it, sign and notarise it, and publish an update. |
+| [`release.md`](release.md) | How to build the bundle, smoke test it, sign and notarize it, and publish an update. |
 | [`agent-loop.md`](agent-loop.md) | The agent's analysis, range-render and transaction tools. |
 | [`content-and-programs.md`](content-and-programs.md) | Content-library registration and plugin program selection, with the per-format capability table and the known limitations. |
 | [`au-hosting.md`](au-hosting.md) | AudioUnit (AUv2) hosting in process: which components render offline and which stay scan-only. |

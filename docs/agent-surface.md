@@ -3,7 +3,7 @@
 A running OpenCompose serves one HTTP server on the loopback interface. A
 script, an editor or a model uses it to read and edit the open project without
 screen automation, and the built-in AI panel calls the same tool catalog. For a
-walkthrough from the user's side, read [Drawing from an agent](manual/agents.md);
+walkthrough from the user's side, read [AI assistant and agent API](manual/agents.md);
 the design contract is in [Agent feedback loop](agent-loop.md).
 
 ## One server, three surfaces
@@ -297,7 +297,7 @@ keeps working. `retryable` says whether sending the same turn again can
 succeed, and `reauth` says whether the operator has to sign in again. The
 endpoint never logs the request or the credential. Keys are kept in the OS
 credential store and never in the project; provider setup is described in
-[Drawing from an agent](manual/agents.md).
+[AI assistant and agent API](manual/agents.md).
 
 ## Adding a tool
 
@@ -308,5 +308,5 @@ credential store and never in the project; provider setup is described in
    reason.
 5. Add the `ToolId` to the bundled toolset that owns its area.
 6. If the tool changes what a user can ask for, describe it in
-   [Drawing from an agent](manual/agents.md). `scripts/check-docs.sh` fails
+   [AI assistant and agent API](manual/agents.md). `scripts/check-docs.sh` fails
    when a page names a tool the catalog does not have.

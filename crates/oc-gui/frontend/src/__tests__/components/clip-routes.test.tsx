@@ -681,7 +681,7 @@ it("reports unverified plug-in outputs without offering existing destinations", 
     return previous(command, args);
   });
   fireEvent.click(add());
-  expect(await screen.findByText(/^Some plug-in outputs are unverified/)).toHaveAttribute("role", "status");
+  expect(await screen.findByText(/^Some plugin outputs are unverified/)).toHaveAttribute("role", "status");
   expect(within(screen.getByRole("listbox")).queryByRole("option")).toBeNull();
   key("Enter");
   expect(requests()).toEqual([]);

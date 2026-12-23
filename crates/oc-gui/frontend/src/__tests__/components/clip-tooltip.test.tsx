@@ -281,7 +281,7 @@ describe("clip tooltip detail", () => {
 
     await hover(view.container as HTMLElement, ".clip-block");
 
-    expect(tooltipRow("State")).toBe("Transpose +2 · Swing 55% · Colour #ff8844 · Muted · Selected");
+    expect(tooltipRow("State")).toBe("Transpose +2 · Swing 55% · Color #ff8844 · Muted · Selected");
   });
 
   it("shows an audio clip's media, offset, stretch and mix detail", async () => {

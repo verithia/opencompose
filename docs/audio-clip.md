@@ -24,9 +24,9 @@ Double-click the sample in the timeline (or open its definition from Resources) 
 - **Output** controls `vol:` (output level) and `routes:` independently of source processing. Select an existing destination to replace that route, use **Add send** (`Shift+B`) for a parallel send or **Create bus** to route to a new bus, adjust each send's level dial, or remove every route to disconnect the clip (`routes: []`).
 - **Sample playback** controls source gain (`gain:`), polarity, reverse, speed, stretch, pitch and formants, then commits with **Apply** (or discards pending edits with **Cancel**). One undo restores the previous settings and any shared link.
 
-Each playback dial displays its current value directly below the face; turn it with the wheel or arrow keys, or drag vertically. Double-click a dial or press F2 to type an exact value. **Enter** stages it and **Escape** leaves the field without changing anything. A typed value only has to be one the file accepts, so a stretch of 8 stays 8 even though the dial ends at 4. Clear the **Source tempo** field and press **Enter** to remove a source tempo. The options are switches.
+Each playback dial displays its current value directly below the face; turn it with the wheel or arrow keys, or drag vertically. Double-click a dial or press F2 to type an exact value. **Enter** stages it and **Escape** leaves the field without changing anything. A typed value only has to be valid in `.ocp`, so a stretch of 8 stays 8 even though the dial ends at 4. Clear the **Source tempo** field and press **Enter** to remove a source tempo. Playback options such as reverse and polarity invert are toggle switches.
 
-For a drum loop, enter the recording's **Source tempo** before turning on **Follow project tempo**. For a faster vocal, raise **Speed** and leave **Keep Pitch** enabled. **Stretch** scales duration, so setting both speed and stretch to 2 leaves the duration unchanged. Use the source editor for the crop, gain points and warp markers.
+For a drum loop, enter the recording's **Source tempo** before turning on **Follow project tempo**. For a faster vocal, raise **Speed** and leave **Keep Pitch** enabled. **Stretch** scales duration, so setting both speed and stretch to 2 leaves the duration unchanged. Use the **DSL** editor to edit crop ranges (`source_range:`), gain envelopes, and warp markers.
 
 With **Keep Pitch** on, raising pitch by an octave doubles the stretch the engine needs. For example, at normal speed, a stretch of 3 and a pitch shift of +12 semitones require a ratio of 6. The maximum is 4. Lower the stretch or the pitch, then apply again. The editor checks the playback rate and export checks the chosen output rate.
 
@@ -72,39 +72,39 @@ Write `warp: 2s -> 3s` to move a transient at file second 2 to second 3. Both se
 
 ## Import aligned stems
 
-Export mono or stereo WAV stems from a common start. Keep leading silence, pickups and tails. Save a destination project, choose **File → Import Aligned Stems** and select the WAVs. An optional MIDI file from the same origin supplies the tempo and meter changes. Keep the copied `media/` folder with the project.
+Export mono or stereo WAV stems from a common start. Keep leading silence, pickups, and tails. Save a destination project, choose **File → Import Aligned Stems…**, and select the WAVs. An optional MIDI file from the same origin supplies the tempo and meter changes. Keep the copied `media/` folder with the project.
 
 ## Bounce and consolidate {#11-bounce-and-consolidate}
 
-Bounce prints a rendered interval to a new audio file. Consolidation joins selected material so you can move it as a single piece. Keep the original sources until you have checked the printed file's start, tails and level. Check whether your print includes processing before routing it through the same effects again.
+Bounce prints a rendered interval to a new audio file (`ocp bounce` from the CLI, or **Bounce track to audio…** in the app). Consolidation joins selected clips so you can move them as a single piece. Keep the original sources until you have checked the printed file's start, tails, and level, and check whether your print already includes inserts before routing it through the same effects again.
 
 ### What reaches the file
 
 | Operation | Printed into audio | Kept live |
 |---|---|---|
-| Bounce | Source and inserts over the chosen half-open interval | Fader, pan, polarity, sends, bus returns and master |
+| Bounce | Source and inserts over the chosen half-open interval | Fader, pan, polarity, sends, bus returns, and master |
 | Consolidate | Selected clips including gain and fades, from the earliest start through the latest end | Inserts and downstream mixing |
 
-The score editor exposes **Bounce track to audio…** and **Consolidate selection**. Its operations work on an engine channel. Verify the selection first because several instruments can share one placement row. Save the project before either action. The result is a stereo 32-bit float WAV at project rate under `media/` with the first available numbered name. A failed render or a concurrent project edit cancels publication and removes temporary media. Each successful command is one undo step.
+Save the project before bouncing or consolidating. Output is a stereo 32-bit float WAV at the project sample rate under `media/` using the first available numbered filename. If rendering fails or the project changes concurrently, temporary files are cleaned up without modifying the project. Each completed command is a single undo step.
 
-- Bounce starts the graph from the beginning for correct insert history. Sample zero of the file corresponds to the selected start. Allow for lookahead latency inside the recorded waveform. A new channel mutes the source. An in-place bounce bypasses printed inserts. If bypass would affect another part, include the whole channel or move that part first.
-- Consolidate only clips on the same channel. If an unselected clip or other material overlaps the span, narrow the selection or move that material. Check the reported item and retry.
+- Bounce runs the audio graph from the start of the project so time-based inserts have accurate history. Sample zero of the printed file corresponds to the start of the selected range (note that lookahead inserts may shift the recorded waveform). Bouncing to a new track mutes the original; an in-place bounce bypasses the printed inserts.
+- Consolidation combines clips on the same channel without overlapping unselected material.
 
-## Import, preview and recovery
+## Import, preview, and recovery
 
-You can import a WAVE file that stores an intact Ogg Vorbis stream in a mode 1 data chunk. OpenCompose reads only that stream. A missing, repeated or truncated data chunk fails the import.
+You can import a WAVE file that stores an intact Ogg Vorbis stream in a mode 1 data chunk. OpenCompose reads only that stream; a missing, repeated, or truncated data chunk fails the import.
 
-For aligned import use an empty destination without sections. Every stem starts at bar one. MIDI supplies the clock and muted editable parts. Without MIDI the existing clock remains. Save after import. Routing, insert settings and mixer moves need separate transfer.
+For aligned stem import, use an empty destination project without sections. Every stem starts at bar 1; an accompanying MIDI file supplies the tempo/meter map and muted editable parts. Save after importing. Routing, insert settings, and mixer moves are not imported automatically.
 
 | Problem | What to check |
 |---|---|
-| Missing file or waveform | Verify the resolved path and filename next to the saved project. Restore the file and reload |
-| Decode failure | Try a complete WAV, AIFF, FLAC, MP3 or Ogg Vorbis file. Split takes longer than 30 minutes. Convert Opus and AAC first |
-| A shift works alone but fails with stretch | Keep pitch within ±24st. With pitch preservation, keep `(stretch / speed) × 2^(semitones/12)` between 0.25 and 4. With `keep_pitch: false`, that limit applies to `stretch / speed` alone. Omitted ratios default to 1 |
-| Repeated material clicks | Keep fades inside the first and last passes. Align boundaries with a quiet point. The adapter rejects `crossfade:` |
+| Missing file or waveform | Verify the resolved path and filename next to the saved project, then restore the file and reload |
+| Decode failure | Use a complete WAV, AIFF, FLAC, MP3, or Ogg Vorbis file. Split takes longer than 30 minutes, and convert Opus or AAC first |
+| A shift works alone but fails with stretch | Keep pitch within ±24st. With pitch preservation on, keep `(stretch / speed) × 2^(semitones/12)` between 0.25 and 4; with `keep_pitch: false`, that limit applies to `stretch / speed` alone (omitted ratios default to 1) |
+| Repeated material clicks | Keep fades inside the first and last passes and align boundaries with a quiet point; playback does not currently support `crossfade:` |
 
-In the score editor, **Preview clip** isolates one clip through its channel while keeping the arrangement cursor parked. Space pauses or resumes. Drag the centre gain line or use Alt+Up and Alt+Down in 0.5dB steps. Alt+0 resets gain. The editor allows −60 to +24dB. Drag a top corner for fades. Use zero to clear or at least 20ms in this editor. The clip menu opens the envelope window. Double-click a line to add a point or a point to remove it. Escape closes the window. A completed drag commits one undo entry. Resolve missing media before editing.
+Right-click a clip and choose **Preview clip** to audition it through its own output and mixer routing while leaving the arrangement playhead parked; press **Space** to pause or resume.
 
 ## Streaming and cache
 
-The worker decodes the full clip before playback. Stereo at 48kHz needs about 22MiB per minute and resampling can retain a second copy. Seeking into a clip resumes at the corresponding source frame. Waveforms use cached peaks. Replacing a file in place takes effect on reload. See [Sample rendering and media edits](components/sample-rendering.md) for cache keys, budgets and alignment tests.
+Audio clips are decoded in the background before playback, and waveforms use cached peaks. Seeking into a clip resumes at the matching source frame. Replacing an audio file on disk takes effect when you reload the project. See [Sample rendering](components/sample-rendering.md) for cache keys and memory budgets.

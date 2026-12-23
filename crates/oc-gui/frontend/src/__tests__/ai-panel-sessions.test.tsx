@@ -1245,7 +1245,7 @@ describe("conversation switcher", () => {
 
   it.each([
     ["transport", "Pause playback or finish recording to listen here."],
-    ["monitoring", "Turn off input or MIDI monitoring, or close the plug-in editor, to listen here."],
+    ["monitoring", "Turn off input or MIDI monitoring, or close the plugin editor, to listen here."],
     ["synth", "Release the synth notes and let their sound finish to listen here."],
   ])("keeps an inline audition silent while %s owns playback", async (owner, notice) => {
     const path = `/archive/audition-renders/${"a".repeat(64)}.wav`;

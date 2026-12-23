@@ -26,14 +26,14 @@ that log. `ocp` prints the log path on stderr.
 | `render` | Offline mixdown to an audio file, optionally with stems. |
 | `bounce` | Render one track's post-FX signal over a beat range. |
 | `clip align` | Align take clips to a reference take and write offset and stretch. |
-| `vocal analyze`, `vocal apply` | Analyse one audio clip's pitch, or bake its stored note decisions. |
+| `vocal analyze`, `vocal apply` | Analyze one audio clip's pitch, or bake its stored note decisions. |
 | `level` | Preview leveler gain changes without changing the project. |
 | `randomize` | Write seeded variations of a project's OpenSynth patch. |
 | `play` | Stream a project through the audio device, with optional live MIDI. |
-| `midi` | MIDI import, export, port listing and monitoring. |
-| `midi2ocp` | Convert one SMF to `.ocp` (data-side converter). |
+| `midi` | MIDI import, export, port listing, and monitoring. |
+| `midi2ocp` | Convert a Standard MIDI File to `.ocp` (compact batch converter). |
 | `batch-midi2ocp` | Convert a directory of SMFs to `.ocp`. |
-| `batch-data` | Convert a directory of SMFs to (`.ocp`, WAV) training pairs. |
+| `batch-data` | Convert a directory of SMFs to (`.ocp`, WAV) dataset pairs. |
 | `generate-midi` | Generate synthetic MIDI files. |
 | `devices list` | List built-in devices and their parameter schemas. |
 | `validate-builtin-effects` | Build the mixer graph without rendering audio. |
@@ -46,7 +46,7 @@ that log. `ocp` prints the log path on stderr.
 | `plugin conformance` | Run the VST3 conformance battery over every installed bundle. |
 | `compile-project` | Compile a complete project JSON to canonical OCP. |
 | `plugin-index` | Build, verify or key-sign the remote plugin index. |
-| `sample` | Search a sample catalogue and pull one sample. |
+| `sample` | Search a sample catalog and pull one sample. |
 | `session` | Discover, start, attach to, and call tools on a desktop or standalone agent host ([Terminal sessions](../terminal-sessions.md)). |
 
 ## Inspect and check
@@ -61,8 +61,8 @@ ocp fmt examples/demo_ballad.ocp
 ocp fmt -w song.ocp
 ```
 
-`parse` reports the project name, counts of tracks, clips, buses and sections,
-and the number of placements on each row. `--json` prints the project data.
+`parse` reports the project name, counts of tracks, clips, buses, and sections,
+and the number of placements on each track. `--json` prints the project data.
 Use `check` while editing, even when samples or plugins are unavailable.
 
 `validate` also prepares playback, checks media references (including missing
@@ -97,8 +97,8 @@ ocp export examples/dynamic_eq.ocp --format midi -o /tmp/tone.mid
   per-note bends, expression and articulations that it cannot preserve.
   Simplify a copy or render audio to keep the performance.
 
-There is no MusicXML option. The command rejects `--format musicxml` while it
-parses its arguments, before any work starts.
+MusicXML export is not supported (`--format musicxml` exits with an argument
+error).
 
 `compile-project` goes the other way. It reads a complete, canonical project
 JSON (a file path, or `-` for stdin), validates it, and prints OCP. It fails
@@ -112,12 +112,9 @@ ocp compile-project song.json > song2.ocp
 
 ## Render
 
-`render` (including `--stems`) and `bounce` accept DSL text or an OCPC project
-snapshot; the header tells them apart. The input must be a regular file of at
-most 128 MiB encoded and 256 MiB decoded. A malformed or oversized snapshot is
-rejected before rendering starts. Relative media paths stay relative to the
-input file's directory. Reading snapshots here does not change the GUI's text
-save format or the input formats of other subcommands.
+Render an `.ocp` project to WAV, FLAC, or MP3 (relative media paths resolve
+from the project file's directory). `render` and `bounce` also accept binary
+OCPC project snapshots.
 
 ```sh
 ocp render examples/opensynth_showcase.ocp -o /tmp/showcase.wav --sample-rate 48000
@@ -161,8 +158,10 @@ Review latency compensation warnings on stderr even when export succeeds.
 `--stems` performs a single export pass. You cannot combine it with
 `--reruns`, `--require-identical`, `--per-track-mix` or `--output-gain-db`.
 
-`--report` decodes the written WAV, FLAC or MP3. The mix reading shows the level before quantisation, so lossy encoding or clipping can change the measured file level. With `--stems` it reports the
-mix; with `--reruns` it reports the run that was kept.
+`--report` decodes the written WAV, FLAC, or MP3. The mix reading shows the
+level before quantization, so lossy encoding or clipping can change the
+measured file level. With `--stems` it reports the mix; with `--reruns` it
+reports the run that was kept.
 
 To write a few diagnostic stems without track stems or metering:
 
@@ -187,15 +186,12 @@ Containers, bit depths, dither and the MP3 rate and bitrate tables are in
 settings.
 
 A plugin that loads its content asynchronously can render silence if a note
-starts before the content is ready. `--pre-roll` waits in wall-clock time.
-AudioUnit instruments and Intel VST2 instruments running under Rosetta first
-receive one block without MIDI, whose output is discarded. The process that
-owns the plugin answers its loading callbacks, and the instrument is reset
-before the score starts. Other formats only wait and render no silence, so
-free-running oscillators keep their phase. `--pre-roll 0` turns the warm-up
-off. `--reruns N --require-identical` proves that the output is reproducible.
-It does not prove that a load finished. See
-[Troubleshooting](troubleshooting.md).
+starts before the content is ready. `--pre-roll` gives plugins wall-clock
+warm-up time before rendering starts (`--pre-roll 0` disables warm-up). AudioUnit
+and Rosetta Intel VST2 instruments receive an initial warm-up block and reset
+before playback starts, while other formats wait without advancing oscillator
+phase. `--reruns N --require-identical` checks reproducibility rather than
+async load completion; see [Troubleshooting](troubleshooting.md).
 
 ## Bounce
 
@@ -203,17 +199,16 @@ It does not prove that a load finished. See
 ocp bounce song.ocp --track lead --from 9:1 --to 17:1 --output /tmp/lead.wav
 ```
 
-Use `--track` to choose a uniquely named playlist row. It must select one
-active playback source and cannot share a clip with another row. If selection
-is ambiguous, split the sources onto separate rows in a copy and give each
-row its own clip definition.
+Use `--track` to choose a uniquely named track with one active playback source
+that does not share a clip with another track. If selection is ambiguous, split
+the sources onto separate tracks in a copy with separate clip definitions.
 
-`bounce` writes a 32-bit float stereo WAV from the selected engine channel
-after its inserts and before its fader. The engine runs from the start of the
-project to preserve state and latency. Sends, buses and master processing are
-excluded. Instrument output effects can run on a downstream bus, so render
-the mix when you need those effects. `--from` and `--to` take
-`bar:beat[:subdivision]`. The start is inclusive and the end exclusive.
+`bounce` writes a 32-bit float stereo WAV from the selected channel after its
+inserts and before its fader. The engine runs from the start of the project to
+preserve state and latency. Sends, buses, and master processing are excluded.
+Instrument output effects can run on a downstream bus, so render the mix when
+you need those effects. `--from` and `--to` take `bar:beat[:subdivision]`, with
+start inclusive and end exclusive.
 
 | Option | Meaning |
 |---|---|
@@ -225,12 +220,12 @@ the mix when you need those effects. `--from` and `--to` take
 | `--soundfont PATH` | Fallback SoundFont for tracks with no project-owned instrument; also read from `OCP_SOUNDFONT`. |
 
 The file is written exactly as rendered, with no dither, no loudness
-normalisation and no clipping, so a hot track keeps its headroom. The GUI bounce
-uses the same path, so you can check a bounce without opening the app. The
-semantics and the FX-baking rule are in
+normalization, and no clipping, so a hot track keeps its headroom. The GUI
+bounce uses the same path, so you can check a bounce without opening the app.
+The semantics and FX-baking rules are in
 [Bounce and consolidate](../audio-clip.md#11-bounce-and-consolidate).
 
-## Comping
+## Align takes
 
 ```sh
 ocp clip align song.ocp lead-take take-a take-b
@@ -240,9 +235,9 @@ ocp clip align song.ocp lead-take take-a --invert
 ```
 
 `clip align` compares takes against a reference. Place each sample clip
-once without looping. Keep the reference at its original start, rate and
-polarity. Alignment measures the original file. Remove `source_range:`, reverse
-playback, speed changes, `keep_pitch: false`, pitch shifts, warping and stereo
+once without looping. Keep the reference at its original start, rate, and
+polarity. Alignment measures the original file; remove `source_range:`, reverse
+playback, speed changes, `keep_pitch: false`, pitch shifts, warping, and stereo
 offsets before alignment. Muted takes are included in the measurement.
 
 The command writes the head trim to the placement's `offset:` and the rate
@@ -251,16 +246,15 @@ With `--invert` it sets `invert: true` below `-0.25` and clears inversion
 otherwise.
 
 `--sample-rate` sets the analysis rate (default 48000). The seconds and ratios
-it writes do not depend on that rate. Every take is analysed before anything is
+it writes do not depend on that rate. Every take is analyzed before anything is
 written, so one failed take leaves the project untouched. By default the
-command rewrites the input file. `--output` writes somewhere else, and
+command rewrites the input file; `--output` writes somewhere else, and
 `--dry-run` only reports.
 
-The correction is affine: one offset plus one constant rate. It does not warp
-the take non-linearly. A ratio outside `0.25..=4.0` is refused, and the command
-does not clamp it. A tempo correction beyond ±10 % is accepted with a warning.
-The design, the measured numbers and the remaining limits are in
-[Comping](../comping.md).
+The correction is a linear map (one fixed start offset plus one constant
+playback rate) without non-linear time warping. Ratios outside `0.25..=4.0` are
+refused rather than clamped, and tempo corrections beyond ±10 % print a warning.
+See [Comping](../comping.md) for details.
 
 ## Leveler preview
 
@@ -269,28 +263,27 @@ ocp level song.ocp --track lead
 ocp level song.ocp --track lead --json
 ```
 
-Choose a uniquely named row with one playback source and no clips shared with
-other rows. Put `leveler` last in the instrument's main output chain. The
+Choose a uniquely named track with one playback source and no clips shared with
+other tracks. Put `leveler` last in the instrument's main output chain. The
 preview requires one isolated, active chain without bypassed inserts,
-sidechains or extra sends.
+sidechains, or extra sends.
 
 The preview renders the input with the preceding inserts and temporarily
 removes the leveler. It applies the device's detector to that signal at 10 ms
-intervals. Thinning drops points that linear gain interpolation reproduces
-within 0.05 dB. The report includes gain range, control ticks and the number
-of points before and after thinning.
+intervals, thinning points that linear gain interpolation reproduces within
+0.05 dB. The report includes gain range, control ticks, and point counts before
+and after thinning.
 
 | Option | Meaning |
 |---|---|
-| `--track NAME` | Playlist row to preview (required) |
+| `--track NAME` | Track to preview (required) |
 | `--json` | Print a structured report with `project_out` set to `null` |
 | `--sample-rate HZ` | Analysis rate, default 48000 |
 | `--soundfont PATH` | SoundFont for sources that need a bank |
 
-The command refuses `--write` and `--output` because a playlist row cannot
-store a post-insert gain curve. The project and leveler stay intact. Run the
-preview again after a settings change. See [Vocal compression](../vocal-comp.md)
-for the detector law and measured error.
+Preview only; the project file and leveler remain unchanged. Run the preview
+again after a settings change. See [Vocal compression](../vocal-comp.md) for
+the detector law and measured error.
 
 ## Play and MIDI
 
@@ -346,12 +339,11 @@ ocp plugin conformance
 ocp plugin conformance --plugin "/Library/Audio/Plug-Ins/VST3/Example.vst3" --format json
 ```
 
-`devices list` prints each device's id, category, parameter count and display
-name from the schema the engine and the GUI use. The `--json` output is the
-fixed contract.
+`devices list` prints each device's id, category, parameter count, and display
+name from the shared catalog. Use `--json` for stable machine-readable output.
 
 `validate-builtin-effects` builds the audio graph as a DSP preflight without
-rendering. It keeps external plug-ins in their original slots without loading them.
+rendering. It keeps external plugins in their original slots without loading them.
 Automation and detector routes still address the same built-in effects. Legacy effect shorthand is expanded and reported as a warning
 (see [DSL compatibility](../dsl-compat.md)).
 
@@ -408,17 +400,17 @@ FREESOUND_API_KEY=... ocp sample search "riser" --provider freesound
 ```
 
 `search` lists each result with its kind, duration, channels, sample rate,
-licence and credit line. When a result's licence is refused, it says why.
+license, and credit line. When a result's license is refused, it says why.
 
 `pull` resolves the id and downloads the file, then verifies the declared size
-and sha256. It writes the audio, a `.json` sidecar with the licence and credit
+and sha256. It writes the audio, a `.json` sidecar with the license and credit
 line, and a receipt.
 
 Wikimedia Commons is the default provider and needs no key. Freesound needs an
 API key and serves a 128 kbps preview. The GUI's Samples panel can connect to
-Freesound through OAuth2 and pull the original file. `ocp sample providers`
-lists the providers this build knows. The store layout, the licence rule and
-the tool names are in [Samples](../samples.md).
+Freesound through OAuth2 and download the original file. `ocp sample providers`
+lists the providers this build knows. The store layout, license rules, and tool
+names are in [Samples](../samples.md).
 
 `ocp sample slices loop.wav --first-key 60` prints an SFZ patch with one region
 per WAVE cue point; `--gated` follows note length and `--json` prints the frame
@@ -426,9 +418,7 @@ ranges instead. See [Sampler](../sampler.md).
 
 ## Range render and analysis
 
-The windowed render, audio analysis and A/B comparison tools (`render_range`,
-`audio_analyze`, `audio_compare`) are not CLI subcommands. They belong to the
-agent surface of the running GUI; see [Drawing from an agent](agents.md).
-
-There is no `ocp serve` command. The running GUI hosts the agent HTTP surface,
-and the CLI has no server to start.
+The windowed render, audio analysis, and A/B comparison tools (`render_range`,
+`audio_analyze`, `audio_compare`) belong to the running desktop/headless agent
+surface rather than `ocp` subcommands; see
+[AI assistant and agent API](agents.md).

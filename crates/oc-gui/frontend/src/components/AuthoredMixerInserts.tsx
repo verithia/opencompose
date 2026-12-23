@@ -205,7 +205,7 @@ export function AuthoredMixerInserts() {
               <button type="button" class="toolbar-btn text-btn" disabled={blocked()}
                 aria-pressed={node.muted}
                 onClick={() => void store.manageClipBus({ kind: "set_mute", bus_id: busId(), muted: !node.muted })}>
-                {node.muted ? t("mixer.unmuteBus") : t("mixer.muteBus")}
+                {node.muted ? t("mixer.unmuteBus") : t("mixer.muteBusShort")}
               </button>
               <button type="button" class="toolbar-btn text-btn" disabled={blocked()}
                 aria-label={t("mixer.deleteBusLabel", { name: node.name })}

@@ -787,8 +787,8 @@ it("puts New clip as a labelled icon beside search and keeps one creation action
   expect(newClipRequest()?.target.trackId).toBe(9);
   closeNewClip();
   i18n.setLocale("zh-Hans");
-  expect(create).toHaveAccessibleName("新建片段");
-  expect(create).toHaveAttribute("title", "新建片段");
+  expect(create).toHaveAccessibleName("新建乐段");
+  expect(create).toHaveAttribute("title", "新建乐段");
 });
 
 it("builds the toggle's tooltip and shortcut from the command binding", () => {

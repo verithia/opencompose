@@ -949,7 +949,7 @@ describe("PresetEditor", () => {
     );
     paramsChanged = false;
     fireEvent.click(await findByText("Pick parameter"));
-    await findByText("Touch a control in the plug-in window.");
+    await findByText("Touch a control in the plugin window.");
     touched = 1;
     fireEvent.click(await findByText("Create automation clip"));
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith(

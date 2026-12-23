@@ -49,7 +49,12 @@ Suppose `walk` lasts 4q and its placement lasts 9q. The arrangement plays two fu
   clip: walk [4 - 8], name: reply, loop: 5q
 ```
 
-A cut at 3q would need to play the remaining quarter first, then restart at zero. One placement has only one offset. If the editor rejects this split, cut at the next wrap first. Remove a crossfade before splitting. Check sidechain routes scoped to the original placement and decide which part should feed the detector.
+Because a single placement has only one `offset:`, splitting in the middle of a
+looped pass (such as at 3q) cannot both finish the current pass and restart from
+zero in the same right-hand placement. If the editor rejects that split, cut at
+the next loop wrap point first, and remove any crossfade before splitting. Check
+sidechain routes scoped to the original placement and decide which half should
+feed the detector.
 
 Split inside a long note and each half gets a separate event window. An attack may sound again at the seam. The two placements share one definition. Fade-in stays at the outer start and fade-out at the outer end. To make an independent variation, copy the definition before changing any notes.
 
@@ -89,12 +94,28 @@ the same time in every hosted format, offline and in streaming playback.
 
 ## Listen to a selection
 
-Right-click a track to solo it or a clip to preview just that placement. The preview keeps the selected bus paths and their sidechain detectors. A detector alone adds no dry sound to the master. Editing ends the preview and leaves the arrangement cursor parked. For external instruments, plug-in effects or separate processing histories, play the project instead.
+Right-click a track to solo it, or right-click a clip to preview just that
+placement. Previewing keeps the selected bus paths and their sidechain
+detectors without adding dry detector audio to the master. Editing ends the
+preview and leaves the arrangement playhead where it is. For external
+instruments, plugin effects, or separate processing histories, play the full
+project instead.
 
-Clip projects with control sources or control links cannot yet play or export the arrangement. The editor keeps those declarations when you save. You can audition a clip or track if none of the controls can affect its audible or sidechain paths. For a wider audition, remove the sources and links in a copy of the project. The copy will lack the modulation they would have supplied.
+Projects with control sources or control links cannot yet play or export the
+full arrangement, though the editor preserves those declarations when you save.
+You can still audition a clip or track if none of the controls affect its
+audible or sidechain paths. To audition more of the project, remove the sources
+and links in a separate copy.
 
 ### Following and previewing
 
-Play follows the cursor. Scrolling horizontally detaches the view so you can inspect another passage. Use Follow the playhead to reattach immediately, or start playback again. Dragging either ruler temporarily brings the cursor into view even while detached. Release to seek once, or press Escape to cancel.
+Playback follows the playhead automatically. Scrolling horizontally detaches
+the view so you can inspect another passage; click **Follow the playhead** or
+restart playback to reattach. Dragging either ruler brings the playhead into
+view temporarily—release to seek, or press **Escape** to cancel.
 
-Use the track header to preview a track. The Clip editor preview button plays the selected placement, including its trim. Other rows dim during the preview. For a reusable clip, Resources prefers the most recent audible placement. If the clip has never been placed, preview plays it privately from its start without adding a track to your project or writing an undo step.
+Use the track header to preview a track, or the Clip Editor preview button to
+play the selected placement with its trim (other tracks dim while previewing).
+For a reusable clip, Resources prefers its most recent audible placement; if
+the clip has not been placed yet, preview plays it directly from its start
+without adding a track or creating an undo entry.

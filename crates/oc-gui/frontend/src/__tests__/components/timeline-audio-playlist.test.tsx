@@ -99,7 +99,7 @@ it("groups real audio clips by playlist row without changing their mix owners", 
     i18n.setLocale("en");
     await store.initProject();
     const view = render(() => <Timeline />);
-    const toggle = view.getByRole("button", { name: "Playlist" });
+    const toggle = view.getByRole("button", { name: "Arrangement" });
     expect(toggle.getAttribute("aria-pressed")).toBe("true");
     expect(view.getByText("Original drums")).toBeVisible();
     expect(view.getByText(i18n.t("timeline.playlistRow", { lane: 8 }))).toBeVisible();
@@ -160,7 +160,7 @@ it("opens one original instrument part from a grouped playlist phrase", async ()
     i18n.setLocale("en");
     await store.initProject();
     const view = render(() => <><Timeline /><ContextMenuLayer /></>);
-    expect(view.getByRole("button", { name: "Playlist" }).getAttribute("aria-pressed")).toBe("true");
+    expect(view.getByRole("button", { name: "Arrangement" }).getAttribute("aria-pressed")).toBe("true");
     expect(view.container.querySelector("[data-playlist-lane=unassigned]")?.textContent)
       .toContain("New bass notes");
     const group = view.getByRole("button", { name: "Theme, 2 instrument parts" });
@@ -198,7 +198,7 @@ it("keeps placed patterns in view when only part of a project has playlist rows"
     i18n.setLocale("en");
     await store.initProject();
     const view = render(() => <Timeline />);
-    const toggle = view.getByRole("button", { name: "Playlist" });
+    const toggle = view.getByRole("button", { name: "Arrangement" });
     expect(toggle.getAttribute("aria-pressed")).toBe("false");
     expect(view.getByText("Reusable pattern")).toBeTruthy();
     fireEvent.click(toggle);

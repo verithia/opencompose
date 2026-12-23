@@ -453,7 +453,7 @@ describe("localized result presentation", () => {
       cache_hit: true, truncated: true,
       audio: { mime: "audio/wav", base64: "AAAA" },
     });
-    expect(view.getByText("片段短于请求的范围。")).toBeTruthy();
+    expect(view.getByText("乐段短于请求的范围。")).toBeTruthy();
     expect(view.getByText("已复用")).toBeTruthy();
     expect(view.getByText("/tmp/Warm Lead.wav")).toBeTruthy();
   });

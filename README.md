@@ -13,12 +13,12 @@ directly, or collaborate with an AI assistant on the same project.
   velocity lane and note transforms, automation, and sample clip routing.
 - **Design sounds** with OpenSynth (including custom LFO contours and full voice
   modulation), the SFZ/WAV sampler, drum kits, and SoundFonts. Host CLAP, VST3,
-  VST2, AudioUnit, and LV2 plugins where supported.
+  VST2, LV2, and (on macOS) AudioUnit plugins.
 - **Mix and render** with track and bus meters, sends, 34 built-in devices,
   sidechain routing, delay compensation, and offline mix or stem export.
 - **Work with an assistant** through the built-in AI panel, headless agent host,
   or external agent sessions (`ocp session` and local HTTP/MCP). External tool
-  calls stream live into an open desktop session as unfolded entries.
+  calls stream live into an open desktop session as individual expanded entries.
 
 ## Quick start
 
@@ -38,7 +38,7 @@ In the workspace chooser:
 - Select **Open project file…** to open an existing project such as
   [examples/opensynth_showcase.ocp](examples/opensynth_showcase.ocp), then press
   **Space** to play.
-- Select **New project** to create an empty clip project, or **Create starter
+- Select **New project** to create an empty project, or **Create starter
   sketch** for a four-bar, three-track built-in synth sketch with no downloads.
 
 ### Validate, format, and render from the CLI
@@ -118,7 +118,7 @@ echo "$ready" | jq '{mode, workspace, project, session, host}'
 Check that `mode` is `desktop` and that `workspace`, `project`, `session`, and
 `host` match your selection. Attach to inspect or edit the live document
 (including unsaved changes). Tool calls appear live in the AI panel as
-individual unfolded entries; `detach` disconnects while the desktop stays open
+individual expanded entries; `detach` disconnects while the desktop stays open
 and controls saving.
 
 ```bash

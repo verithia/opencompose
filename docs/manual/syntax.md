@@ -20,7 +20,7 @@ Start with [The .ocp file](dsl.md) to write a song. See [Units and positions](un
       @2 A4 q v=90 // accent
 ```
 
-Indent each child under its owner. Return to the previous indentation to end a block. A header can carry scalar properties after `|` or put them on separate indented lines. Give each property once. The formatter chooses a stable order and puts flags last.
+Indent each child under its owner. Return to the previous indentation to end a block. A header can carry scalar properties after `|` or put them on separate indented lines. Specify each property at most once. The formatter chooses a stable order and puts flags last.
 
 | Symbol | Use |
 |---|---|
@@ -60,19 +60,19 @@ Read from left to right. A dot selects the next object or parameter. The example
 | `clip(c).keys.filter.cutoff` | Parameter of one instrument |
 | `clip(c).keys.mix.vol`, `clip(c).keys.mix.pan`, `clip(c).keys.mix.to(room)` | Main level, pan and route level |
 | `clip(c).kit.out(kick).mix.vol` | Selected output. You can also use `pan` or `to(room)` |
-| `clip(c).kit.out(out2).fx(duck).ratio` | Labelled insert on a selected port |
+| `clip(c).kit.out(out2).fx(duck).ratio` | Labeled insert on a selected port |
 | `clip(voice).mix.to(room)` | Sample route. Use `vol` or `pan` for the sample output |
 | `bus(room).vol`, `bus(room).pan`, `bus(room).to(hall)` | Return level, pan and route level |
 | `bus(room).fx1.mix` | Bus insert |
-| `master.vol`, `master.fx(limit).ceiling` | Master level and labelled insert |
+| `master.vol`, `master.fx(limit).ceiling` | Master level and labeled insert |
 
-Select a port by `main`, `outN` or its unique name, including quoted names such as `out("Snare Top")`. Use `- kit.out2` on an entry. Use `fx1` for a one-based slot or `fx(duck)` to follow a label across reordering. Reserve `mix`, `out(…)`, `fxN` and `fx(…)` after an instrument. For hosted parameters use `"Cutoff"#41`. The numeric ID binds the parameter even if its display name changes.
+Select a port by `main`, `outN`, or its unique name, including quoted names such as `out("Snare Top")`. Use `- kit.out2` on an instrument entry inside a clip. Use `fx1` for a one-based slot or `fx(duck)` to follow a label across reordering. Reserve `mix`, `out(…)`, `fxN`, and `fx(…)` after an instrument. For hosted parameters use `"Cutoff"#41`. The numeric ID binds the parameter even if its display name changes.
 
 In `routes:`, `room` abbreviates `bus(room)`. Use `room.fx(duck).sidechain1` for an auxiliary input, or `clip(c).keys.out(main).fx(duck).sidechain1` for an output insert. A control tap stops at the port, as in `from: clip(c).kit.out(kick)`.
 
 ## Migration {#migration}
 
-Work on a copy. Convert the source and event owners first, then place the clips and reconnect the routes. Formatting requires valid input. It cannot upgrade an old score.
+Work on a copy. Convert the source and event owners first, then place the clips and reconnect the routes. Formatting requires valid input and cannot automatically upgrade older project files.
 
 | Earlier spelling | What to write |
 |---|---|

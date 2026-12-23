@@ -30,7 +30,7 @@
 - [OpenSynth 出厂预设](factory-presets.md)
 - [插件](manual/plugins.md)
 - [智能体接口](agent-surface.md)
-  - [让智能体作曲](manual/agents.md)
+  - [AI 助手与智能体接口](manual/agents.md)
   - [AI 与插件](ai-and-plugins.md)
 
 # 功能说明
@@ -44,7 +44,7 @@
 ## 工程、编排与编辑
 
 - [编排](arrangement.md)
-- [音频片段](audio-clip.md)
+- [音频乐段](audio-clip.md)
 - [自动保存与恢复](autosave.md)
 - [导出格式](export-format.md)
 - [速度、拍号与摇摆](timing.md)

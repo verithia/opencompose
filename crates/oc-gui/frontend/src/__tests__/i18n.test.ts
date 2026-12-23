@@ -67,6 +67,45 @@ describe("i18n dictionaries", () => {
     }
   });
 
+  it("preserves interpolation placeholders across all locales", () => {
+    const placeholderNames = (value: string) => [...value.matchAll(/\{([\w.]+)\}/g)].map(match => match[1]).sort();
+    const english = new Map<I18nKey, string[]>();
+    for (const key of i18n.keys()) {
+      english.set(key, placeholderNames(i18n.t(key)));
+    }
+    for (const locale of i18n.locales) {
+      i18n.setLocale(locale);
+      for (const key of i18n.keys()) {
+        expect(placeholderNames(i18n.t(key)), `${locale} ${key}`).toEqual(english.get(key));
+      }
+    }
+  });
+
+  it("renders short bus mute button without placeholders in every locale", () => {
+    for (const locale of i18n.locales) {
+      i18n.setLocale(locale);
+      const label = i18n.t("mixer.muteBusShort");
+      expect(label, locale).not.toContain("{name}");
+      expect(label.trim(), locale).not.toBe("");
+    }
+  });
+
+  it("keeps Japanese sound folder naming consistent", () => {
+    i18n.setLocale("ja");
+    const term = i18n.t("folders.sounds");
+    expect(term).toBe("サウンドフォルダー");
+    for (const key of [
+      "sample.empty",
+      "sample.local.searching",
+      "sample.local.none",
+      "sample.local.noFolders",
+      "sample.local.failed",
+      "sample.error.outsideFolders",
+    ] as const) {
+      expect(i18n.t(key), key).toContain(term);
+    }
+  });
+
   it("never renders an empty string in any locale", () => {
     for (const locale of i18n.locales) {
       i18n.setLocale(locale);

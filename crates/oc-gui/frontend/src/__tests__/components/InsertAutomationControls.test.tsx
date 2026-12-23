@@ -42,7 +42,7 @@ it("discards a touched insert control when its native editor closes", async () =
   });
   await store.initProject();
   const view = render(() => <InsertAutomationControls owner="bus:Duck" index={2} plugin="vst3.fixture" />);
-  fireEvent.click(screen.getByRole("button", { name: "Open plug-in editor" }));
+  fireEvent.click(screen.getByRole("button", { name: "Open plugin editor" }));
   fireEvent.click(await screen.findByRole("button", { name: "Pick parameter" }));
   await screen.findByRole("button", { name: "Cancel selection" });
   expect(screen.queryByRole("button", { name: "Create automation clip" })).toBeNull();

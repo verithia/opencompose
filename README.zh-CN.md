@@ -6,10 +6,10 @@ OpenCompose 是一款桌面数字音频工作站（DAW）、人类可读的音�
 
 [源代码](https://github.com/verithia/opencompose) · [反馈问题](https://github.com/verithia/opencompose/issues) · [中文手册](docs-zh/src/manual/README.md)
 
-- **编排与编辑**　支持多乐器复用片段、轨道放置、拆分与复制、速度与拍号映射、工程标记、带力度栏与音符变换的钢琴卷帘、自动化曲线以及采样片段输出路由。
-- **音色设计**　内置 OpenSynth（含自定义 LFO 轮廓与完整语音调制目标）、SFZ/WAV 采样器、鼓组和 SoundFont 播放器；在支持的平台可托管 CLAP、VST3、VST2、AudioUnit 和 LV2 插件。
+- **编排与编辑**　支持多乐器共享乐段、轨道编排、拆分与复制、速度与拍号映射、工程标记、带力度栏与音符变换的钢琴卷帘、自动化曲线以及采样乐段输出路由。
+- **音色设计**　内置 OpenSynth（含自定义 LFO 曲线与完整的发声调制目标）、SFZ/WAV 采样器、鼓组和 SoundFont 播放器；支持托管 CLAP、VST3、VST2、LV2 以及 macOS 上的 AudioUnit 插件。
 - **混音与渲染**　提供轨道与总线电平表、发送路由、34 款内置混音效果器、侧链路由、延迟补偿，以及离线总混音与分轨导出。
-- **与 AI 协作**　支持内置 AI 面板、无窗口内置宿主以及外部智能体服务模式（`ocp session` 与本地 HTTP/MCP）。连接桌面窗口时，外部工具调用会作为独立展开条目实时显示在 AI 面板中。
+- **与 AI 协作**　支持内置 AI 面板、无窗口内置宿主以及外部智能体服务模式（`ocp session` 与本地 HTTP/MCP）。连接桌面窗口时，外部工具调用会逐条展开并实时显示在 AI 面板中。
 
 ## 快速开始
 
@@ -25,8 +25,8 @@ npm run tauri dev -- --release
 
 在工作区选择器中：
 
-- 选择**打开工程文件…**，打开 [examples/opensynth_showcase.ocp](examples/opensynth_showcase.ocp) 等示例工程，按**空格**即可播放。
-- 选择**新建工程**创建空白片段工程，或选择**创建入门示例**生成一份四小节、三条内置合成器轨道的示例工程（无需额外下载）。
+- 选择**打开工程文件…**，打开 [examples/opensynth_showcase.ocp](examples/opensynth_showcase.ocp) 等示例工程，按**空格键**即可播放。
+- 选择**新建工程**创建空白工程，或选择**创建入门示例**生成一份四小节、三条内置合成器轨道的示例工程（无需额外下载）。
 
 ### 用命令行检查、格式化和渲染
 
@@ -91,7 +91,7 @@ ready=$(ocp session discover)
 echo "$ready" | jq '{mode, workspace, project, session, host}'
 ```
 
-确认 `mode` 为 `desktop`，且 `workspace`、`project`、`session` 和 `host` 与当前选择一致，再执行连接。连接后可以读取或修改桌面中尚未保存的内容，外部工具调用会作为独立展开条目实时显示在 AI 面板中。执行 `detach` 仅断开连接，桌面窗口保持打开并由你决定何时保存。
+确认 `mode` 为 `desktop`，且 `workspace`、`project`、`session` 和 `host` 与当前选择一致，再执行连接。连接后可以读取或修改桌面中尚未保存的内容，外部工具调用会逐条展开并实时显示在 AI 面板中。执行 `detach` 仅断开连接，桌面窗口保持打开并由你决定何时保存。
 
 ```bash
 session() {

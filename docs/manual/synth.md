@@ -16,12 +16,10 @@ the mouse and one you type are interchangeable. A switch such as `voice.mono`,
 `lfo.sync`, `mod.N.bipolar` or `fx.N.enabled` accepts `true`/`false` or
 `1`/`0`, and the two spellings mean the same value.
 
-The implementation of every key below is in `crates/oc-synth-core/src/synth.rs`.
-The declarative list is in `crates/oc-device-schema/src/synth.rs`. The editor's
-dropdowns and labels are generated from that list
-(`crates/oc-gui/frontend/src/data/synthCatalog.gen.ts`), so the editor offers
-every modulation source, destination, filter model, warp id and FX module that
-the engine accepts. The enum ids in this chapter match that catalog.
+The editor's dropdowns, labels, and numeric IDs are generated directly from the
+engine's parameter schema, so the editor offers every modulation source,
+destination, filter model, warp ID, and FX module that the engine accepts. The
+IDs in this chapter match that catalog.
 
 When you hold a note in a live audition, individual edits such as a cutoff
 change or a switch from saw to sine keep the note sounding. Switching to a
@@ -53,9 +51,7 @@ A patch belongs to the project. It does not point back into the factory bank.
 - **Rename…** renames the project preset and updates instrument references in the same undo step.
 - **Duplicate** and **Save as…** copy the preset's parameters and effect chain
   and point the players at the copy. The copy and the original are independent,
-  and an edit to one never changes the other. An engine test renders the
-  original track before and after editing the copy and requires identical
-  samples.
+  so editing one never changes the other.
 - **Save to library…** writes the effective patch to the user library under the
   name you enter. A file-backed OpenSynth voice is saved as native state, together
   with its wavetables and collected sample files, so it stays available when the
@@ -96,20 +92,17 @@ inserts, select the parent.
 
 ### Whole-patch load and the reset rule
 
-A load replaces the whole object in one undo entry: the parameters, the preset's
-`effects:` chain and the label. It does not merge with the previous
-values. Every key the loaded patch does not declare falls back to the patch
-default. The defaults are the table the `Init` patch uses, and they cover the
-oscillators, sub, filters, all four envelopes, the LFOs, the modulation slots,
-the macros and the step sequencer. For the same reason, `fx.count: 0` clears the
-synth FX rack. Loading A, then B, then A gives back A's exact parameter set; a
-Rust test compares the full preset snapshots.
+A load replaces the whole preset in one undo entry: the parameters, the
+preset's `effects:` chain, and its source label. It does not merge with
+previous values. Every key the loaded patch does not declare falls back to the
+`Init` default (covering oscillators, sub, filters, all four envelopes, LFOs,
+modulation slots, macros, and the step sequencer); likewise, `fx.count: 0`
+clears the synth FX rack. Loading A, then B, then A restores A's exact
+parameter set.
 
-The batch is canonical. Each key appears once, so loading the same patch twice
-leaves the same parameters. If a batch names a key the synth does not know, the
-whole batch is rejected and the error lists the key names. The message appears
-in the synth workbench itself (`role="alert"`) as well as in the global status
-bar.
+Each key appears once, so loading the same patch twice leaves the parameters
+unchanged. If a patch names an unknown key, the load is rejected and the error
+lists the unknown keys inside the synth editor as well as in the status bar.
 
 ### Browsing and audition
 
@@ -124,39 +117,29 @@ While a load is running, the header field, **LOAD** and the row auditions are
 disabled until the write returns, so a double click cannot submit two
 overlapping edits.
 
-The `▶` on a row auditions that patch without loading it. The candidate is
-rendered in full through the same graph as a preset preview, so its own
-`effects:` chain is applied. Its integrated loudness is then matched to the
-factory bank reference of −17.2 LUFS. The meter is BS.1770-4, the same one the
-renderer and the analysis tools use, and −17.2 LUFS is the median of the 62
-category patches measured on the audition figure. The gain is capped at
-−18/+12 dB and at 0.5 dBFS of peak headroom, so a very quiet patch becomes
-audible without clipping. Unmatched, the bank spreads over 14.9 dB of loudness;
-matched, the spread is under 0.4 dB, so when you step through the list you hear
-differences in timbre and not in level.
+The `▶` button on a row auditions that patch without loading it. The candidate
+is rendered with its own `effects:` chain and loudness-matched to the factory
+bank reference (−17.2 LUFS, with peak headroom protection) so stepping through
+the list lets you compare timbre rather than volume. See
+[Synth output levels](../synth-levels.md) for loudness details.
 
-An audition plays a bare patch. The candidate's own effect chain is present, but
-the track's insert effects, its bus and the master chain are not, because the
-browser has no track context. Every row plays the same six-note figure. A second
-audition replaces the first, and `■`, **Esc** or closing the browser stops it.
-The project does not change: there is no dirty flag and no undo entry, and the
-loaded preset stays as it was.
+An audition plays only the patch itself (including its built-in FX chain),
+without track inserts, buses, or master processing. Every row plays the same
+six-note phrase. Starting another audition replaces the current one, and `■`,
+**Esc**, or closing the browser stops it without modifying the project or undo
+history.
 
 ### User library
 
 The library lives in `~/.opencompose/presets`, or in the directory named by
-`OCP_PRESET_LIBRARY_DIR`. Each patch is one JSON file, `<name>.ocp-preset`, that
-holds the name, category, tags, provenance, parameters and effect chain. A save
-writes a temporary file in the same directory and publishes it with a rename, so
-an interrupted save leaves the previous file intact.
+`OCP_PRESET_LIBRARY_DIR`. Each patch is stored as a `.ocp-preset` file holding
+its name, category, tags, source label, parameters, and effect chain. Saves are
+written atomically so an interrupted save leaves the previous file intact.
 
-Saving under an existing name replaces that entry. The API also accepts
-`overwrite: false`, which refuses the save with a readable error; the tests use
-it to pin the duplicate-name policy. Two names that sanitize to the same file
-name get a stable hash suffix, so neither overwrites the other. A file that does
-not parse is skipped with a warning in the workbench, and the rest of the
-library still loads. When two files claim the same name, the first one is kept
-and the second produces a warning.
+Saving under an existing name replaces that entry. Two names that sanitize to
+the same filename receive distinct suffixes so neither overwrites the other.
+Unreadable files are skipped with a warning while the rest of the library
+loads, and duplicate names keep the first file with a warning.
 
 ## Oscillators
 
@@ -191,8 +174,8 @@ and `warp_var` is the secondary control of the shape. The second slot
 | `33`–`65` | FM, PD, AM and RM families; selectable, the readout is unchanged |
 | `66`–`69` | a flat `1 - amount` gain |
 
-The filter warps `17` and `18` behave as off until their coefficient law exists.
-The editor shows all 70 ids and marks the 35 that have no audible effect yet.
+Warp modes `17`–`18` and `33`–`65` currently have no audible effect and are
+marked inactive in the editor.
 
 Sub-oscillator keys are `sub.level`, `sub.semitones`, `sub.fine`, `sub.pan`,
 `sub.waveform` (`0` sine, `1` round rect, `2` triangle, `3` saw, `4` square,
@@ -277,7 +260,7 @@ with the same fields.
 | `lfo.bend` | retired whole-cycle phase skew |
 | `lfo.pitch` | LFO 1 only: direct vibrato depth in cents |
 
-The shape output is unipolar, 0–1. The `bipolar` flag of a mod slot recentres it.
+The shape output is unipolar, 0–1. The `bipolar` flag of a mod slot recenters it.
 Custom breakpoint contours can be authored directly as numeric arrays in `params`:
 
 ```ocp
@@ -300,7 +283,7 @@ The routes are `mod.1` … `mod.64`. Each one has these fields:
 | `mod.N.destination` | `0` filter cutoff, `1` pitch, `2` oscillator mix, `3` resonance, `4` stereo width, `5` pulse width A, `6` ring mod level, `7` wavetable position A, `8` oscillator B tuning, `9` filter drive, `10` oscillator C level, `11` wavetable position C, `12`–`14` filter 2 cutoff/resonance/drive, `15` voice amp, `16`–`21` warp and warp-2 amounts A/B/C, `22` wavetable position B, `23`–`34` source density/position/morph/bend A/B/C, `35` oscillator A level, `36` noise level, `37` sub level, `38` filter wet, `39` filter 2 wet |
 | `mod.N.amount` | −1…1 |
 | `mod.N.pitch_range` | 0…96 semitones (default `12`; full-scale pitch depth when destination is `1`) |
-| `mod.N.bipolar` | recentre a unipolar source on zero |
+| `mod.N.bipolar` | recenter a unipolar source on zero |
 | `mod.N.curve` | −1…1 shaping exponent around identity |
 | `mod.N.slew_up`, `mod.N.slew_down` | one-pole rise/fall in seconds |
 | `mod.N.aux`, `mod.N.aux_invert` | second source that multiplies the route depth: `0` none, `1`–`29` the source ids above plus one; `aux_invert` negates it |
@@ -373,13 +356,11 @@ names the file and the supported format.
 An import is a whole-patch load and follows the same rule as a load from the
 browser:
 
-- The backend parses the file and returns the whole patch as project parameters.
-  The frontend does no parsing.
 - Every value the file declares is applied, including its modulation routes and
   its internal FX rack (`fx.N.*`).
 - Parameters that the previous patch declared and the file does not are removed,
-  so they fall back to the patch default. The project preset's `effects:` chain
-  and label are replaced in the same undo entry.
+  so they fall back to defaults. The project preset's `effects:` chain and
+  source label are replaced in the same undo entry.
 - `wavetable.file` and `open_synth_state_file` are cleared, because the imported
   wavetable comes from the source file.
 - The imported file is not auditioned. Only a successful load changes the
@@ -413,5 +394,4 @@ How the mapping behaves:
   crossfade. Fully wet and fully dry are exact.
 
 The engine-side mapping and its limits are documented in
-[utility, split and frequency-shift effects](../fx-utils-split-bode.md). The
-originality policy is in [compatibility and originality](../compatibility.md).
+[utility, split and frequency-shift effects](../fx-utils-split-bode.md).
