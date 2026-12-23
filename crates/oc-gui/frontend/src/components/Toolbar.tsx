@@ -21,6 +21,7 @@ import { cursorBeat } from "../utils/cursorPosition";
 import { projectClock } from "../utils/projectClock";
 import { openMidiExportDialog, openMidiImportDialog } from "../stores/midiUi";
 import { openExportAudioDialog } from "../stores/exportAudio";
+import { openPlaythroughDialog } from "../stores/playthrough";
 import { clickStore } from "../stores/click";
 import { recordStore } from "../stores/record";
 import { automationWriteArmed, toggleAutomationWriteArm } from "../stores/automationWrite";
@@ -338,6 +339,9 @@ export function Toolbar() {
               <button class="toolbar-menu-item export-audio-menu-item" role="menuitem" onClick={() => { setFileMenuOpen(false); openExportAudioDialog("mix"); }}>
                 {i18n.t("toolbar.exportAudio")}
                 <kbd>{commandBindingLabel("file.exportAudio")}</kbd>
+              </button>
+              <button class="toolbar-menu-item record-playthrough-menu-item" role="menuitem" onClick={() => { setFileMenuOpen(false); openPlaythroughDialog(); }}>
+                {i18n.t("toolbar.recordPlaythroughMenu")}
               </button>
             </div>
           </Show>
@@ -759,6 +763,18 @@ export function Toolbar() {
       >
         <svg width="15" height="15" viewBox="0 0 14 14" fill="none">
           <path d="M2 3.5h10M2 7h10M2 10.5h6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+        </svg>
+      </button>
+      <button
+        class="toolbar-btn playthrough-btn"
+        aria-label={i18n.t("toolbar.recordPlaythrough")}
+        onClick={() => openPlaythroughDialog()}
+        {...useTooltip(() => i18n.t("toolbar.recordPlaythrough"))}
+      >
+        <svg width="15" height="15" viewBox="0 0 15 15" fill="none">
+          <rect x="1.5" y="2.8" width="9.2" height="9.4" rx="1.5" stroke="currentColor" stroke-width="1.25"/>
+          <path d="M10.7 5.8l2.8-1.6v6.6l-2.8-1.6" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/>
+          <path d="M5.2 5.6l3 1.9-3 1.9V5.6z" fill="currentColor"/>
         </svg>
       </button>
       <button

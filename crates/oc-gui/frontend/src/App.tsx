@@ -46,6 +46,8 @@ import { CodeIcon, PlugIcon, SparkIcon, StoreIcon } from "./components/icons";
 import { MidiImportDialog } from "./components/MidiImportDialog";
 import { MidiExportDialog } from "./components/MidiExportDialog";
 import { ExportAudioDialog } from "./components/ExportAudioDialog";
+import { PlaythroughDialog } from "./components/PlaythroughDialog";
+import { playthroughStore } from "./stores/playthrough";
 import { HistoryPanel } from "./components/HistoryPanel";
 import { briefText } from "./stores/historyText";
 import { bytesText } from "./utils/bytesText";
@@ -834,6 +836,11 @@ export default function App() {
             onClose={() => exportAudioStore.close()}
           />
         )}
+      </Show>
+
+      {/* Project playthrough MP4 preview dialog */}
+      <Show when={playthroughStore.open()}>
+        <PlaythroughDialog onClose={() => playthroughStore.close()} />
       </Show>
 
       {/* Preferences bundle: export, or a confirmed import with its report */}

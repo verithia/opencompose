@@ -735,6 +735,8 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             commands::cancel_export,
             commands::export_target_exists,
             commands::export_capabilities,
+            commands::playthrough_capabilities,
+            commands::export_playthrough,
             commands::reveal_export,
             commands::transport_play,
             commands::transport_pause,

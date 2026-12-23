@@ -19,6 +19,7 @@ import { clickStore } from "./click";
 import { themeStore } from "./theme";
 import { uiScaleStore } from "./uiScale";
 import { openExportAudioDialog } from "./exportAudio";
+import { openPlaythroughDialog } from "./playthrough";
 import { openMidiExportDialog, openMidiImportDialog } from "./midiUi";
 import {
   moveProjectDialog, newProjectDialog, openAlignedStemsDialog, openFileDialog, saveAsFileDialog, saveFileDialog,
@@ -469,6 +470,14 @@ export const COMMANDS: readonly Command[] = [
     defaultBinding: { key: "e", mod: true, shift: false, alt: false },
     guard: "none",
     run: () => openExportAudioDialog("mix"),
+  },
+  {
+    id: "file.recordPlaythrough",
+    labelKey: "command.file.recordPlaythrough",
+    category: "file",
+    defaultBinding: null,
+    guard: "none",
+    run: () => openPlaythroughDialog(),
   },
   {
     id: "file.exportMidi",
