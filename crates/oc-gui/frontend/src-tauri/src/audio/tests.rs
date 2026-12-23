@@ -574,6 +574,7 @@ fn simulated_device_catches_up_on_blocks_a_late_wake_missed() {
     assert_eq!(stalled.played, 2 * SimulatedDeviceClock::MAX_BURST);
 }
 
+#[track_caller]
 fn wait_for_audio(mut condition: impl FnMut() -> bool) {
     let start = std::time::Instant::now();
     while !condition() {
@@ -752,6 +753,26 @@ fn review_project_audition_lifecycle() {
     audio.simulate_output = true;
     audio.resource_root = path.parent().map(std::path::Path::to_path_buf);
     let mut plugins = std::collections::HashMap::new();
+    // Dispatch queues Play. Check its own acknowledgement before accepting
+    // audio so a ready flag or samples from the previous preview cannot pass.
+    let wait_for_preview = |audio: &mut AudioState, first_quarter: f64| {
+        let playback = &audio.render_thread.as_ref().unwrap().playback;
+        let request = playback.position_requested.load(Ordering::Acquire);
+        wait_for_audio(|| {
+            playback.position_applied.load(Ordering::Acquire) == request
+                && playback.ready.load(Ordering::Acquire)
+        });
+        let heard = audio.simulated_output_heard_blocks();
+        // A lowered phrase can include leading silence. Check its restart
+        // before waiting for a later note to reach the simulated device.
+        wait_for_audio(|| {
+            let snapshot = audio.transport_snapshot(&clock).unwrap();
+            snapshot.playing
+                && snapshot.position_beats > first_quarter
+                && snapshot.position_beats < first_quarter + 4.0
+        });
+        wait_for_audio(|| audio.simulated_output_heard_blocks() > heard);
+    };
     for preset in &project.presets {
         let audition = preset_audition_project(&project, &preset.name).unwrap();
         audio.stop();
@@ -759,24 +780,7 @@ fn review_project_audition_lifecycle() {
         audio
             .preview_track(&audition, 0, &mut plugins, path.parent())
             .unwrap();
-        assert!(
-            audio
-                .render_thread
-                .as_ref()
-                .unwrap()
-                .playback
-                .ready
-                .load(Ordering::Acquire)
-        );
-        wait_for_audio(|| {
-            audio
-                .simulated_output
-                .as_ref()
-                .unwrap()
-                .nonzero
-                .load(Ordering::Acquire)
-        });
-        wait_for_audio(|| audio.transport_snapshot(&clock).unwrap().position_beats > 0.0);
+        wait_for_preview(&mut audio, 0.0);
         eprintln!(
             "preset={} ready_ms={}",
             preset.name,
@@ -786,31 +790,14 @@ fn review_project_audition_lifecycle() {
     for (index, track) in project.tracks.iter().enumerate() {
         audio.stop();
         audio.seek(64.0, &clock).unwrap();
+        let first_quarter = track_preview_range_quarters(&project, index, &clock)
+            .unwrap()
+            .map_or(0.0, |(start, _)| start);
         let start = std::time::Instant::now();
         audio
             .preview_track(&project, index, &mut plugins, path.parent())
             .unwrap();
-        assert!(
-            audio
-                .render_thread
-                .as_ref()
-                .unwrap()
-                .playback
-                .ready
-                .load(Ordering::Acquire)
-        );
-        wait_for_audio(|| {
-            let position = audio.transport_snapshot(&clock).unwrap().position_beats;
-            position > 0.0 && position < 4.0
-        });
-        wait_for_audio(|| {
-            audio
-                .simulated_output
-                .as_ref()
-                .unwrap()
-                .nonzero
-                .load(Ordering::Acquire)
-        });
+        wait_for_preview(&mut audio, first_quarter);
         eprintln!(
             "track={} restart_ready_ms={}",
             track.name,
