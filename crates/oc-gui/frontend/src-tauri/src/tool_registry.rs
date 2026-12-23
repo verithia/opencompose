@@ -947,7 +947,10 @@ mod tests {
         let compare = panel_tool("audio_compare").unwrap();
         let description = compare.description.to_lowercase();
         assert!(
-            description.contains("both analyzed signals must share a sample rate"),
+            description.contains("resample the candidate to the reference rate by default")
+                && description.contains("comparison_sample_rate")
+                && description.contains("allow_mismatch=false")
+                && description.contains("whole-file comparisons are strict by default"),
             "{}",
             compare.description
         );

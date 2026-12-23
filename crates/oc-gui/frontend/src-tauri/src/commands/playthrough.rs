@@ -808,7 +808,7 @@ impl PlaythroughTimeline {
 
     fn clock_labels(&self, sec: f64) -> Option<(String, String)> {
         let q = self.clock.quarter_at_seconds(sec.max(0.0)).ok()?;
-        let bb = self.clock.bar_beat_at_quarter(q).ok()?;
+        let bb = self.clock.bar_beat_floor_at_quarter(q).ok()?;
         let bpm = self.clock.tempo_at_quarter(q).ok()?;
         let meter = self.clock.meter_at_bar(bb.bar).ok()?;
         Some((
