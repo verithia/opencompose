@@ -828,7 +828,7 @@ pub use hosted_receiver::{
 };
 mod synth_control;
 mod window;
-pub use window::WindowError;
+pub use window::{PreparedClock, WindowError};
 pub mod lowering;
 pub mod ops;
 pub mod preview;
