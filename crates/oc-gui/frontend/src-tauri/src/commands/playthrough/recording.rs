@@ -58,17 +58,42 @@ fn view_error(error: tauri::Error) -> ExportError {
     ExportError::Failed(format!("Timeline capture failed: {error}"))
 }
 
+struct Viewport {
+    width: f64,
+    height: f64,
+    zoom: f64,
+}
+
+fn viewport(plan: CapturePlan) -> Viewport {
+    // Keep the editor's row geometry independent of the encoded resolution.
+    let aspect = f64::from(plan.spec.width) / f64::from(plan.spec.height);
+    let layout_width = ((plan.tracks as f64 * 28.0 + 128.0) * aspect)
+        .clamp(f64::from(plan.spec.width.max(1280)), 2560.0)
+        .min(1600.0 * aspect)
+        .round();
+    // Scrolling repaints every visible label at the backing scale. Shrink
+    // the surface before painting, but keep the smallest 10 px captions
+    // above the webview's minimum font size to avoid clipping their rows.
+    let width = f64::from(plan.spec.width)
+        .min(layout_width)
+        .max((layout_width * 0.625).ceil());
+    Viewport {
+        width,
+        height: (width / aspect).round(),
+        zoom: width / layout_width,
+    }
+}
+
 pub(super) fn open(
     app: &tauri::AppHandle,
     plan: CapturePlan,
     cancel: &CancelToken,
 ) -> Result<View, ExportError> {
-    // Give dense projects room for the actual track controls before downsampling.
-    let aspect = f64::from(plan.spec.width) / f64::from(plan.spec.height);
-    let width = ((plan.tracks as f64 * 28.0 + 128.0) * aspect)
-        .clamp(f64::from(plan.spec.width.max(1280)), 2560.0)
-        .min(1600.0 * aspect)
-        .round();
+    let Viewport {
+        width,
+        height,
+        zoom,
+    } = viewport(plan);
     let (tx, rx) = mpsc::channel();
     let options = serde_json::to_string(&plan).map_err(|e| e.to_string())?;
     let view = View(
@@ -77,19 +102,25 @@ pub(super) fn open(
             .focused(false)
             .decorations(false)
             .skip_taskbar(true)
-            .inner_size(width, (width / aspect).round())
+            .inner_size(width, height)
             .background_throttling(BackgroundThrottlingPolicy::Disabled)
             .initialization_script(format!("window.__ocPlaythrough = {options}"))
-            .on_page_load(move |_, load| {
-                if matches!(load.event(), PageLoadEvent::Finished) {
-                    let _ = tx.send(());
+            .on_page_load(move |window, load| match load.event() {
+                PageLoadEvent::Started if zoom < 1.0 => {
+                    if let Err(error) = window.set_zoom(zoom) {
+                        let _ = tx.send(Err(view_error(error)));
+                    }
                 }
+                PageLoadEvent::Finished => {
+                    let _ = tx.send(Ok(()));
+                }
+                _ => {}
             })
             .build()
             .map_err(view_error)?,
         plan.spec,
     );
-    wait(rx, Instant::now() + TIMEOUT, cancel)?;
+    wait(rx, Instant::now() + TIMEOUT, cancel)??;
     Ok(view)
 }
 
@@ -151,4 +182,40 @@ enum FrameState {
     Pending,
     Changed,
     Failed,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::playthrough::VideoSpec;
+
+    #[test]
+    fn dense_arrangements_keep_their_logical_width_on_a_smaller_surface() {
+        let plan = CapturePlan {
+            duration: 120.0,
+            content_epoch: 1,
+            tracks: 36,
+            spec: VideoSpec {
+                width: 1280,
+                height: 720,
+                fps: 30,
+            },
+        };
+        let view = viewport(plan);
+        assert_eq!((view.width, view.height), (1280.0, 720.0));
+        assert!((view.width / view.zoom - 2020.0).abs() < 0.01);
+        let short = viewport(CapturePlan { tracks: 3, ..plan });
+        assert_eq!(short.zoom, 1.0);
+        let crowded = viewport(CapturePlan {
+            spec: VideoSpec {
+                width: 640,
+                height: 360,
+                fps: 30,
+            },
+            tracks: 1000,
+            ..plan
+        });
+        assert_eq!((crowded.width, crowded.height), (1600.0, 900.0));
+        assert_eq!(crowded.width / crowded.zoom, 2560.0);
+    }
 }

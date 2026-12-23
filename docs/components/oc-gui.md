@@ -485,7 +485,10 @@ scrolling stay independent of the export. The last frame holds the end
 position even when the audio ends between video frames.
 
 The recording view commits layout and waits for fonts and requested sample
-peaks. The host captures only this webview, with one frame in flight.
+peaks. Dense projects keep enough layout width for track controls. The
+recording window scales that layout to the output width before WebKit
+paints it, with a lower bound on zoom to keep small captions readable.
+The host captures only this webview, with one frame in flight.
 WebKit on macOS and Linux supplies pixels for a BGRA pipe. WebView2 supplies
 PNG frames that FFmpeg scales. The existing export reservation, cancellation
 token and publication checks protect the destination. A closed view, stale

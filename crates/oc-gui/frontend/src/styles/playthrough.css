@@ -1,6 +1,10 @@
 .playthrough .split-top { height: 100%; }
 .playthrough :is(.clip-scroll, .timeline-lanes) { overflow: hidden; }
 .playthrough .clip-row { overflow-y: clip; }
+/* Captions and thumbnail SVGs already clip their contents. Keep the
+   rounded clip edge without masking every child again on each scroll. */
+.playthrough .clip-use { overflow: visible; }
+.playthrough .clip-use small { max-width: calc(100% - 4px); overflow: hidden; white-space: nowrap; }
 .playthrough .clip-placements {
   --clip-caption-height: clamp(0px, calc(var(--row-height) - 16px), 18px);
   --picture-bottom: 1px;
