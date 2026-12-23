@@ -52,6 +52,7 @@ pub fn compile_segments(
         points: clip.points.clone(),
         value_mapping: clip.value_mapping,
         preserve_discontinuities: clip.preserve_discontinuities,
+        continuous_pitch: false,
     };
     if lane.value_mapping.is_some() {
         validate_mapped_bounds("factor", Some("gain"), Some(authored_mapped_bounds(&lane)?))?;

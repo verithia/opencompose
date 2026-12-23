@@ -93,6 +93,7 @@ pub(super) struct SynthLanes {
 }
 
 mod patch_lanes;
+pub(in crate::interpret) mod pitch_lanes;
 
 pub(super) struct AutomationContext<'a> {
     pub channel: u8,
@@ -142,6 +143,26 @@ pub(super) fn interpret_automation(
                     settings,
                     normalization,
                     track_index,
+                },
+                events,
+            )?;
+            continue;
+        }
+        if !routed_bends
+            && patch_param.is_none()
+            && profile.control_cc14(&lane.param).is_none()
+            && profile.control_cc(&lane.param).is_none()
+            && automation_param_to_cc(&lane.param).is_none()
+            && oc_dsl::automation::is_pitch_bend_lane(&lane.param)
+        {
+            pitch_lanes::push(
+                lane,
+                pitch_lanes::PitchContext {
+                    track_name: &track.name,
+                    channel,
+                    track_index,
+                    clock,
+                    settings,
                 },
                 events,
             )?;
@@ -205,26 +226,11 @@ pub(super) fn interpret_automation(
             } else if matches!(
                 normalize_param_name(&lane.param).as_str(),
                 "pressure" | "aftertouch" | "channelpressure"
-            ) {
-                if let Some(pressure) = param_value_to_midi(&point.value) {
-                    events.push(MidiEvent {
-                        time_samples,
-                        event: MidiMessage::ChannelPressure { channel, pressure },
-                        track_index,
-                    });
-                }
-            } else if !routed_bends && oc_dsl::automation::is_pitch_bend_lane(&lane.param) {
-                let value = oc_dsl::controller::BendInterval::from_point(&point.value)
-                    .and_then(|interval| interval.to_wire(settings.pitch_bend_range))
-                    .map_err(|reason| {
-                        format!(
-                            "{} pitch bend at ±{}st: {reason}",
-                            track.name, settings.pitch_bend_range
-                        )
-                    })?;
+            ) && let Some(pressure) = param_value_to_midi(&point.value)
+            {
                 events.push(MidiEvent {
                     time_samples,
-                    event: MidiMessage::PitchBend { channel, value },
+                    event: MidiMessage::ChannelPressure { channel, pressure },
                     track_index,
                 });
             }

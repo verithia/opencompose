@@ -65,6 +65,80 @@ fn release(e: &Span, note: &score::NoteEvent) -> Result<Rational> {
     Ok(e.start.checked_add(gate)?.min(e.window_end))
 }
 
+struct WheelPoint {
+    at: Rational,
+    semitones: f64,
+    curve: Curve,
+    tension: f64,
+    curvature: f64,
+}
+
+struct WheelLane {
+    continuous: bool,
+    start: Option<Rational>,
+    end: Option<Rational>,
+    points: Vec<WheelPoint>,
+}
+
+impl WheelLane {
+    fn value_at(&self, at: Rational, open_right: bool) -> f64 {
+        let Some(first) = self.points.first() else {
+            return 0.0;
+        };
+        let index = if open_right {
+            self.points.partition_point(|p| p.at < at)
+        } else {
+            self.points.partition_point(|p| p.at <= at)
+        };
+        if index == 0 {
+            return first.semitones;
+        }
+        let from = &self.points[index - 1];
+        let Some(to) = self.points.get(index) else {
+            return from.semitones;
+        };
+        if from.curve == Curve::Stairs
+            || !self.continuous
+            || self.start.is_none()
+            || to.at <= from.at
+        {
+            return from.semitones;
+        }
+        let span = to.at.to_f64() - from.at.to_f64();
+        if span <= 0.0 {
+            return from.semitones;
+        }
+        let position = ((at.to_f64() - from.at.to_f64()) / span).clamp(0.0, 1.0);
+        from.semitones
+            + (to.semitones - from.semitones)
+                * crate::automation::segment_shape(
+                    from.curve,
+                    from.tension,
+                    from.curvature,
+                    position,
+                )
+    }
+
+    fn overlaps(&self, start: Rational, end: Rational) -> Option<(Rational, Rational)> {
+        let lo = self.start.map_or(start, |s| start.max(s));
+        let hi = self.end.map_or(end, |e| end.min(e));
+        (lo < hi).then_some((lo, hi))
+    }
+
+    fn samples_in(&self, lo: Rational, hi: Rational) -> impl Iterator<Item = f64> + '_ {
+        let head = self.value_at(lo, false);
+        let tail = self.value_at(hi, true);
+        let interior = self
+            .points
+            .iter()
+            .filter(move |p| p.at > lo && p.at < hi)
+            .map(|p| p.semitones);
+        std::iter::once(head)
+            .chain(interior)
+            .chain(std::iter::once(tail))
+    }
+}
+
 pub(super) fn check(
     track: &score::Track,
     preset: &score::PresetDef,
@@ -73,20 +147,22 @@ pub(super) fn check(
     fragment: Option<&cache::Fragment>,
 ) -> Result<()> {
     let fail = |form| gap(instance.label(), form);
-    let lane = track
+    let pitch_lanes: Vec<_> = track
         .automation()
-        .find(|lane| is_pitch_bend_lane(&lane.param));
+        .filter(|lane| !lane.muted && is_pitch_bend_lane(&lane.param))
+        .collect();
+    let has_lane = !pitch_lanes.is_empty();
     let phrase = &track.phrases[0];
     // Only ordinary playback can supply a fragment. Mixer pruning clears
     // all notes. A pruned check cannot prove a later audible performance.
     let proof = fragment.filter(|f| {
-        mpe.is_none() && lane.is_none() && phrase.events.len() == f.track.phrases[0].events.len()
+        mpe.is_none() && !has_lane && phrase.events.len() == f.track.phrases[0].events.len()
     });
     if proof.is_some_and(|f| f.checked_without_lane.get().is_some()) {
         return Ok(());
     }
     crate::probe::record(crate::probe::Stage::Ownership);
-    let has_pitch = lane.is_some() || phrase.events.iter().any(|n| n.pitch_bend.is_some());
+    let has_pitch = has_lane || phrase.events.iter().any(|n| n.pitch_bend.is_some());
     if has_pitch
         && preset
             .params
@@ -112,8 +188,22 @@ pub(super) fn check(
             .validate(range)
             .map_err(|_| fail(PlaybackGap::BendRange))
     };
-    let mut wheel = Vec::new();
-    if let Some(lane) = lane {
+    let mut wheel_lanes = Vec::with_capacity(pitch_lanes.len());
+    for lane in &pitch_lanes {
+        let (start, end) = match &lane.time_range {
+            Some(range) => (
+                Some(
+                    range
+                        .start
+                        .exact()
+                        .ok_or(LowerError::InvalidProject)?
+                        .musical,
+                ),
+                Some(range.end.exact().ok_or(LowerError::InvalidProject)?.musical),
+            ),
+            None => (None, None),
+        };
+        let mut points = Vec::with_capacity(lane.points.len());
         for point in &lane.points {
             let at = point
                 .position
@@ -123,8 +213,21 @@ pub(super) fn check(
             let interval = BendInterval::from_point(&point.value)
                 .map_err(|_| fail(PlaybackGap::ParameterValue))?;
             validate(interval)?;
-            wheel.push((at, interval.semitones()));
+            points.push(WheelPoint {
+                at,
+                semitones: interval.semitones(),
+                curve: point.curve,
+                tension: point.tension.unwrap_or(1.0),
+                curvature: point.curvature.unwrap_or(0.0),
+            });
         }
+        points.sort_by_key(|p| p.at);
+        wheel_lanes.push(WheelLane {
+            continuous: lane.continuous_pitch,
+            start,
+            end,
+            points,
+        });
     }
     let zones = mpe.filter(|z| {
         z.enabled() && preset.plugin.as_deref() == Some(oc_device_schema::synth::SYNTH_PLUGIN_ID)
@@ -163,7 +266,7 @@ pub(super) fn check(
             if active.sounding.is_some_and(|off| off > start)
                 && (active.bent
                     || note.pitch_bend.is_some()
-                    || (lane.is_some() && active.automatic != automatic))
+                    || (has_lane && active.automatic != automatic))
             {
                 return Err(fail(PlaybackGap::WheelOwnership));
             }
@@ -202,23 +305,32 @@ pub(super) fn check(
         {
             return Err(fail(PlaybackGap::WheelOwnership));
         }
-        let first = wheel.partition_point(|&(at, _)| at <= start);
-        let held = wheel[..first].last().map_or(0., |p| p.1);
-        if automatic && lane.is_some() {
+        if automatic && has_lane {
             // Only disjoint note offsets can reach this point on one wheel.
-            // Check the chased interval and every change during the note.
-            for value in std::iter::once(held)
-                .chain(wheel[first..].iter().take_while(|p| p.0 < end).map(|p| p.1))
-            {
-                validate(BendInterval::from_semitones(value + offset.semitones()))?;
+            // Check the chased interval, every interior anchor, and the right
+            // limit of each overlapping segment (curves stay within [0, 1]).
+            validate(offset)?;
+            for lane in &wheel_lanes {
+                if let Some((lo, hi)) = lane.overlaps(start, end) {
+                    for value in lane.samples_in(lo, hi) {
+                        validate(BendInterval::from_semitones(value + offset.semitones()))?;
+                    }
+                }
             }
         } else {
             validate(offset)?;
             if member.is_none()
                 && channel == default
-                && (held != 0.
-                    || wheel.get(first).is_some_and(|p| p.0 < end)
-                    || wheel[..first].last().is_some_and(|p| p.0 == start))
+                && wheel_lanes.iter().any(|lane| {
+                    lane.start == Some(start)
+                        || lane
+                            .points
+                            .iter()
+                            .any(|p| lane.start.is_none() && p.at == start)
+                        || lane
+                            .overlaps(start, end)
+                            .is_some_and(|(lo, hi)| lane.samples_in(lo, hi).any(|v| v != 0.0))
+                })
             {
                 return Err(fail(PlaybackGap::WheelOwnership));
             }

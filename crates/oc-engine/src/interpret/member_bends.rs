@@ -43,9 +43,9 @@ impl MemberBends {
             {
                 continue;
             }
-            for (sample, point) in lane_points(source, clock, settings.sample_rate)? {
-                let interval =
-                    BendInterval::from_point(&point.value).map_err(|error| error.to_string())?;
+            for (sample, interval) in
+                super::automation::pitch_lanes::sample_lane(source, clock, settings.sample_rate)?
+            {
                 lane.push((sample, interval));
             }
         }

@@ -3036,9 +3036,11 @@ fn validate_automation_lanes<'a>(
         };
         let encoded_parameter =
             crate::automation::decode_plugin_automation_param(&lane.param).is_some();
+        let pitch_bend =
+            lane.continuous_pitch && crate::automation::is_pitch_bend_lane(&lane.param);
         if !typed_address
             && ((lane.value_mapping.is_some() && !effect_target)
-                || (compact_curve && !effect_target && !encoded_parameter))
+                || (compact_curve && !effect_target && !encoded_parameter && !pitch_bend))
         {
             errors.push(ValidationError::InvalidAutomationLane {
                 owner:owner.to_string(),lane:lane.param.clone(),
@@ -3126,7 +3128,9 @@ fn validate_automation_lanes<'a>(
         } else if effect_lane {
             validate_effect_lane(lane, effects, owner, synth, errors);
         } else if lane.smoothing_ms != 0.0
-            || (!encoded_parameter && lane.points.iter().any(|point| point.curve != Curve::Linear))
+            || (!encoded_parameter
+                && !pitch_bend
+                && lane.points.iter().any(|point| point.curve != Curve::Linear))
         {
             errors.push(ValidationError::InvalidAutomationLane {
                 owner: owner.to_string(),

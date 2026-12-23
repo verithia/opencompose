@@ -53,7 +53,7 @@
 | 总线插入效果器 | `bus(hall).fx(air).mix` |
 | 主输出电平 | `master.vol` |
 
-其他写法见[地址](manual/syntax.md#addresses)。播放适配器会拒绝辅助输出自动化、路由电平和声像。弯音点需写 `st` 或 `ct`。连续弯音斜坡也可能导致无法播放。
+其他写法见[地址](manual/syntax.md#addresses)。播放适配器会拒绝辅助输出自动化、路由电平和声像。弯音点需写 `st` 或 `ct`，且需位于预设的 `bend_range:` 范围内；阶梯与连续曲线均可在普通 MIDI 通道和 MPE 成员通道上平滑播放。
 
 ### 获取托管乐器的控件
 
