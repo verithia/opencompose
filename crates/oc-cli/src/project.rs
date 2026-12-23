@@ -75,12 +75,26 @@ pub fn read(input: &Path) -> Result<Project> {
     checked(&bytes(input)?)
 }
 
-pub enum RenderPurpose {
+pub fn named_row<'a>(names: impl Iterator<Item = &'a str>, track: &str) -> Result<usize> {
+    let mut matches = names.enumerate().filter(|(_, name)| *name == track);
+    let (index, _) = matches
+        .next()
+        .with_context(|| format!("track '{track}' not found"))?;
+    ensure!(
+        matches.next().is_none(),
+        "Ambiguous playlist track '{track}'"
+    );
+    Ok(index)
+}
+
+pub enum RenderPurpose<'a> {
+    Bounce(&'a str),
     Score(ScorePurpose),
     Stems,
 }
 
 pub struct RenderInput {
+    pub bounce_tracks: Vec<usize>,
     pub score: ast::Project,
     pub document: Option<Project>,
     pub stem_groups: Option<oc_engine::render::StemGroups>,
@@ -89,13 +103,22 @@ pub struct RenderInput {
 
 pub fn render(
     input: &Path,
-    purpose: RenderPurpose,
+    purpose: RenderPurpose<'_>,
     sample_rate: Option<u32>,
 ) -> Result<RenderInput> {
     let data = bytes(input)?;
     if data.starts_with(b"OCPC") || (!data.is_empty() && b"OCPC".starts_with(&data)) {
+        let score = compressed::decode_project_with_limits(&data, CodecLimits::default())?;
+        let bounce_tracks = match purpose {
+            RenderPurpose::Bounce(name) => vec![named_row(
+                score.tracks.iter().map(|t| t.name.as_str()),
+                name,
+            )?],
+            _ => Vec::new(),
+        };
         return Ok(RenderInput {
-            score: compressed::decode_project_with_limits(&data, CodecLimits::default())?,
+            score,
+            bounce_tracks,
             document: None,
             stem_groups: None,
             missing_sfz_samples: Vec::new(),
@@ -113,7 +136,22 @@ pub fn render(
     let caps = oc_engine::authored_routes::capabilities(&document.project, rate, Some(root(input)))
         .map_err(anyhow::Error::msg)?;
     diagnostics::require_valid(&authored::validation::validate_with(&document, &caps))?;
+    let mut bounce_tracks = Vec::new();
     let (score, stem_groups) = match purpose {
+        RenderPurpose::Bounce(name) => {
+            let rows = &document.project.tracks;
+            let index = named_row(rows.iter().map(|t| t.name.as_str()), name)?;
+            let export = document
+                .project
+                .lower_with_contributions_and_capabilities(&caps)?;
+            let (score, sources) = export.into_row_taps(rows[index].id)?;
+            ensure!(
+                !sources.is_empty(),
+                "Track '{name}' has no active playback sources"
+            );
+            bounce_tracks = sources;
+            (score, None)
+        }
         RenderPurpose::Score(purpose) => (
             document.project.lower_with_capabilities(purpose, &caps)?,
             None,
@@ -128,6 +166,7 @@ pub fn render(
         oc_engine::authored_routes::missing_sfz_samples(&document.project, Some(root(input)))
             .map_err(anyhow::Error::msg)?;
     Ok(RenderInput {
+        bounce_tracks,
         score,
         document: Some(document.project),
         stem_groups,
@@ -411,71 +450,6 @@ pub fn validate_playback(document: &Project, input: &Path) -> Result<()> {
 
 pub use diagnostics::check;
 
-/// Playlist rows may contain multiple instruments, and a reused definition
-/// may sound on several rows. A single-track operation needs a one-to-one
-/// mapping. Selecting a row must never include a neighbor's performance.
-pub fn track_index(project: &Project, score: &ast::Project, row_index: usize) -> Result<usize> {
-    use authored::{
-        ClipContent, PlacedContent,
-        lowering::{instance_key, performance_key},
-    };
-    let row = project
-        .tracks
-        .get(row_index)
-        .context("Unknown track index")?;
-    let mut keys = std::collections::BTreeSet::new();
-    let shared: std::collections::HashMap<_, _> = project.clips.iter().map(|c| (c.id, c)).collect();
-    let other_uses: std::collections::HashSet<_> = project
-        .tracks
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| *i != row_index)
-        .filter(|(_, row)| !row.muted)
-        .flat_map(|(_, row)| row.placements.iter().filter(|placement| !placement.muted))
-        .filter_map(|p| match &p.content {
-            PlacedContent::Shared(r) => r.id,
-            _ => None,
-        })
-        .collect();
-    for placement in &row.placements {
-        if row.muted || placement.muted {
-            continue;
-        }
-        let clip = match &placement.content {
-            PlacedContent::Inline(c) => c.as_ref(),
-            PlacedContent::Shared(r) => shared
-                .get(&r.id.context("Unknown clip")?)
-                .copied()
-                .context("Missing clip")?,
-        };
-        match &clip.content {
-            ClipContent::Instrument(content) => {
-                for entry in &content.instruments {
-                    keys.insert(performance_key(&clip.name, &entry.name, placement.id));
-                }
-            }
-            ClipContent::Sample(_) => {
-                if other_uses.contains(&clip.id) {
-                    bail!("Track '{}' shares a source with another row", row.name);
-                }
-                keys.insert(instance_key(&clip.name, "sample"));
-            }
-            ClipContent::Automation(_) => {}
-        }
-    }
-    if keys.len() != 1 {
-        bail!(
-            "Track '{}' must select exactly one playback source",
-            row.name
-        );
-    }
-    score
-        .tracks
-        .iter()
-        .position(|t| keys.contains(&t.name))
-        .context("Track has no active source")
-}
-
 pub fn dataset(input: &Path) -> Result<Project, String> {
     let imported = oc_data::midi2dsl::midi_for_authoring(input)?;
     oc_data::midi2dsl::validate_dataset_summary(&imported.summary)?;
@@ -607,8 +581,7 @@ pub fn randomize(
 /// A preset's main inserts run on a dedicated stage before its fader.
 /// For inspection only, put that exact chain on the source so the dry
 /// pass measures the signal at the leveler. A shared bus is never eligible.
-pub fn level_source(project: &Project, score: &mut ast::Project, row: usize) -> Result<String> {
-    let index = track_index(project, score, row)?;
+pub fn level_source(project: &Project, score: &mut ast::Project, index: usize) -> Result<String> {
     let source = &mut score.tracks[index];
     let schedule = project.schedule()?;
     let chain = schedule

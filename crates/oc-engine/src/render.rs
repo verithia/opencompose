@@ -1015,24 +1015,42 @@ pub fn render_track_post_fx_range(
     from_beat: f64,
     to_beat: f64,
 ) -> Result<Vec<f32>, String> {
-    if track >= project.tracks.len() {
-        return Err(format!("track {track} out of range"));
-    }
-    if !from_beat.is_finite() || !to_beat.is_finite() {
+    render_tracks_post_fx_range(
+        project,
+        soundfont_path,
+        plugin_instances,
+        &[track],
+        from_beat..to_beat,
+        RenderOptions {
+            resource_root,
+            ..RenderOptions::new(sample_rate, Default::default())
+        },
+    )
+}
+
+/// Sum a row's physical source taps in one graph pass. The beat interval
+/// is half open. Detector-only inputs never enter the returned sum.
+pub fn render_tracks_post_fx_range(
+    project: &Project,
+    soundfont_path: &Path,
+    plugin_instances: &mut HashMap<String, ClapInstance>,
+    tracks: &[usize],
+    beats: std::ops::Range<f64>,
+    options: RenderOptions<'_>,
+) -> Result<Vec<f32>, String> {
+    if !beats.start.is_finite() || !beats.end.is_finite() {
         return Err("bounce range must be finite".into());
     }
     let clock = oc_dsl::timing::ProjectClock::new(&project.properties)?;
-    let start_sample = clock.sample_at_quarter(from_beat, sample_rate)?;
-    let end_sample = clock.sample_at_quarter(to_beat, sample_rate)?;
-    render_track_post_fx_frame_range(
+    let start = clock.sample_at_quarter(beats.start, options.sample_rate)?;
+    let end = clock.sample_at_quarter(beats.end, options.sample_rate)?;
+    render_post_fx_taps(
         project,
         soundfont_path,
-        sample_rate,
         plugin_instances,
-        resource_root,
-        track,
-        start_sample,
-        end_sample,
+        tracks,
+        start..end,
+        options,
     )
 }
 
@@ -1077,46 +1095,67 @@ pub fn render_track_post_fx_with_options(
     range: TrackRenderRange,
     options: RenderOptions<'_>,
 ) -> Result<Vec<f32>, String> {
-    let TrackRenderRange {
-        track,
-        start_sample,
-        end_sample,
-    } = range;
-    let RenderOptions {
-        sample_rate,
-        resource_root,
-        workers,
-        ..
-    } = options;
-    if track >= project.tracks.len() {
+    render_post_fx_taps(
+        project,
+        soundfont_path,
+        plugin_instances,
+        &[range.track],
+        range.start_sample..range.end_sample,
+        options,
+    )
+}
+
+fn render_post_fx_taps(
+    project: &Project,
+    soundfont_path: &Path,
+    plugin_instances: &mut HashMap<String, ClapInstance>,
+    tracks: &[usize],
+    frames: std::ops::Range<u64>,
+    options: RenderOptions<'_>,
+) -> Result<Vec<f32>, String> {
+    if tracks.is_empty() {
+        return Err("bounce needs at least one playback source".into());
+    }
+    if let Some(track) = tracks.iter().find(|&&i| i >= project.tracks.len()) {
         return Err(format!("track {track} out of range"));
     }
-    if sample_rate == 0 || end_sample <= start_sample {
+    if options.sample_rate == 0 || frames.is_empty() {
         return Err("bounce needs a positive sample rate and an end after its start".into());
     }
     let mut neutral;
-    let project = if project.tracks[track].mix.mute || project.tracks.iter().any(|t| t.mix.solo) {
+    let project = if tracks.iter().any(|&i| project.tracks[i].mix.mute)
+        || project.tracks.iter().any(|t| t.mix.solo)
+    {
         neutral = project.clone();
         for track in &mut neutral.tracks {
             track.mix.solo = false;
         }
-        neutral.tracks[track].mix.mute = false;
+        for &index in tracks {
+            neutral.tracks[index].mix.mute = false;
+        }
         &neutral
     } else {
         project
     };
     let mut cache = crate::render_cache::RenderCache::new();
-    cache.set_worker_options(workers);
+    cache.set_worker_options(options.workers);
     cache.set_pattern_previews(false);
-    cache.set_resource_root(resource_root.map(Path::to_path_buf));
-    cache.render_track_tap_range(
+    cache.set_resource_root(options.resource_root.map(Path::to_path_buf));
+    cache.set_pre_roll_seconds(options.pre_roll_seconds)?;
+    cache.set_minimum_duration(options.minimum_duration_seconds)?;
+    if let Some(token) = options.cancel {
+        cache.set_cancel_token(token);
+    }
+    if let Some(progress) = options.progress {
+        cache.set_progress(progress);
+    }
+    cache.render_track_taps(
         project,
         soundfont_path,
-        sample_rate,
+        options.sample_rate,
         plugin_instances,
-        track,
-        start_sample,
-        end_sample,
+        tracks,
+        frames,
     )
 }
 

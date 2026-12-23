@@ -267,6 +267,50 @@ impl RenderCache {
         })
     }
 
+    /// An isolated tap never supplies a cacheable master or full stem set.
+    pub(crate) fn render_track_taps(
+        &mut self,
+        project: &Project,
+        soundfont: &Path,
+        sample_rate: u32,
+        plugins: &mut HashMap<String, ClapInstance>,
+        tracks: &[usize],
+        frames: std::ops::Range<u64>,
+    ) -> Result<Vec<f32>, String> {
+        let mut selected = tracks.to_vec();
+        selected.sort_unstable();
+        selected.dedup();
+        let request = RangeRenderRequest {
+            start_sample: frames.start,
+            end_sample: frames.end,
+            tracks: Some(selected),
+            stems: false,
+        };
+        let count = super::cache::validate_range(project, &request)?;
+        let tracks = request.tracks.as_deref().unwrap_or_default();
+        let (_, mut sum) = self.render_selection_scratch(
+            project,
+            soundfont,
+            sample_rate,
+            plugins,
+            ScratchRenderPass {
+                purpose: ScratchPurpose::TrackTaps(TrackTaps {
+                    tracks,
+                    start: frames.start,
+                    frames: count,
+                }),
+                selected: tracks,
+                stems: false,
+                window_end: None,
+                control_only: &[],
+                workers: self.worker_options.unwrap_or_default(),
+            },
+        )?;
+        // Empty projects and requests past the end return silence.
+        sum.resize(count * 2, 0.0);
+        Ok(sum)
+    }
+
     /// No clean full render: render only the selected tracks into a scratch
     /// cache and leave the caller's cache untouched. A window-bounded render is
     /// used when it provably matches the whole-program one; otherwise the
@@ -303,10 +347,8 @@ impl RenderCache {
             .collect();
         let mut render_selection = selected.to_vec();
         render_selection.extend(control_only.iter().copied());
-        let bounded_end = (request.end_sample
-            < authored_content_end_sample(project, sample_rate, request.end_sample)?
-            && !has_unisolated_clap(project, &render_selection)?)
-        .then(|| request.end_sample.saturating_add(guard));
+        let bounded_end =
+            guarded_window_end(project, sample_rate, &render_selection, request.end_sample)?;
         let (first, master) = self.render_selection_scratch(
             project,
             soundfont_path,
@@ -629,15 +671,21 @@ impl RenderCache {
         scratch.control_only = control_only.to_vec();
         scratch.set_resource_root(self.resource_root.clone());
         scratch.set_pre_roll_seconds(self.pre_roll_seconds)?;
-        if matches!(purpose, ScratchPurpose::Sampler { .. }) {
+        if matches!(
+            purpose,
+            ScratchPurpose::Sampler { .. } | ScratchPurpose::TrackTaps(_)
+        ) {
             scratch.set_minimum_duration(self.minimum_duration_seconds)?;
         }
         scratch.set_pattern_previews(false);
         scratch.set_post_fx_snapshot_budget(0);
         scratch.mix_pcm_budget = self.mix_pcm_budget;
-        // Direct clips publish width evidence separately. No later stage
-        // reads the source buffers after the mix takes ownership.
-        scratch.consume_source_buffers = matches!(purpose, ScratchPurpose::DirectClips { .. });
+        // Taps stop before routing. Direct clips publish width separately.
+        // Both can transfer source buffers to the graph.
+        scratch.consume_source_buffers = matches!(
+            purpose,
+            ScratchPurpose::DirectClips { .. } | ScratchPurpose::TrackTaps(_)
+        );
         if stems {
             // A pre-fader request keeps its tap point on the scratch pass.
             if self.pre_fader_capture() {
@@ -656,6 +704,7 @@ impl RenderCache {
             stems,
         });
         let scope = match purpose {
+            ScratchPurpose::TrackTaps(taps) => RenderScope::TrackTaps(taps),
             ScratchPurpose::TrackWidths { reference } => {
                 if window.is_some() {
                     return Err("track-width pass cannot be a truncated window".into());
@@ -737,6 +786,22 @@ impl RenderCache {
         };
         Ok((scratch, master))
     }
+}
+
+/// Keep the full horizon for tails and non-isolated plug-ins. A pre-fader
+/// tap can stop here. A routed mix also has to prove its pan law.
+pub(super) fn guarded_window_end(
+    project: &Project,
+    sample_rate: u32,
+    selected: &[usize],
+    end: u64,
+) -> Result<Option<u64>, String> {
+    let guard = (f64::from(sample_rate) * COLD_WINDOW_GUARD_SECONDS).round() as u64;
+    Ok(
+        (end < authored_content_end_sample(project, sample_rate, end)?
+            && !has_unisolated_clap(project, selected)?)
+        .then(|| end.saturating_add(guard)),
+    )
 }
 
 /// Reuse the project clock's metadata horizon without sizing a prefix from a

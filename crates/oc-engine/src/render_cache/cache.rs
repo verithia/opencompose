@@ -545,6 +545,9 @@ impl RenderCache {
         // master latency compensation. Keep the same graph for the mix, then
         // finish its input delays when the instruments report their latency.
         let mut prefix_graph = None;
+        let mut tap_sources;
+        let tap_request;
+        let mut requested_taps = None;
         let prefix_request;
         let scope = if let RenderScope::Prefix(request, end) = scope
             && request.start_sample == 0
@@ -558,6 +561,34 @@ impl RenderCache {
             };
             prefix_graph = Some(graph);
             RenderScope::Window(&prefix_request)
+        } else if let RenderScope::TrackTaps(taps) = scope {
+            let graph = self.graph_for(project, sample_rate, None)?;
+            tap_sources = taps.tracks.to_vec();
+            if graph.has_track_inputs() {
+                tap_sources.extend(graph.control_source_tracks());
+                tap_sources.extend(graph.sidechain_source_tracks());
+                tap_sources.sort_unstable();
+                tap_sources.dedup();
+            }
+            expand_shared_output_groups(project, &mut tap_sources);
+            prefix_graph = Some(graph);
+            requested_taps = Some(taps);
+            if let Some(end) = super::window::guarded_window_end(
+                project,
+                sample_rate,
+                &tap_sources,
+                taps.start + taps.frames as u64,
+            )? {
+                tap_request = RangeRenderRequest {
+                    start_sample: 0,
+                    end_sample: end,
+                    tracks: Some(tap_sources),
+                    stems: false,
+                };
+                RenderScope::Window(&tap_request)
+            } else {
+                RenderScope::Tracks(&tap_sources)
+            }
         } else {
             scope
         };
@@ -603,7 +634,7 @@ impl RenderCache {
             }
             // Origin windows retain the future events until source selection.
             // A short SoundFont lane can certify its complete output in one job.
-            if prefix_graph.is_none() {
+            if prefix_graph.is_none() || requested_taps.is_some() {
                 all_events.retain(|event| event.time_samples >= start && event.time_samples < end);
                 for event in &mut all_events {
                     event.time_samples -= start;
@@ -718,7 +749,9 @@ impl RenderCache {
         // their graph slots (routing and latency) but never allocate or
         // charge a whole silent timeline for each one. Only use the sparse
         // path when no omitted insert or control feed can generate audio.
-        let sparse_subset = matches!(scope, RenderScope::Window(_) | RenderScope::Tracks(_))
+        let retain_selection = requested_taps.is_some() || scope.retains_selected_sources_only();
+        let sparse_subset = !retain_selection
+            && matches!(scope, RenderScope::Window(_) | RenderScope::Tracks(_))
             && selected.is_some_and(|tracks| !tracks.is_empty() && tracks.len() < num_tracks)
             && self.stem_capture.is_none()
             && self.aux_pairs.iter().all(Vec::is_empty)
@@ -726,7 +759,7 @@ impl RenderCache {
         let included = |track| selected.is_none_or(|tracks| tracks.contains(&track));
         let mut track_frames = vec![0usize; num_tracks];
         for (track, frames) in track_frames.iter_mut().enumerate() {
-            if !(scope.retains_selected_sources_only() || sparse_subset) || included(track) {
+            if !(retain_selection || sparse_subset) || included(track) {
                 *frames = total_samples;
             }
         }
@@ -765,6 +798,12 @@ impl RenderCache {
             )
             .map_err(ScopedRenderError::PcmBudget)?;
         }
+        if let Some(taps) = requested_taps {
+            source_memory
+                .stereo(taps.frames, 1)
+                .map_err(ScopedRenderError::PcmBudget)?;
+        }
+        let reserved = source_memory;
         if let Err(error) = track_frames
             .iter()
             .try_for_each(|&frames| source_memory.stereo(frames, 1))
@@ -773,7 +812,7 @@ impl RenderCache {
                 && scope
                     .tracks()
                     .is_none_or(|tracks| tracks.len() == num_tracks);
-            if (scope.is_full() || spillable_prefix)
+            if (scope.is_full() || spillable_prefix || requested_taps.is_some())
                 && (self.stem_capture.is_none() || self.stem_block_sink.is_some())
                 && self.can_spool_mix(project)
             {
@@ -783,43 +822,67 @@ impl RenderCache {
                 if scope.is_full() && self.master_only() {
                     return Ok(RenderedMaster::Reused);
                 }
-                let batch_costs: Vec<usize> = track_frames
-                    .iter()
-                    .enumerate()
-                    .map(|(track, &frames)| {
-                        let def = &project.tracks[track];
-                        if spill::is_direct_audio_clip_track(def)
-                            || spill::is_direct_drumkit_track(project, def)
-                        {
-                            0
-                        } else {
-                            frames
-                        }
-                    })
-                    .collect();
-                let master = self.render_spilled_mix(
-                    requested_project,
-                    project,
-                    soundfont_path,
-                    spill::Plan {
-                        program: spill::Program::new(
-                            lane_project,
-                            targets,
-                            spill::Inputs {
-                                events: all_events,
-                                performance,
-                                chains: source_chains,
-                            },
-                            source_proof_plan,
-                            num_tracks,
-                        ),
-                        frames: total_frames,
-                        batches: spill::batches::plan(lane_project, targets, &batch_costs)
-                            .map_err(ScopedRenderError::PcmBudget)?,
-                        plugins: plugin_instances,
-                        workers: worker_options,
-                    },
-                )?;
+                let batches = if requested_taps.is_some() {
+                    let mut batches = spill::batches::plan_with_budget(
+                        lane_project,
+                        targets,
+                        &track_frames,
+                        reserved,
+                    )
+                    .map_err(ScopedRenderError::PcmBudget)?;
+                    for batch in &mut batches {
+                        batch.retain(|&i| included(i));
+                    }
+                    batches.retain(|batch| !batch.is_empty());
+                    batches
+                } else {
+                    let costs: Vec<_> = track_frames
+                        .iter()
+                        .enumerate()
+                        .map(|(track, &frames)| {
+                            let def = &project.tracks[track];
+                            if spill::is_direct_audio_clip_track(def)
+                                || spill::is_direct_drumkit_track(project, def)
+                            {
+                                0
+                            } else {
+                                frames
+                            }
+                        })
+                        .collect();
+                    spill::batches::plan(lane_project, targets, &costs)
+                        .map_err(ScopedRenderError::PcmBudget)?
+                };
+                let plan = spill::Plan {
+                    program: spill::Program::new(
+                        lane_project,
+                        targets,
+                        spill::Inputs {
+                            events: all_events,
+                            performance,
+                            chains: source_chains,
+                        },
+                        source_proof_plan,
+                        num_tracks,
+                    ),
+                    frames: total_frames,
+                    batches,
+                    plugins: plugin_instances,
+                    workers: worker_options,
+                };
+                if let Some(taps) = requested_taps {
+                    let sum = self.render_batched_taps(
+                        requested_project,
+                        project,
+                        soundfont_path,
+                        plan,
+                        taps,
+                        prefix_graph.as_mut().ok_or("Missing track tap graph")?,
+                    )?;
+                    return Ok(RenderedMaster::Owned(sum));
+                }
+                let master =
+                    self.render_spilled_mix(requested_project, project, soundfont_path, plan)?;
                 if scope.is_full() {
                     return Ok(self.retain_spilled_master(master, target));
                 }
@@ -887,7 +950,7 @@ impl RenderCache {
                 if tracks.contains(&index) {
                     self.track_dirty[index] = true;
                 } else {
-                    self.track_buffers[index] = if scope.retains_selected_sources_only() {
+                    self.track_buffers[index] = if retain_selection {
                         None
                     } else if sparse_subset {
                         Some(Vec::new())
@@ -1965,7 +2028,9 @@ impl RenderCache {
             let mixed = self.mix_cached(
                 project,
                 GraphMixOptions {
-                    purpose: if scope.widths_only() {
+                    purpose: if let Some(taps) = requested_taps {
+                        GraphMixPurpose::TrackTaps(taps)
+                    } else if scope.widths_only() {
                         GraphMixPurpose::TrackWidths
                     } else if sparse_subset {
                         GraphMixPurpose::SparseSubset
@@ -1979,7 +2044,7 @@ impl RenderCache {
                     sample_rate,
                     total_samples,
                     timeline_start,
-                    selection: if scope.widths_only() {
+                    selection: if scope.widths_only() || requested_taps.is_some() {
                         scope.tracks()
                     } else {
                         None
@@ -1999,8 +2064,8 @@ impl RenderCache {
             if crate::render_cancel::stopped(cancel.as_ref()) {
                 return Err(ScopedRenderError::Cancelled);
             }
-            if scope.widths_only() {
-                // A width witness is not an audio timeline and cannot satisfy a
+            if scope.widths_only() || requested_taps.is_some() {
+                // A width witness or a tap is not a master and cannot satisfy a
                 // later full render or range lookup.
                 self.master_buffer = None;
                 self.render_horizon_samples = 0;
@@ -2210,7 +2275,9 @@ impl RenderCache {
                     mix_memory.mono(samples.capacity(), 1)?;
                 }
             }
-            if purpose != GraphMixPurpose::TrackWidths {
+            if let GraphMixPurpose::TrackTaps(taps) = purpose {
+                mix_memory.stereo(taps.frames, 1)?;
+            } else if !purpose.ends_at_tracks() {
                 mix_memory.stereo(layout.render_total, self.aux_buffers.len())?;
                 if selection.is_some() {
                     for samples in self.aux_buffers.values() {
@@ -2396,6 +2463,21 @@ impl RenderCache {
             if !chain.preserves_channel_equality() {
                 *symmetry = oc_audio::ChannelSymmetry::Unknown;
             }
+        }
+        if let GraphMixPurpose::TrackTaps(taps) = purpose {
+            // Same tap point as StemCapture::pre_fader_tracks. No routing,
+            // pan, bus buffers or per-track copies are needed for this output.
+            let mut sum = vec![0.0; taps.frames * 2];
+            for &index in taps.tracks {
+                if !graph.routing[index].mute {
+                    taps.add(&mut sum, &track_bufs[index]);
+                }
+            }
+            return Ok(GraphMixOutput {
+                master: sum,
+                layout,
+                spilled: false,
+            });
         }
         if purpose == GraphMixPurpose::TrackWidths {
             graph.detect_track_widths(&track_bufs);
@@ -2757,7 +2839,10 @@ impl RenderCache {
     }
 }
 
-fn validate_range(project: &Project, request: &RangeRenderRequest) -> Result<usize, String> {
+pub(super) fn validate_range(
+    project: &Project,
+    request: &RangeRenderRequest,
+) -> Result<usize, String> {
     if request.end_sample <= request.start_sample {
         return Err("range end must be after range start".into());
     }

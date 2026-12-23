@@ -26,9 +26,11 @@ path instead of a copy of it:
 before publishing text.
 
 Rendering consumes a prepared score. Only `render` and `bounce` also read
-binary OCPC snapshots. A track name on an authored document selects a playlist
-row. Single-source commands reject ambiguous selections. The playback score
-cannot be written back as the editable document.
+binary OCPC snapshots. A unique track name selects one arrangement row in
+an authored document. Bounce and level inspection resolve playback sources
+through the lowering contribution map. Bounce sums every active part on
+the row. Level inspection still needs a single source. The temporary score
+that isolates placements is never written back to the document.
 
 ## Key types
 

@@ -199,16 +199,17 @@ async load completion; see [Troubleshooting](troubleshooting.md).
 ocp bounce song.ocp --track lead --from 9:1 --to 17:1 --output /tmp/lead.wav
 ```
 
-Use `--track` to choose a uniquely named track with one active playback source
-that does not share a clip with another track. If selection is ambiguous, split
-the sources onto separate tracks in a copy with separate clip definitions.
+Choose a track with a unique name and at least one active sound source.
+If a clip plays several instruments, the file includes all of them. If the
+same clip plays on other tracks, only placements on this track contribute.
+Repeated placements and overlapping parts keep their timing and level.
 
-`bounce` writes a 32-bit float stereo WAV from the selected channel after its
-inserts and before its fader. The engine runs from the start of the project to
-preserve state and latency. Sends, buses, and master processing are excluded.
-Instrument output effects can run on a downstream bus, so render the mix when
-you need those effects. `--from` and `--to` take `bar:beat[:subdivision]`, with
-start inclusive and end exclusive.
+`bounce` writes a 32-bit float stereo WAV. Each signal is taken after the
+track inserts and before the fader. The engine processes the preceding
+audio to preserve instrument and effect state. Sends, buses and master
+processing are excluded. Instrument output effects can run on a downstream
+bus, so render the mix when you need those effects. `--from` and `--to` take
+`bar:beat[:subdivision]`. The range includes its start and excludes its end.
 
 | Option | Meaning |
 |---|---|
@@ -219,9 +220,8 @@ start inclusive and end exclusive.
 | `--sample-rate HZ` | Rate to render at. Defaults to the project's export rate, then 44100. |
 | `--soundfont PATH` | Fallback SoundFont for tracks with no project-owned instrument; also read from `OCP_SOUNDFONT`. |
 
-The file is written exactly as rendered, with no dither, no loudness
-normalization, and no clipping, so a hot track keeps its headroom. The GUI
-bounce uses the same path, so you can check a bounce without opening the app.
+The file preserves peaks above 0 dBFS. No dither, loudness normalization or
+clipping is applied. Lower the monitor level before auditioning a hot bounce.
 The semantics and FX-baking rules are in
 [Bounce and consolidate](../audio-clip.md#11-bounce-and-consolidate).
 
@@ -263,8 +263,8 @@ ocp level song.ocp --track lead
 ocp level song.ocp --track lead --json
 ```
 
-Choose a uniquely named track with one playback source and no clips shared with
-other tracks. Put `leveler` last in the instrument's main output chain. The
+Choose a uniquely named track with one active instrument source.
+Put `leveler` last in the instrument's main output chain. The
 preview requires one isolated, active chain without bypassed inserts,
 sidechains, or extra sends.
 
