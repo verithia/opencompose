@@ -196,6 +196,7 @@ impl SourceProofPlan {
         let mut groups: Vec<Option<usize>> = vec![None; project.tracks.len()];
         let mut parameters = vec![Vec::new(); project.tracks.len()];
         let mut plugins = vec![None; project.tracks.len()];
+        let mut struck = vec![[0u64; 4]; project.tracks.len()];
         let mut normalization = vec![None; project.tracks.len()];
         let mut combined: Vec<Option<SourceProgram>> = vec![None; project.tracks.len()];
         for (index, track) in project.tracks.iter().enumerate() {
@@ -229,10 +230,20 @@ impl SourceProofPlan {
                 crate::preset::builtin_track_params_untrimmed(project, preset, track);
             normalization[index] = preset.map(crate::loudness::normalization_identity);
             plugins[index] = plugin;
+            // Identical kits may play different subsets of pads. A lane
+            // can borrow another's certificate only for the same keys.
+            if plugin == Some(oc_synth::drumkit::PLUGIN_ID) {
+                for event in &program.midi {
+                    if let MidiInputMessage::NoteOn { key, .. } = *event {
+                        struck[index][usize::from(key / 64)] |= 1u64 << (key % 64);
+                    }
+                }
+            }
             let group = (0..index)
                 .find(|&other| {
                     groups[other].is_some()
                         && plugins[other] == plugin
+                        && struck[other] == struck[index]
                         && normalization[other] == normalization[index]
                         && parameters[other] == parameters[index]
                 })

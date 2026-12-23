@@ -96,9 +96,12 @@ this path. Bus routing scratch is charged once per destination
 that receives another bus, including when multiple sends converge there.
 
 When a full mix exceeds the source PCM budget, the engine renders independent
-tracks in batches and stages their audio on disk. Explicit outputs of one
-instrument stay in one batch, including outputs connected through a common
-track. A group that cannot fit on its own fails admission. If only the
+tracks in batches and stages their audio on disk. The outer pass validates
+the project, interprets the score and prepares inserts once. Each batch
+takes its own events, scheduled commands and inserts by lane index. Preset
+changes, playback state and per-lane voice counters remain independent.
+Explicit outputs of one instrument stay in one batch, including outputs
+connected through a common track. A group that cannot fit on its own fails admission. If only the
 whole-span mixer exceeds its budget, the engine stages the prepared tracks
 directly. Both paths release the source buffers and retain the stereo result.
 
@@ -113,7 +116,12 @@ their stricter checks for static, silence-preserving inserts.
 
 The spool omits runs of digital silence at least one block long and restores
 their positions on read. A cold full-mix audition can use the same pass
-and slice the requested interval. CLI stem exports can spool the grouped
+through the requested end and the latency guard. The elapsed fraction of
+the song alone never forces a full export. A history-dependent bus still
+needs its earlier input from frame zero. When the guard already reaches
+the end and a complete spill fits, the pass can finish the master once.
+An unproved width, external state or a tail can also require a longer pass.
+CLI stem exports can spool the grouped
 taps from that block pass.
 The publisher reads one stem at a time and stages the complete set before
 replacing any export files.
@@ -204,8 +212,22 @@ exact project witness has a 24 MiB debug-text admission limit. SFZ resolution
 tracks region paths and patch text as well as the files themselves. Hosted
 processors and imports with unresolved dependencies use normal preparation.
 A verified master can answer overlapping windows without interpreting notes
-or decoding kit samples. During a cold preparation, kit lanes share only the
-measured durations of their sample files. Release and fallback stay per pad.
+or decoding kit samples. For a mixed native prefix the same dependency
+check covers SFZ edits and resolved region paths. The cache charges the
+project description and sampler metadata against the 128 MiB retention
+limit. Only requests within the retained interval can hit that prefix.
+
+Each offline batch shares the pass's immutable sample pool. The renderer
+drops the pool map between instruments if its decoded storage exceeds
+256 MiB. Active voices hold their own references. A kit loads all velocity
+layers of the pads its lane can strike. A sounding prefix includes later
+strikes in the channel symmetry check. Two lanes using the same kit may
+share this proof only if they use the same pad keys. Each pad keeps its
+own release, choke, round-robin and fallback behavior.
+
+WAV tail sizing checks the declared geometry, the first sample's container
+width and the end of its payload. The reader distinguishes packed and padded
+24-bit PCM. Compressed samples still use the validating decoder.
 
 ## Direct clip windows
 

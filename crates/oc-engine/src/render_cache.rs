@@ -225,7 +225,12 @@ enum RenderScope<'a> {
     /// Full source and post-track-FX history for width witnesses, without a mix.
     TrackWidths(&'a [usize]),
     /// Render an admitted subset of sources and their inserts at the full horizon.
-    SourceBatch { tracks: &'a [usize], frames: u64 },
+    SourceBatch {
+        tracks: &'a [usize],
+        frames: u64,
+        program: &'a spill::Program<'a>,
+        inputs: spill::Inputs,
+    },
     /// A time window of the timeline from silence; previews only.
     Window(&'a RangeRenderRequest),
     /// Complete origin mix with a conservative window and exact requested end.

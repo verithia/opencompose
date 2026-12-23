@@ -440,23 +440,18 @@ impl RenderCache {
         if sampler_only && !sampler {
             return Ok(None);
         }
-        // When a late full-mix request would spill track sources anyway and
-        // already covers at least half the song, a single `RenderScope::Full`
-        // spilled pass avoids a redundant whole-song width-resolution pass and
-        // retains the full stereo master for repeated, overlapping, and
-        // adjacent auditions.
+        let selected: Vec<_> = (0..project.tracks.len()).collect();
+        if has_unisolated_clap(project, &selected)? {
+            return Ok(None);
+        }
+        let guard = (f64::from(sample_rate) * COLD_WINDOW_GUARD_SECONDS).round() as u64;
+        let window_end = end.saturating_add(guard);
+        // If the latency guard already reaches the last authored event, a
+        // spilled pass can finish the tails once and serve adjacent slices.
         if !direct
             && !sampler
+            && window_end >= content_end
             && self.can_spool_mix(project)
-            && content_end > 0
-            && pass.request.end_sample >= content_end / 2
-            && usize::try_from(end).ok().is_some_and(|frames| {
-                let mut mix_check = self.mix_pcm_budget;
-                crate::render_memory::PcmBudget::default()
-                    .stereo(frames, project.tracks.len())
-                    .is_err()
-                    || mix_check.stereo(frames, project.tracks.len()).is_err()
-            })
             && usize::try_from(content_end).ok().is_some_and(|frames| {
                 let mut check = self.mix_pcm_budget;
                 check.stereo(frames, 2).is_ok()
@@ -464,15 +459,13 @@ impl RenderCache {
                         .stereo(crate::render_memory::BLOCK_FRAMES, project.tracks.len() + 2)
                         .is_ok()
             })
+            && usize::try_from(end).ok().is_some_and(|frames| {
+                let mut check = self.mix_pcm_budget;
+                check.stereo(frames, project.tracks.len()).is_err()
+            })
         {
             return Ok(None);
         }
-        let selected: Vec<_> = (0..project.tracks.len()).collect();
-        if has_unisolated_clap(project, &selected)? {
-            return Ok(None);
-        }
-        let guard = (f64::from(sample_rate) * COLD_WINDOW_GUARD_SECONDS).round() as u64;
-        let window_end = end.saturating_add(guard);
         if direct && window_end - start > (isize::MAX as usize / size_of::<[f32; 2]>()) as u64 {
             return Err("clip range length exceeds platform size".into());
         }
@@ -1332,6 +1325,38 @@ mod worker_snapshot_tests {
     }
 
     #[test]
+    fn crossing_halfway_keeps_a_proven_source_on_the_prefix_path() {
+        let mut project = four_tone_tracks(
+            "  @phrase body [1:1 - 5:1]\n    C4 w\n    D4 w\n    E4 w\n    F4 w\n",
+        );
+        project.presets[0].plugin = Some(oc_synth::synth::PLUGIN_ID.into());
+        let mut cache = RenderCache::new();
+        cache.mix_pcm_budget = crate::render_memory::PcmBudget::with_limit(1_000_000);
+        let request = RangeRenderRequest {
+            start_sample: 33_000,
+            end_sample: 35_000,
+            tracks: None,
+            stems: false,
+        };
+        let rate = 8000;
+        let soundfont = Path::new("unused.sf2");
+        let mut plugins = HashMap::new();
+        let full = RenderCache::new()
+            .render_full(&project, soundfont, rate, &mut plugins)
+            .unwrap();
+        for repeated in [false, true] {
+            let prefix = cache
+                .render_range(&project, soundfont, rate, &mut plugins, request.clone())
+                .unwrap();
+            assert_eq!(prefix.cache_hit, repeated);
+            assert_eq!(prefix.audio, slice_stereo_range(&full, 33_000, 2000));
+            assert!(cache.has_bounded_range());
+            assert!(cache.master_buffer().is_none());
+            assert_eq!(cache.render_counters().instrument_tail_passes, 0);
+        }
+    }
+
+    #[test]
     fn spilled_late_audition_builds_master_once_and_serves_adjacent_requests_from_cache() {
         use std::sync::{Arc, Mutex};
         let mut src = String::from(
@@ -1370,7 +1395,7 @@ mod worker_snapshot_tests {
             }
         }));
 
-        // First late audition: 3.0s..3.2s (end >= content_end / 2).
+        // At 3.2 seconds the guard already reaches the end of the song.
         let first = cache
             .render_range(
                 &project,

@@ -36,14 +36,35 @@ enum PrefixAudio {
         tracks: Option<Vec<usize>>,
         master: Vec<f32>,
         stamps: NativeStateStamps,
+        dependencies: Option<Box<master::SamplerFiles>>,
     },
 }
 
 impl PrefixAudio {
-    fn current(&self) -> bool {
+    fn current(&self, owner: &RenderCache, project: &Project, soundfont: &Path) -> bool {
         match self {
             Self::Full(source) => !source.is_dirty(),
-            Self::Master { stamps, .. } => native_states_current(stamps),
+            Self::Master {
+                stamps,
+                dependencies: None,
+                ..
+            } => native_states_current(stamps),
+            Self::Master {
+                stamps,
+                dependencies: Some(saved),
+                ..
+            } => {
+                let Ok(timeline) = render_timeline(project) else {
+                    return false;
+                };
+                let Ok(plan) = crate::source_lanes::plan(&timeline) else {
+                    return false;
+                };
+                matches!(
+                    owner.native_resources(&timeline, plan.tracks(), &project.presets, soundfont, true),
+                    Ok((fresh, Some(files))) if fresh == *stamps && files == **saved
+                )
+            }
         }
     }
 }
@@ -171,8 +192,7 @@ fn eligible(project: &Project, selected: Option<&[usize]>) -> bool {
 /// audio regions, and built-in sidechain/delay/tail effects) can safely retain
 /// their exact stereo master prefix/slice because `PrefixAudio::Master` only
 /// serves the identical selection and revalidates every media stamp on disk.
-/// Sampler presets stay on `BoundedRange::Sampler`, which owns their SFZ zone
-/// content hashing.
+/// Mixed sampler projects need the complete native witness instead.
 fn eligible_master(project: &Project) -> bool {
     let Ok(expanded) = render_timeline(project) else {
         return false;
@@ -219,7 +239,10 @@ impl RenderCache {
     /// complete project remains dirty. It cannot answer a full-render request.
     pub fn has_bounded_range(&self) -> bool {
         match self.bounded_range.as_ref() {
-            Some(BoundedRange::Rendered(entry)) => entry.audio.current(),
+            Some(BoundedRange::Rendered(entry)) => match &entry.audio {
+                PrefixAudio::Full(source) => !source.is_dirty(),
+                PrefixAudio::Master { stamps, .. } => native_states_current(stamps),
+            },
             Some(BoundedRange::Sampler(_)) => true,
             None => false,
         }
@@ -241,19 +264,25 @@ impl RenderCache {
         // A lowered row selection can have many source tracks even when
         // the requested output is short. Charge its description once and
         // keep only the stereo result if the sources would exceed the cap.
-        let mut metadata = MetadataBudget(MASTER_TEXT_BUDGET);
-        if write!(&mut metadata, "{project:?}").is_err() {
+        let (snapshot, dependencies, description) =
+            if let Some(saved) = source.master_identity.take() {
+                let bytes = saved.description_bytes + saved.sampler.metadata_bytes();
+                (saved.project, Some(Box::new(saved.sampler)), bytes)
+            } else {
+                let mut remaining = MetadataBudget(MASTER_TEXT_BUDGET);
+                if write!(&mut remaining, "{project:?}").is_err() {
+                    return;
+                }
+                (project.clone(), None, MASTER_TEXT_BUDGET - remaining.0)
+            };
+        let full_eligible = start == 0
+            && description <= PROJECT_TEXT_BUDGET
+            && eligible(project, selected.as_deref());
+        if dependencies.is_none() && !full_eligible && !eligible_master(project) {
             return;
         }
-        let full_eligible = start == 0 && eligible(project, selected.as_deref());
-        let master_eligible = full_eligible || eligible_master(project);
-        if !master_eligible {
-            return;
-        }
-        let description = MASTER_TEXT_BUDGET - metadata.0;
         let audio = if full_eligible
             && selected.is_none()
-            && description <= PROJECT_TEXT_BUDGET
             && !source.is_dirty()
             && audio_bytes(&source).is_some_and(|bytes| bytes <= AUDIO_BUDGET - description)
         {
@@ -261,9 +290,12 @@ impl RenderCache {
             PrefixAudio::Full(Box::new(source))
         } else {
             let master = source.master_buffer.take().expect("checked master");
+            // Large descriptions and sampler dependencies share the same
+            // retention limit with the PCM.
+            let budget = PREFIX_MASTER_BUDGET.min(AUDIO_BUDGET.saturating_sub(description));
             if master.is_empty()
                 || !native_states_current(&source.native_state_stamps)
-                || master.capacity() > PREFIX_MASTER_BUDGET / size_of::<f32>()
+                || master.capacity() > budget / size_of::<f32>()
             {
                 return;
             }
@@ -271,10 +303,11 @@ impl RenderCache {
                 tracks: selected,
                 master,
                 stamps: source.native_state_stamps,
+                dependencies,
             }
         };
         self.bounded_range = Some(BoundedRange::Rendered(Box::new(BoundedPrefix {
-            project: project.clone(),
+            project: snapshot,
             audio,
             rate,
             start,
@@ -330,12 +363,12 @@ impl RenderCache {
             || entry.resource_root != self.resource_root
             || entry.pre_roll != self.pre_roll_seconds
             || entry.minimum_duration != self.minimum_duration_seconds
-            || !entry.audio.current()
             || pass.request.start_sample < entry.start
             || pass.request.end_sample > entry.end
             || pass.request.stems
             || self.stem_capture.is_some()
             || !same_project(&entry.project, project)
+            || !entry.audio.current(self, project, soundfont)
         {
             return Ok(None);
         }

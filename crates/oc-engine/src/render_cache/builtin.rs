@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// Bound the decoded assets kept between offline instruments. Each
+/// prepared voice owns its samples and survives eviction of the lookup map.
+pub(super) fn finish_sample_preparation(pool: &mut oc_synth::sampler::SamplePool) {
+    if pool.resident_bytes() > super::window::sampler::MAX_ASSET_BYTES {
+        *pool = Default::default();
+    }
+}
+
 /// Validate referenced built-ins before reusing a cached source buffer.
 /// Hosted built-ins use the host's factory as their authoritative registry.
 pub(super) fn validate_builtin_plugin_id(plugin_id: &str) -> Result<(), String> {
@@ -79,6 +87,7 @@ fn job_cost(job: &BuiltinTrackJob) -> f64 {
 }
 
 pub(super) struct BuiltinRenderContext<'a> {
+    pub sample_pool: Option<&'a Mutex<oc_synth::sampler::SamplePool>>,
     pub total_samples: usize,
     pub start_sample: u64,
     pub sample_rate: u32,
@@ -97,6 +106,7 @@ pub(super) fn render_builtin_tracks_parallel(
     context: BuiltinRenderContext<'_>,
 ) -> Result<Vec<BuiltinTrackOutput>, String> {
     let BuiltinRenderContext {
+        sample_pool,
         total_samples,
         start_sample,
         sample_rate,
@@ -135,7 +145,8 @@ pub(super) fn render_builtin_tracks_parallel(
     };
     // Share decoded drum-kit WAV layers across placements in this pass so
     // repeated kits decode each sample once rather than per placement.
-    let kit_pool = Mutex::new(oc_synth::sampler::SamplePool::default());
+    let local_pool = Mutex::default();
+    let pool = sample_pool.unwrap_or(&local_pool);
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
@@ -196,7 +207,7 @@ pub(super) fn render_builtin_tracks_parallel(
                                 Some(clock),
                                 cancel,
                                 job.full_program.as_ref(),
-                                Some(&kit_pool),
+                                Some(pool),
                             ).map(|mut result| { result.index = job.index; result })
                         }
                     })().map_err(|error| format!("Built-in plugin '{}' for preset '{}' on render lane {}: {error}", job.plugin_id, job.preset_name, job.index));
@@ -296,7 +307,7 @@ fn render_builtin_project_with_symmetry(
     clock: Option<&oc_dsl::timing::ProjectClock>,
     cancel: Option<&crate::render_cancel::CancelToken>,
     full_program: Option<&super::window::mono_proof::SourceProgram>,
-    kit_pool: Option<&Mutex<oc_synth::sampler::SamplePool>>,
+    sample_pool: Option<&Mutex<oc_synth::sampler::SamplePool>>,
 ) -> Result<BuiltinTrackOutput, String> {
     let output = |audio, latency, symmetry| BuiltinTrackOutput {
         index: 0,
@@ -320,36 +331,47 @@ fn render_builtin_project_with_symmetry(
         return Ok(output(buffer, 0, Unknown));
     }
     if plugin_id == oc_synth::sampler::PLUGIN_ID {
-        let buffer = oc_synth::sampler::try_render_track(
-            params.map(Vec::as_slice).unwrap_or(&[]),
-            events,
-            total_samples,
-            sample_rate,
-            resource_root,
-        )?;
+        let params = params.map(Vec::as_slice).unwrap_or(&[]);
+        let patch = oc_synth::sampler::patch_from_params(params, resource_root)?;
+        let mut sampler = match sample_pool {
+            Some(pool) => {
+                let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
+                let sampler = oc_synth::sampler::Sampler::from_patch_in(&patch, &mut pool)?;
+                finish_sample_preparation(&mut pool);
+                sampler
+            }
+            None => oc_synth::sampler::Sampler::from_patch(&patch)?,
+        };
+        let symmetry = sampler.channel_symmetry();
+        let buffer = sampler.render_events_track(events, total_samples, sample_rate)?;
         if crate::render_cancel::stopped(cancel) {
             return Err(crate::render_cancel::cancelled());
         }
-        return Ok(output(buffer, 0, Unknown));
+        return Ok(output(buffer, 0, symmetry));
     }
     if plugin_id == oc_synth::drumkit::PLUGIN_ID {
         let slice = params.map(Vec::as_slice).unwrap_or(&[]);
-        let mut kit = match kit_pool {
-            Some(pool) => {
-                let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
-                oc_synth::drumkit::DrumKit::from_params_in(
-                    slice,
-                    resource_root,
-                    sample_rate,
-                    &mut guard,
-                )?
-            }
-            None => oc_synth::drumkit::DrumKit::from_params(slice, resource_root, sample_rate)?,
+        let prepare = |context: &oc_audio::ChannelSymmetryContext<'_>| {
+            let local = Mutex::default();
+            let mut pool = sample_pool
+                .unwrap_or(&local)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prepared = oc_synth::drumkit::DrumKit::prepare_events(
+                slice,
+                events,
+                sample_rate,
+                resource_root,
+                context,
+                &mut pool,
+            );
+            finish_sample_preparation(&mut pool);
+            prepared
         };
-        let symmetry = match full_program {
-            Some(program) => program.with_context(|context| kit.channel_symmetry(context)),
-            None => kit.channel_symmetry(&oc_audio::ChannelSymmetryContext::default()),
-        };
+        let (mut kit, symmetry) = match full_program {
+            Some(program) => program.with_context(prepare),
+            None => prepare(&oc_audio::ChannelSymmetryContext::default()),
+        }?;
         let warnings = kit.warnings().to_vec();
         let buffer = kit.render_events_track(events, total_samples, sample_rate)?;
         for warning in warnings {

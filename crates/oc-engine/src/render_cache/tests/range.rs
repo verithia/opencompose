@@ -3395,3 +3395,52 @@ fn native_master_follows_the_sample_inside_an_unchanged_sfz() {
     assert!(!changed.cache_hit);
     assert_ne!(before.audio, changed.audio);
 }
+
+#[test]
+fn mixed_prefix_rechecks_sfz_resolution_and_sample_contents_before_reuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut project = window_sampler_project(root);
+    let tone = oc_dsl::authored::parse(
+        r#"@project
+  tempo: 120
+@preset tone | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 220, amplitude: 0.03}
+@track extra
+  @clip pulse [0 - 4q]
+    - low | preset: tone
+      C3 4q
+"#,
+    )
+    .unwrap()
+    .lower()
+    .unwrap();
+    project.presets.extend(tone.presets);
+    project.tracks.extend(tone.tracks);
+    let mut cache = RenderCache::new();
+    cache.set_resource_root(Some(root.into()));
+    let before = sample_window(&mut cache, &project, 0, 4000).unwrap();
+    assert!(!before.cache_hit);
+    assert!(cache.master_buffer().is_none());
+    assert!(cache.has_bounded_range());
+    let repeat = sample_window(&mut cache, &project, 500, 2000).unwrap();
+    assert!(repeat.cache_hit);
+    assert_eq!(repeat.audio, before.audio[1000..4000]);
+    window_sample(root, 8100, 0.5, 0);
+    let changed = sample_window(&mut cache, &project, 0, 4000).unwrap();
+    assert!(!changed.cache_hit);
+    assert_ne!(before.audio, changed.audio);
+    let file = root.join("voice.sfz");
+    let previous = std::fs::metadata(&file).unwrap().modified().unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace("keycenter=60", "keycenter=62")).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(previous)
+        .unwrap();
+    let rerouted = sample_window(&mut cache, &project, 0, 4000).unwrap();
+    assert!(!rerouted.cache_hit);
+    assert_ne!(rerouted.audio, changed.audio);
+}

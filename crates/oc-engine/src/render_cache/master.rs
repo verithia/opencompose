@@ -1,11 +1,12 @@
 //! Reuse a verified complete stereo result before interpretation or tail probing.
 //! The presence of a master says nothing about availability of individual lanes.
+use super::cache::ScopedRenderError;
 use super::window::bounded::{MetadataBudget, same_project};
 use super::*;
 use std::fmt::Write;
 
-// A partial timeline cannot prove which SFZ regions supplied the full song.
-// The complete master records resolved sampler resources during preparation.
+// Admit sampler audio only when preparation observed the complete patch,
+// including silent regions and search precedence.
 pub(super) fn native_master(project: &Project, sampler: bool) -> bool {
     project.presets.iter().all(|preset| {
         if sampler
@@ -33,12 +34,30 @@ pub(super) fn native_master(project: &Project, sampler: bool) -> bool {
 // Never retain a second copy of the PCM. Like a prefix, the complete mix
 // needs an exact project witness even for callers without a session epoch.
 // Set a separate ceiling for expanded, multi-instrument projects.
-const FULL_TEXT_BUDGET: usize = 24 * 1024 * 1024;
+pub(super) const FULL_TEXT_BUDGET: usize = 24 * 1024 * 1024;
 
 pub(super) struct MasterIdentity {
-    project: Project,
+    pub(super) project: Project,
+    pub(super) description_bytes: usize,
     soundfont: PathBuf,
-    sampler: SamplerFiles,
+    pub(super) sampler: SamplerFiles,
+}
+
+impl MasterIdentity {
+    pub(super) fn admit(
+        requested: &Project,
+        soundfont: &Path,
+        sampler: SamplerFiles,
+    ) -> Option<Box<Self>> {
+        let mut remaining = MetadataBudget(FULL_TEXT_BUDGET);
+        write!(&mut remaining, "{requested:?}").ok()?;
+        Some(Box::new(Self {
+            project: requested.clone(),
+            description_bytes: FULL_TEXT_BUDGET - remaining.0,
+            soundfont: soundfont.to_owned(),
+            sampler,
+        }))
+    }
 }
 
 #[derive(Default, PartialEq)]
@@ -50,6 +69,10 @@ pub(super) struct SamplerFiles {
 }
 
 impl SamplerFiles {
+    pub(super) fn metadata_bytes(&self) -> usize {
+        self.bytes + self.sources.values().map(String::len).sum::<usize>()
+    }
+
     // Recording the SFZ path alone misses opcode edits and changes to search
     // precedence. Re-resolve zones without constructing a sampler or decoding.
     pub(super) fn observe(
@@ -133,13 +156,161 @@ impl RenderCache {
                 self.mark_mix_dirty();
             }
         }
-        if write!(MetadataBudget(FULL_TEXT_BUDGET), "{requested:?}").is_ok() {
-            *prepared = Some(Box::new(MasterIdentity {
-                project: requested.clone(),
-                soundfont: soundfont.to_owned(),
-                sampler,
-            }));
-        }
+        *prepared = MasterIdentity::admit(requested, soundfont, sampler);
         false
+    }
+}
+
+// Dependency preparation and hit validation must agree even for a mix
+// containing both SFZ regions and native clips. No PCM is decoded here.
+impl RenderCache {
+    pub(super) fn native_resources(
+        &self,
+        project: &Project,
+        lane_project: &Project,
+        authored_presets: &[PresetDef],
+        soundfont_path: &Path,
+        cache_master: bool,
+    ) -> Result<(NativeStateStamps, Option<SamplerFiles>), ScopedRenderError> {
+        let cancel = &self.cancel;
+        let mut sampler_files = cache_master.then(master::SamplerFiles::default);
+        let mut stamps = HashMap::new();
+        if cache_master && let Ok(stamp) = native_state_stamp(soundfont_path) {
+            stamps.insert(soundfont_path.to_owned(), stamp);
+        }
+        for file in oc_dsl::media::insert_state_files(project) {
+            let path = self.resource_root.as_deref().map_or_else(
+                || PathBuf::from(file),
+                |root| oc_dsl::media::resolve(root, Path::new(file)),
+            );
+            // A selected chain is responsible for refusing a broken state file.
+            // Watch present files even when a render does not select their chain.
+            if let Ok(stamp) = native_state_stamp(&path) {
+                stamps.insert(path, stamp);
+            }
+        }
+        for clip in project.audio_clips() {
+            if let Ok(path) =
+                crate::audio_clip::resolve_path(&clip.file, self.resource_root.as_deref())
+                && !stamps.contains_key(&path)
+                && let Ok(stamp) = native_state_stamp(&path)
+            {
+                stamps.insert(path, stamp);
+            }
+        }
+        for preset in &lane_project.presets {
+            if matches!(preset.source.as_deref(), None | Some("soundfont"))
+                && let Some(file) = preset.file.as_deref()
+            {
+                let path = self.resource_root.as_deref().map_or_else(
+                    || PathBuf::from(file),
+                    |root| oc_dsl::media::resolve(root, Path::new(file)),
+                );
+                if !stamps.contains_key(&path)
+                    && let Ok(stamp) = native_state_stamp(&path)
+                {
+                    stamps.insert(path, stamp);
+                }
+            }
+        }
+        for track in &lane_project.tracks {
+            if crate::render_cancel::stopped(cancel.as_ref()) {
+                return Err(ScopedRenderError::Cancelled);
+            }
+            let preset = lane_project
+                .presets
+                .iter()
+                .find(|p| Some(&p.name) == track.preset.as_ref());
+            if let Some(preset) = preset
+                && let Some(path) = vst_instrument_state_path(
+                    authored_presets,
+                    preset,
+                    track,
+                    self.resource_root.as_deref(),
+                )
+                && !stamps.contains_key(&path)
+                && let Ok(stamp) = native_state_stamp(&path)
+            {
+                stamps.insert(path, stamp);
+            }
+            let params = crate::preset::builtin_track_params_untrimmed(lane_project, preset, track);
+            // Imported patches may read sibling assets outside the declared
+            // document. They still require normal instrument preparation.
+            if params.iter().any(|(name, _)| {
+                matches!(
+                    name.as_str(),
+                    "open_synth_state_file" | "serum_file" | "serum_root"
+                )
+            }) {
+                sampler_files = None;
+            }
+            if preset.and_then(|p| p.plugin.as_deref()) == Some(oc_synth::sampler::PLUGIN_ID)
+                && let Some(files) = &mut sampler_files
+                && files
+                    .observe(&params, self.resource_root.as_deref(), &mut stamps)
+                    .is_none()
+            {
+                sampler_files = None;
+            }
+            if preset.and_then(|p| p.plugin.as_deref()) == Some(oc_synth::audio_region::PLUGIN_ID) {
+                let (document, path) =
+                    oc_synth::audio_region::load_document(&params, self.resource_root.as_deref())?;
+                stamps.insert(path.clone(), native_state_stamp(&path)?);
+                for file in document.media_files()? {
+                    let media = path.parent().ok_or("missing region root")?.join(file);
+                    stamps.insert(media.clone(), native_state_stamp(&media)?);
+                }
+            }
+            for (_, value) in params.iter().filter(|(name, _)| {
+                matches!(
+                    name.as_str(),
+                    "open_synth_state_file"
+                        | "wavetable.file"
+                        | "sampler.sfz_file"
+                        | "sampler.sample_file"
+                )
+            }) {
+                let oc_dsl::ast::ParamValue::String(value) = value else {
+                    return Err("native synth resource must be a path string".into());
+                };
+                let path = Path::new(value);
+                let resolved = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    self.resource_root
+                        .as_ref()
+                        .ok_or("relative OpenSynth state requires project resource root")?
+                        .join(path)
+                };
+                stamps.insert(resolved.clone(), native_state_stamp(&resolved)?);
+            }
+            if preset.and_then(|p| p.plugin.as_deref()) == Some(oc_synth::drumkit::PLUGIN_ID) {
+                for (_, value) in params
+                    .iter()
+                    .filter(|(name, _)| name.starts_with("layer.") && name.ends_with(".sample"))
+                {
+                    let oc_dsl::ast::ParamValue::String(value) = value else {
+                        continue;
+                    };
+                    if value.is_empty() {
+                        continue;
+                    }
+                    let path = Path::new(value);
+                    let resolved = if path.is_absolute() {
+                        path.to_path_buf()
+                    } else {
+                        self.resource_root
+                            .as_ref()
+                            .ok_or("relative drum-kit sample requires project resource root")?
+                            .join(path)
+                    };
+                    // A missing sample is reported by the instrument and stays silent.
+                    if !stamps.contains_key(&resolved) && resolved.is_file() {
+                        stamps.insert(resolved.clone(), native_state_stamp(&resolved)?);
+                    }
+                }
+            }
+        }
+        Ok((stamps, sampler_files))
     }
 }

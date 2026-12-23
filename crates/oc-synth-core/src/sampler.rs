@@ -241,6 +241,10 @@ pub struct DecodedSample {
 }
 
 impl DecodedSample {
+    fn resident_bytes(&self) -> usize {
+        self.frames.capacity() * size_of::<f32>() + size_of::<Self>()
+    }
+
     /// Sample rate in Hz.
     pub fn rate(&self) -> u32 {
         self.rate
@@ -286,7 +290,7 @@ impl DecodedSample {
 
     /// A decoded mono asset is duplicated exactly by the stereo reader.
     pub fn channel_symmetry(&self) -> oc_audio::ChannelSymmetry {
-        if self.dual_mono {
+        if self.dual_mono || self.identical_stereo {
             oc_audio::ChannelSymmetry::DualMono
         } else {
             oc_audio::ChannelSymmetry::Unknown
@@ -317,6 +321,20 @@ fn validate_decode_channels(channels: usize, policy: DecodeChannelPolicy) -> Res
         return Err("sample requires mono or stereo input".into());
     }
     Ok(())
+}
+
+/// Measure the playable tail under the same resource limits as the sampler.
+/// Use a bounded geometry check for WAV. Compressed data and unrecognized
+/// files still take the ordinary validating decoder.
+pub fn sample_duration_seconds(path: &Path) -> Option<f64> {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+    {
+        return packed_pcm::duration(path);
+    }
+    let sample = decode_sample(path).ok()?;
+    Some(sample.frame_count() as f64 / f64::from(sample.rate()))
 }
 
 /// Decode a sample file, choosing the decoder by extension.
@@ -1477,6 +1495,7 @@ pub struct Sampler {
 /// any referenced media changes. Voices and controllers remain per sampler.
 #[derive(Default)]
 pub struct SamplePool {
+    resident_bytes: usize,
     decoded: HashMap<PathBuf, Arc<DecodedSample>>,
     reversed: HashMap<PathBuf, Arc<DecodedSample>>,
 }
@@ -1496,21 +1515,17 @@ impl SamplePool {
         let mut sample = decode_sample(path)?;
         if reverse {
             sample.reverse_in_place();
-        } else {
-            sample.check_stereo(&|| false);
         }
+        sample.check_stereo(&|| false);
         let sample = Arc::new(sample);
+        self.resident_bytes += sample.resident_bytes();
         map.insert(path.to_owned(), Arc::clone(&sample));
         Ok(sample)
     }
 
     /// Decoded storage retained across all patches sharing the pool.
     pub fn resident_bytes(&self) -> usize {
-        self.decoded
-            .values()
-            .chain(self.reversed.values())
-            .map(|sample| sample.frames.capacity() * size_of::<f32>() + size_of::<DecodedSample>())
-            .sum()
+        self.resident_bytes
     }
 }
 
@@ -1589,6 +1604,7 @@ impl Sampler {
                                 return Ok(None);
                             }
                             let sample = Arc::new(sample);
+                            pool.resident_bytes += sample.resident_bytes();
                             decoded.insert(spec.sample.clone(), Arc::clone(&sample));
                             sample
                         }
@@ -2117,16 +2133,26 @@ pub fn try_render_track(
     sample_rate: u32,
     root: Option<&Path>,
 ) -> Result<Vec<f32>, String> {
-    if sample_rate == 0 || total_samples.checked_mul(2).is_none() {
-        return Err("invalid sampler render size".into());
-    }
-    let mut sampler = Sampler::from_params(params, root)?;
-    let mut output = vec![0.0; total_samples * 2];
-    sampler.render_event_window(events, 0, &mut output, sample_rate);
-    Ok(output)
+    Sampler::from_params(params, root)?.render_events_track(events, total_samples, sample_rate)
 }
 
 impl Sampler {
+    /// Render a prepared voice set. The caller can release the media pool
+    /// lock before any audio processing.
+    pub fn render_events_track(
+        &mut self,
+        events: &[&crate::MidiEvent],
+        total_samples: usize,
+        sample_rate: u32,
+    ) -> Result<Vec<f32>, String> {
+        if sample_rate == 0 || total_samples.checked_mul(2).is_none() {
+            return Err("invalid sampler render size".into());
+        }
+        let mut output = vec![0.0; total_samples * 2];
+        self.render_event_window(events, 0, &mut output, sample_rate);
+        Ok(output)
+    }
+
     /// Render consecutive stereo windows. Events use absolute frame offsets
     /// and must be supplied once, in order, in the window containing them.
     pub fn render_event_window(
@@ -2223,9 +2249,7 @@ impl Sampler {
         if self.regions.iter().all(|region| {
             region.pan + self.pan == 0.0
                 && (region.unison == 1 || region.unison_width == 0.0)
-                && (self.mono
-                    || region.sample.channel_symmetry() == DualMono
-                    || region.sample.identical_stereo)
+                && (self.mono || region.sample.channel_symmetry() == DualMono)
         }) {
             DualMono
         } else {
@@ -2337,6 +2361,7 @@ mod tests {
                 .map(|sample| sample.unwrap() as f32 / 8388608.0)
                 .collect();
             assert_eq!(expected.len(), 16_390);
+            assert_eq!(sample_duration_seconds(&path), Some(8195.0 / 48000.0));
             let decoded = decode_sample(&path).unwrap();
             assert_eq!(decoded.frames, expected);
             let polls = std::cell::Cell::new(0);
@@ -2348,6 +2373,7 @@ mod tests {
             assert!(decode_limited(&path, DecodeChannelPolicy::LegacyStereo, &mut budget).is_err());
             assert!(budget.interrupted);
             std::fs::write(&path, &bytes[..bytes.len() - 8]).unwrap();
+            assert_eq!(sample_duration_seconds(&path), None);
             assert!(decode_sample(&path).is_err());
         }
     }
@@ -3680,6 +3706,7 @@ default_path=Upright Piano Samples/\n\
         let path = dir.join("huge.wav");
         wav_with_lying_data_len(&path, 0xffff_fff0);
         assert!(std::fs::metadata(&path).unwrap().len() < 1_024);
+        assert_eq!(sample_duration_seconds(&path), None);
         let error = decode_sample(&path).unwrap_err();
         // The header parses; the failure must come from decoding the data.
         assert!(!error.contains("could not open"), "{error}");
