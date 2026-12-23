@@ -1,5 +1,5 @@
 //! The content-addressed audition archive beside the session store. A request
-//! replays a bounded delivery clip; the operator keeps the full-rate render.
+//! replays a bounded delivery clip; the operator keeps the full-window render.
 //! Files outlive individual sessions so a fork retains valid references, and a
 //! full archive evicts its oldest unreferenced file first.
 
@@ -61,8 +61,8 @@ fn persist_files(
         // duration, channel count and rate. The render the clip was cut from can
         // be longer, wider and larger than one message may carry, so it stays
         // out of the delivery.
-        let clip_path = archive.clip(&raw)?;
-        let clip = super::super::media::attach(&clip_path.to_string_lossy())?;
+        let clip = archive.clip(&raw)?;
+        let clip_path = Path::new(&clip.media.path);
         let descriptor = super::super::media::to_wire(clip.kind, &clip.media);
         // Keep the render by path. A later audition may request another
         // passage, but normal replay sends only the bounded delivery.
@@ -306,21 +306,37 @@ impl<'a> ArchiveSweep<'a> {
 
     /// Keep the bounded model delivery byte-for-byte so later turns hear
     /// the same sample rate, channels and duration.
-    pub(super) fn clip(&mut self, raw: &[u8]) -> Result<PathBuf, String> {
+    fn clip(&mut self, raw: &[u8]) -> Result<super::super::media::AttachedMedia, String> {
+        use super::super::media::{AttachedMedia, MediaKind, MediaRef, attach};
+
         let hash = format!("{:x}", Sha256::digest(raw));
-        let path = clip_dir(self.root).join(format!("{hash}.wav"));
-        self.protected.insert(hash);
-        if !path.is_file() {
-            self.room(raw.len() as u64)?;
-            private_fs::write_atomic(&path, raw)
-                .map_err(|error| format!("Could not save audition audio: {error}"))?;
+        let name = format!("{hash}.wav");
+        let path = clip_dir(self.root).join(&name);
+        self.protected.insert(hash.clone());
+        if path.is_file() {
+            return attach(&path.to_string_lossy());
         }
-        Ok(path)
+        self.room(raw.len() as u64)?;
+        private_fs::write_atomic(&path, raw)
+            .map_err(|error| format!("Could not save audition audio: {error}"))?;
+        let duration_secs = hound::WavReader::new(std::io::Cursor::new(raw))
+            .ok()
+            .map(|wav| f64::from(wav.duration()) / f64::from(wav.spec().sample_rate));
+        Ok(AttachedMedia {
+            kind: MediaKind::Audio,
+            media: MediaRef {
+                name,
+                path: path.to_string_lossy().into_owned(),
+                mime: "audio/wav".into(),
+                bytes: raw.len() as u64,
+                duration_secs,
+                sha256: hash,
+                local_reference: false,
+            },
+        })
     }
 
-    /// Archive a rendered file at its own rate and channel count, so a stereo
-    /// render stays stereo. Falls back to the clip's bytes when the container
-    /// cannot hold the file's rate.
+    /// Archive the full window under the selected WAV or MP3 profile.
     pub(super) fn render(
         &mut self,
         source: &Path,
@@ -344,7 +360,7 @@ impl<'a> ArchiveSweep<'a> {
     pub(super) fn attach_reference(
         &mut self,
         source: &Path,
-    ) -> Result<(PathBuf, f64, u32, u16), String> {
+    ) -> Result<(PathBuf, crate::commands::AuditionSpan), String> {
         let ext = source
             .extension()
             .and_then(|e| e.to_str())
@@ -356,7 +372,11 @@ impl<'a> ArchiveSweep<'a> {
         ) {
             return Err(format!("Unsupported reference audio format '.{ext}'"));
         }
-        let meta = std::fs::metadata(source)
+        use std::io::Read;
+        let input = std::fs::File::open(source)
+            .map_err(|error| format!("Could not open reference audio: {error}"))?;
+        let meta = input
+            .metadata()
             .map_err(|error| format!("Could not read reference audio: {error}"))?;
         if !meta.is_file() || meta.len() == 0 {
             return Err("Reference audio path must be a non-empty regular file".into());
@@ -367,31 +387,53 @@ impl<'a> ArchiveSweep<'a> {
                 AUDITION_ARCHIVE_BUDGET / (1024 * 1024)
             ));
         }
-        let passage = oc_engine::audio_clip::read_source_passage(source, 0.0, 0.1)
-            .map_err(|error| format!("Could not decode reference audio: {error}"))?;
-        let sample_rate = passage.audio.sample_rate;
-        let channels = 2u16;
-        let duration_s = passage
-            .source_frames
-            .map(|frames| frames as f64 / f64::from(sample_rate))
-            .unwrap_or_else(|| passage.audio.frames() as f64 / f64::from(sample_rate));
-
         let media_dir = render_dir(self.root);
         private_fs::ensure_dir(&media_dir)
             .map_err(|error| format!("Could not prepare audition archive: {error}"))?;
 
         if matches!(ext.as_str(), "wav" | "mp3") {
-            let bytes = std::fs::read(source)
+            let mut bytes = Vec::with_capacity(meta.len() as usize);
+            input
+                .take(meta.len() + 1)
+                .read_to_end(&mut bytes)
                 .map_err(|error| format!("Could not read reference audio: {error}"))?;
+            if bytes.len() as u64 != meta.len() {
+                return Err("Reference audio changed while saving".into());
+            }
             let hash = format!("{:x}", Sha256::digest(&bytes));
             let dest = media_dir.join(format!("{hash}.{ext}"));
+            let validate = |path: &Path| {
+                let file = std::fs::File::open(path)?;
+                oc_engine::audio_clip::validate_audio_prefix(&dest, file)
+                    .map_err(std::io::Error::other)
+            };
+            let info = if dest.is_file() {
+                validate(&dest)
+                    .map_err(|error| format!("Could not decode reference audio: {error}"))?
+            } else {
+                // Keep the temporary outside the archive usage scan. Validate
+                // the exact staged bytes before evicting or publishing.
+                let stage = self.root.join(".reference-audio.part");
+                let mut info = None;
+                oc_audio::private_fs::write_atomic_with_publish(&stage, &bytes, |staged, _| {
+                    info = Some(validate(staged)?);
+                    self.room(bytes.len() as u64)
+                        .map_err(std::io::Error::other)?;
+                    std::fs::rename(staged, &dest)
+                })
+                .map_err(|error| format!("Could not save reference audio: {error}"))?;
+                info.ok_or("Missing validated reference audio")?
+            };
             self.protected.insert(hash);
-            if !dest.is_file() {
-                self.room(bytes.len() as u64)?;
-                private_fs::write_atomic(&dest, &bytes)
-                    .map_err(|error| format!("Could not save reference audio: {error}"))?;
-            }
-            return Ok((dest, duration_s, sample_rate, channels));
+            return Ok((
+                dest,
+                crate::commands::AuditionSpan::new(
+                    info.sample_rate,
+                    info.channels,
+                    info.frames,
+                    0.0,
+                ),
+            ));
         }
 
         // Decode non-WAV/MP3 reference into stereo WAV so saved_audition_render_path
@@ -421,7 +463,10 @@ impl<'a> ArchiveSweep<'a> {
             private_fs::write_atomic(&dest, &bytes)
                 .map_err(|error| format!("Could not save reference audio: {error}"))?;
         }
-        Ok((dest, duration_s, decoded.sample_rate(), channels))
+        Ok((
+            dest,
+            crate::commands::AuditionSpan::new(decoded.sample_rate(), 2, Some(frames as u64), 0.0),
+        ))
     }
 
     fn render_file(
@@ -461,18 +506,42 @@ impl<'a> ArchiveSweep<'a> {
             (key, path)
         };
 
-        // The stage has already hashed the full file. A new byte-for-byte
-        // copy can verify that digest while writing its private temporary.
-        // Verify before any eviction, cache hit or format conversion.
-        if let Some(expected) = expected {
+        // A pinned stage has a producer digest. Verify it inside the private
+        // write if no eviction is needed, otherwise verify before eviction.
+        if matches!(
+            settings.format,
+            crate::gui_settings::SessionAudioFormat::Wav
+        ) && let Some(expected) = expected
+        {
             let (key, path) = wav_path(expected);
             if !path.is_file()
-                && open_wav(&input).is_ok_and(|wav| wav.spec().sample_rate == 44_100)
-                && self.usage_requiring_eviction(length).is_none()
+                && let Ok(wav) = open_wav(&input)
             {
-                write_verified(&mut input, &path, expected)?;
-                self.protected.insert(key);
-                return Ok(path);
+                if wav.spec().sample_rate == 44_100 {
+                    if self.usage_requiring_eviction(length).is_none() {
+                        drop(wav);
+                        write_verified(&mut input, &path, expected)?;
+                        self.protected.insert(key);
+                        return Ok(path);
+                    }
+                } else if let Some(mut conversion) =
+                    oc_engine::wav::PcmWavConversion::new(wav, 44_100)
+                    && self
+                        .usage_requiring_eviction(conversion.encoded_len())
+                        .is_none()
+                {
+                    match write_converted_wav(&mut input, &path, &mut conversion, length, expected)
+                    {
+                        Ok(()) => {
+                            self.protected.insert(key);
+                            return Ok(path);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {}
+                        Err(error) => {
+                            return Err(format!("Could not save audition audio: {error}"));
+                        }
+                    }
+                }
             }
         }
         let hash = read_render_bytes(&mut input, &mut std::io::sink(), length)
@@ -511,18 +580,13 @@ impl<'a> ArchiveSweep<'a> {
                             oc_engine::wav::PcmWavConversion::new(wav, 44_100)
                         {
                             self.room(conversion.encoded_len())?;
-                            let saved = private_fs::write_atomic_with(&path, |file| {
-                                conversion.write(file)?;
-                                drop(conversion);
-                                if read_render_bytes(&mut input, &mut std::io::sink(), length)?
-                                    != hash
-                                {
-                                    return Err(std::io::Error::other(
-                                        "The render changed while saving",
-                                    ));
-                                }
-                                Ok(())
-                            });
+                            let saved = write_converted_wav(
+                                &mut input,
+                                &path,
+                                &mut conversion,
+                                length,
+                                &hash,
+                            );
                             match saved {
                                 Ok(()) => return Ok(path),
                                 Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {}
@@ -657,6 +721,22 @@ impl<'a> ArchiveSweep<'a> {
             }
         }
     }
+}
+
+fn write_converted_wav<R: std::io::Read + std::io::Seek>(
+    input: &mut std::fs::File,
+    path: &Path,
+    conversion: &mut oc_engine::wav::PcmWavConversion<R>,
+    length: u64,
+    expected: &str,
+) -> std::io::Result<()> {
+    private_fs::write_atomic_with(path, |file| {
+        conversion.write(file)?;
+        if read_render_bytes(input, &mut std::io::sink(), length)? != expected {
+            return Err(std::io::Error::other("The render changed while saving"));
+        }
+        Ok(())
+    })
 }
 
 /// Hash or copy the same bounded source without materializing the full render.
@@ -874,6 +954,57 @@ mod tests {
 
     thread_local! {
         pub(super) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn terminal_converted_wav_verifies_source_once_without_evicting() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let source = root.join("source.wav");
+        let bytes = oc_engine::wav::pcm_wav_bytes(&[0.25; 24_000], 48_000, 2).unwrap();
+        let digest = crate::project_data::content_sha256_bytes(&bytes).unwrap();
+        let render = || {
+            READS.set(0);
+            ArchiveSweep::new(root).render_file(&source, &Default::default(), Some(&digest))
+        };
+        let mut changed = bytes.clone();
+        *changed.last_mut().unwrap() ^= 1;
+        std::fs::write(&source, &changed).unwrap();
+        assert!(render().is_err());
+        assert_eq!(READS.get(), 1);
+        assert_eq!(std::fs::read_dir(render_dir(root)).unwrap().count(), 0);
+
+        std::fs::write(&source, &bytes).unwrap();
+        let path = render().unwrap();
+        assert_eq!(READS.get(), 1);
+        let wav = hound::WavReader::open(&path).unwrap();
+        assert_eq!(wav.spec().sample_rate, 44_100);
+        assert_eq!(wav.duration(), 11_025);
+        assert_eq!(render().unwrap(), path);
+        assert_eq!(READS.get(), 1);
+    }
+
+    #[test]
+    fn terminal_digest_does_not_change_the_requested_mp3_profile() {
+        use crate::gui_settings::{SessionAudioFormat, SessionAudioSettings};
+
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.wav");
+        let bytes = oc_engine::wav::pcm_wav_bytes(&[0.25; 24_000], 48_000, 2).unwrap();
+        let digest = crate::project_data::content_sha256_bytes(&bytes).unwrap();
+        std::fs::write(&source, bytes).unwrap();
+
+        let retained = ArchiveSweep::new(root.path())
+            .render_file(
+                &source,
+                &SessionAudioSettings {
+                    format: SessionAudioFormat::Mp3,
+                    ..Default::default()
+                },
+                Some(&digest),
+            )
+            .unwrap();
+        assert_eq!(retained.extension().unwrap(), "mp3");
     }
 
     #[test]

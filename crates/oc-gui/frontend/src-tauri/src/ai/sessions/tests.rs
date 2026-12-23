@@ -2080,6 +2080,14 @@ fn verify_reopened_mp3_audition(source_rate: u32) {
     let decoded = oc_engine::audio_clip::decode(archived_render).unwrap();
     assert_eq!(decoded.sample_rate, 48_000);
     assert_eq!(decoded.frames(), 24_000 * 48_000 / source_rate as usize);
+    let format = oc_engine::audio_clip::probe_audio(
+        archived_render,
+        std::fs::File::open(archived_render).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(format.sample_rate, decoded.sample_rate);
+    assert_eq!(format.channels, 2);
+    assert_eq!(format.frames, Some(decoded.frames() as u64));
 
     store
         .prepare(

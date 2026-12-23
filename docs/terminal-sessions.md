@@ -192,7 +192,9 @@ verify the project, conversation and host before resuming or shutting down.
 
 Continue in the same shell. This program uses the command's JSON output
 and submits the registry argument object on standard input. For a file use
-`call NAME --id ID --file args.json`. Use a fresh ID for each new operation.
+`call NAME --id ID --file args.json`. Use `batch --id ID` to apply edits in
+one revision with one undo entry. A batch accepts up to 16 operations and
+1 MiB of combined mutation arguments. Use a fresh ID for each new operation.
 
 ```sh
 export ready
@@ -228,8 +230,13 @@ if replacement == source:
 check = call("project_validate", path=path, dsl=replacement)["result"]
 if not check["valid"] or check.get("playback_gap"):
     raise RuntimeError(check)
-edit = call("project_edit", path=path, expected_revision=summary["revision"],
-            base=current["base"], dsl=replacement)
+edits = [{"tool": "project_edit", "args": {
+    "path": path,
+    "expected_revision": summary["revision"],
+    "base": current["base"],
+    "dsl": replacement,
+}}]
+edit = run("batch", "--id", uuid.uuid4().hex, body=edits)
 print(edit["revision"], edit["changed"])
 audition_id = uuid.uuid4().hex
 run("call", "audition_range", "--id", audition_id, body={"start": 0, "end": 2})
@@ -261,9 +268,9 @@ with `project_validate` on that replacement. Pass the offset as
 [warning pages](agent-surface.md) for the bounds.
 
 For placement edits pass the current `expected_content_epoch` and IDs from `project_get`.
-For one undo boundary use `batch --id ID` with up to 16 edit objects in a
-JSON array, each shaped like `{"tool":"project_set_name","args":{"name":"Sketch","expected_revision":1}}`.
-Use the same base revision throughout. Send reads, auditions, undo and redo
+To group several edits, append more `project_edit` objects to `edits` in the
+example. Supply the path, base and replacement for each target, and use the
+same `expected_revision` throughout. Send reads, auditions, undo and redo
 as separate calls. A rejected member rolls back the batch.
 
 A committed edit reports its document version and stage results in
@@ -296,8 +303,15 @@ Omit the output path for `audition_range`. It uses the offline render
 service. The session stores the listening clip and an optional full render
 under its audio settings and archive budget. `artifact ID` returns the
 bounded WAV clip as base64, the original time range, the truncation flag
-and the full render path when available. You can repeat it after reopening
-the conversation. Copy material you need to keep outside the archive.
+and the full render path when available. `full_render_format` describes the
+engine render before archiving, `source_render_format` describes the retained
+file, and `inline_audio_format` describes the listening page. Each reports
+sample rate, channels, frame count and time span in project seconds. WAV
+archive copies use 44.1 kHz. Frame count and duration can be unavailable for
+compressed media without a reported extent. `full_render_frames` counts
+engine frames at `full_render_format.sample_rate`. You can retrieve an artifact
+again after reopening the conversation. Copy material you need to keep
+outside the archive.
 Clearing the archive or exhausting its budget can make a file unavailable.
 If archiving stopped before it retained an audition, recovery reports
 `result_expired`. Use a new ID for another render. If older activity was
@@ -307,9 +321,16 @@ can verify the activity, the archive stage reports `unconfirmed` and
 
 Use `audio_analyze`, `analyze_notes` or `audio_compare` on retained
 `source_render` files from that conversation. Analysis refuses arbitrary
-paths, external project overrides and extra listening copies. Use WAV
-archive settings for note analysis. The `content_libraries` and
-`soundfonts_list` tools accept an empty object and return local registrations
+paths, external project overrides and extra listening copies. For a reference
+comparison, pass both retained paths, `duration` (up to 30 seconds), and
+`reference_start` and `candidate_start` in each file's own seconds. For
+example, use `reference_start: 136` and `candidate_start: 0` when the retained
+audition starts at project second 136. The comparator uses the reference
+rate for both passages and reports `comparison_sample_rate`. Set
+`allow_mismatch: false` to require equal rates and frame counts. Whole-file
+comparisons are strict by default. Retrieve listening clips separately with
+`artifact` or `audition_clip_source`. Use WAV archive settings for note analysis.
+The `content_libraries` and `soundfonts_list` tools accept an empty object and return local registrations
 only. They skip directory scans, alternate catalogs, SoundFont inspection
 and index lookup. Use the desktop for those tasks.
 
@@ -404,7 +425,8 @@ workspace-contained audio tools:
   `start`/`end` are omitted), `instrument_id`, `output_id`, and `dry: true`.
   When inline audition audio is capped, `audition_range` returns `truncated: true`
   with `delivered_end_s`, `next_start_s` for contiguous continuation, and the
-  full untruncated WAV in `source_render` (`full_render_frames`).
+  untruncated file in `source_render`, when retained. Read
+  `source_render_format.frames` for the file's frame count.
 - **Workspace-contained media & references:** `audio_reference_attach` imports
   a workspace-contained audio file into the conversation archive and returns a
   `source_render` path usable by `audio_analyze`, `audio_compare`,

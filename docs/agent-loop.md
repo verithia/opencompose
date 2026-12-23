@@ -474,6 +474,10 @@ same full-rate WAV, and additionally returns a mono 16 kHz 16-bit WAV inline:
   including when the chosen `path` is later overwritten. If the scratch budget
   cannot retain that snapshot, `source_render_unavailable` reports the loss;
   the exact bounded excerpt remains available for the session archive.
+  `full_render_format` describes the original render, `inline_audio_format`
+  describes the listening page and `source_render_format` describes the file
+  addressed by `source_render`. The terminal session replaces the scratch
+  path and its metadata with the retained archive file's path and metadata.
 * **What each provider accepts.** The clip is shaped for the model in front of
   it. The row in the bundled catalog (`ai-catalog.json`) may carry an
   `audio_input` block — `channels` (1 or 2, default 1), `sample_rate` (default
@@ -679,7 +683,7 @@ committing a pitch: the lower octave can be a harmonic, not the sung note.
 | `reference_start` / `candidate_start` | number | Independent start times in seconds. Both default to zero and require a duration when supplied. |
 | `listen` | boolean | Request a matched pair of listening copies for a passage of 0.4 to 8 seconds. |
 | `stems` | boolean | Narrow the alignment search to ±300 ms instead of ±1500 ms |
-| `allow_mismatch` | boolean | Resample and trim unequal formats instead of refusing (default false) |
+| `allow_mismatch` | boolean | Allow resampling to the reference rate and analysis of the overlap. Defaults to true for passages and false for whole files. |
 | `listening_only` | boolean | With `listen: true`, prepare the matched listening pair without alignment or similarity metrics |
 
 For a long mix, compare the same phrase in each file. For example, set
@@ -746,18 +750,15 @@ With `listen: true`, `listening` carries a loudness-matched pair:
 `listening_only: true` returns only the pair and window, without alignment or
 similarity metrics. It requires `listen: true` and a duration of 0.4–8 seconds.
 
-### Refusal rules
+### Sample rates and lengths
 
-Both files must share a sample rate. `render_range` renders at the app's
-configured output rate (44.1 kHz by default), so render the reference and the
-candidate at the same rate before comparing; a mismatch is refused rather than
-resampled.
-
-Comparing silently across formats hides whether a difference comes from the
-mix or the file. By default `audio_compare` returns an error when the two files
-have different sample rates or different frame counts. Passing
-`allow_mismatch: true` opts into a lenient comparison (resample the candidate
-to the reference rate, compare the aligned overlap) and records a warning.
+For a bounded passage, both source windows must fit. The comparison uses
+the reference sample rate and resamples the candidate when the rates differ.
+The report includes `comparison_sample_rate`, `candidate_source_sample_rate`
+and a warning when it resamples. Set `allow_mismatch: false` to require equal
+sample rates and frame counts. Whole-file comparisons use that strict rule
+by default. Set `allow_mismatch: true` to allow conversion and compare the
+aligned overlap.
 
 ## 4. Transactions — one revision, one undo entry
 

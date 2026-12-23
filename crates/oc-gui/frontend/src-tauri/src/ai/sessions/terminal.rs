@@ -12,10 +12,30 @@ use std::path::Path;
 /// the next panel turn advances `history_mark` and clears them.
 const MAX_ACKNOWLEDGED_HISTORY_IDS: usize = 256;
 
-fn attach_result(result: &mut Value, row: &Value) {
+fn retained_format(path: &Path, start_s: f64) -> Option<crate::commands::AuditionSpan> {
+    let file = std::fs::File::open(path).ok()?;
+    let info = oc_engine::audio_clip::probe_audio(path, file).ok()?;
+    Some(crate::commands::AuditionSpan::new(
+        info.sample_rate,
+        info.channels,
+        info.frames,
+        start_s,
+    ))
+}
+
+fn attach_result(root: &Path, result: &mut Value, row: &Value) {
     result["clip"] = row["media"][0].clone();
-    result["source_render"] = row["source_render"].clone();
-    result["source_render_unavailable"] = json!(!row["source_render"].is_string());
+    let retained = row["source_render"]
+        .as_str()
+        .and_then(|path| crate::commands::saved_audition_render_path(root, Path::new(path)).ok());
+    result["source_render_unavailable"] = json!(retained.is_none());
+    result["source_render"] = if retained.is_some() {
+        row["source_render"].clone()
+    } else {
+        Value::Null
+    };
+    result["source_render_format"] =
+        json!(retained.and_then(|path| { retained_format(&path, result["start_s"].as_f64()?) }));
 }
 
 pub(crate) enum TerminalArchive {
@@ -56,7 +76,7 @@ impl Store {
                         {
                             return Ok(TerminalArchive::AudioExpired);
                         }
-                        attach_result(result, &row);
+                        attach_result(&self.root, result, &row);
                     }
                     return Ok(TerminalArchive::Recorded {
                         rows: vec![row],
@@ -110,7 +130,7 @@ impl Store {
                 .and_then(Value::as_object_mut)
                 .ok_or("Missing audio")?
                 .remove("base64");
-            attach_result(result, &row);
+            attach_result(&self.root, result, &row);
         }
         row["terminal_operation"] = json!(operation);
         let saved = saved_message(&row).ok_or("Invalid activity")?;
@@ -214,7 +234,8 @@ impl Store {
         let _lock = self.mutation_lock()?;
         let (dir, mut meta) = self.find(session)?;
         let mut sweep = super::audition_archive::ArchiveSweep::new(&self.root);
-        let (retained, duration_s, sample_rate, channels) = sweep.attach_reference(&canonical)?;
+        let (retained, span) = sweep.attach_reference(&canonical)?;
+        let sample_rate = span.sample_rate;
         let retained_str = retained.display().to_string();
         let file_name = canonical
             .file_name()
@@ -224,7 +245,7 @@ impl Store {
         let row = json!({
             "role": "user",
             "message_meta": message_meta(MessageKind::HostNotice),
-            "content": format!("Attached workspace reference audio '{file_name}' ({duration_s:.2}s, {sample_rate} Hz)."),
+            "content": format!("Attached workspace reference audio '{file_name}' ({sample_rate} Hz)."),
             "source_render": retained_str,
         });
         let saved = saved_message(&row).ok_or("Invalid reference notice")?;
@@ -238,9 +259,10 @@ impl Store {
             "ok": true,
             "source_render": retained_str,
             "file_name": file_name,
-            "duration_s": duration_s,
+            "duration_s": span.duration_s,
             "sample_rate": sample_rate,
-            "channels": channels,
+            "channels": span.channels,
+            "source_render_format": span,
         }))
     }
 
@@ -251,15 +273,28 @@ impl Store {
         self.terminal_rows(session, |row| {
             super::is_audition(row)
                 && row["media"][0] == result["clip"]
-                && row["source_render"] == result["source_render"]
+                && (result["source_render"].is_null()
+                    || row["source_render"] == result["source_render"])
         })?;
         let preview = crate::commands::read_saved_audition(&self.root, Path::new(path))?;
         let render = result["source_render"].as_str().and_then(|path| {
             crate::commands::saved_audition_render_path(&self.root, Path::new(path)).ok()
         });
+        let source_render_format = render.as_deref().and_then(|path| {
+            result.get("source_render_format").cloned().or_else(|| {
+                retained_format(path, result["start_s"].as_f64()?)
+                    .and_then(|format| serde_json::to_value(format).ok())
+            })
+        });
         Ok(
             json!({"ok":true,"audio":preview,"source_render":render,"clip":result["clip"],
-            "start_s":result["start_s"],"end_s":result["end_s"],"truncated":result["truncated"]}),
+            "source_render_unavailable":render.is_none(),
+            "start_s":result["start_s"],"end_s":result["end_s"],"truncated":result["truncated"],
+            "next_start_s":result["next_start_s"],
+            "full_render_frames":result["full_render_frames"],
+            "full_render_format":result["full_render_format"],
+            "inline_audio_format":result["inline_audio_format"],
+            "source_render_format":source_render_format}),
         )
     }
 }
