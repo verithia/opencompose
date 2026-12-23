@@ -1,12 +1,14 @@
 //! Combine instrument and note intervals while automatic MPE ownership is
 //! known. This runs during preparation, before the ordinary MIDI event sort.
 
+use super::automation::pitch_lanes::{ContinuousPitchLane, PitchBudget, PreparedPitchLane};
 use super::*;
 use oc_dsl::controller::BendInterval;
 use oc_dsl::midi::{WIRE_CHANNEL_MAX, WIRE_CHANNEL_MIN, wire_to_channel};
 
 pub(super) struct MemberBends {
-    lane: Vec<(u64, BendInterval)>,
+    discrete: Vec<(u64, BendInterval)>,
+    continuous: Vec<ContinuousPitchLane>,
     notes: Vec<MemberNote>,
 }
 
@@ -33,7 +35,8 @@ impl MemberBends {
         {
             return Ok(None);
         }
-        let mut lane = Vec::new();
+        let mut discrete = Vec::new();
+        let mut continuous = Vec::new();
         for source in track.automation() {
             if source.muted
                 || !oc_dsl::automation::is_pitch_bend_lane(&source.param)
@@ -43,18 +46,20 @@ impl MemberBends {
             {
                 continue;
             }
-            for (sample, interval) in
-                super::automation::pitch_lanes::sample_lane(source, clock, settings.sample_rate)?
+            match super::automation::pitch_lanes::prepare_lane(source, clock, settings.sample_rate)?
             {
-                lane.push((sample, interval));
+                PreparedPitchLane::Discrete(anchors) => discrete.extend(anchors),
+                PreparedPitchLane::Continuous(lane) => continuous.push(lane),
             }
         }
-        if lane.is_empty() {
+        if discrete.is_empty() && continuous.is_empty() {
             return Ok(None);
         }
-        lane.sort_by_key(|&(time, _)| time);
+        discrete.sort_by_key(|&(time, _)| time);
+        continuous.sort_by_key(|lane| lane.start_sample);
         Ok(Some(Self {
-            lane,
+            discrete,
+            continuous,
             notes: Vec::new(),
         }))
     }
@@ -97,14 +102,16 @@ impl MemberBends {
         range: f64,
         zones: Option<MpeConfig>,
         track_start: usize,
+        budget: &mut PitchBudget,
         events: &mut Vec<MidiEvent>,
     ) -> Result<(), String> {
         let ownership = Ownership::from_events(zones, track_start, events);
         for note in &mut self.notes {
             ownership.apply_pedal(note);
         }
-        ownership.check_master_entries(&self.notes, &self.lane, events)?;
+        ownership.check_master_entries(&self.notes, &self.discrete, &self.continuous, events)?;
         self.notes.sort_by_key(|n| (n.channel, n.start));
+        let mut staged = Vec::new();
         let mut notes = self.notes.into_iter().peekable();
         while let Some(mut note) = notes.next() {
             // A member has one wheel. Plain automatic notes can share it,
@@ -128,10 +135,48 @@ impl MemberBends {
             if !note.explicit {
                 let next = notes.peek().filter(|next| next.channel == note.channel);
                 let master_reuse = ownership.master_reuse(&note, next);
-                note.emit(&self.lane, next, master_reuse, track_index, range, events)?;
+                note.emit(
+                    &self.discrete,
+                    &self.continuous,
+                    next,
+                    master_reuse,
+                    track_index,
+                    range,
+                    budget,
+                    &mut staged,
+                )?;
             }
         }
+        events
+            .try_reserve(staged.len())
+            .map_err(|_| "could not reserve MPE pitch bend events".to_string())?;
+        events.extend(staged);
         Ok(())
+    }
+}
+
+fn held_lane_before(
+    discrete: &[(u64, BendInterval)],
+    continuous: &[ContinuousPitchLane],
+    time: u64,
+) -> Option<BendInterval> {
+    let disc = discrete
+        .partition_point(|&(t, _)| t <= time)
+        .checked_sub(1)
+        .map(|i| discrete[i]);
+    let cont = continuous
+        .iter()
+        .filter(|lane| lane.start_sample <= time)
+        .max_by_key(|lane| lane.start_sample)
+        .map(|lane| {
+            let probe = time.min(lane.end_sample.saturating_sub(1));
+            (probe, BendInterval::from_cents(lane.cents_at_sample(probe)))
+        });
+    match (disc, cont) {
+        (Some((dt, dv)), Some((ct, cv))) => Some(if ct >= dt { cv } else { dv }),
+        (Some((_, dv)), None) => Some(dv),
+        (None, Some((_, cv))) => Some(cv),
+        (None, None) => None,
     }
 }
 
@@ -144,24 +189,28 @@ impl MemberNote {
 
     /// A master can release while a centered note is still playing. Check
     /// the first independent movement, including a held interval at entry.
-    fn first_bend(&self, lane: &[(u64, BendInterval)], nonzero: &[u64]) -> Option<u64> {
+    fn first_bend(
+        &self,
+        discrete: &[(u64, BendInterval)],
+        continuous: &[ContinuousPitchLane],
+        nonzero_discrete: &[u64],
+    ) -> Option<u64> {
         if self.explicit {
             return None;
         }
         let center = BendInterval::from_cents(0.0);
-        let entry = lane.partition_point(|&(time, _)| time < self.start);
-        if lane.get(entry).is_none_or(|p| p.0 != self.start)
-            && lane[..entry]
-                .last()
-                .is_some_and(|&(_, value)| value != center)
-        {
+        if held_lane_before(discrete, continuous, self.start).is_some_and(|v| v != center) {
             return Some(self.start);
         }
-        let next = nonzero.partition_point(|&time| time < self.start);
-        nonzero
-            .get(next)
-            .copied()
+        let next = nonzero_discrete.partition_point(|&time| time < self.start);
+        let disc_first = nonzero_discrete.get(next).copied();
+        let cont_first = continuous
+            .iter()
+            .filter_map(|lane| lane.first_nonzero_in(self.start, self.end))
+            .min();
+        disc_first
             .into_iter()
+            .chain(cont_first)
             .chain(
                 self.offsets
                     .iter()
@@ -171,35 +220,239 @@ impl MemberNote {
             .filter(|&time| time < self.end)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit(
+        &self,
+        discrete: &[(u64, BendInterval)],
+        continuous: &[ContinuousPitchLane],
+        next: Option<&Self>,
+        master_reuse: bool,
+        track_index: usize,
+        range: f64,
+        budget: &mut PitchBudget,
+        events: &mut Vec<MidiEvent>,
+    ) -> Result<(), String> {
+        if continuous.is_empty() {
+            return self.emit_discrete_only(
+                discrete,
+                next,
+                master_reuse,
+                track_index,
+                range,
+                budget,
+                events,
+            );
+        }
+        let error_owner = format!("MPE member {} combined pitch", self.channel + 1);
+        let center = BendInterval::from_cents(0.0);
+        let mut last_emitted: Option<(u64, i16)> = None;
+        let mut push_wire = |time_samples: u64,
+                             value: i16,
+                             force: bool,
+                             budget: &mut PitchBudget|
+         -> Result<(), String> {
+            if let Some((prev_time, prev_val)) = last_emitted {
+                if time_samples == prev_time {
+                    if let Some(entry) = events.last_mut() {
+                        entry.event = MidiMessage::PitchBend {
+                            channel: self.channel,
+                            value,
+                        };
+                    }
+                    last_emitted = Some((time_samples, value));
+                    return Ok(());
+                }
+                if !force && prev_val == value {
+                    return Ok(());
+                }
+            }
+            budget.charge_event()?;
+            events.push(MidiEvent {
+                time_samples,
+                track_index,
+                event: MidiMessage::PitchBend {
+                    channel: self.channel,
+                    value,
+                },
+            });
+            last_emitted = Some((time_samples, value));
+            Ok(())
+        };
+        let to_wire = |interval: BendInterval, offset: BendInterval| -> Result<i16, String> {
+            BendInterval::from_semitones(interval.semitones() + offset.semitones())
+                .to_wire(range)
+                .map_err(|reason| format!("{error_owner} at ±{range}st: {reason}"))
+        };
+
+        // Partition [self.start, self.end) at offset changes and discrete anchors
+        // so each sub-interval has a constant note offset and samples only the
+        // active continuous lanes overlapping this sounding note.
+        let mut boundaries = Vec::with_capacity(self.offsets.len() + 2);
+        boundaries.push(self.start);
+        for &(t, _) in &self.offsets {
+            if t > self.start && t < self.end {
+                boundaries.push(t);
+            }
+        }
+        let first_disc = discrete.partition_point(|&(t, _)| t < self.start);
+        for &(t, _) in &discrete[first_disc..] {
+            if t >= self.end {
+                break;
+            }
+            if t > self.start {
+                boundaries.push(t);
+            }
+        }
+        let effective_end = if self.end == u64::MAX {
+            continuous
+                .iter()
+                .map(|l| l.end_sample)
+                .chain(discrete.last().map(|&(t, _)| t.saturating_add(1)))
+                .chain(self.offsets.last().map(|&(t, _)| t.saturating_add(1)))
+                .max()
+                .unwrap_or(self.start)
+                .max(self.start)
+        } else {
+            self.end
+        };
+        if effective_end > self.start {
+            boundaries.push(effective_end);
+        }
+        boundaries.sort_unstable();
+        boundaries.dedup();
+
+        let mut offset = center;
+        let mut offset_idx = 0usize;
+        let mut disc_idx = first_disc;
+        let mut held = held_lane_before(discrete, continuous, self.start).unwrap_or(center);
+        let has_prior_lane = held_lane_before(discrete, continuous, self.start).is_some();
+
+        for sub in boundaries.windows(2) {
+            let (sub_start, sub_end) = (sub[0], sub[1]);
+            let mut changed = false;
+            while let Some(&(t, movement)) = self.offsets.get(offset_idx) {
+                if t > sub_start {
+                    break;
+                }
+                offset = movement;
+                changed = true;
+                offset_idx += 1;
+            }
+            let mut disc_at_start = false;
+            while let Some(&(t, interval)) = discrete.get(disc_idx) {
+                if t > sub_start {
+                    break;
+                }
+                held = interval;
+                disc_at_start = true;
+                disc_idx += 1;
+                budget.charge_candidate()?;
+                push_wire(sub_start, to_wire(held, offset)?, true, budget)?;
+            }
+            let covered_at_start = continuous
+                .iter()
+                .any(|lane| lane.start_sample <= sub_start && sub_start < lane.end_sample);
+            if !disc_at_start
+                && !covered_at_start
+                && (changed || (sub_start == self.start && has_prior_lane))
+            {
+                budget.charge_candidate()?;
+                push_wire(
+                    sub_start,
+                    to_wire(held, offset)?,
+                    sub_start == self.start,
+                    budget,
+                )?;
+            }
+            let offset_cents = offset.semitones() * 100.0;
+            for lane in continuous {
+                if lane.end_sample <= sub_start || lane.start_sample >= sub_end {
+                    continue;
+                }
+                let lo = sub_start.max(lane.start_sample);
+                let hi = sub_end.min(lane.end_sample);
+                if lo >= hi {
+                    continue;
+                }
+                lane.sample_window_into(
+                    lo,
+                    hi,
+                    offset_cents,
+                    range,
+                    &error_owner,
+                    budget,
+                    &mut push_wire,
+                )?;
+                held = BendInterval::from_cents(lane.cents_at_sample(hi - 1));
+            }
+        }
+        // Handle a zero-length note or offset right at self.start if effective_end == self.start.
+        if boundaries.len() == 1 {
+            while let Some(&(t, movement)) = self.offsets.get(offset_idx) {
+                if t > self.start {
+                    break;
+                }
+                offset = movement;
+                offset_idx += 1;
+            }
+            if has_prior_lane || offset != center {
+                budget.charge_candidate()?;
+                push_wire(self.start, to_wire(held, offset)?, true, budget)?;
+            }
+        }
+
+        if self.end == u64::MAX {
+            return Ok(());
+        }
+        if master_reuse || next.is_some_and(|n| n.explicit) {
+            if !next.is_some_and(|n| n.start == self.end && n.starts_with_wheel)
+                && (held != center || offset != center)
+            {
+                budget.charge_candidate()?;
+                push_wire(self.end, to_wire(center, center)?, true, budget)?;
+            }
+        } else if offset != center && next.is_none_or(|n| n.start != self.end || held == center) {
+            budget.charge_candidate()?;
+            push_wire(self.end, to_wire(held, center)?, true, budget)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_discrete_only(
         &self,
         lane: &[(u64, BendInterval)],
         next: Option<&Self>,
         master_reuse: bool,
         track_index: usize,
         range: f64,
+        budget: &mut PitchBudget,
         events: &mut Vec<MidiEvent>,
     ) -> Result<(), String> {
-        let mut write =
-            |time_samples, interval: BendInterval, offset: BendInterval| -> Result<(), String> {
-                let combined =
-                    BendInterval::from_semitones(interval.semitones() + offset.semitones());
-                let value = combined.to_wire(range).map_err(|reason| {
-                    format!(
-                        "MPE member {} combined pitch at ±{range}st: {reason}",
-                        self.channel + 1
-                    )
-                })?;
-                events.push(MidiEvent {
-                    time_samples,
-                    track_index,
-                    event: MidiMessage::PitchBend {
-                        channel: self.channel,
-                        value,
-                    },
-                });
-                Ok(())
-            };
+        let mut write = |time_samples,
+                         interval: BendInterval,
+                         offset: BendInterval,
+                         budget: &mut PitchBudget|
+         -> Result<(), String> {
+            budget.charge_candidate()?;
+            let combined = BendInterval::from_semitones(interval.semitones() + offset.semitones());
+            let value = combined.to_wire(range).map_err(|reason| {
+                format!(
+                    "MPE member {} combined pitch at ±{range}st: {reason}",
+                    self.channel + 1
+                )
+            })?;
+            budget.charge_event()?;
+            events.push(MidiEvent {
+                time_samples,
+                track_index,
+                event: MidiMessage::PitchBend {
+                    channel: self.channel,
+                    value,
+                },
+            });
+            Ok(())
+        };
         let center = BendInterval::from_cents(0.0);
         // Seek the held value, then visit only the anchors within this note.
         let first = lane.partition_point(|&(time, _)| time < self.start);
@@ -224,10 +477,10 @@ impl MemberNote {
             if anchors.peek().is_some_and(|p| p.0 == time) {
                 while let Some((_, interval)) = anchors.next_if(|p| p.0 == time) {
                     held = interval;
-                    write(time, held, offset)?;
+                    write(time, held, offset, budget)?;
                 }
             } else if changed || (time == self.start && first > 0) {
-                write(time, held, offset)?;
+                write(time, held, offset, budget)?;
             }
             let Some(next_time) = anchors
                 .peek()
@@ -249,10 +502,10 @@ impl MemberNote {
             if !next.is_some_and(|n| n.start == self.end && n.starts_with_wheel)
                 && (held != center || offset != center)
             {
-                write(self.end, center, center)?;
+                write(self.end, center, center, budget)?;
             }
         } else if offset != center && next.is_none_or(|n| n.start != self.end || held == center) {
-            write(self.end, held, center)?;
+            write(self.end, held, center, budget)?;
         }
         Ok(())
     }
@@ -349,14 +602,15 @@ impl Ownership {
     fn check_master_entries(
         &self,
         notes: &[MemberNote],
-        lane: &[(u64, BendInterval)],
+        discrete: &[(u64, BendInterval)],
+        continuous: &[ContinuousPitchLane],
         events: &[MidiEvent],
     ) -> Result<(), String> {
         if self.zones.is_none() || self.master_starts.iter().all(Vec::is_empty) {
             return Ok(());
         }
         let center = BendInterval::from_cents(0.0);
-        let nonzero: Vec<_> = lane
+        let nonzero: Vec<_> = discrete
             .iter()
             .filter_map(|&(time, value)| (value != center).then_some(time))
             .collect();
@@ -364,7 +618,7 @@ impl Ownership {
         for note in notes {
             let (on, off) = note.voice_indices;
             let key_up = (events[off].time_samples, off);
-            let first_bend = note.first_bend(lane, &nonzero);
+            let first_bend = note.first_bend(discrete, continuous, &nonzero);
             if first_bend.is_some()
                 && key_up.0 < note.end
                 && let Some(master) = self.master(note.channel)

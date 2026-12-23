@@ -166,8 +166,10 @@ fn try_interpret_with_setup(
                     oc_dsl::automation::track_uses_builtin_synth(project, track)?,
                 )?;
             }
+            let pitch_bend =
+                lane.continuous_pitch && oc_dsl::automation::is_pitch_bend_lane(&lane.param);
             if (lane.value_mapping.is_some() && !effect_target)
-                || (compact_curve && !effect_target && !encoded_parameter)
+                || (compact_curve && !effect_target && !encoded_parameter && !pitch_bend)
             {
                 return Err("compact curves require an effect or encoded plugin parameter; value mappings require an effect-parameter lane".into());
             }
@@ -183,6 +185,7 @@ fn try_interpret_with_setup(
     let mut settings = settings.clone();
     settings.mpe = project.properties.mpe;
     let mut events = Vec::new();
+    let mut pitch_budget = automation::pitch_lanes::PitchBudget::default();
     let clock = oc_dsl::timing::ProjectClock::new(&project.properties)?;
     let project_swing = project.properties.swing;
     let section_flags = section::table(project, &clock)?;
@@ -396,6 +399,7 @@ fn try_interpret_with_setup(
                 synth_lanes,
                 routed_bends,
             },
+            &mut pitch_budget,
             &mut events,
         )?;
         if let Some(bends) = member_bends {
@@ -409,6 +413,7 @@ fn try_interpret_with_setup(
                 settings.pitch_bend_range,
                 zones,
                 track_start,
+                &mut pitch_budget,
                 &mut events,
             )?;
         }
