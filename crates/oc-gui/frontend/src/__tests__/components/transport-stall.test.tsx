@@ -124,6 +124,51 @@ describe("arrangement display clock", () => {
     expect(container.querySelector(".status-chip.loading")).toBeNull();
   });
 
+  it("uses the project position and time for a placed preview through pause and resume", async () => {
+    const origin = 12;
+    const mock = invokeMock.getMockImplementation()!;
+    const preview = (paused: boolean): TransportSnapshot => ({
+      ...TRANSPORT_STOPPED(),
+      audition_active: true,
+      audition: { status: "ready", preset: "Clip", ready_ms: 0, instances: 1, loads: 1, error: null,
+        position_seconds: 1, paused },
+    });
+    read = async () => preview(false);
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd === "get_project") return {
+        ...makeSnapshot({ properties: { ...store.project.properties,
+          tempo_map: [{ position: { bar: 3, beat: 1, subdivision: 0 }, bpm: 60 }],
+        } }),
+        document_start: 1, revision: 1, save_epoch: 1, content_epoch: 1, duration_seconds: 30,
+        authored: { playback_gap: null, project: { clips: [], buses: [], tracks: [] } },
+      };
+      if (cmd === "preview_authored" || cmd === "stop_audition") return;
+      if (cmd === "resume_audition") return preview(false);
+      if (cmd === "pause_audition") return preview(true);
+      return mock(cmd, args);
+    });
+    await store.initProject();
+    await store.previewAuthored({ kind: "placement", id: 5 }, origin, "Clip");
+    await vi.advanceTimersByTimeAsync(50);
+    const check = () => {
+      expect(store.auditionArrangementBeats()).toBe(13);
+      expect(container.querySelector(".status-transport-time")!.textContent).toBe("0:09.0 / 0:30.0");
+      expect(container.querySelector(".position-display")!.textContent).toBe("4:2:0");
+    };
+    check();
+    await store.toggleAudition();
+    expect(store.audition()?.paused).toBe(true);
+    check();
+    await store.toggleAudition();
+    expect(store.audition()?.paused).toBe(false);
+    check();
+
+    await store.previewAuthored({ kind: "clip", id: 5 }, origin, "Unplaced");
+    await vi.advanceTimersByTimeAsync(50);
+    expect(store.auditionArrangementBeats()).toBeNull();
+    expect(container.querySelector(".status-transport-time")!.textContent).toBe("Preview 0:01.0");
+  });
+
   it("holds a delayed sample until the raw clock catches the displayed playhead", async () => {
     await store.play();
     store.setSelectedPatternName("melody");

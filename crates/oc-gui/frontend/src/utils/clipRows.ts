@@ -37,6 +37,7 @@ export interface ClipRowPlacement {
   target?: string;
   /** Quarters skipped inside each pass. The source origin is start - offset. */
   offset: number;
+  offsetSeconds?: number;
   /** Length of one pass in quarters, independent of the total playback length. */
   pass: number;
   data: unknown;
@@ -85,10 +86,12 @@ export function clipSeconds(clock: ProjectClock, from: number) {
   return from < 0 ? from * 60 / clock.tempoAt(0) : clock.secondsAt(from);
 }
 
+export function clipQuarterAtSeconds(clock: ProjectClock, seconds: number) {
+  return seconds < 0 ? seconds * clock.tempoAt(0) / 60 : clock.quarterAtSeconds(seconds);
+}
+
 function shift(clock: ProjectClock, from: number, elapsed: number) {
-  const start = clipSeconds(clock, from);
-  const end = start + elapsed;
-  return end < 0 ? end * clock.tempoAt(0) / 60 : clock.quarterAtSeconds(end);
+  return clipQuarterAtSeconds(clock, clipSeconds(clock, from) + elapsed);
 }
 
 /** Resolve a project point or a clip-local point, measured from its origin. */
@@ -111,6 +114,15 @@ type Address = Record<string, {
   parameter?: { SchemaPath: string[] } | { Hosted: { label: string; id: number } };
   control?: "Vol" | "Pan" | { To: { destination: string } };
 }>;
+
+/** Continuous pitch controls interpolate in elapsed time. */
+export function isPitchAutomationTarget(target: unknown): boolean {
+  const address = target as Address | undefined;
+  const parameter = (address?.ClipParameter ?? address?.PresetParameter)?.parameter;
+  if (!parameter || !("SchemaPath" in parameter) || parameter.SchemaPath.length !== 1) return false;
+  const key = parameter.SchemaPath[0].toLowerCase().replace(/[_-]/g, "");
+  return key === "pitchbend" || key === "bend";
+}
 
 function addressName(name: string) {
   return /^[A-Za-z_/][A-Za-z0-9_/-]*$/.test(name) && !name.includes("//") ? name : JSON.stringify(name);
@@ -315,6 +327,7 @@ function projectPlacement(placement: Placement, clock: ProjectClock, catalogue: 
     muted: placement.muted ?? false,
     stereoOffset: placement.stereo_offset ? seconds(placement.stereo_offset) : undefined,
     start, end, pass: stop - start, offset: skipped,
+    offsetSeconds: offset && "Seconds" in offset ? seconds(offset.Seconds) : undefined,
     startExpression: pass.start.authored ?? (pass.start.exact ? undefined
       : [pass.start.bar, pass.start.beat, pass.start.subdivision].join(":")),
     ...describe(definition.content),

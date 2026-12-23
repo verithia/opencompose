@@ -1,3 +1,5 @@
+import { PROJECT_TEMPO_MAX_BPM } from "../data/deviceCatalog.gen";
+import { clipAutomationTiming } from "../utils/clipAutomationTiming";
 import { createEffect, createMemo, createSignal, createUniqueId, onCleanup, onMount, For, Show } from "solid-js";
 import { Portal } from "solid-js/web";
 import { loadPeaks, peakGeneration, peaksFor, peaksMissing } from "../stores/audioPeaks";
@@ -5,7 +7,7 @@ import { pitchToMidi, type AutomationPoint, type BarBeat } from "../types/projec
 import { prepareLanePolyline, valueToY } from "../utils/automationRow";
 import { fixedStep, timedSounds, type Part, type Score, type Step, type TimedSound } from "../utils/clipMusic";
 import type { Sample } from "../utils/clipInfo";
-import { clipPosition, clipSeconds, seconds, type ClipRowPlacement, type Decimal } from "../utils/clipRows";
+import { clipPosition, clipQuarterAtSeconds, clipSeconds, isPitchAutomationTarget, seconds, type ClipRowPlacement, type Decimal } from "../utils/clipRows";
 import type { ProjectClock } from "../utils/projectClock";
 import { selectPeakLevel, waveformColumns } from "../utils/waveform";
 
@@ -26,6 +28,7 @@ interface Props {
   file?: string;
   pass: number;
   offset: number;
+  offsetSeconds?: number;
   duration: number;
   stereoOffset?: number;
   start: number;
@@ -35,13 +38,17 @@ interface Props {
   seam?: AutomationSeam;
 }
 
-type Point = Omit<AutomationPoint, "value"> & { value: { Level?: { Db?: number; Percent?: number }; [key: string]: unknown } };
-type Automation = { step?: Step; points?: Point[] };
+type Point = Omit<AutomationPoint, "position" | "value"> & {
+  position?: BarBeat & { exact?: { has_time: boolean; time: Decimal } };
+  value: { Level?: { Db?: number; Percent?: number }; [key: string]: unknown };
+};
+type Automation = { target?: unknown; step?: Step; points?: Point[] };
 const width = 192;
 const height = 32;
 type Mark = { x: number; end: number; pitch?: number; pad?: number };
 type Anchor = { x: number; y: number };
-type Stroke = { d: string; color: string; anchors?: Anchor[]; transform?: string };
+type Stroke = { d: string; color: string };
+type AutomationStroke = { d: string; transform?: string };
 /** Authored dots closer than this on screen merge into one. */
 const DOT_SPACING_PX = 4;
 /** Upper bound on drawn dots per pass, whatever the zoom. */
@@ -140,26 +147,30 @@ type AutomationGeometry = {
   draw: (pixels: number) => string;
   initial: number;
   anchors: Anchor[];
-  rendered?: { resolution: number; strokes: Stroke[] };
+  rendered?: { resolution: number; stroke: AutomationStroke };
 };
 
-function prepareAutomation(data: Automation, props: Props, span: number): AutomationGeometry | undefined {
+function prepareAutomation(
+  data: Automation, clock: ProjectClock, start: number, offset: number, span: number,
+): AutomationGeometry | undefined {
   const step = fixedStep(data.step) ?? 0;
+  const pitch = isPitchAutomationTarget(data.target);
   let cursor = 0;
   const points: (AutomationPoint & { value: { Number: number } })[] = [];
   const positions = new Map<BarBeat, number>();
   let min = Infinity, max = -Infinity;
   for (const point of data.points ?? []) {
-    const at = point.position == null ? cursor : clipPosition(point.position, props.clock, props.start - props.offset);
+    const at = point.position == null ? cursor : clipPosition(point.position, clock, start - offset);
     cursor = at + step;
     const value = point.value;
     const raw = value.Level ? Object.values(value.Level)[0] : Object.values(value)[0];
-    const amount = typeof raw === "boolean" ? Number(raw) : raw;
+    const amount = pitch && typeof value.Semitones === "number" ? value.Semitones * 100
+      : typeof raw === "boolean" ? Number(raw) : raw;
     if (typeof amount !== "number" || !Number.isFinite(amount)) continue;
     min = Math.min(min, amount);
     max = Math.max(max, amount);
-    const position = point.position ?? props.clock.barBeatAt(Math.max(0, at));
-    positions.set(position, at - props.offset);
+    const position = point.position ?? clock.barBeatAt(Math.max(0, at));
+    positions.set(position, at - offset);
     points.push({ ...point, position, value: { Number: amount } });
   }
   if (!points.length) return undefined;
@@ -179,66 +190,158 @@ function prepareAutomation(data: Automation, props: Props, span: number): Automa
   }
   const visible = first === 0 && end === points.length ? points : points.slice(first, end);
   return {
-    draw: prepareLanePolyline({ points: visible }, p => positions.get(p)! / span, domain, height),
+    draw: prepareLanePolyline({ points: visible }, p => positions.get(p)! / span, domain, height,
+      pitch ? clipAutomationTiming(clock, start, 1 / span) : undefined),
     // Hold the outer anchors up to the edges, even for a one-point reset.
     initial: valueToY(visible[0].value.Number, domain, height),
     anchors,
   };
 }
 
-function automationStrokes(geometry: AutomationGeometry, pixels?: number): Stroke[] {
-  const { rendered, anchors, initial, draw } = geometry;
+type PassRange = { first: number; end: number; varying: boolean };
+type EnvelopeRun = { first: number; passes: number; geometry: AutomationGeometry };
+type AnchorRun = { first: number; passes: number; anchors: readonly Anchor[] };
+
+function repeatedPitchRanges(data: Automation, props: Props): PassRange[] {
+  const { clock, pass, start, offset, offsetSeconds, duration } = props;
+  const count = Math.ceil(duration / pass);
+  // Bound the full clock dependency of the cropped curve. Outside anchors
+  // can influence interpolation, and time terms can move across a tempo seam.
+  const fastest = PROJECT_TEMPO_MAX_BPM / 60;
+  const back = offsetSeconds === undefined ? offset : offsetSeconds * fastest;
+  const front = offsetSeconds === undefined ? offset : 0;
+  const step = fixedStep(data.step) ?? 0;
+  let low = -back, high = pass, cursorLow = low, cursorHigh = -front;
+  for (const { position } of data.points ?? []) {
+    if (position) {
+      const exact = position.exact;
+      const at = clipPosition(exact?.has_time ? { ...position, exact: { ...exact, has_time: false } } : position, clock);
+      const time = exact?.has_time ? seconds(exact.time) * fastest : 0;
+      cursorLow = at - back + Math.min(0, time);
+      cursorHigh = at - front + Math.max(0, time);
+      low = Math.min(low, at - back);
+      high = Math.max(high, at - front);
+    }
+    low = Math.min(low, cursorLow);
+    high = Math.max(high, cursorHigh);
+    cursorLow += step;
+    cursorHigh += step;
+  }
+  const ranges: PassRange[] = [];
+  let cursor = 0;
+  for (const quarter of clock.tempoQuartersBetween(start + low, start + (count - 1) * pass + high)) {
+    const first = Math.max(0, Math.floor((quarter - start - high) / pass) + 1);
+    const end = Math.min(count, Math.ceil((quarter - start - low) / pass));
+    if (first > cursor) ranges.push({ first: cursor, end: first, varying: false });
+    if (end > Math.max(first, cursor)) {
+      const previous = ranges.at(-1);
+      if (previous?.varying && first <= cursor) previous.end = end;
+      else ranges.push({ first: Math.max(first, cursor), end, varying: true });
+    }
+    cursor = Math.max(cursor, first, end);
+  }
+  if (cursor < count) ranges.push({ first: cursor, end: count, varying: false });
+  return ranges;
+}
+
+function prepareEnvelopes(data: Automation, props: Props, span: number): EnvelopeRun[] {
+  const { clock, start, pass, offset, offsetSeconds, duration } = props;
+  const count = Math.ceil(duration / pass);
+  const prepare = (first: number) => {
+    const at = start + first * pass;
+    const trim = offsetSeconds === undefined ? offset
+      : at - clipQuarterAtSeconds(clock, clipSeconds(clock, at) - offsetSeconds);
+    return prepareAutomation(data, clock, at, trim, span);
+  };
+  if (!isPitchAutomationTarget(data.target) || count <= 1) {
+    const geometry = prepare(0);
+    return geometry ? [{ first: 0, passes: count, geometry }] : [];
+  }
+  const ranges = repeatedPitchRanges(data, props);
+  const timed = offsetSeconds !== undefined || data.points?.some(point => point.position?.exact?.has_time);
+  const stable = new Map<number, AutomationGeometry | undefined>();
+  // Budget both the paths and the number of anchor visits. Large constant
+  // sections need just one tile even when a placement repeats many times.
+  const pointBudget = Math.max(4, Math.min(64, Math.floor(262_144 / Math.max(1, data.points?.length ?? 0))));
+  const runs: EnvelopeRun[] = [];
+  let remaining = pointBudget;
+  function add(first: number, passes: number, geometry: AutomationGeometry | undefined) {
+    if (geometry) runs.push({ first, passes, geometry });
+  }
+  for (const range of ranges) {
+    if (range.varying || runs.length === 64) continue;
+    const key = timed ? clock.tempoAt(start + range.first * pass) : 0;
+    if (!stable.has(key) && remaining > 0) {
+      stable.set(key, prepare(range.first));
+      remaining--;
+    }
+    add(range.first, range.end - range.first, stable.get(key));
+  }
+  for (const range of ranges) {
+    if (!range.varying) continue;
+    // A very long time expression can influence more passes than fit the
+    // thumbnail budget. Keep exact individual passes within the budget.
+    for (let i = range.first; i < range.end && remaining > 0 && runs.length < 64; i++, remaining--) {
+      add(i, 1, prepare(i));
+    }
+  }
+  return runs.sort((a, b) => a.first - b.first);
+}
+
+function automationStroke(geometry: AutomationGeometry, pixels?: number): AutomationStroke {
+  const { rendered, initial, draw } = geometry;
   // A column remains at most one screen pixel up to its tier's upper bound.
   // Keep some headroom when zooming out so rapid reversals reuse the path.
   if (rendered && (pixels === undefined ? rendered.resolution === width :
-    pixels <= rendered.resolution && pixels > rendered.resolution / 4)) return rendered.strokes;
+    pixels <= rendered.resolution && pixels > rendered.resolution / 4)) return rendered.stroke;
   const resolution = pixels === undefined ? width : 2 ** Math.ceil(Math.log2(pixels));
-  const strokes = [{
-    d: `M0,${initial}L${draw(resolution)}H${resolution}`, color: "currentColor", anchors,
+  const stroke = {
+    d: `M0,${initial}L${draw(resolution)}H${resolution}`,
     transform: resolution === width ? undefined : `scale(${width / resolution} 1)`,
-  }];
-  geometry.rendered = { resolution, strokes };
-  return strokes;
+  };
+  geometry.rendered = { resolution, stroke };
+  return stroke;
 }
 
 /** In a physical SVG viewport, a zero-length round stroke draws a circle. */
 function anchorDots(
-  anchors: readonly Anchor[], repeats: number, pixels: { width: number; height: number }, edge?: AutomationSeam["edge"],
+  runs: readonly AnchorRun[], repeats: number, pixels: { width: number; height: number }, edge?: AutomationSeam["edge"],
 ) {
   const end = width * repeats;
   const horizontal = pixels.width / end, vertical = pixels.height / height;
-  if (!anchors.length || !(horizontal > 0 && vertical > 0 && Number.isFinite(end))) return { path: "", seam: "" };
+  if (!runs.length || !(horizontal > 0 && vertical > 0 && Number.isFinite(end))) return { path: "", seam: "" };
   const separated = (left: Anchor, right: Anchor) =>
     Math.hypot((left.x - right.x) * horizontal, (left.y - right.y) * vertical) >= DOT_SPACING_PX;
-  // Thin one pass in screen geometry, then reuse it. Even thousands of
-  // repetitions do not expand the authored anchor list.
-  const visible: Anchor[] = [];
-  for (const anchor of anchors) {
-    const previous = visible.at(-1);
-    if (!previous || separated(previous, anchor)) visible.push(anchor);
-    if (visible.length === MAX_DOTS) break;
-  }
-  const ending = anchors.at(-1)!;
-  if (visible.length === MAX_DOTS && separated(visible[MAX_DOTS - 2], ending)) {
-    visible[MAX_DOTS - 1] = ending;
-  }
-  const passes = Math.ceil(repeats);
-  const shown = Math.min(passes, Math.max(1, Math.floor(MAX_DOTS / visible.length)));
   let path = "", seam = "", last: Anchor | undefined;
-  for (let index = 0; index < shown; index++) {
-    const pass = shown === 1 ? 0 : Math.round(index * (passes - 1) / (shown - 1));
-    for (const anchor of visible) {
-      const at = { x: pass * width + anchor.x, y: anchor.y };
-      if (at.x > end) break;
-      if (last && !separated(last, at)) continue;
-      const seamX = edge === "start" ? 0 : end;
-      const y = (at.y * vertical).toFixed(3);
-      if (edge && Math.abs(at.x - seamX) * horizontal < 0.001) {
-        seam += `M${((at.x - seamX) * horizontal).toFixed(3)},${y}h0`;
-      } else {
-        path += `M${(at.x * horizontal).toFixed(3)},${y}h0`;
+  const budget = Math.max(1, Math.floor(MAX_DOTS / runs.length));
+  for (const { first, passes, anchors } of runs) {
+    const visible: Anchor[] = [];
+    for (const anchor of anchors) {
+      const previous = visible.at(-1);
+      if (!previous || separated(previous, anchor)) visible.push(anchor);
+      if (visible.length === budget) break;
+    }
+    if (!visible.length) continue;
+    const ending = anchors.at(-1)!;
+    if (visible.length === budget && budget > 1 && separated(visible[budget - 2], ending)) {
+      visible[budget - 1] = ending;
+    }
+    const shown = Math.min(passes, Math.max(1, Math.floor(budget / visible.length)));
+    for (let index = 0; index < shown; index++) {
+      const pass = first + (shown === 1 ? 0 : Math.round(index * (passes - 1) / (shown - 1)));
+      for (const anchor of visible) {
+        const at = { x: pass * width + anchor.x, y: anchor.y };
+        if (at.x > end) break;
+        if (last && !separated(last, at)) continue;
+        const seamX = edge === "start" ? 0 : end;
+        const y = (at.y * vertical).toFixed(3);
+        if (edge && Math.abs(at.x - seamX) * horizontal < 0.001) {
+          seam += `M${((at.x - seamX) * horizontal).toFixed(3)},${y}h0`;
+        } else {
+          path += `M${(at.x * horizontal).toFixed(3)},${y}h0`;
+        }
+        last = at;
       }
-      last = at;
     }
   }
   return { path, seam };
@@ -248,7 +351,7 @@ const measureAnchors = new WeakMap<Element, (size: DOMRectReadOnly) => void>();
 let anchorObserver: ResizeObserver | undefined;
 
 function AutomationAnchors(props: {
-  anchors: readonly Anchor[]; repeats: number; width: number; color: string; seam?: AutomationSeam;
+  runs: readonly AnchorRun[]; repeats: number; width: number; color: string; seam?: AutomationSeam;
 }) {
   let overlay!: SVGSVGElement;
   const [size, setSize] = createSignal<{ width: number; height: number }>();
@@ -268,7 +371,7 @@ function AutomationAnchors(props: {
   const dimensions = () => size() ?? (typeof ResizeObserver === "undefined" ? { width: props.width, height } : undefined);
   const dots = createMemo(() => {
     const pixels = dimensions();
-    return pixels ? anchorDots(props.anchors, props.repeats, pixels, props.seam?.edge) : { path: "", seam: "" };
+    return pixels ? anchorDots(props.runs, props.repeats, pixels, props.seam?.edge) : { path: "", seam: "" };
   });
   const ink = (d: () => string) => <path class="clip-automation-anchors" d={d()} fill="none" stroke={props.color}
     stroke-width="2.8" stroke-linecap="round" />;
@@ -383,11 +486,11 @@ export function ClipThumbnail(props: Props) {
   });
   // Keep dense curves only for mounted thumbnails. Zoom changes the rendered
   // tier without rerunning this memo or keeping geometry after scrolling away.
-  const envelope = createMemo(() => {
-    if (props.kind !== "automation") return;
+  const envelopes = createMemo(() => {
+    if (props.kind !== "automation") return [];
     const span = Math.min(props.duration, props.pass);
-    if (!(span > 0) || !props.data) return;
-    return prepareAutomation(props.data as Automation, props, span);
+    if (!(span > 0) || !props.data) return [];
+    return prepareEnvelopes(props.data as Automation, props, span);
   });
   const strokes = createMemo<Stroke[]>(() => {
     const span = Math.min(props.duration, props.pass);
@@ -397,13 +500,7 @@ export function ClipThumbnail(props: Props) {
       const d = samplePath(props.data as Sample, props, span);
       return d ? [{ d, color: "currentColor" }] : [];
     }
-    if (props.kind === "automation") {
-      const geometry = envelope();
-      if (!geometry) return [];
-      const zoom = props.pixelsPerQuarter;
-      const pixels = zoom ? Math.max(1, props.duration * zoom) * (span / props.duration) : undefined;
-      return automationStrokes(geometry, pixels);
-    }
+    if (props.kind === "automation") return [];
     const { placement, clock } = props;
     const cached = placement && paths.get(placement);
     if (cached?.clock === clock) return cached.strokes;
@@ -412,12 +509,13 @@ export function ClipThumbnail(props: Props) {
     return strokes;
   });
   const repeats = () => props.pass > 0 && props.duration > props.pass ? props.duration / props.pass : 1;
-  const automation = () => props.kind === "automation" ? strokes()[0] : undefined;
+  const anchorRuns = createMemo(() => envelopes().map(({ first, passes, geometry }) =>
+    ({ first, passes, anchors: geometry.anchors })));
   // Blend one translucent stroke per part. Overlapping pitches mix in place,
   // while retriggers within the same path keep the same weight.
   const layered = () => props.kind === "notes" && strokes().length > 1;
   const ink = () => <For each={strokes()}>{stroke => <>
-    <path d={stroke.d} transform={stroke.transform} fill={props.kind === "sample" ? "currentColor" : "none"}
+    <path d={stroke.d} fill={props.kind === "sample" ? "currentColor" : "none"}
       stroke={props.kind === "sample" ? "none" : stroke.color}
       stroke-opacity={layered() ? 0.88 : undefined}
       stroke-width={props.kind === "notes" ? 1.65 : 1.35}
@@ -427,14 +525,38 @@ export function ClipThumbnail(props: Props) {
   return (<>
     <svg aria-hidden="true" width="100%" height="100%" style={{ display: "block", "pointer-events": "none", overflow: "hidden" }}
       viewBox={`0 0 ${width * repeats()} ${height}`} preserveAspectRatio="none">
-      <Show when={repeats() > 1} fallback={ink()}>
+      <Show when={props.kind === "automation"} fallback={<Show when={repeats() > 1} fallback={ink()}>
         <defs><pattern id={id} patternUnits="userSpaceOnUse" width={width} height={height}>{ink()}</pattern></defs>
         <rect width="100%" height="100%" fill={`url(#${id})`} />
+      </Show>}>
+        <For each={envelopes()}>{run => {
+          const draw = createMemo(() => {
+            const zoom = props.pixelsPerQuarter;
+            const span = Math.min(props.duration, props.pass);
+            const limit = 4096 / envelopes().length;
+            const pixels = zoom ? Math.min(limit, Math.max(1, props.duration * zoom) * (span / props.duration))
+              : limit < width ? limit : undefined;
+            return automationStroke(run.geometry, pixels);
+          });
+          const line = () => <Show when={draw()} keyed>{stroke =>
+            <path d={stroke.d} transform={stroke.transform} fill="none" stroke="currentColor"
+              stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke" />
+          }</Show>;
+          const pattern = id + "-" + run.first;
+          const x = run.first * width;
+          return <Show when={repeats() > 1} fallback={line()}>
+            <defs><pattern id={pattern} x={x} patternUnits="userSpaceOnUse" width={width} height={height}
+                viewBox={`0 0 ${width} ${height}`}>
+              {line()}
+            </pattern></defs>
+            <rect x={x} width={run.passes * width} height={height} fill={`url(#${pattern})`} />
+          </Show>;
+        }}</For>
       </Show>
     </svg>
-    <Show when={automation()}>{stroke =>
-      <AutomationAnchors anchors={stroke().anchors ?? []} repeats={repeats()}
-        width={props.pixelsPerQuarter ? props.duration * props.pixelsPerQuarter : width * repeats()} color={stroke().color} seam={props.seam} />
-    }</Show>
+    <Show when={anchorRuns().length}>
+      <AutomationAnchors runs={anchorRuns()} repeats={repeats()}
+        width={props.pixelsPerQuarter ? props.duration * props.pixelsPerQuarter : width * repeats()} color="currentColor" seam={props.seam} />
+    </Show>
   </>);
 }

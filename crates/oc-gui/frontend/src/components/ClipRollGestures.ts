@@ -94,7 +94,7 @@ export function createRollGestures<N extends Sound>(editor: {
     void editor.submit(() => { const current = later(); return current && removal(current); });
   }
 
-  function start(e: PointerEvent, cursor: string, move: (hit: Hit, x: number, y: number) => void,
+  function start(e: PointerEvent, cursor: string | (() => string), move: (hit: Hit, x: number, y: number) => void,
     finish: () => Build | undefined) {
     gestureVersion++;
     const owner = editor.scope();
@@ -226,7 +226,9 @@ export function createRollGestures<N extends Sound>(editor: {
     const group = selected.includes(note) ? [note, ...selected.filter(n => n !== note)] : [note];
     editor.highlight(group);
     const classes = (e.target as Element).classList;
-    const edge = classes.contains("ce-resize") ? "end" : classes.contains("ce-resize-start") ? "start" : undefined;
+    let edge = classes.contains("ce-resize") ? "end" : classes.contains("ce-resize-start") ? "start" : undefined;
+    const noteWidth = (e.currentTarget as HTMLElement).getBoundingClientRect().width;
+    let decideDirection = !!edge && noteWidth > 0 && noteWidth <= 16;
     if (!edge) setBrush(note.exactDuration);
     const later = editor.resolve(group);
     const measured = (n: N) => edge === "end" ? n.duration : n.start;
@@ -246,10 +248,20 @@ export function createRollGestures<N extends Sound>(editor: {
       return result.num ? result : undefined;
     }
     let plan: { delta?: QuarterFraction; dy: number } | undefined;
-    start(e, edge ? "ew-resize" : "move", (hit, x, y) => {
+    start(e, () => edge ? "ew-resize" : "move", (hit, x, y) => {
       plan = undefined;
-      if (Math.hypot(e.clientX - x, e.clientY - y) < 4) { preview([]); return; }
-      const dx = Math.abs(e.clientX - x) < 3 ? 0 : hit.q - from.q;
+      const horizontal = Math.abs(e.clientX - x), vertical = Math.abs(e.clientY - y);
+      if (Math.hypot(horizontal, vertical) < 4) { preview([]); return; }
+      // On short notes an edge press can still be a pitch gesture. Latch
+      // the first deliberate direction so later drift cannot change the edit.
+      if (decideDirection) {
+        decideDirection = false;
+        if (vertical > horizontal) {
+          edge = undefined;
+          setBrush(note.exactDuration);
+        }
+      }
+      const dx = horizontal < 3 ? 0 : hit.q - from.q;
       const dy = edge ? 0 : row(hit.lane) - row(from.lane);
       let delta: QuarterFraction | undefined;
       if (dx) {

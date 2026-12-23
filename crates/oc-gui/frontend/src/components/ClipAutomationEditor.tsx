@@ -10,13 +10,14 @@ import { editClipAutomation, type AuthoredAutomationValue, type AutomationSecond
   type ClipEditTarget } from "../stores/projectApi";
 import type { AutomationCurve, AutomationPoint, BarBeat } from "../types/project";
 import { automationValueBounds, clampToBounds } from "../utils/automationBounds";
-import { lanePolyline, valueToY, yToValue, type LaneDomain } from "../utils/automationRow";
+import { lanePolyline, valueToY, yToValue, type LaneDomain, type LaneTiming } from "../utils/automationRow";
 import { bezierControlPoint } from "../utils/bezier";
 import { fixedStep, type Level, type Step } from "../utils/clipMusic";
-import { clipPosition } from "../utils/clipRows";
+import { clipPosition, isPitchAutomationTarget } from "../utils/clipRows";
+import { clipAutomationTiming } from "../utils/clipAutomationTiming";
 import { beginPointerDrag } from "../utils/pointerDrag";
 import { changedSlots, rememberRetainedSlots } from "../utils/retainedSlots";
-import type { ProjectClock } from "../utils/projectClock";
+import { firstAfter, type ProjectClock } from "../utils/projectClock";
 import "./ClipAutomationEditor.css";
 
 type Props = { data: unknown; target: ClipEditTarget; origin: number; length: number; timingPlacement?: number;
@@ -34,7 +35,7 @@ type TimedLane = {
   clock: ProjectClock; origin: number; advance: number; latest: number;
 };
 type CurveBase = {
-  points: TimedAnchor[]; range: LaneDomain; scale: number;
+  points: TimedAnchor[]; range: LaneDomain; scale: number; timing?: LaneTiming;
   ordered: number[]; order: Uint32Array; strokes: string[];
 };
 const emptyAnchors: readonly Anchor[] = [];
@@ -245,6 +246,11 @@ export function ClipAutomationEditor(props: Props) {
 
   const exactPosition = (quarter: number, division = gridDivision()) => fraction(Math.round(quarter * division), division);
   const lane = () => props.data as Lane;
+  const pitch = createMemo(() => isPitchAutomationTarget(lane().target));
+  const pitchTiming = createMemo(() => pitch() ? clipAutomationTiming(props.clock, props.origin, 1) : undefined);
+  const chartScalar = (value: AuthoredAutomationValue): Scalar | undefined => pitch() && "Semitones" in value
+    ? { value: value.Semitones * 100, unit: "ct", encode: n => ({ Semitones: n / 100 }) }
+    : scalar(value);
   const timed = createMemo<TimedLane>(previous => {
     const { points = emptyAnchors, step } = lane();
     const origin = props.origin, clock = props.clock;
@@ -315,11 +321,11 @@ export function ClipAutomationEditor(props: Props) {
     // an authored outlier. The range remains valid without another walk.
     if (previous && before && span && before.span?.min === span.min && before.span.max === span.max &&
       changedSlots(before.anchors, points)?.every(i => [before.anchors[i], points[i]].every(point => {
-        const n = scalar(point.value)?.value ?? NaN;
+        const n = chartScalar(point.value)?.value ?? NaN;
         return n >= span.min && n <= span.max;
       }))) return previous;
     for (const point of points) {
-      const n = scalar(point.value)?.value;
+      const n = chartScalar(point.value)?.value;
       if (n === -Infinity) {
         min = Math.min(min, span?.min ?? -60);
         max = Math.max(max, span ? span.min : 0);
@@ -335,7 +341,7 @@ export function ClipAutomationEditor(props: Props) {
   });
   const axisUnit = () => {
     const first = anchors()[0];
-    return first ? scalar(first.value)?.unit ?? "" : "";
+    return first ? chartScalar(first.value)?.unit ?? "" : "";
   };
   const axis = createMemo(() => {
     const { min, max } = domain();
@@ -386,8 +392,10 @@ export function ClipAutomationEditor(props: Props) {
   }
 
   function buildCurve(points: TimedAnchor[], range: LaneDomain, scale: number, previous?: CurveBase) {
-    const edits = previous && previous.range === range && previous.scale === scale && changedSlots(previous.points, points);
-    const reuse = previous && edits && edits.every(i => !!previous.order[i] === !!scalar(points[i].value));
+    const timing = pitchTiming() && clipAutomationTiming(props.clock, props.origin, scale);
+    const edits = previous && previous.range === range && previous.scale === scale &&
+      previous.timing === pitchTiming() && changedSlots(previous.points, points);
+    const reuse = previous && edits && edits.every(i => !!previous.order[i] === !!chartScalar(points[i].value));
     let ordered: number[], order: Uint32Array;
     if (reuse) {
       ({ ordered, order } = previous);
@@ -395,7 +403,7 @@ export function ClipAutomationEditor(props: Props) {
       ordered = [];
       let previousQuarter = -Infinity, needsSort = false;
       points.forEach((point, i) => {
-        if (!scalar(point.value)) return;
+        if (!chartScalar(point.value)) return;
         needsSort ||= point.quarter < previousQuarter;
         previousQuarter = point.quarter;
         ordered.push(i);
@@ -413,7 +421,7 @@ export function ClipAutomationEditor(props: Props) {
       for (let at = start; at < stop; at++) {
         const i = indices[at];
         const current = i === changedSlot && changed ? changed : points[i];
-        const n = scalar(current.value)?.value;
+        const n = chartScalar(current.value)?.value;
         if (n === undefined) continue;
         const position = { bar: 1, beat: 1, subdivision: 0 };
         quarters.set(position, current.quarter);
@@ -421,10 +429,10 @@ export function ClipAutomationEditor(props: Props) {
           curve: current.curve ?? "linear", tension: current.tension ?? undefined,
           curvature: current.curvature ?? undefined, bezier: current.bezier });
       }
-      return lanePolyline({ points: vertices }, p => quarters.get(p) ?? 0, scale, range, height, true).replaceAll(" ", "L");
+      return lanePolyline({ points: vertices }, p => quarters.get(p) ?? 0, scale, range, height, true, timing).replaceAll(" ", "L");
     }
     const prefix = (point: TimedAnchor) => {
-      const n = scalar(point.value)?.value;
+      const n = chartScalar(point.value)?.value;
       return `M0,${valueToY(n === -Infinity ? range.min : n!, range, height)}L`;
     };
     // Each chunk also draws the segment to its following anchor. Splitting
@@ -436,7 +444,7 @@ export function ClipAutomationEditor(props: Props) {
       ? redrawChunks(previous.strokes, edits.map(i => order[i] - 1), drawChunk)
       : Array.from({ length: Math.ceil(ordered.length / curveChunk) }, (_, chunk) => drawChunk(chunk));
     const base = first === undefined ? "" : prefix(points[first]) + strokes.join("L") + `H${width}`;
-    return { points, range, scale, first, ordered, order, strokes, base, prefix, draw, drawChunk };
+    return { points, range, scale, timing: pitchTiming(), first, ordered, order, strokes, base, prefix, draw, drawChunk };
   }
 
   const curve = createMemo<ReturnType<typeof buildCurve>>(previous => buildCurve(anchors(), domain(), width / end(), previous));
@@ -467,14 +475,24 @@ export function ClipAutomationEditor(props: Props) {
     const following = chart.ordered[chart.order[index()]];
     const next = chart.points[following];
     if (!start.bezier || !next || start.quarter >= next.quarter) return;
-    const a = scalar(start.value)?.value, b = scalar(next.value)?.value;
+    const a = chartScalar(start.value)?.value, b = chartScalar(next.value)?.value;
     if (a === undefined || b === undefined) return;
     const from = { x: start.quarter / end(), y: valueToY(a, chart.range, 1) };
     const to = { x: next.quarter / end(), y: valueToY(b, chart.range, 1) };
     const [x1, y1, x2, y2] = start.bezier;
-    return { id: start.id, value: start.value, from, to, bezier: start.bezier, points: [
-      bezierControlPoint(from, to, x1, y1), bezierControlPoint(from, to, x2, y2),
-    ] };
+    const timing = pitchTiming();
+    const startTime = timing?.timeAt(start.quarter) ?? start.quarter;
+    const endTime = timing?.timeAt(next.quarter) ?? next.quarter;
+    const control = (x: number, y: number) => {
+      const point = bezierControlPoint(from, to, x, y);
+      return timing ? { ...point, x: timing.xAt(startTime + (endTime - startTime) * x) / end() } : point;
+    };
+    return { id: start.id, value: start.value, from, to, bezier: start.bezier,
+      points: [control(x1, y1), control(x2, y2)],
+      progressAt(x: number) {
+        return ((timing?.timeAt(x * end()) ?? x * end()) - startTime) / (endTime - startTime);
+      },
+    };
   });
 
   function dragGraphPoint(target: HTMLButtonElement, pointerId: number, box: DOMRect,
@@ -509,7 +527,7 @@ export function ClipAutomationEditor(props: Props) {
       shape = undefined;
       if (context() === before && Math.hypot(x - clientX, y - clientY) >= 3) {
         const next: Bezier = [...bezier];
-        if (x !== clientX) next[xIndex] = clamp(bezier[xIndex] + (x - clientX) / dx, 0, 1);
+        if (x !== clientX) next[xIndex] = clamp(segment.progressAt(segment.points[index].x + (x - clientX) / box.width), 0, 1);
         if (dy && y !== clientY) next[yIndex] = clamp(bezier[yIndex] + (y - clientY) / dy, 0, 1);
         if (next.every(Number.isFinite) && next.some((value, at) => value !== bezier[at])) shape = { curve: null, bezier: next };
       }
@@ -596,7 +614,7 @@ export function ClipAutomationEditor(props: Props) {
         quarter = step / d;
       }
     }
-    const input = value === undefined ? source : scalar(source)?.encode(value) ?? source;
+    const input = value === undefined ? source : chartScalar(source)?.encode(value) ?? source;
     const initial = fieldsFor(undefined, input, exactPosition(quarter));
     setEdit({ source: input, initial, fields: initial });
     setError(undefined);
@@ -625,8 +643,25 @@ export function ClipAutomationEditor(props: Props) {
     if (!box.width || !box.height) return;
     const source = selected()?.value;
     const value = yToValue(event.clientY - box.top, domain(), box.height);
-    startInsert(clamp((event.clientX - box.left) / box.width, 0, 1) * end(),
-      Number(compact(source ? clampToBounds(value, bounds(source)) : value)));
+    const quarter = clamp((event.clientX - box.left) / box.width, 0, 1) * end();
+    const timing = pitchTiming();
+    if (timing) {
+      const { ordered, points, range } = curve();
+      const snapped = Math.round(quarter * gridDivision()) / gridDivision();
+      const at = firstAfter(ordered, i => points[i].quarter, quarter);
+      const left = points[ordered[at - 1]], right = points[ordered[at]];
+      if (left && right && !left.bezier && (!left.curve || left.curve === "linear") &&
+          snapped > left.quarter && snapped < right.quarter) {
+        const a = chartScalar(left.value)!.value, b = chartScalar(right.value)!.value;
+        const start = timing.timeAt(left.quarter), stop = timing.timeAt(right.quarter);
+        const atQuarter = (q: number) => a + (b - a) * (timing.timeAt(q) - start) / (stop - start);
+        if (Math.abs(valueToY(atQuarter(quarter), range, box.height) - (event.clientY - box.top)) <= 2) {
+          startInsert(snapped, atQuarter(snapped));
+          return;
+        }
+      }
+    }
+    startInsert(quarter, Number(compact(source ? clampToBounds(value, bounds(source)) : value)));
   }
 
   function closestAnchor(event: PointerEvent & { currentTarget: HTMLButtonElement }) {
@@ -655,7 +690,7 @@ export function ClipAutomationEditor(props: Props) {
     if (!point) return;
     if (target !== event.currentTarget) event.preventDefault();
     select(point);
-    const codec = scalar(point.value);
+    const codec = chartScalar(point.value);
     const box = graph.getBoundingClientRect();
     if (!box.width || !box.height) return;
     const before = context();
@@ -719,7 +754,7 @@ export function ClipAutomationEditor(props: Props) {
           return <button type="button" class="ce-envelope-anchor" data-anchor-id={id} tabIndex={selected()?.id === id ? 0 : -1}
             classList={{ "ce-envelope-dragging": ghost()?.id === id }}
             style={{ left: shown().quarter / end() * 100 + "%",
-              top: valueToY(scalar(shown().value)?.value ?? (domain().max + domain().min) / 2, domain(), 100) + "%" }}
+              top: valueToY(chartScalar(shown().value)?.value ?? (domain().max + domain().min) / 2, domain(), 100) + "%" }}
             aria-label={t("clipEditor.automationAnchor", { position: anchor().time })} aria-pressed={selected()?.id === id}
             disabled={busy() || !!edit()} onPointerDown={drag}
             onClick={event => { if (!event.detail) select(anchor()); }}>

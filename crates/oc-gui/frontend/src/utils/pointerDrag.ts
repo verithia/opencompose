@@ -31,8 +31,8 @@ export interface PointerDragOptions {
    * without synthesizing a final move for every drag consumer.
    */
   onEnd?: (committed: boolean, release?: PointerEvent) => void;
-  /** Cursor for the whole drag; the previous one comes back when it ends. */
-  cursor?: string;
+  /** Cursor while dragging, optionally derived from the latest move. */
+  cursor?: string | (() => string);
 }
 
 interface ActiveDrag {
@@ -60,6 +60,7 @@ export function beginPointerDrag(options: PointerDragOptions): () => void {
   const move = (event: PointerEvent) => {
     if (event.pointerId !== pointerId) return;
     onMove(event.clientX, event.clientY);
+    if (active?.owner === owner && typeof cursor === "function") body.style.cursor = cursor();
   };
 
   // A blur of a focused child reaches this listener through the capture phase;
@@ -109,7 +110,7 @@ export function beginPointerDrag(options: PointerDragOptions): () => void {
   window.addEventListener("blur", windowBlur, true);
   window.addEventListener("keydown", escape, true);
   active = { owner, end: finish };
-  if (cursor) body.style.cursor = cursor;
+  if (cursor) body.style.cursor = typeof cursor === "function" ? cursor() : cursor;
   try {
     element.setPointerCapture?.(pointerId);
   } catch {

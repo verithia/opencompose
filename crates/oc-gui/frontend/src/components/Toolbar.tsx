@@ -48,6 +48,8 @@ export function Toolbar() {
   function positionBeats() {
     const scrub = store.scrubPosition();
     if (scrub !== null) return scrub;
+    const placedAudition = store.auditionArrangementBeats();
+    if (placedAudition !== null) return placedAudition;
     const audition = store.auditionPositionSeconds();
     if (audition !== null) return projectClock(store.project.properties).quarterAtSeconds(audition);
     const state = store.transport();
@@ -620,7 +622,7 @@ export function Toolbar() {
       {/* ── LCD readout: position, tempo, meter ── */}
       <div class="toolbar-lcd">
       <div class="position-display">
-        {formatBeats(positionBeats(), store.project.properties.time_signature.numerator)}
+        {formatBeats(positionBeats())}
       </div>
 
       {/* ── Tempo + time sig ── */}
@@ -903,7 +905,7 @@ export function Toolbar() {
 // Helpers
 // ============================================================================
 
-function formatBeats(beats: number, _beatsPerBar: number): string {
+function formatBeats(beats: number): string {
   const { bar, beat, subdivision } = projectClock(store.project.properties).barBeatAt(beats);
   return `${bar}:${beat}:${subdivision}`;
 }

@@ -288,6 +288,13 @@ function laneVertices(
     .sort((a, b) => a.x - b.x);
 }
 
+/** Placement time mapped onto a musical x axis. */
+export interface LaneTiming {
+  timeAt(x: number): number;
+  xAt(time: number): number;
+  seams(start: number, end: number): readonly number[];
+}
+
 /**
  * The lane's polyline as SVG points, sampled from each segment's curve so the
  * drawing agrees with playback. Vertices are ordered by x: a point dragged past
@@ -301,9 +308,10 @@ export function lanePolyline(
   domain: LaneDomain,
   height: number,
   compressPixels = false,
+  timing?: LaneTiming,
 ): string {
   const vertices = laneVertices(lane, quarterAt, pxPerBeat, domain, height);
-  return writePolyline(push => samplePolyline(vertices, lane.value_mapping, domain, height, push), compressPixels);
+  return writePolyline(push => samplePolyline(vertices, lane.value_mapping, domain, height, push, timing), compressPixels);
 }
 
 type VertexWriter = (x: number, y: number) => void;
@@ -315,6 +323,7 @@ function samplePolyline(
   domain: LaneDomain,
   height: number,
   push: VertexWriter,
+  timing?: LaneTiming,
 ) {
   for (const [index, point] of vertices.entries()) {
     push(point.x, point.y);
@@ -322,10 +331,30 @@ function samplePolyline(
     // A missing neighbour or a non-numeric height leaves a straight segment.
     if (!next || point.value === null || next.value === null) continue;
     if (next.x <= point.x) continue;
-    if (!point.bezier && point.curve === "linear" && mapping?.curve !== "exponential" && mapping?.input_quantization_steps === undefined) continue;
     if (!point.bezier && point.curve === "stairs") {
       // Hold the value across the segment, then jump at its end.
       push(next.x, point.y);
+      continue;
+    }
+    const linear = !point.bezier && point.curve === "linear" && mapping?.curve !== "exponential" &&
+      mapping?.input_quantization_steps === undefined;
+    if (linear && !timing) continue;
+    const seams = timing?.seams(point.x, next.x) ?? [];
+    if (linear && !seams.length) continue;
+    const warped = seams.length ? timing : undefined;
+    const start = warped?.timeAt(point.x) ?? point.x;
+    const end = warped?.timeAt(next.x) ?? next.x;
+    const xAt = (progress: number) => {
+      const at = start + (end - start) * progress;
+      return warped?.xAt(at) ?? at;
+    };
+    const progressAt = (x: number) => ((warped?.timeAt(x) ?? x) - start) / (end - start);
+    if (linear) {
+      // A linear segment changes slope exactly at each tempo boundary.
+      for (const x of seams) {
+        const value = point.value + (next.value - point.value) * progressAt(x);
+        push(x, valueToY(mappedAutomationValue(value, mapping), domain, height));
+      }
       continue;
     }
     const quantization = mapping?.input_quantization_steps;
@@ -350,7 +379,7 @@ function samplePolyline(
             if (segmentShape(point, middle) < ratio) lo = middle;
             else hi = middle;
           }
-          const x = point.x + (next.x - point.x) * (lo + hi) * .5;
+          const x = xAt((lo + hi) * .5);
           const before = (threshold - (next.value > point.value ? 1 : 0)) / quantization;
           const after = (threshold - (next.value > point.value ? 0 : 1)) / quantization;
           push(x, valueToY(mappedAutomationValue(before, unquantized), domain, height));
@@ -361,12 +390,23 @@ function samplePolyline(
         continue;
       }
     }
+    const from = point.value, delta = next.value - from;
+    const emitSample = (x: number, progress: number) => {
+      const value = from + delta * segmentShape(point, progress);
+      push(x, valueToY(mappedAutomationValue(value, mapping), domain, height));
+    };
+    let seam = 0;
     for (let sample = 1; sample < CURVE_SEGMENT_SAMPLES; sample += 1) {
-      const progress = sample / CURVE_SEGMENT_SAMPLES;
-      const value =
-        point.value +
-        (next.value - point.value) * segmentShape(point, progress);
-      push(point.x + (next.x - point.x) * progress, valueToY(mappedAutomationValue(value, mapping), domain, height));
+      const progress = sample / CURVE_SEGMENT_SAMPLES, x = xAt(progress);
+      while (seam < seams.length && seams[seam] < x) {
+        const boundary = seams[seam++];
+        emitSample(boundary, progressAt(boundary));
+      }
+      emitSample(x, progress);
+    }
+    while (seam < seams.length) {
+      const boundary = seams[seam++];
+      emitSample(boundary, progressAt(boundary));
     }
   }
 }
@@ -405,6 +445,7 @@ export function prepareLanePolyline(
   fractionAt: (position: BarBeat) => number,
   domain: LaneDomain,
   height: number,
+  timing?: LaneTiming,
 ): (pixels: number) => string {
   // Keep either normalized vertices or packed samples after the first draw.
   let geometry: { vertices: LaneVertex[]; capture: boolean } | { samples: Float64Array } = {
@@ -420,7 +461,7 @@ export function prepareLanePolyline(
       }, true);
     }
     const { vertices, capture } = geometry;
-    const sample: PolylineSampler = push => samplePolyline(vertices, mapping, domain, height, push);
+    const sample: PolylineSampler = push => samplePolyline(vertices, mapping, domain, height, push, timing);
     if (!capture) return writePolyline(push => sample((x, y) => push(x * pixels, y)), true);
     const first = capturePolyline(sample, vertices.length, pixels);
     geometry = first.samples ? { samples: first.samples } : { vertices, capture: false };

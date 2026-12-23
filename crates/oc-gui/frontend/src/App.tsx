@@ -147,6 +147,8 @@ export default function App() {
   const displaySeconds = createMemo(() => {
     const scrub = store.scrubPosition();
     if (scrub !== null) return projectClock(store.project.properties).secondsAt(scrub);
+    const placedAudition = store.auditionArrangementBeats();
+    if (placedAudition !== null) return projectClock(store.project.properties).secondsAt(placedAudition);
     const privateSeconds = store.auditionPositionSeconds();
     if (privateSeconds !== null) return privateSeconds;
     const displayedBeat = store.previewCursorBeats();
@@ -158,6 +160,14 @@ export default function App() {
     const seconds = projectClock(store.project.properties).secondsAt(store.smoothPositionBeats());
     const end = transport.duration_seconds > 0 ? transport.duration_seconds : Infinity;
     return Math.min(Math.max(0, seconds), end);
+  });
+
+  const statusTime = createMemo(() => {
+    const preview = store.scrubPosition() === null && store.auditionArrangementBeats() === null &&
+      store.auditionPositionSeconds() !== null;
+    const time = formatTime(displaySeconds());
+    return preview ? i18n.t("status.localPreviewTime", { time })
+      : time + " / " + formatTime(store.transport().duration_seconds);
   });
 
   const transportLabel = createMemo(() => {
@@ -695,9 +705,7 @@ export default function App() {
                 onClick={() => panelStore.toggleBottom("history")}
               >{i18n.t("history.title")}</button>
               <span class="status-transport-time">
-                {formatTime(displaySeconds())}
-                {" / "}
-                {formatTime(store.transport().duration_seconds)}
+                {statusTime()}
               </span>
               {/* While instruments load, the loading chip already says why
                   playback waits; a second chip would only take its room. */}

@@ -638,9 +638,6 @@ impl TimelineTrack {
 #[derive(Debug, Clone)]
 struct PlaythroughTimeline {
     title: String,
-    tempo_bpm: f64,
-    meter_num: u8,
-    meter_den: u8,
     clock: ProjectClock,
     tracks: Vec<TimelineTrack>,
     bar_markers: Vec<(u32, f64)>,
@@ -656,7 +653,6 @@ impl PlaythroughTimeline {
     }
 
     fn from_authored(project: &AuthoredProject) -> Result<Self, String> {
-        let props = project.properties();
         let prepared = project
             .prepared_clock()
             .ok_or_else(|| "invalid project clock".to_string())?;
@@ -716,9 +712,6 @@ impl PlaythroughTimeline {
         }
         Ok(Self {
             title,
-            tempo_bpm: props.tempo,
-            meter_num: props.time_signature.numerator,
-            meter_den: props.time_signature.denominator,
             clock,
             tracks,
             bar_markers: Vec::new(),
@@ -785,9 +778,6 @@ impl PlaythroughTimeline {
         }
         Ok(Self {
             title,
-            tempo_bpm: project.properties.tempo,
-            meter_num: project.properties.time_signature.numerator,
-            meter_den: project.properties.time_signature.denominator,
             clock,
             tracks,
             bar_markers: Vec::new(),
@@ -816,14 +806,15 @@ impl PlaythroughTimeline {
         }
     }
 
-    fn bar_beat_label(&self, sec: f64) -> String {
-        let Ok(q) = self.clock.quarter_at_seconds(sec.max(0.0)) else {
-            return "1:01".to_string();
-        };
-        let Ok(bb) = self.clock.bar_beat_at_quarter(q) else {
-            return "1:01".to_string();
-        };
-        format!("{}:{:02}", bb.bar, bb.beat)
+    fn clock_labels(&self, sec: f64) -> Option<(String, String)> {
+        let q = self.clock.quarter_at_seconds(sec.max(0.0)).ok()?;
+        let bb = self.clock.bar_beat_at_quarter(q).ok()?;
+        let bpm = self.clock.tempo_at_quarter(q).ok()?;
+        let meter = self.clock.meter_at_bar(bb.bar).ok()?;
+        Some((
+            format!("{}:{:02}", bb.bar, bb.beat),
+            format!("{bpm:.0} BPM  {}/{}", meter.numerator, meter.denominator),
+        ))
     }
 }
 
@@ -999,9 +990,21 @@ impl<'a> PlaythroughRenderer<'a> {
         let secs = time_sec - f64::from(mins) * 60.0;
         let total_mins = (self.duration_seconds / 60.0).floor() as u32;
         let total_secs = self.duration_seconds - f64::from(total_mins) * 60.0;
-        let readout = format!(
-            "{mins:02}:{secs:04.1} / {total_mins:02}:{total_secs:04.1}   BAR {}",
-            self.timeline.bar_beat_label(time_sec)
+        let (bar_beat, tempo_meter) = self
+            .timeline
+            .clock_labels(time_sec)
+            .unwrap_or_else(|| ("1:01".into(), String::new()));
+        let readout =
+            format!("{mins:02}:{secs:04.1} / {total_mins:02}:{total_secs:04.1}   BAR {bar_beat}");
+        self.text.draw_dynamic_ascii(
+            &mut self.frame,
+            self.width,
+            self.height,
+            16,
+            30,
+            &tempo_meter,
+            11,
+            TEXT_MUTED,
         );
         let readout_font = if self.width <= 720 { 12 } else { 15 };
         let readout_w = self.text.measure_dynamic_ascii(&readout, readout_font);
@@ -1104,22 +1107,6 @@ fn draw_timeline_background(
         title_max_w,
         TEXT_PRIMARY,
     );
-    let meta = format!(
-        "{:.0} BPM  {}/{}",
-        timeline.tempo_bpm, timeline.meter_num, timeline.meter_den
-    );
-    text.draw_label(
-        pixels,
-        width,
-        height,
-        16,
-        30,
-        &meta,
-        11,
-        title_max_w,
-        TEXT_MUTED,
-    );
-
     let tracks_heading = format!("TRACKS ({})", timeline.tracks.len());
     text.draw_label(
         pixels,
@@ -1754,6 +1741,25 @@ mod tests {
         let timeline = PlaythroughTimeline::from_authored(&authored).unwrap();
         let prepared = authored.prepared_clock().unwrap();
 
+        assert_eq!(timeline.clock_labels(1.99).unwrap().1, "120 BPM  4/4");
+        assert_eq!(timeline.clock_labels(2.0).unwrap().1, "120 BPM  3/4");
+        assert_eq!(timeline.clock_labels(2.49).unwrap().1, "120 BPM  3/4");
+        assert_eq!(timeline.clock_labels(2.5).unwrap().1, "60 BPM  3/4");
+        assert_eq!(timeline.clock_labels(7.0).unwrap().1, "60 BPM  3/4");
+
+        // The actual video header changes its pixels across the tempo point.
+        let width = 1280;
+        let mut renderer = PlaythroughRenderer::new(width, 720, &timeline, 13.0);
+        let tempo_pixels = |frame: &[u8]| {
+            (30..44)
+                .flat_map(|y| &frame[(y * width as usize + 16) * 3..(y * width as usize + 130) * 3])
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        let before = tempo_pixels(renderer.render_frame(2.49, 0.0, 0.0));
+        let after = tempo_pixels(renderer.render_frame(2.5, 0.0, 0.0));
+        assert_ne!(before, after);
+
         // Track 0: [0, 9q]: 0..5q at 120 BPM = 2.5s; 5..9q at 60 BPM = 4.0s => 6.5s.
         assert!((timeline.tracks[0].clips[0].start_sec - 0.0).abs() < 1e-6);
         assert!((timeline.tracks[0].clips[0].end_sec - 6.5).abs() < 1e-6);
@@ -2295,9 +2301,6 @@ mod tests {
             let props = ast::ProjectProperties::default();
             let mut tl = PlaythroughTimeline {
                 title: "Scrolling Cost".into(),
-                tempo_bpm: 120.0,
-                meter_num: 4,
-                meter_den: 4,
                 clock: ProjectClock::new(&props).unwrap(),
                 tracks,
                 bar_markers: Vec::new(),

@@ -442,6 +442,9 @@ export interface TimeRange {
 }
 
 export interface BarBeat {
+  /** Rust-owned position expression metadata, preserved when a point is edited. */
+  exact?: object;
+  authored?: string;
   bar: number;
   beat: number;
   subdivision: number;
@@ -861,7 +864,14 @@ export interface ProjectWorkspaceScope {
   detached: boolean;
 }
 
+/** Continuous meter and tempo origins resolved by the Rust project clock. */
+export interface ResolvedClock {
+  meters: { bar: number; quarter: number; signature: TimeSignature }[];
+  tempos: { quarter: number; seconds: number; bpm: number }[];
+}
+
 export interface ProjectSnapshot {
+  resolved_clock?: ResolvedClock | null;
   workspace_scope?: ProjectWorkspaceScope;
   /** Revision at installation, stable through edits and saves. */
   document_start?: number;

@@ -626,3 +626,34 @@ it("drops a source draft when a different document publishes with the same place
   expect(input("Anchor value (dB)")).toHaveValue(-12);
   expect(requests()).toEqual([]);
 });
+
+it.each([
+  { bar: 1, cents: 200, y: 128.74 },
+  { bar: 3, cents: 300, y: 100 },
+])("draws and inserts pitch bends in elapsed time at placement bar $bar", async ({ bar, cents, y }) => {
+  const snapshot = structuredClone(arrangement(2));
+  snapshot.project.properties.tempo = 120;
+  snapshot.project.properties.tempo_map = [{ position: { ...at(1), beat: 3 }, bpm: 60 }];
+  const placement = snapshot.authored.project.tracks[0].placements[0];
+  placement.pass = { start: at(bar), end: at(bar + 1) };
+  Object.assign(snapshot.authored.project.clips[0].content.Automation, {
+    target: { ClipParameter: { clip: "Line", instrument: "Lead", parameter: { SchemaPath: ["pitch_bend"] } } },
+    points: [
+      { id: 10, position: anchorPosition(0), value: { Cents: 0 }, curve: "linear" },
+      { id: 11, position: anchorPosition(4), value: { Semitones: 6 }, curve: "linear" },
+    ],
+  });
+  store.applyPreviewSnapshot(snapshot);
+  answer = () => ({ ...snapshot, revision: 3, content_epoch: 3 });
+  const graph = screen.getByRole("group", { name: "Automation curve" });
+  graph.getBoundingClientRect = () => new DOMRect(0, 0, 800, 200);
+  const path = graph.querySelector(".ce-envelope-line")!.getAttribute("d");
+  expect(path).toContain("L800.00,13.79");
+  if (bar === 1) expect(path).toContain("L400.00,128.74");
+  // The pointer is a pixel from the rendered line and between grid divisions.
+  fireEvent.doubleClick(graph, { clientX: 399, clientY: y + 1 });
+  fireEvent.click(button("Apply"));
+  await waitFor(() => expect(requests()[0]?.change).toMatchObject({
+    action: "insert", position: "2q", value: { Cents: cents },
+  }));
+});

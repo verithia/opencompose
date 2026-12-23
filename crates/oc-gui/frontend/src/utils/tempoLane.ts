@@ -13,7 +13,7 @@ import type {
   TimeSignature,
 } from "../types/project";
 import { PROJECT_TEMPO_MAX_BPM, SCORE_TEMPO_EDIT_MIN_BPM } from "../data/deviceCatalog.gen";
-import { createProjectClock } from "./projectClock";
+import { createProjectClock, hasResolvedClock } from "./projectClock";
 import { snapBlockQuarter } from "../stores/grid";
 
 /** The score lane keeps the toolbar's edit floor and the project ceiling. */
@@ -70,7 +70,7 @@ function safeClock(properties: ProjectProperties): Clock | null {
 
 /** Absolute quarter of a tempo point, including its fine residual. */
 export function tempoPointQuarter(clock: Clock, point: TempoPoint): number {
-  return clock.quarterAt(point.position) + (point.offset_quarters ?? 0);
+  return clock.tempoPointQuarter(point);
 }
 
 function sameQuarter(a: number, b: number): boolean {
@@ -115,13 +115,15 @@ export function insertTempoPoint(
   const target = Math.max(0, snapBlockQuarter(quarter, division));
   if (!Number.isFinite(target)) return { ok: false, error: "invalidPosition" };
   let position: BarBeat;
+  let positionQuarter: number;
   try {
     position = clock.barBeatAt(target);
+    positionQuarter = clock.quarterAt(position);
   } catch {
     return { ok: false, error: "invalidPosition" };
   }
   const points = properties.tempo_map ?? [];
-  if (points.some((point) => sameQuarter(tempoPointQuarter(clock, point), target))) {
+  if (points.some((point) => sameQuarter(tempoPointQuarter(clock, point), positionQuarter))) {
     return { ok: false, error: "duplicatePosition" };
   }
   const point: TempoPoint = { position, offset_quarters: 0, bpm };
@@ -129,7 +131,7 @@ export function insertTempoPoint(
     (a, b) => tempoPointQuarter(clock, a) - tempoPointQuarter(clock, b),
   );
   try {
-    createProjectClock({ ...properties, tempo_map: next });
+    if (!hasResolvedClock(properties)) createProjectClock({ ...properties, tempo_map: next });
   } catch {
     return { ok: false, error: "invalidPosition" };
   }
@@ -149,22 +151,24 @@ export function moveTempoPoint(
   const target = Math.max(0, snapBlockQuarter(quarter, division));
   if (!Number.isFinite(target)) return { ok: false, error: "invalidPosition" };
   let position: BarBeat;
+  let positionQuarter: number;
   try {
     position = clock.barBeatAt(target);
+    positionQuarter = clock.quarterAt(position);
   } catch {
     return { ok: false, error: "invalidPosition" };
   }
   const moved: TempoPoint = { ...points[index], position, offset_quarters: 0 };
   const rest = points.filter((_, at) => at !== index);
-  if (rest.some((point) => sameQuarter(tempoPointQuarter(clock, point), target))) {
+  if (rest.some((point) => sameQuarter(tempoPointQuarter(clock, point), positionQuarter))) {
     return { ok: false, error: "duplicatePosition" };
   }
   const next = rest.slice();
-  const at = next.findIndex((point) => tempoPointQuarter(clock, point) > target);
+  const at = next.findIndex((point) => tempoPointQuarter(clock, point) > positionQuarter);
   if (at === -1) next.push(moved);
   else next.splice(at, 0, moved);
   try {
-    createProjectClock({ ...properties, tempo_map: next });
+    if (!hasResolvedClock(properties)) createProjectClock({ ...properties, tempo_map: next });
   } catch {
     return { ok: false, error: "invalidPosition" };
   }
@@ -208,7 +212,7 @@ export function insertTimeSigPoint(
   const point: TimeSigPoint = { position: { bar, beat: 1, subdivision: 0 }, numerator, denominator };
   const next = [...points, point].sort((a, b) => a.position.bar - b.position.bar);
   try {
-    createProjectClock({ ...properties, time_sig_map: next });
+    if (!hasResolvedClock(properties)) createProjectClock({ ...properties, time_sig_map: next });
   } catch {
     return { ok: false, error: "invalidPosition" };
   }
@@ -242,7 +246,7 @@ export function moveTimeSigPoint(
   if (at === -1) next.push(moved);
   else next.splice(at, 0, moved);
   try {
-    createProjectClock({ ...properties, time_sig_map: next });
+    if (!hasResolvedClock(properties)) createProjectClock({ ...properties, time_sig_map: next });
   } catch {
     return { ok: false, error: "invalidPosition" };
   }
@@ -262,7 +266,7 @@ export function setTimeSigPointValue(
     at === index ? { ...point, numerator, denominator } : point,
   );
   try {
-    createProjectClock({ ...properties, time_sig_map: next });
+    if (!hasResolvedClock(properties)) createProjectClock({ ...properties, time_sig_map: next });
   } catch {
     return { ok: false, error: "invalidPosition" };
   }

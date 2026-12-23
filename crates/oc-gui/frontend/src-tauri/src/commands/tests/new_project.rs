@@ -329,3 +329,20 @@ fn starter_refuses_an_active_transaction_before_writing() {
     assert!(!path.exists());
     assert!(inner.transaction.is_some());
 }
+
+#[test]
+fn invalid_clock_cannot_replace_the_open_project() {
+    let state = AppState::new();
+    let before = install(&state, None);
+    let mut inner = state.lock_inner();
+    let mut invalid = inner.project.clone();
+    invalid.name = Some("Invalid clock".into());
+    invalid.properties.tempo = 0.0;
+    assert!(replace_project(&mut inner, invalid, None).is_err());
+    let after = crate::commands::snapshot(&inner);
+    assert_eq!(after.project, before.project);
+    assert_eq!(after.document_start, before.document_start);
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(after.dsl_source, before.dsl_source);
+    assert_eq!(after.file_path, before.file_path);
+}

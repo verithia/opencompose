@@ -18,7 +18,7 @@ import { invalidatePluginPanelCache } from "./pluginParamsCache";
 import { clipRows, reusableClips, type ClipRow } from "../utils/clipRows";
 import { indexClipUses } from "../utils/clipUses";
 import { outputs, portKey, type Score } from "../utils/clipMusic";
-import { createProjectClock, projectClock } from "../utils/projectClock";
+import { createProjectClock, installProjectClock, projectClock } from "../utils/projectClock";
 import { uniqueName } from "../utils/naming";
 import { recoveryStore } from "./recovery";
 import { admitWorkspaceView, captureDocumentDrafts, documentWritePending, type DraftReader, hasClipDraft, hasDocumentDraft, hasTerminalDraft, holdDocumentWrite, workspaceEpoch } from "./documentAdmission";
@@ -405,7 +405,7 @@ function beginDocumentLoad(loadEpoch: number, discard: DslDraft | null = null): 
 const pendingSaveReplies: Array<() => void> = [];
 // Only the newest edit can own the surviving document after a failed load.
 // Keep its origin with that snapshot so a newer rewrite cannot inherit it.
-type SnapshotOrigin = "placementEdit" | "clipClock";
+type SnapshotOrigin = "placementEdit" | "clipClock" | "currentDocument";
 let editDuringLoad: { snapshot: ProjectSnapshot; origin?: SnapshotOrigin } | null = null;
 // An external Save As can follow native installation before the Open reply.
 // Only that installation may claim the newer path and any subsequent edits.
@@ -521,10 +521,10 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
     log.warn("project", `Snapshot revision ${snap.revision} could not apply during a document load`);
     return false;
   }
+  const originalPath = snap.file_path;
   if (replacing && snap.document_start !== undefined) {
     const saved = savesDuringLoad.get(snap.document_start);
     if (saved && saved.revision >= snap.revision && (saved.save_epoch ?? 0) > (snap.save_epoch ?? 0)) {
-      if (snap.file_path !== saved.file_path) rekeyStoredLoop(snap.file_path, saved.file_path);
       snap = saved;
     }
   }
@@ -537,7 +537,16 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
   if (!replacing && ((snap.save_epoch !== undefined && snap.save_epoch < appliedSaveEpoch) ||
       (documentStart !== undefined && snap.document_start !== undefined && snap.document_start !== documentStart))) return false;
   if (!replacing && !snap.authored && !authored() && !scorePublicationAtLeast(snap, scorePublication())) return false;
-  if (replacing) documentStart = snap.document_start;
+  try {
+    installProjectClock(snap.project.properties, snap.resolved_clock);
+  } catch (error) {
+    log.warn("project", `Invalid snapshot clock: ${String(error)}`);
+    throw new Error(i18n.t("project.invalidClock"));
+  }
+  if (replacing) {
+    if (originalPath !== snap.file_path) rekeyStoredLoop(originalPath, snap.file_path);
+    documentStart = snap.document_start;
+  }
   else if ((snap.save_epoch ?? 0) > appliedSaveEpoch && snap.file_path !== filePath()) {
     rekeyStoredLoop(filePath(), snap.file_path);
   }
@@ -559,6 +568,9 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
   // Publish the clock and authored rows together. A new meter may reject
   // positions that belong to the previous document.
   batch(() => {
+    // Mounting a view can re-read the current document during playback.
+    // Only an accepted switch to another document resets the cursor.
+    if (replacing && origin !== "currentDocument") resetPosition();
     setAppliedContentEpoch(previous => sameClip && previous !== undefined && snap.content_epoch !== undefined
       ? Math.max(previous, snap.content_epoch) : snap.content_epoch);
     setScore({
@@ -984,7 +996,6 @@ async function prepareProjectReplacement(owner?: DocumentDecision): Promise<numb
     setError(i18n.t("workspace.projectChanged"));
     return null;
   }
-  resetPosition();
   return loadEpoch;
 }
 
@@ -996,7 +1007,7 @@ async function initProject() {
   try {
     const snap = await api.getProject();
     if (loadEpoch !== projectLoadEpoch) return;
-    applySnapshot(snap, loadEpoch);
+    applySnapshot(snap, loadEpoch, "currentDocument");
     setEditorSelection(null);
     setBlockSelection([]);
     setClipClipboard(null);
@@ -1892,10 +1903,8 @@ function clockReadOnly(kind: api.ClockEdit["kind"]): string | null {
     return i18n.t("toolbar.clockStale");
   }
   const p = project.properties;
-  const first = p.tempo_map?.[0];
   const mapped = kind === "meter" ? p.time_sig_map?.[0]?.position.bar === 1
-    : first && first.position.bar === 1 && first.position.beat === 1 && first.position.subdivision === 0
-      && !first.offset_quarters;
+    : projectClock(p).tempoPointQuarters[0] === 0;
   return mapped ? i18n.t("toolbar.clockMapped") : null;
 }
 

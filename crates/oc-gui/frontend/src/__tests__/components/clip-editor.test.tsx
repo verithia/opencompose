@@ -2780,3 +2780,42 @@ it("moves an elapsed-time note with a musical selection using a parseable quarte
   ] });
   await waitFor(() => expect(store.documentRevision()).toBe(3));
 });
+
+it("reveals an occupied drum lane and restores the user's scroll when switching instruments", () => {
+  const snapshot = fixture(2);
+  const pads = snapshot.authored.project.presets[1].source.Kit!.pads;
+  pads.unshift(...Array.from({ length: 20 }, (_, i) => ({ name: "Unused" + i, note: pitch("C") })));
+  store.applyPreviewSnapshot(snapshot);
+  try {
+    const { show, container } = hiddenRoll();
+    fireEvent.click(button(/^Groove/));
+    const rim = container.querySelector<HTMLElement>('.ce-lanes > [title="Rim"]')!;
+    const viewport = show(rim);
+    viewport.scrollTop = 290;
+    viewport.scrollLeft = 33;
+    fireEvent.scroll(viewport);
+    fireEvent.click(button(/^Upper/));
+    fireEvent.click(button(/^Groove/));
+    expect(viewport.scrollTop).toBe(290);
+    expect(viewport.scrollLeft).toBe(33);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each([
+  { edge: "ce-resize-start", vertical: true, patch: { pitch: 61 } },
+  { edge: "ce-resize", vertical: false, patch: { duration: "3/4q" } },
+])("resolves a narrow note's $edge from the first drag direction", async ({ edge, vertical, patch }) => {
+  const { at } = noteBoard();
+  const key = button(/^D4 ·/);
+  key.getBoundingClientRect = () => new DOMRect(152, 110, 13, 16);
+  const press = 1 + (vertical ? .03 : .12);
+  fireEvent.pointerDown(key.querySelector("." + edge)!, { button: 0, ...at(press, 62) });
+  const finish = vertical ? at(press, 61) : at(press + .25, 62);
+  fireEvent.pointerMove(window, finish);
+  expect(document.body.style.cursor).toBe(vertical ? "move" : "ew-resize");
+  fireEvent.pointerUp(window, finish);
+  expect(edits()[0].request.change).toEqual({ action: "update", event_id: 22, member: 0, ...patch });
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+});

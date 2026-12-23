@@ -1028,7 +1028,7 @@ export const jaCompletionCore = {
   "playthrough.subtitle": "先頭から末尾まで再生ヘッドが動くタイムラインのプレビュー動画を、レンダリング音声付きで MP4 ファイルに保存します。",
   "playthrough.resolution": "解像度",
   "playthrough.frameRate": "フレームレート",
-  "playthrough.durationHint": "先頭から末尾まで全体を録画します（{duration}）。",
+  "playthrough.durationHint": "アレンジの推定時間は {duration} です。完成した動画には残響などの余韻が含まれ、長くなる場合があります。",
   "playthrough.noPath": "MP4 ファイルの保存先を選んでください。",
   "playthrough.unavailable": "MP4 プレビュー動画を録画するには MP4 エンコーダー対応の FFmpeg が必要です。",
   "playthrough.record": "MP4 を録画",

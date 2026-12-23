@@ -1424,7 +1424,7 @@ export const esCompletion = {
   "playthrough.subtitle": "Graba un vídeo de vista previa del proyecto de principio a fin con el cabezal de reproducción en movimiento y lo guarda como archivo MP4.",
   "playthrough.resolution": "Resolución",
   "playthrough.frameRate": "Frecuencia de fotogramas",
-  "playthrough.durationHint": "Graba el proyecto completo de principio a fin ({duration}).",
+  "playthrough.durationHint": "Duración estimada del arreglo: {duration}. El vídeo puede durar más para incluir las colas de audio.",
   "playthrough.noPath": "Elige dónde guardar el archivo MP4.",
   "playthrough.unavailable": "Se requiere FFmpeg con un codificador MP4 para grabar el recorrido del proyecto.",
   "playthrough.record": "Grabar MP4",

@@ -37,11 +37,13 @@ vi.mock("../stores/api", async (importOriginal) => {
 import { PlaythroughDialog } from "../components/PlaythroughDialog";
 import { i18n } from "../stores/i18n";
 import { playthroughStore } from "../stores/playthrough";
+import { store } from "../stores/project";
 import { RenderAudioError } from "../stores/transportApi";
 
 describe("PlaythroughDialog", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.restoreAllMocks();
     i18n.setLocale("en");
     playthroughStore.close();
     mocks.listen.mockResolvedValue(() => {});
@@ -70,8 +72,11 @@ describe("PlaythroughDialog", () => {
       sample_rate: 48000,
     });
 
+    vi.spyOn(store, "transport").mockReturnValue({ ...store.transport(), duration_seconds: 11 });
     const onClose = vi.fn();
     const { container, findByText, getByText } = render(() => <PlaythroughDialog onClose={onClose} />);
+    expect(container.textContent).toContain("Estimated arrangement length 0:11.");
+    expect(container.textContent).toContain("audio tails");
 
     // Choose 1080p and 60 fps.
     await fireEvent.click(getByText("1920 × 1080 (1080p)"));
@@ -94,6 +99,8 @@ describe("PlaythroughDialog", () => {
       fps: 60,
     });
     expect(container.textContent).toContain("1920 × 1080 · 60 fps");
+    expect(getByText("0:13")).toBeInTheDocument();
+    expect(container.textContent).not.toContain("Estimated arrangement length");
 
     const showBtn = container.querySelector(".export-audio-show-file") as HTMLButtonElement;
     await fireEvent.click(showBtn);
