@@ -559,6 +559,106 @@ fn parse_warnings_are_located_and_only_authoring_limits_warn() {
 }
 
 #[test]
+fn decimal_unit_warning_suggestions_preserve_unit_and_round_trip() {
+    // End-to-end T1.1/T1.4/T1.5 coverage across authored parser, formatter,
+    // diagnostics, and agent edit validation with non-ASCII owners and comments.
+    let source = "@project \"测试\"\n  tempo: 120\n// keep top comment\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@track \"主唱\"\n  @clip \"乐段\" [0 - 4] | step: 0.014w\n    - \"音色\" | preset: p\n      @1q+0.014h C4 0.014h. // keep note comment\n";
+    let parsed = oc_dsl::authored::parse_document(source).expect("parses");
+    let snapshot_before = parsed.project.clone();
+    let report = oc_dsl::authored::validation::diagnostics(&parsed);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert_eq!(report.hints.len(), 3, "{:?}", report.hints);
+    assert_eq!(report.hints[0].span.text(source), Some("0.014w"));
+    assert!(report.hints[0].hint.contains("7/125q"));
+    assert!(!report.hints[0].hint.contains("still warns"));
+    assert_eq!(report.hints[1].span.text(source), Some("0.014h"));
+    assert!(report.hints[1].hint.contains("7/250q"));
+    assert!(report.hints[1].hint.contains("still warns"));
+    assert_eq!(report.hints[2].span.text(source), Some("0.014h."));
+    assert!(report.hints[2].hint.contains("21/500q"));
+    assert!(report.hints[2].hint.contains("still warns"));
+    // Reading diagnostics leaves the parsed project untouched.
+    assert_eq!(parsed.project, snapshot_before);
+
+    // Formatting preserves comments, authored position spelling, and exact
+    // resolved rational values for step and duration.
+    let formatted =
+        oc_dsl::authored::format_preserving_comments(source, Default::default()).expect("formats");
+    assert!(formatted.contains("// keep top comment"), "{formatted}");
+    assert!(formatted.contains("// keep note comment"), "{formatted}");
+    assert!(formatted.contains("step: 7/125q"), "{formatted}");
+    assert!(formatted.contains("@1q+0.014h"), "{formatted}");
+    assert!(formatted.contains("21/500q"), "{formatted}");
+
+    // Applying exact replacements to the flagged spans preserves semantic
+    // positions/durations and drops the warning for 7/125q.
+    let mut exact_rewritten = source.to_string();
+    let replacements = ["7/125q", "7/250q", "21/500q"];
+    for (hint, repl) in report.hints.iter().zip(replacements).rev() {
+        exact_rewritten.replace_range(hint.span.start()..hint.span.end(), repl);
+    }
+    let reparsed = oc_dsl::authored::parse_document(&exact_rewritten).expect("reparses");
+    assert_eq!(
+        reparsed.project.tracks[0].placements[0].id,
+        parsed.project.tracks[0].placements[0].id
+    );
+    let lowered_orig = parsed.project.lower().expect("lowers");
+    let lowered_exact = reparsed.project.lower().expect("lowers");
+    assert_eq!(
+        lowered_exact.tracks[0].phrases[0].events[0].start_beat,
+        lowered_orig.tracks[0].phrases[0].events[0].start_beat
+    );
+    assert_eq!(
+        lowered_exact.tracks[0].phrases[0].events[0]
+            .duration
+            .exact_quarters(),
+        lowered_orig.tracks[0].phrases[0].events[0]
+            .duration
+            .exact_quarters()
+    );
+    // 7/125q no longer warns; only the two >128 exact denominators warn.
+    assert_eq!(reparsed.warnings.len(), 2, "{:?}", reparsed.warnings);
+    assert!(
+        reparsed
+            .warnings
+            .iter()
+            .all(|w| w.kind == ParseWarningKind::UnitDenominator)
+    );
+
+    // Agent validator reports the exact line, character column (after non-ASCII
+    // owner), and unit-preserving hints without mutating the base project.
+    let base = oc_dsl::parse("@project \"测试\"\n  tempo: 120\n").unwrap();
+    let base_before = base.clone();
+    let edit_source = "@project \"测试\"\n  tempo: 120\n@track \"主唱\" | instrument: piano/acoustic_grand\n  @phrase \"乐段\" [0.014h - 5:1]\n    @1q+0.014h C4 0.014w\n";
+    let result = oc_dsl::ai::validate_edit(
+        &oc_dsl::ai::AiEdit {
+            new_dsl: edit_source.to_string(),
+            target_path: "project".to_string(),
+            explanation: None,
+        },
+        &base,
+    );
+    assert!(result.valid, "{:?}", result.errors);
+    assert_eq!(base, base_before);
+    assert_eq!(result.warnings.len(), 3, "{:?}", result.warnings);
+    assert!(
+        result.warnings[0].contains("column 17:") && result.warnings[0].contains("7/250q"),
+        "{:?}",
+        result.warnings
+    );
+    assert!(
+        result.warnings[1].contains("column 9:") && result.warnings[1].contains("7/250q"),
+        "{:?}",
+        result.warnings
+    );
+    assert!(
+        result.warnings[2].contains("column 19:") && result.warnings[2].contains("7/125q"),
+        "{:?}",
+        result.warnings
+    );
+}
+
+#[test]
 fn serializer_bounds_tiny_floats_and_keeps_authoring_warning_spellings() {
     let mut project = oc_dsl::parse(&note_project("    D4 q\n")).unwrap();
     let event = &mut project.tracks[0].phrases[0].events[0];

@@ -283,4 +283,35 @@ mod tests {
         assert_eq!(item["sample"], "absent.wav");
         assert_eq!(item["partial_render"], true);
     }
+
+    #[test]
+    fn validate_surfaces_unit_preserving_decimal_warnings_with_unicode_spans() {
+        let dir = tempfile::tempdir().unwrap();
+        let ocp = dir.path().join("timing.ocp");
+        let source = "@project \"测试\"\n  tempo: 120\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@track \"主唱\"\n  @clip \"乐段\" [0.014h - 4] | step: 0.014w\n    - \"音色\" | preset: p\n      @1q+0.014h C4 0.014h.\n";
+        std::fs::write(&ocp, source).unwrap();
+
+        let mut diagnostics = Vec::new();
+        assert!(collect(&ocp, false, &mut diagnostics).is_ok());
+        assert_eq!(diagnostics.len(), 4, "{diagnostics:?}");
+
+        for (diag, expected_slice, expected_exact) in [
+            (&diagnostics[0], "0.014h", "7/250q"),
+            (&diagnostics[1], "0.014w", "7/125q"),
+            (&diagnostics[2], "0.014h", "7/250q"),
+            (&diagnostics[3], "0.014h.", "21/500q"),
+        ] {
+            assert_eq!(diag["severity"], "warning");
+            assert_eq!(diag["code"], "authored.decimal_coefficient");
+            let start = diag["start"].as_u64().unwrap() as usize;
+            let end = diag["end"].as_u64().unwrap() as usize;
+            assert_eq!(&source[start..end], expected_slice);
+            assert!(
+                diag["hint"].as_str().unwrap().contains(expected_exact),
+                "{diag:?}"
+            );
+        }
+        // Reading diagnostics leaves the source file untouched.
+        assert_eq!(std::fs::read_to_string(&ocp).unwrap(), source);
+    }
 }
