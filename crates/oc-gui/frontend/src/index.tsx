@@ -53,4 +53,10 @@ document.addEventListener(
 );
 
 const root = document.getElementById("root");
-render(() => <App />, root!);
+const plan = window.__ocPlaythrough;
+if (plan) {
+  void import("./PlaythroughView").then(view => view.mountPlaythrough(root!, plan))
+    .catch(() => { window.__ocPresent = () => "failed"; });
+} else {
+  render(() => <App />, root!);
+}

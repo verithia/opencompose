@@ -1,4 +1,4 @@
-import { createPlayheadFollow } from "../utils/playheadFollow";
+import { createPlayheadFollow, recordingScale } from "../utils/playheadFollow";
 import { focusAfterZoom } from "../utils/editorFocus";
 import { gainEnvelopeWindow } from "../stores/gainEnvelopeWindow";
 import { For, Show, createSignal, createMemo, createEffect, on, onMount, onCleanup } from "solid-js";
@@ -736,10 +736,10 @@ function audioClipTooltipContent(
   return blockContent("audio", clip.name || fileName(clip.file), track, rows);
 }
 
-export function Timeline() {
+export function Timeline(props: { recordingSeconds?: number } = {}) {
   const [zoom, setZoom] = createSignal(24);
   const [trackHeight] = createSignal(64);
-  const viewport = createTimelineViewport(() => lanesRef);
+  const viewport = createTimelineViewport(() => lanesRef, !!props.recordingSeconds);
   const [editingTrackIndex, setEditingTrackIndex] = createSignal<number | null>(null);
   const [renameValue, setRenameValue] = createSignal("");
   useDocumentDraft(() => {
@@ -1325,7 +1325,15 @@ export function Timeline() {
   });
 
   const totalQuarters = createMemo(() => projectClock(store.project.properties).barStartQuarter(totalBars() + 1));
-  const totalWidth = createMemo(() => totalQuarters() * pxPerBeat());
+  const recordingEnd = createMemo(() => props.recordingSeconds
+    ? projectClock(store.project.properties).quarterAtSeconds(props.recordingSeconds) : 0);
+  const totalWidth = createMemo(() => props.recordingSeconds
+    ? recordingEnd() * pxPerBeat() + 6 : totalQuarters() * pxPerBeat());
+  onMount(() => {
+    if (!props.recordingSeconds || !lanesRef) return;
+    const width = lanesRef.clientWidth - (headersRef?.offsetWidth ?? 0);
+    setZoom(recordingScale(width - 6, recordingEnd(), props.recordingSeconds));
+  });
   const rulerMarks = createMemo(() => barMarks(store.project.properties, totalBars()));
   const rulerLabels = createMemo(() => {
     const marks = rulerMarks();
@@ -1588,6 +1596,7 @@ export function Timeline() {
 
   const { setFollow: setFollowPlayback, scrolled } = createPlayheadFollow({
     viewport: () => lanesRef, width: () => (lanesRef?.clientWidth ?? 0) - (headersRef?.offsetWidth ?? 0),
+    recording: props.recordingSeconds ? { end: () => recordingEnd() * pxPerBeat(), wing: 6 } : undefined,
     cursor: cursorX, playing: () => store.transport().playing, scrubbing: () => store.scrubPosition() !== null,
   });
 

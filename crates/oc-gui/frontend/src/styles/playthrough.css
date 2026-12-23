@@ -1,0 +1,11 @@
+.playthrough .split-top { height: 100%; }
+.playthrough :is(.clip-scroll, .timeline-lanes) { overflow: hidden; }
+.playthrough .clip-row { overflow-y: clip; }
+.playthrough .clip-placements {
+  --clip-caption-height: clamp(0px, calc(var(--row-height) - 16px), 18px);
+  --picture-bottom: 1px;
+}
+.playthrough *, .playthrough *::before, .playthrough *::after {
+  transition: none !important;
+  animation: none !important;
+}

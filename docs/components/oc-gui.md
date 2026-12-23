@@ -469,14 +469,27 @@ playback from that lane's last event.
 
 ## Playthrough video
 
-The MP4 encoder takes its clock from the rendered audio duration, including
-tails. For a scrolling export, the viewport starts at the cursor time minus
-two thirds of its 30-second span, clamped to the first and last complete
-windows. Track labels sit outside this span. Deriving the origin from each
-timestamp keeps the result independent of frame rate and rendering order.
-The last frame shows the end position. The meter continues to use the audio
-samples for that frame. Interactive follow, manual scrolling and scrubbing
-keep their own state.
+The export command renders the stereo mix once through the offline export
+path. A hidden desktop webview mounts the same `ArrangementHeader` and
+`Arrangement` as the editor. It reads the project once, checks the content
+epoch against the audio snapshot, fits the rows to the viewport and drives
+its own transport without polling or opening an audio device. No editor
+selection, scroll position or playback state is changed.
+
+The audio frame count, including tails, sets the duration and frame count.
+For each frame, the project clock maps seconds to quarters. Up to a minute
+fits in one view. Longer projects use a musical span that averages 30 seconds.
+The viewport origin is the cursor position minus two thirds of that span,
+clamped to the first and last windows. Interactive follow and manual
+scrolling stay independent of the export. The last frame holds the end
+position even when the audio ends between video frames.
+
+The recording view commits layout and waits for fonts and requested sample
+peaks. The host captures only this webview, with one frame in flight.
+WebKit on macOS and Linux supplies pixels for a BGRA pipe. WebView2 supplies
+PNG frames that FFmpeg scales. The existing export reservation, cancellation
+token and publication checks protect the destination. A closed view, stale
+project or failed encoder discards the staged output.
 
 ## Key types
 

@@ -22,15 +22,13 @@ import {
 import { log } from "./stores/log";
 import { i18n } from "./stores/i18n";
 import { midiStore } from "./stores/midiLive";
-import { Brand } from "./components/Brand";
+import { Arrangement, ArrangementHeader } from "./components/Arrangement";
 import { WindowResizeEdges } from "./components/WindowControls";
 import { BuildProgressChip } from "./components/BuildProgressChip";
-import { Toolbar } from "./components/Toolbar";
-import { ClipTimeline, showClipSource } from "./components/ClipTimeline";
+import { showClipSource } from "./components/ClipTimeline";
 import { ClipEditor } from "./components/ClipEditor";
 import { ResourcesDock } from "./components/ResourcesPanel";
 import { AuthoredMixerInserts } from "./components/AuthoredMixerInserts";
-import { Timeline } from "./components/Timeline";
 import { Mixer } from "./components/Mixer";
 import { DslEditor } from "./components/DslEditor";
 import { PianoRoll } from "./components/PianoRoll";
@@ -527,12 +525,10 @@ export default function App() {
       </div>
     )}>
     <div class="daw-root" data-clip-write={(store.clipMenuPending() && !writing()) || undefined}>
-      <Brand />
-      <div class="clip-cursor-layer" ref={clipCursorLayer} />
-      <ProxySuggestion />
-      <WindowResizeEdges />
-
-      <Toolbar />
+      <ArrangementHeader layer={el => { clipCursorLayer = el; }}>
+        <ProxySuggestion />
+        <WindowResizeEdges />
+      </ArrangementHeader>
 
       <div class="daw-body">
         <Show when={!workspaceStore.startSurface()}><ResourcesDock /></Show>
@@ -552,9 +548,7 @@ export default function App() {
               when={!workspaceStore.startSurface()}
               fallback={<div class="workspace-start"><WorkspaceChooser /></div>}
             >
-              <Show when={store.authored()} fallback={<Timeline />}>
-                <ClipTimeline cursorLayer={clipCursorLayer} />
-              </Show>
+              <Arrangement cursorLayer={clipCursorLayer} />
             </Show>
           </div>
 

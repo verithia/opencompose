@@ -1,5 +1,5 @@
 import { createRulerScrub } from "../utils/rulerScrub";
-import { createPlayheadFollow } from "../utils/playheadFollow";
+import { createPlayheadFollow, recordingScale } from "../utils/playheadFollow";
 import { musicalGrid } from "../utils/musicalGrid";
 import { focusAfterZoom, focusEditorSelection } from "../utils/editorFocus";
 import { For, Show, batch, createEffect, createMemo, createRenderEffect, createSelector, createSignal, mapArray, on, onCleanup, onMount, untrack, type JSX } from "solid-js";
@@ -121,14 +121,14 @@ function PlacementButtons(props: {
 
 /** The editable timeline only takes identities and grouping from the authored
  * document. A change in synth allocation must never add a UI row. */
-export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
+export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSeconds?: number } = {}) {
   const picker = createInstrumentPicker(showClipEditor);
   let tabOpener: HTMLElement | undefined;
   let viewport!: HTMLDivElement;
   let gutter!: HTMLDivElement;
   const headerHeight = () => gutter.offsetHeight;
   let ruler!: HTMLDivElement;
-  const visibility = createTimelineViewport(() => viewport);
+  const visibility = createTimelineViewport(() => viewport, !!props.recordingSeconds);
   const clock = createMemo(() => projectClock(store.project.properties));
   const rows = store.authoredRows;
   const rowIds = createMemo(() => rows().map(row => row.id), [], { equals: sameItems });
@@ -147,7 +147,9 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
   const isIsolated = createSelector(isolatedTracks, (track: number, tracks) => tracks.has(track));
   const dormant = createMemo(() => new Set(store.authored()?.dormant_hosted_automation));
   const isDormant = createSelector(dormant, (id: number, ids) => ids.has(id));
+  const recordingEnd = createMemo(() => props.recordingSeconds ? clock().quarterAtSeconds(props.recordingSeconds) : 0);
   const total = createMemo(() => {
+    if (recordingEnd() > 0) return recordingEnd();
     let end = 16;
     for (const { layout } of layouts().values()) end = Math.max(end, layout.end);
     return end;
@@ -158,7 +160,9 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
   // leading wing extends over the divider.
   const cursorWing = 6;
   const fitScale = () => Math.max(1, available() - cursorWing) / total();
-  const scale = () => customZoom() ?? Math.min(28, fitScale());
+  const scale = () => props.recordingSeconds
+    ? recordingScale(available() - cursorWing, total(), props.recordingSeconds)
+    : customZoom() ?? Math.min(28, fitScale());
   const spanWidth = () => total() * scale();
   // Equal-length placements cross these thresholds together. The selectors
   // check one key per subscribed duration and only notify on a crossing.
@@ -347,6 +351,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
   }, { defer: true }));
   const { follow, setFollow, scrolled: observeScroll } = createPlayheadFollow({
     viewport: () => viewport, width: available, cursor: playheadX,
+    recording: props.recordingSeconds ? { end: spanWidth, wing: cursorWing, sync: () => untrack(scroll) } : undefined,
     playing: () => store.transport().playing ||
       (store.auditionArrangementBeats() !== null && store.playbackPlaying()),
     scrubbing: () => seeking() !== null,

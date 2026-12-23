@@ -1,0 +1,220 @@
+use super::*;
+
+#[test]
+fn playthrough_validation_rejects_bad_extension_resolution_and_fps() {
+    assert!(ensure_mp4_extension(Path::new("/tmp/out.wav")).is_err());
+    assert!(ensure_mp4_extension(Path::new("/tmp/out")).is_err());
+    assert!(ensure_mp4_extension(Path::new("/tmp/out.mp4")).is_ok());
+    assert!(ensure_mp4_extension(Path::new("/tmp/out.MP4")).is_ok());
+
+    let base = PlaythroughRequest {
+        output_path: "/tmp/out.mp4".into(),
+        export_id: None,
+        width: None,
+        height: None,
+        fps: None,
+    };
+    assert_eq!(
+        VideoSpec::from_request(&base).unwrap(),
+        VideoSpec {
+            width: 1280,
+            height: 720,
+            fps: 30
+        }
+    );
+    assert!(
+        VideoSpec::from_request(&PlaythroughRequest {
+            width: Some(1281),
+            ..base.clone()
+        })
+        .is_err()
+    );
+    assert!(
+        VideoSpec::from_request(&PlaythroughRequest {
+            height: Some(200),
+            ..base.clone()
+        })
+        .is_err()
+    );
+    assert!(
+        VideoSpec::from_request(&PlaythroughRequest {
+            fps: Some(120),
+            ..base
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn clock_seeks_without_drift_and_includes_the_last_hold() {
+    for fps in [15, 24, 25, 30, 60] {
+        let duration = 162.037_f64;
+        let count = (duration * f64::from(fps)).ceil() as u64;
+        assert_eq!(frame_time(0, count, duration, fps), 0.);
+        assert_eq!(frame_time(count - 1, count, duration, fps), duration);
+        for i in (1..count - 1).rev() {
+            assert!((frame_time(i, count, duration, fps) * f64::from(fps) - i as f64).abs() < 1e-9);
+        }
+    }
+    assert_eq!(frame_time(0, 1, 0.01, 15), 0.);
+}
+
+fn project() -> Arc<AppState> {
+    let state = Arc::new(AppState::new());
+    let mut inner = state.lock_inner();
+    inner.project = oc_dsl::authored::parse(
+        r#"@project "Short Preview"
+  tempo: 240
+@preset tone | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 220, amplitude: 0.2}
+@track lead
+  @clip bar1 [0 - 2]
+    - v | preset: tone
+      C4 h
+"#,
+    )
+    .unwrap()
+    .lower()
+    .unwrap();
+    inner.audio.sample_rate = 16_000;
+    drop(inner);
+    state
+}
+
+fn request(path: &Path) -> PlaythroughRequest {
+    PlaythroughRequest {
+        output_path: path.to_string_lossy().into_owned(),
+        export_id: None,
+        width: Some(640),
+        height: Some(360),
+        fps: Some(15),
+    }
+}
+
+// A test frame source exercises the encoder, never a second arrangement renderer.
+struct Swatch {
+    plan: CapturePlan,
+    first: Box<dyn Fn() -> Result<(), ExportError>>,
+}
+
+impl FrameSource for Swatch {
+    fn capture(&self, seconds: f64, _: &CancelToken) -> Result<Vec<u8>, ExportError> {
+        if seconds == 0.0 {
+            (self.first)()?;
+        }
+        let spec = self.plan.spec;
+        let gray = (seconds / self.plan.duration * 240.) as u8;
+        Ok(vec![gray; (spec.width * spec.height * 4) as usize])
+    }
+}
+
+fn plain(plan: CapturePlan, _: &CancelToken) -> Result<Swatch, ExportError> {
+    assert_eq!(plan.tracks, 1);
+    Ok(Swatch {
+        plan,
+        first: Box::new(|| Ok(())),
+    })
+}
+
+#[tokio::test]
+async fn failed_export_preserves_destination_and_releases_reservation() {
+    let state = project();
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("existing.mp4");
+    std::fs::write(&target, b"original").unwrap();
+    let pristine = || {
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    };
+    let missing = FfmpegBinary {
+        path: dir.path().join("absent"),
+        video_encoder: "libx264",
+    };
+    let id = state.reserve_audio_export().unwrap();
+    assert!(state.request_export_cancel(Some(&id)));
+    let mut req = request(&target);
+    req.export_id = Some(id);
+    let result = export_playthrough_with_ffmpeg(&state, req, None, missing.clone(), plain).await;
+    assert!(matches!(result, Err(ExportError::Cancelled(_))));
+    pristine();
+    let err = export_playthrough_with_ffmpeg(&state, request(&target), None, missing, plain)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("failed to start FFmpeg"), "{err}");
+    pristine();
+    #[cfg(unix)]
+    {
+        let child = FfmpegBinary {
+            path: "false".into(),
+            video_encoder: "libx264",
+        };
+        let err = export_playthrough_with_ffmpeg(&state, request(&target), None, child, plain)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("failed streaming")
+                || err.to_string().contains("MP4 encoding failed"),
+            "{err}"
+        );
+        pristine();
+    }
+    let Ok(bin) = probe_ffmpeg() else { return };
+    for failure in ["capture", "cancel", "edit"] {
+        let mut req = request(&target);
+        let id = state.reserve_audio_export().unwrap();
+        req.export_id = Some(id.clone());
+        let trigger = Arc::clone(&state);
+        let err = export_playthrough_with_ffmpeg(&state, req, None, bin.clone(), move |plan, _| {
+            Ok(Swatch {
+                plan,
+                first: Box::new(move || {
+                    match failure {
+                        "capture" => return Err("recording view closed".to_string().into()),
+                        "cancel" => assert!(trigger.request_export_cancel(Some(&id))),
+                        _ => trigger.lock_inner().content_epoch += 1,
+                    }
+                    Ok(())
+                }),
+            })
+        })
+        .await
+        .unwrap_err();
+        match failure {
+            "capture" => assert!(err.to_string().contains("recording view closed"), "{err}"),
+            "cancel" => assert!(matches!(err, ExportError::Cancelled(_))),
+            _ => assert!(err.to_string().contains("project"), "{err}"),
+        }
+        pristine();
+    }
+}
+
+#[tokio::test]
+async fn muxes_the_exact_frame_count_in_clock_order() {
+    let Ok(bin) = probe_ffmpeg() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("movie.mp4");
+    let result =
+        export_playthrough_with_ffmpeg(&project(), request(&target), None, bin.clone(), plain)
+            .await
+            .unwrap();
+    assert_eq!(result.frames, (result.duration_seconds * 15.).ceil() as u64);
+    assert_eq!(result.sample_rate, 16_000);
+    let decoded = Command::new(bin.path)
+        .args(["-v", "error", "-i"])
+        .arg(&target)
+        .args([
+            "-vf",
+            "scale=1:1",
+            "-pix_fmt",
+            "gray",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ])
+        .output()
+        .unwrap();
+    assert!(decoded.status.success(), "{:?}", decoded.stderr);
+    assert_eq!(decoded.stdout.len() as u64, result.frames);
+    assert!(decoded.stdout[0] < 10 && *decoded.stdout.last().unwrap() > 226);
+    assert!(decoded.stdout.windows(2).all(|pair| pair[0] <= pair[1]));
+}
