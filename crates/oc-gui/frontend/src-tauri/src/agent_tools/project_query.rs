@@ -69,37 +69,124 @@ impl ToolArguments for GetArgs {
     }
 }
 
+impl View {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Summary => "summary",
+            Self::Targets => "targets",
+            Self::Placements => "placements",
+            Self::ActiveRange => "active_range",
+            Self::CoincidentTriggers => "coincident_triggers",
+            Self::Instruments => "instruments",
+            Self::Outputs => "outputs",
+            Self::Routes => "routes",
+            Self::Events => "events",
+            Self::Automation => "automation",
+            Self::Points => "points",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CheckError {
+    pub(super) code: &'static str,
+    pub(super) message: String,
+}
+
+impl std::fmt::Display for CheckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<CheckError> for String {
+    fn from(error: CheckError) -> Self {
+        error.message
+    }
+}
+
 impl GetArgs {
-    pub(super) fn check(&self, revision: u64, epoch: u64) -> Result<View, &'static str> {
+    pub(super) fn check(&self, revision: u64, epoch: u64) -> Result<View, CheckError> {
         let view = self.view.unwrap_or(View::Full);
         let page = !matches!(view, View::Full | View::Summary);
         if page && (self.expected_revision.is_none() || self.expected_content_epoch.is_none()) {
-            return Err("clip.revision_required");
+            return Err(CheckError {
+                code: "clip.revision_required",
+                message: "Read project_get with view summary and pass its revision and content_epoch to each page.".into(),
+            });
         }
         if self.expected_revision.is_some_and(|v| v != revision)
             || self.expected_content_epoch.is_some_and(|v| v != epoch)
         {
-            return Err("clip.stale");
+            return Err(CheckError {
+                code: "clip.stale",
+                message: "expected_revision or expected_content_epoch is stale; call project_get with view summary to refresh them.".into(),
+            });
         }
         let range_view = matches!(
             view,
             View::ActiveRange | View::CoincidentTriggers | View::Placements
         );
-        if (!page && (self.limit.is_some() || self.offset.is_some()))
-            || (!range_view && (self.start_bar.is_some() || self.end_bar.is_some()))
-            || self.start_bar == Some(0)
-            || self
-                .end_bar
-                .is_some_and(|end| end <= self.start_bar.unwrap_or(1))
-            || self.limit.is_some_and(|n| !(1..=50).contains(&n))
-            || (self.owner_id.is_some()
-                && (!page
-                    || matches!(
-                        view,
-                        View::Targets | View::Automation | View::CoincidentTriggers
-                    )))
+        if !page && (self.limit.is_some() || self.offset.is_some()) {
+            return Err(CheckError {
+                code: "clip.arguments",
+                message: format!(
+                    "limit and offset are not valid for view {}; omit them or request a paged view.",
+                    view.as_str()
+                ),
+            });
+        }
+        if !range_view && (self.start_bar.is_some() || self.end_bar.is_some()) {
+            let field = match (self.start_bar.is_some(), self.end_bar.is_some()) {
+                (true, true) => "start_bar and end_bar",
+                (true, false) => "start_bar",
+                (false, true) => "end_bar",
+                (false, false) => unreachable!(),
+            };
+            return Err(CheckError {
+                code: "clip.arguments",
+                message: format!(
+                    "{field} cannot be used with view {}; only active_range, coincident_triggers, and placements accept bar bounds.",
+                    view.as_str()
+                ),
+            });
+        }
+        if self.start_bar == Some(0) {
+            return Err(CheckError {
+                code: "clip.arguments",
+                message: "start_bar must be >= 1 (bars are 1-indexed).".into(),
+            });
+        }
+        if self
+            .end_bar
+            .is_some_and(|end| end <= self.start_bar.unwrap_or(1))
         {
-            return Err("clip.arguments");
+            return Err(CheckError {
+                code: "clip.arguments",
+                message: "end_bar must be greater than start_bar (1-indexed half-open [start_bar, end_bar)).".into(),
+            });
+        }
+        if self.limit.is_some_and(|n| !(1..=50).contains(&n)) {
+            return Err(CheckError {
+                code: "clip.arguments",
+                message: "limit must be between 1 and 50.".into(),
+            });
+        }
+        if self.owner_id.is_some()
+            && (!page
+                || matches!(
+                    view,
+                    View::Targets | View::Automation | View::CoincidentTriggers
+                ))
+        {
+            return Err(CheckError {
+                code: "clip.arguments",
+                message: format!(
+                    "owner_id cannot be used with view {}; valid owner-filtered views are placements, active_range, instruments, outputs, routes, events, and points.",
+                    view.as_str()
+                ),
+            });
         }
         Ok(view)
     }
@@ -446,5 +533,71 @@ mod tests {
         assert!(crate::tool_registry::validate_args(&context, &external).is_err());
         assert!(GetArgs::decode(&json!(["legacy payload"])).is_ok());
         assert!(DslArgs::decode(&Value::Null).is_ok());
+    }
+
+    #[test]
+    fn project_get_check_reports_specific_view_and_field_errors() {
+        // Range bounds on `events` with valid stamps must name the rejected
+        // fields, view, and valid views instead of asking for stamps.
+        let events_range = GetArgs {
+            view: Some(View::Events),
+            expected_revision: Some(2),
+            expected_content_epoch: Some(5),
+            start_bar: Some(43),
+            end_bar: Some(50),
+            ..Default::default()
+        };
+        let err = events_range.check(2, 5).unwrap_err();
+        assert_eq!(err.code, "clip.arguments");
+        assert!(
+            err.message.contains("start_bar and end_bar"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("events"), "{}", err.message);
+        assert!(err.message.contains("active_range"), "{}", err.message);
+        assert!(
+            err.message.contains("coincident_triggers"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("placements"), "{}", err.message);
+        assert!(
+            !err.message.contains("expected_revision"),
+            "{}",
+            err.message
+        );
+
+        // Missing stamps vs stale stamps stay distinct.
+        let missing = GetArgs {
+            view: Some(View::Events),
+            ..Default::default()
+        };
+        let err = missing.check(2, 5).unwrap_err();
+        assert_eq!(err.code, "clip.revision_required");
+        assert!(err.message.contains("summary"), "{}", err.message);
+
+        let stale = GetArgs {
+            view: Some(View::Events),
+            expected_revision: Some(1),
+            expected_content_epoch: Some(5),
+            ..Default::default()
+        };
+        let err = stale.check(2, 5).unwrap_err();
+        assert_eq!(err.code, "clip.stale");
+        assert!(err.message.contains("stale"), "{}", err.message);
+
+        // `owner_id` on `targets` names the rejected argument and view.
+        let bad_owner = GetArgs {
+            view: Some(View::Targets),
+            expected_revision: Some(2),
+            expected_content_epoch: Some(5),
+            owner_id: Some(7),
+            ..Default::default()
+        };
+        let err = bad_owner.check(2, 5).unwrap_err();
+        assert_eq!(err.code, "clip.arguments");
+        assert!(err.message.contains("owner_id"), "{}", err.message);
+        assert!(err.message.contains("targets"), "{}", err.message);
     }
 }

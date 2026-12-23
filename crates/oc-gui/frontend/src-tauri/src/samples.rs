@@ -1048,11 +1048,17 @@ fn pull_local<'a>(
         "media_path": media_path,
     });
     if let Some(path) = &media_path {
-        value["next_step"] = json!(format!(
-            "Add it to a track with an audio clip: file: \"{path}\""
-        ));
+        value["next_step"] = json!(sample_clip_next_step(path));
     }
     Ok(value)
+}
+
+/// Format an authored sample clip property with JSON escaping matching
+/// `oc_dsl::authored::write::quote`, so callers can paste it directly into a
+/// `@clip` block and pass `oc_dsl::authored::validate_source`.
+fn sample_clip_next_step(media_path: &str) -> String {
+    let quoted = serde_json::to_string(media_path).expect("string");
+    format!("Add it to a track with a sample clip: sample: {quoted}")
 }
 
 /// Pull one item. A Freesound item with a token downloads the original file;
@@ -1199,9 +1205,7 @@ fn pulled_json(
         ));
     }
     if let Some(path) = &media_path {
-        value["next_step"] = json!(format!(
-            "Add it to a track with an audio clip: file: \"{path}\""
-        ));
+        value["next_step"] = json!(sample_clip_next_step(path));
     }
     value
 }
@@ -1734,12 +1738,80 @@ mod tests {
         assert_eq!(value["status"], "ok");
         assert_eq!(value["provider"], LOCAL_PROVIDER);
         assert_eq!(value["media_path"], "media/local-samples/Snare-Tight.wav");
-        assert!(
-            value["next_step"]
-                .as_str()
-                .unwrap()
-                .contains("media/local-samples/Snare-Tight.wav")
+        let next_step = value["next_step"].as_str().unwrap();
+        let clip_prop = next_step
+            .split_once(": ")
+            .map(|(_, prop)| prop)
+            .expect("next_step should contain a sample clip property");
+        assert_eq!(clip_prop, "sample: \"media/local-samples/Snare-Tight.wav\"");
+        let snippet = format!(
+            "@project \"Local pull\"\n  tempo: 120\n@track Drums\n  @clip One [0 - 4]\n    {clip_prop}\n"
         );
+        let doc = oc_dsl::authored::parse_document(&snippet)
+            .expect("local pull next_step must parse as authored DSL");
+        let findings = doc.project.validate();
+        assert!(
+            findings.is_empty(),
+            "local pull next_step must produce valid authored DSL: {findings:?}"
+        );
+        // Market builder and paths with spaces and embedded quotes must also
+        // produce valid authored sample clip syntax.
+        let tricky = sample_clip_next_step("media/local-samples/Kick \"Punch\" 1.wav");
+        let tricky_prop = tricky.split_once(": ").unwrap().1;
+        let tricky_doc = format!(
+            "@project \"Quoted pull\"\n  tempo: 120\n@track Drums\n  @clip One [0 - 4]\n    {tricky_prop}\n"
+        );
+        let tricky_parsed = oc_dsl::authored::parse_document(&tricky_doc)
+            .expect("quoted sample path must parse cleanly");
+        assert!(
+            tricky_parsed.project.validate().is_empty(),
+            "quoted sample path must validate cleanly"
+        );
+        let market_provider = provider_for_with(
+            Some("openverse"),
+            no_keys().view(),
+            &oc_sample::runtime::FixtureBuiltinRuntime,
+        )
+        .unwrap();
+        let market = pulled_json(
+            &SampleReceipt {
+                id: "openverse:1".into(),
+                provider: "openverse".into(),
+                name: "Kick".into(),
+                kind: oc_sample::model::classify("Kick", &[]),
+                duration_seconds: Some(0.25),
+                channels: Some(2),
+                sample_rate: Some(44_100),
+                license: oc_sample::license::License::cc0(),
+                attribution: "Author".into(),
+                source_url: "https://example.invalid/1".into(),
+                quality: Quality::Original,
+                file: "Kick 1.wav".into(),
+                path: project
+                    .path()
+                    .join("media/samples/Kick 1.wav")
+                    .to_string_lossy()
+                    .into_owned(),
+                bytes: 64,
+                sha256: "00".into(),
+                fetched_at: 1_700_000_000,
+                licence_accepted: true,
+            },
+            Some(project.path()),
+            market_provider.as_ref(),
+        );
+        let market_prop = market["next_step"]
+            .as_str()
+            .unwrap()
+            .split_once(": ")
+            .unwrap()
+            .1;
+        let market_doc = format!(
+            "@project \"Market pull\"\n  tempo: 120\n@track Drums\n  @clip One [0 - 4]\n    {market_prop}\n"
+        );
+        let market_parsed = oc_dsl::authored::parse_document(&market_doc)
+            .expect("market pull next_step must parse as authored DSL");
+        assert!(market_parsed.project.validate().is_empty());
         assert!(
             project
                 .path()

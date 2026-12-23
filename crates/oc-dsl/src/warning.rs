@@ -1,5 +1,6 @@
 //! Non-fatal parse warnings emitted alongside a parsed project.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -94,7 +95,7 @@ pub(crate) struct WarningHit {
     pub offset: usize,
     pub length: usize,
     pub kind: ParseWarningKind,
-    pub hint: &'static str,
+    pub hint: Cow<'static, str>,
     /// Generated exact `a/bq` terms may use wide denominators; only a
     /// handwritten edit treats those as an authoring-limit warning.
     pub manual_only: bool,
@@ -105,13 +106,13 @@ impl WarningHit {
         offset: usize,
         length: usize,
         kind: ParseWarningKind,
-        hint: &'static str,
+        hint: impl Into<Cow<'static, str>>,
     ) -> Self {
         Self {
             offset,
             length,
             kind,
-            hint,
+            hint: hint.into(),
             manual_only: false,
         }
     }
@@ -166,7 +167,7 @@ fn finish_warnings_with(
                     kind: hit.kind,
                     hint: match hit.kind {
                         ParseWarningKind::Omitted { count } => omitted_hint(count),
-                        _ => hit.hint.to_string(),
+                        _ => hit.hint.into_owned(),
                     },
                 })
         })
