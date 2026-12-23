@@ -1,6 +1,6 @@
 # 智能体接口 {#agent-surface}
 
-运行中的 OpenCompose 会在回环接口上提供一个 HTTP 服务器。脚本、编辑器或模型通过它读取和编辑当前打开的工程，不需要屏幕自动化；内置的 AI 助手调用的也是同一套工具目录。从用户角度的操作说明见[让智能体作曲](manual/agents.md)；设计约定见 [Agent feedback loop](../agent-loop.html)（英文）。
+运行中的 OpenCompose 会在回环接口上提供一个 HTTP 服务器。脚本、编辑器或模型通过它读取和编辑当前打开的工程，不需要屏幕自动化；内置的 AI 助手调用的也是同一套工具目录。从用户角度的操作说明见[AI 助手与智能体接口](manual/agents.md)；设计约定见 [Agent feedback loop](../agent-loop.html)（英文）。
 
 ## 一个服务器，三种接口 {#one-server-three-surfaces}
 
@@ -31,7 +31,7 @@ AI 助手、`/call` 和 MCP 共用同一套编辑回执。提交后可用顶层�
 
 ## 工具目录 {#the-catalog}
 
-<!-- tool-registry: mcp=128 panel=100 -->
+<!-- tool-registry: mcp=131 panel=103 -->
 
 工具目录中每个 MCP 工具对应一条记录。内置 AI 助手另外增加三个本地工具，它们的处理函数在智能体循环中，不在 `dispatch` 中：
 
@@ -59,19 +59,35 @@ AI 助手排除以下工具：
 - `sessions_delete`，它会删除已保存的对话。
 - `system_capabilities` 的 `plugin_formats` 列出当前宿主可渲染的外部插件格式。具体插件是否安装请查插件清单。支持某种格式不代表插件授权、架构或编辑器一定可用。
 
-## 片段工程 {#clip-projects}
+## 工程结构与乐段编辑 {#clip-projects}
 
-片段工程和乐谱工程都使用 `.ocp`。桌面应用默认新建和打开片段工程。使用乐谱时，请选择“新建乐谱工程”或“打开乐谱工程”。读取失败时，应用不会自动切换读取器。外部客户端使用 `project_new` 或 `project_open` 时，需要指定 `clips: true`、绝对路径和当前修订号才能处理片段工程。
+所有 `.ocp` 工程均采用统一的乐段文档模型。桌面应用的**新建工程**、**创建入门示例**和**打开工程文件…**都会打开或创建 `.ocp` 工程。外部客户端调用 `project_new` 或 `project_open` 时直接读写 `.ocp` 工程（传入绝对路径和当前修订号；`clips: true` 仅保留作兼容，`clips: false` 会被拒绝）。不指定 `template: "starter"` 时，新建工程默认为空。AI 助手直接编辑当前打开的文档。
 
-先调用 `project_get`，传入 `{"view":"summary"}`，获取修订号、内容版本号、对象数和回放限制。每次读取分页时，将这两个返回值分别作为 `expected_revision` 和 `expected_content_epoch` 传入。使用 `view: "targets"` 浏览目标，或缩小到具体对象，例如在 `events` 视图中用乐器的 `owner_id` 查阅事件，或在 `active_range` / `coincident_triggers` 视图中按 `start_bar` 与 `end_bar` 查阅区间内生效的放置与重叠触发。将返回的 `next_offset` 作为下一次查询的 `offset`，直到它为 null。每页最多返回 50 个条目，编码后不超过 8,000 字节。如果页面提示数据已过期，请重新读取摘要。空参数仍可获取完整快照，但快照必须符合传输上限。使用 `project_dsl` 获取准确的源码。对象编号只对当前文档有效，结构编辑后可能变化。
+1. 先调用 `project_get`，传入 `{"view":"summary"}`，获取修订号、内容版本号、对象数和回放限制。每次读取分页时，将这两个返回值分别作为 `expected_revision` 和 `expected_content_epoch` 传入。使用 `view: "targets"` 浏览目标，或缩小到具体对象，例如在 `events` 视图中用乐器的 `owner_id` 查阅事件，或在 `active_range` / `coincident_triggers` 视图中按 `start_bar` 与 `end_bar` 查阅区间内生效的放置与重叠触发。将返回的 `next_offset` 作为下一次查询的 `offset`，直到它为 null。每页最多返回 50 个条目，编码后不超过 8,000 字节。如果页面提示数据已过期，请重新读取摘要。空参数仍可获取完整快照，但快照必须符合传输上限。使用 `project_dsl` 获取准确的源码。对象编号只对当前文档有效，结构编辑后可能变化。
+2. 从目标中选择 `path`，支持的类型有 `clip`、`placement`、`instrument`、`preset`、`effect`、`track` 和 `bus`。用 `project_extract` 提取最小子树；新增顶层定义（`@preset`、`@clip`、`@track`、`@bus`、`@section`、`@group` 或 `@master`）请使用 `project_insert`，无需重写根 `project`，回执会直接返回新建目标的编号。
+3. 修改共享定义会影响每一处使用。若只想改动单个放置实例，先调用 `clip_operation`，传入 `action: "make_unique"`、`name`、`placement_id`、`expected_revision` 和 `expected_content_epoch`，读取新副本编号后再编辑。移动放置使用 `action: "move"`（传 `track_id` 与 `start`，如 `3:1`）；`clip_operation` 还支持 `"mute"`、`"unmute"`、`"trim"`、`"split"`（在指定位置拆分）和 `"duplicate"`（可选 `delta_quarters`）。
+4. 使用 `project_validate` 校验候选替换。在内置 AI 面板中通过 `edit_subtree` 提议修改；外部客户端调用 `project_edit`，传入路径、替换文本、`expected_revision` 以及 `project_extract`、`project_context`、`project_get` 或 `project_dsl` 返回的 `base`（或传入完整当前源码 `expected_dsl`，每次只选一种形式）。检查修改回执，需要刷新目标列表时重新读取摘要。
+5. 对比工作区内的参考音频时，先使用 `audio_reference_attach` 将工作区内的音频文件导入会话归档，再把返回的 `source_render` 路径传给 `audio_analyze`、`audio_compare`、`analyze_notes`、`audition_clip_source` 或 `audio_clip_transients`。`audition_range` 与 `render_range` 支持 `tracks`、`exclude_tracks`、`clip_id`、`placement_id`、`instrument_id`、`output_id` 和 `dry: true`；当内联试听被截断时，`audition_range` 返回 `next_start_s` 供连续试听，并在 `source_render` 中保留完整未截断的渲染文件。
 
-新增顶层定义（`@preset`、`@clip`、`@track`、`@bus`、`@section`、`@group` 或 `@master`）请使用 `project_insert`，无需重写根 `project`，回执会直接返回新建目标的编号。使用 `project_edit` 替换片段中的一个子树时，传入路径、替换文本、当前修订号，以及 `project_extract`、`project_context`、`project_get` 或 `project_dsl` 返回的 `base`。也可以传入完整的当前源码 `expected_dsl`，每次调用只选一种形式。检查修改回执。需要刷新目标列表时，请重新读取摘要。
+编辑回执和校验结果每页最多提供 8 条警告，警告数组上限为 3 KiB。若还有下一页，请将 `next_warning_offset` 作为 `warning_offset`，用相同的路径和替换内容再次调用 `project_validate`。分页时 `warning_count` 表示总数。若修订号变化，请从头读取。单条乐段警告过大时会标记 `oversized: true`，并保留诊断代码和源码位置，供定位原文。校验错误仍会阻止编辑。
 
-对比工作区内的参考音频时，先使用 `audio_reference_attach` 将工作区内的音频文件导入会话归档，再把返回的 `source_render` 路径传给 `audio_analyze`、`audio_compare`、`analyze_notes`、`audition_clip_source` 或 `audio_clip_transients`。`audition_range` 与 `render_range` 支持 `tracks`、`exclude_tracks`、`clip_id`、`placement_id`、`instrument_id`、`output_id` 和 `dry: true`；当内联试听被截断时，`audition_range` 返回 `next_start_s` 供连续试听，并在 `source_render` 中保留完整未截断的渲染文件。
+编辑已获取的托管乐器自动化乐段时，请保留原生参数编号和 `receiver:` 插件选择器。更改显示名称会保留同一个目标。如果接收插件已更换，`project_validate` 会返回 `authored.hosted_receiver_changed` 警告，`project_get.authored.dormant_hosted_automation` 会列出未生效的乐段编号。仍可编辑源码，未生效的乐段会暂停参数写入。
 
-编辑回执和校验结果每页最多提供 8 条警告，警告数组上限为 3 KiB。若还有下一页，请将 `next_warning_offset` 作为 `warning_offset`，用相同的路径和替换内容再次调用 `project_validate`。分页时 `warning_count` 表示总数。若修订号变化，请从头读取。单条片段警告过大时会标记 `oversized: true`，并保留诊断代码和源码位置，供定位原文。校验错误仍会阻止编辑。乐谱模式只报告本次修改新增的警告，请在提交前通过校验逐页查看。提交后比较基准已变化，回执不再提供后续页码。
+以下是一个完整的根 `project` 替换示例，轨道会演奏两遍：
 
-编辑已获取的托管乐器自动化片段时，请保留原生参数编号和 `receiver:` 插件选择器。更改显示名称会保留同一个目标。如果接收插件已更换，`project_validate` 会返回 `authored.hosted_receiver_changed` 警告，`project_get.authored.dormant_hosted_automation` 会列出未生效的片段编号。仍可编辑源码，未生效的片段会暂停参数写入。
+```ocp
+@project "First pass"
+  tempo: 110
+@preset keys | source: builtin, plugin: "builtin.open_synth"
+@clip line
+  - voice | preset: keys
+    C4 q
+    @2 [E4 G4] h mf
+@track Keys
+  clip: line [1:1 - 2:1], x2
+```
+
+桌面端在源码编辑之外同时提供乐段编辑器、预设、鼓组、带 34 款内置设备的混音器、速度/拍号轨和标记编辑。AI 面板把同一轮的编辑归入一个批处理并提供 `undo`，外部客户端也可以在批处理外调用 `redo`。`GET /ai/tools` 与面板应用相同的工作区与工具集筛选，旧版乐谱专用工具请求会被拒绝。
 
 ## 工具集 {#toolsets}
 
@@ -81,7 +97,7 @@ AI 助手排除以下工具：
 
 ## 技能 {#skills}
 
-技能是一份简短的参考笔记，模型需要时才会读取。内置技能编译在应用中，`~/.opencompose/ai/skills/<id>.md` 可以添加你自己的技能，但不能重新定义内置 id。索引中不包含笔记正文。`list_skills` 返回每个技能的 id、标题、类别、版本以及它提到的工具，`read_skill` 返回一篇笔记。
+技能是一份简短的参考笔记，模型需要时才会读取。内置技能编译在应用中，`~/.opencompose/ai/skills/<id>.md` 可以添加你自己的技能，但不能重新定义内置 id。索引中不包含笔记正文。`list_skills` 返回每个技能的 id、标题、类别、版本、来源以及阅读时机说明；`read_skill` 返回笔记正文及其引用的面板工具（自动遵循工作区与工具集筛选）。
 
 如果某次拒绝正好有内置技能解释，应答会在错误旁附上 `"skill": "<id>"`，调用方可以读那篇笔记，了解该怎么完成任务。错误文本本身保持不变。
 
@@ -91,7 +107,7 @@ AI 助手排除以下工具：
 
 - `transaction_begin` 为工程、DSL 文本、未保存标志、文件路径和撤销标记创建快照，并返回基准修订号。
 - 在打开的批处理中，修改不会逐个发布修订号，批处理内的每次调用 `expected_revision` 都接受基准修订号。
-- `transaction_commit` 将有更改的批次发布为一个修订号和一条撤销记录。片段工程的批次恢复到起始源码时，`content_epoch` 仍可能更新，修订号和撤销记录保持原样。
+- `transaction_commit` 将有更改的批次发布为一个修订号和一条撤销记录。批次恢复到起始源码时，`content_epoch` 仍可能更新，修订号和撤销记录保持原样。
 - `transaction_rollback` 恢复批次开始时的文档和历史。回滚已做出的改动时，修订号可能向前推进，让过期的校验失败。
 - 失败的修改不会改变任何东西，批处理保持打开。`dispatch` 把错误作为调用结果返回，之前的编辑仍留在批处理中。客户端直接持有的批处理只会被显式的 `transaction_rollback` 丢弃；提交失败时批处理仍为持有者保持打开。AI 助手或无人值守的一轮在任何结束方式下（包括取消和停止）都会提交它自己的批处理。
 - 批次结束后，可使用保存、重做和桌面的历史控件。批次所有者可以用 `undo` 撤回批次内的编辑。
@@ -122,7 +138,7 @@ AI 助手排除以下工具：
 | 502 | 回复无法使用或被截断。 |
 | 503 | 服务商超时或无法连接。 |
 
-`error` 始终是普通字符串，所以在引入失败类别之前编写的调用方仍能正常工作。`retryable` 表示再次发送同一轮是否可能成功，`reauth` 表示操作者是否需要重新登录。该端点从不记录请求或凭据。密钥保存在操作系统的凭据存储中，绝不会写入工程；服务商的设置方法见[让智能体作曲](manual/agents.md)。
+`error` 始终是普通字符串，所以在引入失败类别之前编写的调用方仍能正常工作。`retryable` 表示再次发送同一轮是否可能成功，`reauth` 表示操作者是否需要重新登录。该端点从不记录请求或凭据。密钥保存在操作系统的凭据存储中，绝不会写入工程；服务商的设置方法见[AI 助手与智能体接口](manual/agents.md)。
 
 ## 添加工具 {#adding-a-tool}
 
@@ -131,4 +147,4 @@ AI 助手排除以下工具：
 3. 在 `agent_api::dispatch` 的穷尽匹配中添加该 `ToolId` 的分支。
 4. 在身份元数据中设置 AI 助手可见性。被排除的工具需要写明原因。
 5. 把该 `ToolId` 加入负责其领域的内置工具集。
-6. 如果这个工具改变了用户可以提出的请求，在[让智能体作曲](manual/agents.md)中描述它。页面中出现工具目录里没有的工具名时，`scripts/check-docs.sh` 会报错。
+6. 如果这个工具改变了用户可以提出的请求，在[AI 助手与智能体接口](manual/agents.md)中描述它。页面中出现工具目录里没有的工具名时，`scripts/check-docs.sh` 会报错。

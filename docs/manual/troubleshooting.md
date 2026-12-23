@@ -3,14 +3,6 @@
 These are the failures users report most often. Each section starts with what
 you see and then gives the fix.
 
-## The window is blank
-
-A development build loads its UI from Vite. Start the app with
-`npm run tauri dev` from `crates/oc-gui/frontend`, so that Tauri starts Vite
-and prints any startup errors in the terminal. A standalone release build
-embeds its frontend. Before a manual release build with Cargo, run
-`npm run build` in the same directory.
-
 ## A plugin vanished and the project says "plugin not found"
 
 The scanner caches its results in `~/.opencompose/plugin-scan-receipts.json`.
@@ -54,9 +46,8 @@ stays silent for its whole length.
   does not prove that it is correct: two runs can both start too early and
   still be byte-identical. Check that the expected sample layer is audible.
 - AudioUnit instruments and Intel VST2 instruments running under Rosetta
-  receive one block without MIDI, whose output is discarded, so they start
-  loading their saved state. Their host answers loading callbacks during the
-  pre-roll and resets the instrument before the score starts.
+  receive an initial warm-up block without MIDI so they begin loading their
+  saved state, and are reset before playback starts.
 - For other formats, `--pre-roll` only waits for the given time. It renders no
   silence, so it does not advance the phase of free-running oscillators.
 
@@ -77,8 +68,8 @@ Look up parameter names with `ocp devices list --json` or in
 A combined gain and frequency can fail before it reaches the engine. For
 a 2 dB high-shelf cut at 10 kHz, use `dynamic_eq` with `band4_enabled=true`,
 `band4_type=high_shelf`, `band4_freq=10kHz`, `band4_gain=-2dB` and
-`band4_q=0.707`. See [Effect compatibility](../dsl-compat.md) for the
-shorthand rules inside a prepared score.
+`band4_q=0.707`. See [Effect compatibility](../dsl-compat.md) for legacy
+effect shorthand rules.
 
 ## Audio clips: missing, wrong length or over budget
 
@@ -89,9 +80,9 @@ shorthand rules inside a prepared score.
 - A clip shorter than its media plays the start of the media up to the clip
   end. A clip longer than its media is silent after the media ends. A
   `stretch:` value outside `0.25`–`4.0` is refused.
-- When you split or trim a score audio clip with `tempo_follow: true`,
-  OpenCompose keeps its current timing by turning tempo follow off and
-  saving the original playback ratio as `stretch:`.
+- When you split or trim an audio clip with `tempo_follow: true`,
+  OpenCompose preserves its current timing by turning tempo follow off and
+  saving the active playback ratio as `stretch:`.
 - Stretched media that does not fit the in-memory derived-media budget
   (256 MiB by default, set with `OCP_DERIVED_CACHE_MEMORY_BYTES`) spills to
   the derived-media cache on disk. The load fails when the disk cache cannot
@@ -104,7 +95,8 @@ shorthand rules inside a prepared score.
 
   Shorten the clips, or raise the disk cap with `OCP_DERIVED_CACHE_BYTES`
   (2 GiB by default).
-- If a sample is silent, check for a muted placement or row. Resolve the sample path relative to the project folder.
+- If a sample is silent, check for a muted placement or track, and verify the
+  sample path relative to the project folder.
 
 ## Mixer and routing
 
@@ -112,42 +104,33 @@ shorthand rules inside a prepared score.
   graph. Remove the route that closes the loop.
 - The validator and the GUI refuse a send above +12 dB. A send above unity
   drives the bus harder; to change the level, use the bus return fader.
-- A soloed bus keeps its inputs audible and its output running. If a track goes
-  silent under a solo, it has no route into the part of the routing graph that
-  the solo keeps. That is how solo works.
+- Soloing a bus keeps its upstream inputs and route to master audible while
+  muting tracks that do not route into that bus. If an expected track goes
+  silent under a solo, check its output and send routes.
 
 ## Plugin format quirks
 
-AU plugins render in process on macOS. OpenCompose hosts instruments (`aumu`),
-effects (`aufx`) and music effects (`aumf`). A project names an AU by display
-name (`Apple: DLSMusicDevice`), by four-character codes (`aumu:dls:appl`) or by
-`.component` path. See [AudioUnit hosting](../au-hosting.md). Generator,
-mixer, panner, output and format-converter units are not hosted: a track that
-names one renders silent, and `ocp render` prints why. An AU has one stereo
-output, so a send that asks for an auxiliary pair is an error. Host tempo and
-meter reach a unit through `HostCallbacks`. A unit that rejects the property
-keeps a constant context and logs one warning. AUv2 has no per-note expression
-entry point, so MPE expression is dropped; per-channel pitch bend and pressure
-still work. The live render thread builds an AU through the same instance as
-the offline renderer. AU preset audition is not part of the verified surface.
+- **AudioUnit (macOS):** OpenCompose hosts instruments (`aumu`), effects
+  (`aufx`), and music effects (`aumf`) with one stereo output; generator,
+  mixer, panner, output, and format-converter units are not hosted. AUv2 does
+  not support per-note MPE expression (channel pitch bend and pressure still
+  work). See [AudioUnit hosting](../au-hosting.md).
+- **VST3:** Some VST3 plugins do not consume raw MIDI CC directly; automate
+  the plugin's exposed parameters instead. MIDI 2.0 is not passed through, and
+  tempo/meter changes arrive at block boundaries. Plugins that store extra
+  non-standard state streams may not round-trip every setting.
+- **Multi-output instruments:** Both offline rendering and streaming capture
+  auxiliary outputs; if a loaded instrument cannot provide a requested output
+  pair, only the main pair plays with a warning.
+- **Native plugin editors:** Qualified on macOS; automation updates plugin
+  parameters once per audio block during playback.
 
-VST3 plugins do not receive raw MIDI CC in every case; use the plugin's own
-parameters. MIDI 2.0 is not passed through. Tempo and meter map points are
-delivered at block starts, so a VST3 plugin sees the tempo change in steps.
+## The window is blank (source builds)
 
-Multi-output instruments and full state and preset round-trips are partly
-implemented. The offline renderer and live streaming both capture auxiliary
-outputs. When the loaded source cannot serve a requested pair, only the main
-pair plays and one warning is printed.
-
-Native plugin editors are qualified on macOS only.
-
-VST3 state is written to both the processor and the controller, so the editor
-shows the loaded preset and not the init patch. A plugin with additional state
-streams may still not round-trip completely.
-
-Plugin effect parameters are applied when the effect chain is built. During
-playback, automation lanes move them once per block.
+A development build loads its UI from Vite. Start the app with
+`npm run tauri dev` from `crates/oc-gui/frontend` so Tauri starts Vite and
+prints startup errors in the terminal. Before a standalone Cargo release build,
+run `npm run build` in the same directory so the frontend assets are embedded.
 
 ## The VS Code extension cannot find the language server
 

@@ -238,7 +238,7 @@ describe("opening a paged conversation", () => {
     fireEvent.contextMenu(row);
     const recall = screen
       .getAllByRole("menuitem")
-      .find((item) => item.querySelector(".context-menu-label")?.textContent === "Recall message")!;
+      .find((item) => item.querySelector(".context-menu-label")?.textContent === "Keep project edits")!;
     fireEvent.click(recall);
     await waitFor(() =>
       expect(backend.recalls).toEqual([

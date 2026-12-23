@@ -478,8 +478,8 @@ again needs no network, and **Add** reuses the file when the
 download URL is the one previewed. The add still resolves the item and checks
 the declared size and checksum.
 
-**Add** places a sample clip at the captured playhead on the selected track
-in a clip or score project. With no track selected, it adds a row named
+**Add** places a sample clip at the captured playhead on the selected track.
+With no track selected, it adds a row named
 `Samples` (`Samples 2` and so on if that name is taken). The clip starts at
 or before the playhead on the notated grid and covers the sample's duration.
 A successful Add makes one undo entry and keeps the audio and its

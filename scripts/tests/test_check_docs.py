@@ -59,6 +59,35 @@ class BookToolGateTests(unittest.TestCase):
         result = self.check_book()
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_only_the_localization_chapter_can_quote_translations(self):
+        docs = self.root / "docs"
+        with (docs / "SUMMARY.md").open("a") as summary:
+            summary.write("- [Localization](localization.md)\n- [Nested](nested/localization.md)\n")
+        example = "# Localization\n\nClip means 乐段.\n"
+        (docs / "localization.md").write_text(example)
+        nested = docs / "nested/localization.md"
+        nested.write_text("# Nested\n")
+        result = self.check_book()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        nested.write_text(example)
+        result = self.check_book()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("docs/nested/localization.md:3: non-English text", result.stderr)
+
+    def test_localization_chapter_still_checks_links_and_tools(self):
+        docs = self.root / "docs"
+        with (docs / "SUMMARY.md").open("a") as summary:
+            summary.write("- [Localization](localization.md)\n")
+        (docs / "localization.md").write_text(
+            "# Localization\n[乐段](missing.md) and `tracks_nonexistent_operation`.\n"
+        )
+        result = self.check_book()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("docs/localization.md: link target 'missing.md'", result.stderr)
+        self.assertIn("tracks_nonexistent_operation", result.stderr)
+        self.assertNotIn("non-English text", result.stderr)
+
     def test_unknown_tool_in_any_book_chapter_is_refused(self):
         self.guide.write_text("# Guide\nUse `tracks_nonexistent_operation`.\n")
         result = self.check_book()

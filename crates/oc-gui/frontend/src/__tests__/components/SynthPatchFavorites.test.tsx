@@ -135,7 +135,7 @@ describe("preset favourites and recent order", () => {
 
     const sections = [...document.querySelectorAll(".factory-patch-group-section")]
       .map((node) => node.textContent);
-    expect(sections[0]).toBe("Favourites");
+    expect(sections[0]).toBe("Favorites");
 
     const names = rowNames();
     // Favourites by name, then the rest by last-used; unused rows keep bank order.

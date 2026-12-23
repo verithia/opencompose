@@ -1245,7 +1245,7 @@ describe("conversation switcher", () => {
 
   it.each([
     ["transport", "Pause playback or finish recording to listen here."],
-    ["monitoring", "Turn off input or MIDI monitoring, or close the plug-in editor, to listen here."],
+    ["monitoring", "Turn off input or MIDI monitoring, or close the plugin editor, to listen here."],
     ["synth", "Release the synth notes and let their sound finish to listen here."],
   ])("keeps an inline audition silent while %s owns playback", async (owner, notice) => {
     const path = `/archive/audition-renders/${"a".repeat(64)}.wav`;
@@ -2126,8 +2126,8 @@ describe("recalling a message", () => {
   const labeledItem = (label: string) => screen
     .getAllByRole("menuitem")
     .find((item) => item.querySelector(".context-menu-label")?.textContent === label)!;
-  const plainItem = () => labeledItem("Recall message");
-  const undoItem = () => labeledItem("Recall message and undo edits");
+  const plainItem = () => labeledItem(i18n.t("ai.recall.message"));
+  const undoItem = () => labeledItem(i18n.t("ai.recall.andUndoEdits"));
   const sparseRecall = (source: string, prefix = 0): PlainEditReply => {
     const before = makeSnapshot();
     const empty = { length: 0, changed: [] };
@@ -2357,8 +2357,10 @@ describe("recalling a message", () => {
     const before = store.dslSource();
 
     fireEvent.contextMenu(messageRows()[2]);
+    expect(document.querySelector(".context-menu-heading")?.textContent).toBe(i18n.t("ai.recall.heading"));
     fireEvent.click(undoItem());
     await waitFor(() => expect(askDialogMock).toHaveBeenCalledTimes(1));
+    expect(askDialogMock.mock.calls[0][1]).toMatchObject({ title: i18n.t("ai.recall.confirmTitle") });
     expect(askDialogMock.mock.calls[0][0]).toBe(
       i18n.t("ai.recall.confirm", {
         edits: [
@@ -2389,8 +2391,10 @@ describe("recalling a message", () => {
     await waitFor(() => expect(messageRows()).toHaveLength(4));
 
     fireEvent.contextMenu(messageRows()[2]);
+    expect(document.querySelector(".context-menu-heading")?.textContent).toBe(i18n.t("ai.recall.heading"));
     fireEvent.click(undoItem());
     await waitFor(() => expect(askDialogMock).toHaveBeenCalledTimes(1));
+    expect(askDialogMock.mock.calls[0][1]).toMatchObject({ title: i18n.t("ai.recall.confirmTitle") });
     await waitFor(() => expect(backend.recalls).toHaveLength(2));
     expect(backend.recalls[1]).toEqual({
       sessionId: "s1",
@@ -2626,7 +2630,7 @@ describe("recalling a message", () => {
     fireEvent.contextMenu(messageRows()[2]);
     const item = plainItem();
     expect(item.getAttribute("aria-disabled")).toBe("true");
-    expect(item.querySelector(".context-menu-hint")?.textContent).toBe(i18n.t("ai.revert.turnRunning"));
+    expect(item.querySelector(".context-menu-hint")?.textContent).toBe(i18n.t("ai.recall.turnRunning"));
     fireEvent.click(item);
     expect(backend.recalls).toHaveLength(0);
   });
@@ -2647,7 +2651,7 @@ describe("recalling a message", () => {
     fireEvent.contextMenu(messageRows()[2]);
     const item = plainItem();
     expect(item.getAttribute("aria-disabled")).toBe("true");
-    expect(item.querySelector(".context-menu-hint")?.textContent).toBe(i18n.t("ai.revert.turnRunning"));
+    expect(item.querySelector(".context-menu-hint")?.textContent).toBe(i18n.t("ai.recall.turnRunning"));
     pending.resolve({ role: "assistant", content: "Done." });
     await waitFor(() => expect(document.querySelector(".ai-send-btn.cancel")).toBeNull());
   });

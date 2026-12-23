@@ -8,11 +8,12 @@ panel additionally applies its exclusion policy; the range render, audition,
 analysis, compare, transaction and plugin program/state tools are enabled in
 the panel.
 
-The registry defines 129 MCP tools. The panel enables 101 of them and adds its
+The registry defines 131 MCP tools. The panel enables 103 of them and adds its
 local `edit_subtree`, `plan_update` and `ask_user` tools. Tool sets and the
-active workspace narrow that maximum of 104. See the [clip workflow](agent-surface.md#clip-projects)
-for the clip editor's available operations. The score examples below use the
-ordinary score workspace.
+active workspace narrow that maximum of 106. See the [clip workflow](agent-surface.md#clip-projects)
+and [terminal sessions](terminal-sessions.md#clip-mode-session-tools) for the
+authored clip operations (`project_insert`, `clip_operation`, `audio_reference_attach`,
+and scoped `project_edit`).
 
 Use `effects_set_bypass` for a reversible comparison of an existing insert.
 Read its original bypass state and chain index with `project_extract`. Pass
@@ -255,12 +256,14 @@ project. An applied edit moves the document the turn is checked against, so a
 second replacement in the same turn is validated against what the first one
 wrote.
 
-Replaceable paths: `project` (a whole document), `project.properties` or
-`properties`, `track:<ref>`, `track:<ref>.phrase:<ref>`, `track:<ref>.mix`,
-`track:<ref>.effects`, `track:<ref>.automation`, `preset:<name>`,
-`pattern:<name>` (created when absent), `bus:<name>`, `master`, and `sections`
-(every `@section` at once). Extract and replace take the same path language, so
-`project_extract("pattern:groove")` reads exactly what `edit_subtree` replaces.
+In authored clip documents, replaceable paths use target IDs from
+`project_get`: `project`, `clip:<id>`, `placement:<id>`, `instrument:<id>`,
+`preset:<id>`, `effect:<id>`, `track:<id>`, `bus:<id>`, `master`, and
+`sections`. Use `project_insert` to add new top-level definitions without
+rewriting `project`, and `clip_operation` for single-placement `move`,
+`make_unique`, `mute`, `unmute`, `trim`, `split`, or `duplicate`. Extract and
+replace take the same path language, so `project_extract` reads exactly what
+`edit_subtree` or `project_edit` replaces.
 
 Every replacement is validated before anything is written: it must parse into
 the addressed subtree, the media it declares must exist under the project
@@ -280,6 +283,10 @@ measure it, compare two mixes, edit atomically, and export a full song.
 | `start` / `end` | number | Window in seconds, `[start, end)` |
 | `start_bar` / `end_bar` | integer | Window in notated bars, `[start_bar, end_bar)` |
 | `tracks` | integer[] | Zero-based track positions in project order. Omit for the full mix |
+| `exclude_tracks` | integer[] | Zero-based track positions to exclude from the mix |
+| `clip_id` / `placement_id` | integer | Isolate one clip or placement (omitting `start`/`end` auto-windows to the target) |
+| `instrument_id` / `output_id` | integer | Narrow rendering to one instrument or output port |
+| `dry` | boolean | Bypass track/bus/master inserts while preserving sidechain detectors |
 | `stems` | boolean | Write each visible track’s combined source taps as one WAV |
 | `bus` | string | Write one bus's processed return instead of the master mix |
 | `float_wav` | boolean | Write 32-bit float WAV to a `.wav` path |
@@ -856,8 +863,11 @@ wait ran out), `preview` (an autoreview replacement about to apply),
 the numbers before and after, which the view words) and `media`.
 
 The attended panel receives provisional and committed document changes through
-`ai_turn_project`. Desktop-attached terminal and headless changes use
-`agent_project_changed` after the transaction closes. Both events use the
+`ai_turn_project`. Desktop-attached terminal and headless changes publish
+through `agent_project_changed` after the transaction closes, releasing the
+interactive editor hold immediately after the committed document publishes and
+streaming external tool calls live into the open AI panel as individual
+unfolded entries. Both events use the
 [desktop edit publication](components/oc-gui.md#desktop-edit-publications)
 contract. A batch that restores the same source can still advance the content
 epoch, so the desktop takes the new base for its next edit. The tool result

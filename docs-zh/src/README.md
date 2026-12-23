@@ -1,121 +1,120 @@
 # OpenCompose 文档
 
-OpenCompose 是一款以文本文件保存歌曲的数字音频工作站。一个 `.ocp` 文档用可读的文本行写下轨道、片段、音符、混音器设置和效果器。在桌面应用中，选择**打开工程文件**来打开仓库中的片段示例，或选择**新建工程**来创建空白片段工程。使用乐谱时，选择**创建入门示例（乐谱）**或**打开乐谱工程**。你也可以使用[命令行](manual/cli.md)检查和渲染片段示例。
+OpenCompose 是一款以可读文本保存音乐工程的数字音频工作站。每个 `.ocp` 文档都用清晰易读的文本行记录轨道、乐段、音符、混音器设置和效果器。在桌面应用中，你可以选择**打开工程文件…**来打开仓库中的示例，选择**新建工程**创建空白工程，或选择**创建入门示例**生成一份可直接播放的内置合成器工程；也可以使用[命令行](manual/cli.md)检查和渲染 `.ocp` 工程。
 
 ## 你会用到的部分
 
-`.ocp` 语言是工程格式。它可以直接阅读，能在版本控制里比较差异，也不依赖某一个引擎。详见 [.ocp 文件](manual/dsl.md)。
+`.ocp` 语言是工程格式，便于直接阅读和在版本控制中查看差异，不依赖特定引擎。详见 [.ocp 文件](manual/dsl.md)。
 
-`ocp` 命令行用来解析、校验、格式化、导出和渲染工程，还能分析音频、转换 MIDI。详见 [命令行](manual/cli.md)。
+`ocp` 命令行用于解析、校验、格式化、导出和渲染工程，也支持音频分析与 MIDI 转换。详见[命令行](manual/cli.md)。
 
-桌面应用是基于同一引擎的 Tauri 2 窗口，包含时间线、钢琴卷帘、混音器、设备架、音色补丁编辑器、插件浏览器、DSL 编辑器和 AI 助手。详见 [主窗口](manual/gui.md)。
-
-Rust 工作区中的二十个 crate 实现了语言、命令行和应用。详见 [Component reference](../components/index.html)（英文）。
+桌面应用与命令行共用同一音频引擎，提供时间线、钢琴卷帘、混音器、设备架、OpenSynth 音色编辑器、插件浏览器、DSL 编辑器和 AI 助手。详见[主窗口](manual/gui.md)。
 
 ## 本站的组织方式
 
-侧边栏按 [Diátaxis](https://diataxis.fr) 的四类文档分组，打开页面之前就能知道它的用途。教程带你从刚检出的代码走到第一次成功渲染。操作指南解决一个具体问题，例如窗口空白、渲染失败或检查不通过。参考页面给出准确的语法、控件名称、子命令、类型或工具。功能说明解释引擎为什么这样设计。
+侧边栏按用途将文档分为四类：
 
-API 参考由 `cargo doc` 从源码生成，发布在 [`api/`](../api/index.html)（英文）。每个公开类型和函数都以它为准。文字页面描述行为，并链接到 API 参考。
+- **教程**：带你从零开始运行应用并完成首次渲染。
+- **操作指南**：解决常见问题与故障排查。
+- **参考**：列出准确的 `.ocp` 语法、界面操作、命令行子命令、内置设备、插件与智能体接口。
+- **功能说明**：深入介绍音频引擎、合成器、效果器与路由的设计原理。
+
+如需了解源码架构或 Rust API，请查阅[组件参考（英文）](../components/index.html)与 [API 参考（英文）](../api/index.html)。
 
 ## 接下来读什么
 
-- 想构建命令行并渲染一个示例工程，请读 [快速上手](manual/getting-started.md)。
-- 想手工编写或阅读工程，请读 [.ocp 文件](manual/dsl.md)。
-- 修改某个 crate 之前，请先读 [Component reference](../components/index.html)（英文）中的对应条目。
-- 想了解工程如何变成 WAV 文件，请读 [The engine pipeline](../architecture.html)（英文）。
-- 想用脚本或模型驱动正在运行的应用，请读 [智能体接口](agent-surface.md)。
-- 想参与仓库本身的开发，请读 [Contributing](../contributing.html)（英文）和 [Testing and verification](../testing.html)（英文）。
-- 本站遵循的写作规则见 [Documentation style](../style.html)（英文）。
+- 构建命令行并渲染示例工程：[快速上手](manual/getting-started.md)。
+- 手工编写或阅读 `.ocp` 文件：[.ocp 文件](manual/dsl.md)。
+- 了解工程如何渲染为 WAV 音频：[音频引擎管线（英文）](../architecture.html)。
+- 用脚本或模型驱动正在运行的应用：[智能体接口](agent-surface.md)。
+- 参与代码或文档贡献：[组件参考（英文）](../components/index.html)、[贡献指南（英文）](../contributing.html)、[测试与验证（英文）](../testing.html)和[文档写作规范（英文）](../style.html)。
 
 ## 完整目录
 
-下表列出 `docs/` 中的产品与设计文档，每一篇也都是本站的一章。设计文档说明功能如何工作、为什么这样做，适合对照代码阅读。测量日志和设计来源记录不放在仓库里。
-
-请先读 [Compatibility and originality](../compatibility.html)（英文）。它规定了哪些内容可以写在哪里，所有合成与设备文档都以它为前提。
+下表列出文档站点的全部功能与设计说明。关于兼容性范围与原创性规范，请参阅[兼容性与原创性（英文）](../compatibility.html)。
 
 ### 声音与乐器
 
 | 文档 | 内容 |
 |---|---|
-| [`patch-system.md`](../patch-system.html)（英文） | 什么是音色补丁，DSL、合成器和图形界面如何共用它。 |
-| [`modulation.md`](../modulation.html)（英文） | 包络、曲线 LFO（480 点波形、生成器、同步档位）和调制矩阵。 |
-| [`filter-character.md`](../filter-character.html)（英文） | 滤波器类型、阻尼与驱动规律、共振上限。 |
-| [`osc-granular-spectral.md`](../osc-granular-spectral.html)（英文） | 颗粒与频谱声源振荡器。 |
-| [`synth-character.md`](../synth-character.html)（英文） | 振荡器读取、齐奏、滤波器、调制和采样层。 |
-| [`fx-laws.md`](../fx-laws.html)（英文） | 合成器效果架中的信号流和效果器顺序。 |
-| [`fx-delay-distortion.md`](../fx-delay-distortion.html)（英文） | 延迟线、它的时间映射和上报的延迟；多级波形整形器。 |
-| [`fx-hyperd-conv.md`](../fx-hyperd-conv.html)（英文） | 声场扩展器和卷积插入效果。 |
-| [`fx-utils-split-bode.md`](../fx-utils-split-bode.html)（英文） | 实用处理、信号分离和移频。 |
-| [`drum-kit.md`](drum-kit.md) | 打击垫网格乐器：层、互斥组、轮询。 |
-| [`drum-synthesis.md`](../drum-synthesis.html)（英文） | 合成鼓音色：没有采样层的打击垫目前如何发声，以及将取代它的音色设计。 |
-| [`sampler.md`](sampler.md) | 采样器和多采样引擎。 |
-| [`sf2-player.md`](../sf2-player.html)（英文） | SoundFont 2 读取器和播放器：数据块、支持的生成器子集、电平规律，以及它不做的事。 |
-| [`factory-presets.md`](factory-presets.md) | 66 个 OpenSynth 出厂音色补丁，以及每个的构成。 |
+| [音色系统（英文）](../patch-system.html) | 音色文档的结构，以及 DSL、合成器与桌面应用如何共用它。 |
+| [调制系统（英文）](../modulation.html) | 包络、曲线 LFO（480 点波形、生成器、同步档位）和调制矩阵。 |
+| [滤波器特性（英文）](../filter-character.html) | 滤波器类型、阻尼与驱动特性，以及共振上限。 |
+| [颗粒与频谱振荡器（英文）](../osc-granular-spectral.html) | 颗粒与频谱声源振荡器。 |
+| [合成器特性（英文）](../synth-character.html) | 振荡器读取、齐奏、滤波器、调制和采样层。 |
+| [合成器效果架原理（英文）](../fx-laws.html) | 合成器效果架中的信号流与效果器顺序。 |
+| [延迟与失真（英文）](../fx-delay-distortion.html) | 延迟线、时间映射、上报延迟以及多级波形整形器。 |
+| [声场扩展与卷积（英文）](../fx-hyperd-conv.html) | 声场扩展器与卷积效果器。 |
+| [工具、分频与移频（英文）](../fx-utils-split-bode.html) | 实用处理、信号分离与移频器。 |
+| [鼓组](drum-kit.md) | 打击垫网格乐器：分层、互斥组与轮询。 |
+| [合成鼓音色（英文）](../drum-synthesis.html) | 无采样层的打击垫所使用的内置合成鼓音色。 |
+| [采样器](sampler.md) | 采样器与多采样引擎。 |
+| [SoundFont 2 播放器（英文）](../sf2-player.html) | SoundFont 2 读取与播放：数据块、支持的生成器子集、电平规则及限制。 |
+| [OpenSynth 出厂预设](factory-presets.md) | 66 个 OpenSynth 出厂预设及其音色构成。 |
 
 ### 设备
 
 | 文档 | 内容 |
 |---|---|
-| [`vocal-chain.md`](../vocal-chain.html)（英文） | 人声链的顺序和理由；延迟账目。从这里开始。 |
-| [`vocal-analysis.md`](../vocal-analysis.html)（英文） | 离线单音音高分析器：帧与音符约定、缓存键、实测精度和 CPU 占用。 |
-| [`vocal-tune.md`](vocal-tune.md) | 采样修音目标、时间调整和和声声部。 |
-| [`vocal-comp.md`](../vocal-comp.html)（英文） | 电平调节器（包括 `ocp level`）和光电压缩器。 |
-| [`vocal-tone.md`](../vocal-tone.html)（英文） | 变压器级和无源 EQ。 |
-| [`vocal-fx.md`](../vocal-fx.html)（英文） | 加倍器、空气感激励器和闪避发送。 |
-| [`vocal-fet.md`](../vocal-fet.html)（英文） | FET 压缩器：决定压缩比、拐点和失真的沟道电导规律。 |
-| [`deesser-modes.md`](../deesser-modes.html)（英文） | 齿音消除器的相对阈值、全频段、检测器位置、可选频段、自动频段和分段门模式，以及逐位一致性与延迟的证明。 |
-| [`plosive.md`](../plosive.html)（英文） | 爆破音检测器和动态低架：阈值、频段形状、实测验收、零延迟。 |
-| [`resonance.md`](../resonance.html)（英文） | 频谱共振抑制器：STFT、突出度检测器、倒谱最小相位 FIR、实测深度和开销。 |
-| [`multiband.md`](../multiband.html)（英文） | 多段压扩器及其分频器。 |
-| [`limiter.md`](../limiter.html)（英文） | 真峰值母带限制器：上限、前视、释放和实测增益衰减。 |
-| [`eq-editor.md`](../eq-editor.html)（英文） | 参数 EQ 和曲线编辑器，包括动态频段。 |
-| [`fx-compressor.md`](../fx-compressor.html)（英文） | 合成器效果架的三段 RMS 压扩器、其输出端的前视限制器，以及混音器压缩器的检测侧链 EQ。 |
-| [`fx-reverb-fdn.md`](../fx-reverb-fdn.html)（英文） | 合成器效果架的 FDN 混响：拓扑、两个频段衰减微调和记录在案的失效模式。 |
-| [`breath-split.md`](../breath-split.html)（英文） | 呼吸声分离器：互补的线性相位分离，以及决定哪条路径占主导的检测器。 |
-| [`tuner.md`](../tuner.html)（英文） | 吸附到音阶的音高校正器：YIN 检测、音符跟踪和重合成。 |
-| [`reverb-fdn.md`](../reverb-fdn.html)（英文） | 长篇幅说明的 FDN 混响：两个网络、分频段衰减和早期反射表。 |
-| [`plugin-support.md`](../plugin-support.html)（英文） | 托管插件：参数如何发现和建模，“已验证”的含义，以及已验证列表。 |
-| [`devices/params/compression.md`](../devices/params/compression.html)（英文） | 七个长篇幅说明的信号设备的参数表：名称、单位、范围、默认值和刻度。 |
+| [人声处理链（英文）](../vocal-chain.html) | 人声处理链顺序、设计原理以及延迟预算与补偿（建议先读）。 |
+| [人声音高分析（英文）](../vocal-analysis.html) | 离线单音音高分析器：帧与音符约定、缓存键、实测精度与 CPU 占用。 |
+| [人声修音](vocal-tune.md) | 采样修音目标、时间调整与和声声部。 |
+| [电平调节与光电压缩（英文）](../vocal-comp.html) | 电平调节器（含 `ocp level`）与光电压缩器。 |
+| [变压器级与无源 EQ（英文）](../vocal-tone.html) | 变压器染色级与无源均衡器。 |
+| [加倍器、激励器与闪避发送（英文）](../vocal-fx.html) | 加倍器、空气感激励器与闪避发送。 |
+| [FET 压缩器（英文）](../vocal-fet.html) | FET 压缩器：决定压缩比、拐点与失真的沟道电导模型。 |
+| [齿音消除模式（英文）](../deesser-modes.html) | 齿音消除器的相对阈值、全频段、检测器位置、可选频段、自动频段与分段门模式。 |
+| [爆破音控制（英文）](../plosive.html) | 爆破音检测器与动态低架：阈值、频段形状、实测结果与零延迟特性。 |
+| [共振抑制器（英文）](../resonance.html) | 频谱共振抑制器：STFT、突出度检测、最小相位 FIR 与性能开销。 |
+| [多段压扩器（英文）](../multiband.html) | 多段压扩器及其分频设计。 |
+| [母带限制器（英文）](../limiter.html) | 真峰值母带限制器：上限、前视、释放与增益衰减表现。 |
+| [参数 EQ 与曲线编辑器（英文）](../eq-editor.html) | 参数 EQ、曲线编辑器与动态频段。 |
+| [合成器与混音压缩器（英文）](../fx-compressor.html) | 合成器效果架的三段 RMS 压扩器、输出前视限制器，以及混音器压缩器的侧链 EQ。 |
+| [合成器 FDN 混响（英文）](../fx-reverb-fdn.html) | 合成器效果架的 FDN 混响拓扑与分频段衰减微调。 |
+| [呼吸声分离器（英文）](../breath-split.html) | 互补线性相位分频与呼吸/人声主导检测器。 |
+| [音高校正器（英文）](../tuner.html) | 吸附到音阶的音高校正器：YIN 检测、音符跟踪与重合成。 |
+| [FDN 混响（英文）](../reverb-fdn.html) | 详细说明的 FDN 混响：双网络结构、分频段衰减与早期反射表。 |
+| [第三方插件支持（英文）](../plugin-support.html) | 托管插件：参数发现与建模、“已验证”的含义及已验证列表。 |
+| [核心设备参数表（英文）](../devices/params/compression.html) | 七款核心信号处理设备的参数表：名称、单位、范围、默认值与刻度。 |
 
 ### 工程、编排与编辑
 
 | 文档 | 内容 |
 |---|---|
-| [`arrangement.md`](arrangement.md) | 放置范围、循环总时长和联动编辑。 |
-| [`autosave.md`](autosave.md) | 恢复副本：存放位置、写入时机、保留数量、恢复和丢弃。 |
-| [`export-format.md`](export-format.md) | 采样格式（`i16`/`i24`/`f32`）、抖动、确定性，以及哪个设置优先。 |
-| [`audio-clip.md`](audio-clip.md) | 音频片段：导入、峰值、裁剪、分割、流式播放。 |
-| [`audio-clip-stretch.md`](../audio-clip-stretch.html)（英文） | 时间伸缩：派生媒体缓存、WSOLA、相位声码器。 |
-| [`mixer-routing.md`](mixer-routing.md) | 轨道、总线与主输出的路由，发送，以及声像与平衡规律。 |
-| [`multi-output-routing.md`](multi-output-routing.md) | 多输出乐器和辅助返回轨道。 |
-| [`midi-import-export.md`](midi-import-export.md) | MIDI 导入与导出，包括可取消的导入。 |
-| [`midi-live.md`](midi-live.md) | 实时 MIDI 设备与路由。 |
-| [`mpe.md`](../mpe.html)（英文） | 逐音符表情。 |
-| [`automation.md`](automation.md) | 自动化片段、目标、曲线、低频振荡器和控制链接。 |
-| [`comping.md`](../comping.html)（英文） | 离线录音对齐和 `ocp clip align`：起音点、偏移、伸缩、极性和拼接交叉淡化。 |
-| [`dsl-compat.md`](../dsl-compat.html)（英文） | 解析器仍然接受的旧效果器简写，以及它打印的警告。 |
-| [`playback-latency.md`](../playback-latency.html)（英文） | 按下空格、跳转或试听如何到达第一个音频块，以及每种启动路径的开销。 |
+| [编排](arrangement.md) | 乐段放置范围、循环总时长与联动编辑。 |
+| [自动保存与恢复](autosave.md) | 恢复副本的存放位置、写入时机、保留策略、恢复与丢弃。 |
+| [导出格式](export-format.md) | 采样格式（`i16`/`i24`/`f32`）、抖动、确定性与优先级规则。 |
+| [音频乐段](audio-clip.md) | 音频乐段：导入、波形峰值、裁剪、拆分与流式播放。 |
+| [时间伸缩（英文）](../audio-clip-stretch.html) | 时间伸缩：派生媒体缓存、WSOLA 与相位声码器。 |
+| [混音器路由](mixer-routing.md) | 轨道、总线与主输出的路由、发送以及声像与平衡规则。 |
+| [多输出路由](multi-output-routing.md) | 多输出乐器与辅助返回轨道。 |
+| [MIDI 导入与导出](midi-import-export.md) | MIDI 导入与导出（支持中途取消）。 |
+| [实时 MIDI](midi-live.md) | 实时 MIDI 设备与路由。 |
+| [MPE 逐音符表情（英文）](../mpe.html) | 逐音符表情控制。 |
+| [自动化](automation.md) | 自动化乐段、目标参数、曲线、LFO 与控制链接。 |
+| [录音对齐与拼接（英文）](../comping.html) | 离线录音对齐与 `ocp clip align`：起音点、偏移、伸缩、极性与交叉淡化。 |
+| [DSL 兼容说明（英文）](../dsl-compat.html) | 解析器仍兼容的旧版效果器简写及其警告信息。 |
+| [播放延迟（英文）](../playback-latency.html) | 按下空格键、跳转或试听如何到达首个音频块及各路径开销。 |
 
 ### 平台与产品
 
 | 文档 | 内容 |
 |---|---|
-| [`branding.md`](../branding.html)（英文） | 标志、窗口外框和文字标识。 |
-| [`plugin-index.md`](../plugin-index.html)（英文） | 远程插件目录：格式、签名、发布。 |
-| [`security.md`](../security.html)（英文） | 凭据存储和智能体的权限模型。 |
-| [`release.md`](../release.html)（英文） | 如何构建安装包、冒烟测试、签名与公证，以及发布更新。 |
-| [`agent-loop.md`](../agent-loop.html)（英文） | 智能体的分析、区间渲染和事务工具。 |
-| [`content-and-programs.md`](../content-and-programs.html)（英文） | 内容库注册和插件音色程序选择，附各格式能力表和已知限制。 |
-| [`au-hosting.md`](../au-hosting.html)（英文） | 进程内的 AudioUnit（AUv2）托管：哪些组件可以离线渲染，哪些只能扫描。 |
-| [`vst2.md`](../vst2.html)（英文） | VST 2.4 宿主：发现、参数、预设和已知限制。 |
-| [`vst3-editor.md`](../vst3-editor.html)（英文） | VST 3 编辑器：它需要的宿主约定，以及传送其音频的无锁监听。 |
-| [`vst3-conformance.md`](../vst3-conformance.html)（英文） | 逐个插件包的一致性矩阵：测试组、子进程、JSON 结构和约定上的决定。 |
-| [`diagnostics.md`](../diagnostics.html)（英文） | 诊断开关：哪种构建能报告什么，由哪个标志开启。 |
-| [`compatibility.md`](../compatibility.html)（英文） | 兼容范围，以及代码和文档的原创性规则。 |
+| [品牌与界面规范（英文）](../branding.html) | 标志、窗口外观与文字标识。 |
+| [远程插件目录（英文）](../plugin-index.html) | 远程插件目录：格式、签名与发布流程。 |
+| [安全与权限（英文）](../security.html) | 凭据存储与智能体权限模型。 |
+| [发行与打包（英文）](../release.html) | 构建安装包、冒烟测试、签名与公证，以及发布更新。 |
+| [智能体反馈循环（英文）](../agent-loop.html) | 智能体的音频分析、区间渲染与事务工具。 |
+| [内容库与音色程序（英文）](../content-and-programs.html) | 内容库注册与插件音色程序选择，附各格式能力表与已知限制。 |
+| [AudioUnit 托管（英文）](../au-hosting.html) | 进程内 AudioUnit（AUv2）托管：哪些组件支持离线渲染，哪些仅支持扫描。 |
+| [VST2 托管（英文）](../vst2.html) | VST 2.4 宿主：扫描发现、参数、预设与已知限制。 |
+| [VST3 编辑器（英文）](../vst3-editor.html) | VST3 插件界面所需的宿主约定与无锁音频监听。 |
+| [VST3 一致性测试（英文）](../vst3-conformance.html) | 逐个插件包的一致性测试矩阵、子进程隔离与 JSON 格式。 |
+| [诊断开关（英文）](../diagnostics.html) | 诊断选项：各构建版本可上报的内容及开启方式。 |
+| [兼容性与原创性（英文）](../compatibility.html) | 兼容范围，以及代码与文档的原创性规则。 |
 
-### 测量
+### 性能目标
 
 | 文档 | 内容 |
 |---|---|
-| [`performance-targets.md`](../performance-targets.html)（英文） | 吞吐量和延迟目标、参考工程和测量方法。 |
+| [性能目标（英文）](../performance-targets.html) | 吞吐量与延迟目标、参考工程及测量方法。 |

@@ -60,9 +60,11 @@ Checklist:
       named by `CFBundleExecutable`. On a failed launch it prints diagnostics
       and removes its temporary log and crash marker.
 
-Recorded: the gate reports 24 manifests at `0.1.0` without a bundle, 26 with
-the built bundle. Temporarily setting only `package.json` to `0.1.1` made it
-exit 1 and name all 24 stale files, so drift cannot slip through.
+Recorded: the gate reports 50 manifests at `0.1.0` without a bundle (52 with
+the built macOS bundle), covering the frontend, Tauri config, every workspace
+crate and `Cargo.lock` entry, the permissive crate path-dependency versions,
+`oc-dsl`'s `DSL_VERSION`, and `editors/vscode-ocp/package*.json`, so version
+drift cannot slip through.
 
 ## 2. Unsigned bundle (repeatable, offline)
 

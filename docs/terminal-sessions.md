@@ -390,8 +390,10 @@ workspace-contained audio tools:
 - **Scoped authoring:** `project_insert` appends or inserts new top-level
   `@preset`, `@clip`, `@track`, `@bus`, `@section`, `@group`, or `@master`
   blocks without rewriting `project` and returns the created target IDs.
-  Multi-call `project_edit` / `project_insert` batches chain the staged `base`
-  automatically across steps.
+  `clip_operation` handles single-placement gestures (`move`, `make_unique`,
+  `mute`, `unmute`, `trim`, `split`, and `duplicate` with optional
+  `delta_quarters`). Multi-call `project_edit` / `project_insert` batches chain
+  the staged `base` automatically across steps.
 - **Range & overlap inspection:** `project_get` supports `view: "active_range"`
   and `view: "coincident_triggers"` with optional `start_bar` / `end_bar`
   bounds. `ocp check` and `project_validate` also emit non-blocking

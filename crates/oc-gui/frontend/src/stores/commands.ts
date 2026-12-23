@@ -25,6 +25,8 @@ import {
 } from "./fileDialogs";
 import { EXPORT_DIAGNOSTICS_EVENT, RENAME_SELECTION_EVENT } from "./appEvents";
 import { overlayStore } from "./overlays";
+import { dialogOpen } from "./dialog";
+import { openNewClip, resourcesBlocked } from "./clipResources";
 import { uniqueName } from "../utils/naming";
 
 // ── Binding descriptor ──────────────────────────────────────────────────────
@@ -190,6 +192,7 @@ export type KeyGuard = "none" | "input" | "editable";
 export interface Command {
   id: string;
   labelKey: I18nKey;
+  dynamicLabelKey?: () => I18nKey;
   category: CommandCategory;
   defaultBinding: Binding | null;
   /** Local handlers may return `false` to decline a press; module runs do not. */
@@ -913,9 +916,14 @@ export const COMMANDS: readonly Command[] = [
   {
     id: "pattern.add",
     labelKey: "command.pattern.add",
+    dynamicLabelKey: () => (store.authored() ? "resources.newClip" : "command.pattern.add"),
     category: "track",
     defaultBinding: null,
-    run: () => void store.addPattern(nextPatternName(), "piano", "piano"),
+    enabled: () => (store.authored() ? !resourcesBlocked() && !dialogOpen() : true),
+    run: () => {
+      if (store.authored()) openNewClip();
+      else void store.addPattern(nextPatternName(), "piano", "piano");
+    },
   },
   {
     id: "pattern.quantise",
@@ -1015,7 +1023,7 @@ export function commandById(id: string): Command | undefined {
 }
 
 export function commandLabel(command: Command): string {
-  return i18n.t(command.labelKey);
+  return i18n.t(command.dynamicLabelKey ? command.dynamicLabelKey() : command.labelKey);
 }
 
 export function categoryLabel(category: CommandCategory): string {

@@ -42,6 +42,14 @@ Streaming playback reports routing problems when it rebuilds its lanes.
 Those rules keep a load quiet while the mix is unchanged and keep `warn` for a
 signal that really disappears.
 
+## Delay-compensation diagnostics on lowered stage buses
+
+When an authored clip project lowers an instrument's serial insert chain onto
+an internal stage bus, the latency planner aligns the master output and
+suppresses latency warnings for those internal lowered stage buses. User
+`@bus` nodes with lookahead or plugin latency still emit latency-compensation
+warnings when parallel paths differ in delay.
+
 ## The interpreter event dump
 
 `OCP_TRACE_INTERPRET=1` prints the drum track's event count and the first 20

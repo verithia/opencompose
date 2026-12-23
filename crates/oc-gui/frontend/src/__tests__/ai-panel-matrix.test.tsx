@@ -878,7 +878,7 @@ describe("composer: the approval card for a destructive call", () => {
     expect(text).toContain("Approve a project change");
     expect(text).toContain("tracks_remove");
     expect(text).toContain("Target: Bass");
-    expect(text).toContain("Deletes the track, its clips, automation and devices.");
+    expect(text).toContain("Deletes the track and the placements, automation and devices on it. Shared definitions remain.");
     expect(approveButton()!.textContent).toBe("Approve");
     expect(rejectButton()!.textContent).toBe("Reject");
     // The composer waits with the turn.

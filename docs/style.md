@@ -51,7 +51,8 @@ not a preset.
 - No reference-product names except a foreign preset format or a tested host
   named for compatibility, and no reverse-engineering traces anywhere: no
   addresses, offsets, decompiled names or comparison harnesses.
-- No non-English prose or table cells anywhere in `docs/`.
+- Only the [localization guide](localization.md) may include translated
+  terms and examples in the English book.
 - No unlabelled machine-specific numbers. A timing table is an example: it
   names the machine, CPU tier and load that produced it, and says that the
   targets, not the example, are the contract.

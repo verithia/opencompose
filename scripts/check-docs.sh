@@ -10,8 +10,8 @@
 #      like tool names).
 #   5. Every ```ocp block parses, and so does every snippet in the product's
 #      dsl-examples.json (crates/oc-dsl/examples/check_doc_snippets.rs).
-#   6. No page contains non-English text, and links into api/ name a crate that
-#      `cargo doc` produces.
+#   6. Only docs/localization.md can quote translations in the English book.
+#      Links into api/ name a crate that `cargo doc` produces.
 #   7. The Simplified Chinese book in docs-zh/src/ translates existing pages:
 #      every page is a chapter of its SUMMARY.md and has an English source at
 #      the same path, a relative link resolves either inside the zh book or,
@@ -246,6 +246,8 @@ for page in tool_pages:
 
 cjk = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]")
 for path in markdown_files(docs):
+    if path == os.path.join(docs, "localization.md"):
+        continue
     for number, line in enumerate(open(path, encoding="utf-8"), 1):
         if cjk.search(line):
             problems.append(f"{rel(path)}:{number}: non-English text")

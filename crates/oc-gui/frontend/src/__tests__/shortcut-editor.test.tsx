@@ -133,7 +133,7 @@ describe("shortcut editor", () => {
   it("filters the table by label and category", async () => {
     await open();
     const search = document.querySelector(".shortcut-editor-search") as HTMLInputElement;
-    search.value = "quantise";
+    search.value = "quantize";
     fireEvent.input(search);
     await settle(1);
 

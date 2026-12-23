@@ -346,7 +346,7 @@ it("auditions stable authored placement and row IDs through the same paused hand
   };
   try {
     fireEvent.contextMenu(placement(6));
-    fireEvent.click(screen.getByText("Preview clip"));
+    fireEvent.click(screen.getByText("Preview this placement"));
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("preview_authored", {
       selection: { kind: "placement", id: 6 }, base, startPaused: true,
     }));

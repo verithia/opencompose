@@ -560,8 +560,8 @@ it("captures a fresh native touch on the exact authored receiver and closes its 
   });
   render(() => <ClipEditor />);
   fireEvent.click(button(/^Pick parameter$/));
-  fireEvent.click(await screen.findByRole("button", { name: "Open plug-in editor" }));
-  await screen.findByText("Touch a control in the plug-in window.");
+  fireEvent.click(await screen.findByRole("button", { name: "Open plugin editor" }));
+  await screen.findByText("Touch a control in the plugin window.");
   await waitFor(() => expect(invokeMock.mock.calls.filter(([command]) => command === "poll_plugin_host_events").length)
     .toBeGreaterThan(1));
   expect(button(/^Create automation clip$/)).toBeDisabled();
@@ -592,7 +592,7 @@ it.each(["Vst2", "Au", "Lv2"])("binds a listed %s instrument by name without an 
   render(() => <ClipEditor />);
   fireEvent.click(button(/^Pick parameter$/));
   expect(await screen.findByRole("option", { name: "Output Level · #0" })).toBeVisible();
-  expect(screen.queryByRole("button", { name: "Open plug-in editor" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Open plugin editor" })).toBeNull();
   fireEvent.change(screen.getByRole("combobox", { name: "Parameter" }), { target: { value: "0" } });
   fireEvent.click(button(/^Create automation clip$/));
   await waitFor(() => expect(store.documentRevision()).toBe(3));
@@ -616,7 +616,7 @@ it("lists an authored LV2 insert without offering a native editor", async () => 
   });
   render(() => <ClipEditor />);
   fireEvent.click(screen.getByText("Trim · 1"));
-  expect(screen.queryByRole("button", { name: "Open plug-in editor" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Open plugin editor" })).toBeNull();
   fireEvent.click(button(/^List automation parameters$/));
   await screen.findByRole("option", { name: "Gain" });
   expect(invokeMock.mock.calls.find(([command]) => command === "open_insert_automation_controls")?.[1])
@@ -631,7 +631,7 @@ it("explains why a captured placement is inactive after its hosted source change
   store.applyPreviewSnapshot(snap);
   store.setSelectedPlacementId(8);
   render(() => <ClipEditor />);
-  expect(screen.getByText("Automation is inactive because the plug-in changed.")).toBeVisible();
+  expect(screen.getByText("Automation is inactive because the plugin changed.")).toBeVisible();
 });
 
 it("keeps one local performance and its note selection across audio outputs", () => {

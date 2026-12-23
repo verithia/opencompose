@@ -1,6 +1,9 @@
 # The .ocp file
 
-Start with a two-bar piano part. Put the notes in one clip and play the same part twice. The second placement is quieter only if you give it its own processing or change the automation. Editing the notes changes both plays.
+Start with a two-bar piano part. Put the notes in a single clip and place it
+twice on a track. Because both placements share the clip, editing the notes
+updates both repetitions; to make the second placement quieter, add placement
+trim or automation.
 
 The `@ocp` version line is optional. Formatting a project preserves its existing version.
 
@@ -56,8 +59,6 @@ Starting tempos and tempo changes accept 1–999 quarter notes per minute (BPM).
 
 A preset supplies the sound for every instrument that references it. Give a SoundFont its `program:` or identify a device by its `source:` and `plugin:`. Use `params:` for overrides. Give an independent variation a new name and copy its settings. A [kit](../drum-kit.md) also supplies a preset.
 
-See [SoundFont performance in score snapshots](syntax.md#soundfont-performance-in-score-snapshots) to render an existing ordered MIDI stream.
-
 ```ocp
 @preset dusk | source: builtin, plugin: "builtin.open_synth"
   params: {synth_version: 2, filter.cutoff: 1400Hz}
@@ -100,11 +101,12 @@ Use dynamics or `v=` for velocity. `ch=` changes a single event. For drums use p
     @2 cc64 0
 ```
 
-Use `cc64` for sustain. Channel pressure applies to the channel and poly pressure names a key. For a musical bend write `st` or `ct` even at zero. `50ct` and `0.5st` are equal. A raw wheel value runs from −8192 to 8191 with centre 0. The editor preserves these lines. The complete example requires controls that playback cannot deliver yet.
+Use `cc64` for sustain. Channel pressure applies to the channel and poly pressure names a key. For a musical bend write `st` or `ct` even at zero (`50ct` and `0.5st` are equal). A raw wheel value runs from −8192 to 8191 with center 0. The editor preserves all controller lines; the example above includes gestures that playback does not yet render.
 
-Playback accepts binary sustain (`cc64 127` down and `cc64 0` up) for plain notes on `builtin.sampler` and the default `builtin.open_synth` patch. For Open Synth, give the controlled clip one active placement. A sampler clip may have several active placements with a gap between them. Use `loop:` to repeat it. Put a pedal change before any simultaneous attacks. Each pass enters with the pedal state at its offset on each channel. At the final end any held pedal lifts and releases decay normally.
+Current controller playback support:
 
-Playback refuses other controllers, half-pedal, MPE, per-note bends or expression, articulations on the controlled part, competing instrument automation and swing other than 50%. MIDI export needs separate channels for independent pedals and enough ticks per quarter to preserve the timing.
+- **Supported:** binary sustain (`cc64 127` down and `cc64 0` up) for plain notes on `builtin.sampler` and the default `builtin.open_synth` patch. OpenSynth clips with sustain need a single active placement; sampler clips may have multiple non-overlapping placements (use `loop:` for contiguous repeats). Place pedal changes before simultaneous note attacks.
+- **Not yet supported in playback:** other controllers, half-pedal, MPE, per-note bends or expression, articulations on a pedal-controlled part, competing instrument automation, and swing other than 50%. MIDI export requires separate channels for independent pedals and enough ticks per quarter to preserve timing.
 
 ## Tracks and placements
 
@@ -133,12 +135,12 @@ Put inserts in `effects:` on a preset, bus or master. The order is the signal pa
 
 The piano example keeps the dry path and sends 20% to a shared reverb. Omit `routes:` to connect to master by default. Use `routes: []` for an intentional disconnection. See [Mixer routing](../mixer-routing.md) for tap points and sidechains and [Automation](../automation.md) to change a parameter over time.
 
-## A second pass through the piece
+## Adding variations
 
-The examples below are fragments to add to the piano project above. Put definitions at the top level. To hear them, give each clip its own placement. Start with `clip: colour [5:1 - 6:1]` on the Piano row. To keep the row's existing notes unchanged, leave the original definition alone.
+The examples below can be added to the piano project above. Put definitions at the top level, then give each clip a placement to hear it—for example `clip: color [5:1 - 6:1]` on the Piano track—while leaving the original definition untouched.
 
 ```ocp
-@clip colour
+@clip color
   - keys | preset: piano
     @0 C4 q. mp
     @0 G4 h mf
@@ -160,18 +162,11 @@ The first two notes have different ends. The explicit `@1.5` leaves the upper G 
 
 For a grace note, start the short note just before the beat. For a slide, place a series of notes at increasing offsets. See [Ornaments](../ornaments.md) for a rolled chord and trill. Dynamics run from `ppp` through `pp`, `p`, `mp`, `mf`, `f` and `ff` to `fff`. Use velocity 1 for a very quiet attack. For silence write a rest.
 
-## Reading performance cues in the examples
+## Comments and playback limits
 
-Run `ocp check` on the document, then `ocp validate` to check playback support. The `//` comments include directions for performers. `ocp fmt` preserves `//` comments; keep the source if you also export project JSON, which omits comments.
+Run `ocp check` to verify syntax and structure, then `ocp validate` to verify playback support. `//` comments are useful for performance notes and are preserved by `ocp fmt` (JSON export omits comments, so keep the `.ocp` source).
 
-| Where to look | What plays and what to try |
-|---|---|
-| Piano A4 in `demo_ballad.ocp` | The written dynamic sets the attack. A player can add 4.5 Hz vibrato at 15 cents after 0.2 seconds. Playback omits this gesture and the per-note dynamics ramps. A preset-wide LFO would also affect neighboring notes |
-| Lead in `demo_electronic.ocp` | Neon Drive uses an OpenSynth saw in place of GM program 81 to demonstrate the cutoff sweep. Bass and pad retain GM programs 38 and 89. Supply a GM bank. The sound varies with the bank |
-| Pad and brass in `demo_full_featured.ocp` | Seven triads enter two quarters apart from the start of the clip. The last brass E-flat falls on the exclusive end of the placement. Extend it to hear the note. Lyrics stay in comments |
-| `free_clap_plugins.ocp` and `free_plugin_warning_cases.ocp` | Four successive bars begin at `@0`, `@4`, `@8` and `@12`. Repeating `@0` would return to the start of the clip. Set the controls in the plugins as directed in the comments. Patch names must match the installed banks |
-
-MIDI CC74 controls brightness according to the receiver. Copying its values to a cutoff control can change the sound. The examples omit unsupported brightness curves and filter sweeps on SoundFont and hosted instruments. The 20-track benchmark keeps volume automation and uses fixed pan. If you need the exact per-note expression, print audio from an instrument that supports it and import the result as a [sample clip](../audio-clip.md).
+MIDI CC74 controls brightness according to the receiver; do not copy its values directly to a filter cutoff control. When you need per-note expression that a particular instrument does not render live, bounce audio from an instrument that supports it and import the result as a [sample clip](../audio-clip.md).
 
 ## Save and share
 

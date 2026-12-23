@@ -1251,7 +1251,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "ids": [
         "filter.drive"
       ],
-      "label": "synth.param.drive",
+      "label": "synth.param.filter_drive",
       "group": "filter",
       "unit": "fraction",
       "min": 0.0,
@@ -1429,7 +1429,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "ids": [
         "filter2.drive"
       ],
-      "label": "synth.param.drive",
+      "label": "synth.param.filter_drive",
       "group": "filter",
       "unit": "fraction",
       "min": 0.0,
@@ -4750,7 +4750,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "params": [
         {
           "key": "drive",
-          "label": "synth.param.drive",
+          "label": "synth.param.distortion_drive",
           "unit": "fraction",
           "min": 0.0,
           "max": 1.0,

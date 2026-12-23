@@ -43,14 +43,13 @@ To work with an existing flag:
 - Drag it to move the marker. The flag follows the pointer, and the move is
   written as one undo entry when you release the pointer, so the whole gesture
   is one step in the history.
-- Double-click it to open the **Rename marker** dialog. **OK** stays inactive
-  until the name is not empty. The webview has no `window.prompt`, so the app
-  draws this dialog itself.
+- Double-click it to open the **Rename marker** dialog. **OK** stays disabled
+  until you enter a name.
 - Right-click it for a menu with **Rename marker…** and **Delete marker**.
-  Delete asks **Delete marker?** before it removes the marker.
+  Delete asks for confirmation before removing the marker.
 
-While a change is being saved, the ruler reads `Saving marker…`. If it fails,
-the ruler reads `Marker not saved: {reason}`.
+The ruler shows saving status while an edit is written and reports an error if
+the change fails.
 
 ## The loop region
 
@@ -58,59 +57,42 @@ To draw a region, drag in the strip along the bottom edge of the ruler. The
 region appears as a tinted band over the ruler, and the **Loop** button in the
 transport (`L`) becomes available.
 
-The **Loop** button, `L` and **Loop the region** in the ruler's context menu
-arm and disarm the loop. They work only when a region exists. Until then the
-button is disabled, and its tooltip reads
-`Drag in the ruler to set a loop region first.` While the transport applies the
-change, the ruler status reads `Applying loop…`.
+The **Loop** button, `L`, and **Loop the region** in the ruler's context menu
+arm and disarm the loop. They require an active region; until you draw one,
+the button stays disabled.
 
 Dragging the strip again redraws the region, and the band follows the pointer.
 **Clear loop region**, in the context menu of the strip or the ruler, removes
-the region; the band disappears when the transport confirms. If any of these
-changes fails, the ruler status and the transport read
-`Loop did not change: {reason}`.
+the region and turns **Loop** off.
 
-The transport refuses a region shorter than one beat with
-`Loop region is shorter than one beat; drag a longer region or clear it.` It
-also refuses a region that starts after the project end, because no audio
-exists there. A region that starts inside the project and ends after it wraps
-at the project end, and the ruler status says
-`The loop end passes the project end; playback wraps at the end of the project.`
-Clearing the region turns Loop off, so the button never promises a wrap that
-has nowhere to go.
+Loop regions must be at least one beat long and must start before the project
+end. If a region starts inside the project and extends past its end, playback
+wraps at the project end and the ruler displays a notice.
 
 ### Where the region lives
 
-The loop region is session state. The app stores it, together with the armed
-flag, in the webview's local storage under the project path. It survives a
-reload and a restart of the app, and it never travels inside the `.ocp` file.
+The loop region and its armed state are saved per project on your computer so
+they persist across restarts, without modifying the `.ocp` file:
 
-The design rule is that a control must show what will happen after a reload:
-
-- The region is a rehearsal aid. It changes playback and nothing else, so it
-  stays out of a file that another person can open.
-- Local storage restores both the band and the armed state. What you see after
-  a reload is how playback behaves after it; Loop is never off while the band
-  is still drawn.
-- A region that no longer applies, for example because the project got
-  shorter, is removed from the screen, and the ruler status shows the
-  backend's reason as `Loop did not change: {reason}`.
-- The region is not part of the project, and the offline renderer and export
-  receive only the project. The region cannot reach them.
+- Because the region is a rehearsal aid, it never alters the `.ocp` file you
+  share or commit.
+- Both the region and its armed state restore together on reopen.
+- If the project becomes shorter than a saved region, the stale region is
+  cleared automatically with a notice in the ruler.
+- Offline rendering and export ignore the loop region and always render the
+  project itself.
 
 ### Playback
 
-With Loop armed, streaming playback wraps at the region end. The wrap uses the
-ordinary seek path: the remaining lookahead is drained, the stream seeks back to
-the region start, and rendering resumes. A wrap therefore costs the same as a
-backward seek. On projects whose instruments must be rebuilt, there can be a
-short gap at the loop point. Without Loop, playback plays through the region
-and continues to the project end.
+When **Loop** is armed, playback jumps back to the region start upon reaching
+the region end. On projects with instruments that need to re-initialize on seek,
+there may be a brief pause at the wrap point. When **Loop** is off, playback
+continues past the region to the project end.
 
-The region is drawn on the written timeline that the streaming transport plays.
-Only the project end bounds it. When the playhead is already past the region end
-and Loop is armed, pressing Play jumps back to the region start.
+The loop region applies to the arrangement timeline and is bounded by the
+project end. If the playhead is already past the region end while **Loop** is
+armed, pressing **Play** jumps back to the region start.
 
 ## Sections, placements and the loop
 
-`@section` labels a range. To play a part twice in the project, add `x2` to its [placement](../arrangement.md). For rehearsal, set a transport loop. If the loop covers only the end of the second pass, the transport repeats just that passage. Both written passes remain when you disable the loop.
+`@section` labels a structural range and does not schedule audio. To repeat a clip within one [placement](../arrangement.md) (which still counts as a single placement), add `x2`. For rehearsal, set a transport loop. If the loop covers only the end of the second pass, the transport repeats just that passage. Both written passes remain when you disable the loop.

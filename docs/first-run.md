@@ -3,16 +3,16 @@
 You can write and play a piano phrase with the sounds that come with
 OpenCompose. You can try the whole example offline, without an AI provider.
 
-Confirm the language after the splash. OpenCompose follows the system language
-and theme until you choose your own. A project supplied at launch takes
-priority over setup. Opening the guide leaves your project and settings in
-place.
+After the splash screen, confirm your interface language. OpenCompose follows
+your system language and theme until you change them. Launching OpenCompose
+with a project file skips setup and opens that project directly, while opening
+the guide manually leaves your current project and settings untouched.
 
-Use **Jump to a page** to choose a lesson, or move through the guide with
-**Continue** and **Back**. **Skip setup** and **Finish** stop the guide from
-opening automatically. Return to your last page from
-**Preferences → Help & About → Getting started**. The guide saves your place
-on this device, separately from the first-run marker.
+Use **Jump to a page** to pick a topic, or step through the guide with
+**Continue** and **Back**. Choosing **Skip setup** or **Finish** stops the guide
+from opening automatically on startup. You can return to your place anytime from
+**Preferences → Help & About → Getting started**. OpenCompose remembers which
+page you were on so you can pick up where you left off.
 
 ## Optional command-line tools
 
@@ -23,9 +23,9 @@ how to use the extracted CLI with your installed desktop app.
 
 ## Play the same clip twice
 
-Choose **Copy example** on **Put a clip on a track** or copy the text below.
-Leave setup, choose **New project** on the start screen and choose a new file. Open **DSL**, replace the
-blank project's text and choose **Apply**.
+Click **Copy example** on **Put a clip on a track** or copy the text below.
+Close setup, click **New project** on the start screen, and pick a save path.
+Open the **DSL** sidebar, replace the blank project text, and click **Apply**.
 
 ```ocp
 @project "Two phrases"
@@ -41,29 +41,31 @@ blank project's text and choose **Apply**.
   clip: line [2:1 - 3:1], name: reply
 ```
 
-The preset `piano` uses program 0 of the bundled SoundFont. The instrument
-`keys` uses that preset for three notes in the clip `line`. The track
-`Piano` places the clip twice. The text and timeline describe one document.
+Here, the `piano` preset loads program 0 from the bundled SoundFont, the `keys`
+instrument plays three notes inside the `line` clip, and the `Piano` track
+places that clip twice. Both the text and the timeline represent the same
+project.
 
-1. Change `F4` to `G4` in the clip and choose **Apply**. Both plays change.
+1. Change `F4` to `G4` in the clip and click **Apply**. Both placements update
+   together.
 2. In **Placement**, select **Piano / reply**. Enter `3:1` in **New position**
-   and choose **Move**. The first placement stays at bar 1. Bar 2 is silent.
-3. Play from the start and save the file. Use **Open project file** to
-   reopen it. A pending text edit must be applied or reverted before a move.
+   and click **Move**. The first placement stays at bar 1, leaving bar 2 silent.
+3. Play from the start and save the file. Use **Open project file…** to reopen
+   it later. Apply or revert any pending DSL edits before moving a placement.
 
-The desktop opens `.ocp` files as clip projects by default, including
-files opened from the operating system or passed at launch. To work with
-a score, choose **New score project** or **Open score project**.
-In a score you can open **Clips**, **Piano Roll**, **Presets** and **Mixer** in
-the bottom panel. The guide shows your current shortcuts. In a clip project,
-use **DSL** and its placement controls for these edits.
+OpenCompose opens every `.ocp` file directly in the timeline, including files
+launched from your operating system or command line. Use the bottom panel to
+open **Clip Editor** (piano roll, velocity lane, note transforms, sample clip
+routing, and automation), **Presets**, **Drum Pads**, **Mixer** (bus routing
+and 34 built-in devices), and **History**, or edit the source directly in
+**DSL**. The guide reflects your current shortcuts.
 
 ## Keep the piano dry and share the room
 
-Try the two [mixer routing examples](mixer-routing.md) in separate blank clip
+Try the two [mixer routing examples](mixer-routing.md) in separate blank
 projects. The first sends the piano directly to master and feeds the room bus
 at 25%. Add the same bus to another instrument's routes to share one reverb.
-Omit `routes` for direct output. An empty `routes: []` disconnects it.
+Omit `routes` for direct output, or set `routes: []` to disconnect it.
 
 In the second example, the kick goes to master and separately to the bass
 compressor's sidechain. Listen for the bass to dip on each kick. The sidechain
@@ -71,46 +73,46 @@ controls the compressor without mixing the kick into the bass.
 
 ## Find local sounds
 
-Startup uses the last saved plugin list and this build’s built-in sounds.
-**Scan this computer** checks for plugin changes and searches sound folders.
-This can request access to Documents, external drives or network locations.
-Skip the scan to keep using the current list. If the inventory was still
-updating when the counts were taken, choose **Update counts**.
+At startup, OpenCompose loads your saved plugin list along with its built-in
+sounds. Click **Scan this computer** to check for plugin changes and search
+sound folders (this may prompt for access to Documents, external drives, or
+network locations). Skip the scan to keep using the current list. If the totals
+are still updating, click **Update counts** to refresh them.
 
-If the scan reports a timeout or denied access in a sound folder, the
-guide shows that folder above the counts. A zero can mean your files were
-unreachable. Plugin folders can have inaccessible subfolders without a
-warning. Restore access and choose **Scan again**. On macOS, answer any
-folder access prompt. For access you denied, see
+If the scan reports a timeout or denied access in a sound folder, the guide
+lists that folder above the counts. A zero count can mean files were
+unreachable, and plugin folders may have inaccessible subfolders without a
+separate warning. Restore access and click **Scan again**. On macOS, answer any
+folder access prompt; to restore access you previously denied, see
 [Preferences → Folders](preferences.md#folders).
 
-Expand a list and scroll within it to see plugins, instruments or folders.
-Unreadable plugins carry a warning. Instruments include SoundFonts, SFZ and
-sampler files. Samples have a count only. If a resource is missing, reconnect
-its drive or use **Add plugin folder…** or **Add sound folder…**. Adding a
-folder refreshes an existing scan. **Scan again** checks every plugin, including those
-quarantined by an earlier scan.
+Expand a list and scroll within it to inspect plugins, instruments, or folders.
+Unreadable plugins display a warning. Instruments include SoundFonts, SFZ, and
+sampler files; audio samples are shown as a total count only. If a resource is
+missing, reconnect its drive or use **Add plugin folder…** or **Add sound
+folder…**. Adding a folder refreshes an existing scan. **Scan again** checks
+every plugin, including plugins quarantined after failing or timing out in an
+earlier scan.
 
 ## Choose optional downloads
 
-**Recommended** offers free plugins and starter sounds before a scan or
-when you have fewer than 10 readable plugins, 3 instruments or 100 samples.
-Choose **Load catalog** to check local files and fetch the signed index if
-needed. If a local list fails, **Try again** reloads the failed list without
-reinstalling anything. A successful install stays marked **Installed** even
-when the next list cannot be read.
+**Recommended** offers free plugins and starter sounds before a scan or when
+you have fewer than 10 readable plugins, 3 instruments, or 100 samples. Click
+**Load catalog** to check local files and fetch the signed index if needed. If
+loading the catalog fails, click **Try again** to refresh without affecting
+anything you have already installed.
 
-You may have to wait up to five minutes to refresh the index, even after
-a failed download. **Find a proxy** tests connection routes. Applying a
-working route retries the download unless the guide shows a wait time.
-When the countdown ends, choose **Try again** to start the download.
-Choose **Install later** to continue offline.
+You may need to wait up to five minutes before manually refreshing the index,
+even after a failed download. **Find a proxy** tests connection routes and
+retries automatically unless a wait countdown is active. Once the countdown
+ends, click **Try again** to start the download, or **Install later** to
+continue offline.
 
-Inspect the size, licence and publisher before choosing **Install**. Some
-plugins open a vendor installer. Sound packs show download, verification and
-extraction progress. A successful local installation refreshes any existing scan results.
-**Skip setup** leaves a download running. Use **Cancel** on its card or in the
-editor notice and check the outcome.
+Review the size, license, and publisher before clicking **Install**. Some
+plugins launch a vendor installer, while sound packs show download,
+verification, and extraction progress. Local installations automatically
+refresh existing scan results. Active downloads continue if you click **Skip
+setup**; use **Cancel** on the card or editor notice to stop one.
 
 ## Ask for one change
 
@@ -127,19 +129,9 @@ original ending again.
 
 ## Work from a terminal
 
-A terminal client can run project tools without a model. Follow
-[Run session tools from a terminal](terminal-sessions.md) to prepare matching
-builds and an isolated profile. `ocp session start` opens a saved clip project.
-Omit `--allow-edits` for read-only
-access. With edit access, the windowless host saves permitted edits to that
-project.
-
-To use the open document instead, launch the desktop with
-`OPENCOMPOSE_SESSION_ATTACH=1` and open a saved project in its workspace.
-In the AI panel, select its conversation or choose **+ (New conversation)**
-to create one without a provider. Run `ocp session discover` in the same
-profile. Verify desktop mode and the exact host, workspace, project and
-conversation. Supply those four values
-to `attach` and `detach`. The desktop retains control of saving. Both modes
-use the saved permissions and tool selection. A call that needs human
-approval is refused in the terminal.
+You can also inspect and edit projects from a terminal or external agent without
+configuring a model provider. Start a windowless session with `ocp session start`,
+or launch the desktop app with `OPENCOMPOSE_SESSION_ATTACH=1` and attach to a
+live conversation in the AI panel. Both modes follow your saved permissions and
+tool settings, and the desktop app remains in control of saving. See
+[Run session tools from a terminal](terminal-sessions.md) for the full workflow.

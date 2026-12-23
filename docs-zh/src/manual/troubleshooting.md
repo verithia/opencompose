@@ -2,10 +2,6 @@
 
 下面是用户最常报告的故障。每一节先描述你看到的现象，再给出解决办法。
 
-## 窗口空白
-
-开发构建从 Vite 加载界面。请在 `crates/oc-gui/frontend` 中用 `npm run tauri dev` 启动应用，这样 Tauri 会启动 Vite，并在终端里打印启动错误。独立的发布构建内嵌前端。用 Cargo 手动做发布构建之前，先在同一目录运行 `npm run build`。
-
 ## 插件消失了，工程提示 "plugin not found"
 
 扫描器把结果缓存在 `~/.opencompose/plugin-scan-receipts.json`。这个缓存可能在两方面出问题。
@@ -32,7 +28,7 @@
 
 - 给插件留出实际时间的预热：`ocp render song.ocp -o out.wav --pre-roll 8`。
 - `--reruns N --require-identical` 证明渲染可以复现，但不证明结果正确：两次渲染可能都开始得太早，结果却逐字节相同。请确认预期的采样层确实能听到。
-- AudioUnit 乐器和在 Rosetta 下运行的 Intel VST2 乐器会收到一个不带 MIDI 的音频块，其输出被丢弃，这样它们会开始加载保存的状态。宿主在预热期间响应它们的加载回调，并在乐谱开始之前重置乐器。
+- AudioUnit 乐器和 Rosetta 下运行的 Intel VST2 乐器会先收到一个不含 MIDI 的初始预热块以触发加载，并在工程播放开始前重置乐器。
 - 对其他格式，`--pre-roll` 只是等待指定的时间，并不渲染静音，所以不会推进自由运行振荡器的相位。
 
 ## 渲染因效果器参数失败
@@ -44,42 +40,39 @@ unsupported effect parameter: high_shelf
 
 先用 `ocp check --json song.ocp` 查看语法和引用错误，再用 `ocp validate --json song.ocp` 检查播放准备。若只有后者失败，请查看 `project.preflight` 中的说明，核对设备名称、参数单位和媒体文件。预检通过后，插件加载或实际采样率仍可能影响渲染。
 
-用 `ocp devices list --json` 或[内置设备](devices.md)查找参数名。请明确写单位，如 `mix=18%`。复合增益与频率值可能在进入引擎之前就被拒绝。例如要在 10 kHz 把高频搁架衰减 2 dB，在 `dynamic_eq` 中分别设置 `band4_enabled=true`、`band4_type=high_shelf`、`band4_freq=10kHz`、`band4_gain=-2dB` 和 `band4_q=0.707`。内部乐谱的效果器简写规则见[效果器兼容性](../../dsl-compat.html)（英文）。
+用 `ocp devices list --json` 或[内置设备](devices.md)查找参数名，并明确写出单位（如 `mix=18%`）。复合增益与频率写法可能在进入引擎前就被拒绝；例如要在 10 kHz 把高频搁架衰减 2 dB，请在 `dynamic_eq` 中分别设置 `band4_enabled=true`、`band4_type=high_shelf`、`band4_freq=10kHz`、`band4_gain=-2dB` 和 `band4_q=0.707`。旧版效果器简写规则见[DSL 兼容说明（英文）](../../dsl-compat.html)。
 
-## 音频片段：找不到文件、长度不对或超出预算
+## 音频乐段：找不到文件、长度不对或超出预算
 
-- `audio clip 'intro': file not found: /project/media/intro.flac` 表示 `sample:` 路径没有解析到文件。该路径相对于 `.ocp` 文件，DSL 不接受绝对路径。`ocp validate` 会解码每个引用的片段，所以请在渲染前先运行它。
-- 片段比媒体短时，播放媒体从开头到片段结尾的部分。片段比媒体长时，媒体结束后是静音。`stretch:` 超出 `0.25`–`4.0` 会被拒绝。
-- 分割或修剪启用了 `tempo_follow: true` 的乐谱音频片段时，OpenCompose 会关闭速度跟随，并把原来的播放比例保存为 `stretch:`，从而保持原有时序。
-- 伸缩后的媒体超出内存中的派生媒体预算（默认 256 MiB，用 `OCP_DERIVED_CACHE_MEMORY_BYTES` 设置）时，会溢出到磁盘上的派生媒体缓存。如果磁盘缓存也放不下，加载就会失败：
+- `audio clip 'intro': file not found: /project/media/intro.flac` 表示 `sample:` 路径未解析到文件（路径相对于 `.ocp` 文件，不支持绝对路径）。渲染前可先运行 `ocp validate` 检查所有引用。
+- 乐段短于音频文件时，只播放开头到乐段结束的部分；长于文件时，文件播完后为静音。`stretch:` 超出 `0.25`–`4.0` 会被拒绝。
+- 拆分或修剪启用了 `tempo_follow: true` 的音频乐段时，OpenCompose 会关闭速度跟随，并把当前播放比例保存为 `stretch:` 以保持原有时序。
+- 拉伸后的媒体超出内存派生缓存预算（默认 256 MiB，可用 `OCP_DERIVED_CACHE_MEMORY_BYTES` 调整）时会溢出到磁盘缓存；若磁盘缓存也不够，加载会失败：
 
   ```text
   audio clips need 2600.0 MiB of spooled media, above the available disk
   capacity for the 256.0 MiB derived-media budget
   ```
 
-  请缩短片段，或用 `OCP_DERIVED_CACHE_BYTES` 提高磁盘上限（默认 2 GiB）。
-- 音频片段无声时，请检查放置或轨道是否静音，并确认采样路径相对于工程目录。
+  请缩短乐段，或用 `OCP_DERIVED_CACHE_BYTES` 提高磁盘上限（默认 2 GiB）。
+- 音频乐段无声时，请检查放置或轨道是否静音，并确认采样路径相对于工程目录。
 
 ## 混音器与路由
 
-- `Bus routing cycle`：`routes:` 必须构成有向无环图。删除形成环路的那条路由。
-- 校验器和图形界面会拒绝高于 +12 dB 的发送。高于单位增益的发送会更猛地推动总线；要调整电平，请使用总线返回轨道的推子。
-- 被独奏的总线会保留它的输入，输出也继续运行。如果某条轨道在独奏时没了声音，说明它没有路由到独奏所保留的那部分路由图。独奏本来就是这样工作的。
+- `Bus routing cycle`：`routes:` 必须构成无环图，请移除形成环路的路由。
+- 校验器和桌面应用会拒绝高于 +12 dB 的发送；如需提高电平，请调高总线返回推子。
+- 独奏总线时会保留其上游输入与通往主输出的路由，并静音未接入该总线的轨道；若某条轨道在独奏时无声，请检查它的输出与发送去向。
 
 ## 各插件格式的特殊情况
 
-AU 插件在 macOS 上进程内渲染。OpenCompose 托管乐器（`aumu`）、效果器（`aufx`）和音乐效果器（`aumf`）。工程可以用显示名称（`Apple: DLSMusicDevice`）、四字符代码（`aumu:dls:appl`）或 `.component` 路径指定 AU。见 [AudioUnit hosting](../../au-hosting.html)（英文）。发生器、混音器、声像器、输出和格式转换类单元不受托管：指定这类单元的轨道渲染为静音，`ocp render` 会打印原因。AU 只有一个立体声输出，所以请求辅助输出对的发送会报错。宿主的速度和拍号通过 `HostCallbacks` 传给单元；不接受该属性的单元保持固定的上下文，并记录一条警告。AUv2 没有逐音符表情的入口，因此 MPE 表情会被丢弃，按通道的弯音和触后仍然有效。实时渲染线程与离线渲染使用同一个实例构建 AU。AU 预设试听不在已验证的范围内。
+- **AudioUnit（macOS）**：支持乐器（`aumu`）、效果器（`aufx`）与音乐效果器（`aumf`），提供单路立体声输出；不支持发生器、混音器、声像器、输出和格式转换单元。AUv2 不支持逐音符 MPE 表情（通道弯音与触后仍可用），详见[AudioUnit 托管（英文）](../../au-hosting.html)。
+- **VST3**：部分 VST3 插件不直接响应原始 MIDI CC，建议改用插件暴露的参数进行自动化；暂不透传 MIDI 2.0，速度与拍号变化按音频块边界传入；含额外非标准状态流的插件可能无法完整往返保存。
+- **多输出乐器**：离线渲染与实时播放均支持辅助输出；若已加载乐器无法提供所请求的辅助输出对，则仅播放主输出对并打印警告。
+- **插件原生界面**：目前已在 macOS 上完成验证；播放期间自动化按音频块更新插件参数。
 
-VST3 插件并非在所有情况下都能收到原始 MIDI CC，请改用插件自己的参数。MIDI 2.0 不会传递。速度和拍号映射点在每个音频块开头传递，所以 VST3 插件看到的速度变化是阶梯式的。
+## 从源码运行：窗口空白
 
-多输出乐器以及完整的状态和预设往返只实现了一部分。离线渲染和实时流式播放都会采集辅助输出。当已加载的声源无法提供所请求的输出对时，只播放主输出对，并打印一条警告。
-
-插件原生编辑器只在 macOS 上经过验证。
-
-VST3 状态会同时写入处理器和控制器，所以编辑器显示的是已加载的预设，而不是初始化音色。带有额外状态流的插件仍可能无法完整往返。
-
-插件效果器参数在建立效果链时应用。播放期间，自动化通道按音频块逐块改变它们。
+开发构建从 Vite 加载界面，请在 `crates/oc-gui/frontend` 目录下运行 `npm run tauri dev`，以便 Tauri 自动启动 Vite 并在终端输出错误。手动用 Cargo 构建独立发布版前，请先在同一目录执行 `npm run build` 以内嵌前端资源。
 
 ## VS Code 扩展找不到语言服务器
 

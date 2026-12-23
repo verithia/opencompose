@@ -23,7 +23,7 @@ describes downloads, not only plugins.
 
 The app searches four kinds of folder: the standard folders of each format,
 common folders that other music software uses, folders named by environment
-variables or another app's settings, and folders you add. **Preferences >
+variables or another app's settings, and folders you add. **Preferences →
 Folders** lists every folder it searches, grouped this way; see
 [Preferences](../preferences.md#folders).
 
@@ -128,15 +128,11 @@ Folders page.
 
 On Apple Silicon, a bundled worker running under Rosetta scans Intel-only VST2
 and VST3 plugins and runs them during playback and export. Instruments receive
-the score's MIDI and can have several stereo outputs. VST3 effects take
+the project's MIDI and can have several stereo outputs. VST3 effects take
 parameter automation and an external sidechain when the plugin declares one.
 A saved Intel VST3 instrument or effect is restored from `vst3_state_file` or
-`vst3_state_hex`. Intel-only plugins cannot open their editor windows.
-
-An Intel VST2 instrument with saved state gets 250 ms to load inside its worker
-while playback prepares the other tracks. If playback reaches the instrument
-sooner, the render worker waits for that time to pass before it sends the
-first notes.
+`vst3_state_hex`. Intel-only plugins cannot open their editor windows. See
+[VST2 plugins](../vst2.md) for Rosetta warm-up details.
 
 ## Naming a plugin in a project
 
@@ -161,9 +157,9 @@ The plugin browser shows each plugin's id. The ids have these forms:
   [AudioUnit hosting](../au-hosting.md);
 - LV2: the plugin URI (`https://…` or `urn:…`).
 
-In a track's effect list, a format prefix (`clap.`, `vst3.`, `vst2.`, `au.` or
-`lv2.`) in front of the id limits the lookup to that format, for example
-`- plugin("vst2.vst2:surge_xt")` or
+In a preset, bus, or master `effects:` list, a format prefix (`clap.`, `vst3.`,
+`vst2.`, `au.`, or `lv2.`) in front of the id limits the lookup to that format,
+for example `- plugin("vst2.vst2:surge_xt")` or
 `- plugin("lv2.http://example.org/lv2/gain")`. Without a prefix, the id can
 match a plugin of any format. The full grammar is in [The .ocp file](dsl.md).
 
@@ -209,14 +205,11 @@ downloads it from there. The `license` field records the plugin's license, as
 an SPDX identifier or as `Freeware` for a free proprietary download. It does
 not change the plugin's terms.
 
-The app fetches the index when the first-run guide or the Store's plugin list
-needs it, or when you press **Refresh**. A cached copy fills the list first,
-and nothing fetches the index in the background. Opening the list uses the
-cached copy if it was checked in the last six hours. **Refresh** always
-fetches, but at most once every five minutes. If a refresh fails, the app
-keeps the cached copy, and it warns when that copy is 14 days old or older.
-The index format, hosting, signatures, caching and publishing commands are
-documented in [The plugin index](../plugin-index.md).
+The app fetches the index on demand when the first-run guide or Store opens, or
+when you press **Refresh**, using the cached copy in the meantime (with a
+cooldown between manual refreshes and a warning if the cache becomes stale).
+See [The plugin index](../plugin-index.md) for the index format, caching, and
+publishing details.
 
 ## Limits
 

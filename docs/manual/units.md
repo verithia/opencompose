@@ -1,6 +1,8 @@
 # Units and positions
 
-Write the number and its unit together. Case matters. Use `250ms` and `-3dB`. Check the slot before you interpret a bare number.
+Write the number and its unit together. Case matters: use `250ms` and `-3dB`.
+The meaning of a bare number depends on where it appears—see
+[Bare numbers](#bare-numbers) below.
 
 ## Musical time
 
@@ -32,7 +34,7 @@ You can type `th` for any ordinal. The formatter writes `2th`, `21th` and `32th`
 | Pitch | `C-1` through `G9`, `#` or `b`, `st`, `ct` | Use semitones for `transpose:` and `pitch:`, optionally with cents as in `-2st+15ct` |
 | Level | `dB`, `-inf`, `%` | Silence at `-inf`. Linear amplitude at 100% equals 0dB |
 | Loudness and true peak | `LUFS`, `dBTP` | Integrated loudness and true peak |
-| Pan | `-1` to `1` | Left through centre (0) to right |
+| Pan | `-1` to `1` | Left through center (0) to right |
 | Frequency | `Hz`, `kHz` | Hertz and kilohertz |
 | Ratio | `4:1` | Effect attributes only |
 | Device parameter | `%` or native unit | Percentage of the parameter range. Use physical units only when the device supplies them |
@@ -69,4 +71,7 @@ Write `@` before a point. Omit it inside a range. In `[17:1-8th - 18:1]` the fir
 
 The parser rejects `@5+8th`, `@5q+1/8` and `@1/4`. Write `@5q+8th` or `@1/4q` as appropriate. Replace `@(5+1/3)q` with `@16/3q`. You cannot divide by a unit or zero, use a negative result, count past the last beat or specify a range by length. Use the [migration table](syntax.md#migration) for older beat notation.
 
-Each expression allows at most eight terms. Coefficients and denominators stop at 1,000,000. Keep hand-written musical decimals within four places and reduced denominators within 128 to avoid warnings. Exact generated fractions such as `@487/997q` retain finer timing. Elapsed decimals keep their precision.
+Time expressions allow up to eight terms, with coefficients and denominators up
+to 1,000,000. Keep hand-written musical decimals within four places and reduced
+denominators within 128 to avoid warnings. Exact generated fractions such as
+`@487/997q` retain finer timing, and elapsed decimals keep their precision.

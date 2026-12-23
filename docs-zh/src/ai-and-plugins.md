@@ -46,7 +46,7 @@ AI 助手在加载时以及每次切换服务商时读取当前服务商的密�
 
 ### 可用工具与编辑策略
 
-AI 助手提供其策略启用的所有目录工具，另加面板本地的 `edit_subtree`、`plan_update` 和 `ask_user`。AI 助手不提供哪些工具，见[让智能体作曲](manual/agents.md)。一轮对话中最常用的几个工具：
+AI 助手提供其策略启用的所有目录工具，另加面板本地的 `edit_subtree`、`plan_update` 和 `ask_user`。AI 助手不提供哪些工具，见[AI 助手与智能体接口](manual/agents.md)。一轮对话中最常用的几个工具：
 
 - `list_skills()` 和 `read_skill(id)` 读取内置的参考说明。
 - `plugin_search(...)` 搜索内置的免费插件目录。它是只读的，从不下载或安装任何东西。
