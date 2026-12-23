@@ -19,7 +19,7 @@ use crate::warning::{ParseWarning, ParseWarningKind, WarningHit, finish_warnings
 
 const MAX_DECIMAL_PLACES: u32 = 4;
 const DECIMAL_MUSICAL_HINT: &str = "write `a/bq` or a time term";
-const UNIT_DENOMINATOR_HINT: &str = "write a denominator up to 128, `a/bq`, or a time term";
+const UNIT_DENOMINATOR_HINT: &str = "write `a/bq` with a denominator up to 128, or a time term";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
@@ -951,7 +951,14 @@ fn warn_decimal_coefficient(
     warnings: &mut Vec<WarningHit>,
 ) {
     let places = decimal_scale(text).unwrap_or(0);
-    if places > MAX_DECIMAL_PLACES || coefficient.denominator() > MAX_DENOMINATOR {
+    if coefficient.denominator() > MAX_DENOMINATOR {
+        warnings.push(WarningHit::new(
+            start,
+            end.saturating_sub(start),
+            kind,
+            wide_denominator_decimal_hint(coefficient),
+        ));
+    } else if places > MAX_DECIMAL_PLACES {
         warnings.push(WarningHit::new(
             start,
             end.saturating_sub(start),
@@ -959,6 +966,38 @@ fn warn_decimal_coefficient(
             DECIMAL_MUSICAL_HINT,
         ));
     }
+}
+
+/// Explain when an exact reduced fraction exceeds the authoring denominator
+/// limit of 128 and offer a nearby grid fraction with its signed offset as an
+/// explicit choice rather than suggesting a rewrite that still warns.
+fn wide_denominator_decimal_hint(coefficient: Rational) -> String {
+    let target = coefficient.to_f64();
+    let mut best_num = target.round() as i64;
+    let mut best_den = 1_i64;
+    let mut best_err = (best_num as f64 - target).abs();
+    for den in 1..=(MAX_DENOMINATOR as i64) {
+        let num = (target * den as f64).round() as i64;
+        let err = (num as f64 / den as f64 - target).abs();
+        if err + 1e-15 < best_err {
+            best_err = err;
+            best_num = num;
+            best_den = den;
+        }
+    }
+    let exact = format!("{}/{}q", coefficient.numerator(), coefficient.denominator());
+    let nearest = Rational::new(best_num.into(), best_den.into()).expect("bounded denominator");
+    let grid = if nearest.denominator() == 1 {
+        format!("{}q", nearest.numerator())
+    } else {
+        format!("{}/{}q", nearest.numerator(), nearest.denominator())
+    };
+    let delta = nearest.to_f64() - target;
+    let sign = if delta >= 0.0 { "+" } else { "-" };
+    let abs_delta = delta.abs();
+    format!(
+        "exact `{exact}` still warns (denominator > {MAX_DENOMINATOR}); use a time term, or choose a nearby grid `a/bq` such as `{grid}` ({sign}{abs_delta:.5}q)"
+    )
 }
 
 fn warn_unit_denominator(
@@ -3169,6 +3208,55 @@ mod tests {
             .unwrap();
         assert_eq!(at120, Rational::new(101, 25).unwrap());
         assert_eq!(at60, Rational::new(201, 50).unwrap());
+    }
+
+    #[test]
+    fn wide_denominator_decimal_warning_does_not_suggest_another_warning() {
+        // 0.014 reduces to 7/500 (> 128), so suggesting bare `a/bq` would lead
+        // straight into `authored.unit_denominator`.
+        let (_, warnings) =
+            parse_position_with_warnings("0.014", PositionContext::Clip, None).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].kind, ParseWarningKind::BareDecimal);
+        assert!(warnings[0].hint.contains("7/500q"), "{}", warnings[0].hint);
+        assert!(
+            warnings[0].hint.contains("still warns"),
+            "{}",
+            warnings[0].hint
+        );
+        assert!(
+            warnings[0].hint.contains("1/71q"),
+            "nearest supported grid fraction should be offered: {}",
+            warnings[0].hint
+        );
+        // The offered grid approximation parses with zero warnings.
+        let (_, grid_warnings) =
+            parse_position_with_warnings("1/71q", PositionContext::Clip, None).unwrap();
+        assert!(grid_warnings.is_empty(), "{grid_warnings:?}");
+
+        // The exact fraction itself warns under authored validation with a
+        // non-circular denominator hint.
+        let exact_doc = "@project \"T\"\n  tempo: 120\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@track T\n  @clip C [0 - 4]\n    - I | preset: p\n      @7/500q C4 q\n";
+        let parsed = crate::authored::parse_document(exact_doc).expect("parses");
+        let findings = parsed.project.validate();
+        assert!(findings.is_empty(), "no semantic errors: {findings:?}");
+        assert_eq!(parsed.warnings.len(), 1);
+        assert_eq!(
+            parsed.warnings[0].kind.authored_code(),
+            "authored.unit_denominator"
+        );
+        assert!(
+            parsed.warnings[0].hint.contains("up to 128"),
+            "{}",
+            parsed.warnings[0].hint
+        );
+
+        // A high-decimal-place value whose reduced denominator fits <= 128
+        // keeps the clean exact-fraction hint.
+        let (_, clean_warnings) =
+            parse_position_with_warnings("0.12500q", PositionContext::Clip, None).unwrap();
+        assert_eq!(clean_warnings.len(), 1);
+        assert_eq!(clean_warnings[0].hint, DECIMAL_MUSICAL_HINT);
     }
 }
 

@@ -391,9 +391,9 @@ fn execute(
     };
     if id == ToolId::ProjectGet {
         let request = query::GetArgs::decode(args).map_err(invalid)?;
-        let view = request.check(inner.revision, inner.content_epoch).map_err(|code| {
-            Issue::refusal(code, "Read project_get with view summary and pass its revision and content_epoch to each page.")
-        })?;
+        let view = request
+            .check(inner.revision, inner.content_epoch)
+            .map_err(|error| Issue::refusal(error.code, error.message))?;
         if view == query::View::Targets {
             let stamp = ClipStamp::capture(&inner);
             let targets = TargetInput::capture(inner.authored.as_ref().unwrap());

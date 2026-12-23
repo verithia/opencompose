@@ -419,6 +419,11 @@ impl IdMap {
             effect.id = EffectId(0);
             key(&effect)
         })?;
+        // Pair a remaining unique compatible device kind within this chain
+        // when unambiguous, so inserting a new effect alongside editing an
+        // existing unnamed effect preserves the existing handle while duplicate
+        // kinds still fail in `local_pair`.
+        matched.handles(|effect| key(&effect.device));
         matched.local_pair(owner)?;
         for (old, new) in matched.pairs() {
             self.keep(old.id.0, new.id.0);

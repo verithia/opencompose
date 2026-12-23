@@ -561,4 +561,84 @@ mod tests {
             Err(IdentityError::ReferenceRebound { .. })
         ));
     }
+
+    #[test]
+    fn master_effect_insert_plus_unnamed_edit_preserves_unique_kind_identity() {
+        let before = concat!(
+            "@project \"Insert identity\"\n  tempo: 120\n",
+            "@preset saw | source: builtin, plugin: \"builtin.open_synth\"\n",
+            "@track Keys\n  @clip One [0 - 4]\n    - Key | preset: saw\n      @0 D#4 q v=83\n",
+            "@master | vol: -3dB\n  effects:\n",
+            "    - gain: factor=6.68\n",
+            "    - limiter: ceiling=-1dB\n",
+        );
+        let after = concat!(
+            "@project \"Insert identity\"\n  tempo: 120\n",
+            "@preset saw | source: builtin, plugin: \"builtin.open_synth\"\n",
+            "@track Keys\n  @clip One [0 - 4]\n    - Key | preset: saw\n      @0 D#4 q v=83\n",
+            "@master | vol: -3dB\n  effects:\n",
+            "    - polish | dynamic_eq: band1_enabled=true, band1_type=bell, band1_freq=520Hz, band1_gain=-0.66dB, band1_q=1.1\n",
+            "    - gain: factor=6.78\n",
+            "    - limiter: ceiling=-1dB\n",
+        );
+        let old = crate::authored::parse(before).unwrap();
+        let parsed = crate::authored::parse(after).unwrap();
+        let reconciled = super::super::reconcile(&old, &parsed).expect("unique kind should pair");
+        let old_fx = &old.master.as_ref().unwrap().effects;
+        let new_fx = &reconciled.master.as_ref().unwrap().effects;
+        assert_eq!(new_fx.len(), 3);
+        assert_eq!(new_fx[1].id, old_fx[0].id);
+        assert_eq!(new_fx[2].id, old_fx[1].id);
+        assert_ne!(new_fx[0].id, old_fx[0].id);
+        assert_ne!(new_fx[0].id, old_fx[1].id);
+
+        // Automation targeting the edited unnamed gain keeps its effect ID
+        // when another effect is prepended in the same edit.
+        let with_auto_before = concat!(
+            "@project \"Insert identity\"\n  tempo: 120\n",
+            "@preset saw | source: builtin, plugin: \"builtin.open_synth\"\n",
+            "@track Keys\n  @clip One [0 - 4]\n    - Key | preset: saw\n      @0 D#4 q v=83\n",
+            "@track Auto\n  @clip GainAuto [0 - 4] | automation: master.fx1.factor\n    @0 6.68\n    @4 6.78\n",
+            "@master | vol: -3dB\n  effects:\n",
+            "    - gain: factor=6.68\n",
+            "    - limiter: ceiling=-1dB\n",
+        );
+        let with_auto_after = concat!(
+            "@project \"Insert identity\"\n  tempo: 120\n",
+            "@preset saw | source: builtin, plugin: \"builtin.open_synth\"\n",
+            "@track Keys\n  @clip One [0 - 4]\n    - Key | preset: saw\n      @0 D#4 q v=83\n",
+            "@track Auto\n  @clip GainAuto [0 - 4] | automation: master.fx2.factor\n    @0 6.68\n    @4 6.78\n",
+            "@master | vol: -3dB\n  effects:\n",
+            "    - polish | dynamic_eq: band1_enabled=true, band1_type=bell, band1_freq=520Hz, band1_gain=-0.66dB, band1_q=1.1\n",
+            "    - gain: factor=6.78\n",
+            "    - limiter: ceiling=-1dB\n",
+        );
+        let auto_old = crate::authored::parse(with_auto_before).unwrap();
+        let auto_new = crate::authored::parse(with_auto_after).unwrap();
+        let auto_reconciled = super::super::reconcile(&auto_old, &auto_new)
+            .expect("automation target should remain bound to the same gain effect");
+        assert_eq!(
+            auto_reconciled.master.as_ref().unwrap().effects[1].id,
+            auto_old.master.as_ref().unwrap().effects[0].id
+        );
+
+        // Genuinely conflicting duplicate effect kinds must still be rejected.
+        let dup_after = concat!(
+            "@project \"Insert identity\"\n  tempo: 120\n",
+            "@preset saw | source: builtin, plugin: \"builtin.open_synth\"\n",
+            "@track Keys\n  @clip One [0 - 4]\n    - Key | preset: saw\n      @0 D#4 q v=83\n",
+            "@master | vol: -3dB\n  effects:\n",
+            "    - gain: factor=6.78\n",
+            "    - gain: factor=1.20\n",
+            "    - limiter: ceiling=-1dB\n",
+        );
+        let dup_parsed = crate::authored::parse(dup_after).unwrap();
+        assert!(matches!(
+            super::super::reconcile(&old, &dup_parsed),
+            Err(IdentityError::Ambiguous {
+                owner: "master effect",
+                ..
+            })
+        ));
+    }
 }
