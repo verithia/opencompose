@@ -191,9 +191,21 @@ describe("themeStore", () => {
             expect(variant.colors[swatch].toLowerCase(), variant.css).toBe(token(property));
           }
 
+          const inks = ["--text-primary", "--text-secondary", "--text-muted", "--accent"];
           for (const base of ["--bg-primary", "--bg-secondary", "--bg-surface"]) {
-            for (const ink of ["--text-primary", "--text-secondary", "--text-muted", "--accent"]) {
+            for (const ink of inks) {
               check(ink, base);
+            }
+          }
+          if (variant.css === "prism") {
+            const chrome = token("--chrome-bg");
+            expect(chrome).toContain("linear-gradient(");
+            const stops = chrome.match(/#[0-9a-f]{6}\b/g) ?? [];
+            expect(stops.length).toBeGreaterThanOrEqual(3);
+            for (const stop of stops) {
+              for (const ink of inks) {
+                expect(contrastRatio(token(ink), stop), `${ink} on ${stop}`).toBeGreaterThanOrEqual(4.5);
+              }
             }
           }
           // jsdom leaves custom property aliases unresolved.
