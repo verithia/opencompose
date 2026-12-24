@@ -8549,16 +8549,7 @@ fn configurable_pitch_mod_range_matches_stacked_routes_and_supports_negative_dep
     let freq_zero = measure_freq(zero_depth);
     assert!((freq_zero - 220.0).abs() < 4.0, "zero={freq_zero}");
 
-    // Round-trip through PatchDocument -> OCP params -> SynthPatch preserves pitch_range.
-    let doc = super::document::PatchDocument {
-        version: 1,
-        name: "PitchRange".into(),
-        author: "test".into(),
-        category: "bass".into(),
-        use_policy: "free".into(),
-        patch: single_36,
-    };
-    let params = doc.to_ocp_params().expect("export params");
+    let params = single_36.to_ocp_params().expect("export params");
     let mut restored = SynthPatch::default();
     restored.apply_params(Some(&params));
     assert_eq!(restored.mod_routes[0].pitch_range, 36.0);

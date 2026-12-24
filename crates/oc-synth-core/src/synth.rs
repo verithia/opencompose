@@ -355,7 +355,9 @@ impl LfoShape {
 }
 
 fn is_default_shape(shape: &Arc<LfoShape>) -> bool {
-    shape.is_triangle()
+    // Playback only looks at active points. A later partial array edit can
+    // expose stored values beyond them, so omission needs full equality.
+    shape.as_ref() == &LfoShape::triangle()
 }
 
 mod lfo_shape_array {
@@ -1474,7 +1476,7 @@ pub struct SynthPatch {
     ///
     /// Runtime only: a document carries the level the operator wrote, and a
     /// serialized patch never carries this field. One is unity.
-    #[serde(default = "default_loudness_gain", skip_serializing)]
+    #[serde(default = "default_loudness_gain", skip)]
     pub loudness_gain: f64,
     /// Linear velocity-to-amplitude depth: 0 keeps the level constant, 1
     /// follows `velocity / 127`. Imported presets store 0; velocity is a matrix

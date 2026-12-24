@@ -506,6 +506,56 @@ impl<'a> Fields<'a> {
     }
 }
 impl SourceTree<'_> {
+    /// Relocate OpenSynth state on a validated project. Match the preset
+    /// parameter token and the typed owner together, so a comment or another
+    /// parameter containing the same string is never an edit target.
+    pub fn relocate_synth_states(
+        &self,
+        project: &Project,
+        paths: &BTreeMap<String, String>,
+    ) -> Result<(Project, String), String> {
+        let mut next = project.clone();
+        let mut text = String::with_capacity(self.text.len());
+        let mut cursor = 0;
+        let mut owners = next.presets.iter_mut();
+        for block in &self.blocks {
+            if block.text.split_whitespace().next() != Some("@preset") {
+                continue;
+            }
+            let preset = owners.next().ok_or("Missing preset declaration")?;
+            let Some(range) = block.property_range("params") else {
+                continue;
+            };
+            let body =
+                wrapped(&self.text[range], '{', '}').map_err(|_| "Invalid preset parameters")?;
+            for (index, item) in split_tokens(body, ',').enumerate() {
+                let Some((key, super::Value::Text(path))) = preset.params.get(index) else {
+                    continue;
+                };
+                if key.canonical_text() != "open_synth_state_file" {
+                    continue;
+                }
+                let Some(relative) = paths.get(path) else {
+                    continue;
+                };
+                let token = split_tokens(item, ':')
+                    .nth(1)
+                    .filter(|v| quoted(v).is_ok_and(|original| &original == path))
+                    .ok_or("OpenSynth state does not match the preset source")?;
+                let value = span(self.text, token);
+                text.push_str(&self.text[cursor..value.start()]);
+                text.push_str(&serde_json::to_string(relative).map_err(|e| e.to_string())?);
+                cursor = value.end();
+                preset.make_mut().params[index].1 = super::Value::Text(relative.clone());
+            }
+        }
+        if cursor == 0 || owners.next().is_some() {
+            return Err("Cannot locate collected OpenSynth states in the clip source".into());
+        }
+        text.push_str(&self.text[cursor..]);
+        Ok((next, text))
+    }
+
     pub fn utf16_range(
         &self,
         span: ByteSpan,

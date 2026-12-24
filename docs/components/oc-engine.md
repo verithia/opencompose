@@ -147,6 +147,21 @@ pass return an error if its PCM exceeds the budget.
 | [`RenderPool`](../api/oc_engine/render_parallel/struct.RenderPool.html) | Parallel offline track rendering. See the [prepared graph](../architecture.md#execution-order) for scheduling across sources, tracks and buses. |
 | `PresetRegistry`, `Sf2Renderer`, `VocalAnalysis` | Preset resolution, the in-crate SoundFont player and the cached vocal analysis. |
 
+## Saving a portable OpenSynth preset
+
+Library save and bundle export use the same staged capture. Resolve the
+source voice while its project directory is available. Preserve the typed
+overrides separately so a partial LFO shape is applied only once. Store the
+resolved rack order and module settings. Read omitted insert controls from
+the checked built-in processor and verify that playback can bind the stored
+values. This work happens on capture, outside library scans and playback.
+
+The library keeps the record and its collected assets together. A failed
+capture leaves the previous entry intact. Portable voice documents use
+sibling sample names. Hosted inserts keep their plugin identity and inline
+state, with availability checked by the receiving host. External sidechain
+routes and local insert state files cannot travel in a standalone copy.
+
 ## Offline graph execution
 
 Playback and cached rendering pass a borrowed project view to the mixer.

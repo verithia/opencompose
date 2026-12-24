@@ -1,11 +1,13 @@
-//! Portable voice-state documents for PGen. Effects and MIDI belong to the containing project.
-//! Use the checked import/export methods, not raw serde, at trust boundaries.
+//! Portable OpenSynth patch documents with embedded state and sibling sample files.
+//! Use the checked import and export methods at trust boundaries.
 use std::path::{Component, Path, PathBuf};
 
 use super::SynthPatch;
 use serde::{Deserialize, Serialize};
 
 const MAX_BYTES: usize = 32 * 1024 * 1024;
+/// The byte limit for each field of patch metadata.
+pub const MAX_METADATA_BYTES: usize = 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,7 +25,7 @@ pub struct PatchDocument {
 fn check_portable_sample_name(path: &Path) -> Result<(), String> {
     let valid = path
         .to_str()
-        .is_some_and(|name| !name.contains(['/', '\\', ':']))
+        .is_some_and(|name| !name.contains(['/', '\\', ':', '\0']))
         && matches!(path.components().next(), Some(Component::Normal(_)));
     if !valid {
         return Err(format!(
@@ -36,24 +38,40 @@ fn check_portable_sample_name(path: &Path) -> Result<(), String> {
 
 impl PatchDocument {
     /// Compile a self-contained numeric voice into editable OCP physical parameters.
-    /// Custom-table packaging must be explicit; never silently substitute a factory table.
     pub fn to_ocp_params(&self) -> Result<Vec<(String, oc_dsl::ast::ParamValue)>, String> {
-        self.to_params(true)
+        self.validate()?;
+        self.patch.numeric_params(true)
+    }
+}
+
+impl SynthPatch {
+    /// Compile the state that can be represented by numeric OCP controls alone.
+    pub fn to_ocp_params(&self) -> Result<Vec<(String, oc_dsl::ast::ParamValue)>, String> {
+        self.validate_state()?;
+        self.numeric_params(true)
     }
 
     /// Numeric export for a project preset that keeps its source file. State the
     /// numeric ABI cannot carry (custom tables, arpeggiator) is rebuilt from that
     /// file at load, so it is not a reason to refuse the export.
     pub fn to_project_params(&self) -> Result<Vec<(String, oc_dsl::ast::ParamValue)>, String> {
-        self.to_params(false)
+        self.validate_state()?;
+        self.numeric_params(false)
     }
 
-    fn to_params(
+    /// Check in-memory voice settings independently of a document or asset layout.
+    pub fn validate_state(&self) -> Result<(), String> {
+        if let Some(settings) = self.arpeggiator {
+            settings.validate().map_err(str::to_string)?;
+        }
+        validate_signal_patch(self)
+    }
+
+    fn numeric_params(
         &self,
         require_packaging: bool,
     ) -> Result<Vec<(String, oc_dsl::ast::ParamValue)>, String> {
-        self.validate()?;
-        let p = &self.patch;
+        let p = self;
         if require_packaging {
             if p.arpeggiator.is_some() {
                 return Err(
@@ -71,6 +89,14 @@ impl PatchDocument {
                 return Err(
                     "custom wavetable requires project asset packaging before OCP compilation"
                         .into(),
+                );
+            }
+            if p.sampler.is_some()
+                || p.granular.iter().any(Option::is_some)
+                || p.spectral.iter().any(Option::is_some)
+            {
+                return Err(
+                    "sample sources require a native state document, not numeric export".into(),
                 );
             }
         }
@@ -307,6 +333,9 @@ impl PatchDocument {
         }
         Ok(values)
     }
+}
+
+impl PatchDocument {
     /// Portable documents store their sample files beside the document.
     pub const PORTABLE_VERSION: u32 = 2;
 
@@ -317,9 +346,16 @@ impl PatchDocument {
             .sampler
             .iter()
             .flat_map(|sampler| sampler.regions.iter().map(|region| &region.sample))
-            .chain(patch.granular.iter().flatten().map(|source| &source.sample))
-            .chain(patch.spectral.iter().flatten().map(|source| &source.sample))
-            .filter(|path| !path.as_os_str().is_empty())
+            .chain(
+                patch
+                    .granular
+                    .iter()
+                    .flatten()
+                    .map(|source| &source.sample)
+                    .chain(patch.spectral.iter().flatten().map(|source| &source.sample))
+                    // Unassigned oscillator sources have no file to package.
+                    .filter(|path| !path.as_os_str().is_empty()),
+            )
             .map(PathBuf::as_path)
     }
 
@@ -335,47 +371,67 @@ impl PatchDocument {
                     .granular
                     .iter_mut()
                     .flatten()
-                    .map(|source| &mut source.sample),
+                    .map(|source| &mut source.sample)
+                    .filter(|path| !path.as_os_str().is_empty()),
             )
             .chain(
                 patch
                     .spectral
                     .iter_mut()
                     .flatten()
-                    .map(|source| &mut source.sample),
+                    .map(|source| &mut source.sample)
+                    .filter(|path| !path.as_os_str().is_empty()),
             )
-            .filter(|path| !path.as_os_str().is_empty())
     }
 
-    /// Convert validated file-relative sample names into runtime paths.
+    /// Read a portable patch file and resolve its samples beside that file.
+    pub fn read_at(document_path: &Path) -> Result<SynthPatch, String> {
+        let bytes = oc_audio::bounded_file::read_regular_state_file(document_path, MAX_BYTES)
+            .map_err(|error| {
+                format!(
+                    "could not read patch '{}': {error}",
+                    document_path.display()
+                )
+            })?;
+        Self::decode_json(&bytes)?.into_patch_at(document_path)
+    }
+
+    /// Validate the document and resolve file-relative sample names into runtime paths.
     pub fn into_patch_at(mut self, document_path: &Path) -> Result<SynthPatch, String> {
-        if self.version == Self::PORTABLE_VERSION {
-            let parent = document_path
-                .parent()
-                .ok_or("Patch document has no directory")?;
-            for sample in self.sample_paths_mut() {
-                check_portable_sample_name(sample)?;
-                let path = parent.join(&*sample);
-                if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
-                    return Err(format!(
-                        "Portable patch sample is missing or invalid: {}",
-                        path.display()
-                    ));
-                }
-                *sample = path;
+        self.validate()?;
+        let absolute = std::path::absolute(document_path).map_err(|error| {
+            format!(
+                "could not resolve patch '{}': {error}",
+                document_path.display()
+            )
+        })?;
+        let parent = absolute.parent().ok_or("Patch document has no directory")?;
+        for sample in self.sample_paths_mut() {
+            let path = parent.join(&*sample);
+            if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+                return Err(format!(
+                    "Portable patch sample is missing or invalid: {}",
+                    path.display()
+                ));
             }
+            *sample = path;
         }
         Ok(self.patch)
     }
 
     /// Parse a document within the size limit and sort LFO breakpoints.
     pub fn from_json(bytes: &[u8]) -> Result<Self, String> {
+        let document = Self::decode_json(bytes)?;
+        document.validate()?;
+        Ok(document)
+    }
+
+    fn decode_json(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() > MAX_BYTES {
             return Err("preset exceeds 32 MiB".into());
         }
         let mut document: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         document.patch.normalize_shapes();
-        document.validate()?;
         Ok(document)
     }
 
@@ -391,24 +447,18 @@ impl PatchDocument {
 
     /// Check arpeggiator settings, version and patch invariants.
     pub fn validate(&self) -> Result<(), String> {
-        if let Some(settings) = self.patch.arpeggiator {
-            settings.validate().map_err(str::to_string)?;
+        if self.version != Self::PORTABLE_VERSION {
+            return Err("unsupported OpenSynth document version".into());
         }
-        match self.version {
-            1 => {}
-            Self::PORTABLE_VERSION => {
-                for path in self.sample_paths() {
-                    check_portable_sample_name(path)?;
-                }
-            }
-            _ => return Err("unsupported OpenSynth document version".into()),
+        for path in self.sample_paths() {
+            check_portable_sample_name(path)?;
         }
         for text in [&self.name, &self.author, &self.category, &self.use_policy] {
-            if text.trim().is_empty() || text.len() > 1024 {
+            if text.trim().is_empty() || text.len() > MAX_METADATA_BYTES {
                 return Err("invalid preset metadata".into());
             }
         }
-        validate_signal_patch(&self.patch)
+        self.patch.validate_state()
     }
 }
 
@@ -608,7 +658,7 @@ mod tests {
     use super::*;
     fn document() -> PatchDocument {
         PatchDocument {
-            version: 1,
+            version: PatchDocument::PORTABLE_VERSION,
             name: "test".into(),
             author: "OpenCompose".into(),
             category: "test".into(),
@@ -619,7 +669,7 @@ mod tests {
     #[test]
     fn granular_domain_errors_refuse_the_complete_document() {
         let mut document = PatchDocument {
-            version: 1,
+            version: PatchDocument::PORTABLE_VERSION,
             name: "Grain fixture".into(),
             author: "Test".into(),
             category: "Granular".into(),
@@ -670,7 +720,7 @@ mod tests {
 
     #[test]
     fn default_patch_numeric_export_matches_concrete_schema_defaults() {
-        let params = document().to_project_params().unwrap();
+        let params = SynthPatch::default().to_project_params().unwrap();
         let mut checked = std::collections::HashSet::new();
         for (key, value) in &params {
             let Some(value) = value.as_f64() else {
@@ -742,19 +792,39 @@ mod tests {
 
     #[test]
     fn project_export_accepts_state_the_source_file_rebuilds() {
-        let mut d = document();
-        d.patch.custom_wavetable = Some(super::super::CustomWavetable {
-            samples: std::sync::Arc::new((0..64).map(|n| (n as f64 * 0.098).sin()).collect()),
-            frame_count: 1,
-            frame_size: 64,
-            imported_readout: false,
-            mips: Default::default(),
-        });
-        d.patch.oscillator_a_waveform = super::super::Waveform::Wavetable;
-        assert!(d.to_ocp_params().is_err());
-        let params = d.to_project_params().expect("project export");
+        let mut patch = SynthPatch {
+            custom_wavetable: Some(super::super::CustomWavetable {
+                samples: std::sync::Arc::new((0..64).map(|n| (n as f64 * 0.098).sin()).collect()),
+                frame_count: 1,
+                frame_size: 64,
+                imported_readout: false,
+                mips: Default::default(),
+            }),
+            oscillator_a_waveform: super::super::Waveform::Wavetable,
+            sampler: Some(crate::sampler::SamplerPatch {
+                regions: vec![
+                    serde_json::from_value(serde_json::json!({
+                        "sample": std::env::temp_dir().join("externally-resolved.wav")
+                    }))
+                    .unwrap(),
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(patch.to_ocp_params().is_err());
+        let params = patch.to_project_params().expect("project export");
         assert!(params.iter().any(|(key, value)| key == "osc.a.waveform"
             && *value == oc_dsl::ast::ParamValue::Number(4.0)));
+        patch.custom_wavetable = None;
+        assert!(
+            patch
+                .to_ocp_params()
+                .unwrap_err()
+                .contains("sample sources")
+        );
+        patch.gain = f64::NAN;
+        assert!(patch.to_project_params().unwrap_err().contains("gain"));
     }
 
     #[test]
@@ -783,9 +853,6 @@ mod tests {
         let mut d = document();
         d.patch.gain = f64::NAN;
         assert!(d.to_json().is_err());
-        d = document();
-        d.version = 3;
-        assert!(d.to_json().is_err());
         let mut v = serde_json::to_value(document()).unwrap();
         v["patch"]["polyphony"] = serde_json::json!(0);
         assert!(PatchDocument::from_json(&serde_json::to_vec(&v).unwrap()).is_err());
@@ -795,23 +862,97 @@ mod tests {
     }
 
     #[test]
+    fn runtime_gain_cannot_be_injected_into_a_saved_voice() {
+        let mut doc = document();
+        doc.patch.loudness_gain = 0.25;
+        let bytes = doc.to_json().unwrap();
+        let clean = PatchDocument::from_json(&bytes).unwrap();
+        assert_eq!(clean.patch.loudness_gain, 1.0);
+        let mut wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(wire["patch"].get("loudness_gain").is_none());
+        wire["patch"]["loudness_gain"] = serde_json::json!(3.0);
+        assert!(PatchDocument::from_json(&serde_json::to_vec(&wire).unwrap()).is_err());
+    }
+
+    #[test]
+    fn patch_storage_refuses_nonportable_versions() {
+        for version in [1, PatchDocument::PORTABLE_VERSION + 1] {
+            let mut document = document();
+            document.version = version;
+            assert!(
+                document
+                    .to_json()
+                    .unwrap_err()
+                    .contains("unsupported OpenSynth document version")
+            );
+            let raw = serde_json::to_vec(&document).unwrap();
+            assert!(
+                PatchDocument::from_json(&raw)
+                    .unwrap_err()
+                    .contains("unsupported OpenSynth document version")
+            );
+            assert!(
+                document
+                    .into_patch_at(Path::new("state.json"))
+                    .unwrap_err()
+                    .contains("unsupported OpenSynth document version")
+            );
+        }
+    }
+
+    #[test]
     fn portable_sample_paths_cannot_escape_the_document_folder() {
         use crate::sampler::SamplerPatch;
         let mut d = document();
-        d.version = PatchDocument::PORTABLE_VERSION;
         d.patch.sampler = Some(SamplerPatch {
             regions: vec![serde_json::from_value(serde_json::json!({"sample":"kit.wav"})).unwrap()],
             ..Default::default()
         });
         assert!(d.to_json().is_ok());
         for invalid in [
+            "",
             "../outside.wav",
             "/tmp/outside.wav",
             "folder\\outside.wav",
             "C:outside.wav",
+            "bad\0.wav",
         ] {
             *d.sample_paths_mut().next().unwrap() = invalid.into();
             assert!(d.to_json().is_err(), "{invalid}");
+            let raw = serde_json::to_vec(&d).unwrap();
+            assert!(PatchDocument::from_json(&raw).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn portable_sample_resolution_follows_the_document_and_refuses_missing_files() {
+        let dir = oc_test_support::temp_dir("opensynth-patch", "sibling-samples");
+        let source = dir.join("original");
+        let moved = dir.join("relocated");
+        std::fs::create_dir(&source).unwrap();
+        let mut d = document();
+        d.patch.sampler = Some(crate::sampler::SamplerPatch {
+            regions: vec![serde_json::from_value(serde_json::json!({"sample":"kit.wav"})).unwrap()],
+            ..Default::default()
+        });
+        std::fs::write(source.join("state.json"), d.to_json().unwrap()).unwrap();
+        let error = PatchDocument::read_at(&source.join("state.json")).unwrap_err();
+        assert!(
+            error.contains("Portable patch sample is missing or invalid"),
+            "{error}"
+        );
+        std::fs::write(source.join("kit.wav"), []).unwrap();
+        std::fs::rename(&source, &moved).unwrap();
+        let patch = PatchDocument::read_at(&moved.join("state.json")).unwrap();
+        assert_eq!(
+            patch.sampler.unwrap().regions[0].sample,
+            std::path::absolute(moved.join("kit.wav")).unwrap()
+        );
+        #[cfg(unix)]
+        {
+            std::fs::rename(moved.join("kit.wav"), dir.join("outside.wav")).unwrap();
+            std::os::unix::fs::symlink(dir.join("outside.wav"), moved.join("kit.wav")).unwrap();
+            assert!(PatchDocument::read_at(&moved.join("state.json")).is_err());
         }
     }
 
@@ -845,12 +986,35 @@ mod tests {
     }
 
     #[test]
+    fn partial_shape_overrides_see_the_same_inactive_values_after_capture() {
+        use oc_dsl::ast::ParamValue;
+        use std::sync::Arc;
+
+        let mut d = document();
+        Arc::make_mut(&mut d.patch.lfo_shape).y[3] = 0.75;
+        Arc::make_mut(&mut d.patch.extra_lfos[0].shape).curve[3] = 0.125;
+        let mut restored = PatchDocument::from_json(&d.to_json().unwrap()).unwrap();
+        let xs = ParamValue::Array(vec![0.0, 0.25, 0.75, 1.0]);
+        let overrides = vec![
+            ("lfo.shape.x".into(), xs.clone()),
+            ("lfo2.shape.x".into(), xs),
+        ];
+        restored.patch.apply_params(Some(&overrides));
+        d.patch.apply_params(Some(&overrides));
+        assert_eq!(restored.patch.lfo_shape.points, 4);
+        assert_eq!(restored.patch.lfo_shape, d.patch.lfo_shape);
+        assert_eq!(
+            restored.patch.extra_lfos[0].shape,
+            d.patch.extra_lfos[0].shape
+        );
+    }
+
+    #[test]
     fn json_load_sorts_lfo_breakpoints_with_their_values() {
         use super::super::LfoShape;
         use std::sync::Arc;
 
         let mut d = document();
-        d.version = PatchDocument::PORTABLE_VERSION;
         let expected =
             LfoShape::from_points(&[0.0, 0.25, 1.0], &[0.0, 1.0, 0.5], &[0.5, 0.75, 0.25]);
         let mut unsorted = expected;

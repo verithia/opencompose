@@ -222,21 +222,7 @@ pub(crate) fn builtin_parameter_hint(project: &oc_dsl::ast::Project, name: &str)
     ))
 }
 
-/// Parameter names the patch loader would silently ignore.
-pub(crate) fn unknown_synth_params(params: &[(String, Option<String>)]) -> Vec<String> {
-    let mut probe = oc_synth::synth::SynthPatch::default();
-    let mut unknown = std::collections::BTreeSet::new();
-    for (key, _) in params {
-        let file_key = matches!(
-            key.as_str(),
-            "wavetable.file" | "open_synth_state_file" | "serum_file" | "serum_root"
-        );
-        if !file_key && !oc_synth::synth::is_array_param(key) && !probe.set_param(key, 0.0) {
-            unknown.insert(key.clone());
-        }
-    }
-    unknown.into_iter().collect()
-}
+pub(crate) use oc_engine::preset::{unknown_synth_params, validate_synth_value};
 
 /// Validate changed effective parameters without blocking repair of old opaque keys.
 pub(crate) fn validate_synth_changes(
@@ -269,106 +255,6 @@ pub(crate) fn validate_synth_changes(
             }
             validate_synth_value(key, value)
                 .map_err(|error| format!("Preset '{}': {error}", preset.name))?;
-        }
-    }
-    Ok(())
-}
-
-/// Validate controls before mutation; recognized state and assets keep their
-/// loader-specific validation. Unsupported names are refused.
-pub(crate) fn validate_synth_value(
-    key: &str,
-    value: &oc_dsl::ast::ParamValue,
-) -> Result<(), String> {
-    use oc_dsl::ast::ParamValue as V;
-    use oc_engine::dsp::schema::synth::{self, SynthUnit as U, SynthValueKind as K};
-    let (unit, kind, min, max, enum_id) = if let Some(p) = synth::find_param(key) {
-        (p.unit, p.kind, p.min, p.max, p.enum_id)
-    } else if let Some((_, p)) = synth::find_family_field(key) {
-        (p.unit, p.kind, p.min, p.max, p.enum_id)
-    } else {
-        return if unknown_synth_params(&[(key.to_string(), None)]).is_empty() {
-            Ok(())
-        } else {
-            Err(format!(
-                "Unknown OpenSynth parameter '{key}'. Use devices_catalog with instrument builtin.open_synth for supported parameter names."
-            ))
-        };
-    };
-    let expected = if matches!(unit, U::Percent | U::Fraction) {
-        format!("unitless linear value in {min}..{max} (not dB or a percent suffix)")
-    } else {
-        format!("{:?} value in {min}..{max}", unit)
-    };
-    let error = || {
-        format!(
-            "Invalid OpenSynth parameter '{key}': expected {expected}; received {value:?}. Use devices_catalog with instrument builtin.open_synth and prefix '{key}' for the authoritative schema."
-        )
-    };
-    match kind {
-        K::String => {
-            return if matches!(value, V::String(_)) {
-                Ok(())
-            } else {
-                Err(error())
-            };
-        }
-        K::Array => {
-            return if matches!(value, V::Array(v) if v.iter().all(|n| n.is_finite())) {
-                Ok(())
-            } else {
-                Err(error())
-            };
-        }
-        _ => {}
-    }
-    // Synth FX type names are explicitly accepted by the loader, unlike
-    // arbitrary enum labels on ordinary numeric controls.
-    if key.starts_with("fx.")
-        && key.ends_with(".type")
-        && let V::String(label) = value
-    {
-        return if synth::synth_catalog()
-            .fx_types
-            .iter()
-            .any(|fx| fx.id == label)
-        {
-            Ok(())
-        } else {
-            Err(error())
-        };
-    }
-    let number = match value {
-        V::Number(n) => *n,
-        V::Db(n) if unit == U::Db => *n,
-        V::Frequency(n) if unit == U::Hz => *n,
-        V::Cents(n) if unit == U::Cents => *n,
-        V::Time(n) if unit == U::Seconds => *n,
-        V::Bool(flag) if kind == K::Bool => {
-            if *flag {
-                1.0
-            } else {
-                0.0
-            }
-        }
-        // Generic preset parsing retains % numerically, rather than dividing
-        // by 100. Reject it instead of silently changing a normalized control.
-        _ => return Err(error()),
-    };
-    if !number.is_finite() || number < min || number > max {
-        return Err(error());
-    }
-    if kind == K::Bool && number != 0.0 && number != 1.0 {
-        return Err(error());
-    }
-    if kind == K::Enum {
-        if number.fract() != 0.0 {
-            return Err(error());
-        }
-        if let Some(options) = enum_id.and_then(synth::find_enum)
-            && !options.options.iter().any(|o| o.id as f64 == number)
-        {
-            return Err(error());
         }
     }
     Ok(())

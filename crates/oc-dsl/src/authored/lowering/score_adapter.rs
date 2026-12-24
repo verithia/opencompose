@@ -24,7 +24,100 @@ fn detector_targets<'a>(mix: &'a OutputMix, targets: &mut BTreeMap<(&'a str, &'a
     }
 }
 
+fn definition_detector_targets<'a>(
+    content: &'a ClipContent,
+    targets: &mut BTreeMap<(&'a str, &'a str), bool>,
+) {
+    match content {
+        ClipContent::Instrument(content) => {
+            for mix in content
+                .instruments
+                .iter()
+                .filter_map(|part| part.main_mix.as_ref())
+            {
+                detector_targets(mix, targets);
+            }
+            for output in &content.outputs {
+                detector_targets(&output.mix, targets);
+            }
+        }
+        ClipContent::Sample(sample) => detector_targets(&sample.mix, targets),
+        ClipContent::Automation(_) => {}
+    }
+}
+
 impl Project {
+    /// Capture the actual authored preset, including an unplaced preset's
+    /// inserts. The playback score names voices per performance and keeps
+    /// their routed effects separately.
+    pub fn portable_synth_preset(
+        &self,
+        name: &str,
+    ) -> std::result::Result<score::PresetDef, String> {
+        crate::version::resolve(self.version.as_deref()).map_err(|error| error.to_string())?;
+        let definition = self
+            .presets
+            .iter()
+            .find(|preset| preset.name == name)
+            .ok_or_else(|| format!("Preset '{name}' was not found"))?;
+        if !matches!(
+            &definition.source,
+            PresetSource::Device {
+                kind: DeviceKind::Builtin,
+                plugin: Some(plugin),
+                ..
+            } if plugin == oc_device_schema::synth::SYNTH_PLUGIN_ID
+        ) {
+            return Err(format!("Preset '{name}' is not an OpenSynth patch"));
+        }
+        let mut chains = definition
+            .effects
+            .iter()
+            .filter(|out| !out.chain.is_empty());
+        let main = chains.next();
+        if main.is_some_and(|out| !out.selector.is_main_port()) || chains.next().is_some() {
+            return Err(format!(
+                "Preset '{name}' uses output-specific inserts. Move its inserts to the main output before sharing the patch."
+            ));
+        }
+        if main.is_some() {
+            let mut detectors = BTreeMap::new();
+            for bus in &self.buses {
+                detector_targets(&bus.mix, &mut detectors);
+            }
+            let mut uses = BTreeSet::new();
+            for clip in self.definitions() {
+                definition_detector_targets(&clip.content, &mut detectors);
+                if let ClipContent::Instrument(content) = &clip.content {
+                    uses.extend(
+                        content
+                            .instruments
+                            .iter()
+                            .filter(|part| part.preset == name)
+                            .map(|part| (clip.name.as_str(), part.name.as_str())),
+                    );
+                }
+            }
+            if let Some((clip, _)) = detectors.keys().find(|target| uses.contains(*target)) {
+                return Err(format!(
+                    "Preset '{name}' uses a project sidechain into clip '{clip}'. Remove the sidechain route or use the insert's internal detector before sharing the patch."
+                ));
+            }
+        }
+        let limits = crate::source_map::SourceLimits::default();
+        let mut budget = Budget {
+            work: limits.max_index_entries,
+            payload: limits.document.max_decoded_bytes,
+        };
+        let contextual = |error| format!("Cannot capture OpenSynth preset '{name}': {error}");
+        let mut captured =
+            preset(name, definition, ScorePurpose::Playback, &mut budget).map_err(contextual)?;
+        if let Some(main) = main {
+            captured.effects = mixer::effects(&main.chain, &mut budget).map_err(contextual)?;
+        }
+        Ok(captured)
+    }
+
     /// Build an ephemeral playback score. Never serialize this projection
     /// back into the authored document.
     pub fn lower(&self) -> Result<score::Project> {
@@ -73,23 +166,9 @@ impl Project {
             detector_targets(&bus.mix, &mut detectors);
         }
         for clip in self.definitions().filter(|clip| active.contains(&clip.id)) {
-            let lane = match &clip.content {
-                ClipContent::Instrument(content) => {
-                    for part in &content.instruments {
-                        if let Some(mix) = &part.main_mix {
-                            detector_targets(mix, &mut detectors);
-                        }
-                    }
-                    for output in &content.outputs {
-                        detector_targets(&output.mix, &mut detectors);
-                    }
-                    continue;
-                }
-                ClipContent::Sample(sample) => {
-                    detector_targets(&sample.mix, &mut detectors);
-                    continue;
-                }
-                ClipContent::Automation(lane) => lane,
+            definition_detector_targets(&clip.content, &mut detectors);
+            let ClipContent::Automation(lane) = &clip.content else {
+                continue;
             };
             if !matches!(lane.target.output_selector(), Some(OutputSelector::Port(_))) {
                 continue;

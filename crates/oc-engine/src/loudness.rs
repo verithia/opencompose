@@ -20,6 +20,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use md5::{Digest, Md5};
 
+pub use crate::preset::PROBE_RATE;
 use crate::render_parallel::RenderWorkerOptions;
 use crate::sf2::MAX_SF3_PREPARATION_WORKERS;
 
@@ -32,8 +33,6 @@ pub const REFERENCE_RMS_DB: f64 = -23.8;
 /// Largest correction in either direction. A near-silent patch is reported,
 /// not amplified into hiss.
 pub const MAX_TRIM_DB: f64 = 12.0;
-/// Rate every probe renders at, independent of the transport's output rate.
-pub const PROBE_RATE: u32 = 48_000;
 /// Engine-owned parameter that carries the trim into `load_project_patch`.
 ///
 /// A preset that names this parameter pins its own trim and is not measured.
@@ -970,7 +969,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("patch.json");
         let mut document = PatchDocument {
-            version: 1,
+            version: PatchDocument::PORTABLE_VERSION,
             name: "Probe fixture".into(),
             author: "OpenCompose".into(),
             category: "Test".into(),

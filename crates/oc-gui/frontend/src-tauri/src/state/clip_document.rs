@@ -21,6 +21,7 @@ use std::{
 
 mod delta;
 mod history;
+pub(crate) use history::CollectedClip;
 pub(crate) mod inspection;
 mod local;
 pub(crate) mod placement;

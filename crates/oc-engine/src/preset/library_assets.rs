@@ -1,11 +1,10 @@
 //! Immutable native patch dependencies owned by the user's preset library.
 
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use md5::{Digest, Md5};
-use oc_synth::synth::{PROJECT_ASSET_KEYS, document::PatchDocument, load_project_patch};
+use oc_synth::synth::document::PatchDocument;
 
 use super::SoundPreset;
 
@@ -36,25 +35,14 @@ impl Assets {
         &mut self,
         preset: &mut SoundPreset,
         project_dir: Option<&Path>,
-    ) -> Result<Option<String>, String> {
-        let asset_key = |key: &str| PROJECT_ASSET_KEYS.contains(&key);
-        let mut resources: Vec<_> = preset
-            .params
-            .iter()
-            .filter(|(key, _)| asset_key(key))
-            .cloned()
-            .collect();
-        if resources.is_empty() {
-            return Ok(None);
-        }
-        oc_synth::synth::anchor_project_patch_assets(&mut resources, project_dir)?;
+    ) -> Result<String, String> {
         let mut document = PatchDocument {
             version: PatchDocument::PORTABLE_VERSION,
             name: preset.name.trim().to_owned(),
             author: "OpenCompose".into(),
             category: preset.category.label().into(),
             use_policy: "User library snapshot".into(),
-            patch: load_project_patch(&resources, None)?,
+            patch: super::library_voice::capture(preset, project_dir)?,
         };
         for sample in document.sample_paths_mut() {
             let saved = self.copy(sample)?;
@@ -69,8 +57,7 @@ impl Assets {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or("Library asset filename is not UTF-8")?;
-        preset.params.retain(|(key, _)| !asset_key(key));
-        Ok(Some(state.into()))
+        Ok(state.into())
     }
 
     fn copy(&mut self, path: &Path) -> Result<PathBuf, String> {
@@ -138,15 +125,6 @@ impl Drop for Assets {
 }
 
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(limit as u64 + 1).read_to_end(&mut bytes))
-        .map_err(|error| format!("Cannot read preset asset {}: {error}", path.display()))?;
-    if bytes.len() > limit {
-        return Err(format!(
-            "Preset asset exceeds the collection limit: {}",
-            path.display()
-        ));
-    }
-    Ok(bytes)
+    oc_audio::bounded_file::read_regular_state_file(path, limit)
+        .map_err(|error| format!("Cannot read preset asset {}: {error}", path.display()))
 }

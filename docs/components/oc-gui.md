@@ -201,6 +201,15 @@ against the previous save epoch before adopting the new one. The backend
 captures that reply before unlocking for history relocation. Concurrent edits
 retain their own source and dirty state.
 
+The collector visits each declared OpenSynth state, including presets
+that no placed clip plays. Only managed voice files in the active library
+are eligible for relocation. The collector checks their sibling samples
+and stages all files before replacing the project. In a clip document
+the source edit touches only the matching preset value tokens. The save
+prepares the typed document, playback projection and a single reversible
+preset edit before publication. A collision or a stale document leaves
+the original references and history in place.
+
 The first explicit save of a headerless project stages the
 [resolved header](../versioning.md) with its typed document. The receipt
 updates the editor's source, saved identity and history position together

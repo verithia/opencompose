@@ -2,7 +2,7 @@ import type { ParameterRequestOwner } from "../stores/parameterAdmission";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import { Portal } from "solid-js/web";
 import "../styles/synth.css";
-import type { Effect, ParamValue, PresetDef } from "../types/project";
+import type { Effect, PresetDef } from "../types/project";
 import { Dropdown } from "./Dropdown";
 import { EffectsRack } from "./EffectsRack";
 import { FactoryPatchBrowser, type FactoryPatchInfo } from "./FactoryPatchBrowser";
@@ -30,6 +30,7 @@ import { store, type AbCandidateInput } from "../stores/project";
 import { importExternalPreset } from "../stores/api";
 import { beginParameterGesture, endOwnedUndoGesture, exportPatchBundle, importPatchBundle, type AbSnapshot, type UndoGestureToken } from "../stores/api";
 import { isSecondaryClick } from "../stores/gesture";
+import { paramValueToRawString as paramText } from "../utils/authoredAdapters";
 import {
   automateOwnedSynthParamAt,
   beginGuardedSynthParamGesture,
@@ -246,20 +247,9 @@ function factoryPatchInfos(library: FactoryPatchInfo[]): FactoryPatchInfo[] {
   ];
 }
 
-function paramText(value: ParamValue): string {
-  if ("Number" in value) return String(value.Number);
-  if ("Db" in value) return String(value.Db);
-  if ("Percentage" in value) return String(value.Percentage);
-  if ("Frequency" in value) return String(value.Frequency);
-  if ("Cents" in value) return String(value.Cents);
-  if ("Time" in value) return String(value.Time);
-  if ("String" in value) return value.String;
-  if ("Bool" in value) return value.Bool ? "1" : "0";
-  return "";
-}
-
 function storedValue(preset: PresetDef, name: string, fallback: number): number {
   const found = preset.params.find(([key]) => key === name);
+  if (found && "Bool" in found[1]) return found[1].Bool ? 1 : 0;
   const value = found ? Number.parseFloat(paramText(found[1])) : Number.NaN;
   return Number.isFinite(value) ? value : fallback;
 }

@@ -34,6 +34,12 @@ function snapshot(presets: PresetDef[] = [SYNTH]) {
   return makeSnapshot({ presets, tracks: [] });
 }
 
+const LIBRARY_BATCH = [
+  ["filter.cutoff", "740Hz"],
+  ["voice.mono", "true"],
+  ["lfo.shape.y", "[0.1, 0.8, 0.1]"],
+];
+
 function libraryListing(overrides: Record<string, unknown> = {}) {
   return {
     patches: [{
@@ -41,7 +47,11 @@ function libraryListing(overrides: Record<string, unknown> = {}) {
       category: "Bass",
       tags: ["user", "warm"],
       patch: "Neon Bass",
-      params: [["filter.cutoff", { Number: 740 }]],
+      params: [
+        ["filter.cutoff", { Frequency: 740 }],
+        ["voice.mono", { Bool: true }],
+        ["lfo.shape.y", { Array: [0.1, 0.8, 0.1] }],
+      ],
       effects: [LIBRARY_EFFECT],
     }],
     warnings: [],
@@ -125,7 +135,7 @@ describe("preset sharing", () => {
     fireEvent.click(screen.getByText("LOAD", { selector: "button" }));
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("import_patch_bundle", { path: "/tmp/shared.ocppatch" }));
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("set_preset_params_owned", expect.objectContaining({
-      patchLabel: "User Bass", effects: [LIBRARY_EFFECT],
+      patchLabel: "User Bass", params: LIBRARY_BATCH, effects: [LIBRARY_EFFECT],
     })));
   });
 });
@@ -246,7 +256,7 @@ describe("user library in the OpenSynth browser", () => {
       expect(args.replaceSynth).toBe(true);
       expect(args.patchLabel).toBe("User Bass");
       expect(args.effects).toEqual([LIBRARY_EFFECT]);
-      expect(args.params).toEqual([["filter.cutoff", "740"]]);
+      expect(args.params).toEqual(LIBRARY_BATCH);
     });
     // The header shows the project patch, with the library entry as its origin.
     await waitFor(() =>
@@ -279,7 +289,7 @@ describe("user library in the OpenSynth browser", () => {
       const args = call![1] as { params: [string, string | null][]; effects?: Effect[]; label: string };
       expect(args.label).toBe("User Bass");
       expect(args.effects).toEqual([LIBRARY_EFFECT]);
-      expect(args.params).toEqual([["filter.cutoff", "740"]]);
+      expect(args.params).toEqual(LIBRARY_BATCH);
     });
   });
 

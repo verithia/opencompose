@@ -53,16 +53,21 @@ A patch belongs to the project. It does not point back into the factory bank.
   and point the players at the copy. The copy and the original are independent,
   so editing one never changes the other.
 - **Save to library…** writes the effective patch to the user library under the
-  name you enter. A file-backed OpenSynth voice is saved as native state, together
-  with its wavetables and collected sample files, so it stays available when the
-  source project moves.
+  name you enter. The library saves the OpenSynth voice, including settings
+  you left at their defaults, the built-in effects, wavetables and any samples
+  it uses. You can reload it after moving the source project.
   - To move a library, copy its whole directory, including `assets/`, and set
     `OCP_PRESET_LIBRARY_DIR` to the new location before you launch the app.
     Existing projects remember the location they loaded from, so reload the
     library patch in those projects.
-  - Saving the project with **Save As…** to a different folder collects
-    the library states the project uses and stores project-relative paths in
-    the copy.
+  - **Save As…** copies project-relative voices and samples. When you
+    save to a new path, both clip and score projects copy OpenSynth
+    voices from the active library and their samples into
+    `media/patches/library/`. Keep this folder next to the saved project.
+    Other absolute paths still point to their original files.
+    In a clip project, undoing **Collect OpenSynth patches** restores
+    the original library references. Redo uses the local copies again.
+    To transfer a voice on its own, use **Share preset…**.
   - Removing a browser entry leaves its collected assets in place for projects
     that already use them.
   - Hosted effects still need their plugins and external content.
@@ -73,11 +78,19 @@ A patch belongs to the project. It does not point back into the factory bank.
   If the name is taken, the app adds a numbered copy. Hosted inserts still need
   their installed plugins and external content.
 
-  A compressor or another insert keyed from a project track or bus cannot travel
+  Library and shared presets cannot depend on a local plugin state file or an
+  external transfer curve. Embed the state or the curve before saving. A
+  compressor or another insert keyed from a project track or bus cannot travel
   in a self-contained preset. Before you share, remove the external sidechain
   source or switch the insert to its internal detector. The app also refuses to
   load a bundle that has an external key, because it would otherwise bind the key
   to an unrelated track on the receiving side.
+
+  The portable format carries a voice and a single main insert chain. Saving
+  reports settings it cannot represent, including a project-level pitch bend
+  range or separate insert chains on other outputs. Loading a voice leaves
+  the destination's controller settings in place. If the voice file or a
+  required sample is missing, the current preset and undo history stay intact.
 
 For an agent, the same operations are `preset_bundle_export` and
 `preset_bundle_import`. They exchange numbered files through the `handoff/`
@@ -133,8 +146,10 @@ history.
 
 The library lives in `~/.opencompose/presets`, or in the directory named by
 `OCP_PRESET_LIBRARY_DIR`. Each patch is stored as a `.ocp-preset` file holding
-its name, category, tags, source label, parameters, and effect chain. Saves are
-written atomically so an interrupted save leaves the previous file intact.
+its name, category, tags, source label, parameters and effect chain. For
+OpenSynth the entry also refers to the voice state in `assets/`. Keep this
+directory with the entry, or use **Share preset…** for a single file. If a
+save fails, the previous entry stays intact.
 
 Saving under an existing name replaces that entry. Two names that sanitize to
 the same filename receive distinct suffixes so neither overwrites the other.

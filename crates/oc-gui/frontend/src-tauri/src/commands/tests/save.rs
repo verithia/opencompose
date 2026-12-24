@@ -405,15 +405,15 @@ fn a_plain_save_leaves_playback_alone() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), inner.dsl_source);
 }
 
-#[test]
-fn save_as_adopts_library_patch_paths_and_keeps_them_on_the_next_save() {
+const LIBRARY_VOICE: &str = "11111111111111111111111111111111.json";
+
+fn library_voice() -> (tempfile::TempDir, std::path::PathBuf, Vec<u8>) {
     use oc_synth::synth::{SynthPatch, document::PatchDocument};
 
     let library = tempfile::tempdir().unwrap();
     let assets = library.path().join("assets");
     std::fs::create_dir(&assets).unwrap();
-    let patch_name = "11111111111111111111111111111111.json";
-    let patch = assets.join(patch_name);
+    let patch = assets.join(LIBRARY_VOICE);
     let sample = oc_engine::wav::mono_wav_bytes(&[0.25; 8_000], 8_000).unwrap();
     std::fs::write(assets.join("voice.wav"), &sample).unwrap();
     let document = PatchDocument {
@@ -433,28 +433,169 @@ fn save_as_adopts_library_patch_paths_and_keeps_them_on_the_next_save() {
         },
     };
     std::fs::write(&patch, document.to_json().unwrap()).unwrap();
+    (library, patch, sample)
+}
+
+fn render_voice(project: &oc_dsl::ast::Project, root: &Path) -> Vec<f32> {
+    let mut cache = oc_engine::render_cache::RenderCache::new();
+    cache.set_resource_root(Some(root.to_path_buf()));
+    cache
+        .render_full(
+            project,
+            Path::new("unused.sf2"),
+            8_000,
+            &mut Default::default(),
+        )
+        .unwrap()
+}
+
+#[test]
+fn clip_save_as_to_a_sibling_collects_only_managed_voices_and_refuses_a_stale_copy() {
+    use crate::state::{AppState, clip_document::Candidate};
+    use std::{fs, sync::Arc};
+
+    let (library, patch, _) = library_voice();
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("Source.ocp");
+    let target = dir.path().join("Copy.ocp");
+    let managed = serde_json::to_string(&patch).unwrap();
+    let other = serde_json::to_string(&dir.path().join(LIBRARY_VOICE)).unwrap();
+    let source = format!(
+        "{SONG}@preset a | source: builtin, plugin: \"builtin.open_synth\"\n  params: {{open_synth_state_file: {managed}}}\n@preset b | source: builtin, plugin: \"builtin.open_synth\"\n  params: {{open_synth_state_file: {other}}}\n@clip unused | length: 1q\n"
+    );
+    fs::write(&original, &source).unwrap();
+    let state = Arc::new(AppState::new());
+    {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        let parsed = Candidate::parse(source.clone()).unwrap();
+        crate::commands::install_clip_project(&mut inner, original.clone(), parsed, false).unwrap();
+    }
+    let save = |path: &Path| {
+        let request = snapshot_for_save(Some(path.display().to_string()), &state).unwrap();
+        save_with_retirement(request, &state, library.path(), || {})
+    };
+    let copy = dir.path().join("media/patches/library").join(LIBRARY_VOICE);
+    save(&original).unwrap();
+    assert_eq!(fs::read_to_string(&original).unwrap(), source);
+    assert!(!copy.exists());
+    let concurrent = Arc::clone(&state);
+    crate::project_resources::AFTER_STAGE.set(Some(Box::new(move || {
+        concurrent.lock_inner().bump_revision();
+    })));
+    assert!(save(&target).is_err());
+    assert!(!copy.exists());
+    assert!(!target.exists());
+    assert_eq!(state.lock_inner().dsl_source, source);
+    assert!(save(&target).unwrap().repointed);
+    assert_eq!(fs::read(copy).unwrap(), fs::read(&patch).unwrap());
+    assert_eq!(
+        fs::read_to_string(target).unwrap(),
+        source.replace(
+            &managed,
+            &format!("\"media/patches/library/{LIBRARY_VOICE}\"")
+        )
+    );
+}
+
+#[test]
+fn clip_save_as_collects_library_voices_and_publishes_the_same_source() {
+    use crate::commands::install_clip_project;
+    use crate::state::{AppState, clip_document::Candidate};
+    use std::fs;
+    let (library, patch, sample) = library_voice();
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("Source.ocp");
+    let quoted = serde_json::to_string(&patch).unwrap();
+    let source = format!(
+        "// Keep {quoted}\r\n@project \"Portable\"\r\n@preset voice | source: builtin, plugin: \"builtin.open_synth\"\r\n  params: {{open_synth_state_file: {quoted}}} // Voice\r\n@preset spare | source: builtin, plugin: \"builtin.open_synth\", params: {{open_synth_state_file: {quoted}}}\r\n@clip line\r\n  - lead | preset: voice\r\n    C4 q\r\n@track keys\r\n  clip: line [0 - 1]\r\n"
+    );
+    fs::write(&original, &source).unwrap();
+    let open = |path: &Path| {
+        let state = AppState::new();
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        let parsed = Candidate::parse(fs::read_to_string(path).unwrap()).unwrap();
+        install_clip_project(&mut inner, path.to_path_buf(), parsed, false).unwrap();
+        drop(inner);
+        state
+    };
+    let state = open(&original);
+    let reference = render_voice(&state.lock_inner().project, dir.path());
+    let moved = dir.path().join("portable");
+    fs::create_dir(&moved).unwrap();
+    let target = moved.join("Copy.ocp");
+    let save = || {
+        let request = snapshot_for_save(Some(target.display().to_string()), &state).unwrap();
+        save_with_retirement(request, &state, library.path(), || {})
+    };
+    let assets = moved.join("media/patches/library");
+    fs::create_dir_all(&assets).unwrap();
+    fs::write(assets.join("voice.wav"), b"collision").unwrap();
+    assert!(save().is_err());
+    assert!(!target.exists());
+    assert!(!assets.join(LIBRARY_VOICE).exists());
+    assert_eq!(fs::read(assets.join("voice.wav")).unwrap(), b"collision");
+    assert_eq!(state.lock_inner().dsl_source, source);
+    fs::remove_file(assets.join("voice.wav")).unwrap();
+    let saved = save().unwrap();
+    assert!(saved.published && saved.repointed);
+    assert_eq!(saved.revision, state.lock_inner().revision);
+    let receipt = &serde_json::to_value(&saved).unwrap()["snapshot"];
+    assert_eq!(receipt["revision"], saved.revision);
+    assert_eq!(receipt["save_epoch"], saved.save_epoch);
+    assert!(receipt["edit_patch"].is_object());
+    assert_eq!(fs::read_to_string(&original).unwrap(), source);
+    let stamped = oc_dsl::version::source_for_save(&source, None)
+        .unwrap()
+        .into_owned();
+    let expected = stamped.replace(
+        &format!("open_synth_state_file: {quoted}"),
+        &format!("open_synth_state_file: \"media/patches/library/{LIBRARY_VOICE}\""),
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), expected);
+    assert_eq!(fs::read(assets.join("voice.wav")).unwrap(), sample);
+    assert_eq!(
+        fs::read(assets.join(LIBRARY_VOICE)).unwrap(),
+        fs::read(&patch).unwrap()
+    );
+    {
+        let mut inner = state.lock_inner();
+        assert_eq!(inner.dsl_source, expected);
+        inner.undo_step().unwrap();
+        assert_eq!(inner.dsl_source, stamped);
+        inner.redo_step().unwrap();
+        assert_eq!(inner.dsl_source, expected);
+        assert!(!inner.dirty);
+    }
+    drop(library);
+    save_document(None, &state, None).unwrap();
+    assert_eq!(fs::read_to_string(&target).unwrap(), expected);
+    assert_eq!(render_voice(&state.lock_inner().project, &moved), reference);
+    drop(state);
+    let reopened = open(&target);
+    let mut inner = reopened.lock_inner();
+    assert_eq!(inner.dsl_source, expected);
+    assert_eq!(render_voice(&inner.project, &moved), reference);
+    inner.undo_step().unwrap();
+    inner.redo_step().unwrap();
+    assert_eq!(inner.dsl_source, expected);
+}
+
+#[test]
+fn save_as_adopts_library_patch_paths_and_keeps_them_on_the_next_save() {
+    let (library, patch, sample) = library_voice();
+    let patch_name = LIBRARY_VOICE;
     let (dir, state) = saved_state("save-as-library");
     let source = format!(
         "@project \"Portable\"\n  tempo: 120 // Keep this comment\n@preset voice\n  source: builtin\n  plugin: \"builtin.open_synth\"\n  params: {{open_synth_state_file: \"{}\"}}\n@track lead | preset: voice, instrument: synth/lead_square\n  @phrase note [1:1 - 2:1]\n    C4 q\n",
         patch.display()
     );
-    let render = |project: &oc_dsl::ast::Project, root: &Path| {
-        let mut cache = oc_engine::render_cache::RenderCache::new();
-        cache.set_resource_root(Some(root.to_path_buf()));
-        cache
-            .render_full(
-                project,
-                Path::new("unused.sf2"),
-                8_000,
-                &mut Default::default(),
-            )
-            .unwrap()
-    };
     let reference = {
         let mut inner = state.lock_inner();
         inner.project = oc_dsl::parse(&source).unwrap();
         inner.dsl_source = source.into();
-        render(&inner.project, dir.path())
+        render_voice(&inner.project, dir.path())
     };
 
     let moved = dir.path().join("portable");
@@ -485,7 +626,7 @@ fn save_as_adopts_library_patch_paths_and_keeps_them_on_the_next_save() {
         sample
     );
     let reopened = oc_dsl::parse(&saved).unwrap();
-    assert_eq!(reference, render(&reopened, &moved));
+    assert_eq!(reference, render_voice(&reopened, &moved));
     assert_eq!(state.lock_inner().dsl_source, saved);
 }
 

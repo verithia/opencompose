@@ -4,7 +4,9 @@ use super::{
     clip_effects::{authored_to_param_value, param_identity, param_value_to_authored},
     clip_reply::EditReply,
     clip_scoped::{Base, Ids, edit_staged, target},
-    shared::{parse_effect_type, parse_param_value},
+    shared::{
+        check_replacement_state, parse_effect_type, parse_param_value, replacement_state_path,
+    },
     synth::{MacroLearnResult, MacroLearnStatus},
 };
 use crate::state::{
@@ -27,6 +29,8 @@ use tauri::State;
 #[serde(deny_unknown_fields)]
 pub(crate) struct EffectInput {
     pub(crate) effect_type: String,
+    #[serde(default)]
+    pub(crate) label: Option<String>,
     #[serde(default)]
     pub(crate) bypass: bool,
     #[serde(default)]
@@ -322,7 +326,7 @@ fn build_effects(
         }
         out.push(Effect {
             id: EffectId(ids.next()?),
-            label: None,
+            label: entry.label.clone(),
             device,
             attributes,
         });
@@ -342,14 +346,14 @@ fn upsert_attr(
     }
 }
 
-fn is_opensynth_preset(preset: &PresetDefinition) -> bool {
+pub(super) fn is_opensynth_preset(preset: &PresetDefinition) -> bool {
     matches!(
         &preset.source,
         PresetSource::Device { plugin, .. } if plugin.as_deref() == Some(oc_synth::synth::PLUGIN_ID)
     )
 }
 
-fn stage(
+pub(super) fn stage(
     mut project: Project,
     session: Option<&ClipSession>,
     request: Request,
@@ -604,7 +608,19 @@ pub(crate) async fn apply(state: &AppState, request: Request) -> Result<EditRepl
         state,
         base,
         label,
-        move |project, session, _, _| stage(project, session, request).map(|(cand, _)| cand),
+        move |project, session, _, root| {
+            if let Action::SetParams {
+                params,
+                replace_synth: true,
+                ..
+            } = &request.action
+                && let Some(path) = replacement_state_path(params)
+            {
+                check_replacement_state(path, root)
+                    .map_err(|error| Issue::refusal("clip.patch_state", error))?;
+            }
+            stage(project, session, request).map(|(candidate, _)| candidate)
+        },
         |_| Ok(()),
     )
     .await
@@ -683,6 +699,73 @@ mod tests {
         }
         let base = Base::capture(&state.lock_inner());
         (dir, state, base)
+    }
+
+    #[tokio::test]
+    async fn whole_patch_load_with_an_unsupported_state_preserves_authored_source_and_undo() {
+        let source = r#"@ocp "0.1.0"
+@project "Preset Test"
+@preset lead | source: builtin, plugin: "builtin.open_synth"
+  params: {filter.cutoff: 2000Hz}
+"#;
+        let (dir, state, base) = open_state(source);
+        let library = oc_engine::preset::PresetLibrary::at(dir.path());
+        let preset = crate::commands::patch::capture_sound_preset(
+            &state.lock_inner(),
+            "lead",
+            "Library lead",
+            None,
+            vec![],
+        )
+        .unwrap();
+        library.save_project_patch(&preset, None, false).unwrap();
+        let saved = library.scan().presets.pop().unwrap();
+        let (_, ParamValue::String(path)) = saved
+            .params
+            .iter()
+            .find(|(key, _)| key == "open_synth_state_file")
+            .unwrap()
+        else {
+            panic!("library patch must store a native voice");
+        };
+        let path = std::path::Path::new(path);
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        document["version"] = 1.into();
+        std::fs::write(path, serde_json::to_vec(&document).unwrap()).unwrap();
+        let before = {
+            let inner = state.lock_inner();
+            (inner.dsl_source.clone(), inner.undo.undo_entries().len())
+        };
+        let relative = path.strip_prefix(dir.path()).unwrap().to_str().unwrap();
+        let result = apply(
+            &state,
+            Request {
+                base,
+                preset_name: "lead".into(),
+                action: Action::SetParams {
+                    params: vec![("open_synth_state_file".into(), Some(relative.into()))],
+                    replace_synth: true,
+                    effects: Some(vec![]),
+                    patch_label: Some(saved.name),
+                },
+            },
+        )
+        .await;
+        let Err(issue) = result else {
+            panic!("an unsupported native patch must not be published");
+        };
+        assert_eq!(issue.code, "clip.patch_state");
+        assert!(
+            issue
+                .message
+                .contains("unsupported OpenSynth document version"),
+            "{issue:?}"
+        );
+        let inner = state.lock_inner();
+        assert_eq!(Base::capture(&inner), base);
+        assert_eq!(inner.dsl_source, before.0);
+        assert_eq!(inner.undo.undo_entries().len(), before.1);
     }
 
     #[tokio::test]

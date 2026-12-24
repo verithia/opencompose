@@ -949,6 +949,11 @@ pub(crate) fn parse_target(s: &str) -> Result<Target, String> {
 
 pub(crate) fn parse_param_value(param_value: &str) -> Result<ast::ParamValue, String> {
     let trimmed = param_value.trim();
+    if trimmed.starts_with('"')
+        && let Ok(text) = serde_json::from_str::<String>(trimmed)
+    {
+        return Ok(ast::ParamValue::String(text));
+    }
     let lower = trimmed.to_lowercase();
 
     if let Some(stripped) = trimmed.strip_suffix("dB")
@@ -991,6 +996,9 @@ pub(crate) fn parse_param_value(param_value: &str) -> Result<ast::ParamValue, St
     }
     if trimmed.starts_with('[') && trimmed.ends_with(']') {
         let body = &trimmed[1..trimmed.len() - 1];
+        if body.trim().is_empty() {
+            return Ok(ast::ParamValue::Array(Vec::new()));
+        }
         let values = body
             .split(',')
             .map(|value| value.trim().parse::<f64>())
@@ -1006,6 +1014,23 @@ pub(crate) fn parse_param_value(param_value: &str) -> Result<ast::ParamValue, St
         return Ok(ast::ParamValue::Bool(false));
     }
     Ok(ast::ParamValue::String(param_value.to_string()))
+}
+
+/// Find the state path that an incoming whole-patch replacement will write.
+pub(super) fn replacement_state_path(params: &[(String, Option<String>)]) -> Option<&str> {
+    params
+        .iter()
+        .rev()
+        .find(|(key, _)| key.trim() == "open_synth_state_file")
+        .and_then(|(_, raw)| raw.as_deref())
+        .filter(|raw| !raw.trim().is_empty())
+}
+
+/// Use the same checked native document loader as playback before publishing a patch.
+pub(super) fn check_replacement_state(raw: &str, root: Option<&Path>) -> Result<(), String> {
+    let value = parse_param_value(raw)?;
+    oc_synth::synth::load_project_patch(&[("open_synth_state_file".into(), value)], root)
+        .map(|_| ())
 }
 
 pub(crate) fn parse_effect_type(s: &str) -> Result<ast::EffectType, String> {

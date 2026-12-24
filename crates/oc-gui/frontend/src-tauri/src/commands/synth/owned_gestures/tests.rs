@@ -266,6 +266,50 @@ fn observe(inner: &AppStateInner) -> Observed {
 }
 
 #[test]
+fn whole_patch_load_with_a_missing_library_state_preserves_score_and_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = loaded();
+    let library = oc_engine::preset::PresetLibrary::at(dir.path());
+    let preset = crate::commands::patch::capture_sound_preset(
+        &state.lock_inner(),
+        "Lead",
+        "Library lead",
+        None,
+        vec![],
+    )
+    .unwrap();
+    library.save_project_patch(&preset, None, false).unwrap();
+    let saved = library.scan().presets.pop().unwrap();
+    let (_, ast::ParamValue::String(path)) = saved
+        .params
+        .iter()
+        .find(|(key, _)| key == "open_synth_state_file")
+        .unwrap()
+    else {
+        panic!("library patch must store a native voice");
+    };
+    std::fs::remove_file(path).unwrap();
+    let request = PresetParameterBatch {
+        params: vec![("open_synth_state_file".into(), Some(path.clone()))],
+        replace_synth: true,
+        patch_label: Some(saved.name),
+        ticket: Some(state.patch_load.begin()),
+        ..batch("0.1")
+    };
+    let owner = state
+        .lock_inner()
+        .undo
+        .begin_owned_gesture(UndoScope::Preset)
+        .unwrap();
+    let before = observe(&state.lock_inner());
+    let error = apply_parameter_batch(&state, request, Some(&owner)).unwrap_err();
+    assert!(error.contains("Synth asset not found"), "{error}");
+    let inner = state.lock_inner();
+    assert_eq!(observe(&inner), before);
+    assert!(inner.undo.is_owned_gesture_active(&owner));
+}
+
+#[test]
 fn owned_synth_mutations_queued_before_same_name_document_replacement_are_refused() {
     let state = loaded();
     let stale = state

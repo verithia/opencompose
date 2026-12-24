@@ -128,6 +128,14 @@ impl PreparedHeader {
         let std::borrow::Cow::Owned(stamped) = stamped else {
             return Ok(None);
         };
+        Self::from_stamped(stamped, written, clip).map(Some)
+    }
+
+    pub(crate) fn from_stamped(
+        stamped: String,
+        written: Option<&str>,
+        clip: Option<&oc_dsl::authored::Project>,
+    ) -> Result<Self, String> {
         let version = oc_dsl::version::resolve(written)
             .map_err(|error| error.to_string())?
             .number();
@@ -143,12 +151,12 @@ impl PreparedHeader {
                 .map_err(|error| error.to_string())?;
             (stamped.into(), None, Some(parsed.source_map().clone()))
         };
-        Ok(Some(Self {
+        Ok(Self {
             source,
             version,
             clip,
             score_map,
-        }))
+        })
     }
 
     /// Install only the source and its version spelling. The project was

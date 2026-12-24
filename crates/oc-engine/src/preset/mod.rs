@@ -22,10 +22,19 @@ pub mod hosted_parameters;
 
 pub mod library;
 mod library_assets;
+mod library_voice;
+mod portability;
+mod synth_value;
 
 use serde::{Deserialize, Serialize};
 
 pub use library::{LibraryEntry, LibraryScan, PresetLibrary, SaveOutcome};
+pub use portability::validate_portable_inserts;
+pub use synth_value::{unknown_synth_params, validate_synth_value};
+
+/// Fixed sample rate for preset probes, independent of the playback device.
+/// Comparing insert settings must also work in builds without a plugin host.
+pub const PROBE_RATE: u32 = 48_000;
 
 // ============================================================================
 // Core types
@@ -312,13 +321,10 @@ impl PresetRegistry {
 
     /// Save a preset to the user library.
     pub fn save_to_library(&mut self, preset: &SoundPreset) -> Result<SaveOutcome, String> {
-        let outcome = PresetLibrary::default().save(preset)?;
-        self.library.retain(|entry| entry.name != preset.name);
-        let mut stored = preset.clone();
-        stored.tier = PresetTier::UserLibrary;
-        stored.id = format!("library:{}", preset.name);
-        self.library.push(stored);
-        Ok(outcome)
+        let saved = PresetLibrary::default().save_with_snapshot(preset)?;
+        self.library.retain(|entry| entry.name != saved.preset.name);
+        self.library.push(saved.preset);
+        Ok(saved.outcome)
     }
 
     /// Remove a preset from the user library.

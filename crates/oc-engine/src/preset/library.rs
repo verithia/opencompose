@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use oc_dsl::ast::{Effect, ParamValue};
 use serde::{Deserialize, Serialize};
 
-use super::{PresetTier, SoundPreset};
+use super::{PresetBackend, PresetTier, SoundPreset};
 
 /// Extension every library entry uses.
 pub const LIBRARY_FILE_EXTENSION: &str = "ocp-preset";
@@ -177,6 +177,13 @@ fn factory_key(name: &str) -> String {
 pub enum SaveOutcome {
     Created,
     Replaced,
+}
+
+/// Published record with the file references the library reader would return.
+pub(super) struct SavedPreset {
+    pub(super) outcome: SaveOutcome,
+    pub(super) preset: SoundPreset,
+    usage: PatchUsage,
 }
 
 /// One scan of the library directory.
@@ -414,8 +421,12 @@ impl PresetLibrary {
     /// suffix instead of overwriting the other patch. An overwrite keeps the
     /// favourite flag and last-used stamp the user already set.
     pub fn save(&self, preset: &SoundPreset) -> Result<SaveOutcome, String> {
+        self.save_with_snapshot(preset).map(|saved| saved.outcome)
+    }
+
+    pub(super) fn save_with_snapshot(&self, preset: &SoundPreset) -> Result<SavedPreset, String> {
         let _lock = self.write_lock()?;
-        self.save_unlocked(preset, None)
+        self.save_project_patch_unlocked(preset, None)
     }
 
     /// Save a project-local patch, optionally overwriting.
@@ -433,6 +444,7 @@ impl PresetLibrary {
             ));
         }
         self.save_project_patch_unlocked(preset, project_dir)
+            .map(|saved| saved.outcome)
     }
 
     /// Import a shared patch without replacing the recipient's library entries.
@@ -449,26 +461,33 @@ impl PresetLibrary {
             }
             preset.name = format!("{base} ({index})");
         }
-        self.save_project_patch_unlocked(&preset, None)?;
-        let scan = self.scan();
-        scan.presets
-            .iter()
-            .find(|entry| entry.name == preset.name)
-            .map(|entry| LibraryEntry::from_scan(entry, &scan))
-            .ok_or_else(|| "Could not read the imported library patch".into())
+        let saved = self.save_project_patch_unlocked(&preset, None)?;
+        let mut entry = LibraryEntry::from(&saved.preset);
+        entry.favorite = saved.usage.favorite;
+        entry.last_used_at = saved.usage.last_used_at;
+        Ok(entry)
     }
 
     fn save_project_patch_unlocked(
         &self,
         preset: &SoundPreset,
         project_dir: Option<&Path>,
-    ) -> Result<SaveOutcome, String> {
+    ) -> Result<SavedPreset, String> {
+        if preset.name.trim().is_empty() {
+            return Err("Preset name cannot be empty".into());
+        }
         let mut snapshot = preset.clone();
         let mut assets = super::library_assets::Assets::new(&self.dir);
-        let library_state = assets.snapshot(&mut snapshot, project_dir)?;
-        let outcome = self.save_unlocked(&snapshot, library_state)?;
+        let library_state = if matches!(&snapshot.backend, PresetBackend::BuiltinPlugin { plugin_id } if plugin_id == oc_synth::synth::PLUGIN_ID)
+        {
+            super::portability::materialize_inserts(&mut snapshot)?;
+            Some(assets.snapshot(&mut snapshot, project_dir)?)
+        } else {
+            None
+        };
+        let saved = self.save_unlocked(snapshot, library_state)?;
         assets.retain();
-        Ok(outcome)
+        Ok(saved)
     }
 
     fn write_lock(&self) -> Result<std::fs::File, String> {
@@ -488,13 +507,10 @@ impl PresetLibrary {
 
     fn save_unlocked(
         &self,
-        preset: &SoundPreset,
+        mut preset: SoundPreset,
         library_state: Option<String>,
-    ) -> Result<SaveOutcome, String> {
+    ) -> Result<SavedPreset, String> {
         let name = preset.name.trim();
-        if name.is_empty() {
-            return Err("Preset name cannot be empty".into());
-        }
         let mut path = self.file_for(name);
         let mut outcome = SaveOutcome::Created;
         if path.exists() {
@@ -518,12 +534,18 @@ impl PresetLibrary {
             PatchUsage::default()
         };
 
-        let mut stored = preset.clone();
-        stored.name = name.to_string();
-        stored.tier = PresetTier::UserLibrary;
-        stored.id = library_id(name);
-        let record = StoredPreset {
-            preset: stored,
+        let state_path = library_state
+            .as_deref()
+            .map(|state| {
+                self.collected_state(state)
+                    .ok_or("Missing collected patch state")
+            })
+            .transpose()?;
+        preset.id = library_id(name);
+        preset.name = name.to_string();
+        preset.tier = PresetTier::UserLibrary;
+        let mut record = StoredPreset {
+            preset,
             library_state,
             favorite: usage.favorite,
             last_used_at: usage.last_used_at,
@@ -536,7 +558,17 @@ impl PresetLibrary {
             record.preset.name,
             path.display()
         );
-        Ok(outcome)
+        if let Some(path) = state_path {
+            record
+                .preset
+                .params
+                .push(("open_synth_state_file".into(), ParamValue::String(path)));
+        }
+        Ok(SavedPreset {
+            outcome,
+            preset: record.preset,
+            usage,
+        })
     }
 
     /// Set the favourite flag on the file holding `name`. Returns whether the
@@ -877,13 +909,33 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_keeps_params_and_provenance() {
+    fn sparse_capture_resolves_defaults_and_keeps_typed_parameters() {
+        use oc_synth::synth::{SynthPatch, document::PatchDocument, load_project_patch};
+
         let temp = TempLibrary::new("round-trip");
         let library = temp.library.clone();
-        assert_eq!(
-            library.save(&synth_preset("Dust Pad")).unwrap(),
-            SaveOutcome::Created
-        );
+        let mut original = synth_preset("Dust Pad");
+        original.params.extend([
+            ("filter.model".into(), ParamValue::Number(11.0)),
+            ("amp.attack".into(), ParamValue::Time(0.025)),
+            ("osc.a.detune".into(), ParamValue::Cents(42.0)),
+            ("output.loudness_trim_db".into(), ParamValue::Db(-6.0)),
+            (
+                "lfo.shape.x".into(),
+                ParamValue::Array(vec![1.0, 0.25, 0.0]),
+            ),
+            ("fx.2.type".into(), ParamValue::String("drive".into())),
+            ("fx.2.drive".into(), ParamValue::Number(0.65)),
+            ("fx.4.type".into(), ParamValue::String("delay".into())),
+            ("fx.4.enabled".into(), ParamValue::Bool(false)),
+            ("fx.4.time".into(), ParamValue::Time(0.125)),
+            ("fxmod.1.source".into(), ParamValue::Number(1.0)),
+            ("fxmod.1.fx_index".into(), ParamValue::Number(1.0)),
+            ("fxmod.1.amount".into(), ParamValue::Number(0.2)),
+        ]);
+        let expected = load_project_patch(&original.params, None).unwrap();
+        assert_eq!(expected.fx.len(), 2);
+        assert_eq!(library.save(&original).unwrap(), SaveOutcome::Created);
 
         let scan = library.scan();
         assert!(scan.warnings.is_empty(), "{:?}", scan.warnings);
@@ -893,7 +945,87 @@ mod tests {
         assert_eq!(preset.tier, PresetTier::UserLibrary);
         assert_eq!(preset.id, "library:Dust Pad");
         assert_eq!(preset.patch.as_deref(), Some("Glass Pad"));
-        assert_eq!(preset.params, synth_preset("Dust Pad").params);
+        for pair in original
+            .params
+            .iter()
+            .filter(|(key, _)| !key.starts_with("fx."))
+        {
+            assert!(
+                preset.params.contains(pair),
+                "missing typed override {pair:?}"
+            );
+        }
+        assert!(
+            preset
+                .params
+                .contains(&("fx.2.time".into(), ParamValue::Time(0.125)))
+        );
+        let state = preset
+            .params
+            .iter()
+            .find_map(|(key, value)| match (key.as_str(), value) {
+                ("open_synth_state_file", ParamValue::String(path)) => Some(path),
+                _ => None,
+            })
+            .expect("even a sparse preset has a frozen base document");
+        let document = PatchDocument::from_json(&std::fs::read(state).unwrap()).unwrap();
+        assert_eq!(document.version, PatchDocument::PORTABLE_VERSION);
+        assert!(document.sample_paths().next().is_none());
+        // The arrays apply to the frozen source order exactly once.
+        assert_eq!(document.patch.lfo_shape, SynthPatch::default().lfo_shape);
+        let actual = load_project_patch(&preset.params, None).unwrap();
+        assert_eq!(actual.loudness_gain, expected.loudness_gain);
+        assert_eq!(
+            serde_json::to_value(&actual).unwrap(),
+            serde_json::to_value(&expected).unwrap()
+        );
+
+        let moved_root = tempfile::tempdir().unwrap();
+        let moved_dir = moved_root.path().join("presets");
+        std::fs::rename(library.dir(), &moved_dir).unwrap();
+        let moved = PresetLibrary::at(moved_dir).scan().presets.pop().unwrap();
+        let copy = TempLibrary::new("copied-sparse");
+        let imported = copy.library.import_project_patch(moved).unwrap();
+        drop(moved_root);
+        let copied = load_project_patch(&imported.params, None).unwrap();
+        assert_eq!(copied.loudness_gain, expected.loudness_gain);
+        assert_eq!(
+            serde_json::to_value(&copied).unwrap(),
+            serde_json::to_value(&expected).unwrap()
+        );
+    }
+
+    #[test]
+    fn invalid_controls_cannot_replace_or_import_a_library_patch() {
+        let temp = TempLibrary::new("bad-voice");
+        let library = &temp.library;
+        let original = synth_preset("Kept");
+        library.save(&original).unwrap();
+        let file = library.file_for("Kept");
+        let contents = std::fs::read(&file).unwrap();
+        let asset_count = || {
+            std::fs::read_dir(library.dir().join("assets"))
+                .unwrap()
+                .count()
+        };
+        let before = asset_count();
+        for (bad_key, bad_value) in [
+            ("filter.model", ParamValue::Number(100.0)),
+            ("amp.attack", ParamValue::Frequency(0.25)),
+            ("lfo.shape.y", ParamValue::Array(vec![2.0])),
+            ("fx.3.time", ParamValue::Time(0.125)),
+        ] {
+            let mut bad = original.clone();
+            bad.params.push((bad_key.into(), bad_value));
+            assert!(
+                library.save_project_patch(&bad, None, true).is_err(),
+                "{bad_key}"
+            );
+            assert!(library.import_project_patch(bad).is_err(), "{bad_key}");
+            assert_eq!(std::fs::read(&file).unwrap(), contents);
+            assert_eq!(asset_count(), before);
+            assert_eq!(library.scan().presets.len(), 1);
+        }
     }
 
     #[test]
@@ -945,7 +1077,7 @@ mod tests {
         std::fs::write(&sample, &bytes).unwrap();
         let source_doc = root.path().join("state.json");
         let mut document = PatchDocument {
-            version: 1,
+            version: PatchDocument::PORTABLE_VERSION,
             name: "Original".into(),
             author: "Fixture".into(),
             category: "Synth".into(),
@@ -954,7 +1086,7 @@ mod tests {
                 sampler: Some(SamplerPatch {
                     regions: vec![
                         serde_json::from_value::<SampleRegion>(
-                            serde_json::json!({"sample":sample}),
+                            serde_json::json!({"sample":"source.wav"}),
                         )
                         .unwrap(),
                     ],
@@ -988,10 +1120,24 @@ mod tests {
             crate::wav::mono_wav_bytes(&[0.4; 64], 48_000).unwrap(),
         )
         .unwrap();
-        document.patch.sampler.as_mut().unwrap().regions.push(
-            serde_json::from_value(serde_json::json!({"sample":root.path().join("missing.wav")}))
-                .unwrap(),
+        let mut invalid_metadata = preset.clone();
+        invalid_metadata.name = "x".repeat(1025);
+        let error = library
+            .save_project_patch(&invalid_metadata, Some(root.path()), false)
+            .unwrap_err();
+        assert!(error.contains("invalid preset metadata"), "{error}");
+        assert_eq!(
+            assets(),
+            2,
+            "a failed document rolls back its copied sample"
         );
+        document
+            .patch
+            .sampler
+            .as_mut()
+            .unwrap()
+            .regions
+            .push(serde_json::from_value(serde_json::json!({"sample":"missing.wav"})).unwrap());
         write(&document);
         assert!(
             library
@@ -1027,7 +1173,7 @@ mod tests {
         assert_eq!(library.save(&changed).unwrap(), SaveOutcome::Replaced);
         let scan = library.scan();
         assert_eq!(scan.presets.len(), 1);
-        assert_eq!(scan.presets[0].params, changed.params);
+        assert!(scan.presets[0].params.starts_with(&changed.params));
     }
 
     #[test]
@@ -1165,7 +1311,7 @@ mod tests {
         assert_eq!(library.save(&changed).unwrap(), SaveOutcome::Replaced);
 
         let scan = library.scan();
-        assert_eq!(scan.presets[0].params, changed.params);
+        assert!(scan.presets[0].params.starts_with(&changed.params));
         assert_eq!(
             scan.usage.get("Kept"),
             Some(&PatchUsage {

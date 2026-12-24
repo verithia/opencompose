@@ -8,12 +8,12 @@ use std::path::Path;
 use flate2::{Compression, write::GzEncoder};
 use oc_dsl::ast::ParamValue;
 use oc_engine::preset::{LibraryEntry, PresetBackend, PresetLibrary, SoundPreset};
-use oc_synth::synth::{PROJECT_ASSET_KEYS, document::PatchDocument};
+use oc_synth::synth::PROJECT_ASSET_KEYS;
 use tauri::Manager;
 
 use crate::state::AppState;
 
-use super::patch::{preset_library, sound_preset_from_project};
+use super::patch::{capture_sound_preset, preset_library};
 use super::shared::{project_root, run_blocking};
 
 mod agent;
@@ -39,8 +39,8 @@ pub async fn export_patch_bundle(
         let state = app.state::<AppState>();
         let inner = state.lock_inner();
         (
-            sound_preset_from_project(
-                &inner.project,
+            capture_sound_preset(
+                &inner,
                 &preset_name,
                 &preset_name,
                 category.as_deref(),
@@ -89,7 +89,6 @@ fn stage_export(
     project_dir: Option<&Path>,
     parent: &Path,
 ) -> Result<tempfile::NamedTempFile, String> {
-    dependencies::validate(preset)?;
     let staged = tempfile::tempdir().map_err(|error| error.to_string())?;
     let library = PresetLibrary::at(staged.path());
     library.save_project_patch(preset, project_dir, false)?;
@@ -145,6 +144,8 @@ fn import(source: &Path, destination: &PresetLibrary) -> Result<LibraryEntry, St
     {
         return Err("The bundle is not an OpenSynth preset".into());
     }
+    let assets = root.join("assets");
+    let mut state = None;
     for (key, value) in &preset.params {
         if !PROJECT_ASSET_KEYS.contains(&key.as_str()) {
             continue;
@@ -153,16 +154,15 @@ fn import(source: &Path, destination: &PresetLibrary) -> Result<LibraryEntry, St
             return Err("Invalid bundled patch state".into());
         };
         let path = Path::new(value);
-        if key != "open_synth_state_file" || path.parent() != Some(root.join("assets").as_path()) {
+        if key != "open_synth_state_file" || path.parent() != Some(assets.as_path()) {
             return Err("The bundle refers to an external instrument file".into());
         }
-        let mut bytes = Vec::new();
-        File::open(path)
-            .and_then(|file| file.take(32 * 1024 * 1024 + 1).read_to_end(&mut bytes))
-            .map_err(|error| error.to_string())?;
-        if PatchDocument::from_json(&bytes)?.version != PatchDocument::PORTABLE_VERSION {
-            return Err("The bundle contains an unsupported patch state".into());
+        if state.replace(path).is_some() {
+            return Err("The bundle contains more than one OpenSynth patch state".into());
         }
+    }
+    if state.is_none() {
+        return Err("The bundle has no portable OpenSynth patch state".into());
     }
     destination.import_project_patch(preset)
 }
@@ -222,8 +222,9 @@ fn asset_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::patch::sound_preset_from_project;
     use oc_synth::sampler::SamplerPatch;
-    use oc_synth::synth::{OpenSynth, SynthPatch, load_project_patch};
+    use oc_synth::synth::{OpenSynth, SynthPatch, document::PatchDocument, load_project_patch};
 
     #[test]
     fn shared_patch_bundle_reopens_after_the_original_samples_are_removed() {
@@ -237,7 +238,7 @@ mod tests {
         )
         .unwrap();
         let document = PatchDocument {
-            version: 1,
+            version: PatchDocument::PORTABLE_VERSION,
             name: "Shared".into(),
             author: "Fixture".into(),
             category: "Synth".into(),
@@ -246,7 +247,7 @@ mod tests {
                 oscillator_a_level: 0.0,
                 sampler: Some(SamplerPatch {
                     regions: vec![
-                        serde_json::from_value(serde_json::json!({"sample":wave})).unwrap(),
+                        serde_json::from_value(serde_json::json!({"sample":"source.wav"})).unwrap(),
                     ],
                     ..Default::default()
                 }),
@@ -297,8 +298,15 @@ mod tests {
         fs::remove_file(&archive).unwrap();
         assert_eq!(first.name, "Shared");
         assert_eq!(second.name, "Shared (2)");
+        assert_eq!(first.effects.len(), 1);
+        let saved_gain = &first.effects[0];
+        let source_gain = &preset.effects[0];
+        assert_eq!(saved_gain.effect_type, source_gain.effect_type);
+        assert_eq!(saved_gain.bypass, source_gain.bypass);
+        assert!(saved_gain.params.starts_with(&source_gain.params));
+        assert!(saved_gain.params.len() > source_gain.params.len());
         for patch in recipient.scan().presets {
-            assert_eq!(patch.effects, preset.effects);
+            assert_eq!(patch.effects, first.effects);
             assert_eq!(reference, render(&patch.params, None));
         }
 
@@ -323,7 +331,7 @@ mod tests {
             let inner = receiver.lock_inner();
             let loaded = &inner.project.presets[0];
             assert_eq!(loaded.name, "Receiver");
-            assert_eq!(loaded.effects, preset.effects);
+            assert_eq!(loaded.effects, first.effects);
             assert_eq!(reference, render(&loaded.params, None));
             assert_eq!(
                 oc_dsl::parse(&inner.dsl_source).unwrap().presets,
@@ -332,6 +340,69 @@ mod tests {
         }
         receiver.lock_inner().undo_step().unwrap();
         assert_eq!(receiver.lock_inner().project.presets, old.presets);
+    }
+
+    #[test]
+    fn authored_bundle_captures_the_unplaced_preset_and_reloads_its_inserts_and_shape() {
+        use crate::commands::install_clip_project;
+        use crate::state::clip_document::Candidate;
+
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("song.ocp");
+        let source = r#"@ocp "0.1.0"
+@project "Portable patch"
+@preset Source | source: builtin, plugin: "builtin.open_synth"
+  params: {lfo.shape: 1, lfo.shape.points: 3, lfo.shape.y: [0.1, 0.8, 0.1], filter.cutoff: 740Hz}
+  effects:
+    - room | chorus: mix=36%
+@preset Receiver | source: builtin, plugin: "builtin.open_synth"
+  params: {osc.a.level: 0.2}
+"#;
+        fs::write(&destination, source).unwrap();
+        let state = AppState::new();
+        let (before, revision) = {
+            let mut inner = state.lock_inner();
+            inner.audio.set_automatic_preload(false);
+            install_clip_project(
+                &mut inner,
+                destination,
+                Candidate::parse(source.into()).unwrap(),
+                false,
+            )
+            .unwrap();
+            let snapshot = capture_sound_preset(&inner, "Source", "Source", None, vec![]).unwrap();
+            (snapshot, inner.revision)
+        };
+        let exported =
+            serde_json::to_value(export_bundle_for_agent(&state, "Source", revision).unwrap())
+                .unwrap();
+        import_bundle_for_agent(
+            &state,
+            Path::new(exported["path"].as_str().unwrap()),
+            "Receiver",
+            revision,
+            "panel",
+        )
+        .unwrap();
+        let mut inner = state.lock_inner();
+        let received = capture_sound_preset(&inner, "Receiver", "Receiver", None, vec![]).unwrap();
+        assert_eq!(received.effects[0].label.as_deref(), Some("room"));
+        assert!(
+            received.effects[0]
+                .params
+                .starts_with(&before.effects[0].params)
+        );
+        assert!(received.effects[0].params.len() > before.effects[0].params.len());
+        assert!(
+            received
+                .params
+                .contains(&("lfo.shape.y".into(), ParamValue::Array(vec![0.1, 0.8, 0.1]),))
+        );
+        let resolved =
+            |params| serde_json::to_value(load_project_patch(params, None).unwrap()).unwrap();
+        assert_eq!(resolved(&received.params), resolved(&before.params));
+        inner.undo_step().unwrap();
+        assert_eq!(inner.dsl_source, source);
     }
 
     #[test]
