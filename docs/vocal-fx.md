@@ -250,18 +250,17 @@ the pre-delay belongs to the wet return, not to the dry path.
 ## Real-time safety
 
 All three allocate in `new` only. `process` touches scalar state, biquads and
-fixed delay lines; no locks, threads or per-block allocation. The doubler
-allocates one mono delay window of `30 + 10 ms`; the ducked send allocates a
-stereo window of `40 ms`; the exciter has no delay line of its own beyond the
-shared FIR. All three are invariant to the host block size (tests process 97-
+fixed delay lines. The Doubler allocates one mono delay window for up to 30 ms
+of base delay, 3 ms of modulation and 60 ms of drift. Ducked Send allocates a
+40 ms stereo window. Exciter uses the shared FIR. All three are invariant to the host block size (tests process 97-
 and 480-frame blocks and require the same output).
 
 ## Failure modes
 
-- **Doubler, detune at a held note.** The read-rate offset is clamped at
-  ±60 ms. At 20 cents a note held longer than about 5 s one way stops drifting
-  and holds its delay; at 5 cents the window is about 20 s. That is deliberate:
-  the alternative is running off the delay line and clicking.
+- **Doubler, detune at a held note.** At 20 cents a receding voice can stretch
+  its delay for about 5 seconds before reaching the 60 ms drift limit. At
+  5 cents it can move for about 21 seconds. An advancing voice can reach its
+  one-frame minimum earlier.
 - **Doubler, delay at the ends.** At 8 or 30 ms the spread collapses to zero
   because the law shrinks the voice spacing to stay inside 8–30 ms; at the very
   ends the voices become one.

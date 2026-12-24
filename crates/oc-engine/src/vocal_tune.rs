@@ -17,7 +17,8 @@ use oc_dsl::ast::{
 use oc_dsl::timing::ProjectClock;
 use oc_dsp::vocal_analysis::{VocalFrame, VocalNote};
 use oc_dsp::vocal_shift::{
-    self, ShiftConfig, ShiftCurve, ShiftReport, ShiftSegment, TimeConfig, TimeEdit, TimeReport,
+    self, FormantSegment, ShiftConfig, ShiftCurve, ShiftReport, ShiftSegment, TimeConfig, TimeEdit,
+    TimeReport,
 };
 
 use crate::vocal_analysis::{ClipAnalysis, VocalAnalysisKey};
@@ -29,7 +30,7 @@ use crate::vocal_snap::{self, SnapConfig, SnapOutcome};
 /// the shifter alone also invalidates an older bake. 3 added automatic targets
 /// (scale snap and reference matching) and formant displacement; 4 added
 /// note-level timing (move and length change); 5 adds vibrato editing.
-pub const BAKE_VERSION: u32 = 5;
+pub const BAKE_VERSION: u32 = 6;
 /// A stored anchor this close to a detected onset is the same note.
 pub const ANCHOR_TOLERANCE_SECONDS: f64 = 0.030;
 /// Notes below this confidence are left untouched and reported.
@@ -447,6 +448,20 @@ fn retune_frames(tune: &VocalTune, note: &ResolvedNote, sample_rate: u32) -> usi
     (seconds * f64::from(sample_rate)).round() as usize
 }
 
+/// Frame bounds in detected note order, before any note moves.
+fn detected_spans(notes: &[VocalNote], rate: f64, frames: usize) -> Vec<(usize, usize)> {
+    let mut cursor = 0;
+    notes
+        .iter()
+        .map(|note| {
+            let start = ((note.start_s * rate).round() as usize).clamp(cursor, frames);
+            let end = ((note.end_s * rate).round() as usize).clamp(start, frames);
+            cursor = end;
+            (start, end)
+        })
+        .collect()
+}
+
 /// The resolved shifts as one curve over the clip's detected note spans.
 ///
 /// Each note covers exactly its destination span, so a bypassed, stale,
@@ -461,10 +476,15 @@ pub fn shift_curve(
     resolved: &ResolvedTune,
     notes: &[VocalNote],
 ) -> Result<ShiftCurve, String> {
-    let rate = f64::from(sample_rate);
+    let mut destinations = detected_spans(notes, f64::from(sample_rate), frames);
+    for entry in &resolved.timing {
+        if let Some(destination) = destinations.get_mut(entry.detected_index) {
+            *destination = (entry.target.0.min(frames), entry.target.1.min(frames));
+        }
+    }
     let all = resolved.all_notes();
     let mut segments: Vec<(ShiftSegment, Option<usize>)> = Vec::with_capacity(all.len());
-    let mut cursor = 0;
+    let mut formants = Vec::new();
     for note in all {
         let formant = note.formant_cents;
         let cents = note.shift_cents.unwrap_or(0.0);
@@ -474,40 +494,33 @@ pub fn shift_curve(
         let Some(index) = note.detected_index else {
             continue;
         };
-        let Some(detected) = notes.get(index) else {
+        let Some(&(start, end)) = destinations.get(index) else {
             continue;
         };
-        let source_start = ((detected.start_s * rate).round().max(0.0) as usize).max(cursor);
-        let source_end = ((detected.end_s * rate).round().max(0.0) as usize).min(frames);
-        if source_end <= source_start + 1 {
+        if end.saturating_sub(start) <= 1 {
             continue;
         }
-        // A timing edit moves the note, so its pitch segment follows it to the
-        // destination span; a note without one keeps its detected span.
-        let (start, end) = resolved
-            .timing
-            .iter()
-            .find(|entry| entry.detected_index == index)
-            .map_or((source_start, source_end), |entry| {
-                (entry.target.0.min(frames), entry.target.1.min(frames))
-            });
-        let start = start.max(cursor);
-        if end <= start + 1 {
-            continue;
-        }
-        cursor = end;
         let retune = retune_frames(tune, note, sample_rate);
         match &note.vibrato {
-            Some(edit) => push_vibrato_segments(
-                &mut segments,
-                start,
-                end,
-                cents as f32,
-                formant as f32,
-                edit,
-                retune,
-                sample_rate,
-            ),
+            Some(edit) => {
+                push_vibrato_segments(
+                    &mut segments,
+                    start,
+                    end,
+                    cents as f32,
+                    edit,
+                    retune,
+                    sample_rate,
+                );
+                if formant != 0.0 {
+                    formants.push(FormantSegment {
+                        start,
+                        end,
+                        cents: formant as f32,
+                        ramp_frames: Some(retune),
+                    });
+                }
+            }
             None => segments.push((
                 ShiftSegment {
                     start,
@@ -520,6 +533,7 @@ pub fn shift_curve(
         }
     }
     ShiftCurve::from_ramped_segments(frames, &segments)
+        .and_then(|curve| curve.with_formant_segments(formants))
         .map_err(|error| format!("pitch shift curve: {error}"))
 }
 
@@ -529,13 +543,11 @@ pub fn shift_curve(
 /// vibrato shape. `retune` becomes an envelope over the note edges; interior
 /// segments use a one-hop slew so the contour is smooth without rounding off
 /// the measured depth.
-#[allow(clippy::too_many_arguments)]
 fn push_vibrato_segments(
     segments: &mut Vec<(ShiftSegment, Option<usize>)>,
     start: usize,
     end: usize,
     base: f32,
-    formant: f32,
     edit: &VibratoEdit,
     retune: usize,
     sample_rate: u32,
@@ -560,19 +572,10 @@ fn push_vibrato_segments(
             0.5 - 0.5 * (std::f64::consts::PI * (distance / retune as f64).min(1.0)).cos()
         };
         let cents = (f64::from(base) + f64::from(edit.cents[index])) * gain;
-        let formant_cents = f64::from(formant) * gain;
-        if cents == 0.0 && formant_cents == 0.0 {
+        if cents == 0.0 {
             continue;
         }
-        segments.push((
-            ShiftSegment {
-                start: begin,
-                end: finish,
-                cents: cents as f32,
-                formant_cents: formant_cents as f32,
-            },
-            Some(hop),
-        ));
+        segments.push((ShiftSegment::new(begin, finish, cents as f32), Some(hop)));
     }
 }
 
@@ -1424,17 +1427,7 @@ fn resolve_timing(
     let rate = f64::from(analysis.target_rate);
     let frames = (analysis.duration_s * rate).round().max(0.0) as usize;
     let notes = &analysis.analysis.notes;
-    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(notes.len());
-    let mut cursor = 0_usize;
-    for note in notes {
-        let start = ((note.start_s * rate).round().max(0.0) as usize)
-            .max(cursor)
-            .min(frames);
-        let end = (note.end_s * rate).round().max(0.0) as usize;
-        let end = end.min(frames).max(start);
-        spans.push((start, end));
-        cursor = end;
-    }
+    let spans = detected_spans(notes, rate, frames);
     let cap = tune.max_move_seconds.max(0.0);
     let mut timing: Vec<ResolvedTiming> = Vec::new();
     for (index, note) in tune.notes.iter().enumerate() {
@@ -1912,20 +1905,10 @@ pub(crate) fn render_window_with_key(
     };
     let (key, window) =
         crate::vocal_analysis::clip_stereo_playback(project, clip, sample_rate, root)?;
-    let analysis = crate::vocal_analysis::analyze_clip(
-        project,
-        clip,
-        sample_rate,
-        root,
-        &oc_dsp::vocal_analysis::DetectorParams::default(),
-        None,
-    )?;
+    let analysis = crate::vocal_analysis::analyze_window(project, clip, key.clone(), &window)?;
     let reference_analysis = analyse_reference(project, tune, sample_rate, root)?;
     let resolved =
         resolve_tune_with_reference(project, clip, tune, &analysis, reference_analysis.as_ref())?;
-    if key.stamp() != resolved.analysis_key.stamp() {
-        return Err("The input changed during tune analysis".into());
-    }
     let bake_key =
         BakeKey::for_resolved(&resolved, tune, reference_analysis.as_ref().map(|r| &r.key))?;
     let frames = window.len() / 2;

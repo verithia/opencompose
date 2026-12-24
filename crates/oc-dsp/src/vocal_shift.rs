@@ -34,7 +34,7 @@ pub const MAX_SHIFT_CENTS: f32 = 1_200.0;
 
 /// Bump when a change to this module can move an output sample; bakes and
 /// caches outside it key on this value and must miss after a bump.
-pub const ALGO_VERSION: u32 = 3;
+pub const ALGO_VERSION: u32 = 4;
 
 /// Largest formant shift the envelope pass is designed for (±12 semitones).
 /// Beyond this the request is clamped; the reshape stays finite but the
@@ -46,12 +46,12 @@ pub const MAX_FORMANT_CENTS: f32 = 1_200.0;
 /// broken (-52.8 dBc). Callers clamp here and warn; the DSP accepts the range.
 pub const HONEST_FORMANT_CENTS: f32 = 300.0;
 
-/// Envelope analysis window, in seconds at the input rate, rounded up to a
-/// power of two (42.7 ms at 48 kHz). Long enough for ~6 periods of a 140 Hz
+/// Envelope analysis window as a duration (2,048 frames at 48 kHz), snapped
+/// to the nearest power of two. Long enough for ~6 periods of a 140 Hz
 /// voice, short enough to follow a consonant. The estimate is taken from the
 /// unshifted take: the PSOLA path preserves that envelope, and measuring the
 /// shifted comb instead splits F2 into grain sidebands.
-const FORMANT_WINDOW_S: f64 = 0.0427;
+const FORMANT_WINDOW_S: f64 = 2048.0 / 48_000.0;
 /// STFT hop as a fraction of the envelope window (5.3 ms at 48 kHz).
 const FORMANT_HOP_DIVISOR: usize = 8;
 /// Cepstral lifter: quefrency below this is envelope, above it is excitation.
@@ -113,6 +113,16 @@ impl ShiftSegment {
     }
 }
 
+/// A single envelope filter and its note-level edge slew.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FormantSegment {
+    pub start: usize,
+    pub end: usize,
+    pub cents: f32,
+    /// `None` uses the call-wide default.
+    pub ramp_frames: Option<usize>,
+}
+
 /// The shift curve: sorted, non-overlapping segments; frames outside them are
 /// zero (= pass the input through untouched).
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -122,6 +132,7 @@ pub struct ShiftCurve {
     /// Per-segment slew in frames, parallel to `segments`; an empty vector or a
     /// `None` entry uses [`ShiftConfig::ramp_frames`].
     ramps: Vec<Option<usize>>,
+    formants: Vec<FormantSegment>,
 }
 
 impl ShiftCurve {
@@ -131,6 +142,7 @@ impl ShiftCurve {
             frames,
             segments: Vec::new(),
             ramps: Vec::new(),
+            formants: Vec::new(),
         }
     }
 
@@ -144,6 +156,7 @@ impl ShiftCurve {
             frames,
             segments: vec![ShiftSegment::new(0, frames, cents)],
             ramps: Vec::new(),
+            formants: Vec::new(),
         }
     }
 
@@ -164,6 +177,15 @@ impl ShiftCurve {
                 formant_cents,
             }],
             ramps: Vec::new(),
+            formants: (formant_cents != 0.0)
+                .then_some(FormantSegment {
+                    start: 0,
+                    end: frames,
+                    cents: formant_cents,
+                    ramp_frames: None,
+                })
+                .into_iter()
+                .collect(),
         }
     }
 
@@ -193,7 +215,7 @@ impl ShiftCurve {
     ) -> Result<Self, ShiftError> {
         let mut ordered: Vec<(ShiftSegment, Option<usize>)> = Vec::new();
         for (segment, ramp) in entries {
-            if !segment.cents.is_finite() {
+            if !segment.cents.is_finite() || !segment.formant_cents.is_finite() {
                 return Err(ShiftError::NonFiniteCents);
             }
             if segment.start >= segment.end {
@@ -220,12 +242,53 @@ impl ShiftCurve {
         }
         ordered.retain(|(segment, _)| segment.cents != 0.0 || segment.formant_cents != 0.0);
         let ramps: Vec<Option<usize>> = ordered.iter().map(|(_, ramp)| *ramp).collect();
+        let formants = ordered
+            .iter()
+            .filter(|(segment, _)| segment.formant_cents != 0.0)
+            .map(|(segment, ramp)| FormantSegment {
+                start: segment.start,
+                end: segment.end,
+                cents: segment.formant_cents,
+                ramp_frames: *ramp,
+            })
+            .collect();
         let segments: Vec<ShiftSegment> = ordered.into_iter().map(|(segment, _)| segment).collect();
         Ok(Self {
             frames,
             segments,
             ramps,
+            formants,
         })
+    }
+
+    /// Add note-level envelope spans to the curve. Their geometry is
+    /// independent of the pitch segments, which may tile a vibrato contour.
+    pub fn with_formant_segments(
+        mut self,
+        formants: impl IntoIterator<Item = FormantSegment>,
+    ) -> Result<Self, ShiftError> {
+        for mut segment in formants {
+            if !segment.cents.is_finite() {
+                return Err(ShiftError::NonFiniteCents);
+            }
+            if segment.start >= segment.end {
+                return Err(ShiftError::EmptySegment);
+            }
+            segment.end = segment.end.min(self.frames);
+            if segment.start < segment.end && segment.cents != 0.0 {
+                segment.cents = segment.cents.clamp(-MAX_FORMANT_CENTS, MAX_FORMANT_CENTS);
+                self.formants.push(segment);
+            }
+        }
+        self.formants.sort_by_key(|segment| segment.start);
+        if self
+            .formants
+            .windows(2)
+            .any(|pair| pair[0].end > pair[1].start)
+        {
+            return Err(ShiftError::OverlappingSegments);
+        }
+        Ok(self)
     }
 
     /// Frames per channel the curve was built for.
@@ -248,15 +311,15 @@ impl ShiftCurve {
 
     /// Target formant cents at `frame` without the synthesis ramp.
     pub fn formant_at(&self, frame: usize) -> f32 {
-        self.segments
+        self.formants
             .iter()
             .find(|segment| frame >= segment.start && frame < segment.end)
-            .map_or(0.0, |segment| segment.formant_cents)
+            .map_or(0.0, |segment| segment.cents)
     }
 
     /// True when the whole buffer would pass through untouched.
     pub fn is_silent(&self) -> bool {
-        self.segments.is_empty()
+        self.segments.is_empty() && self.formants.is_empty()
     }
 
     /// Expand to one value per frame with the synthesis slew applied.
@@ -267,18 +330,9 @@ impl ShiftCurve {
     /// it. Zero spans therefore stay exactly zero, which is what lets them
     /// pass through bit for bit.
     fn ramped(&self, ramp: usize) -> Vec<f64> {
-        self.ramped_field(ramp, |segment| segment.cents)
-    }
-
-    /// Formant curve with the same slew rules as the pitch curve.
-    fn formant_ramped(&self, ramp: usize) -> Vec<f64> {
-        self.ramped_field(ramp, |segment| segment.formant_cents)
-    }
-
-    fn ramped_field(&self, ramp: usize, value: impl Fn(&ShiftSegment) -> f32) -> Vec<f64> {
         let mut out = vec![0.0_f64; self.frames];
         for segment in &self.segments {
-            out[segment.start..segment.end].fill(f64::from(value(segment)));
+            out[segment.start..segment.end].fill(f64::from(segment.cents));
         }
         for (index, segment) in self.segments.iter().enumerate() {
             let slew = self.ramps.get(index).copied().flatten().unwrap_or(ramp);
@@ -343,8 +397,8 @@ impl ShiftConfig {
     /// Defaults for `sample_rate`, rounded to whole frames.
     pub fn new(sample_rate: u32) -> Self {
         let rate = f64::from(sample_rate.max(1));
-        let mut formant_window_frames = (rate * FORMANT_WINDOW_S).round().max(16.0) as usize;
-        formant_window_frames = formant_window_frames.next_power_of_two();
+        let window_exponent = (rate * FORMANT_WINDOW_S).log2().round().max(4.0) as u32;
+        let formant_window_frames = 1 << window_exponent;
         Self {
             ramp_frames: (rate * RAMP_S).round() as usize,
             crossfade_frames: (rate * CROSSFADE_S).round() as usize,
@@ -436,8 +490,10 @@ pub struct ShiftReport {
     pub boundary_step_ratio: f32,
     /// Largest absolute output sample.
     pub peak: f32,
-    /// Frames with a non-zero formant target after the ramp.
+    /// Frames in spans with a nonzero formant target.
     pub formant_frames: usize,
+    /// Frames where a formant filter had support and ran.
+    pub formant_wet_frames: usize,
     /// Frames where the envelope correction hit its dB clamp. A large count
     /// means the request was larger than the analysis could honour.
     pub formant_limited_frames: usize,
@@ -510,11 +566,11 @@ pub fn shift_stereo_formants_while(
     let segments: Vec<_> = (0..frames)
         .step_by(hop)
         .take_while(|&start| start == 0 || start + overlap < frames)
-        .map(|start| ShiftSegment {
+        .map(|start| FormantSegment {
             start,
             end: (start + hop + overlap).min(frames),
-            cents: 0.0,
-            formant_cents: cents,
+            cents,
+            ramp_frames: None,
         })
         .collect();
     reshape_envelope(
@@ -539,6 +595,30 @@ pub fn shift(
     sample_rate: u32,
     curve: &ShiftCurve,
     config: &ShiftConfig,
+) -> Result<ShiftOutput, ShiftError> {
+    shift_internal(input, channels, sample_rate, curve, config, None)
+}
+
+/// Resynthesise a separate stereo voice. Frames without a voiced grain stay
+/// silent. Exact zero-cent notes carry their voiced spans at unison. Supply
+/// those ranges separately from the nonzero spans in `curve`.
+pub fn shift_voice(
+    input: &[f32],
+    sample_rate: u32,
+    curve: &ShiftCurve,
+    unison: &[(usize, usize)],
+    config: &ShiftConfig,
+) -> Result<ShiftOutput, ShiftError> {
+    shift_internal(input, 2, sample_rate, curve, config, Some(unison))
+}
+
+fn shift_internal(
+    input: &[f32],
+    channels: usize,
+    sample_rate: u32,
+    curve: &ShiftCurve,
+    config: &ShiftConfig,
+    unison: Option<&[(usize, usize)]>,
 ) -> Result<ShiftOutput, ShiftError> {
     if channels != 1 && channels != 2 {
         return Err(ShiftError::ChannelCount(channels));
@@ -565,39 +645,24 @@ pub fn shift(
         ..ShiftReport::default()
     };
     report.input_max_step = max_step(input, channels);
-    if frames == 0 || curve.is_silent() {
-        report.output_max_step = report.input_max_step;
-        report.peak = peak(input);
-        return Ok(ShiftOutput {
-            samples: input.to_vec(),
-            report,
-        });
+    if frames == 0 || (curve.is_silent() && unison.is_none_or(|spans| spans.is_empty())) {
+        let samples = if unison.is_some() {
+            vec![0.0; input.len()]
+        } else {
+            report.output_max_step = report.input_max_step;
+            report.peak = peak(input);
+            input.to_vec()
+        };
+        return Ok(ShiftOutput { samples, report });
     }
 
     let cents = curve.ramped(config.ramp_frames);
     report.shifted_frames = cents.iter().filter(|value| **value != 0.0).count();
-    let formant = curve.formant_ramped(config.ramp_frames);
-    report.formant_frames = formant.iter().filter(|value| **value != 0.0).count();
-
-    // The envelope moves on the take, then the PSOLA path resynthesises the
-    // pitch. Doing it in this order lets the envelope come from the clean
-    // source and lets PSOLA preserve the already-warped vocal tract.
-    let mut shaped = input.to_vec();
-    if report.formant_frames > 0 {
-        let stats = reshape_envelope(
-            &mut shaped,
-            channels,
-            &curve.segments,
-            config,
-            0,
-            None,
-            || true,
-        )
-        .expect("Vocal curve rendering is not cancellable");
-        report.formant_limited_frames = stats.limited_frames;
-        report.formant_max_gain_db = stats.max_gain_db;
-    }
-    let mut output = shaped.clone();
+    report.formant_frames = curve
+        .formants
+        .iter()
+        .map(|span| span.end - span.start)
+        .sum();
 
     let mono: Vec<f32> = (0..frames)
         .map(|frame| match channels {
@@ -608,10 +673,60 @@ pub fn shift(
     let track = analyse(&mono, sample_rate);
     report.voiced_frames = track.voiced.iter().map(|(start, end)| end - start).sum();
 
+    // The envelope moves on the take, then the PSOLA path resynthesises the
+    // pitch. Doing it in this order lets the envelope come from the clean
+    // source and lets PSOLA preserve the already-warped vocal tract.
+    let mut shaped = input.to_vec();
+    if report.formant_frames > 0 {
+        let stats = reshape_envelope(
+            &mut shaped,
+            channels,
+            &curve.formants,
+            config,
+            0,
+            Some(&track),
+            || true,
+        )
+        .expect("Vocal curve rendering is not cancellable");
+        report.formant_wet_frames = stats.applied_frames;
+        report.formant_limited_frames = stats.limited_frames;
+        report.formant_max_gain_db = stats.max_gain_db;
+    }
+    let mut output = if unison.is_some() {
+        vec![0.0; shaped.len()]
+    } else {
+        shaped.clone()
+    };
+
+    if let Some(unison) = unison {
+        for &(start, end) in unison {
+            for &(voiced_start, voiced_end) in track.voiced_in(start, end) {
+                let start = start.max(voiced_start);
+                let end = end.min(voiced_end).min(frames);
+                if end <= start {
+                    continue;
+                }
+                let fade = config.crossfade_frames.min((end - start) / 2);
+                for frame in start..end {
+                    let edge = (frame - start).min(end - 1 - frame);
+                    let gain = if edge < fade {
+                        ramp_weight(edge, fade) as f32
+                    } else {
+                        1.0
+                    };
+                    for channel in 0..channels {
+                        let index = frame * channels + channel;
+                        output[index] = shaped[index] * gain;
+                    }
+                }
+            }
+        }
+    }
+
     let mut wet_edges: Vec<usize> = Vec::new();
     let mut marks = Vec::new();
     for (start, end) in active_runs(&cents) {
-        for (voiced_start, voiced_end) in &track.voiced {
+        for (voiced_start, voiced_end) in track.voiced_in(start, end) {
             let run_start = start.max(*voiced_start);
             let run_end = end.min(*voiced_end);
             if run_end <= run_start + 1 {
@@ -641,11 +756,9 @@ pub fn shift(
 
     report.output_max_step = max_step(&output, channels);
     let mut boundaries = wet_edges;
-    for segment in &curve.segments {
-        if segment.formant_cents != 0.0 {
-            boundaries.push(segment.start);
-            boundaries.push(segment.end);
-        }
+    for segment in &curve.formants {
+        boundaries.push(segment.start);
+        boundaries.push(segment.end);
     }
     let boundaries = boundaries;
     report.boundary_step_ratio = boundary_step_ratio(input, &output, channels, frames, &boundaries);
@@ -1247,6 +1360,13 @@ struct Track {
 }
 
 impl Track {
+    fn voiced_in(&self, start: usize, end: usize) -> &[(usize, usize)] {
+        let first = self.voiced.partition_point(|&(_, last)| last <= start);
+        let rest = &self.voiced[first..];
+        let count = rest.partition_point(|&(first, _)| first < end);
+        &rest[..count]
+    }
+
     fn period_at(&self, position: f64) -> f64 {
         if self.frames.is_empty() {
             return MIN_PERIOD;
@@ -1532,7 +1652,7 @@ fn synthesise(
     // Duplicated grains cancel for large lifts, so trim each run back to the
     // level it replaces. The trim ramps in over the slew so it cannot click.
     let trim = run_trim(
-        output, &wet_l, &wet_r, &weight, channels, run_start, base, width,
+        input, &wet_l, &wet_r, &weight, channels, run_start, base, width,
     );
     let trim_ramp = config.ramp_frames.max(1).min(width / 2).max(1);
     blend_run(
@@ -1687,6 +1807,7 @@ fn lagrange(fraction: f64) -> [f64; 4] {
 /// What the envelope pass did.
 #[derive(Debug, Clone, Copy, Default)]
 struct FormantStats {
+    applied_frames: usize,
     limited_frames: usize,
     max_gain_db: f32,
 }
@@ -1695,6 +1816,7 @@ struct FormantStats {
 struct FormantPlan {
     start: usize,
     end: usize,
+    ramp_frames: usize,
     /// Zero-phase FIR kernel, length `n`.
     kernel: Vec<f64>,
     limited: bool,
@@ -1887,7 +2009,7 @@ impl EnvelopeEstimator {
 fn reshape_envelope(
     output: &mut [f32],
     channels: usize,
-    segments: &[ShiftSegment],
+    segments: &[FormantSegment],
     config: &ShiftConfig,
     overlap: usize,
     voice_track: Option<&Track>,
@@ -1895,8 +2017,18 @@ fn reshape_envelope(
 ) -> Option<FormantStats> {
     let frames = output.len() / channels;
     let voiced = voice_track.map(|track| track.voiced.as_slice());
-    let n = config.formant_window_frames.max(16).next_power_of_two();
-    let hop = config.formant_hop_frames.clamp(1, n);
+    // Large envelope moves can compress broad source ranges into a few bins.
+    // Keep additional frequency resolution for the extended clip/DSP range.
+    let scale = if segments
+        .iter()
+        .any(|span| span.cents.abs() > HONEST_FORMANT_CENTS)
+    {
+        2
+    } else {
+        1
+    };
+    let n = config.formant_window_frames.max(16).next_power_of_two() * scale;
+    let hop = config.formant_hop_frames.saturating_mul(scale).clamp(1, n);
     let lifter = config.formant_lifter_frames.clamp(2, n / 2 - 1);
     let limit_db = config.formant_gain_limit_db.max(0.0);
     let limit_ln = (10f64.powf(limit_db / 20.0)).ln();
@@ -1910,7 +2042,7 @@ fn reshape_envelope(
         if !keep_going() {
             return None;
         }
-        if segment.formant_cents == 0.0 {
+        if segment.cents == 0.0 {
             continue;
         }
         let start = segment.start.min(frames);
@@ -1924,7 +2056,7 @@ fn reshape_envelope(
         }) {
             continue;
         }
-        let ratio = psola::cents_ratio(f64::from(segment.formant_cents));
+        let ratio = psola::cents_ratio(f64::from(segment.cents));
         let Some(take) = estimator.estimate(output, channels, frames, start, end, voice_track)
         else {
             continue;
@@ -1934,7 +2066,7 @@ fn reshape_envelope(
         let mut max_gain_db = 0.0_f32;
         // Keep the recording's upper air and bandwidth edge in wide clip shifts.
         // On low-rate audio, finish the taper before the warped read reaches Nyquist.
-        let taper = voice_track.map(|track| {
+        let taper = voice_track.filter(|_| overlap > 0).map(|track| {
             let nyquist = f64::from(track.sample_rate) * 0.5;
             let end = 10_000.0_f64.min(nyquist * ratio.min(1.0));
             (5_000.0_f64.min(end * 0.5), end, nyquist / (bins - 1) as f64)
@@ -1974,6 +2106,7 @@ fn reshape_envelope(
         plans.push(FormantPlan {
             start,
             end,
+            ramp_frames: segment.ramp_frames.unwrap_or(config.ramp_frames),
             kernel,
             limited,
             max_gain_db,
@@ -2004,7 +2137,7 @@ fn reshape_envelope(
         block_forward.process(&mut kernel_spectrum);
         let ramp = |edge_is_outer: bool| {
             let width = if edge_is_outer || overlap == 0 {
-                config.ramp_frames
+                plan.ramp_frames
             } else {
                 overlap
             };
@@ -2071,10 +2204,24 @@ fn reshape_envelope(
             }
             start += width;
         }
+        let applied = voice_track.map_or(plan.end - plan.start, |track| {
+            track
+                .voiced_in(plan.start, plan.end)
+                .iter()
+                .map(|&(start, end)| {
+                    plan.end
+                        .min(end.saturating_sub(n / 2))
+                        .saturating_sub(plan.start.max(start + n / 2))
+                })
+                .sum()
+        });
+        stats.applied_frames += applied;
         if plan.limited {
-            stats.limited_frames += plan.end - plan.start;
+            stats.limited_frames += applied;
         }
-        stats.max_gain_db = stats.max_gain_db.max(plan.max_gain_db);
+        if applied != 0 {
+            stats.max_gain_db = stats.max_gain_db.max(plan.max_gain_db);
+        }
     }
     if let Some(voiced) = voiced {
         // A centered FIR reads half a window to either side. Keep that much
@@ -2687,6 +2834,55 @@ mod tests {
     }
 
     #[test]
+    fn note_formant_window_tracks_sample_rate_with_a_2048_frame_48k_baseline() {
+        for (rate, window) in [
+            (44_100, 2048),
+            (48_000, 2048),
+            (96_000, 4096),
+            (192_000, 8192),
+        ] {
+            let config = ShiftConfig::new(rate);
+            assert_eq!(config.formant_window_frames, window, "{rate} Hz");
+            assert_eq!(config.formant_hop_frames, window / 8);
+        }
+    }
+
+    #[test]
+    fn isolated_voice_preserves_voiced_unison_and_drops_unvoiced_fill() {
+        let rate = RATE as usize;
+        let note = sine(220.0, 0.25, 0.35, RATE);
+        let mut source = vec![0.0; rate];
+        let first = rate / 10;
+        source[first..first + note.len()].copy_from_slice(&note);
+        let second = rate * 6 / 10;
+        source[second..second + note.len()].copy_from_slice(&note);
+        let noise = white_noise(0.15, rate / 10);
+        source[rate / 2..rate * 6 / 10].copy_from_slice(&noise);
+        let input = stereo(&source, &source);
+        let curve = ShiftCurve::from_segments(
+            rate,
+            &[ShiftSegment::new(second, second + note.len(), 400.0)],
+        )
+        .unwrap();
+        let result = shift_voice(
+            &input,
+            RATE,
+            &curve,
+            &[(first, second)],
+            &ShiftConfig::new(RATE),
+        )
+        .unwrap();
+        assert!(
+            result.samples[rate * 52 / 100 * 2..rate * 58 / 100 * 2]
+                .iter()
+                .all(|&sample| sample == 0.0)
+        );
+        let unison = 2 * (rate / 5)..2 * (rate / 3);
+        assert_eq!(result.samples[unison.clone()], input[unison]);
+        assert!(result.report.wet_frames > rate / 4);
+    }
+
+    #[test]
     fn formant_shift_lands_within_five_percent_and_keeps_pitch() {
         let input = pulse_vowel(2.0, RATE, 140.0, 0.0015);
         let source = envelope_formants(&input, RATE);
@@ -2893,11 +3089,11 @@ mod tests {
         for cents in [-900.0, 900.0] {
             let mut a = make_take(1.0);
             let mut b = make_take(0.0);
-            let segment = ShiftSegment {
+            let segment = FormantSegment {
                 start: 0,
                 end: frames,
-                cents: 0.0,
-                formant_cents: cents,
+                cents,
+                ramp_frames: None,
             };
             let voice_track = Track {
                 sample_rate: RATE,

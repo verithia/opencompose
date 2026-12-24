@@ -272,8 +272,9 @@ a note carries a timing edit, and then one call to
    follows the note. A vibrato-edited note subdivides that span at its 1 ms
    contour points, so the shift varies inside the note. Nothing else in the
    window is in the curve, so a note with no shift, formant or vibrato edit is
-   left bit-identical, and so is every unvoiced span. Segments are built in
-   detected-note order, whichever list the decision came from.
+   left bit-identical, and so is every unvoiced span. Each decision keeps its
+   detected note identity. The shifter orders segments by their destination,
+   which allows two notes to exchange order in a take.
 2. **The glide is per note.** `retune` becomes that segment's slew in frames
    (the note's override, else the block default). The shifter therefore needs
    one call per clip, not one per retune group: the curve carries the values
@@ -297,16 +298,13 @@ a note carries a timing edit, and then one call to
    `≤ 1.5`; the two-note case measures 1.10.
 4. **The block `retune` also configures the call.** It sets
    `ShiftConfig::ramp_frames`, which the shifter uses for the level-trim ramp,
-   the wet/dry fade clamp and the formant filter's edge blend; per-note
-   overrides only affect that note's own segment.
-5. **Formant comes from the same segment.** A note's effective formant is its
-   own `formant`, else the block default. A note with no pitch decision but a
-   non-zero formant still contributes a segment (its `cents` is zero), so the
-   envelope moves while the pitch stays. The engine clamps a request above
-   ±300 cents to ±300 and reports a render warning; `bypass`, stale anchors and
-   low-confidence notes do not get the formant treatment either. A vibrato note
-   carries the formant on every contour segment under the same edge envelope,
-   so the envelope and the pitch move together.
+   and the wet/dry fade clamp. Each note uses its own retune setting for the
+   formant blend and for pitch glide.
+5. **Formant covers the destination note.** A note's effective formant is its
+   own `formant`, else the block default. A formant-only decision moves the
+   envelope at the same pitch. The engine clamps a request above ±300 cents to
+   ±300 and reports a render warning. An accepted formant decision uses one
+   filter and edge ramp over the note, including notes with a vibrato contour.
 
 Consequences worth knowing before you listen:
 
@@ -361,17 +359,20 @@ so PSOLA only has to preserve an envelope that is already correct.
 
 **Method (ours).**
 
-1. For each note segment, estimate the log magnitude envelope of every
-   42.7 ms sqrt-Hann frame (75 % overlap) with a 4 ms cepstral lifter. The
-   lifter resolves formants about 250 Hz apart and stays below the ~7 ms pitch
-   comb of a 140 Hz voice.
+1. For each note, estimate the log magnitude envelope from voiced analysis
+   windows centred inside its destination span. The sqrt-Hann window uses
+   2,048 samples at 48 kHz and scales to the nearest power of two at other
+   rates. The hop is one eighth of that window. A 4 ms cepstral lifter resolves
+   formants about 250 Hz apart and stays below the ~7 ms pitch comb of a 140 Hz
+   voice.
 2. Average the per-frame log envelopes over the note. A frame-by-frame gain
    would be a linear periodically time-varying system whose hop-rate modulation
    adds sidebands (measured at −3 dBc on a periodic vowel); one filter per note
    leaves a periodic excitation periodic.
 3. Read the average envelope at `f / ratio`, clamp the log ratio to ±24 dB per
-   bin, and inverse-transform it into a zero-phase FIR. The FIR is applied with
-   block overlap-add convolution.
+   bin, and inverse-transform it into a zero-phase FIR. The FIR uses block
+   overlap-add convolution and applies where it has voiced sample context.
+   The shift report counts requested, applied and gain-limited formant frames.
 4. Run the PSOLA pitch path on the shaped take. When every formant is zero the
    step is skipped and the output is the pitch-only shifter's, bit for bit.
 
@@ -602,17 +603,16 @@ A clip without an active scale counts semitones. An interval of two then produce
 
 ### The bake
 
-The voice comes from the same call the tune pass makes, not from a second
-shifter: one `oc_dsp::vocal_shift::shift` over the clip's window with one
-segment per detected note span, each carrying its own glide, which is the curve
-shape the tuning uses.
+The voice uses the same pitch resynthesis as the tune pass. Each accepted
+note contributes a segment with its own glide. The voice is silent in gaps,
+rejected notes and frames without voiced synthesis support. A short edge fade
+brings the separate voice in and out.
 
 - **Formant handling follows the tune default.** The voice takes the tune
-  block's `retune` for its glide and leaves the formant at `0ct`, so the
-  spectral envelope travels with the source. A harmony is a second singer, not a
-  second vocal-tract size; a harmony block cannot ask for a different envelope.
-- **The voice follows the tuned lead.** The bake reads the lead's baked window,
-  so a note the tuning moved is transposed from where the lead actually sounds.
+  block's `retune` for its glide and preserves the lead's spectral envelope.
+- **The voice follows the tuned lead.** Harmony measures the note pitches and
+  spans of the baked lead window. A pitch correction can change the source
+  degree, and a timing edit moves the harmony to the note's new position.
 - **Level.** One gain for the whole voice, computed so its RMS over the detected
   note spans sits `level` below the lead's RMS over the same spans. A per-note
   trim would step the level at every boundary; one gain keeps the voice steady.
@@ -644,14 +644,14 @@ oracle; neither shares code with the detector or the resolver.
 
 | Lead | Voice | Measured f0 | Error | Onset | Level |
 |---|---|---|---|---|---|
-| C4 | E4 | 329.6 Hz | −0.015 ct | +0.00 ms | −6.00 dB |
-| D4 | F4 | 349.2 Hz | −0.006 ct | +0.00 ms | −6.00 dB |
-| E4 | G4 | 392.0 Hz | +0.013 ct | +0.00 ms | −6.00 dB |
-| F4 | A4 | 440.0 Hz | +0.019 ct | +0.00 ms | −6.00 dB |
-| G4 | B4 | 493.9 Hz | +0.048 ct | +0.00 ms | −6.00 dB |
+| C4 | E4 | 329.6 Hz | −0.015 ct | +1.02 ms | −6.02 dB |
+| D4 | F4 | 349.2 Hz | −0.006 ct | +0.92 ms | −6.01 dB |
+| E4 | G4 | 392.0 Hz | +0.013 ct | +0.00 ms | −5.99 dB |
+| F4 | A4 | 440.0 Hz | +0.019 ct | +0.00 ms | −5.99 dB |
+| G4 | B4 | 493.9 Hz | +0.048 ct | +0.00 ms | −5.99 dB |
 
-Worst case: **0.048 cents**, **0.00 ms**, **0.00 dB** against gates of 10 cents,
-2 ms and 0.2 dB. The same test checks that the lead's bake is bit-identical with
+The largest measured errors are **0.048 cents**, **1.02 ms** and **0.02 dB**.
+The test allows 10 cents, 2 ms and 0.2 dB. It checks that the lead's bake is bit-identical with
 and without the block and that the mixed track is the lead plus the voice sample
 for sample, and that two bakes of the same project produce the same bytes. An
 `interval: 8` on the same take is refused with the note and the amount.
@@ -669,6 +669,8 @@ through a source transform. A varying envelope requires the same source
 times in the original and printed file for the bake to proceed. Overall
 clip gain, fades and loop playback stay on the placement. The shared tuning
 and harmony caches retain their unweighted PCM.
+Printing removes the tuning block. A retained harmony uses the active project
+key and the default 25 ms glide when it resolves the printed take.
 
 - `--json` prints the per-note resolution, the automatic proposals, cache
   results and warnings. `snap_policy` is the policy that ran (`auto` is
@@ -723,9 +725,8 @@ one extra decode per render; the reference's own analysis is still cached.
 `ALGO_VERSION` is `oc_dsp::vocal_shift::ALGO_VERSION`. It is composed into the
 same version field rather than added as a parallel key, so a change to the
 shifter alone renames both the directory and the file; `BAKE_VERSION` is bumped
-when the bake itself changes. It is 5 for vibrato editing (4 added note timing,
-3 added the automatic targets and the formant-aware bake), and `ALGO_VERSION`
-is 3 because the time pass lives in the same module and can move samples.
+when the bake itself changes. The note-resolution bake uses version 6 and
+the shifter uses version 4.
 
 The decision stamp covers every field that can move samples: the block amount,
 retune, formant, vibrato policy, scale, `snap`, `reference`, `cap`, `window`,
@@ -744,12 +745,13 @@ A harmony voice reuses the lead's bake key and adds the voice fields that can
 move its samples:
 
 ```
-harmony stamp = bake stamp | FNV-1a(voice stamp) | HARMONY_VERSION
+harmony stamp = bake stamp | voice digest | HARMONY_VERSION
 file name     = <clip>-harmony-<FNV-1a(harmony stamp)>.wav
 directory     = <derived cache>/bake/v<BAKE_VERSION>.<ALGO_VERSION>
 ```
 
-The voice stamp covers the block name, `interval` and `level`. `pan` is not in
-it: the balance is applied when the voice is mixed, so moving the voice in the
-
-stereo image does not rename the finished bake. Changing a harmony interval invalidates the voice and its cached range without invalidating the lead. A shifter change invalidates both.
+The voice digest covers the block name, `interval`, `level`, resolved note
+targets and the tuned PCM when present. The tuned PCM also keys its analysis
+cache entry. The mixer applies `pan` after loading the voice bake. Changing the
+harmony interval invalidates the voice and its cached range. A shifter change
+invalidates both bakes.
