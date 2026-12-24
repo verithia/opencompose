@@ -90,12 +90,17 @@ and the fallback if setup fails. Both inverse transforms include the same
 scaling. The initial static coefficients still use the reference plan.
 
 The processor reports its block-relative observation clock through
-`AudioEffect::parameter_clock` for linear crossover frequencies. A single
+`AudioEffect::parameter_clock` for linear crossover frequencies. An
 unsmoothed envelope writes at clock edges and at the boundaries of its
-active span. Other parameters, layered writers, control links, LFOs and
-hand-back fades keep their regular evaluation. A new device has no clock
-by default. Clocked devices must give identical output and final parameter
-values to dense writes even when a block splits a sweep.
+active span. Offline, successive clips on the same control can share
+this clock when each starts at or after the preceding clip's exclusive
+end. The engine checks this order once when it prepares the graph. This
+includes the short interval that restores the authored value after a clip.
+Overlapping writers, live touches on a shared control, control links,
+LFOs, smoothers and hand-back fades keep their regular evaluation.
+A new device has no clock by default. Clocked devices must give identical
+output and final parameter values to dense writes even when a block
+splits a sweep.
 
 At the next boundary the splitter flushes pending input with the previous
 response pair and installs the complete bank. Short blocks pack left and

@@ -190,6 +190,11 @@ mod control_units_tests {
 
     #[test]
     fn clocked_crossover_matches_dense_writes_through_a_clipped_sweep() {
+        check_clipped_sweep(false);
+        check_clipped_sweep(true);
+    }
+
+    fn check_clipped_sweep(with_restore: bool) {
         use oc_dsp::multiband::MultibandCompressor;
         let clock =
             Arc::new(ProjectClock::new(&project("@project\n  tempo: 120\n").properties).unwrap());
@@ -206,8 +211,26 @@ mod control_units_tests {
             start: BarBeat::new(1, 1, 2),
             end: BarBeat::new(1, 1, 141),
         });
-        let compile = || compile_lane(name, &sweep, None, &clock, RATE, "master", 0).unwrap();
-        let mut oracle = compile();
+        let compile = |source: &AutomationLane| {
+            compile_lane(name, source, None, &clock, RATE, "master", 0).unwrap()
+        };
+        let mut restore = lane(
+            name,
+            960,
+            &[(BarBeat::new(1, 1, 141), ParamValue::Number(150.0))],
+        );
+        restore.time_range = Some(TimeRange {
+            start: BarBeat::new(1, 1, 141),
+            end: BarBeat::new(1, 1, 280),
+        });
+        let writers = |next: &AutomationLane| {
+            let mut writers = vec![compile(&sweep)];
+            if with_restore {
+                writers.push(compile(next));
+            }
+            writers
+        };
+        let mut oracle = writers(&restore);
         let device = || {
             let mut fx = MultibandCompressor::new(RATE);
             fx.set_param("phase_mode", 2.0);
@@ -216,8 +239,16 @@ mod control_units_tests {
         };
         let mut dense = device();
         dense.prepare_parameter(name);
-        let mut sparse =
-            AutomatedEffect::new(Box::new(device()), vec![compile()], RATE, None, clock).unwrap();
+        let prepare = |next: &AutomationLane| {
+            AutomatedEffect::new(Box::new(device()), writers(next), RATE, None, clock.clone())
+                .unwrap()
+        };
+        let mut sparse = prepare(&restore);
+        assert!(sparse.independent_writers);
+        if with_restore {
+            restore.time_range.as_mut().unwrap().start = BarBeat::new(1, 1, 140);
+            assert!(!prepare(&restore).independent_writers);
+        }
         assert_eq!(sparse.parameter_clock("band1_makeup"), None);
         let mut writes = 0;
         let mut position = 0;
@@ -227,8 +258,10 @@ mod control_units_tests {
                 .collect();
             let mut b = a.clone();
             for offset in 0..frames {
-                if let Some(value) = oracle.next_value(None, None) {
-                    assert!(dense.queue_param_at(name, value, offset));
+                for lane in &mut oracle {
+                    if let Some(value) = lane.next_value(None, None) {
+                        assert!(dense.queue_param_at(name, value, offset));
+                    }
                 }
             }
             dense.process(&mut a, RATE);

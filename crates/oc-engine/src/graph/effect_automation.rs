@@ -135,6 +135,23 @@ impl ParamLane {
         self.binding.setter(&self.name)
     }
 
+    /// A scoped envelope and its return to the authored value can be
+    /// consecutive writers. Both retain the boundary writes. Held controls,
+    /// links and overlapping spans need the original per-sample order.
+    fn ends_before(&self, next: &Self) -> bool {
+        if self.link.is_none()
+            && next.link.is_none()
+            && let Some(end) = self
+                .input
+                .timeline()
+                .and_then(LaneCurve::end_sample_exclusive)
+            && let Some(curve) = next.input.timeline()
+        {
+            return curve.inactive_envelope_prefix(0, end) == end;
+        }
+        false
+    }
+
     /// Position the lane at `sample` without replaying earlier samples.
     fn seed(&mut self, sample: u64) {
         self.cursor = sample;
@@ -235,6 +252,9 @@ pub(super) struct AutomatedEffect {
     lanes: Vec<ParamLane>,
     /// One authored value per parameter, shared by all its automation clips.
     static_parameters: Vec<StaticParameter>,
+    /// The device clock is safe only when no two lanes can write together
+    /// to the same parameter. Establish this once during graph preparation.
+    independent_writers: bool,
     cursor: u64,
     sample_rate: u32,
     /// The project clock; only a tempo-following LFO reads it.
@@ -437,16 +457,23 @@ impl AutomatedEffect {
         static_parameters
             .try_reserve_exact(lanes.len())
             .map_err(|_| AutomationPreparationError::ScratchAllocation)?;
+        let mut independent_writers = true;
         for index in 0..lanes.len() {
             if lanes[index].slot_control.is_some() {
+                independent_writers = false;
                 continue;
             }
             let lane = &lanes[index];
-            if let Some(first) = static_parameters
-                .iter()
+            if let Some(stored) = static_parameters
+                .iter_mut()
                 .find(|stored| lanes[stored.lane].name == lane.name)
             {
-                lanes[index].prepared = lanes[first.lane].prepared;
+                // A live touch can write outside the authored span. In an
+                // offline graph, each writer need only follow its predecessor.
+                let previous = &lanes[stored.lane];
+                independent_writers &= touch.is_none() && previous.ends_before(lane);
+                lanes[index].prepared = previous.prepared;
+                stored.lane = index;
                 continue;
             }
             let prepared = inner.prepare_parameter(lane.setter());
@@ -467,6 +494,7 @@ impl AutomatedEffect {
             inner,
             lanes,
             static_parameters,
+            independent_writers,
             cursor: 0,
             sample_rate,
             clock,
@@ -543,8 +571,6 @@ impl AutomatedEffect {
                     .push(lane.touch.plan(status, span as u32, sample_rate));
             }
 
-            // Multiple writers to one parameter require their original order.
-            let independent = self.static_parameters.len() == self.lanes.len();
             for (index, lane) in self.lanes.iter_mut().enumerate() {
                 let plan = self.plans[index];
                 if let TouchPlan::Hand(hand) = plan {
@@ -574,7 +600,7 @@ impl AutomatedEffect {
                 // Preserve the first and last active writes for initial state,
                 // clipped lanes, and readback across arbitrary block boundaries.
                 // Stateful sources and hand-back must still advance every frame.
-                let clock = if independent
+                let clock = if self.independent_writers
                     && matches!(plan, TouchPlan::Lane)
                     && lane.link.is_none()
                     && lane.smoothing.is_none()
