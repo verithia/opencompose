@@ -9,15 +9,15 @@
 //! - `oversampling` (0 = 4x, 1 = 8x, 2 = 16x, 0)
 //! - `link` (percent, 0..100, 100)
 //!
-//! `release_mode=fast` and `true_peak=0` combine a fixed release time
-//! with sample-peak detection.
+//! A static sample-peak limiter can use zero latency. True-peak mode reports
+//! at least the delay required for the two interpolation windows.
 //!
 //! Detection uses a polyphase windowed-sinc interpolator (32 taps per phase,
 //! Blackman-Harris window) over the same 32-frame support at every factor, so
 //! the detector group delay stays ~16 frames; only the phase grid gets finer.
-//! The ceiling is compared against the inter-sample peak. The 5 ms default
-//! lookahead leaves about 224 frames (4.7 ms) of opening. Nothing here
-//! allocates, locks or starts a thread after `new`.
+//! A second detector checks the gain-shaped signal before it reaches the
+//! output. Both stages fit in the requested lookahead when it is long enough.
+//! After graph preparation, processing allocates nothing and takes no locks.
 
 use super::AudioEffect;
 use std::collections::VecDeque;
@@ -32,8 +32,19 @@ pub const TRUE_PEAK_TAPS: usize = 32;
 pub const TRUE_PEAK_MAX_PHASES: usize = 16;
 /// Selectable detector factors; index 0 is the original 4x path.
 pub const OVERSAMPLING_FACTORS: [usize; 3] = [TRUE_PEAK_PHASES, 8, 16];
-/// Extra headroom so the 4x estimate cannot leave an intersample overshoot.
+/// Headroom for the program detector's finite phase grid.
 const TP_SAFETY: f64 = 0.995;
+const OUTPUT_PEAK_TAPS: usize = TRUE_PEAK_TAPS * 2;
+const OUTPUT_PEAK_PHASES: usize = 8;
+/// The output guard must see every sample in an interpolation window before
+/// any of them leave its delay. The main detector keeps its own FIR support.
+const OUTPUT_PEAK_DELAY: usize = OUTPUT_PEAK_TAPS - 1;
+const TRUE_PEAK_MIN_DELAY: usize = TRUE_PEAK_TAPS - 1 + OUTPUT_PEAK_DELAY;
+/// Recheck peaks close to the ceiling at the finer phase grid and leave room
+/// for the guard's own gain changes once it engages.
+const OUTPUT_PEAK_TRIGGER: f64 = 0.997;
+const OUTPUT_PEAK_SAFETY: f64 = 0.99;
+const OUTPUT_PEAK_RELEASE_MS: f64 = 5.0;
 /// Auto release reaches `AUTO_RELEASE_SCALE` times the knob at full depth.
 const AUTO_RELEASE_SCALE: f64 = 3.0;
 /// Punch release depends on the current gain reduction only.
@@ -57,8 +68,11 @@ pub fn true_peak_coefficients() -> Vec<f64> {
 
 /// Coefficients for `phases` interpolated points per input frame.
 pub fn true_peak_coefficients_for(phases: usize) -> Vec<f64> {
-    let phases = phases.clamp(1, TRUE_PEAK_MAX_PHASES);
-    let length = phases * TRUE_PEAK_TAPS;
+    interpolation_coefficients(phases.clamp(1, TRUE_PEAK_MAX_PHASES), TRUE_PEAK_TAPS)
+}
+
+fn interpolation_coefficients(phases: usize, taps: usize) -> Vec<f64> {
+    let length = phases * taps;
     let center = (length as f64 - 1.0) / 2.0;
     let mut coeffs = vec![0.0_f64; length];
     for (index, coefficient) in coeffs.iter_mut().enumerate() {
@@ -291,14 +305,7 @@ impl Detector {
         }
     }
 
-    /// Peak held by the lookahead window and the gain it requires.
-    fn gain(
-        &mut self,
-        incoming: f64,
-        ceiling_lin: f64,
-        lookahead: usize,
-        release: &Release,
-    ) -> (f64, f64) {
+    fn held_peak(&mut self, incoming: f64, lookahead: usize) -> f64 {
         // Hold each peak until its delayed sample has actually left the
         // lookahead buffer. Releasing earlier lets an isolated transient
         // overshoot the declared ceiling at the output.
@@ -319,8 +326,10 @@ impl Detector {
         }
         self.window_peaks.push_back((self.frame_index, incoming));
         self.frame_index += 1;
-        let peak = self.window_peaks.front().unwrap().1;
+        self.window_peaks.front().unwrap().1
+    }
 
+    fn gain(&mut self, peak: f64, ceiling_lin: f64, release: &Release) -> f64 {
         // Envelope: instant attack, fast or program-dependent release.
         if peak > self.envelope {
             self.envelope = peak;
@@ -330,12 +339,243 @@ impl Detector {
             self.envelope = coeff * self.envelope + (1.0 - coeff) * peak;
         }
 
-        let gain = if self.envelope > ceiling_lin {
+        if self.envelope > ceiling_lin {
             ceiling_lin / self.envelope
         } else {
             1.0
+        }
+    }
+}
+
+/// The automated detector's right edge can move in either direction. A ring
+/// of maxima lets it query a different interval every frame without losing
+/// peaks or scanning the full history.
+struct PeakHistory {
+    tree: Vec<[f64; 2]>,
+    leaves: usize,
+    position: usize,
+}
+
+impl PeakHistory {
+    fn new(frames: usize) -> Self {
+        let leaves = frames.next_power_of_two();
+        Self {
+            tree: vec![[0.0; 2]; leaves * 2],
+            leaves,
+            position: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.tree.fill([0.0; 2]);
+        self.position = 0;
+    }
+
+    fn max(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+        [a[0].max(b[0]), a[1].max(b[1])]
+    }
+
+    fn push(&mut self, frame: [f64; 2]) {
+        let mut node = self.leaves + self.position;
+        self.tree[node] = frame;
+        while node > 1 {
+            node /= 2;
+            self.tree[node] = Self::max(self.tree[2 * node], self.tree[2 * node + 1]);
+        }
+        self.position = (self.position + 1) & (self.leaves - 1);
+    }
+
+    fn maximum(&self, newest_age: usize, oldest_age: usize) -> [f64; 2] {
+        let current = self.position + self.leaves - 1;
+        let start = (current - oldest_age) & (self.leaves - 1);
+        let end = (current - newest_age) & (self.leaves - 1);
+        if start <= end {
+            self.range_maximum(start, end + 1)
+        } else {
+            Self::max(
+                self.range_maximum(start, self.leaves),
+                self.range_maximum(0, end + 1),
+            )
+        }
+    }
+
+    fn range_maximum(&self, start: usize, end: usize) -> [f64; 2] {
+        let mut start = self.leaves + start;
+        let mut end = self.leaves + end;
+        let mut peak = [0.0; 2];
+        while start < end {
+            if start & 1 != 0 {
+                peak = Self::max(peak, self.tree[start]);
+                start += 1;
+            }
+            if end & 1 != 0 {
+                end -= 1;
+                peak = Self::max(peak, self.tree[end]);
+            }
+            start /= 2;
+            end /= 2;
+        }
+        peak
+    }
+}
+
+struct OutputPeakKernel {
+    coarse: Vec<[f64; OUTPUT_PEAK_PHASES]>,
+    fine: Vec<[f64; OUTPUT_PEAK_PHASES]>,
+    max_weight: f64,
+    max_delta: f64,
+}
+
+impl OutputPeakKernel {
+    fn new(table: &[f64]) -> Self {
+        let (coarse, fine): (Vec<_>, Vec<_>) = table
+            .chunks_exact(OUTPUT_PEAK_PHASES * 2)
+            .map(|tap| {
+                (
+                    std::array::from_fn(|phase| tap[2 * phase]),
+                    std::array::from_fn(|phase| tap[2 * phase + 1]),
+                )
+            })
+            .unzip();
+        let mut max_weight = 1.0_f64;
+        let mut max_delta = 0.0_f64;
+        for phase in 0..OUTPUT_PEAK_PHASES {
+            for offset in 0..2 {
+                let weight = table[2 * phase + offset..]
+                    .iter()
+                    .step_by(2 * OUTPUT_PEAK_PHASES)
+                    .map(|coefficient| coefficient.abs())
+                    .sum::<f64>();
+                max_weight = max_weight.max(weight);
+            }
+            let delta = coarse
+                .iter()
+                .zip(&fine)
+                .map(|(even, odd)| (even[phase] - odd[phase]).abs())
+                .sum::<f64>();
+            max_delta = max_delta.max(delta);
+        }
+        Self {
+            coarse,
+            fine,
+            max_weight,
+            max_delta,
+        }
+    }
+}
+
+fn output_peak_kernels() -> &'static [OutputPeakKernel; 2] {
+    static KERNELS: OnceLock<[OutputPeakKernel; 2]> = OnceLock::new();
+    KERNELS.get_or_init(|| {
+        let short = prepared_coefficients(OUTPUT_PEAK_PHASES * 2);
+        let long = interpolation_coefficients(OUTPUT_PEAK_PHASES * 2, OUTPUT_PEAK_TAPS);
+        [OutputPeakKernel::new(short), OutputPeakKernel::new(&long)]
+    })
+}
+
+struct OutputPeakGuard {
+    kernels: &'static [OutputPeakKernel; 2],
+    history: [[f64; 2]; OUTPUT_PEAK_TAPS],
+    program_gains: [[f64; 2]; OUTPUT_PEAK_TAPS],
+    position: usize,
+    release_coeff: f64,
+    linked: Detector,
+    channels: [Detector; 2],
+}
+
+impl OutputPeakGuard {
+    fn new(sample_rate: u32) -> Self {
+        Self {
+            kernels: output_peak_kernels(),
+            history: [[0.0; 2]; OUTPUT_PEAK_TAPS],
+            program_gains: [[1.0; 2]; OUTPUT_PEAK_TAPS],
+            position: 0,
+            release_coeff: (-1.0 / (OUTPUT_PEAK_RELEASE_MS * 0.001 * f64::from(sample_rate))).exp(),
+            linked: Detector::with_capacity(OUTPUT_PEAK_TAPS),
+            channels: [(); 2].map(|()| Detector::with_capacity(OUTPUT_PEAK_TAPS)),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.history.fill([0.0; 2]);
+        self.program_gains.fill([1.0; 2]);
+        self.position = 0;
+        self.linked.clear();
+        self.channels.iter_mut().for_each(Detector::clear);
+    }
+
+    fn interpolated_peaks(&self, table: &[[f64; OUTPUT_PEAK_PHASES]], peaks: &mut [f64; 2]) {
+        let mut left = [0.0_f64; OUTPUT_PEAK_PHASES];
+        let mut right = [0.0_f64; OUTPUT_PEAK_PHASES];
+        // Read each stereo tap once and keep the independent phase sums
+        // adjacent for vectorization.
+        for (tap, coefficients) in table.iter().enumerate() {
+            let frame = self.history[(self.position + OUTPUT_PEAK_TAPS - tap) % OUTPUT_PEAK_TAPS];
+            for phase in 0..OUTPUT_PEAK_PHASES {
+                left[phase] += frame[0] * coefficients[phase];
+                right[phase] += frame[1] * coefficients[phase];
+            }
+        }
+        for phase in 0..OUTPUT_PEAK_PHASES {
+            peaks[0] = peaks[0].max(left[phase].abs());
+            peaks[1] = peaks[1].max(right[phase].abs());
+        }
+    }
+
+    fn limit(
+        &mut self,
+        input: [f64; 2],
+        program_gains: [f64; 2],
+        ceiling: f64,
+        link: f64,
+    ) -> ([f64; 2], f64) {
+        self.history[self.position] = input;
+        self.program_gains[self.position] = program_gains;
+        let mut peaks = input.map(f64::abs);
+        let trigger = ceiling * OUTPUT_PEAK_TRIGGER;
+        let max_sample = self
+            .history
+            .iter()
+            .map(|frame| frame[0].abs().max(frame[1].abs()))
+            .fold(0.0, f64::max);
+        // The short kernel also checks a reconstruction that can read higher
+        // than the longer kernel. Coefficient sums certify quiet windows,
+        // and the phase differences bound the samples between coarse phases.
+        for kernel in self.kernels {
+            if max_sample * kernel.max_weight > trigger {
+                let mut interpolated = [0.0; 2];
+                self.interpolated_peaks(&kernel.coarse, &mut interpolated);
+                if interpolated[0].max(interpolated[1]) + max_sample * kernel.max_delta > trigger {
+                    self.interpolated_peaks(&kernel.fine, &mut interpolated);
+                }
+                peaks[0] = peaks[0].max(interpolated[0]);
+                peaks[1] = peaks[1].max(interpolated[1]);
+            }
+        }
+        self.position = (self.position + 1) % OUTPUT_PEAK_TAPS;
+        let frame = self.history[self.position];
+        let release = self.release_coeff;
+        let gain = |detector: &mut Detector, incoming| {
+            let incoming = if incoming > trigger {
+                incoming / OUTPUT_PEAK_SAFETY
+            } else {
+                incoming
+            };
+            let peak = detector.held_peak(incoming, OUTPUT_PEAK_DELAY);
+            detector.envelope = peak.max(release * detector.envelope + (1.0 - release) * peak);
+            (ceiling / detector.envelope).min(1.0)
         };
-        (peak, gain)
+        let linked = gain(&mut self.linked, peaks[0].max(peaks[1]));
+        let mut gains = [linked; 2];
+        if link < 1.0 {
+            for channel in 0..2 {
+                let own = gain(&mut self.channels[channel], peaks[channel]);
+                gains[channel] = link * linked + (1.0 - link) * own;
+            }
+        }
+        let program_gains = self.program_gains[self.position];
+        let applied = (program_gains[0] * gains[0]).min(program_gains[1] * gains[1]);
+        ([frame[0] * gains[0], frame[1] * gains[1]], applied)
     }
 }
 
@@ -365,9 +605,11 @@ pub struct Limiter {
     lookahead_buf_r: Vec<f32>,
     lookahead_pos: usize,
     lookahead_len: usize,
+    automated_peaks: Option<PeakHistory>,
     true_peak: bool,
     phase_tables: [&'static [f64]; OVERSAMPLING_FACTORS.len()],
     oversampler: TruePeakDetector,
+    output_peak: OutputPeakGuard,
     /// Channel link in percent: 100 uses the linked detector, 0 each channel.
     link_percent: f64,
     /// Detector chain over the linked stereo peak.
@@ -389,8 +631,10 @@ pub struct Limiter {
 impl Limiter {
     /// Prepare a limiter with the default ceiling, release and lookahead.
     pub fn new(sample_rate: u32) -> Self {
-        let max_lookahead = ((sample_rate as f64 * MAX_LOOKAHEAD_MS * 0.001) as usize).max(1);
-        let default_lookahead = ((sample_rate as f64 * 5.0 * 0.001) as usize).max(1);
+        let max_lookahead =
+            ((sample_rate as f64 * MAX_LOOKAHEAD_MS * 0.001) as usize).max(TRUE_PEAK_MIN_DELAY);
+        let default_lookahead =
+            ((sample_rate as f64 * 5.0 * 0.001) as usize).max(TRUE_PEAK_MIN_DELAY);
         // Resolve all selectable tables here. Parameter automation must never
         // enter the one-time initializer, even on the first factor change.
         let phase_tables = OVERSAMPLING_FACTORS.map(prepared_coefficients);
@@ -406,9 +650,11 @@ impl Limiter {
             lookahead_buf_r: vec![0.0; max_lookahead + 1],
             lookahead_pos: 0,
             lookahead_len: default_lookahead.min(max_lookahead),
+            automated_peaks: None,
             true_peak: true,
             phase_tables,
             oversampler: TruePeakDetector::from_coefficients(phase_tables[0]),
+            output_peak: OutputPeakGuard::new(sample_rate),
             link_percent: 100.0,
             linked: Detector::with_capacity(max_lookahead + 1),
             channels: [
@@ -436,17 +682,43 @@ impl Limiter {
     fn update_lookahead(&mut self) {
         let max_frames = self.lookahead_buf_l.len() - 1;
         let requested = (self.sample_rate as f64 * self.lookahead_ms * 0.001) as usize;
-        self.lookahead_len = if self.lookahead_ms > 0.0 {
+        let lookahead = if self.lookahead_ms > 0.0 {
             requested.clamp(1, max_frames)
         } else {
             0
         };
+        let lookahead = if self.true_peak {
+            lookahead.max(TRUE_PEAK_MIN_DELAY)
+        } else {
+            lookahead
+        };
+        if lookahead != self.lookahead_len {
+            self.lookahead_len = lookahead;
+            if self.automated_peaks.is_none() {
+                self.clear_lookahead();
+            }
+        }
+    }
+
+    fn output_delay(&self) -> usize {
+        if self.automated_peaks.is_some() {
+            self.lookahead_buf_l.len() - 1
+        } else {
+            self.lookahead_len
+        }
+    }
+
+    fn clear_lookahead(&mut self) {
         self.lookahead_buf_l.fill(0.0);
         self.lookahead_buf_r.fill(0.0);
         self.lookahead_pos = 0;
         self.linked.window_peaks.clear();
         for detector in &mut self.channels {
             detector.window_peaks.clear();
+        }
+        self.output_peak.clear();
+        if let Some(history) = &mut self.automated_peaks {
+            history.clear();
         }
     }
 
@@ -518,6 +790,16 @@ impl Limiter {
 }
 
 impl AudioEffect for Limiter {
+    fn prepare_parameter(&mut self, name: &str) -> Option<oc_audio::PreparedParameterHandle> {
+        if self.automated_peaks.is_none()
+            && oc_device_schema::automation::reserves_latency("limiter", name)
+        {
+            self.automated_peaks = Some(PeakHistory::new(self.lookahead_buf_l.len()));
+            self.clear_lookahead();
+        }
+        None
+    }
+
     fn process(&mut self, buffer: &mut [f32], _sample_rate: u32) {
         let len = buffer.len();
         let ceil = if self.true_peak {
@@ -526,7 +808,9 @@ impl AudioEffect for Limiter {
             self.ceiling_lin
         };
         let ring_len = self.lookahead_buf_l.len();
-        let lookahead = self.lookahead_len;
+        let output_delay = self.output_delay();
+        let audio_delay = output_delay - if self.true_peak { OUTPUT_PEAK_DELAY } else { 0 };
+        let detector_age = output_delay - self.lookahead_len;
         let release = Release {
             mode: self.release_mode,
             release_ms: self.release_ms,
@@ -546,7 +830,7 @@ impl AudioEffect for Limiter {
 
             self.lookahead_buf_l[self.lookahead_pos] = in_l;
             self.lookahead_buf_r[self.lookahead_pos] = in_r;
-            let read = (self.lookahead_pos + ring_len - lookahead) % ring_len;
+            let read = (self.lookahead_pos + ring_len - audio_delay) % ring_len;
             let out_l = self.lookahead_buf_l[read] as f64;
             let out_r = self.lookahead_buf_r[read] as f64;
             self.lookahead_pos = if self.lookahead_pos + 1 == ring_len {
@@ -564,14 +848,32 @@ impl AudioEffect for Limiter {
             let incoming_db = linear_to_db(incoming.max(1e-12));
             self.max_input_peak_db = self.max_input_peak_db.max(incoming_db);
 
-            let (peak, linked_gain) = self.linked.gain(incoming, ceil, lookahead, &release);
+            let (peak, channels) = if let Some(history) = &mut self.automated_peaks {
+                history.push([incoming_l, incoming_r]);
+                // The oldest input is on its way out. The knob changes only
+                // the newest frame that can influence its program gain.
+                let channels = history.maximum(detector_age, output_delay);
+                (channels[0].max(channels[1]), channels)
+            } else {
+                let peak = self.linked.held_peak(incoming, self.lookahead_len);
+                let channels = if split {
+                    [
+                        self.channels[0].held_peak(incoming_l, self.lookahead_len),
+                        self.channels[1].held_peak(incoming_r, self.lookahead_len),
+                    ]
+                } else {
+                    [0.0; 2]
+                };
+                (peak, channels)
+            };
+            let linked_gain = self.linked.gain(peak, ceil, &release);
             self.last_input_peak_db = linear_to_db(peak.max(1e-12));
 
             // At partial link the applied gain is the amplitude blend of the
             // linked detector and that channel's own detector.
             let (gain_l, gain_r) = if split {
-                let (_, own_l) = self.channels[0].gain(incoming_l, ceil, lookahead, &release);
-                let (_, own_r) = self.channels[1].gain(incoming_r, ceil, lookahead, &release);
+                let own_l = self.channels[0].gain(channels[0], ceil, &release);
+                let own_r = self.channels[1].gain(channels[1], ceil, &release);
                 (
                     link * linked_gain + (1.0 - link) * own_l,
                     link * linked_gain + (1.0 - link) * own_r,
@@ -579,15 +881,24 @@ impl AudioEffect for Limiter {
             } else {
                 (linked_gain, linked_gain)
             };
-            let applied = gain_l.min(gain_r);
+            let (mut output, mut applied) = ([out_l * gain_l, out_r * gain_r], gain_l.min(gain_r));
+            if self.true_peak {
+                let (guarded, output_gain) =
+                    self.output_peak
+                        .limit(output, [gain_l, gain_r], self.ceiling_lin, link);
+                output = guarded;
+                // Show the attack as it opens, and include any additional
+                // attenuation reaching the output.
+                applied = applied.min(output_gain);
+            }
             self.record_gain_reduction(if applied < 1.0 {
                 -linear_to_db(applied)
             } else {
                 0.0
             });
 
-            buffer[i] = (out_l * gain_l) as f32;
-            buffer[i + 1] = (out_r * gain_r) as f32;
+            buffer[i] = output[0] as f32;
+            buffer[i + 1] = output[1] as f32;
             i += 2;
         }
     }
@@ -612,9 +923,15 @@ impl AudioEffect for Limiter {
             "true_peak" => {
                 let enabled = value >= 0.5;
                 if enabled != self.true_peak {
+                    self.true_peak = enabled;
                     self.oversampler.reset();
+                    self.update_lookahead();
+                    if self.automated_peaks.is_some() {
+                        self.clear_lookahead();
+                    } else {
+                        self.output_peak.clear();
+                    }
                 }
-                self.true_peak = enabled;
             }
             "oversampling" => {
                 let index = value
@@ -635,6 +952,10 @@ impl AudioEffect for Limiter {
                     for detector in &mut self.channels {
                         detector.clear();
                     }
+                    self.output_peak
+                        .channels
+                        .iter_mut()
+                        .for_each(Detector::clear);
                 }
             }
             _ => {}
@@ -668,9 +989,7 @@ impl AudioEffect for Limiter {
         self.gr_histogram = [0; GR_HISTOGRAM_BUCKETS];
         self.last_input_peak_db = f64::NEG_INFINITY;
         self.max_input_peak_db = f64::NEG_INFINITY;
-        self.lookahead_buf_l.fill(0.0);
-        self.lookahead_buf_r.fill(0.0);
-        self.lookahead_pos = 0;
+        self.clear_lookahead();
         self.linked.clear();
         for detector in &mut self.channels {
             detector.clear();
@@ -683,7 +1002,7 @@ impl AudioEffect for Limiter {
     }
 
     fn latency_samples(&self) -> u32 {
-        self.lookahead_len as u32
+        self.output_delay() as u32
     }
 
     fn gain_reduction_db(&self) -> f64 {
@@ -751,6 +1070,25 @@ mod tests {
             .max(measured_channel_peak(signal, 1, phases, taps))
     }
 
+    fn assert_output_true_peak(signal: &[f32], ceiling_db: f64) {
+        let mut padded = signal.to_vec();
+        // Measure the compensated finite result with silence outside the
+        // render. The independent FIR must also see its last real samples.
+        padded.resize(padded.len() + 64 * 2, 0.0);
+        let sample_peak = padded
+            .iter()
+            .map(|x| f64::from(x.abs()))
+            .fold(0.0, f64::max);
+        let peak = sample_peak
+            .max(measured_peak(&padded, 16, 32))
+            .max(measured_peak(&padded, 32, 64));
+        assert!(
+            peak <= db_to_lin(ceiling_db) + 2e-6,
+            "measured {:.4} dBTP above {ceiling_db} dBTP",
+            linear_to_db(peak)
+        );
+    }
+
     fn hot_sine(frequency: f64, amplitude: f64, phase: f64, frames: usize) -> Vec<f32> {
         (0..frames)
             .flat_map(|i| {
@@ -789,54 +1127,6 @@ mod tests {
         let (start, end) = (12_000, 36_000);
         20.0 * (channel_rms(input, channel, start, end) / channel_rms(output, channel, start, end))
             .log10()
-    }
-
-    fn sample_peak_reference(
-        input: &[f32],
-        ceiling_lin: f64,
-        release_coeff: f64,
-        lookahead_len: usize,
-    ) -> Vec<f32> {
-        let mut out = input.to_vec();
-        let mut look = [vec![0.0_f32; lookahead_len], vec![0.0_f32; lookahead_len]];
-        let mut position = 0;
-        let mut envelope = 0.0_f64;
-        let mut peaks: VecDeque<(u64, f64)> = VecDeque::with_capacity(lookahead_len + 1);
-        let mut frame_index: u64 = 0;
-        let mut i = 0;
-        while i + 1 < out.len() {
-            let out_l = look[0][position];
-            let out_r = look[1][position];
-            look[0][position] = out[i];
-            look[1][position] = out[i + 1];
-            position = (position + 1) % lookahead_len;
-
-            let incoming = (out[i] as f64).abs().max((out[i + 1] as f64).abs());
-            let oldest = frame_index.saturating_sub(lookahead_len as u64);
-            while peaks.front().is_some_and(|(frame, _)| *frame < oldest) {
-                peaks.pop_front();
-            }
-            while peaks.back().is_some_and(|(_, peak)| *peak <= incoming) {
-                peaks.pop_back();
-            }
-            peaks.push_back((frame_index, incoming));
-            frame_index += 1;
-            let peak = peaks.front().unwrap().1;
-            if peak > envelope {
-                envelope = peak;
-            } else {
-                envelope = release_coeff * envelope + (1.0 - release_coeff) * peak;
-            }
-            let gain = if envelope > ceiling_lin {
-                ceiling_lin / envelope
-            } else {
-                1.0
-            };
-            out[i] = (out_l as f64 * gain) as f32;
-            out[i + 1] = (out_r as f64 * gain) as f32;
-            i += 2;
-        }
-        out
     }
 
     /// Scalar reference with the time constants and threshold evaluated on
@@ -898,7 +1188,8 @@ mod tests {
             limiter.set_param("link", 37.0);
             for true_peak in [false, true] {
                 let mut oversampler = TruePeakDetector::new();
-                let mut reference = [(); 3].map(|()| Detector::with_capacity(0));
+                let mut reference =
+                    [(); 3].map(|()| Detector::with_capacity(TRUE_PEAK_MIN_DELAY + 1));
                 assert_eq!(
                     oc_test_support::operations(|| {
                         limiter.reset();
@@ -932,6 +1223,7 @@ mod tests {
                     });
                     assert_eq!(allocations, 0);
                     let ceiling = db_to_lin(db) * if true_peak { TP_SAFETY } else { 1.0 };
+                    let lookahead = limiter.lookahead_len;
                     for (frame, actual) in input.chunks_exact(2).zip(output.chunks_exact(2)) {
                         let (l, r) = if true_peak {
                             oversampler.peak_stereo(frame[0], frame[1])
@@ -939,6 +1231,7 @@ mod tests {
                             (f64::from(frame[0]).abs(), f64::from(frame[1]).abs())
                         };
                         let mut gain = |index: usize, peak| {
+                            let peak = reference[index].held_peak(peak, lookahead);
                             reference_gain(
                                 &mut reference[index],
                                 peak,
@@ -951,12 +1244,14 @@ mod tests {
                         let linked = gain(0, l.max(r));
                         for (channel, peak) in [l, r].into_iter().enumerate() {
                             let mix = 0.37 * linked + (1.0 - 0.37) * gain(channel + 1, peak);
-                            let sample = (f64::from(frame[channel]) * mix) as f32;
-                            assert_eq!(
-                                actual[channel].to_bits(),
-                                sample.to_bits(),
-                                "{mode:?} at {rate}"
-                            );
+                            if !true_peak {
+                                let sample = (f64::from(frame[channel]) * mix) as f32;
+                                assert_eq!(
+                                    actual[channel].to_bits(),
+                                    sample.to_bits(),
+                                    "{mode:?} at {rate}"
+                                );
+                            }
                         }
                     }
                     let bits = |d: &Detector| {
@@ -980,26 +1275,54 @@ mod tests {
     }
 
     #[test]
-    fn fast_release_with_one_ms_lookahead_matches_the_sample_peak_reference() {
+    fn sample_peak_attack_and_fast_release_match_direct_window_maxima() {
         for rate in [44_100, 48_000, 96_000] {
-            let input = hot_sine(997.0, 0.9, 0.0, 4800);
-            let mut actual = input.clone();
-            let mut limiter = Limiter::new(rate);
-            limiter.set_param("true_peak", 0.0);
-            limiter.set_param("release_mode", 0.0);
-            limiter.set_param("lookahead", 1.0);
-            limiter.process(&mut actual, rate);
-            let expected = sample_peak_reference(
-                &input,
-                db_to_lin(-0.3),
-                limiter.release_coeff,
-                limiter.lookahead_len,
-            );
-            assert_eq!(actual, expected, "rate {rate}");
-            assert_eq!(
-                limiter.latency_samples(),
-                ((rate as f64 * 0.001) as usize).max(1) as u32
-            );
+            let mut input = hot_sine(997.0, 0.9, 0.0, 4800);
+            input[401] = -1.6;
+            input[6200] = 2.4;
+            for ms in [0.0, 1.0] {
+                let mut actual = input.clone();
+                let mut limiter = Limiter::new(rate);
+                limiter.set_param("true_peak", 0.0);
+                limiter.set_param("release_mode", 0.0);
+                limiter.set_param("lookahead", ms);
+                limiter.process(&mut actual, rate);
+                let delay = (rate as f64 * ms / 1000.0) as usize;
+                assert_eq!(limiter.latency_samples() as usize, delay);
+                // A direct window maximum checks the deque independently,
+                // including both endpoints and the initial empty delay line.
+                let mut envelope = 0.0_f64;
+                for (frame, output) in actual.chunks_exact(2).enumerate() {
+                    let begin = frame.saturating_sub(delay) * 2;
+                    let peak = input[begin..(frame + 1) * 2]
+                        .iter()
+                        .map(|v| v.abs() as f64)
+                        .fold(0.0_f64, f64::max);
+                    let release = limiter.release_coeff;
+                    envelope = if peak > envelope {
+                        peak
+                    } else {
+                        release * envelope + (1.0 - release) * peak
+                    };
+                    let gain = if envelope > limiter.ceiling_lin {
+                        limiter.ceiling_lin / envelope
+                    } else {
+                        1.0
+                    };
+                    for ch in 0..2 {
+                        let sample = if frame < delay {
+                            0.0
+                        } else {
+                            input[begin + ch]
+                        };
+                        assert_eq!(
+                            output[ch],
+                            (sample as f64 * gain) as f32,
+                            "{rate} Hz, {ms} ms, frame {frame}"
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1057,6 +1380,189 @@ mod tests {
             "4x true peak {true_peak} exceeds ceiling"
         );
         assert!(sample_peak as f64 <= true_peak + 1e-6);
+    }
+
+    #[test]
+    fn short_lookahead_true_peak_protects_both_stream_edges_and_split_blocks() {
+        for (case, rate) in [8_000, 44_100, 48_000, 96_000, 192_000]
+            .into_iter()
+            .enumerate()
+        {
+            for (factor, lookahead) in [0.0, 0.1, 1.0].into_iter().enumerate() {
+                let mut limiter = Limiter::new(rate);
+                limiter.prepare_block(16).unwrap();
+                limiter.set_param("lookahead", lookahead);
+                limiter.set_param("oversampling", factor as f64);
+                limiter.set_param("link", [0.0, 50.0, 100.0][(case + factor) % 3]);
+                limiter.set_param("release", 5.0);
+                limiter.set_param("release_mode", ((case + factor) % 4) as f64);
+                assert_eq!(limiter.get_param("lookahead"), Some(lookahead));
+                let latency = limiter.latency_samples() as usize;
+                assert!(latency >= TRUE_PEAK_MIN_DELAY);
+                let mut input = vec![0.0; 146];
+                input[..4].copy_from_slice(&[0.94, 0.0, 0.94, 0.0]);
+                input[30..34].copy_from_slice(&[0.94, -0.94, 0.94, -0.94]);
+                input[54..68].copy_from_slice(&[
+                    -0.75, 0.24, -0.25, 0.73, 3.7, -1.7, 0.96, 0.82, 0.73, 0.31, -0.8, -1.6, -0.93,
+                    0.8,
+                ]);
+                input[142..].copy_from_slice(&[0.94, -0.94, 0.94, -0.94]);
+                let len = input.len();
+                input.resize(len + latency * 2, 0.0);
+                let mut partitioned = input.clone();
+                limiter.process(&mut input, rate);
+                assert!(input[..latency * 2].iter().all(|&value| value == 0.0));
+                let output = &input[latency * 2..];
+                assert!(output[len - 2] > 0.08 && output[len - 1] < -0.08);
+                assert_output_true_peak(output, -0.3);
+
+                limiter.reset();
+                let operations = oc_test_support::operations(|| {
+                    for block in partitioned.chunks_mut(32) {
+                        limiter.process(block, rate);
+                    }
+                });
+                assert_eq!(operations, 0);
+                assert_eq!(partitioned, input, "rate {rate}, lookahead {lookahead}");
+                let mut drained = [0.0; OUTPUT_PEAK_TAPS * 2];
+                limiter.process(&mut drained, rate);
+                assert_eq!(drained, [0.0; OUTPUT_PEAK_TAPS * 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn short_true_peak_parameter_updates_preserve_the_prepared_delay() {
+        let rate = 48_000;
+        let mut limiter = Limiter::new(rate);
+        limiter.prepare_block(32).unwrap();
+        limiter.set_param("true_peak", 0.0);
+        limiter.set_param("lookahead", 0.0);
+        assert_eq!(limiter.latency_samples(), 0);
+        let mut signal = [0.05; (TRUE_PEAK_MIN_DELAY + 10) * 2];
+        signal[20..].fill(0.0);
+        let operations = oc_test_support::operations(|| {
+            limiter.set_param("true_peak", 1.0);
+            limiter.process(&mut signal[..10], rate);
+            limiter.set_param("lookahead", 0.1);
+            limiter.set_param("true_peak", 1.0);
+            limiter.set_param("oversampling", 2.0);
+            limiter.process(&mut signal[10..], rate);
+        });
+        assert_eq!(operations, 0);
+        assert_eq!(limiter.latency_samples(), TRUE_PEAK_MIN_DELAY as u32);
+        assert!(
+            signal[..TRUE_PEAK_MIN_DELAY * 2]
+                .iter()
+                .all(|&value| value == 0.0)
+        );
+        assert_eq!(&signal[TRUE_PEAK_MIN_DELAY * 2..], &[0.05; 20]);
+        limiter.set_param("lookahead", 10.0);
+        assert_eq!(limiter.latency_samples(), 480);
+        limiter.set_param("true_peak", 0.0);
+        assert_eq!(limiter.latency_samples(), 480);
+        limiter.set_param("lookahead", 0.0);
+        assert_eq!(limiter.latency_samples(), 0);
+    }
+
+    #[test]
+    fn reserved_lookahead_matches_the_aligned_static_setting() {
+        let rate = 48_000;
+        let input = program(1536, 1.8);
+        for true_peak in [0.0, 1.0] {
+            for lookahead in [0.0, 5.0, 20.0] {
+                let render = |reserve| {
+                    let mut limiter = Limiter::new(rate);
+                    limiter.set_param("true_peak", true_peak);
+                    if reserve {
+                        limiter.prepare_parameter("lookahead");
+                    }
+                    limiter.set_param("lookahead", lookahead);
+                    limiter.set_param("link", 37.0);
+                    let latency = limiter.latency_samples() as usize * 2;
+                    if reserve {
+                        assert_eq!(latency, 960 * 2);
+                    }
+                    let mut output = input.clone();
+                    output.resize(input.len() + latency, 0.0);
+                    for block in output.chunks_mut(74) {
+                        limiter.process(block, rate);
+                    }
+                    output.split_off(latency)
+                };
+                assert_eq!(render(true), render(false), "{true_peak}, {lookahead} ms");
+            }
+        }
+    }
+
+    #[test]
+    fn reserved_lookahead_moves_the_attack_without_moving_audio() {
+        let rate = 48_000;
+        let mut limiter = Limiter::new(rate);
+        limiter.set_param("true_peak", 0.0);
+        limiter.set_param("ceiling", -6.0);
+        limiter.prepare_parameter("lookahead");
+        limiter.prepare_block(13).unwrap();
+        let delay = limiter.latency_samples() as usize;
+        assert_eq!(delay, 960);
+
+        let mut input = vec![0.2; 512 * 2];
+        input[256 * 2..258 * 2].fill(2.0);
+        let render = |limiter: &mut Limiter, lookahead: f64| {
+            let mut output = input.clone();
+            output.resize(input.len() + delay * 2, 0.0);
+            let allocations = oc_test_support::operations(|| {
+                for (frame, stereo) in output.chunks_exact_mut(2).enumerate() {
+                    // Turn around repeatedly so either end of a ramp must
+                    // reuse the same pending audio and detector history.
+                    let phase = (frame % 64).abs_diff(32) as f64 / 32.0;
+                    limiter.set_param("lookahead", lookahead * phase);
+                    limiter.process(stereo, rate);
+                }
+            });
+            assert_eq!(allocations, 0);
+            assert_eq!(limiter.latency_samples() as usize, delay);
+            assert!(output[..delay * 2].iter().all(|&x| x == 0.0));
+            output.split_off(delay * 2)
+        };
+        let immediate = render(&mut limiter, 0.0);
+        limiter.reset();
+        let automated = render(&mut limiter, 20.0);
+        assert_eq!(&immediate[..256 * 2], &input[..256 * 2]);
+        assert!(automated[..256 * 2].iter().any(|&x| x < 0.1));
+        assert!(
+            automated
+                .iter()
+                .all(|&x| x > 0.0 && f64::from(x) <= db_to_lin(-6.0) + 1e-6)
+        );
+        for frame in 256..258 {
+            assert!(automated[frame * 2] > 0.4);
+        }
+    }
+
+    #[test]
+    fn reserved_lookahead_automation_keeps_the_true_peak_ceiling_at_eof() {
+        let rate = 48_000;
+        let mut limiter = Limiter::new(rate);
+        limiter.prepare_parameter("lookahead");
+        let delay = limiter.latency_samples() as usize;
+        let mut input = program(1024, 1.8);
+        input.extend([0.94, -0.94, 0.94, -0.94]);
+        let len = input.len();
+        input.resize(len + delay * 2, 0.0);
+        let allocations = oc_test_support::operations(|| {
+            for (index, stereo) in input.chunks_exact_mut(2).enumerate() {
+                let phase = (index % 84).abs_diff(42) as f64;
+                limiter.set_param("lookahead", 20.0 * phase / 42.0);
+                limiter.process(stereo, rate);
+            }
+        });
+        assert_eq!(allocations, 0);
+        assert_eq!(limiter.latency_samples() as usize, delay);
+        let output = &input[delay * 2..];
+        assert_eq!(output.len(), len);
+        assert!(output[len - 2] > 0.05 && output[len - 1] < -0.05);
+        assert_output_true_peak(output, -0.3);
     }
 
     #[test]
@@ -1181,19 +1687,16 @@ mod tests {
     #[test]
     fn signal_below_the_ceiling_passes_unchanged() {
         let input = hot_sine(997.0, 0.4, 0.3, 8192);
-        let mut zero_lookahead = input.clone();
-        let mut limiter = Limiter::new(48_000);
-        limiter.set_param("lookahead", 0.0);
-        limiter.process(&mut zero_lookahead, 48_000);
-        assert_eq!(zero_lookahead, input, "quiet signal must be bit-identical");
-
-        let mut delayed = input.clone();
-        let mut limiter = Limiter::new(48_000);
-        limiter.set_param("lookahead", 5.0);
-        limiter.process(&mut delayed, 48_000);
-        let latency = limiter.latency_samples() as usize * 2;
-        assert_eq!(&delayed[latency..], &input[..input.len() - latency]);
-        assert!(delayed[..latency].iter().all(|sample| *sample == 0.0));
+        for (true_peak, lookahead) in [(0.0, 0.0), (1.0, 0.0), (1.0, 5.0)] {
+            let mut delayed = input.clone();
+            let mut limiter = Limiter::new(48_000);
+            limiter.set_param("true_peak", true_peak);
+            limiter.set_param("lookahead", lookahead);
+            limiter.process(&mut delayed, 48_000);
+            let latency = limiter.latency_samples() as usize * 2;
+            assert_eq!(&delayed[latency..], &input[..input.len() - latency]);
+            assert!(delayed[..latency].iter().all(|sample| *sample == 0.0));
+        }
     }
 
     #[test]
@@ -1332,15 +1835,6 @@ mod tests {
         assert_eq!(whole, partitioned);
     }
 
-    fn digest(buffer: &[f32]) -> u64 {
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        for sample in buffer {
-            hash ^= sample.to_bits() as u64;
-            hash = hash.wrapping_mul(0x100_0000_01b3);
-        }
-        hash
-    }
-
     fn program(frames: usize, amplitude: f64) -> Vec<f32> {
         (0..frames)
             .flat_map(|i| {
@@ -1462,13 +1956,20 @@ mod tests {
     }
 
     #[test]
-    fn defaults_keep_the_frozen_render() {
-        let mut input = program(24_000, 1.9);
-        input.extend(program(72_000, 0.05));
+    fn default_lookahead_holds_output_ceiling_during_gain_changes() {
+        let mut input = program(4096, 1.9);
+        input.extend(program(512, 0.05));
+        input.extend([-0.94, 0.78, -0.94, 0.78]);
         let mut limiter = Limiter::new(48_000);
         assert_eq!(limiter.get_param("oversampling"), Some(0.0));
+        let latency = limiter.latency_samples() as usize;
+        assert_eq!(latency, 240);
+        let length = input.len();
+        input.resize(length + latency * 2, 0.0);
         limiter.process(&mut input, 48_000);
-        assert_eq!(digest(&input), 0xee57_a306_6c2e_9db2);
+        let output = &input[latency * 2..];
+        assert_eq!(output.len(), length);
+        assert_output_true_peak(output, -0.3);
     }
 
     #[test]

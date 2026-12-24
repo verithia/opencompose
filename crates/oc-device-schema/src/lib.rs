@@ -21,6 +21,7 @@ pub use dynamic_eq::{
 };
 
 pub mod allpass;
+pub mod automation;
 pub mod automation_curves;
 pub mod clip_controls;
 pub mod delay;

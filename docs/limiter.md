@@ -1,59 +1,49 @@
 # Mastering limiter
 
-`crates/oc-dsp/src/limiter.rs` is a stereo true-peak limiter used by the
-`limiter` device and by the loudness path in `oc-engine`. It is a limiter, not
-a gain computer: the ceiling applies to the inter-sample peak, the attack opens
-before the peak reaches the output, and the release is program dependent.
+The stereo limiter in `crates/oc-dsp/src/limiter.rs` serves both the
+`limiter` insert and loudness processing in `oc-engine`.
 
 ## Laws
 
 ### Detection
 
-- Polyphase interpolation with a selectable **4x/8x/16x** phase grid, 32 taps
-  per phase, windowed with a Blackman-Harris window over the prototype. The 4x
-  coefficient set is the original one; 8x and 16x refine the phase grid over
-  the same 32-frame support instead of repeating the 4x kernel, so the group
-  delay stays about 16 frames at every factor.
-- The detector reports `max(|L|, |R|, interpolated phases)` for the current
-  frame, so the sample peak is always included. This is the linked detector used
-  at `link = 100 %`; lower values add one detector chain per channel (see
-  Channel link).
-- The detector is causal over a 32-frame history with a group delay of about
-  16 frames (0.33 ms at 48 kHz), so an inter-sample peak is reported roughly
-  16 frames after it occurs. The lookahead must exceed that delay to catch
-  inter-sample peaks; the 5 ms default still leaves about 224 frames (4.7 ms)
-  of early opening. With a shorter lookahead the sample peak is still caught,
-  but inter-sample protection weakens; at `lookahead = 0` it is not available.
-- `analysis::true_peak_dbfs` runs the 4x detector, so file analysis and the
-  default limiter cannot disagree about the peak of the same signal. The
-  analysis path stays at 4x when the limiter is set to 8x or 16x.
+The program detector checks the original samples and interpolates between
+them with a 32-tap Blackman-Harris windowed sinc at **4×**, **8×** or **16×**.
+The phase count changes the time resolution. All three grids use the same
+history. At full link the louder channel drives both gains.
+
+A gain change can create a new peak between samples. In true-peak mode a
+second stage checks the gain-shaped output using both 32- and 64-tap windows.
+It skips windows whose maximum sample and coefficient bounds prove that
+they are quiet enough. Otherwise it starts at 8× and refines to 16× when the
+bound on intermediate phases reaches the guard threshold.
+
+The file meter uses the 4× detector and flushes its interpolation history at
+end of input. This captures peaks at the end of a file without appending
+silence to the loudness measurement.
 
 ### Ceiling
 
-The ceiling is a true-peak limit. With `true_peak = 1` the gain is computed
-against `ceiling * 0.995` (−0.04 dB), a safety factor that keeps the 4x
-estimate from leaving an overshoot after reconstruction. With `true_peak = 0`
-the detector measures sample peaks and applies the ceiling directly.
+The program detector uses 0.995 times the requested ceiling in true-peak
+mode. The output guard can apply further reduction near the ceiling. The
+result is an estimate for these interpolation filters. Other reconstruction
+filters, resampling or a lossy codec can give a higher reading. Measure the
+encoded file if a delivery specification sets a strict limit.
+
+Sample-peak mode uses the requested ceiling directly and skips both
+interpolation and the output guard. Select `true_peak` on the insert before
+playback. Changing it requires a new delay compensation plan.
 
 ### Attack and lookahead
 
-Audio is delayed by a ring of `lookahead` frames. A monotonic deque holds the
-largest detected peak inside that window, so each delayed sample is attenuated
-by at least what its own peak requires. Attack is sample-accurate (instant
-attack, no overshoot); the lookahead is what makes it open *before* the peak
-arrives at the output:
+A static lookahead uses a monotonic deque to track the peak in the window.
+At 48 kHz a 5 ms sample-peak lookahead gives 240 frames of early gain
+reduction. In true-peak mode the two interpolation windows consume part of
+the available time. The final 63 frames are reserved for checking the output.
 
-- the peak enters the detector,
-- the ring holds the already-reduced sample for `lookahead` frames,
-- the peak appears at the output with the gain already applied.
-
-For a sample peak at input frame `P`, the gain reduction starts at output
-frame `P - lookahead`, i.e. `lookahead` frames ahead of the peak. For an
-inter-sample peak the detection delay reduces that to about
-`lookahead - 16` frames. The unit test
-`lookahead_opens_the_attack_before_the_peak_reaches_the_output` pins the
-sample-peak case exactly (240 frames of lookahead, 240 frames of early
-opening).
+Automating lookahead prepares a fixed delay and a tree of interval maxima.
+Moving the detector reads a different interval of the existing history.
+This preserves the release envelope and audio already in the line.
 
 ### Release
 
@@ -88,8 +78,7 @@ stays in `(0, 1)`.
 detector:
 
 - **100 % (default)** — one detector chain runs on the linked peak
-  `max(|L|, |R|, interpolated phases)` and both channels receive its gain. Every
-  earlier render used this path.
+  `max(|L|, |R|, interpolated phases)` and both channels receive its gain.
 - **0 %** — each channel runs its own detector chain (same lookahead window,
   same release programme) and its own gain, so a peak on one side never ducks
   the other.
@@ -102,20 +91,21 @@ unlinked channel still opens early and releases with the selected style. The
 oversampled interpolation is computed once per frame and shared by all three
 chains.
 
-Metering still describes the linked detector: `gain_reduction_db`,
-`max_gain_reduction_db` and `ceiling_margin_db` report its input peak, and the
-reported reduction is the larger of the two applied reductions. `latency_samples`
-does not depend on `link`.
+The meter reports the greater reduction applied to the two channels and
+includes the output guard. The input peak drives the ceiling margin.
+`latency_samples` is independent of `link`.
 
 Link controls both the transient and the release. The detector uses peak level.
 
 ### Latency
 
-`latency_samples = round(lookahead_ms · sample_rate / 1000)`, clamped to
-`0..=20 ms`. Defaults: 5 ms → **240 frames at 48 kHz** (5.0 ms), reported by
-`AudioEffect::latency_samples` so hosts and the offline renderer apply PDC.
-The detector itself adds no reported latency. The limiter does not shift its
-own output; callers compensate the reported latency.
+Static lookahead in the range 0 to 20 ms converts to whole frames by
+rounding down, with at least one frame for a positive setting. Sample-peak
+mode accepts a static zero. True-peak mode requires at least **94 frames**
+(31 + 63, about 1.96 ms at 48 kHz) even at the zero setting. The default
+5 ms already covers both windows at 48 kHz and still reports **240 frames**.
+With lookahead automation, the delay stays at the 20 ms capacity.
+`AudioEffect::latency_samples` reports the actual delay for compensation.
 
 ### Offline alignment (master PDC)
 
@@ -133,9 +123,9 @@ the same shift. Test:
 
 ### Real-time constraints
 
-Ring buffers, the monotonic deque and the interpolation coefficients are
-allocated in `new`. `process` performs no allocation, takes no locks and
-starts no threads; all state is scalar or preallocated.
+Construction allocates the delay buffers and prepares the interpolation
+tables. Graph preparation allocates the interval history only for a moving
+lookahead. Processing uses this storage without allocation or locking.
 
 ## Parameters
 
@@ -197,7 +187,7 @@ ceiling margin separately from the transport's level meters.
 
 `crates/oc-dsp/src/limiter.rs`:
 
-- `fast_release_with_one_ms_lookahead_matches_the_sample_peak_reference`
+- `limiter::tests::sample_peak_attack_and_fast_release_match_direct_window_maxima`
 - `defaults_are_a_mastering_limiter`
 - `delayed_impulse_never_exceeds_declared_ceiling`
 - `true_peak_ceiling_holds_on_an_intersample_peak_signal`
@@ -212,7 +202,10 @@ ceiling margin separately from the transport's level meters.
 - `steady_tone_limit_does_not_pump`
 - `partition_and_reset_are_exact`
 - `two_instances_are_bit_identical`
-- `defaults_keep_the_frozen_render` — pins the default 4x / Auto render digest.
+- `default_lookahead_holds_output_ceiling_during_gain_changes`
+- `short_lookahead_true_peak_protects_both_stream_edges_and_split_blocks`
+- `reserved_lookahead_moves_the_attack_without_moving_audio`
+- `reserved_lookahead_automation_keeps_the_true_peak_ceiling_at_eof`
 - `link_is_a_parameter_clamped_to_its_range`
 - `full_link_ducks_both_channels_equally`
 - `zero_link_limits_each_channel_on_its_own_level`
