@@ -872,13 +872,7 @@ impl BlockSource {
                     _ => {}
                 },
                 Self::Sampler(sampler) => sampler.send_midi(event),
-                Self::DrumKit(kit) => match event {
-                    MidiMessage::NoteOn { note, velocity, .. } => {
-                        kit.note_on(*note, *velocity);
-                    }
-                    MidiMessage::NoteOff { note, .. } => kit.note_off(*note),
-                    _ => {}
-                },
+                Self::DrumKit(kit) => kit.send_midi(event),
                 _ => {}
             }
             return Ok(());
@@ -1915,6 +1909,155 @@ mod prepared_sample_tests {
             note: 60,
             velocity: 100,
         }
+    }
+
+    #[test]
+    fn drum_kit_score_dispatch_matches_offline_at_zero_velocity_and_channel_modes() {
+        use oc_synth::drumkit::DrumKit;
+
+        let sample = SampleFixture::new();
+        let mut params = vec![("pad.choke.note".to_string(), ParamValue::Number(62.0))];
+        params.push(("pad.choke.choke".into(), ParamValue::Number(2.0)));
+        for (name, note, one_shot, pan) in [("gate", 60.0, false, -1.0), ("shot", 61.0, true, 1.0)]
+        {
+            params.extend([
+                (format!("pad.{name}.note"), ParamValue::Number(note)),
+                (format!("pad.{name}.one_shot"), ParamValue::Bool(one_shot)),
+                (format!("pad.{name}.pan"), ParamValue::Number(pan)),
+                (format!("pad.{name}.release"), ParamValue::Time(0.005)),
+                (
+                    format!("layer.{name}.0.sample"),
+                    ParamValue::String(sample.0.path().display().to_string()),
+                ),
+            ]);
+        }
+        params.push(("pad.shot.choke".into(), ParamValue::Number(2.0)));
+        let on = |note, velocity| MidiMessage::NoteOn {
+            channel: 0,
+            note,
+            velocity,
+        };
+        let cc = |controller| MidiMessage::ControlChange {
+            channel: 0,
+            controller,
+            value: 0,
+        };
+        let events: Vec<_> = [
+            (0, on(60, 100)),
+            (0, on(61, 100)),
+            (90, on(62, 0)),
+            (160, cc(123)),
+            (400, cc(120)),
+            (400, on(60, 100)),
+            (640, on(61, 100)),
+            (640, cc(120)),
+        ]
+        .into_iter()
+        .map(|(time_samples, event)| oc_synth::MidiEvent {
+            time_samples,
+            event,
+            track_index: 0,
+        })
+        .collect();
+        let event_refs: Vec<_> = events.iter().collect();
+        let mut offline = DrumKit::from_params(&params, None, RATE).unwrap();
+        let pcm = offline.render_events_track(&event_refs, 800, RATE).unwrap();
+        let mut spans = vec![0.0; pcm.len()];
+        oc_synth::drumkit::try_render_spans_in(
+            &params,
+            &event_refs,
+            800,
+            RATE,
+            None,
+            &oc_audio::ChannelSymmetryContext::default(),
+            &mut oc_synth::sampler::SamplePool::default(),
+            |start, samples| {
+                spans[start * 2..start * 2 + samples.len()].copy_from_slice(samples);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(spans, pcm);
+        let mut stream =
+            BlockSource::DrumKit(Box::new(DrumKit::from_params(&params, None, RATE).unwrap()));
+        let mut output = SourceOutput::new(0, &[]);
+        let mut event = 0;
+        let mut frame = 0;
+        while frame < 800 {
+            while events
+                .get(event)
+                .is_some_and(|item| item.time_samples == frame as u64)
+            {
+                let operations =
+                    crate::test_alloc::operations(|| stream.send(&events[event].event).unwrap());
+                assert_eq!(operations, 0);
+                event += 1;
+            }
+            let end = events
+                .get(event)
+                .map_or(800, |item| item.time_samples as usize);
+            let end = end.min(frame + 37);
+            stream.render_into(
+                end - frame,
+                RATE,
+                oc_host::PluginTransport::new(frame as u64, RATE, 120.0),
+                &mut output,
+            );
+            assert_eq!(output.main(), &pcm[frame * 2..end * 2]);
+            frame = end;
+        }
+        let peak = |start: usize, end: usize, side: usize| {
+            (start..end)
+                .map(|frame| pcm[frame * 2 + side].abs())
+                .fold(0.0, f32::max)
+        };
+        assert!(
+            peak(125, 150, 1) > 0.1,
+            "zero velocity leaves the choke group audible"
+        );
+        assert_eq!(peak(210, 390, 0), 0.0, "CC123 releases the gated pad");
+        assert!(peak(210, 390, 1) > 0.1, "CC123 lets the one-shot finish");
+        assert!(
+            peak(480, 620, 0) > 0.1,
+            "the new hit follows CC120 at the same frame"
+        );
+        assert_eq!(peak(480, 620, 1), 0.0, "CC120 fades the one-shot");
+        assert_eq!(peak(720, 800, 0), 0.0);
+        assert_eq!(
+            peak(640, 800, 1),
+            0.0,
+            "a same-frame hit before CC120 stops before its attack"
+        );
+    }
+
+    #[test]
+    fn drum_kit_export_keeps_the_end_of_a_detuned_final_hit() {
+        let sample = SampleFixture::new();
+        let source = format!(
+            "@project\n  tempo: 120\n@kit slow | max_voices: 4\n  params: {{pad.hit.tune: -12}}\n  pad hit | note: C2, one_shot: true\n  layer hit | low: 1, high: 127, sample: \"{}\"\n@clip last\n  - drums | preset: slow, ch: 10\n    @3 hit 16th v=100\n@track Drums\n  clip: last [1:1 - 2:1]\n",
+            sample.0.path().display(),
+        );
+        let project = oc_dsl::authored::parse(&source).unwrap().lower().unwrap();
+        oc_dsl::validate(&project).unwrap();
+        let (export, _) = crate::render::render_full_for_export(
+            &project,
+            Path::new("unused.sf2"),
+            RATE,
+            0.0,
+            &mut std::collections::HashMap::new(),
+            None,
+            0.0,
+            0.0,
+        )
+        .unwrap();
+        let dry_end = RATE as usize * 3 / 2 + 4096 * 2;
+        assert!(export.len() >= dry_end * 2);
+        assert!(
+            export[(dry_end - 200) * 2..(dry_end - 50) * 2]
+                .iter()
+                .any(|sample| sample.abs() > 0.1)
+        );
+        assert!(export[dry_end * 2..].iter().all(|&sample| sample == 0.0));
     }
 
     #[test]

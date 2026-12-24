@@ -42,9 +42,13 @@ The first hit plays two pads together. The open hat begins half a quarter later.
 
 Place samples relative to the project folder. Use inclusive ranges from 1 to 127. In the example, velocities up to 63 alternate between two soft files. Higher velocities select the hard file. Matching layers rotate in declaration order using a per-pad trigger count. If a velocity falls in a gap, the nearest playable window wins. A tie selects the first declared window and leaves the count unchanged.
 
+A MIDI note-on with velocity zero acts as a note-off. A gated voice runs its release and a one-shot continues. Layer rotation and the choke group respond to positive-velocity hits.
+
 ## Choke groups and polyphony
 
 A hit in a nonzero choke group fades the group's sounding voices over 4ms. When a kit reaches its voice limit, the quietest voice fades over 8ms. The oldest wins a tie. The sampler keeps fading voices separate from newly triggered voices. Keep simultaneous hits within the kit's voice budget to avoid cutting tails.
+
+A positive-velocity trigger can choke its group when the pad has no playable layer or fallback voice. MIDI CC123 releases all gated voices using their pad releases. MIDI CC120 fades all kit voices to silence within 8ms, including one-shots and voices already fading. When several events share a sample, they run in their incoming order.
 
 A pad name in an event must exist in the kit. Selecting an output by the same name is a separate operation. See [Multi-output instruments](multi-output-routing.md) for playback restrictions.
 
@@ -78,9 +82,9 @@ not branch on it.
   round-robin counter.
 - `RenderCache` records the state of every `layer.*.sample` file, so replacing
   a sample on disk marks the track as changed and renders it again.
-- The tail reported to the renderer is the longest sample plus the pad's
-  release, or the synthesised voice's tail for a pad without samples, at most
-  30 seconds.
+- The tail reported to the renderer accounts for each sample's duration at
+  the pad's tuned playback rate and the pad's release. Pads without samples
+  use their synthesised voice's tail. The reported tail is capped at 30 seconds.
 
 ## The Drum Kit panel
 
