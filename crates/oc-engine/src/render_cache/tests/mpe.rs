@@ -17,6 +17,81 @@ const PROJECT: &str = r#"@project
     @1 D4 q mf bend=50ct expression={pressure: 80%->30%, timbre: 90%->20%}
 "#;
 
+#[test]
+fn mpe_edit_preflight_checks_grandchild_tracks_and_skips_unrelated_presets() {
+    let project = oc_dsl::parse(
+        r#"@project
+@preset unrelated
+  source: builtin
+  plugin: "builtin.open_synth"
+  params: {mpe.lower_last: 16, mpe.upper_first: 1}
+@preset base
+  source: builtin
+  plugin: "builtin.open_synth"
+  params: {mpe.lower_first: 2, mpe.lower_last: 8}
+@preset child
+  extends: base
+@preset grandchild
+  extends: child
+  params: {mpe.upper_first: 9, mpe.upper_last: 15}
+@track ignored | preset: unrelated, instrument: synth/lead_square
+@track affected | preset: grandchild, instrument: synth/lead_square
+  engine_params: {mpe.upper_first: 7}
+"#,
+    )
+    .unwrap();
+    let error = crate::mpe::validate_preset_mpe_edit(&project, "base").unwrap_err();
+    assert!(error.contains("Track 'affected': MPE lower and upper zones"));
+}
+
+#[test]
+fn overlapping_mpe_from_inherited_preset_and_track_is_rejected_by_both_renderers() {
+    use oc_dsl::ast::ParamValue;
+
+    let source = PROJECT.replace("lower: 2-16", "lower: 2-8").replace(
+        "@preset mpe_lead",
+        "@preset mpe_base\n  source: builtin\n  plugin: \"builtin.open_synth\"\n  params: {mpe.upper_first: 9}\n@preset mpe_lead\n  extends: mpe_base",
+    );
+    let mut project = oc_dsl::preset::resolve(&oc_dsl::parse(&source).unwrap()).unwrap();
+    let preset = project
+        .presets
+        .iter()
+        .find(|preset| preset.name == "mpe_lead")
+        .unwrap();
+    project.tracks[0].engine_params =
+        Some(vec![("mpe.upper_last".into(), ParamValue::Number(7.0))]);
+    let params =
+        crate::preset::builtin_track_params_untrimmed(&project, Some(preset), &project.tracks[0]);
+    let block = BlockSource::new(
+        Some(preset),
+        &params,
+        std::path::Path::new(""),
+        48_000,
+        project.properties.tempo,
+        None,
+    );
+    let offline = render_builtin_project(
+        PLUGIN_ID,
+        Some(&params),
+        &[],
+        64,
+        0,
+        48_000,
+        project.properties.tempo,
+        None,
+        None,
+        None,
+    );
+    assert!(block.err().unwrap().contains("MPE lower and upper zones"));
+    assert!(offline.unwrap_err().contains("MPE lower and upper zones"));
+    let interpreted = interpret::try_interpret(&project, &InterpretSettings::default());
+    assert!(
+        interpreted
+            .unwrap_err()
+            .contains("Track 'lead': MPE lower and upper zones")
+    );
+}
+
 fn stream(
     source: &mut BlockSource,
     events: &[MidiEvent],

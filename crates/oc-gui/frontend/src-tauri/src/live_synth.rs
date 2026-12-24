@@ -315,12 +315,11 @@ impl Runtime {
         preference: Option<MpeConfig>,
         commands: rtrb::Consumer<Command>,
     ) -> Self {
-        let authored_mpe = patch.mpe;
-        let applied_mpe = preference.or(authored_mpe);
+        let authored_mpe = patch.mpe.filter(|config| config.validate().is_ok());
         let mut synth = OpenSynth::new_with_tempo(patch, tempo);
-        if applied_mpe != authored_mpe {
-            synth.set_mpe_config(applied_mpe);
-        }
+        let applied_mpe = preference
+            .filter(|&config| synth.set_mpe_config(Some(config)).is_ok())
+            .or(authored_mpe);
         Self {
             synth,
             commands,
@@ -339,8 +338,9 @@ impl Runtime {
             && self.synth.is_idle()
         {
             self.pending_mpe = None;
-            self.synth.set_mpe_config(config);
-            self.applied_mpe = config;
+            if self.synth.set_mpe_config(config).is_ok() {
+                self.applied_mpe = config;
+            }
         }
     }
 
@@ -378,7 +378,9 @@ impl Runtime {
                 }
                 Command::Mpe(preference) => {
                     let config = preference.or(self.authored_mpe);
-                    self.pending_mpe = (config != self.applied_mpe).then_some(config);
+                    if config.is_none_or(|config| config.validate().is_ok()) {
+                        self.pending_mpe = (config != self.applied_mpe).then_some(config);
+                    }
                 }
                 Command::Param { name, len, value } => {
                     if let Ok(name) = std::str::from_utf8(&name[..usize::from(len)]) {
@@ -780,6 +782,49 @@ mod tests {
             !producer.sounding_or_pending(),
             "all admitted releases reached the synth"
         );
+    }
+
+    #[test]
+    fn invalid_mpe_commands_preserve_the_current_and_pending_layouts() {
+        use oc_synth::synth::MpeMemberRange;
+
+        let authored = MpeConfig::lower_or_default();
+        let valid = MpeConfig {
+            upper: Some(MpeMemberRange::new(12, 15)),
+            ..MpeConfig::default()
+        };
+        let invalid = MpeConfig {
+            lower: authored.lower,
+            upper: Some(MpeMemberRange::new(1, 15)),
+            ..MpeConfig::default()
+        };
+        let patch = SynthPatch {
+            mpe: Some(authored),
+            ..SynthPatch::default()
+        };
+        let (producer, consumer) = rtrb::RingBuffer::new(16);
+        let mut producer = CommandProducer::test_producer(producer);
+        let mut runtime = Runtime::new(patch, 120.0, Some(invalid), consumer);
+        assert_eq!(runtime.applied_mpe, Some(authored));
+        producer.push(Command::On(60, 100)).unwrap();
+        producer.push(Command::Mpe(Some(valid))).unwrap();
+        producer.push(Command::Mpe(Some(invalid))).unwrap();
+        let mut samples = [0.0; 64];
+        runtime.render(&mut samples, 48_000, &producer.activity);
+        assert_eq!(runtime.applied_mpe, Some(authored));
+        assert_eq!(runtime.pending_mpe, Some(Some(valid)));
+        producer
+            .push(Command::Live(LiveEvent::ControlChange {
+                channel: 0,
+                controller: 120,
+                value: 0,
+            }))
+            .unwrap();
+        runtime.render(&mut samples, 48_000, &producer.activity);
+        assert!(runtime.synth.is_idle());
+        runtime.apply_pending_mpe();
+        assert_eq!(runtime.applied_mpe, Some(valid));
+        assert_eq!(runtime.synth.mpe_member_channels(15), Some(11..=14));
     }
 
     #[test]

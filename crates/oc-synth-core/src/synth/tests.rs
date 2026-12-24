@@ -6997,6 +6997,188 @@ fn mpe_member_bends_do_not_cross_voices() {
     assert!((second - second_before).abs() < 1e-9);
 }
 
+fn mpe_cc(synth: &mut OpenSynth, channel: u8, controller: u8, value: u8) {
+    synth
+        .send_midi(&MidiMessage::ControlChange {
+            channel,
+            controller,
+            value,
+        })
+        .unwrap();
+}
+
+#[test]
+fn mpe_master_controllers_apply_to_physical_members_without_heap_operations() {
+    let lower = |first, last| Some(MpeMemberRange::new(first, last));
+    let dual = MpeConfig {
+        lower: lower(8, 2),
+        upper: lower(9, 15),
+        ..MpeConfig::default()
+    };
+    for (config, master, member, other) in [
+        (MpeConfig::lower_or_default(), 0, 1, 0),
+        (
+            MpeConfig {
+                upper: lower(1, 15),
+                ..MpeConfig::default()
+            },
+            15,
+            0,
+            15,
+        ),
+        (dual, 0, 1, 8),
+        (dual, 15, 8, 1),
+    ] {
+        let mut synth = OpenSynth::new(SynthPatch {
+            mpe: Some(config),
+            ..SynthPatch::default()
+        });
+        synth.note_on(master, 60, 100);
+        assert_eq!(synth.voices[0].channel, member);
+        synth.voice_note_on(other, 64, 100);
+        synth.set_pitch_bend(member, 4096);
+        synth.set_pitch_bend(other, 2048);
+        synth.set_channel_sustain(other, true);
+
+        assert_eq!(
+            crate::test_alloc::operations(|| {
+                mpe_cc(&mut synth, master, 64, 127);
+            }),
+            0
+        );
+        assert!(synth.sustain[member as usize]);
+        mpe_cc(&mut synth, member, 64, 0);
+        assert!(!synth.sustain[member as usize]);
+        assert!(synth.sustain[other as usize]);
+        mpe_cc(&mut synth, master, 64, 127);
+
+        assert_eq!(
+            crate::test_alloc::operations(|| {
+                mpe_cc(&mut synth, master, 123, 0);
+            }),
+            0
+        );
+        assert!(!synth.voices[0].key_down);
+        assert!(synth.voices[1].key_down);
+        assert!(synth.sustain[member as usize]);
+
+        assert_eq!(
+            crate::test_alloc::operations(|| {
+                mpe_cc(&mut synth, master, 121, 0);
+            }),
+            0
+        );
+        assert!(!synth.sustain[member as usize]);
+        assert_eq!(synth.pitch_bend[member as usize], 0.0);
+        assert!(synth.sustain[other as usize]);
+        assert_eq!(synth.pitch_bend[other as usize], 0.25);
+
+        assert_eq!(
+            crate::test_alloc::operations(|| {
+                mpe_cc(&mut synth, master, 120, 0);
+            }),
+            0
+        );
+        assert_eq!(synth.voices.len(), 1);
+        assert_eq!(synth.voices[0].channel, other);
+    }
+}
+
+#[test]
+fn mpe_dispatch_never_reclassifies_a_physical_member_as_master() {
+    let mut synth = OpenSynth::new(SynthPatch::default());
+    // Bypass admission to pin the receiver's independent one-hop guarantee.
+    synth.patch.mpe = Some(MpeConfig {
+        lower: Some(MpeMemberRange::new(16, 16)),
+        upper: Some(MpeMemberRange::new(12, 15)),
+        ..MpeConfig::default()
+    });
+    synth.voice_note_on(15, 60, 100);
+    synth.voice_note_on(11, 64, 100);
+    synth.set_pitch_bend(15, 4096);
+    synth.set_pitch_bend(11, 2048);
+    mpe_cc(&mut synth, 0, 64, 127);
+    assert!(synth.sustain[15]);
+    assert!(!synth.sustain[11]);
+    mpe_cc(&mut synth, 0, 123, 0);
+    assert!(!synth.voices[0].key_down);
+    assert!(synth.voices[1].key_down);
+    mpe_cc(&mut synth, 0, 121, 0);
+    assert!(!synth.sustain[15]);
+    assert_eq!(synth.pitch_bend[15], 0.0);
+    assert_eq!(synth.pitch_bend[11], 0.25);
+    mpe_cc(&mut synth, 0, 120, 0);
+    assert_eq!(synth.voices.len(), 1);
+    assert_eq!(synth.voices[0].channel, 11);
+}
+
+#[test]
+fn mpe_invalid_edits_keep_the_previous_layout_and_held_note_mapping() {
+    let config = MpeConfig {
+        lower: Some(MpeMemberRange::new(2, 8)),
+        upper: Some(MpeMemberRange::new(9, 15)),
+        ..MpeConfig::default()
+    };
+    let mut patch = SynthPatch {
+        mpe: Some(config),
+        ..SynthPatch::default()
+    };
+    assert!(!patch.set_param("mpe_last_channel", 16.0));
+    assert_eq!(patch.mpe, Some(config));
+    let gain = patch.gain;
+    assert_eq!(
+        patch.try_apply_params(&[
+            ("output.gain".into(), ParamValue::Number(0.1)),
+            ("mpe.lower_last".into(), ParamValue::Number(16.0)),
+        ]),
+        Err(MpeConfigError::OverlappingZones)
+    );
+    assert_eq!(patch.mpe, Some(config));
+    assert_eq!(patch.gain, gain);
+
+    let mut synth = OpenSynth::new(patch);
+    synth.note_on(0, 60, 100);
+    let mut invalid = config;
+    invalid.lower = Some(MpeMemberRange::new(2, 16));
+    invalid.upper = Some(MpeMemberRange::new(1, 15));
+    assert_eq!(
+        synth.set_mpe_config(Some(invalid)),
+        Err(MpeConfigError::OverlappingZones)
+    );
+    assert_eq!(
+        synth.set_mpe_config(None),
+        Err(MpeConfigError::ActiveVoices)
+    );
+    synth.set_param("mpe.upper_first", 1.0);
+    assert_eq!(synth.patch.mpe, Some(config));
+    assert_eq!(
+        synth.set_mpe_config(Some(MpeConfig {
+            bend_range: Some(24.0),
+            ..config
+        })),
+        Ok(())
+    );
+    assert_eq!(synth.mpe_bend_range, 24.0);
+    assert_eq!(synth.mpe_zone_notes[MPE_LOWER_ZONE][60], 1);
+    synth.note_off(0, 60);
+    assert!(!synth.voices[0].key_down);
+    mpe_cc(&mut synth, 0, 120, 0);
+    assert!(synth.is_idle());
+    assert_eq!(synth.set_mpe_config(None), Ok(()));
+
+    let mut direct = OpenSynth::new(SynthPatch {
+        mpe: Some(invalid),
+        ..SynthPatch::default()
+    });
+    assert!(direct.mpe_member_channels(0).is_none());
+    assert!(direct.mpe_member_channels(15).is_none());
+    direct.note_on(0, 60, 100);
+    mpe_cc(&mut direct, 15, 120, 0);
+    assert_eq!(direct.voices.len(), 1);
+    mpe_cc(&mut direct, 0, 120, 0);
+    assert!(direct.is_idle());
+}
+
 #[test]
 fn pressure_and_timbre_reach_pitch_routes() {
     for (source, set) in [(ModSource::Aftertouch, 0u8), (ModSource::Timbre, 1u8)] {

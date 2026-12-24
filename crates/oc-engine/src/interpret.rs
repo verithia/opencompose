@@ -194,7 +194,7 @@ fn try_interpret_with_setup(
         if track.performance.is_some() {
             return Err("performance timeline playback is not yet qualified; refusing silent or doubled rendering".into());
         }
-        let (range, receiver_zones) = crate::mpe::playback_receiver(project, track);
+        let (range, receiver_zones) = crate::mpe::playback_receiver(project, track)?;
         settings.pitch_bend_range = range;
         let track_start = events.len();
         let settings = &settings;

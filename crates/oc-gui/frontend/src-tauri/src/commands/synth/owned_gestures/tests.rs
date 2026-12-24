@@ -135,6 +135,66 @@ fn scoped_synth_recording_inserts_a_lane_before_the_following_preset() {
 }
 
 #[test]
+fn an_mpe_edit_that_overlaps_a_child_preset_is_never_published() {
+    let state = AppState::new();
+    let mut inner = state.lock_inner();
+    let source = r#"@project
+@preset base
+  source: builtin
+  plugin: "builtin.open_synth"
+  params: {mpe.lower_first: 2, mpe.lower_last: 8}
+@preset child
+  extends: base
+  params: {mpe.upper_first: 9, mpe.upper_last: 15}
+@track lead | preset: child, instrument: synth/lead
+  @phrase notes [1:1 - 1:2]
+    C4 q
+"#;
+    crate::commands::open_project(&mut inner, source, None).unwrap();
+    let project = inner.project.clone();
+    let dsl = inner.dsl_source.clone();
+    let undo = inner.undo.undo_entries().len();
+    let result = apply_single_parameter(
+        &mut inner,
+        "base".into(),
+        "mpe.lower_last".into(),
+        Some("9".into()),
+    );
+    let error = result
+        .err()
+        .expect("colliding child preset must refuse the edit");
+    assert!(error.contains("Preset 'child': MPE lower and upper zones"));
+    assert_eq!(inner.project, project);
+    assert_eq!(inner.dsl_source, dsl);
+    assert_eq!(inner.undo.undo_entries().len(), undo);
+}
+
+#[test]
+fn an_mpe_patch_replacement_checks_removed_endpoints_and_restores_the_old_preset() {
+    let mut project = oc_dsl::parse(
+        r#"@project
+@preset base
+  source: builtin
+  plugin: "builtin.open_synth"
+  params: {mpe.lower_last: 8}
+@preset child
+  extends: base
+  params: {mpe.lower_first: 2, mpe.upper_first: 9, mpe.upper_last: 15}
+"#,
+    )
+    .unwrap();
+    let previous = project.clone();
+    let error = replace_synth_patch(
+        &mut project,
+        "base",
+        vec![("output.gain".into(), Some("0.3".into()))],
+    )
+    .unwrap_err();
+    assert!(error.contains("Preset 'child': MPE lower and upper zones"));
+    assert_eq!(project, previous);
+}
+
+#[test]
 fn saving_a_rack_macro_uses_the_playing_graph_and_one_undo_entry() {
     use std::{collections::HashMap, sync::atomic::Ordering, time::Duration};
 

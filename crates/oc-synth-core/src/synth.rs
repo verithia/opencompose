@@ -32,6 +32,9 @@ pub mod document;
 pub mod filter_id;
 /// Granular source oscillator.
 pub mod granular;
+mod mpe;
+use mpe::MpeParameter;
+pub use mpe::{MpeConfig, MpeConfigError, MpeMemberRange};
 /// Deterministic noise helpers.
 pub mod random;
 /// Spectral source oscillator.
@@ -1313,57 +1316,6 @@ fn default_env_release() -> f64 {
     schema_dsp_default("env3.release")
 }
 
-/// Inclusive MPE member-channel range, in 1-based MIDI channel numbers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MpeMemberRange {
-    pub first: u8,
-    pub last: u8,
-}
-
-impl MpeMemberRange {
-    pub const fn new(first: u8, last: u8) -> Self {
-        Self { first, last }
-    }
-
-    /// Ordered 0-based channel bounds used by the voice layer.
-    fn bounds(self) -> (u8, u8) {
-        let first = self.first.clamp(1, 16) - 1;
-        let last = self.last.clamp(1, 16) - 1;
-        (first.min(last), first.max(last))
-    }
-}
-
-/// MPE zone configuration. A missing zone is disabled.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-pub struct MpeConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lower: Option<MpeMemberRange>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub upper: Option<MpeMemberRange>,
-    /// Pitch-bend range in semitones; MPE defaults to +/-48.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bend_range: Option<f64>,
-}
-
-impl MpeConfig {
-    pub fn enabled(&self) -> bool {
-        self.lower.is_some() || self.upper.is_some()
-    }
-
-    pub fn bend_range_semitones(&self) -> f64 {
-        self.bend_range.unwrap_or(48.0).clamp(0.0, 96.0)
-    }
-
-    pub fn lower_or_default() -> Self {
-        Self {
-            lower: Some(MpeMemberRange::new(2, 16)),
-            ..Self::default()
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SynthPatch {
@@ -1821,7 +1773,20 @@ impl SynthPatch {
     }
 
     pub fn apply_params(&mut self, params: Option<&Vec<(String, ParamValue)>>) {
-        let Some(params) = params else { return };
+        if let Some(params) = params
+            && let Err(error) = self.try_apply_params(params)
+        {
+            log::warn!("OpenSynth patch parameters rejected: {error}");
+        }
+    }
+
+    /// Apply preset parameters together so the final layout determines whether
+    /// MPE endpoints can move or a zone can be added.
+    pub fn try_apply_params(
+        &mut self,
+        params: &[(String, ParamValue)],
+    ) -> Result<(), MpeConfigError> {
+        self.mpe = MpeConfig::with_params(self.mpe, params)?;
         if let Some((_, ParamValue::String(path))) =
             params.iter().find(|(name, _)| name == "wavetable.file")
         {
@@ -1838,7 +1803,7 @@ impl SynthPatch {
             let Some(value) = param_as_f64(value) else {
                 continue;
             };
-            self.set_param(name, value);
+            self.set_signal_param(name, value);
         }
         // The engine's loudness law rides in the parameter list, so every path
         // that builds a patch applies the same trim.
@@ -1852,6 +1817,7 @@ impl SynthPatch {
             self.loudness_gain = 10.0_f64.powf(db / 20.0);
         }
         self.normalize_shapes();
+        Ok(())
     }
 
     /// Shape point arrays arrive as `ParamValue::Array`, not as one number.
@@ -2028,9 +1994,21 @@ impl SynthPatch {
         }
     }
 
-    /// Returns whether `name` is a parameter this patch understands; unknown
-    /// keys are ignored so callers can report them instead of failing silently.
+    /// Return false for unknown keys or an MPE edit that leaves an invalid layout.
     pub fn set_param(&mut self, name: &str, value: f64) -> bool {
+        if let Some(parameter) = MpeParameter::from_name(name) {
+            let mut config = self.mpe;
+            parameter.apply(&mut config, value);
+            if config.is_some_and(|config| config.validate().is_err()) {
+                return false;
+            }
+            self.mpe = config;
+            return true;
+        }
+        self.set_signal_param(name, value)
+    }
+
+    fn set_signal_param(&mut self, name: &str, value: f64) -> bool {
         // Invalid automation must not poison persistent patch state or DSP caches.
         if !value.is_finite() {
             return true;
@@ -2201,43 +2179,6 @@ impl SynthPatch {
                 self.tuning_fine_cents = TUNING_FINE
                     .clamp(value)
                     .expect("valid tuning domain and finite value")
-            }
-            "mpe.enabled" => {
-                if value >= 0.5 {
-                    if self.mpe.is_none_or(|config| !config.enabled()) {
-                        let bend_range = self.mpe.and_then(|config| config.bend_range);
-                        self.mpe = Some(MpeConfig {
-                            bend_range,
-                            ..MpeConfig::lower_or_default()
-                        });
-                    }
-                } else {
-                    self.mpe = None;
-                }
-            }
-            "mpe.bend_range" => {
-                let config = self.mpe.get_or_insert_with(MpeConfig::default);
-                config.bend_range = Some(value.clamp(0.0, 96.0));
-            }
-            "mpe_first_channel" | "mpe.lower_first" => {
-                let config = self.mpe.get_or_insert_with(MpeConfig::default);
-                let first = value.round().clamp(2.0, 16.0) as u8;
-                config.lower.get_or_insert(MpeMemberRange::new(2, 16)).first = first;
-            }
-            "mpe_last_channel" | "mpe.lower_last" => {
-                let config = self.mpe.get_or_insert_with(MpeConfig::default);
-                let last = value.round().clamp(2.0, 16.0) as u8;
-                config.lower.get_or_insert(MpeMemberRange::new(2, 16)).last = last;
-            }
-            "mpe.upper_first" => {
-                let config = self.mpe.get_or_insert_with(MpeConfig::default);
-                let first = value.round().clamp(1.0, 15.0) as u8;
-                config.upper.get_or_insert(MpeMemberRange::new(2, 15)).first = first;
-            }
-            "mpe.upper_last" => {
-                let config = self.mpe.get_or_insert_with(MpeConfig::default);
-                let last = value.round().clamp(1.0, 15.0) as u8;
-                config.upper.get_or_insert(MpeMemberRange::new(2, 15)).last = last;
             }
             _ => {
                 if let Some(index) = indexed_param(name, "macro.", 8) {
@@ -4810,6 +4751,14 @@ impl OpenSynth {
     /// the rack's buffers instead of allocating them per render.
     fn new_with_fx_chain(patch: SynthPatch, tempo: f64, fx_chain: fx::SynthFxChain) -> Self {
         let mut patch = patch;
+        // File and project loaders reject invalid layouts. The infallible
+        // typed constructor keeps the instrument playable when called directly.
+        if let Some(config) = patch.mpe
+            && let Err(error) = config.validate()
+        {
+            log::warn!("OpenSynth MPE disabled: {error}");
+            patch.mpe = None;
+        }
         patch.normalize_shapes();
         // Prewarm immutable tables before audio processing so switching to the
         // wavetable oscillator through automation never initializes on the sample path.
@@ -5494,6 +5443,14 @@ impl OpenSynth {
         Some(first..=last)
     }
 
+    fn controller_channels(&self, channel: u8) -> std::ops::RangeInclusive<u8> {
+        let channel = channel.min(15);
+        // Resolve the incoming channel once. A physical member never routes
+        // the controller again, even if it falls on a master channel number.
+        self.mpe_member_channels(channel)
+            .unwrap_or(channel..=channel)
+    }
+
     fn mpe_allocate_member(&mut self, zone: usize, range: MpeMemberRange) -> u8 {
         let (low, high) = range.bounds();
         let span = high - low + 1;
@@ -5528,11 +5485,25 @@ impl OpenSynth {
     }
 
     /// Apply live zone configuration without rebuilding the instrument.
-    pub fn set_mpe_config(&mut self, config: Option<MpeConfig>) {
+    /// Keep existing note assignments until the instrument is idle.
+    pub fn set_mpe_config(&mut self, config: Option<MpeConfig>) -> Result<(), MpeConfigError> {
+        if let Some(config) = config {
+            config.validate()?;
+        }
+        if MpeConfig::layout(config) != MpeConfig::layout(self.patch.mpe) {
+            if !self.is_idle() {
+                return Err(MpeConfigError::ActiveVoices);
+            }
+            self.mpe_zone_notes.fill([MPE_UNASSIGNED; 128]);
+            self.mpe_next.fill(0);
+        }
         self.patch.mpe = config;
-        self.mpe_zone_notes = [[MPE_UNASSIGNED; 128]; 2];
-        self.mpe_next = [0; 2];
+        let previous_bend_range = self.mpe_bend_range;
         self.refresh_mpe_config();
+        if self.mpe_bend_range != previous_bend_range {
+            self.invalidate_voice_frequencies();
+        }
+        Ok(())
     }
 
     fn refresh_mpe_config(&mut self) {
@@ -5617,20 +5588,20 @@ impl OpenSynth {
     }
 
     pub fn set_sustain(&mut self, channel: u8, enabled: bool) {
-        if let Some(members) = self.mpe_member_channels(channel) {
-            for member in members {
-                self.set_sustain(member, enabled);
-            }
-            return;
+        for channel in self.controller_channels(channel) {
+            self.set_channel_sustain(channel, enabled);
         }
+    }
+
+    fn set_channel_sustain(&mut self, channel: u8, enabled: bool) {
+        let channel_index = usize::from(channel);
         if let Some(arps) = &mut self.arpeggiators {
-            arps[channel.min(15) as usize].set_sustain(enabled);
+            arps[channel_index].set_sustain(enabled);
             return;
         }
         if let Some(player) = &mut self.sample_player {
             player.set_sustain(channel, enabled);
         }
-        let channel_index = channel.min(15) as usize;
         let was_enabled = self.sustain[channel_index];
         self.sustain[channel_index] = enabled;
         if was_enabled && !enabled {
@@ -5722,13 +5693,12 @@ impl OpenSynth {
     }
 
     pub fn all_notes_off(&mut self, channel: u8) {
-        let channel = channel.min(15);
-        if let Some(members) = self.mpe_member_channels(channel) {
-            for member in members {
-                self.all_notes_off(member);
-            }
-            return;
+        for channel in self.controller_channels(channel) {
+            self.all_channel_notes_off(channel);
         }
+    }
+
+    fn all_channel_notes_off(&mut self, channel: u8) {
         if let Some(arps) = &mut self.arpeggiators {
             arps[channel as usize].reset();
         }
@@ -5754,13 +5724,12 @@ impl OpenSynth {
     }
 
     pub fn all_sound_off(&mut self, channel: u8) {
-        let channel = channel.min(15);
-        if let Some(members) = self.mpe_member_channels(channel) {
-            for member in members {
-                self.all_sound_off(member);
-            }
-            return;
+        for channel in self.controller_channels(channel) {
+            self.all_channel_sound_off(channel);
         }
+    }
+
+    fn all_channel_sound_off(&mut self, channel: u8) {
         if let Some(arps) = &mut self.arpeggiators {
             arps[channel as usize].reset();
         }
@@ -5788,18 +5757,17 @@ impl OpenSynth {
     }
 
     pub fn reset_controllers(&mut self, channel: u8) {
-        let channel = channel.min(15);
-        if let Some(members) = self.mpe_member_channels(channel) {
-            for member in members {
-                self.reset_controllers(member);
-            }
-            return;
+        for channel in self.controller_channels(channel) {
+            self.reset_channel_controllers(channel);
         }
+    }
+
+    fn reset_channel_controllers(&mut self, channel: u8) {
         self.pitch_bend[channel as usize] = 0.0;
         self.channel_pressure[channel as usize] = 0.0;
         self.timbre[channel as usize] = 0.5;
         self.mod_wheel[channel as usize] = 0.0;
-        self.set_sustain(channel, false);
+        self.set_channel_sustain(channel, false);
         for voice in self
             .voices
             .iter_mut()
@@ -5915,7 +5883,15 @@ impl OpenSynth {
     }
 
     pub fn set_param(&mut self, name: &str, value: f64) {
-        self.patch.set_param(name, value);
+        if let Some(parameter) = MpeParameter::from_name(name) {
+            let mut config = self.patch.mpe;
+            parameter.apply(&mut config, value);
+            // Live parameters cannot report an error through the audio callback.
+            // Keep the last valid configuration when an edit cannot be applied.
+            let _ = self.set_mpe_config(config);
+            return;
+        }
+        self.patch.set_signal_param(name, value);
         if name.starts_with("fx.") {
             self.fx_chain.sync_from_patch(&self.patch.fx);
             self.refresh_fx_mod_routes();
@@ -5926,9 +5902,6 @@ impl OpenSynth {
     }
 
     fn refresh_parameter_caches(&mut self, name: &str) {
-        if name.starts_with("mpe") {
-            self.refresh_mpe_config();
-        }
         if name.starts_with("mod.") {
             self.refresh_active_mod_routes();
         }
@@ -9089,6 +9062,10 @@ impl LiveParameterLayout {
 }
 
 fn supports_live_voice_parameter(waveforms: [Waveform; 3], name: &str, value: f64) -> bool {
+    if let Some(parameter) = MpeParameter::from_name(name) {
+        // Zone edits require a checked patch reload so they cannot orphan held notes.
+        return matches!(parameter, MpeParameter::BendRange);
+    }
     if let Some(index) = oscillator_waveform_slot(name) {
         let current = waveforms[index];
         let next = waveform_from_value(value);

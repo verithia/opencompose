@@ -5,7 +5,7 @@ pub mod foreign_preset;
 pub use foreign_preset::ForeignPreset;
 
 use oc_dsl::ast::ParamValue;
-use oc_synth_core::synth::{CustomWavetable, SynthPatch, document};
+use oc_synth_core::synth::{CustomWavetable, MpeConfig, MpeConfigError, SynthPatch, document};
 
 /// Patch parameter names that hold project-relative asset paths.
 pub const PROJECT_ASSET_KEYS: [&str; 4] = [
@@ -93,6 +93,18 @@ pub fn has_relative_project_patch_assets(params: &[(String, ParamValue)]) -> boo
     })
 }
 
+/// Validate MPE settings that are known without opening external preset files.
+pub fn validate_project_mpe_params(params: &[(String, ParamValue)]) -> Result<(), MpeConfigError> {
+    if params
+        .iter()
+        .any(|(key, _)| matches!(key.as_str(), "open_synth_state_file" | "serum_file"))
+    {
+        MpeConfig::validate_params_over_external_state(params)
+    } else {
+        MpeConfig::with_params(None, params).map(|_| ())
+    }
+}
+
 /// Build a patch from preset parameters, including an external state or preset file.
 pub fn load_project_patch(
     params: &[(String, ParamValue)],
@@ -134,20 +146,24 @@ pub fn load_project_patch(
             file.to_str().ok_or("Synth resource path is not UTF-8")?,
         )?);
     }
-    let numeric = params
+    let numeric: Vec<_> = params
         .iter()
         .filter(|(key, _)| key != "wavetable.file")
         .cloned()
         .collect();
-    patch.apply_params(Some(&numeric));
+    patch
+        .try_apply_params(&numeric)
+        .map_err(|error| error.to_string())?;
     Ok(patch)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::load_project_patch;
+    use super::{load_project_patch, validate_project_mpe_params};
     use oc_dsl::ast::ParamValue;
-    use oc_synth_core::synth::LfoShapeType;
+    use oc_synth_core::synth::{
+        LfoShapeType, MpeConfig, MpeMemberRange, SynthPatch, document::PatchDocument,
+    };
     use std::path::{Path, PathBuf};
 
     /// The engine's per-patch trim is a runtime gain: it leaves the documented
@@ -173,6 +189,79 @@ mod tests {
     /// Fresh directory for one case; the caller removes it.
     fn temp_dir(tag: &str) -> PathBuf {
         oc_test_support::temp_dir("opencompose-synth-asset", tag)
+    }
+
+    #[test]
+    fn mpe_preflight_only_refuses_proven_conflicts_over_external_state() {
+        let state = (
+            "open_synth_state_file".into(),
+            ParamValue::String("external.json".into()),
+        );
+        let lower = ("mpe.lower_first".into(), ParamValue::Number(2.0));
+        let upper = ("mpe.upper_first".into(), ParamValue::Number(9.0));
+        let partial = [state.clone(), lower.clone(), upper.clone()];
+        assert!(validate_project_mpe_params(&partial).is_ok());
+        assert!(validate_project_mpe_params(&[lower.clone(), upper.clone()]).is_err());
+        let conflict = ("mpe.upper_first".into(), ParamValue::Number(1.0));
+        assert!(validate_project_mpe_params(&[state.clone(), lower.clone(), conflict]).is_err());
+        let disabled = ("mpe.enabled".into(), ParamValue::Bool(false));
+        assert!(validate_project_mpe_params(&[state, disabled, lower, upper]).is_err());
+    }
+
+    #[test]
+    fn project_mpe_params_validate_the_final_native_and_numeric_merge() {
+        let numeric = |key: &str, value| (key.to_owned(), ParamValue::Number(value));
+        let root = temp_dir("mpe-merge");
+        let document = PatchDocument {
+            version: 1,
+            name: "MPE fixture".into(),
+            author: "Test".into(),
+            category: "Test".into(),
+            use_policy: "Test".into(),
+            patch: SynthPatch {
+                mpe: Some(MpeConfig {
+                    lower: Some(MpeMemberRange::new(2, 8)),
+                    ..MpeConfig::default()
+                }),
+                ..SynthPatch::default()
+            },
+        };
+        std::fs::write(root.join("patch.json"), document.to_json().unwrap()).unwrap();
+        let mut params = vec![
+            (
+                "open_synth_state_file".into(),
+                ParamValue::String("patch.json".into()),
+            ),
+            numeric("mpe.upper_last", 15.0),
+            numeric("mpe.upper_first", 9.0),
+        ];
+        assert_eq!(
+            load_project_patch(&params, Some(&root)).unwrap().mpe,
+            Some(MpeConfig {
+                lower: Some(MpeMemberRange::new(2, 8)),
+                upper: Some(MpeMemberRange::new(9, 15)),
+                bend_range: None,
+            })
+        );
+        params.push(numeric("mpe_last_channel", 16.0));
+        assert!(
+            load_project_patch(&params, Some(&root))
+                .unwrap_err()
+                .contains("MPE lower and upper zones")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+
+        let params = [
+            numeric("mpe.lower_first", 2.0),
+            numeric("mpe.lower_last", 16.0),
+            numeric("mpe.upper_first", 1.0),
+            numeric("mpe.upper_last", 15.0),
+        ];
+        assert!(
+            load_project_patch(&params, None)
+                .unwrap_err()
+                .contains("MPE lower and upper zones")
+        );
     }
 
     /// One 2048-sample frame the wavetable loader accepts.
