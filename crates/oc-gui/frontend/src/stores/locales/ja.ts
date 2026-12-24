@@ -75,6 +75,7 @@ export const ja = {
   "gainEditor.stale": "エンベロープが変更されました。適用前に再読み込みしてください。",
 
   "device.automation.exponentialUnavailable": "このカーブはエフェクトまたは楽器パラメーターのオートメーションに対応しています。",
+  "device.automation.staticOnly": "このパラメーターはエフェクトで設定してください。ミキサーのレイテンシーが変わるため、オートメーションには対応していません。",
   "device.automation.curve.exponential": "指数",
   "device.automation.curvature": "曲率",
   "device.automation.curvature.hint": "区間の指数係数。0 は直線です。",

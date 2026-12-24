@@ -98,6 +98,7 @@ pub(crate) fn update_control_link_target_inner(
     if current.formula == formula && current.smoothing_ms == smoothing_ms.min(MAX_SMOOTHING_MS) {
         return Ok(());
     }
+    validate_link_timing(&inner.project, current)?;
     let mixer_target = current.is_mixer_effect_target(&link.source);
     let old_project = inner.project.clone();
     let target = inner.project.properties.control_links[index]
@@ -219,7 +220,52 @@ fn validate_target(
             MAX_SMOOTHING_MS / 1000
         ));
     }
-    target.validate_value_mapping(source)
+    target.validate_value_mapping(source)?;
+    validate_link_timing(&inner.project, target)
+}
+
+fn validate_link_timing(
+    project: &oc_dsl::ast::Project,
+    target: &ControlLinkTarget,
+) -> Result<(), String> {
+    use oc_dsl::automation::{
+        effect_lane, resolve_effect, resolve_effect_selector, validate_effect_timing,
+    };
+
+    if let Some(address) = &target.address {
+        if let Address::BusEffect {
+            bus,
+            effect,
+            parameter: ParameterIdentity::SchemaPath(parameter),
+        } = address
+            && let Some(bus) = project.buses.iter().find(|owner| &owner.name == bus)
+            && let Ok(index) = resolve_effect_selector(&bus.effects, effect)
+        {
+            return validate_effect_timing(&bus.effects[index].effect_type, &parameter.joined());
+        }
+        return Ok(());
+    }
+    // Legacy links share their spelling with instrument parameters. Only
+    // check timing when the target resolves to an existing mixer insert.
+    let effects = project
+        .tracks
+        .iter()
+        .find(|owner| owner.name == target.track)
+        .map(|track| track.effects.as_slice())
+        .or_else(|| {
+            project
+                .buses
+                .iter()
+                .find(|owner| owner.name == target.track)
+                .map(|bus| bus.effects.as_slice())
+        });
+    if let Some((selector, parameter)) = effect_lane(&target.param)
+        && let Some(effects) = effects
+        && let Ok(index) = resolve_effect(effects, selector)
+    {
+        validate_effect_timing(&effects[index].effect_type, parameter)?;
+    }
+    Ok(())
 }
 
 fn typed_bus_target(track: &str, param: &str) -> Option<Address> {
