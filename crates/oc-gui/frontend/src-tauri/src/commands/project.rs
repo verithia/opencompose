@@ -2407,13 +2407,7 @@ pub(crate) fn set_tempo_inner(inner: &mut AppStateInner, tempo: f64) -> Result<(
     )
 }
 
-crate::commands::score_ipc::score_command! {[]
-/// Replace the project's export choices as one undoable edit, so the `export:`
-/// block shows the format the dialog last wrote and a reload keeps it.
-pub fn set_export_settings(
-    settings: ExportSettings,
-    state: State<AppState>,
-) -> Result<ProjectSnapshot, String> {
+fn validate_export_settings(settings: &ExportSettings) -> Result<(), String> {
     oc_engine::encode::WavOptions {
         depth: settings.wav.depth,
         dither: settings.wav.dither,
@@ -2435,6 +2429,76 @@ pub fn set_export_settings(
     {
         return Err(format!("resampling step {step} is outside 0-7"));
     }
+    Ok(())
+}
+
+/// Edit the export field on the same revision the dialog is about to render.
+#[tauri::command]
+pub async fn clip_set_export_settings(
+    base: DocumentBase,
+    settings: ExportSettings,
+    state: State<'_, AppState>,
+) -> Result<EditReply, crate::state::clip_document::Issue> {
+    clip_set_export_settings_inner(&state, base, settings).await
+}
+
+async fn clip_set_export_settings_inner(
+    state: &AppState,
+    base: DocumentBase,
+    settings: ExportSettings,
+) -> Result<EditReply, crate::state::clip_document::Issue> {
+    use crate::state::clip_document::{Candidate, Issue, SourcePatch};
+    use oc_dsl::authored::OwnedEditSession;
+    validate_export_settings(&settings)
+        .map_err(|message| Issue::refusal("clip.export", message))?;
+    let (document, source) = {
+        let mut inner = state.lock_inner();
+        base.check(&inner)?;
+        let document = inner
+            .authored
+            .as_ref()
+            .ok_or_else(super::clip_scoped::target)?;
+        if document.project.export == Some(settings) {
+            return base.publish(&mut inner, None, "export settings");
+        }
+        (document.clone(), inner.dsl_source.clone())
+    };
+    let next = run_blocking(move || {
+        let opened;
+        let reader = match document.session.as_ref().and_then(|s| s.readback(&source)) {
+            Some(reader) => reader,
+            None => {
+                opened = OwnedEditSession::open_shared(source.clone(), Default::default())
+                    .map_err(|e| e.to_string())?;
+                &opened
+            }
+        };
+        let change = reader
+            .export_settings_edit(&settings)
+            .map_err(|e| e.to_string())?;
+        let patch =
+            SourcePatch::new(&source, vec![change]).ok_or("Invalid export settings edit")?;
+        Ok(Candidate::parse_edit_in_session(
+            patch,
+            &document,
+            &source,
+            |_, _| None,
+            |_| Ok(None),
+        ))
+    })
+    .await
+    .map_err(super::clip_scoped::publication)??;
+    base.publish(&mut state.lock_inner(), Some(next), "export settings")
+}
+
+crate::commands::score_ipc::score_command! {[]
+/// Replace the project's export choices as one undoable edit, so the `export:`
+/// block shows the format the dialog last wrote and a reload keeps it.
+pub fn set_export_settings(
+    settings: ExportSettings,
+    state: State<AppState>,
+) -> Result<ProjectSnapshot, String> {
+    validate_export_settings(&settings)?;
     let mut inner = state.lock_inner();
     let old_project = inner.project.clone();
     inner.project.properties.export = Some(settings);
@@ -3142,6 +3206,54 @@ pub fn end_owned_undo_gesture(
 #[cfg(test)]
 mod save_capture_tests {
     use super::*;
+
+    #[test]
+    fn clip_export_settings_preserve_source_and_reject_a_stale_dialog() {
+        let source =
+            "@project \"Example\" // title\n  tempo: 94 // keep\n@clip unplaced | length: 1q\n";
+        let temporary = tempfile::tempdir().unwrap();
+        let state = AppState::new();
+        let base = {
+            let mut inner = state.lock_inner();
+            inner.audio.set_automatic_preload(false);
+            install_clip_project(
+                &mut inner,
+                temporary.path().join("Source.ocp"),
+                crate::state::clip_document::Candidate::parse(source.into()).unwrap(),
+                true,
+            )
+            .unwrap();
+            DocumentBase::capture(&inner)
+        };
+        let settings = ExportSettings {
+            container: oc_dsl::ast::ExportContainer::Mp3,
+            sample_rate: Some(48_000),
+            ..Default::default()
+        };
+        let publish = |at| {
+            tauri::async_runtime::block_on(clip_set_export_settings_inner(&state, at, settings))
+        };
+        publish(base).unwrap();
+        let next = {
+            let inner = state.lock_inner();
+            assert_eq!(
+                inner.authored.as_ref().unwrap().project.export,
+                Some(settings)
+            );
+            assert_eq!(inner.project.properties.export, Some(settings));
+            assert!(
+                inner
+                    .dsl_source
+                    .ends_with(source.split_once("// title").unwrap().1)
+            );
+            assert!(inner.dsl_source.contains("// title"));
+            assert!(inner.dirty);
+            DocumentBase::capture(&inner)
+        };
+        assert!(publish(base).is_err());
+        publish(next).unwrap();
+        assert_eq!(state.lock_inner().revision, next.revision);
+    }
 
     #[test]
     fn clip_save_captures_authored_data_and_publishes_the_original_text() {

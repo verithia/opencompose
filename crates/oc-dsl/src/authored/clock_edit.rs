@@ -38,61 +38,78 @@ impl ClockEdit {
             } => ("time_signature", format!("{numerator}/{denominator}")),
         };
         let tree = scan(&source, Default::default()).map_err(|err| err.locate(&source, &[]))?;
-        if let Some(project) = tree
+        let project = tree
             .blocks
             .iter()
-            .find(|line| line.text.split_whitespace().next() == Some("@project"))
-        {
-            let (_, inline) =
-                header(project.text).map_err(|err| err.locate(&source, &tree.blocks))?;
-            // The project header and its direct children share the same field
-            // grammar. Map entries belong to grandchildren and stay untouched.
-            let current = inline
-                .into_iter()
-                .chain(project.children.iter().map(|line| line.text))
-                .flat_map(|line| split_tokens(line, ','))
-                .filter_map(|item| item.split_once(':'))
-                .find_map(|(key, token)| (key.trim() == name).then(|| token.trim()));
-            if let Some(token) = current {
-                let range = span(&source, token);
-                source.replace_range(range.start()..range.end(), &value);
-            } else {
-                let separator = if inline.is_some() { ", " } else { " | " };
-                source.insert_str(project.span.end(), &format!("{separator}{name}: {value}"));
-            }
-        } else {
-            // A version declaration, including its trailing comment, must stay first.
-            let newline = if source.contains("\r\n") {
-                "\r\n"
-            } else if source.contains('\r') {
-                "\r"
-            } else {
-                "\n"
-            };
-            let mut at = 0;
-            if let Some(version) = tree
-                .blocks
-                .first()
-                .filter(|line| line.text.split_whitespace().next() == Some("@ocp"))
-            {
-                let end = version.span.end();
-                at = source[end..].find(['\r', '\n']).map_or(source.len(), |i| {
-                    let next = end + i;
-                    next + if source[next..].starts_with("\r\n") {
-                        2
-                    } else {
-                        1
-                    }
-                });
-            }
-            let prefix = if at > 0 && !source[..at].ends_with(['\r', '\n']) {
-                newline
-            } else {
-                ""
-            };
-            source.insert_str(at, &format!("{prefix}@project | {name}: {value}{newline}"));
-        }
+            .find(|line| line.text.split_whitespace().next() == Some("@project"));
+        let version = tree
+            .blocks
+            .first()
+            .filter(|line| line.text.split_whitespace().next() == Some("@ocp"));
+        let (range, replacement) = field_edit(&source, project, version, name, value)?;
+        source.replace_range(range, &replacement);
         Ok(source)
+    }
+}
+
+/// Header fields can appear inline or as direct children. Only replace the
+/// value so other fields, comments, map entries and source spelling survive.
+pub(super) fn field_edit(
+    source: &str,
+    project: Option<&super::syntax::Line<'_>>,
+    version: Option<&super::syntax::Line<'_>>,
+    name: &str,
+    value: String,
+) -> Result<(std::ops::Range<usize>, String), Diagnostic> {
+    if let Some(project) = project {
+        let (_, inline) = header(project.text)
+            .map_err(|err| err.locate(source, std::slice::from_ref(project)))?;
+        // The project header and its direct children share the same field
+        // grammar. Map entries belong to grandchildren and stay untouched.
+        let current = inline
+            .into_iter()
+            .chain(project.children.iter().map(|line| line.text))
+            .flat_map(|line| split_tokens(line, ','))
+            .filter_map(|item| item.split_once(':'))
+            .find_map(|(key, token)| (key.trim() == name).then(|| token.trim()));
+        if let Some(token) = current {
+            let range = span(source, token);
+            Ok((range.start()..range.end(), value))
+        } else {
+            let separator = if inline.is_some() { ", " } else { " | " };
+            let at = project.span.end();
+            Ok((at..at, format!("{separator}{name}: {value}")))
+        }
+    } else {
+        // A version declaration, including its trailing comment, must stay first.
+        let newline = if source.contains("\r\n") {
+            "\r\n"
+        } else if source.contains('\r') {
+            "\r"
+        } else {
+            "\n"
+        };
+        let mut at = 0;
+        if let Some(version) = version {
+            let end = version.span.end();
+            at = source[end..].find(['\r', '\n']).map_or(source.len(), |i| {
+                let next = end + i;
+                next + if source[next..].starts_with("\r\n") {
+                    2
+                } else {
+                    1
+                }
+            });
+        }
+        let prefix = if at > 0 && !source[..at].ends_with(['\r', '\n']) {
+            newline
+        } else {
+            ""
+        };
+        Ok((
+            at..at,
+            format!("{prefix}@project | {name}: {value}{newline}"),
+        ))
     }
 }
 
@@ -100,6 +117,36 @@ impl ClockEdit {
 mod tests {
     use super::*;
     use crate::authored::parse;
+
+    #[test]
+    fn export_settings_edit_preserves_inline_and_indented_headers() {
+        use crate::ast::{ExportContainer, ExportSettings};
+        use crate::authored::OwnedEditSession;
+        let settings = ExportSettings {
+            container: ExportContainer::Flac,
+            sample_rate: Some(48_000),
+            ..Default::default()
+        };
+        let initial = crate::serializer::export_value(&ExportSettings::default());
+        for (prefix, suffix) in [
+            (
+                "@project \"Set\" | export: ",
+                ", tempo: 98 // keep\r\n@track A\r\n",
+            ),
+            (
+                "@project \"Set\"\n  export: ",
+                " // keep\n  tempo: 98\n@track A\n",
+            ),
+        ] {
+            let mut source = format!("{prefix}{initial}{suffix}");
+            let reader = OwnedEditSession::open(&source, Default::default()).unwrap();
+            let (range, text) = reader.export_settings_edit(&settings).unwrap();
+            assert_eq!(&source[range.clone()], initial);
+            source.replace_range(range, &text);
+            assert_eq!(parse(&source).unwrap().export, Some(settings));
+            assert!(source.starts_with(prefix) && source.ends_with(suffix));
+        }
+    }
 
     #[test]
     fn clock_tokens_preserve_comments_maps_and_other_fields() {

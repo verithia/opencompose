@@ -228,6 +228,33 @@ impl OwnedEditSession {
         (std::ptr::eq(self.text(), text) || self.text() == text).then(|| self.0.bind_source(text))
     }
 
+    /// Locate the export value in the installed declaration index. A document
+    /// without a header gets one after its optional version declaration.
+    pub fn export_settings_edit(
+        &self,
+        settings: &crate::ast::ExportSettings,
+    ) -> Result<(Range<usize>, String), Diagnostic> {
+        let header = self
+            .0
+            .index
+            .iter()
+            .position(|e| matches!(e.owner, Owner::Header))
+            .map(|i| self.0.blocks[i].bind(self.text()));
+        let version = self
+            .0
+            .index
+            .first()
+            .filter(|e| matches!(e.owner, Owner::Version))
+            .map(|_| self.0.blocks[0].bind(self.text()));
+        crate::authored::clock_edit::field_edit(
+            self.text(),
+            header.as_ref(),
+            version.as_ref(),
+            "export",
+            crate::serializer::export_value(settings),
+        )
+    }
+
     /// Return just the placement header. Row and slot select the parser's
     /// own ID, which can differ from the stable ID in an edited project.
     /// Inline instruments and notes are deliberately omitted.

@@ -4,6 +4,7 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { store } from "../stores/project";
 import { i18n } from "../stores/i18n";
+import { ExportChoices, ExportHeader, exportChoiceKeys } from "./ExportControls";
 import { useTooltip } from "./Tooltip";
 import {
   reportMidiExport,
@@ -223,42 +224,32 @@ export function MidiExportDialog(props: MidiExportDialogProps) {
   return (
     <div class="midi-overlay" onClick={close}>
       <div
-        class="midi-dialog midi-export-dialog"
+        class="midi-dialog export-dialog midi-export-dialog"
+        onKeyDown={exportChoiceKeys}
         role="dialog"
         aria-modal="true"
         aria-label={i18n.t("midi.export.title")}
         onClick={(event) => event.stopPropagation()}
       >
-        <header class="midi-dialog-header">
-          <div>
-            <div class="midi-dialog-title">{i18n.t("midi.export.title")}</div>
-            <div class="midi-dialog-subtitle">{i18n.t("midi.export.subtitle", { count: includedIndices().length })}</div>
-          </div>
-          <button class="midi-icon-btn" onClick={close} disabled={writing()} {...useTooltip(() => i18n.t("midi.close"))}>×</button>
-        </header>
+        <ExportHeader
+          title={i18n.t("midi.export.title")}
+          detail={i18n.t("midi.export.subtitle", { count: includedIndices().length })}
+          disabled={writing()}
+          onClose={close}
+        />
 
-        <div class="midi-dialog-body midi-export-body">
+        <div class="midi-dialog-body midi-export-body" inert={writing()}>
           <section class="midi-export-options">
-            <div class="midi-field">
-              <span class="midi-field-label">{i18n.t("midi.export.scope")}</span>
-              <div class="midi-segmented" role="radiogroup" aria-label={i18n.t("midi.export.scope")}>
-                <For each={["project", "range", "track"] as ScopeKind[]}>
-                  {(kind) => (
-                    <button
-                      class="midi-segment"
-                      classList={{ active: scopeKind() === kind }}
-                      role="radio"
-                      aria-checked={scopeKind() === kind}
-                      disabled={tracks().length === 0}
-                      onClick={() => setScopeKind(kind)}
-                    >
-                      {scopeLabel(kind)}
-                    </button>
-                  )}
-                </For>
-              </div>
+            <ExportChoices
+              label={i18n.t("midi.export.scope")}
+              values={["project", "range", "track"] as const}
+              selected={scopeKind()}
+              text={scopeLabel}
+              buttonProps={() => ({ disabled: tracks().length === 0 })}
+              onSelect={setScopeKind}
+            >
               <Show when={scopeKind() === "range"}>
-                <div class="midi-field-row">
+                <div class="midi-field-row export-track-range">
                   <label class="midi-inline-field">
                     <span>{i18n.t("midi.export.rangeFrom")}</span>
                     <select value={rangeFrom()} onChange={(event) => setRangeFrom(Number(event.currentTarget.value))}>
@@ -274,35 +265,33 @@ export function MidiExportDialog(props: MidiExportDialogProps) {
                 </div>
               </Show>
               <Show when={scopeKind() === "track"}>
-                <label class="midi-inline-field">
+                <label class="midi-inline-field export-track-range">
                   <span>{i18n.t("midi.export.singleTrack")}</span>
                   <select value={singleTrack()} onChange={(event) => setSingleTrack(Number(event.currentTarget.value))}>
                     <For each={tracks()}>{(track, index) => <option value={index()}>{index() + 1}. {track.name}</option>}</For>
                   </select>
                 </label>
               </Show>
-            </div>
+            </ExportChoices>
 
             <div class="midi-options-row">
-              <div class="midi-field">
-                <span class="midi-field-label">{i18n.t("midi.export.format")}</span>
-                <div class="midi-segmented" role="radiogroup" aria-label={i18n.t("midi.export.format")}>
-                  <button class="midi-segment" classList={{ active: format() === 1 }} role="radio" aria-checked={format() === 1} onClick={() => setFormat(1)}>{i18n.t("midi.export.format1")}</button>
-                  <button class="midi-segment" classList={{ active: format() === 0 }} role="radio" aria-checked={format() === 0} onClick={() => setFormat(0)}>{i18n.t("midi.export.format0")}</button>
-                </div>
-                <span class="midi-hint">{format() === 1 ? i18n.t("midi.export.format1Hint") : i18n.t("midi.export.format0Hint")}</span>
-              </div>
-              <div class="midi-field">
-                <span class="midi-field-label">{i18n.t("midi.export.ppq")}</span>
-                <div class="midi-segmented" role="radiogroup" aria-label={i18n.t("midi.export.ppq")}>
-                  <For each={[480, 960] as const}>
-                    {(value) => (
-                      <button class="midi-segment" classList={{ active: ppq() === value }} role="radio" aria-checked={ppq() === value} onClick={() => setPpq(value)}>{value}</button>
-                    )}
-                  </For>
-                </div>
-              </div>
+              <ExportChoices
+                label={i18n.t("midi.export.format")}
+                values={[1, 0] as const}
+                selected={format()}
+                text={(value) => i18n.t(value === 1 ? "midi.export.format1" : "midi.export.format0")}
+                onSelect={setFormat}
+              />
+              <ExportChoices
+                label={i18n.t("midi.export.ppq")}
+                values={[480, 960] as const}
+                selected={ppq()}
+                onSelect={setPpq}
+              />
             </div>
+            <span class="export-note">
+              {format() === 1 ? i18n.t("midi.export.format1Hint") : i18n.t("midi.export.format0Hint")}
+            </span>
           </section>
 
           <section class="midi-channel-panel">

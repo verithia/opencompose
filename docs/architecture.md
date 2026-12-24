@@ -167,12 +167,27 @@ writes it. The container (`wav`, `flac`, `mp3`) and its options — depth (`i16`
 bitrate or VBR quality for MP3 — come from the project's `export:` block or from
 the command line, and the same seed and length always produce the same bytes.
 
+The desktop audio dialog records the format in a clip project through a
+revision-checked edit of the project header. The edit uses the source index and
+preserves comments and unrelated fields. MP3 requests omit PCM depth and dither.
+The MIDI report and writer both read the committed playback projection and
+refuse an export if the current clip document has no playable score.
+
 ### Playthrough capture
 
 [Recording a playthrough](manual/gui.md) uses one offline mix. Its sample count
 sets the frame clock, including the release tail. A private instance of the
 editor advances to each timestamp and waits for fonts and waveform peaks.
 The encoder takes a frame before the clock advances again.
+
+The playthrough command reports the available encoder, pixel bounds, rate
+options and defaults to the dialog. It checks the requested size and rates
+again before opening a capture surface or rendering the mix. The video
+setting selects one rate policy per export. Only x264 accepts the quality
+presets. A target video bitrate excludes a quality setting, and the AAC target
+is independent. The result reports those settings alongside the byte count
+of the published file. Neither the settings nor the size estimate change the
+project or its audio export preferences.
 
 For an unscaled clip timeline on macOS, the webview reports the visible bounds,
 scroll position and playhead location. The recorder keeps one native frame.

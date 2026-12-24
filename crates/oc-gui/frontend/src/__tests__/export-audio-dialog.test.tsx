@@ -248,6 +248,12 @@ describe("audio export dialog", () => {
     await settle();
     expect(formatButton(view.container, "wav").getAttribute("aria-checked")).toBe("true");
     expect(view.container.querySelector(".export-audio-mp3-bitrate")).toBeNull();
+    expect(view.container.querySelector(".export-audio-format-hint")).toBeNull();
+    fireEvent.keyDown(formatButton(view.container, "wav"), { key: "ArrowLeft" });
+    await settle();
+    const flac = formatButton(view.container, "flac");
+    expect(flac).toHaveFocus();
+    expect(flac).toHaveAttribute("aria-checked", "true");
   });
 
   it("shows the FLAC depth, compression and dither rules and hides bitrate", async () => {
@@ -455,8 +461,34 @@ describe("audio export dialog", () => {
     fireEvent.click(view.container.querySelector(".export-audio-confirm")!);
     await settle();
     const request = getLastCallArgs("render_audio")?.request as { options: Record<string, unknown> };
+    expect(view.container.textContent).toContain("VBR q2 / 44.1 kHz");
+    expect(request.options.depth).toBeUndefined();
     expect(request.options.mp3_vbr).toBe(2);
     expect(request.options.mp3_bitrate).toBeUndefined();
+  });
+
+  it("uses the clip revision for export settings and stops on a stale document", async () => {
+    const project = {
+      ...snapshot(), document_start: 4, revision: 7, content_epoch: 10, save_epoch: 2,
+      dsl_source: '@project "Set" | tempo: 128 // keep',
+      authored: { project: { tracks: [], buses: [], clips: [], presets: [] }, playback_gap: null },
+    };
+    await load(project);
+    saveDialogMock.mockResolvedValue(MIX_PATH);
+    const view = await mountDialog();
+    fireEvent.click(depthButton(view.container, "i24"));
+    fireEvent.click(view.container.querySelector(".export-audio-choose")!);
+    await settle();
+    backend({ clip_set_export_settings: () => { throw new Error("Document changed"); } }, project);
+    fireEvent.click(view.container.querySelector(".export-audio-confirm")!);
+    await settle();
+    expect(getLastCallArgs("clip_set_export_settings")).toMatchObject({
+      base: { document_start: 4, revision: 7, content_epoch: 10, save_epoch: 2 },
+      settings: { wav: { depth: "i24" } },
+    });
+    expect(getLastCallArgs("set_export_settings")).toBeUndefined();
+    expect(getLastCallArgs("render_audio")).toBeUndefined();
+    expect(view.container.textContent).toContain("Document changed");
   });
 
   it("renders MP3 with the chosen bitrate and stores the choice", async () => {
@@ -488,18 +520,20 @@ describe("audio export dialog", () => {
     const request = getLastCallArgs("render_audio")?.request as {
       options: {
         container: string;
-        depth: string;
-        dither: boolean;
+        depth?: string;
+        dither?: boolean;
         mp3_bitrate?: number;
         mp3_vbr?: number;
         flac_level?: number;
       };
     };
     expect(request.options.container).toBe("mp3");
+    expect(view.container.textContent).toContain("256 kbps CBR / 44.1 kHz");
     expect(request.options.mp3_bitrate).toBe(256);
     expect(request.options.mp3_vbr).toBeUndefined();
     expect(request.options.flac_level).toBeUndefined();
-    expect(request.options.dither).toBe(false);
+    expect(request.options.depth).toBeUndefined();
+    expect(request.options.dither).toBeUndefined();
     expect(getLastCallArgs("set_export_settings")?.settings).toEqual({
       container: "mp3",
       wav: { depth: "i16", dither: false },

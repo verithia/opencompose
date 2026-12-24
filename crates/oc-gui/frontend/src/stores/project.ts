@@ -2969,6 +2969,11 @@ async function renderAudio(request: RenderAudioRequest): Promise<RenderAudioResu
 
 /** Write the dialog's choices into the project's `export:` block. */
 async function setExportSettings(settings: ExportSettings) {
+  if (authored()) {
+    const applied = await scopedEdit(documentRevision(), base => api.clipSetExportSettings(base, settings));
+    if (!applied) throw new Error(i18n.t("dsl.stale"));
+    return;
+  }
   applyWithUndo(await api.setExportSettings(settings));
 }
 

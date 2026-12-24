@@ -498,7 +498,7 @@ export const es = {
   "toolbar.timeSignatureHint": "Define el compás base desde el compás 1. Los cambios por compás se editan en time_sig_map del DSL.",
   "toolbar.timeSignatureInvalid": "Los pulsos por compás deben ser un entero de 1 a 32 y la unidad de pulso debe ser 1, 2, 4, 8, 16, 32 o 64.",
   "toolbar.exportBusy": "Renderizando… ya hay otra exportación en curso.",
-  "toolbar.renderWav": "Exportar WAV",
+  "toolbar.renderWav": "Exportar mezcla",
   "toolbar.renderStems": "Exportar stems…",
   "toolbar.dslEditor": "Editor DSL (D)",
   "toolbar.aiAssistant": "Asistente de IA",

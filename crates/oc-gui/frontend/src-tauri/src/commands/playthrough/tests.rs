@@ -13,6 +13,7 @@ fn playthrough_validation_rejects_bad_extension_resolution_and_fps() {
         width: None,
         height: None,
         fps: None,
+        encoding: None,
     };
     assert_eq!(
         VideoSpec::from_request(&base).unwrap(),
@@ -22,6 +23,15 @@ fn playthrough_validation_rejects_bad_extension_resolution_and_fps() {
             fps: 30
         }
     );
+    for (width, height) in [(640, 360), (1080, 1080), (1600, 900), (1920, 1080)] {
+        let spec = VideoSpec::from_request(&PlaythroughRequest {
+            width: Some(width),
+            height: Some(height),
+            ..base.clone()
+        })
+        .unwrap();
+        assert_eq!((spec.width, spec.height), (width, height));
+    }
     assert!(
         VideoSpec::from_request(&PlaythroughRequest {
             width: Some(1281),
@@ -88,6 +98,7 @@ fn request(path: &Path) -> PlaythroughRequest {
         width: Some(640),
         height: Some(360),
         fps: Some(15),
+        encoding: None,
     }
 }
 
@@ -133,7 +144,7 @@ async fn failed_export_preserves_destination_and_releases_reservation() {
     };
     let missing = FfmpegBinary {
         path: dir.path().join("absent"),
-        video_encoder: "libx264",
+        video_encoder: VideoEncoder::X264,
     };
     let id = state.reserve_audio_export().unwrap();
     assert!(state.request_export_cancel(Some(&id)));
@@ -151,7 +162,7 @@ async fn failed_export_preserves_destination_and_releases_reservation() {
     {
         let child = FfmpegBinary {
             path: "false".into(),
-            video_encoder: "libx264",
+            video_encoder: VideoEncoder::X264,
         };
         let err = export_playthrough_with_ffmpeg(&state, request(&target), None, child, plain)
             .await
@@ -223,4 +234,128 @@ async fn muxes_the_exact_frame_count_in_clock_order() {
     assert_eq!(decoded.stdout.len() as u64, result.frames);
     assert!(decoded.stdout[0] < 10 && *decoded.stdout.last().unwrap() > 226);
     assert!(decoded.stdout.windows(2).all(|pair| pair[0] <= pair[1]));
+}
+
+#[test]
+fn playthrough_rates_are_encoder_specific_and_mutually_exclusive() {
+    use VideoEncoder::*;
+    use encoding::VideoRate;
+    let encoders = " V..... libx264rgb\n V..... mpeg4\n V....D h264_videotoolbox";
+    assert_eq!(
+        VideoEncoder::detect(&format!("{encoders}\n A..... aac_at")),
+        None
+    );
+    let encoders = format!("{encoders}\n A..... aac");
+    assert_eq!(VideoEncoder::detect(&encoders), Some(VideoToolbox));
+    assert_eq!(
+        VideoEncoder::detect(&format!("{encoders}\n V....D libx264")),
+        Some(X264)
+    );
+    let args = |encoder: VideoEncoder, setting| {
+        let mut cmd = Command::new("ffmpeg");
+        encoder.apply(&mut cmd, encoder.configure(setting).unwrap());
+        cmd.get_args()
+            .map(|s| s.to_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        args(X264, None),
+        [
+            "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-c:a", "aac", "-b:a", "192k"
+        ]
+    );
+    for encoder in [X264, VideoToolbox, Mpeg4] {
+        let options = encoder.choices();
+        let config = |video| Encoding {
+            video,
+            audio_kbps: 256,
+        };
+        for &crf in options.quality_levels {
+            let params = args(encoder, Some(config(VideoRate::Quality { crf })));
+            assert!(
+                params
+                    .windows(2)
+                    .any(|pair| pair == ["-crf", &crf.to_string()])
+            );
+            assert!(!params.iter().any(|s| s == "-b:v"));
+        }
+        if encoder != X264 {
+            assert!(encoder.configure(Some(X264.choices().defaults)).is_err());
+            assert_eq!(
+                args(encoder, None),
+                ["-c:v", encoder.name(), "-c:a", "aac", "-b:a", "192k"]
+            );
+        }
+        for kbps in [
+            options.min_video_kbps,
+            options.initial_video_kbps,
+            options.max_video_kbps,
+        ] {
+            let params = args(encoder, Some(config(VideoRate::Target { kbps })));
+            assert!(!params.iter().any(|s| s == "-crf"));
+            assert!(
+                params
+                    .windows(2)
+                    .any(|pair| pair == ["-b:v", &format!("{kbps}k")])
+            );
+            assert!(params.ends_with(&["-b:a".into(), "256k".into()]));
+        }
+        for kbps in [options.min_video_kbps - 1, options.max_video_kbps + 1] {
+            assert!(
+                encoder
+                    .configure(Some(config(VideoRate::Target { kbps })))
+                    .is_err()
+            );
+        }
+        assert!(
+            encoder
+                .configure(Some(Encoding {
+                    audio_kbps: 0,
+                    ..options.defaults
+                }))
+                .is_err()
+        );
+    }
+    assert!(
+        serde_json::from_str::<Encoding>(
+            r#"{"video":{"mode":"target","kbps":8000,"crf":17},"audio_kbps":256}"#
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn encoding_is_validated_before_render_and_carries_through_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target.mp4");
+    let state = project();
+    let mut req = request(&target);
+    let bin = FfmpegBinary {
+        path: dir.path().join("absent"),
+        video_encoder: VideoEncoder::X264,
+    };
+    req.encoding = Some(Encoding {
+        video: encoding::VideoRate::Target { kbps: 0 },
+        audio_kbps: 192,
+    });
+    let invalid = export_playthrough_with_ffmpeg(
+        &state,
+        req.clone(),
+        None,
+        bin,
+        |_, _| -> Result<Swatch, ExportError> { panic!("invalid setting reached capture") },
+    )
+    .await;
+    assert!(invalid.unwrap_err().to_string().contains("video rate"));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    let Ok(bin) = probe_ffmpeg() else { return };
+    req.encoding = Some(Encoding {
+        video: encoding::VideoRate::Target { kbps: 1250 },
+        audio_kbps: 128,
+    });
+    let recorded = export_playthrough_with_ffmpeg(&state, req.clone(), None, bin, plain)
+        .await
+        .unwrap();
+    assert_eq!(Some(recorded.encoding), req.encoding);
+    assert_eq!(recorded.bytes, target.metadata().unwrap().len());
 }

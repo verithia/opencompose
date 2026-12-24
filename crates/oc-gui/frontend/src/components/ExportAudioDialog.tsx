@@ -44,6 +44,7 @@ import {
   stemFileNames,
   stemSlug,
 } from "../utils/exportEstimate";
+import { ExportChoices, ExportDestination, ExportHeader, exportChoiceKeys } from "./ExportControls";
 import { useTooltip } from "./Tooltip";
 
 export interface ExportAudioDialogProps {
@@ -126,7 +127,10 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
       ? i18n.t("export.audio.mp3Unavailable")
       : i18n.t("export.audio.formatDisabled", { format: id.toUpperCase() });
 
-  const formats = () => exportContainers(mp3Available());
+  const formats = createMemo(() => exportContainers(mp3Available()));
+  const formatById = (id: WritableContainer) => formats().find((item) => item.id === id);
+  const scopeLabel = (value: ExportScope) =>
+    i18n.t(value === "mix" ? "export.audio.scopeMix" : "export.audio.scopeStems");
 
   const disabledFormats = () => formats().filter((option) => !option.writable);
 
@@ -206,8 +210,9 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
       bitrateKbps: mp3Bitrate(),
     });
 
-  const stemFiles = () =>
-    stemFileNames(
+  const stemFiles = createMemo(() => {
+    if (scope() !== "stems") return [];
+    return stemFileNames(
       {
         song: stemName() || store.project.name || "",
         tracks: store.project.tracks.map((track) => track.name),
@@ -215,6 +220,7 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
       },
       extension(),
     );
+  });
 
   /** FLAC size at this level as a percentage of the same-depth WAV. */
   const flacPercent = () => {
@@ -307,11 +313,12 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
     normalise: normalise() && normaliseEnabled(),
   });
 
+  const invalidRate = () => depthless() && !mp3Rates().includes(sampleRate());
   const validation = createMemo(() => {
     if (running()) return null;
     // Refuse an unwritable rate here, before the render starts, and name the
     // table the container carries.
-    if (depthless() && !mp3Rates().includes(sampleRate())) {
+    if (invalidRate()) {
       return i18n.t("export.audio.mp3RateUnsupported", {
         rate: sampleRate(),
         rates: mp3Rates().join(", "),
@@ -372,11 +379,12 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
 
   /** Write the choices where they survive a reload: the project and this device. */
   const persist = async (chosen: ExportDefaults) => {
-    saveLastUsedExport(chosen);
     try {
       await store.setExportSettings(exportSettingsFor(chosen));
+      saveLastUsedExport(chosen);
     } catch (cause) {
-      throw i18n.t("export.audio.settingsFailed", { error: String(cause) });
+      const message = typeof cause === "object" && cause && "message" in cause ? cause.message : cause;
+      throw i18n.t("export.audio.settingsFailed", { error: String(message) });
     }
   };
 
@@ -393,8 +401,8 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
     stem_name: scope() === "stems" ? stemName() || undefined : undefined,
     options: {
       container: chosen.container,
-      depth: chosen.depth,
-      dither: chosen.dither,
+      depth: chosen.container === "mp3" ? undefined : chosen.depth,
+      dither: chosen.container === "mp3" ? undefined : chosen.dither,
       flac_level: chosen.container === "flac" ? chosen.flacLevel : undefined,
       mp3_bitrate: chosen.container === "mp3" && chosen.mp3Vbr == null ? chosen.mp3Bitrate : undefined,
       mp3_vbr: chosen.container === "mp3" ? (chosen.mp3Vbr ?? undefined) : undefined,
@@ -572,124 +580,49 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
   return (
     <div class="midi-overlay" onClick={close}>
       <div
-        class="midi-dialog export-audio-dialog"
+        class="midi-dialog export-dialog export-audio-dialog"
+        onKeyDown={exportChoiceKeys}
         role="dialog"
         aria-modal="true"
         aria-label={i18n.t("export.audio.title")}
         onClick={(event) => event.stopPropagation()}
       >
-        <header class="midi-dialog-header">
-          <div>
-            <div class="midi-dialog-title">{i18n.t("export.audio.title")}</div>
-            <div class="midi-dialog-subtitle">{i18n.t("export.audio.subtitle")}</div>
-          </div>
-          <button
-            class="midi-icon-btn export-audio-close"
-            onClick={close}
-            {...useTooltip(() => i18n.t("export.audio.close"))}
-          >
-            ×
-          </button>
-        </header>
+        <ExportHeader
+          title={i18n.t("export.audio.title")}
+          detail={scopeLabel(scope())}
+          onClose={close}
+        />
 
         <div class="midi-dialog-body export-audio-body" inert={page() === "options" && busy()}>
           <Show when={page() === "options"}>
             <section class="export-audio-section">
-              <div class="midi-field-label">{i18n.t("export.audio.scope")}</div>
-              <div class="midi-segmented" role="radiogroup" aria-label={i18n.t("export.audio.scope")}>
-                <For each={["mix", "stems"] as ExportScope[]}>
-                  {(kind) => (
-                    <button
-                      class="midi-segment export-audio-scope"
-                      classList={{ active: scope() === kind }}
-                      data-scope={kind}
-                      role="radio"
-                      aria-checked={scope() === kind}
-                      onClick={() => {
-                        setScope(kind);
-                        setConfirmReplace(false);
-                      }}
-                    >
-                      {kind === "mix"
-                        ? i18n.t("export.audio.scopeMix")
-                        : i18n.t("export.audio.scopeStems")}
-                    </button>
-                  )}
-                </For>
-              </div>
-            </section>
-
-            <section class="export-audio-section">
-              <div class="midi-panel-head">{i18n.t("export.audio.file")}</div>
-              <Show
-                when={scope() === "mix"}
-                fallback={
-                  <>
-                    <div class="midi-field-row">
-                      <span class="export-audio-path selectable">
-                        {folder() ?? i18n.t("export.audio.noFolder")}
-                      </span>
-                      <button class="midi-btn export-audio-choose" onClick={chooseFolder}>
-                        {i18n.t("export.audio.choose")}
-                      </button>
-                    </div>
-                    <label class="midi-inline-field export-audio-stem-name">
-                      <span>{i18n.t("export.audio.stemName")}</span>
-                      <input
-                        value={stemName()}
-                        onInput={(event) => setStemName(event.currentTarget.value)}
-                        placeholder={song()}
-                      />
-                    </label>
-                    <div class="export-audio-stem-preview">
-                      <For each={stemFiles().slice(0, 3)}>
-                        {(name) => <span class="midi-chip">{name}</span>}
-                      </For>
-                      <Show when={stemFiles().length > 3}>
-                        <span class="midi-chip">
-                          {i18n.t("export.audio.stemPreviewMore", { count: stemFiles().length - 3 })}
-                        </span>
-                      </Show>
-                    </div>
-                  </>
-                }
-              >
-                <div class="midi-field-row">
-                  <span class="export-audio-path selectable">
-                    {path() ?? i18n.t("export.audio.noPath")}
-                  </span>
-                  <button class="midi-btn export-audio-choose" onClick={chooseFile}>
-                    {i18n.t("export.audio.choose")}
-                  </button>
-                </div>
+              <ExportChoices
+                label={i18n.t("export.audio.scope")}
+                values={["mix", "stems"] as const}
+                selected={scope()}
+                text={scopeLabel}
+                buttonProps={(kind) => ({ class: "export-audio-scope", "data-scope": kind })}
+                onSelect={(kind) => {
+                  setScope(kind);
+                  setConfirmReplace(false);
+                }}
+              />
+              <ExportChoices
+                label={i18n.t("export.audio.format")}
+                values={formats().map((item) => item.id)}
+                selected={container()}
+                text={(id) => formatById(id)?.label ?? id.toUpperCase()}
+                buttonProps={(id) => ({
+                  class: "export-audio-format",
+                  "data-format": id,
+                  disabled: !formatById(id)?.writable,
+                  ...useTooltip(() => formatById(id)?.writable ? formatById(id)?.label : disabledReason(id)),
+                })}
+                onSelect={chooseContainer}
+              />
+              <Show when={disabledFormats().length === 0}>
+                <p class="midi-hint export-audio-format-hint">{i18n.t("export.audio.formatHint")}</p>
               </Show>
-            </section>
-
-            <section class="export-audio-section">
-              <div class="midi-panel-head">{i18n.t("export.audio.format")}</div>
-              <div class="midi-segmented" role="radiogroup" aria-label={i18n.t("export.audio.format")}>
-                <For each={formats()}>
-                  {(option) => (
-                    <button
-                      class="midi-segment export-audio-format"
-                      classList={{ active: option.id === container() }}
-                      data-format={option.id}
-                      role="radio"
-                      aria-checked={option.id === container()}
-                      disabled={!option.writable}
-                      onClick={() => {
-                        if (option.writable) chooseContainer(option.id as WritableContainer);
-                      }}
-                      {...useTooltip(() =>
-                        option.writable ? option.label : disabledReason(option.id),
-                      )}
-                    >
-                      {option.label}
-                    </button>
-                  )}
-                </For>
-              </div>
-              <p class="midi-hint export-audio-format-hint">{i18n.t("export.audio.formatHint")}</p>
               <For each={disabledFormats()}>
                 {(option) => (
                   <p class="export-audio-reason" data-format={option.id}>
@@ -697,12 +630,14 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
                   </p>
                 )}
               </For>
+            </section>
+
+            <section class="export-audio-section">
               <Show when={container() === "flac"}>
                 <p class="export-audio-reason export-audio-flac-note">
                   {i18n.t("export.audio.flacNote")}
                 </p>
               </Show>
-
               <Show
                 when={!depthless()}
                 fallback={
@@ -711,48 +646,17 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
                   </p>
                 }
               >
-              <div class="midi-options-row">
-                <div class="midi-field">
-                  <span class="midi-field-label">{i18n.t("export.audio.depth")}</span>
-                  <div class="midi-segmented" role="radiogroup" aria-label={i18n.t("export.audio.depth")}>
-                    <For each={depthOptions()}>
-                      {(value) => (
-                        <button
-                          class="midi-segment export-audio-depth"
-                          classList={{ active: depth() === value }}
-                          data-depth={value}
-                          role="radio"
-                          aria-checked={depth() === value}
-                          onClick={() => {
-                            setDepth(value);
-                            if (value === "f32") setDither(false);
-                          }}
-                        >
-                          {value === "i16" ? "16-bit" : value === "i24" ? "24-bit" : "32-bit float"}
-                        </button>
-                      )}
-                    </For>
-                  </div>
-                </div>
-
-                <div class="midi-field">
-                  <label class="export-audio-dither">
-                    <input
-                      type="checkbox"
-                      aria-label={i18n.t("export.audio.dither")}
-                      checked={dither() && ditherEnabled()}
-                      disabled={!ditherEnabled()}
-                      onChange={(event) => setDither(event.currentTarget.checked)}
-                    />
-                    <span>{i18n.t("export.audio.dither")}</span>
-                  </label>
-                  <Show when={!ditherEnabled()}>
-                    <p class="export-audio-reason export-audio-dither-reason">
-                      {ditherReason()}
-                    </p>
-                  </Show>
-                </div>
-              </div>
+                <ExportChoices
+                  label={i18n.t("export.audio.depth")}
+                  values={depthOptions()}
+                  selected={depth()}
+                  text={(value) => value === "i16" ? "16-bit" : value === "i24" ? "24-bit" : "32-bit float"}
+                  buttonProps={(value) => ({ class: "export-audio-depth", "data-depth": value })}
+                  onSelect={(value) => {
+                    setDepth(value);
+                    if (value === "f32") setDither(false);
+                  }}
+                />
               </Show>
 
               <Show when={container() === "mp3"}>
@@ -823,9 +727,6 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
                   {i18n.t("export.audio.flacEstimate", { percent: flacPercent() ?? "—" })}
                 </p>
               </Show>
-            </section>
-
-            <section class="export-audio-section">
               <div class="midi-options-row">
                 <label class="midi-inline-field export-audio-rate">
                   <span>{i18n.t("export.audio.sampleRate")}</span>
@@ -857,58 +758,77 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
                   </select>
                 </label>
               </div>
-
-              <div class="export-audio-normalise">
-                <label class="export-audio-dither">
-                  <input
-                    type="checkbox"
-                    aria-label={i18n.t("export.audio.normaliseLabel")}
-                    checked={normalise() && normaliseEnabled()}
-                    disabled={!normaliseEnabled()}
-                    onChange={(event) => setNormalise(event.currentTarget.checked)}
-                  />
-                  <span>
-                    {loudnessTarget() !== null
-                      ? i18n.t("export.audio.normalise", { target: loudnessTarget()! })
-                      : i18n.t("export.audio.normaliseLabel")}
-                  </span>
-                </label>
-                <Show when={!normaliseEnabled()}>
-                  <p class="export-audio-reason export-audio-normalise-reason">
-                    {i18n.t("export.audio.normaliseDisabled")}
-                  </p>
-                </Show>
-                <Show when={normaliseEnabled()}>
-                  <p class="midi-hint export-audio-normalise-source">{normaliseHint()}</p>
-                </Show>
+              <div class="export-field">
+                <span class="midi-field-label">{i18n.t("export.processing")}</span>
+                <div class="export-processing">
+                  <Show when={!depthless()}>
+                    <label class="export-audio-dither">
+                      <input
+                        type="checkbox"
+                        aria-label={i18n.t("export.audio.dither")}
+                        checked={dither() && ditherEnabled()}
+                        disabled={!ditherEnabled()}
+                        onChange={(event) => setDither(event.currentTarget.checked)}
+                      />
+                      <span>{i18n.t("export.audio.dither")}</span>
+                    </label>
+                  </Show>
+                  <label class="export-audio-normalise">
+                    <input
+                      type="checkbox"
+                      aria-label={i18n.t("export.audio.normaliseLabel")}
+                      checked={normalise() && normaliseEnabled()}
+                      disabled={!normaliseEnabled()}
+                      onChange={(event) => setNormalise(event.currentTarget.checked)}
+                    />
+                    <span>
+                      {loudnessTarget() !== null
+                        ? i18n.t("export.audio.normalise", { target: loudnessTarget()! })
+                        : i18n.t("export.audio.normaliseLabel")}
+                    </span>
+                  </label>
+                </div>
               </div>
+              <Show when={!depthless() && !ditherEnabled()}>
+                <p class="export-audio-reason export-audio-dither-reason">
+                  {ditherReason()}
+                </p>
+              </Show>
+              <Show when={!normaliseEnabled()}>
+                <p class="export-audio-reason export-audio-normalise-reason">
+                  {i18n.t("export.audio.normaliseDisabled")}
+                </p>
+              </Show>
+              <Show when={normaliseEnabled()}>
+                <p class="midi-hint export-audio-normalise-source">{normaliseHint()}</p>
+              </Show>
             </section>
 
-            <section class="export-audio-summary">
-              <div class="midi-panel-head">{i18n.t("export.audio.summary")}</div>
-              <Show
-                when={summary()}
-                fallback={
-                  <div class="midi-muted export-audio-summary-empty">
-                    {i18n.t("export.audio.summaryUnknown")}
-                  </div>
-                }
-              >
-                {(value) => (
-                  <div class="export-audio-summary-line selectable">
-                    {i18n.t("export.audio.summaryLine", {
-                      file: value().file,
-                      duration: value().duration,
-                      bars: value().bars ?? "—",
-                      sample: value().sample,
-                      size: value().size,
-                    })}
-                  </div>
-                )}
-              </Show>
+            <section class="export-audio-section">
+              <ExportDestination
+                missing={!invalidRate()}
+                path={scope() === "mix" ? path() : folder()}
+                placeholder={i18n.t(scope() === "mix" ? "export.audio.noPath" : "export.audio.noFolder")}
+                choose={() => scope() === "mix" ? chooseFile() : chooseFolder()}
+              />
               <Show when={scope() === "stems"}>
-                <div class="export-audio-summary-line export-audio-file-count">
-                  {i18n.t("export.audio.files", { count: stemFiles().length })}
+                <label class="midi-inline-field export-audio-stem-name">
+                  <span>{i18n.t("export.audio.stemName")}</span>
+                  <input
+                    value={stemName()}
+                    onInput={(event) => setStemName(event.currentTarget.value)}
+                    placeholder={song()}
+                  />
+                </label>
+                <div class="export-audio-stem-preview">
+                  <For each={stemFiles().slice(0, 3)}>
+                    {(name) => <span class="midi-chip">{name}</span>}
+                  </For>
+                  <Show when={stemFiles().length > 3}>
+                    <span class="midi-chip">
+                      {i18n.t("export.audio.stemPreviewMore", { count: stemFiles().length - 3 })}
+                    </span>
+                  </Show>
                 </div>
               </Show>
             </section>
@@ -971,7 +891,11 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
                     </div>
                     <div class="export-audio-finished-row">
                       <span>{i18n.t("export.audio.finishedSample")}</span>
-                      <strong>{formatSampleDescription(value().depth, value().sample_rate)}</strong>
+                      <strong>
+                        {value().container === "mp3"
+                          ? formatMp3Description(mp3Bitrate(), value().sample_rate, mp3Vbr())
+                          : formatSampleDescription(value().depth, value().sample_rate)}
+                      </strong>
                     </div>
                     <Show when={value().stems > 0}>
                       <div class="export-audio-finished-row">
@@ -1002,6 +926,30 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
 
         <footer class="midi-dialog-footer">
           <div class="midi-footer-status">
+            <Show when={page() === "options" && !error()}>
+              <div class="export-audio-summary" aria-label={i18n.t("export.audio.summary")}>
+                <Show
+                  when={summary()}
+                  fallback={
+                    <div class="midi-muted export-audio-summary-empty">
+                      {i18n.t("export.audio.summaryUnknown")}
+                    </div>
+                  }
+                >
+                  {(value) => (
+                    <div class="export-audio-summary-line selectable">
+                      {i18n.t("export.audio.summaryLine", {
+                        file: value().file,
+                        duration: value().duration,
+                        bars: value().bars ?? "—",
+                        sample: value().sample,
+                        size: value().size,
+                      })}
+                    </div>
+                  )}
+                </Show>
+              </div>
+            </Show>
             <Show when={error()}>
               <span
                 class="midi-error-text selectable export-audio-error"
@@ -1011,7 +959,7 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
                 {error()}
               </span>
             </Show>
-            <Show when={!error() && page() === "options" && validation()}>
+            <Show when={!error() && page() === "options" && invalidRate()}>
               <span class="midi-warn-text export-audio-validation">{validation()}</span>
             </Show>
           </div>

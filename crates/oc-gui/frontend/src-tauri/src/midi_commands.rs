@@ -286,13 +286,22 @@ pub fn midi_import_cancel(job_id: String, app: AppHandle) -> Result<bool, String
     Ok(app.state::<MidiJobs>().cancel(&job_id))
 }
 
+/// Take the same playable, committed snapshot for the loss report and the file.
+/// An authored document with a playback gap has no usable score to export.
+fn export_project(app: &AppHandle) -> Result<Project, String> {
+    let state = app.state::<AppState>();
+    let inner = state.lock_inner();
+    inner.require_playback()?;
+    Ok(crate::commands::published_score(&inner, &inner.project).clone())
+}
+
 #[tauri::command]
 /// Report what a MIDI export would write.
 pub async fn midi_export_report(
     options: ExportOptions,
     app: AppHandle,
 ) -> Result<ExportReport, String> {
-    let project = project_base(&app);
+    let project = export_project(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
         midi_bridge::export_smf(&project, &options).map(|result| result.report)
     })
@@ -307,7 +316,7 @@ pub async fn midi_export_write(
     path: String,
     app: AppHandle,
 ) -> Result<ExportReport, String> {
-    let project = project_base(&app);
+    let project = export_project(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
         let result = midi_bridge::export_smf(&project, &options)?;
         std::fs::write(&path, &result.bytes)

@@ -137,6 +137,10 @@ pub(crate) fn serialize_position_maps(properties: &ProjectProperties) -> String 
 }
 
 pub(crate) fn write_export(export: &ExportSettings, out: &mut String) {
+    out.push_str(&format!("  export: {}\n", export_value(export)));
+}
+
+pub(crate) fn export_value(export: &ExportSettings) -> String {
     let mut settings = format!(
         "container: {}, wav: {{depth: {}, dither: {}}}",
         export.container.as_str(),
@@ -164,7 +168,7 @@ pub(crate) fn write_export(export: &ExportSettings, out: &mut String) {
     if let Some(step) = export.resample {
         settings.push_str(&format!(", resample: {step}"));
     }
-    out.push_str(&format!("  export: {{{settings}}}\n"));
+    format!("{{{settings}}}")
 }
 
 fn write_position_lines(properties: &ProjectProperties, out: &mut String) {
