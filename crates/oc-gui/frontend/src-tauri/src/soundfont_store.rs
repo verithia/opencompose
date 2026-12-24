@@ -32,6 +32,77 @@ pub fn dir() -> PathBuf {
     crate::private_fs::config_dir().join("soundfonts")
 }
 
+pub(crate) const BUNDLED_GM_ID: &str = "builtin:fluid-gm";
+const BUNDLED_GM_FILE: &str = "FluidR3Mono_GM.sf3";
+
+/// Resolve the bundled bank. Only the desktop fallback consults the working directory.
+pub(crate) fn default_soundfont_in(exe_dir: Option<&Path>, cwd: Option<&Path>) -> Option<PathBuf> {
+    let exe_dirs = [
+        "soundfonts",
+        "../soundfonts",
+        "../../soundfonts",
+        "../Resources/soundfonts",
+    ];
+    let cwd_dirs = [
+        "soundfonts",
+        "../soundfonts",
+        "../../soundfonts",
+        "crates/oc-gui/frontend/src-tauri/resources/soundfonts",
+    ];
+    exe_dir
+        .into_iter()
+        .flat_map(|dir| exe_dirs.map(|item| dir.join(item)))
+        .chain(
+            cwd.into_iter()
+                .flat_map(|dir| cwd_dirs.map(|item| dir.join(item))),
+        )
+        .chain(
+            cfg!(debug_assertions)
+                .then(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/soundfonts")),
+        )
+        .map(|dir| dir.join(BUNDLED_GM_FILE))
+        .find_map(|file| {
+            let metadata = fs::symlink_metadata(&file).ok()?;
+            metadata
+                .is_file()
+                .then(|| file.canonicalize().ok())
+                .flatten()
+        })
+}
+
+fn bundled_path() -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok();
+    default_soundfont_in(executable.as_deref().and_then(Path::parent), None)
+}
+
+pub(crate) fn bundled_discovered() -> Option<DiscoveredSoundfont> {
+    let Discovered::Font(mut font) = discover_path(&bundled_path()?, 0) else {
+        return None;
+    };
+    font.id = Some(BUNDLED_GM_ID);
+    Some(font)
+}
+
+/// Resolve a profile-managed pack or the bundled bank without accepting file paths.
+pub(crate) fn path_by_id(dir: &Path, id: &str) -> Result<Option<PathBuf>, String> {
+    if id == BUNDLED_GM_ID {
+        return Ok(bundled_path());
+    }
+    if !oc_market::catalog_wire::is_valid_id(id) {
+        return Ok(None);
+    }
+    let target = pack_file(dir, id);
+    let Some(entry) = installed(dir)?.into_iter().find(|entry| entry.id == id) else {
+        return Ok(None);
+    };
+    if Path::new(&entry.path) != target
+        || !fs::symlink_metadata(&target).is_ok_and(|metadata| metadata.is_file())
+    {
+        return Ok(None);
+    }
+    Ok(Some(target))
+}
+
 /// Path of an installed pack file.
 pub fn pack_file(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{id}.{PACK_EXTENSION}"))
@@ -200,6 +271,8 @@ pub(crate) fn registered_listing(
 /// Discovery never registers, installs or deletes the file, nor claims its license.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct DiscoveredSoundfont {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<&'static str>,
     pub name: String,
     pub path: String,
     pub format: String,
@@ -511,6 +584,9 @@ pub fn search_roots(dir: &Path) -> Vec<SearchRoot> {
     if let Ok(cwd) = std::env::current_dir() {
         roots.push(bundled(cwd.join("soundfonts")));
     }
+    if let Some(path) = bundled_path() {
+        roots.push(bundled(path));
+    }
     roots
 }
 
@@ -596,6 +672,7 @@ fn discover_path(path: &Path, limit: usize) -> Discovered {
         return Discovered::Nothing;
     };
     Discovered::Font(DiscoveredSoundfont {
+        id: None,
         name: path
             .file_stem()
             .unwrap_or_default()
@@ -809,6 +886,43 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn only_a_registered_regular_pack_can_be_inspected_by_id() {
+        let temp = TempDir::new("inspect-id");
+        let path = pack_file(&temp.0, "fixture");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../oc-engine/tests/fixtures/minimal-test.sf2");
+        fs::copy(&source, &path).unwrap();
+        assert_eq!(path_by_id(&temp.0, "fixture").unwrap(), None);
+        let mut entry = InstalledPack {
+            id: "fixture".into(),
+            name: "Fixture".into(),
+            version: "1".into(),
+            bytes: fs::metadata(&path).unwrap().len(),
+            sha256: String::new(),
+            license: PackLicense {
+                name: String::new(),
+                url: String::new(),
+                text: String::new(),
+            },
+            path: path.display().to_string(),
+            installed_at: 0,
+        };
+        save(&temp.0, std::slice::from_ref(&entry)).unwrap();
+        assert_eq!(
+            path_by_id(&temp.0, "fixture").unwrap().as_ref(),
+            Some(&path)
+        );
+        assert!(
+            inspect_page(&path, Some(0), None, 0, Some(1))
+                .unwrap()
+                .validated
+        );
+        entry.path = source.display().to_string();
+        save(&temp.0, &[entry]).unwrap();
+        assert_eq!(path_by_id(&temp.0, "fixture").unwrap(), None);
     }
 
     #[test]

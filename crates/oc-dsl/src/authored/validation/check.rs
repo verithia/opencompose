@@ -337,24 +337,45 @@ impl<'a> Context<'a> {
         None
     }
     fn assignments(&self, owner: AssignmentOwner<'_>, site: Site, r: &mut Report) -> Check {
-        let (device, params) = match owner {
-            AssignmentOwner::Preset(p) => (Device::Preset(p.id), &p.params),
-            AssignmentOwner::Effect(fx) => (Device::Effect(fx.id), &fx.attributes),
+        let (device, name, params) = match owner {
+            AssignmentOwner::Preset(p) => (Device::Preset(p.id), p.name.as_str(), &p.params),
+            AssignmentOwner::Effect(fx) => (
+                Device::Effect(fx.id),
+                fx.label.as_deref().unwrap_or_else(|| fx.device.lane_name()),
+                &fx.attributes,
+            ),
         };
-        let open_synth = matches!(owner, AssignmentOwner::Preset(p) if p.source.is_open_synth());
+        let synth_patch = match owner {
+            AssignmentOwner::Preset(p) if p.source.is_open_synth() => {
+                Some(p.declares_synth_patch())
+            }
+            _ => None,
+        };
         let mut seen = HashSet::new();
         let mut spans = None;
         for (i, (parameter, value)) in params.iter().enumerate() {
             let mut identity = parameter.canonical_parameter();
-            let domain = match &mut identity {
-                CanonicalParameter::Schema(key) if open_synth => {
+            let mut advisory = None;
+            let invalid_value = match &mut identity {
+                CanonicalParameter::Schema(key) if synth_patch.is_some() => {
                     synth_control::bind(key);
-                    synth_control::SynthControl::new(key)
-                        .filter(|control| !control.accepts_assignment(value))
-                        .map(|_| ValueDomain::Synth)
+                    synth_control::SynthControl::new(key).and_then(|control| {
+                        if !control.accepts_assignment(value) {
+                            Some((ValueDomain::Synth, control.expectation(), key.clone()))
+                        } else {
+                            advisory = control
+                                .advisory(value, synth_patch.unwrap_or(false))
+                                .map(|advisory| advisory.finding(key));
+                            None
+                        }
+                    })
                 }
                 CanonicalParameter::Hosted(_) if !values::ValueRule::Hosted.accepts(value) => {
-                    Some(ValueDomain::Hosted)
+                    Some((
+                        ValueDomain::Hosted,
+                        ValueDomain::Hosted.expectation().into(),
+                        parameter.canonical_text(),
+                    ))
                 }
                 _ => None,
             };
@@ -373,14 +394,19 @@ impl<'a> Context<'a> {
                 issue
             } else if let Some(issue) = invalid_insert {
                 issue
-            } else if let Some(domain) = domain {
+            } else if let Some((domain, expected, key)) = invalid_value {
                 F::InvalidValue {
                     domain,
                     subject: ValueSubject::Assignment {
                         device,
                         parameter: parameter.clone(),
+                        name: name.to_owned(),
+                        key,
                     },
+                    expected,
                 }
+            } else if let Some(advisory) = advisory {
+                advisory
             } else {
                 continue;
             };
@@ -388,7 +414,10 @@ impl<'a> Context<'a> {
                 .get_or_insert_with(|| r.assignments(device).unwrap_or_default())
                 .get(i)
                 .map(|&(key, value)| match issue {
-                    F::InvalidValue { .. } | F::InvalidEffectValue { .. } => value,
+                    F::InvalidValue { .. }
+                    | F::InvalidEffectValue { .. }
+                    | F::UnsupportedSynthControl { .. }
+                    | F::MissingSynthSource { .. } => value,
                     _ => key,
                 });
             r.issue(site.at(at), issue)?;

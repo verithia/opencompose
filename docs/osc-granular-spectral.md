@@ -228,3 +228,9 @@ sample data, per-grain warp, custom position curves, and certain warp
 variations. Choose a local sample file if a preset needs an embedded source.
 Replacing the sample rebuilds its oscillator instance. Modulating its
 existing controls continues to work on sounding notes.
+
+## Authored source checks
+
+Authored validation warns on a source
+waveform selection when the preset declares no patch source. Loading the
+patch is what confirms whether its source sample is usable.

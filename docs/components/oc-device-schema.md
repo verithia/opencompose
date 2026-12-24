@@ -15,7 +15,7 @@ parameter becomes visible to an agent without a second edit.
 
 ## Unit metadata and compatibility
 
-Device catalog version 2 and synth catalog version 4 share the `units::Unit` authority.
+Device catalog version 2 and synth catalog version 5 share the `units::Unit` authority.
 Each catalog includes `units` definitions with a display multiplier, display
 unit and suffix for new physical-value writes. `fraction` stores `0.4` and
 displays `40%`; `%` stores and displays `40`. Display scaling never changes

@@ -98,11 +98,34 @@ impl Error {
         }
     }
 
+    fn message(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Arguments => {
+                "Check the request shape, request ID, and batch size against the session contract."
+            }
+            Self::Archive => {
+                "Use a retained audio reference from this conversation. It may have expired."
+            }
+            Self::ApprovalRequired => {
+                "The saved conversation requires approval for this operation."
+            }
+            Self::Stale => "The project changed. Refresh its revision and targets before retrying.",
+            Self::Unavailable => {
+                "Check the session tools and schema for the available operation and fields."
+            }
+            _ => return None,
+        })
+    }
+
     fn reply(self) -> Value {
-        match self {
-            Self::SelectConversation => json!({"ok":false,"code":Self::Binding,"hint":self}),
-            _ => json!({"ok":false,"code":self}),
+        if self == Self::SelectConversation {
+            return json!({"ok":false,"code":Self::Binding,"hint":self});
         }
+        let mut reply = json!({"ok":false,"code":self});
+        if let Some(message) = self.message() {
+            reply["message"] = json!(message);
+        }
+        reply
     }
 }
 
@@ -219,6 +242,7 @@ impl Binding {
 struct Control {
     // A fresh attachment can have the same wire binding as its predecessor.
     attached: Option<Arc<Binding>>,
+    workspace_pin: Option<Arc<std::fs::File>>,
     running: Option<execution::Job>,
     stopping: bool,
 }
@@ -291,6 +315,8 @@ impl Host {
             {
                 return Err(Error::Arguments);
             }
+            let workspace_pin = crate::project_ownership::open_directory_handle(&workspace)
+                .ok_or(Error::Binding)?;
             let mut inner = state.lock_inner();
             inner.audio.set_automatic_preload(false);
             use commands::TerminalOpenError;
@@ -327,7 +353,13 @@ impl Host {
             });
             let binding = Binding::current(&host.id, &inner)?;
             binding.check(&host.id, &inner, &host.store)?;
-            host.control.get_mut().map_err(|_| Error::Busy)?.attached = Some(Arc::new(binding));
+            if !crate::project_ownership::still_names_directory(&binding.workspace, &workspace_pin)
+            {
+                return Err(Error::Binding);
+            }
+            let control = host.control.get_mut().map_err(|_| Error::Busy)?;
+            control.workspace_pin = Some(Arc::new(workspace_pin));
+            control.attached = Some(Arc::new(binding));
             host.saved_digest = Mutex::new(Some(digest));
             host.edits = allow_edits;
             host.proof = Some(proof);
@@ -365,18 +397,29 @@ impl Host {
     fn clear_if_changed(&self, current: impl FnOnce() -> Option<Binding>) -> bool {
         // A document read can wait for a terminal writer. That writer needs
         // control at each checkpoint before it can publish or roll back.
-        let Some(observed) = self.control.lock().ok().and_then(|c| c.attached.clone()) else {
+        let Some((observed, pin)) =
+            self.control.lock().ok().and_then(|control| {
+                Some((control.attached.clone()?, control.workspace_pin.clone()?))
+            })
+        else {
             return false;
         };
-        if current().as_ref() == Some(observed.as_ref()) {
+        if current().as_ref() == Some(observed.as_ref())
+            && crate::project_ownership::still_names_directory(&observed.workspace, &pin)
+        {
             return false;
         }
         // Only the attachment inspected above can be revoked by this check.
         self.control.lock().is_ok_and(|mut control| {
-            control
+            if control
                 .attached
                 .take_if(|live| Arc::ptr_eq(live, &observed))
-                .is_some()
+                .is_none()
+            {
+                return false;
+            }
+            control.workspace_pin = None;
+            true
         })
     }
 
@@ -408,25 +451,50 @@ impl Host {
             },
             include_str!("workflow.md"),
         ];
-        if clips {
-            guide.push(r#"Read dsl-subtree-paths. Call project_get with {"view":"summary"}, then {"view":"targets","expected_revision":R,"expected_content_epoch":E}. Use next_offset or narrow by owner. Use IDs, not display names. A shared clip edit affects every placement."#);
-            if can(ToolId::ClipOperation) {
-                guide.push("For placement changes use clip_operation with placement_id, expected_revision and expected_content_epoch. Use make_unique before changing one use of a shared clip.");
-            }
+        if can(ToolId::ListSkills) && can(ToolId::ReadSkill) {
+            guide.push("Use list_skills and read_skill for guides to the available workflow.");
+        }
+        if clips && can(ToolId::ProjectGet) {
+            guide.push(r#"Call project_get with {"view":"summary"}, then {"view":"targets","expected_revision":R,"expected_content_epoch":E}. Page with next_offset or narrow by owner. Use the returned IDs. A shared clip edit affects every placement."#);
+        }
+        if can(ToolId::ClipOperation) {
+            guide.push("For placement changes use clip_operation with placement_id, expected_revision and expected_content_epoch. Use make_unique before changing one use of a shared clip.");
+        }
+        if can(ToolId::ProjectExtract) {
+            guide.push("Read the smallest owner with project_extract to get its source text and edit base.");
+        }
+        if can(ToolId::ProjectValidate) {
+            guide.push("Check the candidate source with project_validate at the same path.");
         }
         if can(ToolId::ProjectEdit) {
-            guide.push("Use project_extract on the smallest owner. Edit its dsl_text. Validate with project_validate at the same path. Refresh the target after each change.");
-            if clips {
-                guide.push(r#"Call project_edit with {"path":PATH,"dsl":REPLACEMENT,"expected_revision":R,"base":BASE}. Copy BASE from the extraction result. Check playback_gap even if validation succeeds."#);
-                if can(ToolId::ProjectInsert) {
-                    guide.push(r#"Use project_insert to add new top-level @preset, @clip, @track, @bus, or @section definitions without rewriting root project."#);
-                }
+            guide.push("Use project_edit to replace a subtree. Check the resulting revision and playback_gap, then refresh the target.");
+            if clips && can(ToolId::ProjectExtract) {
+                guide.push(r#"Call project_edit with {"path":PATH,"dsl":REPLACEMENT,"expected_revision":R,"base":BASE}. Copy BASE from the extraction result."#);
+            } else if can(ToolId::ProjectDsl) {
+                guide.push("For optimistic source matching, copy the current project_dsl text into expected_dsl and supply expected_revision.");
             }
-        } else {
-            guide.push("Project replacement is unavailable. Respect the current permissions. Do not bypass them.");
+        }
+        if can(ToolId::ProjectInsert) {
+            guide.push(
+                "Use project_insert to add top-level definitions without replacing the root.",
+            );
+        }
+        if can(ToolId::AuditionRange) {
+            guide.push("Use audition_range to hear a window. Retrieve the clip with artifact REQUEST_ID. If truncated is true, continue at next_start_s.");
         }
         if can(ToolId::RenderRange) {
-            guide.push("For untruncated workspace WAV or stem exports, use render_range with a workspace-contained path.");
+            guide.push("Use render_range for untruncated workspace exports. The output parent directory must already exist. Set retain_audio to keep the mix for conversation analysis, subject to archive limits.");
+        }
+        if can(ToolId::AudioReferenceAttach) {
+            guide.push("Use audio_reference_attach to retain a workspace reference track for this conversation.");
+        }
+        if can(ToolId::AudioAnalyze) {
+            guide.push(
+                "Pass a retained source_render to audio_analyze for levels, spectrum, or attacks.",
+            );
+        }
+        if can(ToolId::AudioCompare) {
+            guide.push("Pass two retained source_render references to audio_compare.");
         }
         json!(guide)
     }
@@ -473,6 +541,8 @@ enum Action {
         binding: Binding,
         id: String,
         calls: Vec<policy::Call>,
+        #[serde(default)]
+        batch: bool,
     },
     Progress {
         binding: Binding,
@@ -572,7 +642,22 @@ pub(super) struct RouteOutcome {
 }
 
 impl Client<'_> {
+    fn check_workspace(&self, binding: &Binding) -> Result<()> {
+        let pin = self
+            .host
+            .control
+            .lock()
+            .map_err(|_| Error::Busy)?
+            .workspace_pin
+            .clone()
+            .ok_or(Error::Binding)?;
+        crate::project_ownership::still_names_directory(&binding.workspace, &pin)
+            .then_some(())
+            .ok_or(Error::Binding)
+    }
+
     fn validate_binding(&self, binding: &Binding) -> Result<(Binding, SessionMeta)> {
+        self.check_workspace(binding)?;
         let selected = Binding::installed(&self.host.id, &self.state.lock_inner())?;
         let meta = binding.verify(selected.clone().canonical()?, &self.host.store)?;
         Ok((selected, meta))
@@ -700,7 +785,12 @@ impl Client<'_> {
     ) -> Result<Value> {
         // Recovery can describe the installed standalone session without
         // granting any tool access to a moved or redirected project.
-        let resolved = selected.clone().canonical();
+        let resolved = selected.clone().canonical().and_then(|canonical| {
+            if attached.as_deref() == Some(&canonical) && !matches!(action, Action::Attach { .. }) {
+                self.check_workspace(&canonical)?;
+            }
+            Ok(canonical)
+        });
         let unavailable = self.host.standalone()
             && matches!(action, Action::Discover)
             && attached.as_deref() == Some(&selected)
@@ -739,6 +829,14 @@ impl Client<'_> {
         } else {
             binding.verify(current, &self.host.store)?
         };
+        let attach_pin = if matches!(action, Action::Attach { .. }) && !self.host.standalone() {
+            Some(Arc::new(
+                crate::project_ownership::open_directory_handle(&binding.workspace)
+                    .ok_or(Error::Binding)?,
+            ))
+        } else {
+            None
+        };
         let (mut control, inner) = self.recheck_document(attached.as_ref())?;
         self.check_selection(&selected, &inner)?;
         if !matches!(
@@ -762,6 +860,7 @@ impl Client<'_> {
                 if self.host.standalone() {
                     return Err(Error::Unavailable);
                 }
+                control.workspace_pin = attach_pin;
                 control.attached = Some(Arc::new(binding.clone()));
                 let mut status = self.host.status(&binding, &inner, &meta);
                 status["attached"] = json!(true);
@@ -773,6 +872,7 @@ impl Client<'_> {
                     return Err(Error::Unavailable);
                 }
                 control.attached = None;
+                control.workspace_pin = None;
                 Ok(json!({"ok":true,"detached":true}))
             }
             Action::Shutdown { .. } => unreachable!(),
@@ -814,7 +914,10 @@ impl Client<'_> {
                 Ok(reply)
             }
             Action::Cancel { .. } => Err(Error::TooLate),
-            Action::Invoke { id, calls, .. } => {
+            Action::Invoke {
+                id, calls, batch, ..
+            } => {
+                let batch = batch || calls.len() > 1;
                 execution::idle(&inner)?;
                 let version = execution::Version::of(&inner);
                 let clips = inner.authored.is_some();
@@ -832,10 +935,14 @@ impl Client<'_> {
                 if current != selected {
                     return Err(Error::Binding);
                 }
-                let receipt =
-                    receipt::Receipt::reserve(&self.host.store, &binding, &id, &calls, |tool| {
-                        policy::access(tool, &meta, clips, self.host.edits)
-                    })?;
+                let receipt = receipt::Receipt::reserve(
+                    &self.host.store,
+                    &binding,
+                    &id,
+                    &calls,
+                    batch,
+                    |tool| policy::access(tool, &meta, clips, self.host.edits),
+                )?;
                 let (mut control, inner) = self.recheck_document(attached.as_ref())?;
                 self.check_selection(&selected, &inner)?;
                 execution::idle(&inner)?;
@@ -848,7 +955,14 @@ impl Client<'_> {
                 }
                 control.running = Some(execution::Job::new(&binding, &id, calls.len()));
                 drop(control);
-                self.execute_and_record(&binding, version, clips, meta, calls, receipt)
+                self.execute_and_record(
+                    &binding,
+                    version,
+                    clips,
+                    meta,
+                    execution::Invocation { calls, batch },
+                    receipt,
+                )
             }
         }
     }
@@ -884,6 +998,8 @@ impl Client<'_> {
             if inner.dirty {
                 // Inspect the destination without holding the document lock.
                 drop(inner);
+                self.check_workspace(binding)
+                    .map_err(|_| Error::SaveFailed)?;
                 let current = selected
                     .clone()
                     .canonical()

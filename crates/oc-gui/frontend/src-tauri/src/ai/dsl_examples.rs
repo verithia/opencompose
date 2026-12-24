@@ -17,6 +17,8 @@ struct Example {
     #[serde(default)]
     wrap: String,
     fragment: String,
+    #[serde(default)]
+    note: String,
 }
 
 const EXAMPLES: &str = include_str!("../../../src/ai/dsl-examples.json");
@@ -78,4 +80,63 @@ fn clip_prompt_is_a_playable_document() {
     let candidate = crate::state::clip_document::Candidate::parse(example.into()).unwrap();
     assert!(candidate.document.playback_gap.is_none());
     assert!(!candidate.prepared_score().tracks.is_empty());
+}
+
+#[test]
+fn score_prompt_uses_canonical_builtin_effect_names() {
+    let file: ExampleFile = serde_json::from_str(EXAMPLES).unwrap();
+    let example = file
+        .examples
+        .iter()
+        .find(|example| example.id == "track-clip")
+        .unwrap();
+    let listed = example
+        .note
+        .split_once("Built-in effects: ")
+        .unwrap()
+        .1
+        .split_once('.')
+        .unwrap()
+        .0;
+    for name in listed.split(", ") {
+        let effect = oc_dsl::ast::EffectType::builtin_from_name(name).expect(name);
+        assert_eq!(effect.lane_name(), name);
+    }
+}
+
+#[test]
+fn score_prompt_drums_match_the_default_kit() {
+    let file: ExampleFile = serde_json::from_str(EXAMPLES).unwrap();
+    let example = file
+        .examples
+        .iter()
+        .find(|example| example.id == "drum-notation")
+        .unwrap();
+    let advertised = example
+        .note
+        .split_once("Drums: ")
+        .unwrap()
+        .1
+        .trim_end_matches('.');
+    let pads = oc_dsl::instruments::DEFAULT_DRUM_PADS;
+    let advertised = advertised
+        .split(", ")
+        .collect::<std::collections::BTreeSet<_>>();
+    let expected = pads
+        .iter()
+        .map(|(pad, _, _)| *pad)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(advertised, expected);
+    let mut project = oc_dsl::parse(&format!("{}\n{}", example.wrap, example.fragment)).unwrap();
+    oc_dsl::instruments::apply_defaults(&mut project);
+    let kit = project
+        .presets
+        .iter()
+        .find(|preset| Some(preset.name.as_str()) == project.tracks[0].preset.as_deref())
+        .unwrap();
+    let profile =
+        oc_engine::render_control::InstrumentProfile::from_preset_params(&kit.params, 44_100);
+    for (pad, note, _) in pads {
+        assert_eq!(profile.drum_note(pad, None), Some(*note), "{pad}");
+    }
 }

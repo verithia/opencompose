@@ -1722,63 +1722,34 @@ mod tests {
         );
     }
 
-    /// Every patch in the browser's own bank file, name and parameters.
+    /// The categorized factory overrides used by the audition measurements.
     fn factory_bank() -> Vec<(String, Vec<(String, ParamValue)>)> {
-        let text = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/data/factoryPresets.ts"),
-        )
+        let bank: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../src/data/openSynthFactory.json"
+        )))
         .expect("the browser's factory bank");
-        let mut bank = Vec::new();
-        let mut name: Option<String> = None;
-        let mut params: Vec<(String, ParamValue)> = Vec::new();
-        let mut in_params = false;
-        for line in text.lines().map(str::trim) {
-            if let Some(rest) = line.strip_prefix("name: \"") {
-                name = Some(rest.trim_end_matches("\",").to_owned());
-            } else if line.starts_with("params: [") {
-                in_params = true;
-            } else if in_params && line == "]," {
-                if let Some(name) = name.take() {
-                    bank.push((name, std::mem::take(&mut params)));
-                }
-                in_params = false;
-            } else if in_params && line.starts_with('[') {
-                // One line carries several `["key", "value"]` pairs.
-                let mut cursor = 0;
-                while let Some(offset) = line[cursor..].find("[\"") {
-                    let key_start = cursor + offset + 2;
-                    let Some(key_length) = line[key_start..].find('"') else {
-                        break;
-                    };
-                    let key = &line[key_start..key_start + key_length];
-                    let mut value_start = key_start + key_length + 1;
-                    while matches!(line.as_bytes().get(value_start), Some(b',' | b' ')) {
-                        value_start += 1;
-                    }
-                    let quoted = line.as_bytes().get(value_start) == Some(&b'"');
-                    let (value, next) = if quoted {
-                        let inner = value_start + 1;
-                        let Some(length) = line[inner..].find('"') else {
-                            break;
-                        };
-                        (&line[inner..inner + length], inner + length + 1)
-                    } else {
-                        let end = line[value_start..]
-                            .find(']')
-                            .map_or(line.len(), |offset| value_start + offset);
-                        (&line[value_start..end], end)
-                    };
-                    if !value.is_empty()
-                        && value != "null"
-                        && let Ok(parsed) = crate::commands::shared::parse_param_value(value)
-                    {
-                        params.push((key.to_owned(), parsed));
-                    }
-                    cursor = next;
-                }
-            }
-        }
-        bank
+        bank["patches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|patch| patch.get("category").is_some())
+            .map(|patch| {
+                let name = patch["name"].as_str().unwrap();
+                let overrides: Vec<(String, Option<String>)> =
+                    serde_json::from_value(patch["params"].clone()).unwrap();
+                let params = overrides
+                    .into_iter()
+                    .filter_map(|(key, value)| Some((key, value?)))
+                    .map(|(key, value)| {
+                        let parsed = crate::commands::shared::parse_param_value(&value)
+                            .unwrap_or_else(|error| panic!("{name}: {key}: {error}"));
+                        (key, parsed)
+                    })
+                    .collect();
+                (name.to_owned(), params)
+            })
+            .collect()
     }
 
     /// One oscillator at several unison counts and detune spreads: the summed

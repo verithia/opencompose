@@ -194,6 +194,7 @@ pub struct LibraryScan {
     pub usage: BTreeMap<String, PatchUsage>,
     /// Reasons a file was skipped, in file-name order.
     pub warnings: Vec<String>,
+    pub truncated: bool,
 }
 
 /// What a scan depends on: each candidate file's path, size and modification
@@ -302,17 +303,26 @@ impl PresetLibrary {
         if let Some(cached) = cached_scan(&self.dir, &fingerprint) {
             return cached;
         }
-        let scan = self.scan_uncached();
+        let scan = self.scan_uncached(None);
         remember_scan(&self.dir, fingerprint, &scan);
         scan
     }
 
-    fn scan_uncached(&self) -> LibraryScan {
+    /// Bounded scan for read-only discovery. Skip symlinks and large records.
+    pub fn scan_for_catalog(&self) -> LibraryScan {
+        if !std::fs::symlink_metadata(&self.dir).is_ok_and(|metadata| metadata.is_dir()) {
+            return LibraryScan::default();
+        }
+        self.scan_uncached(Some(256))
+    }
+
+    fn scan_uncached(&self, entry_limit: Option<usize>) -> LibraryScan {
         let mut scan = LibraryScan::default();
-        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+        let Ok(mut entries) = std::fs::read_dir(&self.dir) else {
             return scan;
         };
-        let mut paths: Vec<PathBuf> = entries
+        let mut paths: Vec<PathBuf> = (&mut entries)
+            .take(entry_limit.unwrap_or(usize::MAX))
             .flatten()
             .map(|entry| entry.path())
             .filter(|path| {
@@ -321,11 +331,20 @@ impl PresetLibrary {
                     .is_some_and(|extension| extension.eq_ignore_ascii_case(LIBRARY_FILE_EXTENSION))
             })
             .collect();
+        scan.truncated = entries.next().is_some();
         paths.sort();
 
         let mut names: Vec<String> = Vec::new();
         for path in paths {
-            let content = match std::fs::read_to_string(&path) {
+            let content = if entry_limit.is_some() {
+                oc_audio::bounded_file::BoundedRegularFile::try_open_no_follow(&path, 128 * 1024)
+                    .map_err(|_| "Cannot open a bounded preset record".to_owned())
+                    .and_then(|file| file.read())
+                    .and_then(|bytes| String::from_utf8(bytes).map_err(|error| error.to_string()))
+            } else {
+                std::fs::read_to_string(&path).map_err(|error| error.to_string())
+            };
+            let content = match content {
                 Ok(content) => content,
                 Err(error) => {
                     scan.warnings

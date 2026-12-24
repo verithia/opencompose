@@ -524,6 +524,17 @@ mod tests {
     }
 
     #[test]
+    fn render_compatibility_set_has_a_clip_panel_tool() {
+        let chosen = selection(&["listen"]);
+        let offered = crate::agent_tools::clips::panel_tools(Some(&chosen), true);
+        assert!(
+            offered
+                .iter()
+                .any(|tool| tool["name"] == "render_compat_report")
+        );
+    }
+
+    #[test]
     fn a_deselected_set_contributes_no_tools() {
         let dsl_only = selection(&["dsl-edit"]);
         assert!(names(&dsl_only).contains(&"edit_subtree".to_owned()));

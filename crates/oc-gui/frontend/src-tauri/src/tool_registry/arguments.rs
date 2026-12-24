@@ -13,6 +13,7 @@ pub enum ArgumentErrorCode {
     Missing,
     InvalidType,
     Decode,
+    Alternative,
     WrongTool,
 }
 
@@ -36,12 +37,15 @@ impl ArgumentError {
             ),
         }
     }
-    pub(crate) fn missing_field(tool: ToolId, field: &'static str) -> Self {
+    fn alternative(tool: ToolId, fields: &[&str]) -> Self {
         Self {
             tool,
-            code: ArgumentErrorCode::Missing,
-            field: Some(field.to_owned()),
-            source: <serde_json::Error as serde::de::Error>::missing_field(field),
+            code: ArgumentErrorCode::Alternative,
+            field: None,
+            source: <serde_json::Error as serde::de::Error>::custom(format!(
+                "Use exactly one of {}",
+                fields.join(", ")
+            )),
         }
     }
     pub(crate) fn decode<A: ToolArguments>(value: &Value, source: serde_json::Error) -> Self {
@@ -109,6 +113,8 @@ pub trait ToolArguments: DeserializeOwned + JsonSchema {
     const ID: ToolId;
     /// Declared field order preserves the ordering of required wire keys.
     const FIELD_ORDER: &'static [&'static str] = &[];
+    /// Exactly one of these selectors must be provided.
+    const SELECTORS: &'static [&'static str] = &[];
     /// Tools with no parameters ignore their legacy external payload. The panel
     /// still validates an empty object with no additional properties.
     const IGNORES_INPUT: bool = false;
@@ -123,7 +129,18 @@ pub trait ToolArguments: DeserializeOwned + JsonSchema {
                 <serde_json::Error as serde::de::Error>::custom("expected an argument object"),
             ));
         }
-        Self::deserialize(value).map_err(|error| ArgumentError::decode::<Self>(value, error))
+        let decoded = Self::deserialize(value)
+            .map_err(|error| ArgumentError::decode::<Self>(value, error))?;
+        if !Self::SELECTORS.is_empty()
+            && Self::SELECTORS
+                .iter()
+                .filter(|field| value.get(**field).is_some_and(|v| !v.is_null()))
+                .count()
+                != 1
+        {
+            return Err(ArgumentError::alternative(Self::ID, Self::SELECTORS));
+        }
+        Ok(decoded)
     }
 }
 
@@ -167,6 +184,14 @@ pub fn schema<A: ToolArguments>() -> Value {
                 .position(|field| Some(*field) == name.as_str())
                 .unwrap_or(usize::MAX)
         });
+    }
+    if !A::SELECTORS.is_empty() {
+        schema["oneOf"] = json!(
+            A::SELECTORS
+                .iter()
+                .map(|field| json!({"required":[field]}))
+                .collect::<Vec<_>>()
+        );
     }
     schema
 }

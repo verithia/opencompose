@@ -3784,6 +3784,7 @@ dependencies = [
 name = "oc-sample"
 version = "0.1.0"
 dependencies = [
+ "oc-audio",
  "reqwest 0.12.28",
  "same-file",
  "serde",

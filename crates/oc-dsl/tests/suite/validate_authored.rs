@@ -154,9 +154,11 @@ fn one(source: &str, code: &str, owner: &str, token: &str) -> Finding {
     doc.source.utf16_range(span).unwrap();
     assert!(!f.hint().is_empty());
     let severity = match code {
-        "authored.short_length" | "authored.preset_unused" | "authored.hold_superseded" => {
-            Severity::Warning
-        }
+        "authored.short_length"
+        | "authored.preset_unused"
+        | "authored.hold_superseded"
+        | "authored.synth_no_effect"
+        | "authored.synth_missing_source" => Severity::Warning,
         _ => Severity::Error,
     };
     assert_eq!(f.severity(), severity);
@@ -917,7 +919,7 @@ fn mix_points_use_the_target_unit_domain() {
         for n in bad {
             let f = one(&source(n), "authored.invalid_value", "lane", n);
             assert!(
-                matches!(f.kind,FindingKind::InvalidValue{domain:actual,subject:ValueSubject::Automation{..}} if actual==domain)
+                matches!(f.kind,FindingKind::InvalidValue{domain:actual,subject:ValueSubject::Automation{..},..} if actual==domain)
             );
         }
     }

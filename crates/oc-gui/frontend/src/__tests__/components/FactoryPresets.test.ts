@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
-import { EXTRA_PRESETS, type FactoryPreset, type PresetCategory } from "../../data/factoryPresets";
+import { EXTRA_PRESETS, FACTORY_INIT, FACTORY_PRESETS, factoryParams, type FactoryPreset, type PresetCategory } from "../../data/factoryPresets";
 import { SYNTH_CATALOG } from "../../data/synthCatalog";
 
 const CATEGORIES: PresetCategory[] = ["bass", "lead", "pad", "pluck", "keys", "brass", "fx"];
@@ -34,12 +33,9 @@ function catalogKeys(): Set<string> {
 
 function editorFactoryKeys(): Set<string> {
   const keys = catalogKeys();
-  const source = readFileSync(`${process.cwd()}/src/components/OpenSynthEditor.tsx`, "utf8");
-  const start = source.indexOf("const FACTORY_PATCHES");
-  expect(start, "factory patch table").toBeGreaterThanOrEqual(0);
-  const end = source.indexOf("\n};", start);
-  expect(end, "factory patch table end").toBeGreaterThan(start);
-  for (const match of source.slice(start, end).matchAll(/\["([^"]+)"/g)) keys.add(match[1]);
+  for (const { name } of FACTORY_PRESETS) {
+    for (const [key] of factoryParams(name)) keys.add(key);
+  }
   for (const key of fxSlotKeys()) keys.add(key);
   return keys;
 }
@@ -60,14 +56,7 @@ function fxSlotKeys(): string[] {
 
 /** The four patches already in the editor; a new preset must not reuse a name. */
 function builtInPatchNames(): string[] {
-  const source = readFileSync(`${process.cwd()}/src/components/OpenSynthEditor.tsx`, "utf8");
-  const start = source.indexOf("const FACTORY_PATCHES");
-  const end = source.indexOf("\n};", start);
-  const names: string[] = [];
-  for (const match of source.slice(start, end).matchAll(/\n {2}"?([A-Za-z][A-Za-z ]*)"?:\s*\[/g)) {
-    names.push(match[1]);
-  }
-  return names;
+  return FACTORY_PRESETS.filter((preset) => preset.category === undefined).map((preset) => preset.name);
 }
 
 function isSingleSentence(text: string): boolean {
@@ -111,6 +100,8 @@ describe("OpenSynth extra factory presets", () => {
     const names = EXTRA_PRESETS.map((preset) => preset.name);
     expect(names.every((name) => name.trim() === name && name.length > 0)).toBe(true);
     expect(new Set(names).size).toBe(names.length);
+    expect(FACTORY_PRESETS).toHaveLength(66);
+    expect(new Set(FACTORY_PRESETS.map(({ id }) => id)).size).toBe(66);
     const slugs = names.map(slug);
     expect(new Set(slugs).size).toBe(slugs.length);
     const builtIn = new Set(builtInPatchNames());
@@ -132,16 +123,20 @@ describe("OpenSynth extra factory presets", () => {
   });
 
   it("keeps the hand-written Init defaults inside the catalog", () => {
-    const source = readFileSync(`${process.cwd()}/src/components/OpenSynthEditor.tsx`, "utf8");
-    const start = source.indexOf("  Init: [");
-    expect(start, "Init table").toBeGreaterThanOrEqual(0);
-    const end = source.indexOf("  ],", start);
-    expect(end, "Init table end").toBeGreaterThan(start);
-    const init = new Set<string>();
-    for (const match of source.slice(start, end).matchAll(/\["([^"]+)"/g)) init.add(match[1]);
+    const init = new Set(FACTORY_INIT.map(([key]) => key));
     expect(init.size).toBeGreaterThan(140);
     const known = catalogKeys();
     for (const key of init) expect(known, key).toContain(key);
+  });
+
+  it("resets route, macro, step, rack and asset state while retaining patch overrides", () => {
+    const values = new Map(factoryParams("Glass Pad"));
+    expect(values.get("mod.1.amount")).toBe("0.2");
+    expect(values.get("mod.64.amount")).toBe("0");
+    expect(values.get("macro.8")).toBe("0");
+    expect(values.get("step.16")).toBe("0");
+    expect(values.get("fx.count")).toBe("0");
+    expect(values.get("open_synth_state_file")).toBeNull();
   });
 
   it("writes a complete, self-consistent patch", () => {

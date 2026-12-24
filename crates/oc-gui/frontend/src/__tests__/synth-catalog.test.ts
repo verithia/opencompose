@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
-import { EXTRA_PRESETS } from "../data/factoryPresets";
+import { EXTRA_PRESETS, FACTORY_INIT, FACTORY_RESET, FACTORY_PRESETS } from "../data/factoryPresets";
 import {
   SYNTH_CATALOG,
   enumOptions,
@@ -27,27 +27,16 @@ function expandedKeys(): string[] {
 }
 
 function editorFactoryKeys(): string[] {
-  const source = readFileSync(`${process.cwd()}/src/components/OpenSynthEditor.tsx`, "utf8");
-  const start = source.indexOf("const FACTORY_PATCHES");
-  expect(start, "factory patch table").toBeGreaterThanOrEqual(0);
-  const end = source.indexOf("\n};", start);
-  expect(end, "factory patch table end").toBeGreaterThan(start);
-  const keys: string[] = [];
-  for (const match of source.slice(start, end).matchAll(/\["([^"]+)"/g)) keys.push(match[1]);
-  // factoryParams generates these families; the editor also writes the rack count.
-  for (let macro = 1; macro <= 8; macro += 1) keys.push(`macro.${macro}`);
-  for (let step = 1; step <= 16; step += 1) keys.push(`step.${step}`);
-  for (let route = 1; route <= 64; route += 1) {
-    for (const field of ["source", "destination", "amount"]) keys.push(`mod.${route}.${field}`);
-  }
-  keys.push("fx.count");
-  return keys;
+  return [...FACTORY_INIT, ...FACTORY_RESET, ...FACTORY_PRESETS.flatMap((preset) => preset.params)]
+    .map(([key]) => key);
 }
 
 describe("OpenSynth parameter catalog", () => {
   it("pins the catalog shape so deleting entries fails", () => {
-    expect(SYNTH_CATALOG.version).toBe(4);
+    expect(SYNTH_CATALOG.version).toBe(5);
     expect(SYNTH_CATALOG.pluginId).toBe("builtin.open_synth");
+    expect(SYNTH_CATALOG.waveforms.options.filter(option => option.requiresSource).map(option => option.id))
+      .toEqual([5, 6]);
     expect(SYNTH_CATALOG.params).toHaveLength(122);
     for (const [key, value] of [["osc.a.waveform", 1], ["osc.b.waveform", 2], ["osc.c.waveform", 0],
       ["osc.a.level", 0.78], ["osc.b.level", 0], ["osc.c.level", 0]] as const) {

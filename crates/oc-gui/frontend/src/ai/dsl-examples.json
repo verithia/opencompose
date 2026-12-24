@@ -25,7 +25,7 @@
       "title": "Track with effects, mix and a clip",
       "wrap": "@project \"Example\"",
       "fragment": "@track bass | preset: punchy_bass, instrument: bass/electric_bass\n  effects:\n    - compression: ratio=4:1\n  mix: | vol: -3dB, pan: 0, send(reverb: 30%), send(delay: 15%)\n  clip: bass_line [9:1 - 16:4]",
-      "note": "`send(...)` is a mix property, not a line of its own. Built-in effects: eq, passive_eq, compressor, leveler, opto, fet, iron, doubler, exciter, ducked_send, reverb, delay, chorus, limiter, distortion, flanger, phaser, gate, saturator, stereo_width."
+      "note": "`send(...)` is a mix property, not a line of its own. Built-in effects: eq, passive_eq, compression, leveler, opto, fet, iron, doubler, exciter, ducked_send, reverb, delay, chorus, limiter, distortion, flanger, phaser, gate, saturator, stereo_width. Use devices_catalog for the full list, units and ranges."
     },
     {
       "id": "inline-phrase",
@@ -52,7 +52,7 @@
       "title": "Drum notation",
       "wrap": "@project \"Example\"",
       "fragment": "@track drums | instrument: drums/drumkit\n  @pattern groove [1:1 - 9:1], x8\n    kick 1:0 f\n    snare 2:0 f\n    hat_closed 1:2 mp articulation=closed",
-      "note": "A hit is `<pad> <beat>:<subdivision>` in the pattern's own bar (16ths 0-3); `xN` repeats that bar. Drums: kick, snare, hat_closed, hat_open, crash, ride, tom_low, clap, rim."
+      "note": "A hit is `<pad> <beat>:<subdivision>` in the pattern's own bar (16ths 0-3); `xN` repeats that bar. Drums: kick, snare, hat_closed, hat_open, tom, clap, rim."
     },
     {
       "id": "drum-kit",

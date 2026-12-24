@@ -116,9 +116,11 @@ Render an `.ocp` project to WAV, FLAC, or MP3 (relative media paths resolve
 from the project file's directory). `render` and `bounce` also accept binary
 OCPC project snapshots.
 
+Supply the path to your own bank when using `--soundfont`. The examples use `soundfonts/bank.sf2`.
+
 ```sh
 ocp render examples/opensynth_showcase.ocp -o /tmp/showcase.wav --sample-rate 48000
-ocp render song.ocp -o /tmp/song.wav --soundfont soundfonts/MS_Basic.sf2
+ocp render song.ocp -o /tmp/song.wav --soundfont soundfonts/bank.sf2
 ocp render song.ocp -o /tmp/mix.wav --stems /tmp/stems
 ocp render song.ocp -o /tmp/song.wav --reruns 3 --require-identical
 ```
@@ -309,7 +311,7 @@ ocp midi import song.mid --out song.ocp --split-channels --keep-empty
 ocp midi export song.ocp --out song.mid --format 1 --ppq 480 --tracks 0-2 --json-report
 ocp midi2ocp song.mid -o song.ocp
 ocp batch-midi2ocp midi/ -o ocp_out/ --flatten
-ocp batch-data midi/ -o training_data/ --soundfont soundfonts/MS_Basic.sf2
+ocp batch-data midi/ -o training_data/ --soundfont soundfonts/bank.sf2
 ocp generate-midi -o data/midi_raw -c 100 --seed 42
 ```
 

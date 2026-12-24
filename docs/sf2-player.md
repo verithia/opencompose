@@ -439,9 +439,8 @@ cargo test -p oc-engine --test all -- sampled
 ocp render song.ocp --soundfont bank.sf2 --output out.wav
 ```
 
-The desktop bundle ships `FluidR3Mono_GM.sf3` under
-`resources/soundfonts/` and uses it when neither `OCP_SOUNDFONT` nor a local
-`soundfonts/MS_Basic.sf2` exists. The bank holds 197 presets (the 128 GM
-programs plus GS variations), is 23,712,790 bytes, and is MIT-licensed; its
-license text ships beside it. A CLI render still names the bank explicitly with
-`--soundfont`.
+The desktop uses an existing file configured by `OCP_SOUNDFONT` before looking
+for `FluidR3Mono_GM.sf3` in its bundled resources and development locations.
+The bundled bank holds 197 presets (the 128 GM programs plus GS variations),
+is 23,712,790 bytes, and is MIT-licensed. Its license ships beside it. Use
+`--soundfont` to select a bank file explicitly in a CLI render.

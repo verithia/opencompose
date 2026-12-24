@@ -1415,6 +1415,77 @@ fn cancellation_excludes_conflicts_and_checks_binding_again_before_publication()
 }
 
 #[test]
+fn terminal_preflight_reports_bounded_field_and_batch_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let revision = rig.revision();
+    let source = rig.source();
+    let secret = "/private/example with spaces/never-return-this";
+    let request = json!({"action":"invoke","id":"bad-batch","calls":[
+        edit(CLIPS, &CLIPS.replace("C4 q", "G4 q"), revision),
+        {"tool":"project_edit","args":{"path":"project","expected_revision":revision,
+            "expected_dsl":CLIPS,"dsl": {"secret":secret}}}
+    ]});
+    let reply = rig.send(request.clone());
+    assert_eq!(reply["code"], "invalid_args");
+    assert_eq!(reply["stage"], "validation");
+    assert_eq!(reply["tool"], "project_edit");
+    assert_eq!(reply["reason"], "type");
+    assert_eq!(reply["field"], "dsl");
+    assert_eq!(reply["index"], 1);
+    assert!(!reply.to_string().contains("never-return-this"));
+    assert_eq!(rig.send(request), reply);
+    assert_eq!(rig.revision(), revision);
+    assert_eq!(rig.source(), source);
+    assert!(!rig.state().lock_inner().undo.can_undo());
+
+    let single_batch = json!({"action":"invoke","id":"read-as-batch","batch":true,"calls":[
+        {"tool":"project_get","args":{"view":"summary"}}
+    ]});
+    let reply = rig.send(single_batch.clone());
+    assert_eq!(reply["reason"], "batch_edit_required");
+    assert_eq!(reply["index"], 0);
+    assert_eq!(rig.send(single_batch), reply);
+    assert_eq!(
+        rig.call("read-as-batch", "project_get", json!({"view":"summary"}))["code"],
+        "request_conflict"
+    );
+
+    let key = rig.call("unknown-key", "project_get", json!({(secret): true}));
+    assert_eq!(key["reason"], "unknown_field");
+    assert!(!key.to_string().contains("never-return-this"));
+    let missing = rig.call("no-selector", "audio_clip_transients", json!({}));
+    assert_eq!(missing["reason"], "alternative");
+    assert_eq!(missing["message"], "Use exactly one of clip_id, path");
+    assert!(missing.get("index").is_none());
+}
+
+#[test]
+fn terminal_onboarding_only_references_available_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let (_, mut meta) = rig.host.store.find(&rig.binding.session).unwrap();
+    meta.tool_surface = Some(crate::ai::host_notice::ToolSurface {
+        names: vec!["project_get".into(), "audio_analyze".into()],
+        permission: meta.permission,
+    });
+    let guide = rig
+        .host
+        .workflow(&rig.state().lock_inner(), &meta)
+        .to_string();
+    assert!(guide.contains("project_get") && guide.contains("audio_analyze"));
+    for tool in crate::tool_registry::catalog() {
+        if !matches!(tool.id, ToolId::ProjectGet | ToolId::AudioAnalyze) {
+            assert!(
+                !guide.contains(tool.name),
+                "unavailable tool {} in {guide}",
+                tool.name
+            );
+        }
+    }
+}
+
+#[test]
 fn no_alternate_spelling_can_escape_authority_or_schema_checks() {
     let dir = tempfile::tempdir().unwrap();
     let mut rig = Rig::new(dir.path(), true, None);
@@ -1516,7 +1587,10 @@ fn replay_uses_current_permission_and_reservations_survive_an_interruption() {
     let calls = json!([{"tool":"project_get","args":{}}]);
     let prepared: Vec<policy::Call> = serde_json::from_value(calls.clone()).unwrap();
     let reserve = |id| {
-        receipt::Receipt::reserve(&rig.host.store, &rig.binding, id, &prepared, |_| Ok(())).unwrap()
+        receipt::Receipt::reserve(&rig.host.store, &rig.binding, id, &prepared, false, |_| {
+            Ok(())
+        })
+        .unwrap()
     };
     drop(reserve("reserved"));
     assert_eq!(
@@ -1532,6 +1606,120 @@ fn replay_uses_current_permission_and_reservations_survive_an_interruption() {
 }
 
 #[test]
+fn project_sample_search_reuses_verified_media_without_an_index() {
+    use oc_sample::{
+        license::License,
+        model::{Quality, SampleItem, SampleKind},
+        provider::{FetchError, FetchResponse, SampleFetch},
+        store::SampleStore,
+    };
+
+    struct FixtureFetch(Vec<u8>);
+    impl SampleFetch for FixtureFetch {
+        fn get(&self, _: &str, _: usize) -> std::result::Result<FetchResponse, FetchError> {
+            Ok(FetchResponse {
+                status: 200,
+                body: self.0.clone(),
+            })
+        }
+    }
+
+    let workspace = tempfile::tempdir().unwrap();
+    let rig = Rig::new(workspace.path(), true, None);
+    let store = SampleStore::new(workspace.path().join(crate::samples::SAMPLES_SUBDIR));
+    let sample = SampleItem {
+        id: "commons:fixture".into(),
+        provider: "wikimedia-commons".into(),
+        name: "Fixture clap".into(),
+        kind: SampleKind::DrumOneShot,
+        duration_seconds: None,
+        channels: None,
+        sample_rate: None,
+        license: License::cc0(),
+        attribution: "Fixture credit".into(),
+        source_url: String::new(),
+        preview_url: None,
+        download_url: "https://example.test/fixture.wav".into(),
+        sha256: None,
+        bytes: None,
+        quality: Quality::Original,
+        tags: vec![],
+    };
+    let bytes = oc_engine::wav::mono_wav_bytes(&[0.0; 800], 8000).unwrap();
+    let saved = store.pull(&sample, &FixtureFetch(bytes), false).unwrap();
+    fs::remove_file(store.index_path()).unwrap();
+    let args = json!({"query":"clap", "providers":["project"], "limit":1});
+    let found = rig.call("project-samples", "sample_search", args.clone());
+    let item = &found["result"]["items"][0];
+    assert_eq!(item["already_present"], true, "{found}");
+    assert_eq!(item["media_path"], format!("media/samples/{}", saved.file));
+    assert_eq!(item["attribution"], "Fixture credit");
+    assert!(item.get("path").is_none());
+    assert!(!found.to_string().contains(&saved.path));
+    assert!(!store.index_path().exists());
+
+    fs::remove_file(&saved.path).unwrap();
+    let missing = rig.call("missing-sample", "sample_search", args);
+    assert_eq!(missing["result"]["items"], json!([]), "{missing}");
+    let mixed = rig.call(
+        "mixed-project-search",
+        "sample_search",
+        json!({"query":"clap", "providers":["project","commons"]}),
+    );
+    assert_eq!(mixed["tool_code"], "project_sample_provider", "{mixed}");
+}
+
+#[test]
+fn terminal_can_insert_a_factory_patch_from_its_catalog_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let listing = rig.call(
+        "factory-library",
+        "device_presets_list",
+        json!({"device":"builtin.open_synth","source":"factory","limit":1,"query":"Glass Pad"}),
+    );
+    assert_eq!(
+        listing["result"]["items"][0]["id"], "factory:glass-pad",
+        "{listing}"
+    );
+    let selected = rig.call(
+        "factory-voice",
+        "device_presets_list",
+        json!({"device":"builtin.open_synth","id":"factory:glass-pad"}),
+    );
+    let source = selected["result"]["items"][0]["preset_source"]
+        .as_str()
+        .unwrap();
+    let inspected = rig.call("factory-project", "project_get", json!({}));
+    let reply = rig.call(
+        "factory-insert",
+        "project_insert",
+        json!({"dsl":source,"expected_revision":rig.revision(),"base":inspected["result"]["base"]}),
+    );
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["changed"], true, "{reply}");
+    let inner = rig.state().lock_inner();
+    let params = &inner
+        .authored
+        .as_ref()
+        .unwrap()
+        .project
+        .presets
+        .iter()
+        .find(|preset| preset.name == "Glass Pad")
+        .unwrap()
+        .params;
+    assert!(params.iter().any(|(key, value)| {
+        key.canonical_text() == "mod.1.amount"
+            && matches!(value, oc_dsl::authored::Value::Number(n) if *n == 0.2)
+    }));
+    assert!(params.iter().any(|(key, value)| {
+        key.canonical_text() == "mod.64.amount"
+            && matches!(value, oc_dsl::authored::Value::Number(n) if *n == 0.0)
+    }));
+}
+
+#[test]
 fn registered_content_does_not_grant_path_or_scan_authority() {
     let dir = tempfile::tempdir().unwrap();
     let rig = Rig::new(dir.path(), true, None);
@@ -1539,12 +1727,45 @@ fn registered_content_does_not_grant_path_or_scan_authority() {
         ("content_libraries", "discovered_soundfonts", "catalogue"),
         ("soundfonts_list", "discovered", "path"),
     ] {
+        let schema = rig.send(json!({"action":"schema", "tool":tool}));
+        let advertised = &schema["tool"];
+        assert_eq!(
+            advertised["description"],
+            advertised["inputSchema"]["description"]
+        );
+        assert!(advertised["inputSchema"]["properties"].get(bad).is_none());
         let result = rig.call(tool, tool, json!({}));
-        assert_eq!(result["result"][field], json!([]), "{result}");
+        assert_eq!(
+            result["result"][field],
+            json!(
+                crate::soundfont_store::bundled_discovered()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            ),
+            "{result}"
+        );
         assert_eq!(
             rig.call(&format!("{tool}-outside"), tool, json!({(bad):"elsewhere"}))["code"],
             "unavailable"
         );
+    }
+    let unknown = rig.call(
+        "font-unregistered",
+        "soundfonts_list",
+        json!({"id":"../elsewhere.sf3","limit":1}),
+    );
+    assert_eq!(unknown["stage"], "catalog", "{unknown}");
+    assert!(unknown["result"]["inspection"].is_null(), "{unknown}");
+    if crate::soundfont_store::bundled_discovered().is_some() {
+        let result = rig.call(
+            "font-program",
+            "soundfonts_list",
+            json!({"id":crate::soundfont_store::BUNDLED_GM_ID,"bank":0,"limit":1}),
+        );
+        let inspection = &result["result"]["inspection"];
+        assert_eq!(inspection["validated"], true, "{result}");
+        assert_eq!(inspection["programs"].as_array().unwrap().len(), 1);
+        assert_eq!(inspection["next_offset"], 1);
     }
     assert_eq!(
         rig.call(
@@ -1554,10 +1775,17 @@ fn registered_content_does_not_grant_path_or_scan_authority() {
         )["code"],
         "unavailable"
     );
-    assert_eq!(
-        rig.call("audio", "audio_analyze", json!({"path":"elsewhere.wav"}))["code"],
-        "archive"
+    let archive = rig.call("audio", "audio_analyze", json!({"path":"elsewhere.wav"}));
+    assert_eq!(archive["code"], "archive");
+    assert_eq!(archive["stage"], "dispatch");
+    assert_eq!(archive["tool"], "audio_analyze");
+    assert!(
+        archive["message"]
+            .as_str()
+            .unwrap()
+            .contains("retained audio reference")
     );
+    assert!(!archive.to_string().contains("elsewhere.wav"));
     assert_eq!(
         rig.call(
             "compare",
@@ -3412,6 +3640,22 @@ fn reference_attach_enforces_workspace_containment_and_unlocks_analysis_tools() 
         json!({"path": outside_wav.display().to_string()}),
     );
     assert_eq!(refused["ok"], false, "{refused}");
+    let traversal = rig.call(
+        "ref-traversal",
+        "audio_reference_attach",
+        json!({"path": "some/../reference.wav"}),
+    );
+    assert_eq!(traversal["ok"], false, "{traversal}");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_wav, dir.path().join("redirected.wav")).unwrap();
+        let redirected = rig.call(
+            "ref-redirected",
+            "audio_reference_attach",
+            json!({"path": "redirected.wav"}),
+        );
+        assert_eq!(redirected["ok"], false, "{redirected}");
+    }
 
     // 2. Workspace-relative reference succeeds and returns a retained source_render.
     let attached = rig.call(
@@ -3433,6 +3677,38 @@ fn reference_attach_enforces_workspace_containment_and_unlocks_analysis_tools() 
         json!({"path": "truncated.wav"}),
     );
     assert_eq!(refused["ok"], false, "{refused}");
+
+    // Simulate render publication from the same fixture to exercise the
+    // session-only retention adapter independently of the render engine.
+    let render = json!({"action":"invoke","id":"render-retained","binding":rig.binding,
+        "calls":[{"tool":"render_range","args":{"path":"render.wav","start":0,"end":1,"retain_audio":true}}]});
+    let render_path = dir.path().canonicalize().unwrap().join("render.wav");
+    let dispatch = |id, args: &Value, _: &str| {
+        assert_eq!(id, ToolId::RenderRange);
+        assert_eq!(args["path"], json!(render_path));
+        assert!(args.get("retain_audio").is_none());
+        fs::copy(&inside_wav, &render_path).unwrap();
+        Ok(json!({"path":render_path,"frames":44100}).into())
+    };
+    let client = rig.client(&dispatch, &|_| true, &|_| true);
+    let retained_render = client.handle(render.to_string().as_bytes());
+    assert_eq!(retained_render["ok"], true, "{retained_render}");
+    assert_eq!(
+        retained_render["result"]["source_render_unavailable"],
+        false
+    );
+    assert_eq!(retained_render["result"]["source_render"], retained);
+    assert_eq!(
+        retained_render["result"]["source_render_format"]["frames"],
+        44100
+    );
+    assert_eq!(rig.send(render), retained_render);
+    let before = rig.call(
+        "render-analysis",
+        "audio_analyze",
+        json!({"path":retained_render["result"]["source_render"]}),
+    );
+    assert_eq!(before["ok"], true, "{before}");
 
     // 3. audio_analyze, audition_clip_source, and audio_clip_transients all accept the attached reference.
     let analysis = rig.call("ref-analyze", "audio_analyze", json!({"path": retained}));
@@ -3507,6 +3783,196 @@ fn reference_attach_enforces_workspace_containment_and_unlocks_analysis_tools() 
             "expected {expected} to be available in clip session"
         );
     }
+}
+
+#[test]
+fn a_terminal_attached_to_a_legacy_desktop_session_can_edit_its_score() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().canonicalize().unwrap();
+    let path = workspace.join("Score.ocp");
+    fs::write(&path, SCORE).unwrap();
+    let app = mock_builder()
+        .manage(AppState::new())
+        .manage(Requests::default())
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let state = app.state::<AppState>();
+    let store = Store::new(workspace.join("sessions"));
+    let saved = store
+        .create(Some(&workspace), Some(&path), Some("Score"), None)
+        .unwrap();
+    let host = Host::open(&state, store, None).unwrap();
+    {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        let revision = inner.revision;
+        let (project, text) = commands::parse_project_source(SCORE.into()).unwrap();
+        commands::install_requested_score(&mut inner, path, project, text, revision).unwrap();
+        inner.workspace = Some(WorkspaceChoice::Folder(workspace));
+    }
+    commands::open_session_from(&state, &host.store, &saved.id, None).unwrap();
+    let binding = Binding::current(&host.id, &state.lock_inner()).unwrap();
+    let mut rig = Rig {
+        host,
+        app: app.handle().clone(),
+        binding,
+        events: AtomicUsize::new(0),
+    };
+    rig.as_desktop();
+    let revision = rig.revision();
+    let reply = rig.call(
+        "legacy-edit",
+        "project_set_name",
+        json!({"name":"Updated score","expected_revision":revision}),
+    );
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(rig.revision(), revision + 1);
+    assert!(rig.source().contains("Updated score"));
+}
+
+#[test]
+fn session_sample_pull_refuses_explicit_destinations_before_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    for desktop in [false, true] {
+        if desktop {
+            rig.as_desktop();
+        }
+        let catalog = rig.send(json!({"action":"schema", "tool":"sample_pull"}));
+        let entry = &catalog["tool"];
+        assert_eq!(entry["available"], true, "{catalog}");
+        assert!(entry["inputSchema"]["properties"].get("dest").is_none());
+        assert_eq!(entry["description"], entry["inputSchema"]["description"]);
+        assert!(
+            entry["description"]
+                .as_str()
+                .unwrap()
+                .contains("media/samples")
+        );
+        let client = rig.client(
+            &|id, args, _| {
+                assert_eq!(id, ToolId::SamplePull);
+                assert!(args.get("dest").is_none());
+                Ok(json!({"status":"ok"}).into())
+            },
+            &|_| true,
+            &|_| true,
+        );
+        let call = |request, args| {
+            client.handle(
+                json!({
+                    "action":"invoke", "binding":rig.binding,"id":format!("{desktop}-{request}"),
+                    "calls":[{"tool":"sample_pull","args":args}]
+                })
+                .to_string()
+                .as_bytes(),
+            )
+        };
+        for (index, dest) in [
+            json!(outside.path().join("escape")),
+            json!("../escape"),
+            json!(null),
+            json!("media/alternate"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let reply = call(index, json!({"id":"openverse:fixture","dest":dest}));
+            assert_eq!(reply["code"], "unavailable", "{reply}");
+            assert_eq!(reply["field"], "dest", "{reply}");
+            assert_eq!(reply["reason"], "session_field_unavailable", "{reply}");
+        }
+        assert_eq!(call(4, json!({"id":"openverse:fixture"}))["ok"], true);
+    }
+    rig.host.edits = false;
+    let reply = rig.call(
+        "read-only-pull",
+        "sample_pull",
+        json!({"id":"openverse:fixture"}),
+    );
+    assert_eq!(reply["code"], "unavailable", "{reply}");
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn session_workspace_outputs_refuse_symlinks_and_separation_defaults_inside() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let root = &rig.binding.workspace;
+    fs::write(root.join("input.wav"), b"fixture").unwrap();
+    std::os::unix::fs::symlink(outside.path().join("uncreated"), root.join("dangling")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.join("outside")).unwrap();
+    let scoped = |id, args: &Value, _: &str| {
+        assert_eq!(id, ToolId::SeparateStems);
+        assert_eq!(args["path"], json!(root.join("input.wav")));
+        assert_eq!(args["out_dir"], json!(root));
+        Ok(json!({"ok":true}).into())
+    };
+    let client = rig.client(&scoped, &|_| true, &|_| true);
+    let dispatch = |id, args| {
+        client.dispatch_scoped(
+            id,
+            &args,
+            &rig.binding,
+            "test",
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+    };
+    for path in ["dangling", "dangling/escaped.wav", "outside/escaped.wav"] {
+        assert!(matches!(
+            dispatch(ToolId::RenderRange, json!({"path":path})),
+            Err(DispatchFailure::Protocol(Error::Unavailable))
+        ));
+    }
+    for out_dir in ["dangling", "outside", "../outside"] {
+        assert!(matches!(
+            dispatch(
+                ToolId::SeparateStems,
+                json!({"path":"input.wav","out_dir":out_dir})
+            ),
+            Err(DispatchFailure::Protocol(Error::Unavailable))
+        ));
+    }
+    assert!(dispatch(ToolId::SeparateStems, json!({"path":"input.wav"})).is_ok());
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_replacement_workspace_does_not_inherit_the_session_attachment() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    let mut rig = Rig::new(&root, true, None);
+    let archive = dir.path().join("sessions");
+    fs::rename(root.join("sessions"), &archive).unwrap();
+    rig.host.store = Store::new(archive);
+    let client = rig.client(&|_, _, _| unreachable!(), &|_| true, &|_| true);
+    assert!(client.check_workspace(&rig.binding).is_ok());
+    let original = dir.path().join("original");
+    fs::rename(&root, &original).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::hard_link(
+        original.join(rig.binding.project.file_name().unwrap()),
+        &rig.binding.project,
+    )
+    .unwrap();
+    assert_eq!(rig.binding.clone().canonical().unwrap(), rig.binding);
+    assert!(matches!(
+        client.check_workspace(&rig.binding),
+        Err(Error::Binding)
+    ));
+    let status = rig.send(json!({"action":"discover"}));
+    assert_eq!(status["project_available"], false, "{status}");
+    let reply = rig.call(
+        "new-directory",
+        "sample_pull",
+        json!({"id":"openverse:fixture"}),
+    );
+    assert_eq!(reply["code"], "binding", "{reply}");
+    assert!(!root.join("media").exists());
 }
 
 #[test]
@@ -3751,6 +4217,7 @@ fn clip_project_imports_aligned_stems_and_enforces_policy_description_parity() {
         }),
         None,
         rig.state(),
+        false,
     )
     .unwrap();
     assert!(out_wav.is_file());

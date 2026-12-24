@@ -17,8 +17,8 @@ removal and back-off; `ocp sample` searches one market at a time.
 
 Each market's search runs through a local provider plugin: a separate program
 that the app starts for every request. Only debug builds load these plugins.
-In a release build every market reports `no local sample-search plugin is
-installed`. The signed plugin index does not list them.
+In a release build, programmable markets report that local sample-search
+plugins cannot load. The signed plugin index does not list them.
 
 To use them in a debug build, compile the adapter program:
 
@@ -26,9 +26,11 @@ To use them in a debug build, compile the adapter program:
 cargo build -p oc-sample --features local-provider-runner --bin oc-sample-provider
 ```
 
-Then add one JSON manifest per market to `~/.opencompose/sample-providers/`,
-named after the market id. `OPENCOMPOSE_SAMPLE_PLUGIN_DIR` points at another
-folder. For example, `wikimedia-commons.json`:
+Then add one JSON manifest per market to the selected profile's
+`sample-providers/` folder, named after the market id. The default profile
+folder is `~/.opencompose`. `OPENCOMPOSE_CONFIG_DIR` selects a private profile
+and `OPENCOMPOSE_SAMPLE_PLUGIN_DIR` overrides its provider folder. For
+example, `wikimedia-commons.json`:
 
 ```json
 {
@@ -404,13 +406,17 @@ Samples go into the project's media folder:
 
 - The file name is `<market>-<slug>-<id hash>.<ext>`: the same for one id,
   readable, and free of characters a project path cannot hold. The extension
-  follows the audio container the app detects in the file. If the name is
-  taken, the pull adds part of the file's checksum and a number instead of
-  replacing the existing file.
+  follows the audio container the app detects in the file. The pull uses a
+  versioned name when the existing file or sidecar cannot be reused.
 - The sidecar has the schema `opencompose.sample.v1`: the receipt, the licence
   and the credit line.
-- `index.json` has the schema `opencompose.samples.v1`, with one receipt per
-  id. Pulling the same id again replaces its receipt instead of adding a row.
+- `index.json` uses `opencompose.samples.v1` and holds the latest receipt for
+  each provider and id. The store refuses an index larger than 16 MiB and
+  preserves the existing files.
+- Save As preserves the portable receipt that matches a referenced file in
+  `media/samples` or an adopted clip in `media/local-samples`. It validates
+  the receipt against the audio before copying it. Restore a mismatched
+  market receipt and its audio before relocating the project.
 
 A pull runs in this order, and a refusal or failure leaves the folder as it
 was:
@@ -420,7 +426,11 @@ was:
 2. the download, at most 96 MiB;
 3. the declared size, then the declared SHA-256;
 4. the audio container check;
-5. the audio, the sidecar and the updated index are written to a private
+5. if the latest receipt for this provider and id, its portable sidecar,
+   and the existing audio agree with the current download and credit, the
+   pull returns the existing path with `reused: true`. This still requires
+   the current download, provider credentials and licence acceptance.
+6. otherwise the audio, sidecar and updated index are written to a private
    staging folder, then put in place. Replacing `index.json` is the last step;
    if a step fails, the files this pull placed are removed again.
 
@@ -554,12 +564,32 @@ form `local:<path>`, the name, kind, format and the path below the sound
 folder. A `local` field gives their `count`, whether more matched
 (`truncated`) and how many `folders` were searched, and `count` includes
 them. `kind` and the duration bounds apply to these files; `commercial_ok`,
-`channels` and `tags` do not, because a file of your own carries no licence
-or tags. A page reached with `cursor` or `offset` lists market results only.
+`channels` and `tags` do not. Local rows do not include market licences or
+tags. Check the source terms of any file you plan to reuse. A page reached
+with `cursor` or `offset` lists market results only.
+Use `providers: ["local"]` for local-only search. With that selector an empty
+query browses the configured sound folders. A search accepts up to 32 market
+selectors and queries each canonical market once.
+
+Use `providers: ["project"]` to reuse media already pulled into the saved
+project's `media/samples` folder. Search by name, provider or original id in
+`query`, or use an empty query to browse. Each result has a verified checksum
+and a relative `media_path` you can use directly. The read checks up to 1,024
+directory entries and returns at most eight matches with license and credit.
+Use `next_offset` for another page. `scan_truncated` indicates a directory
+beyond the scan bound. The portable companions still work when the original
+index or provider is unavailable.
 
 `sample_pull` takes `id`, an optional `provider` (taken from the id prefix when
-left out), an optional `dest` and `accept_licence`. It writes into
-`<project>/media/samples` by default and returns `path`, the portable
+left out) and `accept_licence`. The in-app agent can also specify `dest`.
+Terminal sessions reject `dest` and always use the project store.
+The default destination is `<project>/media/samples`. Save As checks the
+file name, size and checksum in the portable receipt before copying managed
+audio above the ordinary 64 MiB file limit. Verified store audio may be up
+to 96 MiB. The whole project collection is limited to 256 MiB. A sampler
+root can include the store index and receipts alongside audio.
+
+The tool returns `path`, the portable
 `media/samples/...` path, the licence, the credit line, the SHA-256, the
 `quality` and, for a preview, a warning. A Freesound pull uses the stored
 OAuth2 token when there is one and returns `quality: "original"`; without a

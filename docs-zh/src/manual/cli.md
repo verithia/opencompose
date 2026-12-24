@@ -89,9 +89,11 @@ ocp compile-project song.json > song2.ocp
 
 将 `.ocp` 工程离线渲染为 WAV、FLAC 或 MP3（相对媒体路径基于工程文件所在目录解析）；`render` 和 `bounce` 也支持二进制 OCPC 工程快照。
 
+使用 `--soundfont` 时请提供自己的音色库路径。示例使用 `soundfonts/bank.sf2`。
+
 ```sh
 ocp render examples/opensynth_showcase.ocp -o /tmp/showcase.wav --sample-rate 48000
-ocp render song.ocp -o /tmp/song.wav --soundfont soundfonts/MS_Basic.sf2
+ocp render song.ocp -o /tmp/song.wav --soundfont soundfonts/bank.sf2
 ocp render song.ocp -o /tmp/mix.wav --stems /tmp/stems
 ocp render song.ocp -o /tmp/song.wav --reruns 3 --require-identical
 ```
@@ -220,7 +222,7 @@ ocp midi import song.mid --out song.ocp --split-channels --keep-empty
 ocp midi export song.ocp --out song.mid --format 1 --ppq 480 --tracks 0-2 --json-report
 ocp midi2ocp song.mid -o song.ocp
 ocp batch-midi2ocp midi/ -o ocp_out/ --flatten
-ocp batch-data midi/ -o training_data/ --soundfont soundfonts/MS_Basic.sf2
+ocp batch-data midi/ -o training_data/ --soundfont soundfonts/bank.sf2
 ocp generate-midi -o data/midi_raw -c 100 --seed 42
 ```
 

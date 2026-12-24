@@ -334,10 +334,20 @@ pub enum FindingKind {
     },
     #[error("invalid automation mapping: {reason}")]
     InvalidMapping { reason: String },
-    #[error("invalid {domain:?} value on {subject:?}")]
+    #[error("{subject} expects {expected}")]
     InvalidValue {
         domain: ValueDomain,
         subject: ValueSubject,
+        expected: String,
+    },
+    #[error("OpenSynth {control} has no playback effect")]
+    UnsupportedSynthControl { control: String },
+    #[error(
+        "OpenSynth parameter '{parameter}' selects {waveform}, which needs source data for this oscillator"
+    )]
+    MissingSynthSource {
+        parameter: String,
+        waveform: &'static str,
     },
     #[error("effect '{effect}' parameter '{parameter}' expects {expected}")]
     InvalidEffectValue {
@@ -510,6 +520,16 @@ impl Finding {
                 Automation,
                 "Use the effect control's unit and inclusive range.",
             ),
+            UnsupportedSynthControl { .. } => (
+                "authored.synth_no_effect",
+                Performance,
+                "Choose a working OpenSynth control or option from the device catalog.",
+            ),
+            MissingSynthSource { .. } => (
+                "authored.synth_missing_source",
+                Performance,
+                "Load an OpenSynth patch with source data for this oscillator or choose a waveform that can sound on its own.",
+            ),
             InvalidValue { domain, .. } => ("authored.invalid_value", Automation, domain.hint()),
             DuplicateParameter { .. } => (
                 "authored.duplicate",
@@ -576,6 +596,8 @@ impl Finding {
                 | HoldSuperseded { .. }
                 | HostedReceiverChanged { .. }
                 | OutputFacts { .. }
+                | UnsupportedSynthControl { .. }
+                | MissingSynthSource { .. }
         ) {
             rule.severity = Severity::Warning;
         }

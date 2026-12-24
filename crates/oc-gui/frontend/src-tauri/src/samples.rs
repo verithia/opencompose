@@ -39,6 +39,7 @@ mod cursor;
 pub(crate) mod local;
 mod merge;
 pub(crate) mod preview_cache;
+pub(crate) mod project_history;
 
 use breaker::{Breakers, Observation, SkipReason};
 use cursor::{CursorError, SearchCursor};
@@ -56,6 +57,7 @@ const LOCAL_ID_PREFIX: &str = "local:";
 /// Most local files one agent search lists. The model reads the whole result,
 /// so a short list leaves room for the market rows.
 const AGENT_LOCAL_LIMIT: usize = 10;
+const MAX_MARKET_SELECTORS: usize = 32;
 const PROJECT_MEDIA_UNAVAILABLE: &str = "project_media_unavailable";
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -524,8 +526,8 @@ fn search_market(
 /// sound folders first, then one page across the markets the caller names, or
 /// every available market. Providers that cannot answer are reported in the
 /// result, never dropped; a refusal reads as its sentence.
-pub(crate) fn search_request(request: &SearchArgs) -> Result<Value, String> {
-    let markets = search_request_typed(request).map_err(|error| error.message().to_string())?;
+pub(crate) fn search_request(request: &SearchArgs) -> Result<Value, SampleError> {
+    let markets = search_request_typed(request)?;
     Ok(with_local(markets, request, &local::catalogue()))
 }
 
@@ -534,12 +536,17 @@ pub(crate) fn search_request(request: &SearchArgs) -> Result<Value, String> {
 /// markets alone. A local file has no licence to filter and no channel or tag
 /// metadata, so those filters do not apply to it.
 fn with_local(mut result: Value, request: &SearchArgs, catalogue: &local::Catalogue) -> Value {
-    if request.cursor.is_some() || request.offset > 0 {
+    if request
+        .cursor
+        .as_deref()
+        .is_some_and(|cursor| !cursor.trim().is_empty())
+        || request.offset > 0
+    {
         return result;
     }
     let Ok(query) = local::LocalQuery::from_args(&local::LocalSearchArgs {
         query: request.query.clone(),
-        browse: false,
+        browse: only_provider(request, LOCAL_PROVIDER),
         kind: request.kind.clone(),
         min_seconds: request.min_seconds,
         max_seconds: request.max_seconds,
@@ -651,6 +658,12 @@ fn search_with_request(
     runtime: &dyn ProviderRuntime,
     breakers: &Breakers,
 ) -> Result<Value, SampleError> {
+    if args.providers.len() + usize::from(args.provider.is_some()) > MAX_MARKET_SELECTORS {
+        return Err(SampleError::refused(
+            "too_many_providers",
+            format!("Name at most {MAX_MARKET_SELECTORS} sample markets per search."),
+        ));
+    }
     let kind = match args
         .kind
         .as_deref()
@@ -692,7 +705,11 @@ fn search_with_request(
         commercial_ok: args.commercial_ok,
     }
     .normalized();
-    let plan = plan_markets(args, cursor.as_ref(), base.offset, keys_view, runtime);
+    let plan = if only_provider(args, LOCAL_PROVIDER) {
+        Vec::new()
+    } else {
+        plan_markets(args, cursor.as_ref(), base.offset, keys_view, runtime)
+    };
     let mut providers: Vec<Value> = registry::availability_with(keys_view, runtime)
         .into_iter()
         .map(|row| serde_json::to_value(row).unwrap_or(Value::Null))
@@ -787,6 +804,20 @@ fn search_with_request(
     }))
 }
 
+fn only_provider(args: &SearchArgs, provider: &str) -> bool {
+    let mut providers = args
+        .providers
+        .iter()
+        .map(String::as_str)
+        .chain(args.provider.as_deref())
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    providers
+        .next()
+        .is_some_and(|id| id.eq_ignore_ascii_case(provider))
+        && providers.all(|id| id.eq_ignore_ascii_case(provider))
+}
+
 /// The markets a search asks. An explicit list keeps unknown ids so the result
 /// can report them; an empty list means every market that can answer now.
 fn requested_providers(
@@ -797,7 +828,11 @@ fn requested_providers(
     let mut ids: Vec<String> = Vec::new();
     let mut push = |id: &str| {
         let id = id.trim();
-        if id.is_empty() || ids.iter().any(|seen| seen.eq_ignore_ascii_case(id)) {
+        let id = registry::spec(id).map_or(id, |spec| spec.id);
+        if id.is_empty()
+            || id.eq_ignore_ascii_case(LOCAL_PROVIDER)
+            || ids.iter().any(|seen| seen.eq_ignore_ascii_case(id))
+        {
             return;
         }
         ids.push(id.to_string());
@@ -897,7 +932,15 @@ fn pull_with<F: SampleFetch>(
         .dest
         .as_deref()
         .is_none_or(|dest| dest.trim().is_empty());
-    let default_directory = std::cell::OnceCell::new();
+    let default_directory = if default_destination {
+        let captured = DefaultSampleDirectory::capture(&dir);
+        match captured {
+            Ok(captured) => Some(captured),
+            Err(error) => return Ok(error.to_json()),
+        }
+    } else {
+        None
+    };
     let fetch = fetch()?;
     let item = match provider.resolve(request.id.trim(), &fetch) {
         Ok(item) => item,
@@ -919,27 +962,10 @@ fn pull_with<F: SampleFetch>(
                     "The sample destination changed while the sample was being prepared.",
                 ));
             }
-            if !independent
-                && let Some(root) = check_root()?
-                && default_destination
-            {
-                let unavailable = || {
-                    SampleError::refused(
-                        PROJECT_MEDIA_UNAVAILABLE,
-                        "The project sample folder changed or is inaccessible.",
-                    )
-                };
-                if let Some(original) = default_directory.get() {
-                    if dir.parent().and_then(open_directory_handle).is_none()
-                        || !still_names_directory(&dir, original)
-                    {
-                        return Err(unavailable());
-                    }
-                } else {
-                    let directory = local::media_directory(root, Path::new(SAMPLES_SUBDIR))
-                        .map_err(|_| unavailable())?;
-                    let original = open_directory_handle(&directory).ok_or_else(unavailable)?;
-                    let _ = default_directory.set(original);
+            if !independent {
+                check_root()?;
+                if let Some(directory) = &default_directory {
+                    directory.prepare(&dir)?;
                 }
             }
             Ok(())
@@ -950,6 +976,74 @@ fn pull_with<F: SampleFetch>(
         Err(error) => return Err(error.message().to_string()),
     };
     Ok(pulled_json(&receipt, project_root, provider.as_ref()))
+}
+
+/// The default destination can be absent, but an existing directory must
+/// retain its identity from admission through publication.
+struct DefaultSampleDirectory {
+    media: std::cell::OnceCell<std::fs::File>,
+    samples: std::cell::OnceCell<std::fs::File>,
+}
+
+impl DefaultSampleDirectory {
+    fn unavailable() -> SampleError {
+        SampleError::refused(
+            PROJECT_MEDIA_UNAVAILABLE,
+            "The project sample folder changed or is inaccessible.",
+        )
+    }
+
+    fn observe(path: &Path) -> Result<Option<std::fs::File>, SampleError> {
+        match path.symlink_metadata() {
+            Ok(_) => open_directory_handle(path)
+                .map(Some)
+                .ok_or_else(Self::unavailable),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(Self::unavailable()),
+        }
+    }
+
+    fn capture(samples: &Path) -> Result<Self, SampleError> {
+        let media = samples.parent().ok_or_else(Self::unavailable)?;
+        let media = Self::observe(media)?;
+        let samples = if media.is_some() {
+            Self::observe(samples)?
+        } else {
+            None
+        };
+        Ok(Self {
+            media: media.map_or_else(Default::default, std::cell::OnceCell::from),
+            samples: samples.map_or_else(Default::default, std::cell::OnceCell::from),
+        })
+    }
+
+    fn verify(path: &Path, original: Option<&std::fs::File>) -> Result<(), SampleError> {
+        let matches = match original {
+            Some(original) => still_names_directory(path, original),
+            None => Self::observe(path)?.is_none(),
+        };
+        matches.then_some(()).ok_or_else(Self::unavailable)
+    }
+
+    fn check(&self, samples: &Path) -> Result<(), SampleError> {
+        let media = samples.parent().ok_or_else(Self::unavailable)?;
+        Self::verify(media, self.media.get())?;
+        Self::verify(samples, self.samples.get())
+    }
+
+    fn prepare(&self, samples: &Path) -> Result<(), SampleError> {
+        self.check(samples)?;
+        let media = samples.parent().ok_or_else(Self::unavailable)?;
+        for (path, slot) in [(media, &self.media), (samples, &self.samples)] {
+            if slot.get().is_none() {
+                std::fs::create_dir(path).map_err(|_| Self::unavailable())?;
+                slot.set(open_directory_handle(path).ok_or_else(Self::unavailable)?)
+                    .map_err(|_| Self::unavailable())?;
+            }
+            Self::verify(path, slot.get())?;
+        }
+        Ok(())
+    }
 }
 
 fn is_independent_destination(destination: Option<&str>, project_path: Option<&Path>) -> bool {
@@ -1194,6 +1288,8 @@ fn pulled_json(
         "media_path": media_path,
         "bytes": receipt.bytes,
         "sha256": receipt.sha256,
+        "reused": receipt.reused,
+        "licence_accepted": receipt.licence_accepted,
         "license": receipt.license,
         "attribution": receipt.attribution,
         "source_url": receipt.source_url,
@@ -1673,6 +1769,70 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_default_provider_pull_pins_existing_media_directories_before_download() {
+        for (existing, replaced) in [
+            (false, None),
+            (true, None),
+            (true, Some("media")),
+            (true, Some(SAMPLES_SUBDIR)),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let source = temp.path().join("fixture.wav");
+            local_wav(&source);
+            let root = temp.path().join("project");
+            std::fs::create_dir(&root).unwrap();
+            if existing {
+                std::fs::create_dir_all(root.join(SAMPLES_SUBDIR)).unwrap();
+            }
+            let state = AppState::new();
+            {
+                let mut inner = state.lock_inner();
+                let path = root.join("song.ocp");
+                inner.project_origin =
+                    Some(crate::project_ownership::ProjectOrigin::capture(&path));
+                inner.file_path = Some(path);
+            }
+            let request = crate::agent_tools::sample::SamplePullArgs {
+                id: "openverse:abc".into(),
+                provider: None,
+                dest: None,
+                accept_licence: true,
+            };
+            let reply = pull_with(
+                &state,
+                &request,
+                &no_keys(),
+                &oc_sample::runtime::FixtureBuiltinRuntime,
+                || {
+                    Ok(PullFetch {
+                        audio: std::fs::read(&source).unwrap(),
+                        during_download: || {
+                            if let Some(replaced) = replaced {
+                                std::fs::rename(root.join(replaced), temp.path().join("original"))
+                                    .unwrap();
+                                std::fs::create_dir_all(root.join(SAMPLES_SUBDIR)).unwrap();
+                            }
+                        },
+                    })
+                },
+            )
+            .unwrap();
+            let samples = root.join(SAMPLES_SUBDIR);
+            if replaced.is_some() {
+                assert_eq!(reply["code"], PROJECT_MEDIA_UNAVAILABLE, "{reply}");
+                assert_eq!(std::fs::read_dir(samples).unwrap().count(), 0);
+            } else {
+                assert_eq!(reply["status"], "ok", "{reply}");
+                let sample = Path::new(reply["path"].as_str().unwrap());
+                assert!(sample.starts_with(samples.canonicalize().unwrap()));
+                assert!(sample.is_file());
+                assert!(samples.join("index.json").is_file());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_provider_pull_refuses_an_alias_that_moves_across_the_project_boundary() {
         for initially_inside in [false, true] {
             let temp = tempfile::tempdir().unwrap();
@@ -1796,6 +1956,7 @@ mod tests {
                 sha256: "00".into(),
                 fetched_at: 1_700_000_000,
                 licence_accepted: true,
+                reused: false,
             },
             Some(project.path()),
             market_provider.as_ref(),
@@ -1906,6 +2067,49 @@ mod tests {
         // A website-only market is still reported.
         let splice = providers.iter().find(|row| row["id"] == "splice").unwrap();
         assert_eq!(splice["available"], false);
+    }
+
+    #[test]
+    fn local_only_search_never_queries_an_available_market() {
+        let fetch = fixture(vec![]);
+        let args = json!({"query": "", "providers": ["local"]});
+        let value = fixture_search_with(&args, &no_keys(), &fetch).unwrap();
+        assert_eq!(value["pages"], json!([]));
+        assert!(value["cursor"].is_null());
+        assert!(fetch.urls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn provider_aliases_share_one_market_page() {
+        let fetch = fixture(vec![("commons.wikimedia.org", COMMONS)]);
+        let args = json!({
+            "query": "snare",
+            "providers": ["commons", "Wikimedia Commons", "wikimedia-commons"],
+            "provider": "wikimedia",
+        });
+        let value = fixture_search_with(&args, &no_keys(), &fetch).unwrap();
+        let pages = value["pages"].as_array().unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0]["provider"], "wikimedia-commons");
+    }
+
+    #[test]
+    fn an_oversized_market_selection_is_refused_before_fanout() {
+        let request = SearchArgs {
+            query: "snare".into(),
+            providers: (0..=MAX_MARKET_SELECTORS).map(|n| n.to_string()).collect(),
+            ..SearchArgs::decode(&json!({"query":"snare"})).unwrap()
+        };
+        let fetch = fixture(vec![]);
+        let error = search_with_request(
+            &request,
+            &no_keys(),
+            &fetch,
+            &oc_sample::runtime::FixtureBuiltinRuntime,
+            &Breakers::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), Some("too_many_providers"));
     }
 
     #[test]

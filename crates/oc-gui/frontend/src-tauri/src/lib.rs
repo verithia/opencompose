@@ -19,6 +19,7 @@ mod device_catalog;
 mod device_presets;
 mod diagnostics;
 mod directory_reader;
+mod open_synth_factory;
 pub use diagnostics::profile_log_dir;
 mod edit_history;
 mod editor_helper;

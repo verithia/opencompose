@@ -12,7 +12,7 @@ line and a search from the panel use the same vocabulary.
 | `provider` | The `SampleProvider` and `SampleFetch` traits, `FetchError`, query encoding, bounded JSON fetching. |
 | `http` | The one network client: `reqwest` with the chosen proxy (system, manual or none), the 15-second search and 180-second download deadlines, status-to-kind mapping, `Retry-After` parsing and credential redaction in messages. |
 | `license` | The licence rule: which licences need a notice, which allow commercial use, and the credit line. |
-| `store` | Download, verification, file naming, the sidecar and the receipt index. |
+| `store` | Download, verification, file naming, portable sidecars, the receipt index and bounded history reads. |
 | `registry` | One `ProviderSpec` per market, availability with the reason a market cannot answer, and the default search set. |
 | `providers` | The spec of each market, including the page-only ones and their reasons. |
 | `runtime`, `local_plugin` | Opening a market through a local provider process, and that process's wire protocol. |
@@ -52,8 +52,9 @@ crate, so the CLI and the GUI can both link it without pulling in the engine.
   reaches the network.
 - A refusal is data: `SampleError::to_json` is what the agent tools return.
   A failure's kind travels as a tag, so no caller reads it out of `message`.
-- A pull writes the audio, the sidecar and the receipt together, or none of
-  them. It never leaves an uncredited file in a project.
+- Every pull validates a current download. It reuses an existing path when
+  the latest receipt, the portable sidecar and the audio bytes agree. A new
+  version publishes the audio, sidecar and receipt together.
 
 ## Provider runtime
 

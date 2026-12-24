@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Render every OpenSynth factory preset and check the bank's measurements.
 
-The preset table lives in the GUI frontend, so this script reads it from
-`crates/oc-gui/frontend/src/data/factoryPresets.ts`, writes one throwaway
+This script reads the shared factory bank from
+`crates/oc-gui/frontend/src/data/openSynthFactory.json`, writes one throwaway
 project per preset, renders it through `ocp render`, and measures the result:
 
     peak dBFS, RMS dBFS, crest dB, DC offset, spectral centroid, NaN / clip.
@@ -32,7 +32,7 @@ import numpy as np
 
 REPO = Path(__file__).resolve().parent.parent
 PROJECT_VERSION = json.loads((REPO / "crates/oc-gui/frontend/package.json").read_text())["version"]
-PRESETS_TS = REPO / "crates/oc-gui/frontend/src/data/factoryPresets.ts"
+FACTORY_BANK = REPO / "crates/oc-gui/frontend/src/data/openSynthFactory.json"
 
 CATEGORIES = ("bass", "lead", "pad", "pluck", "keys", "brass", "fx")
 
@@ -103,28 +103,20 @@ class Measurement:
 
 
 def parse_presets(path: Path) -> list[Preset]:
-    """Read the TS literal: name/category/description plus `["key", "value"]` rows."""
-    source = path.read_text(encoding="utf-8")
-    start = source.index("export const EXTRA_PRESETS")
-    body = source[start:]
-    presets: list[Preset] = []
-    for block in re.split(r"\n  \{\n", body)[1:]:
-        name = re.search(r'\bname: "([^"]+)"', block)
-        category = re.search(r'\bcategory: "([^"]+)"', block)
-        description = re.search(r'\bdescription: "([^"]+)"', block)
-        if not (name and category and description):
-            continue
-        params: list[tuple[str, str | None]] = []
-        for match in re.finditer(r'\["([^"]+)",\s*(?:"([^"]*)"|null)\]', block):
-            params.append((match.group(1), match.group(2)))
-        presets.append(
-            Preset(name=name.group(1), category=category.group(1), description=description.group(1), params=params)
+    """Read the categorized factory patch overrides."""
+    bank = json.loads(path.read_text(encoding="utf-8"))
+    if bank["version"] != 1:
+        raise SystemExit(f"{path}: unsupported factory preset version")
+    return [
+        Preset(
+            name=patch["name"],
+            category=patch["category"],
+            description=patch["description"],
+            params=[tuple(pair) for pair in patch["params"]],
         )
-    # A block that loses its `name:` line would otherwise vanish silently.
-    declared = len(re.findall(r'^    name: "', body, flags=re.MULTILINE))
-    if declared != len(presets):
-        raise SystemExit(f"{path}: parsed {len(presets)} of {declared} presets")
-    return presets
+        for patch in bank["patches"]
+        if "category" in patch
+    ]
 
 
 def note_name(midi: int) -> str:
@@ -297,7 +289,7 @@ def markdown(rows: list[Measurement]) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ocp", default=str(REPO / "target/debug/ocp"), help="ocp binary to render with")
-    parser.add_argument("--presets", default=str(PRESETS_TS), help="factoryPresets.ts")
+    parser.add_argument("--presets", default=str(FACTORY_BANK), help="openSynthFactory.json")
     parser.add_argument("--json", help="write the measurement table here")
     parser.add_argument("--markdown", action="store_true", help="print the table as markdown")
     parser.add_argument("--only", action="append", default=[], help="restrict to these presets")

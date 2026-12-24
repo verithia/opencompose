@@ -5,10 +5,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::move_into_place;
+use crate::project_ownership::{open_directory_handle, still_names_directory};
 use crate::render_grid::sidecar_path;
 
 pub(super) struct RangeFiles {
     directory: tempfile::TempDir,
+    parent: PathBuf,
+    canonical_parent: PathBuf,
+    parent_handle: fs::File,
+    directory_handle: fs::File,
     files: Vec<Output>,
 }
 
@@ -20,19 +25,50 @@ struct Output {
 }
 
 impl RangeFiles {
-    pub(super) fn new(output: &Path) -> Result<Self, String> {
+    pub(super) fn new(output: &Path, require_canonical_parent: bool) -> Result<Self, String> {
         let parent = output
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
+        let canonical_parent = parent
+            .canonicalize()
+            .map_err(|error| format!("cannot verify the range output directory: {error}"))?;
+        // A session already resolved the output against its workspace. A
+        // newly redirected parent cannot inherit that admission.
+        if require_canonical_parent && canonical_parent != parent {
+            return Err("the range output directory changed before staging".into());
+        }
+        let parent_handle = open_directory_handle(&canonical_parent)
+            .ok_or("cannot verify the range output directory")?;
         let directory = tempfile::Builder::new()
             .prefix(".oc-range-")
-            .tempdir_in(parent)
+            .tempdir_in(&canonical_parent)
             .map_err(|error| format!("cannot stage '{}': {error}", output.display()))?;
-        Ok(Self {
+        let Some(directory_handle) = open_directory_handle(directory.path()) else {
+            let _ = directory.keep();
+            return Err("cannot verify the staged range directory".into());
+        };
+        let files = Self {
             directory,
+            parent: parent.to_owned(),
+            canonical_parent,
+            parent_handle,
+            directory_handle,
             files: Vec::new(),
-        })
+        };
+        files.check()?;
+        Ok(files)
+    }
+
+    pub(super) fn check(&self) -> Result<(), String> {
+        if self.parent.canonicalize().ok().as_ref() == Some(&self.canonical_parent)
+            && still_names_directory(&self.canonical_parent, &self.parent_handle)
+            && still_names_directory(self.directory.path(), &self.directory_handle)
+        {
+            Ok(())
+        } else {
+            Err("the range output directory changed during rendering".into())
+        }
     }
 
     pub(super) fn stage(&mut self, target: &Path) -> PathBuf {
@@ -52,6 +88,7 @@ impl RangeFiles {
     /// Only file metadata and renames run under the document lock. Install the
     /// master last so a failed stem cannot replace an existing mix.
     pub(super) fn publish(&mut self) -> Result<(), String> {
+        self.check()?;
         for (index, file) in self.files.iter_mut().enumerate().rev() {
             if let Err(error) = file.install(index) {
                 return Err(self.rollback(error));
@@ -84,6 +121,16 @@ impl RangeFiles {
             }
         }
         error
+    }
+}
+
+impl Drop for RangeFiles {
+    fn drop(&mut self) {
+        if !still_names_directory(&self.canonical_parent, &self.parent_handle)
+            || !still_names_directory(self.directory.path(), &self.directory_handle)
+        {
+            self.directory.disable_cleanup(true);
+        }
     }
 }
 
@@ -128,7 +175,7 @@ mod tests {
         fs::write(&mix, b"original mix").unwrap();
         fs::write(&stem, b"original stem").unwrap();
         fs::write(sidecar_path(&stem), b"original grid").unwrap();
-        let mut files = RangeFiles::new(&mix).unwrap();
+        let mut files = RangeFiles::new(&mix, false).unwrap();
         // Lose the staged master after encoding, forcing the last rename to fail.
         let staged = files.stage(&mix);
         fs::write(&staged, b"new mix").unwrap();
@@ -146,6 +193,51 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 
+    #[test]
+    fn range_publication_preserves_a_replacement_output_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("output");
+        fs::create_dir(&output).unwrap();
+        let mix = output.join("mix.wav");
+        let mut files = RangeFiles::new(&mix, false).unwrap();
+        fs::write(files.stage(&mix), b"first render").unwrap();
+        let staged_name = files.directory.path().file_name().unwrap().to_owned();
+
+        let original = dir.path().join("original");
+        fs::rename(&output, &original).unwrap();
+        fs::create_dir(&output).unwrap();
+        fs::create_dir(output.join(&staged_name)).unwrap();
+        fs::write(output.join(&staged_name).join("unrelated"), b"keep").unwrap();
+        fs::write(&mix, b"second render").unwrap();
+
+        assert!(files.publish().is_err());
+        drop(files);
+        assert_eq!(fs::read(&mix).unwrap(), b"second render");
+        assert_eq!(
+            fs::read(output.join(staged_name).join("unrelated")).unwrap(),
+            b"keep"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_refuses_an_output_directory_redirected_before_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let selected = root.join("output");
+        let redirected = root.join("redirected");
+        fs::create_dir(&redirected).unwrap();
+        std::os::unix::fs::symlink(&redirected, &selected).unwrap();
+        let target = selected.join("mix.wav");
+        assert!(RangeFiles::new(&target, true).is_err());
+        assert_eq!(fs::read_dir(&redirected).unwrap().count(), 0);
+
+        let mut desktop = RangeFiles::new(&target, false).unwrap();
+        fs::write(desktop.stage(&target), b"desktop").unwrap();
+        desktop.publish().unwrap();
+        assert_eq!(fs::read(redirected.join("mix.wav")).unwrap(), b"desktop");
+    }
+
     #[cfg(unix)]
     #[test]
     fn range_publication_refuses_a_symlink_without_following_it() {
@@ -154,7 +246,7 @@ mod tests {
         let mix = dir.path().join("mix.wav");
         fs::write(&unrelated, b"keep").unwrap();
         std::os::unix::fs::symlink(&unrelated, &mix).unwrap();
-        let mut files = RangeFiles::new(&mix).unwrap();
+        let mut files = RangeFiles::new(&mix, false).unwrap();
         fs::write(files.stage(&mix), b"new mix").unwrap();
         assert!(files.publish().is_err());
         drop(files);

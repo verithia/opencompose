@@ -7,13 +7,14 @@
 //!
 //! # Supported SFZ subset
 //!
-//! Headers: `<group>` (inherited defaults) and `<region>`.
+//! Headers: `<control>`, `<global>`, `<group>` (inherited defaults) and `<region>`.
 //!
 //! Opcodes:
 //! - `sample`, `lokey`, `hikey`, `key`, `lovel`, `hivel`
 //! - `pitch_keycenter`, `tune`, `volume`, `pan`, `amp_veltrack`
-//! - `loop_start`, `loop_end`, `loop_mode`, `end`
-//! - `seq_position`, `group`, `off_by`
+//! - `loop_start`, `loop_end`, `loop_mode`, `offset`, `end`
+//! - `seq_position`, `seq_length`, `group`, `off_by`
+//! - `default_path` in `<control>`
 //! - `ampeg_attack`, `ampeg_decay`, `ampeg_sustain`, `ampeg_release`, `ampeg_release_shape`
 //!
 //! Unsupported opcodes and headers are collected in
@@ -24,7 +25,7 @@
 //!
 //! The sampler does not implement filters, `pitch_keytrack`, round-robin banks
 //! beyond a single global sequence, keyswitches, release samples, SFZ
-//! `effect`/`master`/`global` sections, or embedded audio. Imported
+//! `effect`/`master` sections, or embedded audio. Imported
 //! granular/spectral oscillators are intentionally not mapped.
 
 use oc_dsl::ast::ParamValue;

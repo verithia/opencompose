@@ -272,10 +272,15 @@ fn pull(
         .pull(&item, &fetch, accept_licence)
         .map_err(|error| anyhow::anyhow!("{}", error.message()))?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&receipt)?);
+        let mut result = serde_json::to_value(&receipt)?;
+        result["reused"] = serde_json::json!(receipt.reused);
+        println!("{}", serde_json::to_string_pretty(&result)?);
         return Ok(());
     }
     println!("{}", receipt.path);
+    if receipt.reused {
+        println!("  reused the existing verified sample");
+    }
     println!(
         "  {} · {} · {} bytes · {}",
         receipt.kind,

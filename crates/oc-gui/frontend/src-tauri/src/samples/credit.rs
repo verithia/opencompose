@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::project_ownership::FileFingerprint;
 
 const MAX_BYTES: usize = 64 * 1024;
+const COMPANION_SUFFIX: &str = ".credits.json";
 
 #[derive(Serialize, Deserialize)]
 enum Schema {
@@ -38,8 +39,15 @@ impl Credit {
 
 pub(crate) fn companion_path(audio: &Path) -> std::path::PathBuf {
     let mut companion = audio.as_os_str().to_owned();
-    companion.push(".credits.json");
+    companion.push(COMPANION_SUFFIX);
     companion.into()
+}
+
+pub(crate) fn is_companion_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(COMPANION_SUFFIX))
+        .is_some_and(|audio| oc_sample::store::is_sample_audio_path(Path::new(audio)))
 }
 
 pub(crate) fn encode(receipt: &SampleReceipt) -> Result<Vec<u8>, String> {
@@ -73,18 +81,52 @@ fn parse(bytes: &[u8]) -> Option<Credit> {
     serde_json::from_slice(bytes).ok()
 }
 
+pub(crate) fn verify_market_credit(
+    bytes: &[u8],
+    audio_path: &Path,
+    audio: &[u8],
+) -> Result<(), String> {
+    oc_sample::store::sidecar_matches_audio(bytes, audio_path, audio)
+        .then_some(())
+        .ok_or_else(|| "The market sample receipt does not match its audio. Restore the matching media and credit before relocating the project.".into())
+}
+
 /// Keep the exact bytes that qualify against the audio in the collection.
-pub(crate) fn read_for_audio(path: &Path, audio: &[u8]) -> Result<Option<Vec<u8>>, String> {
-    use oc_audio::bounded_file::{FileAccess, ReadError};
-    let file = match BoundedRegularFile::try_open_no_follow(path, MAX_BYTES) {
-        Ok(file) => file,
-        Err(ReadError::Io(FileAccess::Missing, _)) => return Ok(None),
-        Err(_) => return Err("Cannot open the sample credit within its size limit.".into()),
+pub(crate) fn read_for_audio(
+    path: &Path,
+    audio_path: &Path,
+    audio: &[u8],
+    pulled: bool,
+) -> Result<Option<Vec<u8>>, String> {
+    let Some(bytes) = read_credit(path, pulled)? else {
+        return Ok(None);
     };
-    let bytes = file.read().map_err(|_| "Cannot read the sample credit.")?;
+    if pulled {
+        verify_market_credit(&bytes, audio_path, audio)?;
+        return Ok(Some(bytes));
+    }
     let Some(credit) = parse(&bytes) else {
         return Ok(None);
     };
     let audio = FileFingerprint::of_bytes(None, audio);
     Ok(credit.matches(&audio).then_some(bytes))
+}
+
+pub(crate) fn read_credit(path: &Path, pulled: bool) -> Result<Option<Vec<u8>>, String> {
+    use oc_audio::bounded_file::{FileAccess, ReadError};
+    let file = match BoundedRegularFile::try_open_no_follow(
+        path,
+        if pulled {
+            oc_sample::store::MAX_SIDECAR_BYTES
+        } else {
+            MAX_BYTES
+        },
+    ) {
+        Ok(file) => file,
+        Err(ReadError::Io(FileAccess::Missing, _)) => return Ok(None),
+        Err(_) => return Err("Cannot open the sample credit within its size limit.".into()),
+    };
+    file.read()
+        .map(Some)
+        .map_err(|_| "Cannot read the sample credit.".into())
 }

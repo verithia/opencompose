@@ -2,12 +2,40 @@
 //! The physical value contract is independent of playback and DSP mapping.
 use super::*;
 use crate::controller::BendInterval;
-use oc_device_schema::synth::{self, SynthNumericDomain, SynthUnit, SynthValueKind};
+use oc_device_schema::synth::{self, SupportStatus, SynthNumericDomain, SynthUnit, SynthValueKind};
+
+pub(super) enum Advisory {
+    NoOp(Option<&'static str>),
+    MissingSource(&'static str),
+}
 
 impl PresetSource {
     pub(super) fn is_open_synth(&self) -> bool {
         matches!(self, Self::Device { kind: DeviceKind::Builtin, plugin, .. }
             if plugin.as_deref().is_none_or(|id| id == synth::SYNTH_PLUGIN_ID))
+    }
+}
+
+impl PresetDefinition {
+    /// Static validation can verify that the preset declares a source patch.
+    /// Loading the patch establishes whether its oscillator contains valid media.
+    pub(super) fn declares_synth_patch(&self) -> bool {
+        self.state
+            .as_deref()
+            .is_some_and(|path| !path.trim().is_empty())
+            || self
+                .create_from
+                .as_ref()
+                .is_some_and(|origin| match origin {
+                    CreateFrom::Native(name) | CreateFrom::File(name) => !name.trim().is_empty(),
+                })
+            || self.params.iter().any(|(key, value)| {
+                matches!(value, Value::Text(path) if !path.trim().is_empty())
+                    && matches!(
+                        key.canonical_text().as_str(),
+                        "open_synth_state_file" | "serum_file"
+                    )
+            })
     }
 }
 
@@ -43,22 +71,73 @@ pub(super) struct SynthControl {
     pub domain: SynthNumericDomain,
     unit: SynthUnit,
     kind: SynthValueKind,
+    status: SupportStatus,
+    options: &'static [synth::SynthEnumOption],
 }
 
 impl SynthControl {
     pub fn new(name: &str) -> Option<Self> {
-        let (unit, kind, min, max, default) = synth::find_param(name)
-            .map(|param| (param.unit, param.kind, param.min, param.max, param.default))
+        let (unit, kind, min, max, default, status, enum_id) = synth::find_param(name)
+            .map(|p| (p.unit, p.kind, p.min, p.max, p.default, p.status, p.enum_id))
             .or_else(|| {
                 synth::find_family_field(name)
-                    .map(|(_, field)| (field.unit, field.kind, field.min, field.max, field.default))
+                    .map(|(_, f)| (f.unit, f.kind, f.min, f.max, f.default, f.status, f.enum_id))
             })?;
         let domain = match synth::numeric_domain(name) {
             Some(domain) => domain,
             None if kind == SynthValueKind::Array => SynthNumericDomain { min, max, default },
             None => return None,
         };
-        Some(Self { domain, unit, kind })
+        Some(Self {
+            domain,
+            unit,
+            kind,
+            status,
+            options: enum_id
+                .and_then(synth::find_enum)
+                .map_or(&[], |enumeration| enumeration.options),
+        })
+    }
+
+    pub(super) fn requires_patch_for_some_options(&self) -> bool {
+        self.options.iter().any(|option| option.requires_source)
+    }
+
+    pub(super) fn advisory(&self, value: &Value, declares_patch: bool) -> Option<Advisory> {
+        if matches!(self.status, SupportStatus::NoOp | SupportStatus::Unmapped) {
+            return Some(Advisory::NoOp(None));
+        }
+        if self.options.is_empty() {
+            return None;
+        }
+        let id = self.native(value).or_else(|| match value {
+            Value::Text(text) | Value::Symbol(text) => text.parse::<f64>().ok(),
+            _ => None,
+        })?;
+        // The synth rounds discrete values before looking up their mode.
+        let option = self
+            .options
+            .iter()
+            .find(|option| option.id as f64 == id.round())?;
+        if matches!(option.status, SupportStatus::NoOp | SupportStatus::Unmapped) {
+            return Some(Advisory::NoOp(Some(option.label)));
+        }
+        (option.requires_source && !declares_patch).then_some(Advisory::MissingSource(option.label))
+    }
+
+    pub fn expectation(&self) -> String {
+        let SynthNumericDomain { min, max, .. } = self.domain;
+        let suffix = self.unit.definition().write_suffix;
+        let range = if suffix.is_empty() {
+            format!("a bare number from {min} to {max}")
+        } else {
+            format!("a value from {min}{suffix} to {max}{suffix}")
+        };
+        if self.kind == SynthValueKind::Array {
+            format!("a list of 1 to 256 numbers, each from {min} to {max}")
+        } else {
+            format!("{range}, or a percentage from 0% to 100%")
+        }
     }
 
     pub fn discrete(&self) -> bool {

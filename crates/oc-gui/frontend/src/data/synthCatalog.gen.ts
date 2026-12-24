@@ -68,6 +68,7 @@ export interface SynthEnumOption {
   label: string;
   status: SupportStatus;
   note?: string;
+  requiresSource?: boolean;
 }
 
 export interface SynthEnum {
@@ -135,7 +136,7 @@ export interface SynthCatalog {
 }
 
 export const SYNTH_CATALOG: SynthCatalog = {
-  "version": 4,
+  "version": 5,
   "units": [
     {
       "id": "none",
@@ -881,6 +882,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "kind": "continuous",
       "control": "slider",
       "status": "working",
+      "note": "Authored patch gain is linear. Automatic loudness trim can offset gain changes. Use track volume for a mix-level change or pin output.loudness_trim_db to a bare number in dB.",
       "aliases": [
         "gain"
       ]
@@ -4041,13 +4043,15 @@ export const SYNTH_CATALOG: SynthCatalog = {
         "id": 5,
         "label": "Granular",
         "status": "partial",
-        "note": "Needs a granular source patch; a bare waveform id plays nothing useful."
+        "note": "Needs a granular source patch; a bare waveform id plays nothing useful.",
+        "requiresSource": true
       },
       {
         "id": 6,
         "label": "Spectral",
         "status": "partial",
-        "note": "Needs a spectral source patch; a bare waveform id plays nothing useful."
+        "note": "Needs a spectral source patch; a bare waveform id plays nothing useful.",
+        "requiresSource": true
       }
     ]
   },

@@ -459,8 +459,26 @@ pub(crate) fn resolve_preset_params(
         .collect())
 }
 
-/// The agent listing: the merged bank, optionally narrowed to one device. Every
-/// row keeps its `source`, `shadows` and `deletable` flags.
+/// Route preset discovery to the instrument or mixer bank.
+pub(crate) fn list_request(
+    request: &crate::agent_tools::device::DevicePresetsListArgs,
+    library: &oc_engine::preset::PresetLibrary,
+) -> Result<Value, String> {
+    if request.device.as_deref() == Some(oc_device_schema::synth::SYNTH_PLUGIN_ID) {
+        return crate::open_synth_factory::list(request, library);
+    }
+    if request.id.is_some()
+        || request.query.is_some()
+        || request.source.is_some()
+        || request.offset.is_some()
+        || request.limit.is_some()
+    {
+        return Err("Preset ids, search and paging require device builtin.open_synth.".into());
+    }
+    list_value(&user_path(), request.device.as_deref())
+}
+
+/// Mixer preset listing with factory/user merge metadata.
 pub(crate) fn list_value(path: &Path, device: Option<&str>) -> Result<Value, String> {
     let listing = list(path)?;
     let wanted = match device {

@@ -827,7 +827,15 @@ fn main() {
             .nth(1)
             .is_some_and(|arg| arg == "session")
         {
-            println!("{}", serde_json::json!({"ok":false,"code":"configuration"}));
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": false,
+                    "code": "configuration",
+                    "reason": error.reason(),
+                    "message": error.to_string(),
+                })
+            );
         } else {
             eprintln!("Configuration profile: {error}");
         }
