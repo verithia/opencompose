@@ -7318,7 +7318,9 @@ fn mpe_master_bend_composes_with_member_bends_and_zone_changes() {
         }),
         0
     );
-    for (channel, note, semitones) in [(1, 60, 13.0), (2, 64, -23.0), (11, 67, 5.0), (8, 69, 1.0)] {
+    // Channel 8 uses the patch range without either zone's master bend.
+    for (channel, note, semitones) in [(1, 60, 13.0), (2, 64, -23.0), (11, 67, 5.0), (8, 69, 24.0)]
+    {
         expect(&synth, channel, note, semitones);
     }
     config.bend_range = Some(24.0);
@@ -7327,7 +7329,7 @@ fn mpe_master_bend_composes_with_member_bends_and_zone_changes() {
     expect(&synth, 1, 60, 7.0);
     expect(&synth, 2, 64, -11.0);
     expect(&synth, 11, 67, 2.0);
-    expect(&synth, 8, 69, 1.0);
+    expect(&synth, 8, 69, 12.0);
     synth.note_off(1, 60);
     bend(&mut synth, 0, -4096);
     synth.next_stereo(48_000);
@@ -7338,6 +7340,7 @@ fn mpe_master_bend_composes_with_member_bends_and_zone_changes() {
     expect(&synth, 1, 60, 0.0);
     expect(&synth, 2, 64, 0.0);
     expect(&synth, 11, 67, 2.0);
+    expect(&synth, 8, 69, 12.0);
 }
 
 fn mpe_cc(synth: &mut OpenSynth, channel: u8, controller: u8, value: u8) {

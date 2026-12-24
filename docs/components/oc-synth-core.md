@@ -64,9 +64,9 @@ Changing either filter model clears that filter's topology state and uses its
 new coefficients on the next frame. Continuous cutoff and resonance
 modulation refreshes both filters every 32 frames.
 
-MPE member pitch combines the configured member bend with the zone master's
-two-semitone bend. Both bends track during release. Channels outside the zones
-use the standard two-semitone range.
+Every note channel uses the patch's [bend range](../mpe.md) when decoding
+pitch events. Only MPE members add the zone master's two-semitone bend.
+Both bends track during release.
 
 ## Idle modulation
 

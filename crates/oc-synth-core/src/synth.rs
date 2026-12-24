@@ -4311,7 +4311,7 @@ pub struct OpenSynth {
     last_event_token: Option<u64>,
     age: u64,
     pitch_bend: [f64; 16],
-    /// Member bend sensitivity in semitones.
+    /// Receiver sensitivity used by the interpreter for every note channel.
     mpe_bend_range: f64,
     /// Zone master for each physical member channel.
     mpe_master: [Option<u8>; 16],
@@ -6932,13 +6932,10 @@ impl OpenSynth {
                 voice.env3_level,
                 voice.env4_level,
             ];
-            let bend = match self.mpe_master[usize::from(voice.channel.min(15))] {
-                Some(master) => {
-                    voice.pitch_bend * self.mpe_bend_range
-                        + self.pitch_bend[usize::from(master)] * DEFAULT_BEND_RANGE_SEMITONES
-                }
-                None => voice.pitch_bend * DEFAULT_BEND_RANGE_SEMITONES,
-            };
+            let mut bend = voice.pitch_bend * self.mpe_bend_range;
+            if let Some(master) = self.mpe_master[usize::from(voice.channel.min(15))] {
+                bend += self.pitch_bend[usize::from(master)] * DEFAULT_BEND_RANGE_SEMITONES;
+            }
             let expressive_pressure = voice.note_expression.pressure.max(voice.channel_pressure);
             let mut cutoff_octaves = self.patch.filter_envelope_amount * voice.filter_level
                 + (voice.note_expression.brightness.unwrap_or(0.5) - 0.5) * 4.0

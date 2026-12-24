@@ -81,6 +81,12 @@ once per sample. The effective range is:
 - otherwise 2 semitones, which is exactly the legacy
   `value / 8192 * 2` law.
 
+The interpreter and the instrument use the same range on every note channel,
+including a channel outside an MPE zone and a preset with no zones. A member
+also adds the bend of its zone master, which has a separate two-semitone
+range. The two zones remain independent during note release and controller
+reset.
+
 The range also scales `cents_to_pitch_bend` in the interpreter. A range
 change invalidates the cached voice frequency and takes effect on the next
 sample. The engine can process generated MPE events, while authored note
