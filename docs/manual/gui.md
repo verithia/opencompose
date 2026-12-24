@@ -112,6 +112,8 @@ and live MIDI input), **Keymap** (the shortcut list), **Performance**,
 
 Recording uses the editor’s timeline, track names, clip previews and toolbar.
 The app fits the track rows into the video and moves a separate playhead.
+On macOS, the recorder can reuse unchanged areas of the clip timeline between
+frames. It switches to full snapshots automatically when needed.
 You can keep the editor in the background. Other windows stay out of the
 recording. If you change the project during recording, start a new export
 to capture the edits.

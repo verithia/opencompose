@@ -167,6 +167,22 @@ writes it. The container (`wav`, `flac`, `mp3`) and its options — depth (`i16`
 bitrate or VBR quality for MP3 — come from the project's `export:` block or from
 the command line, and the same seed and length always produce the same bytes.
 
+### Playthrough capture
+
+[Recording a playthrough](manual/gui.md) uses one offline mix. Its sample count
+sets the frame clock, including the release tail. A private instance of the
+editor advances to each timestamp and waits for fonts and waveform peaks.
+The encoder takes a frame before the clock advances again.
+
+For an unscaled clip timeline on macOS, the webview reports the visible bounds,
+scroll position and playhead location. The recorder keeps one native frame.
+It shifts the scrolling rows by whole pixels and requests fresh WebKit pixels
+for the header, the old and new cursor bounds, and the exposed edge. Track
+headers and the footer stay fixed. A changed layout or asset revision,
+fractional motion, or a backwards jump requires a full snapshot. Score views
+and other platforms use full snapshots. New time-dependent visuals must be
+covered by the refreshed regions or invalidate reuse.
+
 ## Where the caches sit
 
 - `media_cache` holds decoded audio, resampled buffers and waveform peaks.

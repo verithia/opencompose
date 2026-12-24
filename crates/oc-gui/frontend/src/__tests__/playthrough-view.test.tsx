@@ -65,8 +65,23 @@ it("captures the editor rows and clock without starting the audio device or seek
     expect(frame(0)).toBe("ready");
     expect(frame(-1)).toBe("failed");
     expect(frame(91)).toBe("failed");
+    // No usable layout in a hidden/zero-size viewport: capture the whole view.
+    expect(frame(0, true)).toBe("ready");
+    const viewport = root.querySelector<HTMLElement>(".clip-scroll")!;
+    const bounds = (selector: string, box: Partial<DOMRect>) => {
+      vi.spyOn(root.querySelector(selector)!, "getBoundingClientRect").mockReturnValue(box as DOMRect);
+    };
+    bounds(".clip-scroll", { right: innerWidth, bottom: 600 });
+    bounds(".clip-axis .clip-gutter", { right: 170 });
+    bounds(".clip-lines b", { left: 184.25, width: 1.5, top: 80, bottom: 655 });
+    const surface = { width: innerWidth, height: innerHeight, left: 170, top: 80,
+      bottom: 600, scroll: 0, cursor: 185, revision: expect.any(Number) };
+    expect(frame(0, true)).toEqual({ surface });
+    viewport.scrollTop = 2;
+    expect(frame(0, true)).toBe("ready");
+    viewport.scrollTop = 0;
     const pending = loadPeaks("sample.wav");
-    expect(frame(3)).toBe("pending");
+    expect(frame(3, true)).toBe("pending");
     finish();
     await pending;
     expect(frame(3)).toBe("ready");

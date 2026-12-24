@@ -1,7 +1,7 @@
 import { batch } from "solid-js";
 import { render } from "solid-js/web";
 import { Arrangement, ArrangementHeader } from "./components/Arrangement";
-import { peaksPending } from "./stores/audioPeaks";
+import { peaksPending, peaksVersion } from "./stores/audioPeaks";
 import { getProject } from "./stores/projectApi";
 import { store } from "./stores/project";
 import { projectClock } from "./utils/projectClock";
@@ -13,12 +13,34 @@ interface CapturePlan {
   tracks: number;
 }
 
-type FrameState = "pending" | "ready" | "changed" | "failed";
+type FrameState = "pending" | "ready" | "changed" | "failed" | {
+  surface: {
+    width: number; height: number; left: number; top: number; bottom: number;
+    scroll: number; cursor: number; revision: number;
+  };
+};
+
+// Only the clip sheet has a rigid scrolling body. Derive its bounds from the
+// mounted editor rather than duplicating zoom, camera, or row layout rules.
+function recordingSurface(root: HTMLElement, revision: number): FrameState {
+  const viewport = root.querySelector<HTMLElement>(".clip-scroll");
+  const gutter = viewport?.querySelector(".clip-axis .clip-gutter")?.getBoundingClientRect();
+  const line = viewport?.querySelector(".clip-lines b")?.getBoundingClientRect();
+  if (!viewport || !gutter || !line || line.width <= 0 || viewport.scrollTop !== 0) return "ready";
+  const box = viewport.getBoundingClientRect();
+  if (box.right !== innerWidth || !Number.isInteger(gutter.right) ||
+      !Number.isInteger(viewport.scrollLeft)) return "ready";
+  return { surface: {
+    width: innerWidth, height: innerHeight, left: gutter.right,
+    top: Math.ceil(line.top), bottom: Math.floor(Math.min(line.bottom, box.bottom)),
+    scroll: viewport.scrollLeft, cursor: Math.round(line.left + line.width / 2), revision,
+  } };
+}
 
 declare global {
   interface Window {
     __ocPlaythrough?: CapturePlan;
-    __ocPresent?: (seconds: number) => FrameState;
+    __ocPresent?: (seconds: number, regions?: boolean) => FrameState;
   }
 }
 
@@ -50,7 +72,8 @@ export async function mountPlaythrough(root: HTMLElement, plan: CapturePlan) {
     dispose();
     throw error;
   }
-  window.__ocPresent = seconds => {
+  let fontsChanged = 0;
+  window.__ocPresent = (seconds, regions) => {
     if (!Number.isFinite(seconds) || seconds < 0 || seconds > plan.duration) return "failed";
     batch(() => store.adoptTransport({
       ...store.transport(), playing: true, position_seconds: seconds,
@@ -59,7 +82,12 @@ export async function mountPlaythrough(root: HTMLElement, plan: CapturePlan) {
     // Webviews can suspend animation frames when hidden. Commit layout now,
     // then wait for newly mounted sample thumbnails and any fallback fonts.
     root.getBoundingClientRect();
-    return peaksPending() || document.fonts.status === "loading" ? "pending" : "ready";
+    if (document.fonts.status === "loading") {
+      fontsChanged++;
+      return "pending";
+    }
+    if (peaksPending()) return "pending";
+    return regions ? recordingSurface(root, peaksVersion() + fontsChanged) : "ready";
   };
   return () => {
     delete window.__ocPresent;

@@ -93,24 +93,29 @@ fn request(path: &Path) -> PlaythroughRequest {
 
 // A test frame source exercises the encoder, never a second arrangement renderer.
 struct Swatch {
+    pixels: Vec<u8>,
     plan: CapturePlan,
     first: Box<dyn Fn() -> Result<(), ExportError>>,
 }
 
 impl FrameSource for Swatch {
-    fn capture(&self, seconds: f64, _: &CancelToken) -> Result<Vec<u8>, ExportError> {
+    fn capture(&mut self, seconds: f64, _: &CancelToken) -> Result<&[u8], ExportError> {
         if seconds == 0.0 {
             (self.first)()?;
         }
         let spec = self.plan.spec;
         let gray = (seconds / self.plan.duration * 240.) as u8;
-        Ok(vec![gray; (spec.width * spec.height * 4) as usize])
+        self.pixels
+            .resize((spec.width * spec.height * 4) as usize, 0);
+        self.pixels.fill(gray);
+        Ok(&self.pixels)
     }
 }
 
 fn plain(plan: CapturePlan, _: &CancelToken) -> Result<Swatch, ExportError> {
     assert_eq!(plan.tracks, 1);
     Ok(Swatch {
+        pixels: Vec::new(),
         plan,
         first: Box::new(|| Ok(())),
     })
@@ -166,6 +171,7 @@ async fn failed_export_preserves_destination_and_releases_reservation() {
         let trigger = Arc::clone(&state);
         let err = export_playthrough_with_ffmpeg(&state, req, None, bin.clone(), move |plan, _| {
             Ok(Swatch {
+                pixels: Vec::new(),
                 plan,
                 first: Box::new(move || {
                     match failure {

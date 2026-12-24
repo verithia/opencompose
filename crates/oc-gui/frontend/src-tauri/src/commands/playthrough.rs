@@ -227,7 +227,7 @@ trait FrameSource {
     fn png_frames(&self) -> bool {
         false
     }
-    fn capture(&self, seconds: f64, cancel: &CancelToken) -> Result<Vec<u8>, ExportError>;
+    fn capture(&mut self, seconds: f64, cancel: &CancelToken) -> Result<&[u8], ExportError>;
 }
 
 async fn export_playthrough_with_ffmpeg<C: FrameSource>(
@@ -396,9 +396,9 @@ fn stage_playthrough<C: FrameSource>(
         tracks: track_count,
         spec,
     };
-    let view = open(plan, cancel)?;
+    let mut view = open(plan, cancel)?;
     encode_playthrough_mp4(
-        &view,
+        &mut view,
         duration_seconds,
         video_frames,
         spec,
@@ -441,7 +441,7 @@ fn write_temp_wav(path: &Path, stereo: &[f32], sample_rate: u32) -> Result<(), S
 
 #[allow(clippy::too_many_arguments)]
 fn encode_playthrough_mp4(
-    view: &dyn FrameSource,
+    view: &mut dyn FrameSource,
     duration_seconds: f64,
     video_frames: u64,
     spec: VideoSpec,
@@ -524,7 +524,7 @@ fn encode_playthrough_mp4(
         let write = check_export_cancel(Some(cancel), "encoding")
             .and_then(|_| view.capture(seconds, cancel))
             .and_then(|frame| {
-                stdin.write_all(&frame).map_err(|error| {
+                stdin.write_all(frame).map_err(|error| {
                     ExportError::Failed(format!("failed streaming video frame to FFmpeg: {error}"))
                 })
             });

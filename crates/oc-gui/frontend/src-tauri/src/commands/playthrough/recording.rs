@@ -1,5 +1,5 @@
 //! A private instance of the desktop webview owns the recording transport.
-//! Only the clock crosses the JS bridge. Pixels go straight to the encoder.
+//! Only the clock and layout bounds cross the JS bridge. Pixels stay native.
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -9,6 +9,8 @@ use tauri::{WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 use super::{CancelToken, CapturePlan, ExportError, FrameSource, check_export_cancel};
 
+#[cfg(target_os = "macos")]
+mod damage;
 #[cfg(target_os = "macos")]
 #[path = "recording/macos.rs"]
 mod platform;
@@ -25,12 +27,18 @@ const POLL: Duration = Duration::from_millis(20);
 #[cfg(windows)]
 const MAX_PNG_BYTES: usize = 32 * 1024 * 1024;
 
-pub(super) struct View(WebviewWindow, super::VideoSpec);
+pub(super) struct View {
+    window: WebviewWindow,
+    spec: super::VideoSpec,
+    pixels: Vec<u8>,
+    #[cfg(target_os = "macos")]
+    previous: Option<damage::Surface>,
+}
 
 impl Drop for View {
     fn drop(&mut self) {
         // Never send a close request through the editor's unsaved changes flow.
-        if let Err(error) = self.0.destroy() {
+        if let Err(error) = self.window.destroy() {
             log::warn!("Could not destroy playthrough webview: {error}");
         }
     }
@@ -96,8 +104,8 @@ pub(super) fn open(
     } = viewport(plan);
     let (tx, rx) = mpsc::channel();
     let options = serde_json::to_string(&plan).map_err(|e| e.to_string())?;
-    let view = View(
-        WebviewWindowBuilder::new(app, "playthrough", WebviewUrl::App("index.html".into()))
+    let view = View {
+        window: WebviewWindowBuilder::new(app, "playthrough", WebviewUrl::App("index.html".into()))
             .visible(false)
             .focused(false)
             .decorations(false)
@@ -118,8 +126,11 @@ pub(super) fn open(
             })
             .build()
             .map_err(view_error)?,
-        plan.spec,
-    );
+        spec: plan.spec,
+        pixels: Vec::new(),
+        #[cfg(target_os = "macos")]
+        previous: None,
+    };
     wait(rx, Instant::now() + TIMEOUT, cancel)??;
     Ok(view)
 }
@@ -129,20 +140,23 @@ impl FrameSource for View {
         cfg!(windows)
     }
 
-    fn capture(&self, seconds: f64, cancel: &CancelToken) -> Result<Vec<u8>, ExportError> {
+    fn capture(&mut self, seconds: f64, cancel: &CancelToken) -> Result<&[u8], ExportError> {
         let deadline = Instant::now() + TIMEOUT;
-        let script = format!("window.__ocPresent?.({seconds}) ?? 'pending'");
-        loop {
+        let regions = cfg!(target_os = "macos");
+        let script = format!("window.__ocPresent?.({seconds}, {regions}) ?? 'pending'");
+        let _state = loop {
             check_export_cancel(Some(cancel), "encoding")?;
             let (tx, rx) = mpsc::channel();
-            self.0
+            self.window
                 .eval_with_callback(&script, move |answer| {
                     let _ = tx.send(answer);
                 })
                 .map_err(view_error)?;
             let reply = wait(rx, deadline, cancel)?;
             match serde_json::from_str::<FrameState>(&reply) {
-                Ok(FrameState::Ready) => break,
+                Ok(state @ FrameState::Ready) => break state,
+                #[cfg(target_os = "macos")]
+                Ok(state @ FrameState::Surface(_)) => break state,
                 Ok(FrameState::Pending) => std::thread::sleep(POLL),
                 Ok(FrameState::Changed) => {
                     return Err("The project changed during video export."
@@ -155,10 +169,26 @@ impl FrameSource for View {
                         .into());
                 }
             }
+        };
+        #[cfg(target_os = "macos")]
+        let current = match _state {
+            FrameState::Surface(surface) if surface.fits(self.spec) => Some(surface),
+            _ => None,
+        };
+        #[cfg(target_os = "macos")]
+        if let Some(changes) = self
+            .previous
+            .take()
+            .zip(current)
+            .and_then(|(old, new)| old.changes(new))
+        {
+            platform::update(&self.window, &mut self.pixels, changes, deadline, cancel)?;
+            self.previous = current;
+            return Ok(&self.pixels);
         }
         let (tx, rx) = mpsc::channel();
-        let spec = self.1;
-        self.0
+        let spec = self.spec;
+        self.window
             .with_webview(move |webview| platform::capture(webview, spec, tx))
             .map_err(view_error)?;
         let pixels = wait(rx, deadline, cancel)??;
@@ -171,13 +201,20 @@ impl FrameSource for View {
                 .to_string()
                 .into());
         }
-        Ok(pixels)
+        self.pixels = pixels;
+        #[cfg(target_os = "macos")]
+        {
+            self.previous = current;
+        }
+        Ok(&self.pixels)
     }
 }
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum FrameState {
+    #[cfg(target_os = "macos")]
+    Surface(damage::Surface),
     Ready,
     Pending,
     Changed,
