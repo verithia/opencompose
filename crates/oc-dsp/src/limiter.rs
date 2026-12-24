@@ -280,11 +280,43 @@ struct Release {
     program: ProgramCoefficients,
 }
 
+/// Monotonic maximum over the newest sample and the preceding samples.
+struct PeakWindow {
+    peaks: VecDeque<(u64, f64)>,
+    frame_index: u64,
+}
+
+impl PeakWindow {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            peaks: VecDeque::with_capacity(capacity),
+            frame_index: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.peaks.clear();
+        self.frame_index = 0;
+    }
+
+    fn push(&mut self, incoming: f64, lookahead: usize) -> f64 {
+        let oldest = self.frame_index.saturating_sub(lookahead as u64);
+        while self.peaks.front().is_some_and(|(frame, _)| *frame < oldest) {
+            self.peaks.pop_front();
+        }
+        while self.peaks.back().is_some_and(|(_, peak)| *peak <= incoming) {
+            self.peaks.pop_back();
+        }
+        self.peaks.push_back((self.frame_index, incoming));
+        self.frame_index += 1;
+        self.peaks.front().unwrap().1
+    }
+}
+
 /// One detector chain: the lookahead peak window and the release programme
 /// memory of one signal, either the linked sum or a single channel.
 struct Detector {
-    window_peaks: VecDeque<(u64, f64)>,
-    frame_index: u64,
+    window: PeakWindow,
     envelope: f64,
     program_depth: f64,
     program_memory: f64,
@@ -294,8 +326,7 @@ struct Detector {
 impl Detector {
     fn with_capacity(capacity: usize) -> Self {
         Self {
-            window_peaks: VecDeque::with_capacity(capacity),
-            frame_index: 0,
+            window: PeakWindow::with_capacity(capacity),
             envelope: 0.0,
             program_depth: 0.0,
             program_memory: 0.0,
@@ -304,8 +335,7 @@ impl Detector {
     }
 
     fn clear(&mut self) {
-        self.window_peaks.clear();
-        self.frame_index = 0;
+        self.window.clear();
         self.envelope = 0.0;
         self.program_depth = 0.0;
         self.program_memory = 0.0;
@@ -356,27 +386,8 @@ impl Detector {
     }
 
     fn held_peak(&mut self, incoming: f64, lookahead: usize) -> f64 {
-        // Hold each peak until its delayed sample has actually left the
-        // lookahead buffer. Releasing earlier lets an isolated transient
-        // overshoot the declared ceiling at the output.
-        let oldest = self.frame_index.saturating_sub(lookahead as u64);
-        while self
-            .window_peaks
-            .front()
-            .is_some_and(|(frame, _)| *frame < oldest)
-        {
-            self.window_peaks.pop_front();
-        }
-        while self
-            .window_peaks
-            .back()
-            .is_some_and(|(_, peak)| *peak <= incoming)
-        {
-            self.window_peaks.pop_back();
-        }
-        self.window_peaks.push_back((self.frame_index, incoming));
-        self.frame_index += 1;
-        self.window_peaks.front().unwrap().1
+        // Retain the peak until the delayed sample leaves the lookahead buffer.
+        self.window.push(incoming, lookahead)
     }
 
     fn gain(&mut self, peak: f64, ceiling_lin: f64, release: &Release) -> f64 {
@@ -527,6 +538,7 @@ struct OutputPeakGuard {
     kernels: &'static [OutputPeakKernel; 2],
     history: [[f64; 2]; OUTPUT_PEAK_TAPS],
     program_gains: [[f64; 2]; OUTPUT_PEAK_TAPS],
+    sample_max: PeakWindow,
     position: usize,
     release_coeff: f64,
     linked: Detector,
@@ -539,6 +551,7 @@ impl OutputPeakGuard {
             kernels: output_peak_kernels(),
             history: [[0.0; 2]; OUTPUT_PEAK_TAPS],
             program_gains: [[1.0; 2]; OUTPUT_PEAK_TAPS],
+            sample_max: PeakWindow::with_capacity(OUTPUT_PEAK_TAPS),
             position: 0,
             release_coeff: (-1.0 / (OUTPUT_PEAK_RELEASE_MS * 0.001 * f64::from(sample_rate))).exp(),
             linked: Detector::with_capacity(OUTPUT_PEAK_TAPS),
@@ -549,6 +562,7 @@ impl OutputPeakGuard {
     fn clear(&mut self) {
         self.history.fill([0.0; 2]);
         self.program_gains.fill([1.0; 2]);
+        self.sample_max.clear();
         self.position = 0;
         self.linked.clear();
         self.channels.iter_mut().for_each(Detector::clear);
@@ -566,10 +580,8 @@ impl OutputPeakGuard {
         let mut peaks = input.map(f64::abs);
         let trigger = ceiling * OUTPUT_PEAK_TRIGGER;
         let max_sample = self
-            .history
-            .iter()
-            .map(|frame| frame[0].abs().max(frame[1].abs()))
-            .fold(0.0, f64::max);
+            .sample_max
+            .push(peaks[0].max(peaks[1]).max(0.0), OUTPUT_PEAK_TAPS - 1);
         // The short kernel also checks a reconstruction that can read higher
         // than the longer kernel. Coefficient sums certify quiet windows,
         // and the phase differences bound the samples between coarse phases.
@@ -665,8 +677,10 @@ pub struct Limiter {
     gr_limited_frames: u64,
     gr_histogram: [u64; GR_HISTOGRAM_BUCKETS],
     /// Detector peak of the current frame and the maximum since reset.
-    last_input_peak_db: f64,
-    max_input_peak_db: f64,
+    // A zero value means no sample has been measured. Processed peaks
+    // are floored in linear units before storage, including silence.
+    last_input_peak: f64,
+    max_input_peak: f64,
     sample_rate: u32,
 }
 
@@ -709,8 +723,8 @@ impl Limiter {
             gr_frames: 0,
             gr_limited_frames: 0,
             gr_histogram: [0; GR_HISTOGRAM_BUCKETS],
-            last_input_peak_db: f64::NEG_INFINITY,
-            max_input_peak_db: f64::NEG_INFINITY,
+            last_input_peak: 0.0,
+            max_input_peak: 0.0,
             sample_rate,
         };
         s.update_coeff();
@@ -754,9 +768,9 @@ impl Limiter {
         self.lookahead_buf_l.fill(0.0);
         self.lookahead_buf_r.fill(0.0);
         self.lookahead_pos = 0;
-        self.linked.window_peaks.clear();
+        self.linked.window.clear();
         for detector in &mut self.channels {
-            detector.window_peaks.clear();
+            detector.window.clear();
         }
         self.output_peak.clear();
         if let Some(history) = &mut self.automated_peaks {
@@ -789,17 +803,17 @@ impl Limiter {
 
     /// Current-frame detector peak in dBFS (inter-sample when true peak is on).
     pub fn input_peak_dbfs(&self) -> f64 {
-        self.last_input_peak_db
+        metered_peak_db(self.last_input_peak)
     }
 
     /// Maximum detector peak seen since construction or `reset`, in dBFS.
     pub fn max_input_peak_dbfs(&self) -> f64 {
-        self.max_input_peak_db
+        metered_peak_db(self.max_input_peak)
     }
 
     /// Headroom to the ceiling in dB: positive below, negative above.
     pub fn ceiling_margin_db(&self) -> f64 {
-        self.ceiling_db - self.last_input_peak_db
+        self.ceiling_db - self.input_peak_dbfs()
     }
 
     /// Percentile summary of gain reduction since construction or `reset`.
@@ -887,8 +901,7 @@ impl AudioEffect for Limiter {
                 ((in_l as f64).abs(), (in_r as f64).abs())
             };
             let incoming = incoming_l.max(incoming_r);
-            let incoming_db = linear_to_db(incoming.max(1e-12));
-            self.max_input_peak_db = self.max_input_peak_db.max(incoming_db);
+            self.max_input_peak = self.max_input_peak.max(incoming.max(1e-12));
 
             let (peak, channels) = if let Some(history) = &mut self.automated_peaks {
                 history.push([incoming_l, incoming_r]);
@@ -909,7 +922,7 @@ impl AudioEffect for Limiter {
                 (peak, channels)
             };
             let linked_gain = self.linked.gain(peak, ceil, &release);
-            self.last_input_peak_db = linear_to_db(peak.max(1e-12));
+            self.last_input_peak = peak.max(1e-12);
 
             // At partial link the applied gain is the amplitude blend of the
             // linked detector and that channel's own detector.
@@ -1029,8 +1042,8 @@ impl AudioEffect for Limiter {
         self.gr_frames = 0;
         self.gr_limited_frames = 0;
         self.gr_histogram = [0; GR_HISTOGRAM_BUCKETS];
-        self.last_input_peak_db = f64::NEG_INFINITY;
-        self.max_input_peak_db = f64::NEG_INFINITY;
+        self.last_input_peak = 0.0;
+        self.max_input_peak = 0.0;
         self.clear_lookahead();
         self.linked.clear();
         for detector in &mut self.channels {
@@ -1068,9 +1081,71 @@ fn linear_to_db(lin: f64) -> f64 {
     20.0 * lin.max(1e-12).log10()
 }
 
+fn metered_peak_db(peak: f64) -> f64 {
+    if peak == 0.0 {
+        f64::NEG_INFINITY
+    } else {
+        linear_to_db(peak)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_guard_window_matches_scan_without_allocating() {
+        let mut window = PeakWindow::with_capacity(OUTPUT_PEAK_TAPS);
+        let mut history = [[0.0_f64; 2]; OUTPUT_PEAK_TAPS];
+        let operations = oc_test_support::operations(|| {
+            for pass in 0..2 {
+                window.clear();
+                history.fill([0.0; 2]);
+                for index in 0..OUTPUT_PEAK_TAPS * 9 {
+                    let frame = match (pass, index) {
+                        (0, 1) => [f64::NAN; 2],
+                        (0, _) => [(OUTPUT_PEAK_TAPS * 9 - index) as f64, -((index % 7) as f64)],
+                        _ => [(index % 19) as f64, -((index % 11) as f64)],
+                    };
+                    history[index % OUTPUT_PEAK_TAPS] = frame;
+                    let scanned = history
+                        .iter()
+                        .map(|[left, right]| left.abs().max(right.abs()))
+                        .fold(0.0, f64::max);
+                    let peak = frame[0].abs().max(frame[1].abs()).max(0.0);
+                    assert_eq!(window.push(peak, OUTPUT_PEAK_TAPS - 1), scanned);
+                }
+            }
+        });
+        assert_eq!(operations, 0);
+    }
+
+    #[test]
+    fn input_peak_meters_keep_their_floor_hold_and_reset() {
+        let mut limiter = Limiter::new(48_000);
+        limiter.set_param("true_peak", 0.0);
+        limiter.set_param("lookahead", 1.0);
+        assert_eq!(limiter.input_peak_dbfs(), f64::NEG_INFINITY);
+        assert_eq!(limiter.max_input_peak_dbfs(), f64::NEG_INFINITY);
+
+        limiter.process(&mut [0.0, 0.0], 48_000);
+        assert_eq!(limiter.input_peak_dbfs(), linear_to_db(0.0));
+        assert_eq!(limiter.max_input_peak_dbfs(), linear_to_db(0.0));
+
+        limiter.process(&mut [0.125, -0.5], 48_000);
+        limiter.process(&mut [0.0; 96], 48_000);
+        assert_eq!(limiter.input_peak_dbfs(), linear_to_db(0.5));
+        assert_eq!(limiter.max_input_peak_dbfs(), linear_to_db(0.5));
+        assert_eq!(limiter.ceiling_margin_db(), -0.3 - linear_to_db(0.5));
+
+        limiter.process(&mut [0.0, 0.0], 48_000);
+        assert_eq!(limiter.input_peak_dbfs(), linear_to_db(0.0));
+        assert_eq!(limiter.max_input_peak_dbfs(), linear_to_db(0.5));
+
+        limiter.reset();
+        assert_eq!(limiter.input_peak_dbfs(), f64::NEG_INFINITY);
+        assert_eq!(limiter.max_input_peak_dbfs(), f64::NEG_INFINITY);
+    }
 
     /// Independent windowed-sinc peak measurement for one channel.
     fn measured_channel_peak(signal: &[f32], channel: usize, phases: usize, taps: usize) -> f64 {

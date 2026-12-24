@@ -85,6 +85,7 @@ pub(super) struct LinearSplitter {
     design: Option<Design>,
     taps: Vec<f64>,
     design_time: Vec<Complex>,
+    design_bins: Vec<f64>,
     remainder: Vec<f64>,
     bin_powers: Vec<f64>,
     window: Vec<f64>,
@@ -122,6 +123,7 @@ impl LinearSplitter {
             design: None,
             taps: vec![0.0; MAX_BANDS * LINEAR_TAPS],
             design_time: vec![Complex::default(); DESIGN_FFT],
+            design_bins: vec![0.0; DESIGN_FFT / 2 + 1],
             remainder: vec![0.0; DESIGN_FFT / 2 + 1],
             bin_powers: vec![0.0; DESIGN_FFT / 2 + 1],
             window: kaiser_window(LINEAR_TAPS, LINEAR_KAISER_BETA),
@@ -217,14 +219,14 @@ impl LinearSplitter {
             // slope and sample rate. Retuning changes one scalar per split.
             let split_power = freqs[band].powi(order as i32);
             for ((bin, rest), power) in self
-                .design_time
+                .design_bins
                 .iter_mut()
                 .zip(&mut self.remainder)
                 .zip(&self.bin_powers)
             {
                 let factor = *rest / (split_power + power);
                 *rest = factor * power;
-                bin.re = factor * split_power;
+                *bin = factor * split_power;
             }
             return;
         }
@@ -258,13 +260,18 @@ impl LinearSplitter {
             // response. Fold it into the existing convolution plan. The
             // mask resolution and Kaiser window stay the same.
             self.design_fft.inverse_even_prefix(
-                &self.design_time,
+                &self.design_bins,
                 &mut self.block_fft,
                 &mut self.scratch,
                 &mut taps[LINEAR_DELAY..],
             );
-            for i in 0..LINEAR_DELAY {
-                taps[i] = taps[LINEAR_TAPS - 1 - i];
+            let (negative, nonnegative) = taps.split_at_mut(LINEAR_DELAY);
+            for (tap, weight) in nonnegative.iter_mut().zip(&self.window[LINEAR_DELAY..]) {
+                *tap *= *weight;
+            }
+            // The centered window is even, so one half supplies both sides.
+            for (tap, mirror) in negative.iter_mut().zip(nonnegative[1..].iter().rev()) {
+                *tap = *mirror;
             }
         } else {
             self.design_fft.inverse(&mut self.design_time);
@@ -273,9 +280,9 @@ impl LinearSplitter {
                     (tap as isize - LINEAR_DELAY as isize).rem_euclid(DESIGN_FFT as isize) as usize;
                 *value = self.design_time[index].re;
             }
-        }
-        for (value, weight) in taps.iter_mut().zip(&self.window) {
-            *value *= *weight;
+            for (value, weight) in taps.iter_mut().zip(&self.window) {
+                *value *= *weight;
+            }
         }
     }
 
@@ -298,16 +305,15 @@ impl LinearSplitter {
         // Only the Nyquist bin needs a separate alternating sum.
         const _: () = assert!(LINEAR_FFT == 4 * LINEAR_DELAY);
         let half = LINEAR_FFT / 2;
-        self.design_time[LINEAR_DELAY + 1..=half].fill(Complex::default());
-        let mut nyquist = taps[LINEAR_DELAY];
-        for (i, &x) in taps[LINEAR_DELAY..].iter().enumerate() {
-            self.design_time[i].re = x;
-            if i > 0 {
-                nyquist += if i % 2 == 0 { 2. * x } else { -2. * x };
-            }
+        let positive_taps = &taps[LINEAR_DELAY..];
+        self.design_bins[..positive_taps.len()].copy_from_slice(positive_taps);
+        self.design_bins[positive_taps.len()..=half].fill(0.0);
+        let mut nyquist = positive_taps[0];
+        for (i, &x) in positive_taps[1..].iter().enumerate() {
+            nyquist += if i % 2 == 0 { -2. * x } else { 2. * x };
         }
         self.fft.inverse_even_prefix(
-            &self.design_time,
+            &self.design_bins[..=half],
             &mut self.response_fft,
             &mut self.scratch[..LINEAR_FFT / 4],
             &mut self.response_bins,
@@ -509,12 +515,18 @@ impl LinearSplitter {
             if packed {
                 if self.fading {
                     let old = &self.previous.spectrum[start..][..LINEAR_FFT];
-                    for i in 0..LINEAR_FFT {
-                        self.scratch[i] = first[i] * response[i] + second[i] * old[i];
+                    let current = first.iter().zip(response);
+                    let previous = second.iter().zip(old);
+                    for (dest, ((input, kernel), (old_input, old_kernel))) in
+                        self.scratch.iter_mut().zip(current.zip(previous))
+                    {
+                        *dest = input * kernel + old_input * old_kernel;
                     }
                 } else {
-                    for i in 0..LINEAR_FFT {
-                        self.scratch[i] = first[i] * response[i];
+                    for (dest, (input, kernel)) in
+                        self.scratch.iter_mut().zip(first.iter().zip(response))
+                    {
+                        *dest = input * kernel;
                     }
                 }
                 self.block_fft.inverse(&mut self.scratch);

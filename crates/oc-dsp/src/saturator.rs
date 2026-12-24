@@ -37,9 +37,25 @@ impl Saturator {
 
 impl AudioEffect for Saturator {
     fn process(&mut self, buffer: &mut [f32], _: u32) {
+        let frames = buffer.as_chunks_mut::<2>().0;
+        // The FIR sums and the normalized shaper map a positive-zero frame
+        // to positive zero once the input and shaped histories have emptied.
+        if frames.len() >= 16
+            && frames.iter().flatten().all(|sample| sample.to_bits() == 0)
+            && self
+                .dry
+                .iter()
+                .flatten()
+                .all(|sample| sample.to_bits() == 0)
+            && self.oversampler.advance_quiet(frames.len())
+        {
+            self.dry_pos = (self.dry_pos + frames.len() % LATENCY) % LATENCY;
+            return;
+        }
+
         let gain = self.gain;
         let norm = gain.tanh();
-        for frame in buffer.as_chunks_mut::<2>().0 {
+        for frame in frames {
             let input = [frame[0] as f64, frame[1] as f64];
             let wet = self.oversampler.process(input, |up| {
                 [(gain * up[0]).tanh() / norm, (gain * up[1]).tanh() / norm]
@@ -153,4 +169,60 @@ fn oversampling_reduces_a_folded_fifth_harmonic() {
     // 5 * 7kHz folds to 13kHz at 48kHz. This checks one diagnostic, not an
     // assertion of alias-free output for arbitrary material or drive settings.
     assert!(magnitude(&processed) < magnitude(&naive) * 0.1);
+}
+
+#[test]
+fn quiet_saturator_matches_unskipped_processing_across_ring_wraps_and_edits() {
+    const RATE: u32 = 48_000;
+
+    fn compare(saturator: &mut Saturator, reference: &mut Saturator, input: &[f32]) -> Vec<f32> {
+        let mut actual = input.to_vec();
+        let mut expected = input.to_vec();
+        saturator.process(&mut actual, RATE);
+        // Calls shorter than 16 frames always take the sample loop.
+        for block in expected.chunks_mut(14) {
+            reference.process(block, RATE);
+        }
+        assert!(
+            actual
+                .iter()
+                .zip(&expected)
+                .all(|(actual, expected)| actual.to_bits() == expected.to_bits())
+        );
+        assert_eq!(saturator.dry_pos, reference.dry_pos);
+        assert_eq!(saturator.dry, reference.dry);
+        actual
+    }
+
+    let mut saturator = Saturator::new();
+    let mut reference = Saturator::new();
+    for effect in [&mut saturator, &mut reference] {
+        effect.set_param("drive", 0.67);
+        effect.set_param("mix", 0.3);
+    }
+    let mut silence = vec![0.0; 815];
+    silence[814] = -0.0;
+    let quiet = compare(&mut saturator, &mut reference, &silence);
+    assert_eq!(quiet[814].to_bits(), (-0.0f32).to_bits());
+
+    // The impulse has left the input and dry rings, while the decimator
+    // still carries a tail that a silence check must not discard.
+    let mut impulse = [0.0; 36];
+    impulse[..2].copy_from_slice(&[-0.4, 0.65]);
+    compare(&mut saturator, &mut reference, &impulse);
+    assert_eq!(saturator.dry, [[0.0; LATENCY]; 2]);
+    for effect in [&mut saturator, &mut reference] {
+        effect.set_param("drive", 0.2);
+        effect.set_param("mix", 0.8);
+    }
+    let tail = compare(&mut saturator, &mut reference, &[0.0; 256]);
+    assert!(tail.iter().any(|&sample| sample != 0.0));
+
+    for effect in [&mut saturator, &mut reference] {
+        effect.set_param("drive", 0.9);
+        effect.set_param("mix", 0.45);
+    }
+    compare(&mut saturator, &mut reference, &[0.0; 742]);
+    compare(&mut saturator, &mut reference, &impulse);
+    compare(&mut saturator, &mut reference, &[0.0; 100]);
 }

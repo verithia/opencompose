@@ -84,6 +84,10 @@ and even. `Fft::inverse_even_prefix` folds the 16,384-point design grid into
 a 4,096-point complex transform and recovers just the taps the window uses.
 It shares the convolution plan and scratch. The grid and FIR length stay
 fixed. Reset cancels unfinished work and invalidates any live response.
+On Apple silicon the moving response can use an Accelerate double-precision
+plan with private split-complex buffers. RustFFT supplies the portable plan
+and the fallback if setup fails. Both inverse transforms include the same
+scaling. The initial static coefficients still use the reference plan.
 
 The processor reports its block-relative observation clock through
 `AudioEffect::parameter_clock` for linear crossover frequencies. A single
@@ -121,6 +125,13 @@ The limiter, export checks and decoded audio analysis use the same
 tap once and accumulate the interpolation phases side by side. Independent
 channel pairs start with empty history. Offline analysis drains the final
 interpolation window with silence and keeps decoded samples at full precision.
+The limiter detector and its output guard use separate preallocated rolling
+maxima. The input meters store linear peaks and convert them to dB on read.
+
+For silent blocks, Phaser and Saturator check the actual filter history
+before skipping signal math. Phaser advances its oscillator with the same
+per-frame additions. Saturator keeps the FIR and dry-delay cursors aligned.
+Feedback and pending impulses continue through the regular signal path.
 
 ## Exact references and portable laws
 

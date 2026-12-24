@@ -117,6 +117,22 @@ impl Oversampler4x {
         wet
     }
 
+    /// Advance an all-zero block for a shaper that maps zero to positive zero.
+    /// Returns false with both cursors intact while either FIR has history.
+    pub(crate) fn advance_quiet(&mut self, frames: usize) -> bool {
+        if self.input[..HISTORY]
+            .iter()
+            .chain(&self.shaped[..TAPS])
+            .flatten()
+            .any(|sample| sample.to_bits() != 0)
+        {
+            return false;
+        }
+        self.input_pos = (self.input_pos + frames % HISTORY) % HISTORY;
+        self.shaped_pos = (self.shaped_pos + 4 * (frames % TAPS)) % TAPS;
+        true
+    }
+
     pub(crate) fn reset(&mut self) {
         self.input = [[0.0; 2]; 2 * HISTORY];
         self.shaped = [[0.0; 2]; 2 * TAPS];

@@ -51,16 +51,42 @@ impl Phaser {
             mix_automated: false,
         }
     }
+
+    #[inline]
+    fn advance_phase(&mut self, increment: f64) {
+        self.phase += increment;
+        if self.phase >= 1.0 {
+            self.phase -= 1.0;
+        }
+    }
 }
 
 impl AudioEffect for Phaser {
     fn process(&mut self, buffer: &mut [f32], _sample_rate: u32) {
         let sample_rate = self.sample_rate as f64;
         let phase_inc = (self.rate_hz / sample_rate).fract();
+        let frames = buffer.as_chunks_mut::<2>().0;
+        // Positive zero keeps the allpass and feedback state at positive zero
+        // for every coefficient. Each addition still advances the sweep.
+        if frames.len() >= 16
+            && frames.iter().flatten().all(|sample| sample.to_bits() == 0)
+            && self
+                .state_x
+                .iter()
+                .chain(&self.state_y)
+                .flatten()
+                .chain(&self.feedback_state)
+                .all(|sample| sample.to_bits() == 0)
+        {
+            for _ in frames {
+                self.advance_phase(phase_inc);
+            }
+            return;
+        }
+
         let wet = self.mix;
         let dry = 1.0 - wet;
-
-        for frame in buffer.as_chunks_mut::<2>().0 {
+        for frame in frames {
             for (channel, sample) in frame.iter_mut().enumerate() {
                 let lfo = (2.0 * PI * (self.phase + channel as f64 * 0.25)).sin();
                 let centre = CENTER_HZ * 2.0_f64.powf(lfo * self.depth * 2.5);
@@ -80,10 +106,7 @@ impl AudioEffect for Phaser {
                 *sample = (input * dry + signal * wet) as f32;
             }
 
-            self.phase += phase_inc;
-            if self.phase >= 1.0 {
-                self.phase -= 1.0;
-            }
+            self.advance_phase(phase_inc);
         }
     }
 
@@ -318,4 +341,68 @@ fn phaser_declares_ring_out_for_its_filter_and_feedback() {
         }
         assert!(effect.tail_samples() > no_feedback);
     }
+}
+
+#[test]
+fn quiet_phaser_matches_unskipped_processing_across_feedback_and_rate_changes() {
+    const RATE: u32 = 24_000;
+
+    fn compare(phaser: &mut Phaser, reference: &mut Phaser, input: &[f32]) -> Vec<f32> {
+        let mut actual = input.to_vec();
+        let mut expected = input.to_vec();
+        phaser.process(&mut actual, RATE);
+        // Calls shorter than 16 frames always take the sample loop.
+        for block in expected.chunks_mut(14) {
+            reference.process(block, RATE);
+        }
+        assert!(
+            actual
+                .iter()
+                .zip(&expected)
+                .all(|(actual, expected)| actual.to_bits() == expected.to_bits())
+        );
+        assert_eq!(phaser.phase.to_bits(), reference.phase.to_bits());
+        assert_eq!(phaser.state_x, reference.state_x);
+        assert_eq!(phaser.state_y, reference.state_y);
+        assert_eq!(phaser.feedback_state, reference.feedback_state);
+        actual
+    }
+
+    let mut phaser = Phaser::new(RATE);
+    let mut reference = Phaser::new(RATE);
+    for effect in [&mut phaser, &mut reference] {
+        effect.phase = 0.9999;
+        effect.set_param("feedback", 0.7);
+        effect.set_param("rate", 4.25);
+    }
+    let mut silence = vec![0.0; 815];
+    silence[814] = -0.0;
+    let quiet = compare(&mut phaser, &mut reference, &silence);
+    assert_eq!(quiet[814].to_bits(), (-0.0f32).to_bits());
+
+    let mut impulse = [0.0; 64];
+    impulse[..2].copy_from_slice(&[0.4, -0.7]);
+    compare(&mut phaser, &mut reference, &impulse);
+    for effect in [&mut phaser, &mut reference] {
+        effect.set_param("feedback", 0.91);
+        effect.set_param("depth", 0.75);
+        effect.set_param("rate", 9.125);
+        effect.set_param("mix", 0.9);
+    }
+    let tail = compare(&mut phaser, &mut reference, &[0.0; 256]);
+    assert!(tail.iter().any(|&sample| sample != 0.0));
+    for effect in [&mut phaser, &mut reference] {
+        effect.set_param("feedback", 0.0);
+    }
+    compare(&mut phaser, &mut reference, &[0.0; 40_000]);
+    assert_eq!(phaser.state_x, [[0.0; STAGES]; 2]);
+    assert_eq!(phaser.state_y, [[0.0; STAGES]; 2]);
+    assert_eq!(phaser.feedback_state, [0.0; 2]);
+
+    for effect in [&mut phaser, &mut reference] {
+        effect.set_param("rate", 1.75);
+        effect.set_param("mix", 0.4);
+    }
+    compare(&mut phaser, &mut reference, &[0.0; 514]);
+    compare(&mut phaser, &mut reference, &impulse);
 }
