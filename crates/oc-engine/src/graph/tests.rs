@@ -1491,15 +1491,10 @@ fn a_key_that_no_tap_can_satisfy_warns_instead_of_processing_silently() {
         )
         .unwrap();
     oc_dsl::validate(&project).expect("a preset key is undecidable statically");
-    // The warning buffer is process-global; keep another test's drain out
-    // of this test's window.
-    let _serial = crate::render_warnings::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    crate::render_warnings::clear();
-    AudioGraph::try_from_project_with_source_latencies(&project, 48_000, &[])
-        .expect("a keyless tap is a warning, not a build failure");
-    let warnings = crate::render_warnings::take();
+    let warnings = crate::render_warnings::capture_current_thread(|| {
+        AudioGraph::try_from_project_with_source_latencies(&project, 48_000, &[])
+            .expect("a keyless tap is a warning, not a build failure");
+    });
     assert!(
         warnings
             .iter()
@@ -3142,11 +3137,6 @@ fn pdc_aligns_a_merge_to_its_destination_not_the_global_maximum() {
 /// the source: it is a typed diagnostic, and the master stays aligned.
 #[test]
 fn pdc_refuses_a_later_destination_with_a_diagnostic_and_stays_aligned() {
-    // The warning buffer is process-global; keep another test's drain out
-    // of this test's window.
-    let _serial = crate::render_warnings::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
     let frames = 2_600;
     let mut buses = HashMap::new();
     buses.insert("B".to_string(), bus_node(1_024));
@@ -3156,8 +3146,9 @@ fn pdc_refuses_a_later_destination_with_a_diagnostic_and_stays_aligned() {
         buses,
         vec![route_into("B", true), master_route()],
     );
-    crate::render_warnings::clear();
-    graph.refresh_latency_compensation();
+    let warnings = crate::render_warnings::capture_current_thread(|| {
+        graph.refresh_latency_compensation();
+    });
 
     let diagnostics = graph.latency_diagnostics();
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
@@ -3174,7 +3165,7 @@ fn pdc_refuses_a_later_destination_with_a_diagnostic_and_stays_aligned() {
         Err(diagnostics.to_vec())
     );
     assert!(
-        crate::render_warnings::take()
+        warnings
             .iter()
             .any(|warning| warning.contains("1024 samples more latency")),
         "the render must carry the diagnostic as a warning"
@@ -4307,9 +4298,6 @@ fn a_streaming_graph_build_reports_each_hosted_plugin_it_loads() {
 
 #[test]
 fn parallel_dry_and_saturated_internal_stage_align_without_spurious_latency_diagnostic() {
-    let _serial = crate::render_warnings::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
     let frames = 256;
     let mut sat_chain = EffectChain::new();
     let mut sat = oc_dsp::saturator::Saturator::new();
@@ -4336,8 +4324,9 @@ fn parallel_dry_and_saturated_internal_stage_align_without_spurious_latency_diag
         buses,
         vec![master_route(), route_into("\u{1f}stage.1", false)],
     );
-    crate::render_warnings::clear();
-    graph.refresh_latency_compensation();
+    let warnings = crate::render_warnings::capture_current_thread(|| {
+        graph.refresh_latency_compensation();
+    });
 
     assert_eq!(graph.pre_master_latency_samples(), sat_latency);
     assert!(
@@ -4346,8 +4335,8 @@ fn parallel_dry_and_saturated_internal_stage_align_without_spurious_latency_diag
         graph.latency_diagnostics()
     );
     assert!(
-        crate::render_warnings::take().is_empty(),
-        "internal stage bus must not emit spurious render warnings"
+        warnings.is_empty(),
+        "unexpected internal stage warnings: {warnings:?}"
     );
 
     let mut tracks = vec![impulse(frames, 0.5), impulse(frames, 0.5)];

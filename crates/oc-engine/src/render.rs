@@ -2157,66 +2157,43 @@ mod tests {
         assert!(matches!(result, Err(RenderError::Cancelled)));
     }
 
-    /// Cancelling after the first source chunk returns the typed outcome.
+    /// Cancel from a second thread at the first completed source boundary.
     #[test]
     fn a_cancelled_render_returns_a_typed_cancelled() {
-        use crate::render_cancel::{CancelToken, RenderError};
+        use crate::render_cancel::{CancelToken, RenderError, RenderStage};
+        use std::time::{Duration, Instant};
 
-        let project = long_native_project(8);
+        let project = long_native_project(2);
         let token = CancelToken::new();
         let from_progress = token.clone();
-        let mut instances = HashMap::new();
+        let (sent, received) = std::sync::mpsc::channel();
         let result = super::render_full_for_export_with_cancel(
             &project,
             Path::new("unused.sf2"),
             48_000,
             0.0,
-            &mut instances,
+            &mut HashMap::new(),
             None,
             0.0,
             0.0,
             Some(token),
-            Some(Box::new(move |_| from_progress.cancel())),
+            Some(Box::new(move |progress| {
+                if progress.stage == RenderStage::Rendering && progress.fraction > 0.0 {
+                    // A fixed sleep can outlast the entire release render.
+                    std::thread::scope(|scope| {
+                        scope.spawn(|| {
+                            sent.send(Instant::now()).unwrap();
+                            from_progress.cancel();
+                        });
+                    });
+                }
+            })),
         );
-        assert!(matches!(result, Err(RenderError::Cancelled)));
-    }
-
-    /// A render cancelled from another thread stops inside one 256-frame block.
-    #[test]
-    fn a_cancelled_native_render_stops_within_a_block() {
-        use crate::render_cancel::{CancelToken, RenderError};
-        use std::time::{Duration, Instant};
-
-        let project = long_native_project(60);
-        let token = CancelToken::new();
-        let render_token = token.clone();
-        let handle = std::thread::spawn(move || {
-            let mut instances = HashMap::new();
-            super::render_full_for_export_with_cancel(
-                &project,
-                Path::new("unused.sf2"),
-                48_000,
-                0.0,
-                &mut instances,
-                None,
-                0.0,
-                0.0,
-                Some(render_token),
-                None,
-            )
-        });
-        // Wait until the render is past its one-time setup and inside the
-        // source loop, which is the state the dialog's Cancel sees mid-export.
-        std::thread::sleep(Duration::from_millis(500));
-        let cancelled_at = Instant::now();
-        token.cancel();
-        let result = handle.join().expect("render thread must not panic");
-        let latency = cancelled_at.elapsed();
-        eprintln!("measured cancel latency: {latency:?}");
+        let latency = received.try_recv().expect("source progress").elapsed();
         assert!(matches!(result, Err(RenderError::Cancelled)));
         assert!(
             latency < Duration::from_millis(100),
-            "cancel took {latency:?}, more than one block"
+            "cancel took {latency:?}"
         );
     }
 

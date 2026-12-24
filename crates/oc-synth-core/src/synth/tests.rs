@@ -1,4 +1,28 @@
 #[test]
+fn a_stop_after_native_preparation_is_observed_inside_the_first_block() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let cancel = AtomicBool::new(false);
+    let result = super::render_track_with_constructor(
+        &[],
+        256,
+        48_000,
+        super::SynthPatch::default(),
+        120.0,
+        None,
+        Some(&cancel),
+        |patch, tempo| {
+            let synth = super::OpenSynth::new_with_tempo(patch, tempo);
+            // The preflight poll has passed. The loop must check again
+            // before it advances across even one silent block.
+            cancel.store(true, Ordering::SeqCst);
+            Ok(synth)
+        },
+    );
+    assert_eq!(result.unwrap_err(), "render cancelled");
+}
+
+#[test]
 fn normalized_discrete_controls_reach_full_domain() {
     let mut patch = super::SynthPatch::default();
     for key in [
