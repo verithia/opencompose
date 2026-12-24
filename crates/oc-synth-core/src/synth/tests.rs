@@ -4094,6 +4094,43 @@ fn idle_span_advance_matches_sample_iteration_including_sample_and_hold() {
 }
 
 #[test]
+fn long_idle_chaos_matches_the_first_modulated_note_across_block_sizes() {
+    const RATE: u32 = 48_000;
+    const REST: usize = 96_000;
+    for (shape, x10) in [(LfoShapeType::ChaosA, false), (LfoShapeType::ChaosB, true)] {
+        let mut patch = SynthPatch {
+            lfo_shape_type: shape,
+            lfo_rate: 100.0,
+            lfo_rate_x10: x10,
+            lfo_retrigger: false,
+            lfo_sync: false,
+            ..Default::default()
+        };
+        patch.mod_routes[0] = ModRoute {
+            source: ModSource::Lfo,
+            destination: ModDestination::Pitch,
+            amount: 0.5,
+            ..ModRoute::default()
+        };
+        let first_note = |block: usize| {
+            let mut synth = OpenSynth::new(patch.clone());
+            for frame in (0..REST).step_by(block) {
+                synth.advance_idle(block.min(REST - frame), RATE);
+            }
+            synth.note_on(0, 60, 100);
+            let mut samples = [0.0; 1024];
+            synth.render_interleaved(&mut samples, RATE);
+            assert!(samples.iter().any(|sample| sample.abs() > 0.001));
+            samples
+        };
+        let short = first_note(64);
+        for length in [733, IDLE_POLL_FRAMES, REST] {
+            assert_eq!(first_note(length), short, "{shape:?} at {length} frames");
+        }
+    }
+}
+
+#[test]
 fn idle_span_keeps_chaos_advancing() {
     let patch = SynthPatch {
         lfo_shape_type: LfoShapeType::ChaosA,
@@ -4106,10 +4143,11 @@ fn idle_span_keeps_chaos_advancing() {
         iterated.next_stereo(48_000);
     }
     skipped.advance_idle(96_000, 48_000);
-    // Both paths advance 14 cycles = 448 map steps; only rounding differs.
-    let fraction_delta =
-        (iterated.lfo_runtime[0].chaos_frac - skipped.lfo_runtime[0].chaos_frac).rem_euclid(1.0);
-    assert!(fraction_delta.min(1.0 - fraction_delta) < 1e-6);
+    assert_eq!(
+        iterated.lfo_runtime[0].chaos_phase,
+        skipped.lfo_runtime[0].chaos_phase
+    );
+    assert_eq!(iterated.lfo_runtime[0].chaos, skipped.lfo_runtime[0].chaos);
     for synth in [&iterated, &skipped] {
         let output = synth.lfo_runtime[0].output;
         assert!(output.is_finite() && (0.0..=1.0).contains(&output));
@@ -6579,7 +6617,7 @@ fn chaotic_generators_are_bounded_and_not_periodic() {
 #[test]
 fn lfo_rate_accuracy_and_x10() {
     let measured = |rate: f64, x10: bool| {
-        let increment = super::phase_increment(free_lfo_rate(rate, x10), 48_000);
+        let increment = super::phase_increment_scaled(free_lfo_rate(rate, x10), 1.0 / 48_000.0);
         increment as f64 / super::PHASE_SCALE * 48_000.0
     };
     for rate in [1.0, 8.0, 16.0, 100.0] {

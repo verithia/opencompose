@@ -68,6 +68,13 @@ MPE member pitch combines the configured member bend with the zone master's
 two-semitone bend. Both bends track during release. Channels outside the zones
 use the standard two-semitone range.
 
+## Idle modulation
+
+Rendering a silent span advances the same fixed-point LFO clock used for
+active samples. Each cycle of a Chaos LFO advances its map by 32 steps.
+The fractional step carries across block and tempo boundaries. Offline
+rendering polls cancellation at least once per 16,384 skipped frames.
+
 ## API
 
 [`api/oc_synth_core/`](../api/oc_synth_core/index.html).

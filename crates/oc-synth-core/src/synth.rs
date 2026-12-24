@@ -97,8 +97,8 @@ pub const LFO_CURVE_POINTS: usize = 256;
 pub const LFO_SHAPE_POINTS: usize = 480;
 /// Map steps per LFO cycle: 32 keeps the interpolated contour smooth at 100 Hz.
 pub const LFO_CHAOS_STEPS: f64 = 32.0;
-/// Upper bound on map iterations consumed by one advance call (audio-thread guard).
-const LFO_CHAOS_MAX_STEPS: usize = 4096;
+/// Poll offline cancellation even when skipping a long rest.
+const IDLE_POLL_FRAMES: usize = 16_384;
 /// Sync divisions in beats per cycle: 14 octaves of straight/dotted/triplet,
 /// plus one step; entry 22 is one quarter note.
 pub const LFO_SYNC_DIVISIONS: [f64; 43] = sync_division_table();
@@ -4271,48 +4271,30 @@ struct LfoRuntime {
     /// Map values at the current and next iteration, for interpolation.
     chaos_curr: f64,
     chaos_next: f64,
-    /// Fraction of the next map step, in `[0, 1)`.
-    chaos_frac: f64,
+    /// Fraction of a map step in the same fixed-point units as LFO phase.
+    chaos_phase: u64,
 }
 
 impl LfoRuntime {
-    /// Advance the map for one output sample at `rate * LFO_CHAOS_STEPS` per second.
-    fn advance_chaos(&mut self, shape_type: LfoShapeType, rate: f64, inv_sample_rate: f64) {
-        if !matches!(shape_type, LfoShapeType::ChaosA | LfoShapeType::ChaosB) {
-            return;
-        }
-        self.chaos_frac += rate * LFO_CHAOS_STEPS * inv_sample_rate;
-        let steps = self.chaos_frac.floor().max(0.0) as usize;
-        self.chaos_frac -= steps as f64;
-        for _ in 0..steps.min(LFO_CHAOS_MAX_STEPS) {
+    /// For a given LFO increment, advancing any partition of the same
+    /// span crosses exactly the same number of map steps. The integral
+    /// part also covers synced rates above one map step per output frame.
+    fn advance_chaos(&mut self, shape: LfoShapeType, increment: u64, frames: usize) {
+        let step = u128::from(increment) * LFO_CHAOS_STEPS as u128;
+        let phase = u128::from(self.chaos_phase) + u128::from(step as u64) * frames as u128;
+        let count = (step >> 64) * frames as u128 + (phase >> 64);
+        self.chaos_phase = phase as u64;
+        for _ in 0..count {
             self.chaos_curr = self.chaos_next;
-            self.chaos_next = chaos_step(shape_type, &mut self.chaos);
-        }
-    }
-
-    /// Advance the map across a skipped span; the caller supplies whole frames.
-    fn advance_chaos_frames(
-        &mut self,
-        shape_type: LfoShapeType,
-        rate: f64,
-        frames: usize,
-        sample_rate: u32,
-    ) {
-        if !matches!(shape_type, LfoShapeType::ChaosA | LfoShapeType::ChaosB) {
-            return;
-        }
-        self.chaos_frac += rate * LFO_CHAOS_STEPS * frames as f64 / sample_rate.max(1) as f64;
-        let steps = self.chaos_frac.floor().max(0.0) as usize;
-        self.chaos_frac -= steps as f64;
-        for _ in 0..steps.min(LFO_CHAOS_MAX_STEPS) {
-            self.chaos_curr = self.chaos_next;
-            self.chaos_next = chaos_step(shape_type, &mut self.chaos);
+            self.chaos_next = chaos_step(shape, &mut self.chaos);
         }
     }
 
     /// Linear interpolation between the two most recent map values.
     fn chaos_output(&self) -> f64 {
-        (self.chaos_curr + (self.chaos_next - self.chaos_curr) * self.chaos_frac).clamp(0.0, 1.0)
+        (self.chaos_curr
+            + (self.chaos_next - self.chaos_curr) * phase_from_accumulator(self.chaos_phase))
+        .clamp(0.0, 1.0)
     }
 }
 
@@ -6672,7 +6654,10 @@ impl OpenSynth {
         if frames == 0 {
             return;
         }
-        let lfo_increment = phase_increment(self.lfo_rate(), sample_rate);
+        if self.modulator_increments_sample_rate != sample_rate {
+            self.rebuild_modulator_increments(sample_rate);
+        }
+        let lfo_increment = self.modulator_increments[0];
         let total_lfo = self.lfo_phase_accumulator as u128 + lfo_increment as u128 * frames as u128;
         let mut wraps = [0usize; 10];
         wraps[0] = (total_lfo >> 64) as usize;
@@ -6681,9 +6666,8 @@ impl OpenSynth {
         }
         self.lfo_phase_accumulator = total_lfo as u64;
         self.lfo_phase = phase_from_accumulator(self.lfo_phase_accumulator);
-        let extra_rates: [f64; 9] = std::array::from_fn(|index| self.extra_lfo_rate(index));
         for index in 0..9 {
-            let increment = phase_increment(extra_rates[index], sample_rate);
+            let increment = self.modulator_increments[index + 1];
             let total = self.extra_lfo_phase_accumulators[index] as u128
                 + increment as u128 * frames as u128;
             wraps[index + 1] = (total >> 64) as usize;
@@ -6694,7 +6678,7 @@ impl OpenSynth {
             self.extra_lfo_phases[index] =
                 phase_from_accumulator(self.extra_lfo_phase_accumulators[index]);
         }
-        let step_increment = phase_increment(self.step_rate() / 16.0, sample_rate);
+        let step_increment = self.modulator_increments[10];
         let total_step =
             self.step_phase_accumulator as u128 + step_increment as u128 * frames as u128;
         self.step_phase_accumulator = total_step as u64;
@@ -6708,12 +6692,13 @@ impl OpenSynth {
         // Keep the chaotic maps and the LFO phases on the same timeline.
         for index in 0..10 {
             let shape_type = self.lfo_shape_type(index);
-            let rate = if index == 0 {
-                self.lfo_rate()
-            } else {
-                self.extra_lfo_rate(index - 1)
-            };
-            self.lfo_runtime[index].advance_chaos_frames(shape_type, rate, frames, sample_rate);
+            if matches!(shape_type, LfoShapeType::ChaosA | LfoShapeType::ChaosB) {
+                self.lfo_runtime[index].advance_chaos(
+                    shape_type,
+                    self.modulator_increments[index],
+                    frames,
+                );
+            }
         }
     }
 
@@ -6795,7 +6780,7 @@ impl OpenSynth {
         runtime.chaos = seed;
         runtime.chaos_curr = chaos_step(shape_type, &mut runtime.chaos);
         runtime.chaos_next = chaos_step(shape_type, &mut runtime.chaos);
-        runtime.chaos_frac = 0.0;
+        runtime.chaos_phase = 0;
     }
 
     /// Shape every LFO for the current sample; the voice loop only reads outputs.
@@ -6837,13 +6822,8 @@ impl OpenSynth {
                 LfoShapeType::Curve => curve_shape_value(shape, phase),
                 LfoShapeType::Path => path_shape_value(shape, phase),
                 LfoShapeType::ChaosA | LfoShapeType::ChaosB => {
-                    let rate = if index == 0 {
-                        self.lfo_rate()
-                    } else {
-                        self.extra_lfo_rate(index - 1)
-                    };
                     let runtime = &mut self.lfo_runtime[index];
-                    runtime.advance_chaos(shape_type, rate, inv_sample_rate);
+                    runtime.advance_chaos(shape_type, self.modulator_increments[index], 1);
                     runtime.chaos_output()
                 }
                 LfoShapeType::RandomHold => hold.clamp(0.0, 1.0),
@@ -8194,13 +8174,6 @@ fn step_value_at(values: &[f64; 16], phase: f64, smoothing: f64) -> f64 {
 
 const PHASE_SCALE: f64 = 18_446_744_073_709_551_616.0;
 
-fn phase_increment(cycles_per_second: f64, sample_rate: u32) -> u64 {
-    (cycles_per_second.max(0.0) / sample_rate.max(1) as f64 * PHASE_SCALE)
-        .round()
-        .clamp(0.0, u64::MAX as f64) as u64
-}
-
-/// Same accumulator step as `phase_increment`, using a precomputed reciprocal.
 #[inline]
 fn phase_increment_scaled(cycles_per_second: f64, inv_sample_rate: f64) -> u64 {
     (cycles_per_second.max(0.0) * inv_sample_rate * PHASE_SCALE)
@@ -8372,7 +8345,8 @@ fn render_track_with_constructor(
                 .map(|event| event.time_samples as usize)
                 .unwrap_or(total_samples)
                 .min(total_samples)
-                .min(clock_boundary);
+                .min(clock_boundary)
+                .min(frame.saturating_add(IDLE_POLL_FRAMES));
             if next_event_frame > frame {
                 synth.advance_idle(next_event_frame - frame, sample_rate);
                 frame = next_event_frame;
