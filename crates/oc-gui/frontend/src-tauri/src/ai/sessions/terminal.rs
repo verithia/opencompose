@@ -214,10 +214,22 @@ impl Store {
         workspace: &Path,
         raw_path: &str,
     ) -> Result<Value, String> {
+        use crate::project_ownership::{open_directory_handle, still_names_directory};
+
+        let _lock = self.mutation_lock()?;
+        let (dir, mut meta) = self.find(session)?;
+        let workspace_handle =
+            open_directory_handle(workspace).ok_or("Workspace is unavailable")?;
         let canonical_ws = workspace
             .canonicalize()
             .map_err(|_| "Workspace is unavailable".to_owned())?;
         let candidate = Path::new(raw_path);
+        if candidate
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        {
+            return Err("Use a reference audio path inside the project workspace".into());
+        }
         let joined = if candidate.is_absolute() {
             candidate.to_path_buf()
         } else {
@@ -231,10 +243,21 @@ impl Store {
                 "Reference audio path must be a regular file inside the project workspace".into(),
             );
         }
-        let _lock = self.mutation_lock()?;
-        let (dir, mut meta) = self.find(session)?;
+        let parent = canonical
+            .parent()
+            .ok_or("Reference audio parent is unavailable")?;
+        let parent_handle =
+            open_directory_handle(parent).ok_or("Reference audio parent is unavailable")?;
+        let input = oc_audio::bounded_file::open_regular_no_follow(&canonical)
+            .map_err(|_| "Could not open reference audio")?;
+        if !still_names_directory(workspace, &workspace_handle)
+            || !still_names_directory(parent, &parent_handle)
+            || canonical.canonicalize().ok().as_ref() != Some(&canonical)
+        {
+            return Err("Reference audio path changed while opening".into());
+        }
         let mut sweep = super::audition_archive::ArchiveSweep::new(&self.root);
-        let (retained, span) = sweep.attach_reference(&canonical)?;
+        let (retained, span) = sweep.attach_reference(&canonical, input)?;
         let sample_rate = span.sample_rate;
         let retained_str = retained.display().to_string();
         let file_name = canonical

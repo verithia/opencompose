@@ -6,18 +6,19 @@
 //! refusal preserves existing media and receipts. A successful pull stages the
 //! audio, `<stem>.json` credit sidecar and index together, publishes new files
 //! without replacing existing paths, then atomically commits `index.json`.
-//! A repeat pull uses a versioned name when either portable path is occupied.
+//! Identical pulls reuse a verified pair. Changed pulls preserve earlier paths.
 //!
 //! The sidecar is the portable half: it sits next to the audio, so copying the
 //! project folder copies the licence with it. The index is the local half: it
 //! is what a later tool reads instead of walking the folder.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use oc_audio::bounded_file::{BoundedRegularFile, FileAccess, FileStamp, ReadError};
 use same_file::Handle;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -26,12 +27,19 @@ use crate::license::License;
 use crate::model::{Quality, SampleError, SampleItem, SampleKind};
 use crate::provider::SampleFetch;
 
+mod history;
+pub use history::{HistoryPage, MAX_HISTORY_PAGE};
+
 /// Registry written into `<dir>/index.json`. Unknown versions are refused.
 pub const INDEX_SCHEMA: &str = "opencompose.samples.v1";
 /// Schema written into every sidecar.
 pub const SIDECAR_SCHEMA: &str = "opencompose.sample.v1";
 /// Name of the receipt index inside a sample directory.
 pub const INDEX_FILE: &str = "index.json";
+const MAX_INDEX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_VERSION_ATTEMPTS: u64 = 4_096;
+/// Maximum encoded provenance per portable sample.
+pub const MAX_SIDECAR_BYTES: usize = 64 * 1024;
 /// Lock file beside the index; hidden, so it never reads as a sample.
 const INDEX_LOCK_FILE: &str = ".index.lock";
 /// Serialises index updates inside this process. The file lock covers the
@@ -74,6 +82,9 @@ pub struct SampleReceipt {
     /// (non-commercial, no-derivatives, GFDL or unknown).
     #[serde(default)]
     pub licence_accepted: bool,
+    /// True in a pull response when the existing audio and sidecar were reused.
+    #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
+    pub reused: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -117,16 +128,13 @@ impl SampleStore {
     /// replacement exposes either complete generation; both retain their files.
     pub fn receipts(&self) -> Result<Vec<SampleReceipt>, SampleError> {
         let path = self.index_path();
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => {
-                return Err(SampleError::failed(format!(
-                    "failed to read '{}': {error}",
-                    path.display()
-                )));
-            }
+        let file = match BoundedRegularFile::try_open_no_follow(&path, MAX_INDEX_BYTES) {
+            Ok(file) => file,
+            Err(ReadError::Io(FileAccess::Missing, _)) => return Ok(Vec::new()),
+            Err(ReadError::Invalid(_)) => return Err(index_too_large()),
+            Err(ReadError::Io(_, message)) => return Err(SampleError::failed(message)),
         };
+        let bytes = file.read().map_err(SampleError::failed)?;
         let index: Index = serde_json::from_slice(&bytes).map_err(|error| {
             SampleError::failed(format!(
                 "invalid sample index '{}': {error}",
@@ -251,6 +259,34 @@ impl SampleStore {
         let store = Self::new(&dir);
         let _lock = store.lock_index()?;
         let mut samples = store.receipts()?;
+        let mut receipt = SampleReceipt {
+            id: item.id.clone(),
+            provider: item.provider.clone(),
+            name: item.name.clone(),
+            kind: item.kind,
+            duration_seconds: item.duration_seconds,
+            channels: item.channels,
+            sample_rate: item.sample_rate,
+            license: item.license.clone(),
+            attribution: item.attribution.clone(),
+            source_url: item.source_url.clone(),
+            quality: item.quality,
+            file: String::new(),
+            path: String::new(),
+            bytes: bytes.len() as u64,
+            sha256: sha256.clone(),
+            fetched_at: now_seconds(),
+            licence_accepted: item.license.needs_notice() && accept_licence,
+            reused: false,
+        };
+        if let Some(prior) = samples
+            .iter()
+            .find(|prior| prior.provider == item.provider && prior.id == item.id)
+            && let Some(reused) = store.verify_reuse(prior, &receipt, &bytes)
+        {
+            check_store()?;
+            return Ok(reused);
+        }
         let suggested = self.file_name(item);
         let suggested_extension = extension(&suggested).unwrap();
         let compatible = match detected {
@@ -270,32 +306,25 @@ impl SampleStore {
         while dir.join(&file).symlink_metadata().is_ok()
             || sidecar_path(&dir, &file).symlink_metadata().is_ok()
         {
+            if version == MAX_VERSION_ATTEMPTS {
+                return Err(SampleError::refused(
+                    "sample_versions_full",
+                    "The sample folder has no free version name for this item.",
+                ));
+            }
             version += 1;
             file = format!("{base}-{}-{version}.{suffix}", &sha256[..12]);
         }
         let target = dir.join(&file);
-        let receipt = SampleReceipt {
-            id: item.id.clone(),
-            provider: item.provider.clone(),
-            name: item.name.clone(),
-            kind: item.kind,
-            duration_seconds: item.duration_seconds,
-            channels: item.channels,
-            sample_rate: item.sample_rate,
-            license: item.license.clone(),
-            attribution: item.attribution.clone(),
-            source_url: item.source_url.clone(),
-            quality: item.quality,
-            file,
-            path: target.display().to_string(),
-            bytes: bytes.len() as u64,
-            sha256,
-            fetched_at: now_seconds(),
-            licence_accepted: item.license.needs_notice() && accept_licence,
-        };
-        samples.retain(|row| row.id != receipt.id);
+        receipt.file = file;
+        receipt.path = target.display().to_string();
+        samples.retain(|row| row.id != receipt.id || row.provider != receipt.provider);
         samples.push(receipt.clone());
-        samples.sort_by(|left, right| left.id.cmp(&right.id));
+        samples.sort_by(|left, right| {
+            left.id
+                .cmp(&right.id)
+                .then(left.provider.cmp(&right.provider))
+        });
         let index = Index {
             schema: INDEX_SCHEMA.to_string(),
             samples,
@@ -304,15 +333,22 @@ impl SampleStore {
             schema: SIDECAR_SCHEMA.to_string(),
             sample: receipt.clone(),
         };
+        let index_bytes = json_document(&index)?;
+        if index_bytes.len() > MAX_INDEX_BYTES {
+            return Err(index_too_large());
+        }
+        let sidecar_bytes = json_document(&sidecar)?;
+        if sidecar_bytes.len() > MAX_SIDECAR_BYTES {
+            return Err(SampleError::refused(
+                "sample_receipt_too_large",
+                "The sample receipt exceeds 64 KiB.",
+            ));
+        }
         check_store()?;
         let mut stage = StagedPull::new(&dir).map_err(store_io)?;
         stage.write("audio", &bytes).map_err(store_io)?;
-        stage
-            .write("sidecar", &json_document(&sidecar)?)
-            .map_err(store_io)?;
-        stage
-            .write("index", &json_document(&index)?)
-            .map_err(store_io)?;
+        stage.write("sidecar", &sidecar_bytes).map_err(store_io)?;
+        stage.write("index", &index_bytes).map_err(store_io)?;
         check_store()?;
         stage.publish(
             &target,
@@ -320,6 +356,71 @@ impl SampleStore {
             &store.index_path(),
         )?;
         Ok(receipt)
+    }
+
+    fn verify_reuse(
+        &self,
+        prior: &SampleReceipt,
+        current: &SampleReceipt,
+        downloaded: &[u8],
+    ) -> Option<SampleReceipt> {
+        // An index points to a candidate; the portable receipt and bytes must
+        // independently match the fresh pull. Never use a stored absolute path.
+        if !prior
+            .file
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+            || !extension(&prior.file)
+                .is_some_and(|suffix| AUDIO_EXTENSIONS.contains(&suffix.as_str()))
+        {
+            return None;
+        }
+        let audio = self.dir.join(&prior.file);
+        let mut expected = current.clone();
+        expected.file = prior.file.clone();
+        expected.path = audio.display().to_string();
+        expected.fetched_at = prior.fetched_at;
+        let mut indexed = prior.clone();
+        indexed.path.clone_from(&expected.path);
+        if indexed != expected {
+            return None;
+        }
+
+        let sidecar_path = sample_sidecar_path(&audio);
+        let sidecar =
+            BoundedRegularFile::try_open_no_follow(&sidecar_path, MAX_SIDECAR_BYTES).ok()?;
+        let sidecar_stamp = FileStamp::read(sidecar.handle()).ok()?;
+        let (serialized, sidecar_file) = sidecar.read_with_handle().ok()?;
+        let mut saved = decode_sidecar(&serialized)?;
+        saved.path.clone_from(&expected.path);
+        if saved != expected {
+            return None;
+        }
+
+        let file = BoundedRegularFile::try_open_no_follow(&audio, downloaded.len()).ok()?;
+        if file.metadata().len() != expected.bytes {
+            return None;
+        }
+        let audio_stamp = FileStamp::read(file.handle()).ok()?;
+        let mut input = file.handle();
+        let mut buffer = [0; 32 * 1024];
+        for chunk in downloaded.chunks(buffer.len()) {
+            let observed = &mut buffer[..chunk.len()];
+            input.read_exact(observed).ok()?;
+            if observed != chunk {
+                return None;
+            }
+        }
+        if input.read(&mut buffer[..1]).ok()? != 0
+            || !still_names_stamp(&audio, &audio_stamp)
+            || !still_names_stamp(&sidecar_path, &sidecar_stamp)
+            || FileStamp::read(file.handle()).ok()? != audio_stamp
+            || FileStamp::read(&sidecar_file).ok()? != sidecar_stamp
+        {
+            return None;
+        }
+        expected.reused = true;
+        Some(expected)
     }
 
     /// The preferred `<provider>-<slug>-<id hash>.<ext>` path for a new item.
@@ -349,18 +450,33 @@ impl SampleStore {
     /// holds it; dropping the handle releases it.
     fn lock_index(&self) -> Result<fs::File, SampleError> {
         let path = self.dir.join(INDEX_LOCK_FILE);
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|error| {
-                SampleError::failed(format!("failed to open '{}': {error}", path.display()))
-            })?;
+        let open = || -> io::Result<fs::File> {
+            let mut options = fs::OpenOptions::new();
+            options.read(true).write(true);
+            match options.clone().create_new(true).open(&path) {
+                Ok(file) => Ok(file),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    if !path.symlink_metadata()?.file_type().is_file() {
+                        return Err(io::Error::other(
+                            "the sample index lock is not a regular file",
+                        ));
+                    }
+                    options.open(&path)
+                }
+                Err(error) => Err(error),
+            }
+        };
+        let file = open().map_err(store_io)?;
+        let identity = Handle::from_file(file.try_clone().map_err(store_io)?).map_err(store_io)?;
+        if !file.metadata().map_err(store_io)?.is_file() || !still_names_file(&path, &identity) {
+            return Err(store_io(io::Error::other("the sample index lock changed")));
+        }
         file.lock().map_err(|error| {
             SampleError::failed(format!("failed to lock '{}': {error}", path.display()))
         })?;
+        if !still_names_file(&path, &identity) {
+            return Err(store_io(io::Error::other("the sample index lock changed")));
+        }
         Ok(file)
     }
 }
@@ -397,6 +513,13 @@ fn verify_declared(
     Ok(())
 }
 
+fn index_too_large() -> SampleError {
+    SampleError::refused(
+        "sample_index_too_large",
+        "The sample receipt index exceeds 16 MiB.",
+    )
+}
+
 fn store_io(error: io::Error) -> SampleError {
     SampleError::failed(format!("sample publication failed: {error}"))
 }
@@ -409,8 +532,45 @@ fn json_document(value: &impl Serialize) -> Result<Vec<u8>, SampleError> {
     Ok(bytes)
 }
 
+/// The portable receipt stored beside the sample audio.
+pub fn sample_sidecar_path(audio: &Path) -> PathBuf {
+    audio.with_extension("json")
+}
+
 fn sidecar_path(dir: &Path, file: &str) -> PathBuf {
-    dir.join(format!("{}.json", stem(file)))
+    sample_sidecar_path(&dir.join(file))
+}
+
+fn decode_sidecar(bytes: &[u8]) -> Option<SampleReceipt> {
+    if bytes.len() > MAX_SIDECAR_BYTES {
+        return None;
+    }
+    let sidecar: Sidecar = serde_json::from_slice(bytes).ok()?;
+    let sample = sidecar.sample;
+    let file = Path::new(&sample.file);
+    (sidecar.schema == SIDECAR_SCHEMA
+        && file
+            .file_name()
+            .is_some_and(|name| name == file.as_os_str())
+        && extension(&sample.file)
+            .is_some_and(|suffix| AUDIO_EXTENSIONS.contains(&suffix.as_str()))
+        && sample.bytes > 0
+        && sample.bytes <= MAX_SAMPLE_BYTES as u64
+        && sample.sha256.len() == 64
+        && sample.sha256.bytes().all(|b| b.is_ascii_hexdigit()))
+    .then_some(sample)
+}
+
+/// A receipt qualifies for relocation only when it describes these audio bytes.
+pub fn sidecar_matches_audio(bytes: &[u8], file: &Path, audio: &[u8]) -> bool {
+    decode_sidecar(bytes).is_some_and(|sample| {
+        file.file_name()
+            .is_some_and(|name| name == sample.file.as_str())
+            && sample.bytes == audio.len() as u64
+            && sample
+                .sha256
+                .eq_ignore_ascii_case(&hex(&Sha256::digest(audio)))
+    })
 }
 
 /// Staging is private to this pull. Hard links publish complete files while
@@ -535,6 +695,12 @@ fn still_names_file(path: &Path, identity: &Handle) -> bool {
     path.symlink_metadata()
         .is_ok_and(|metadata| metadata.file_type().is_file())
         && Handle::from_path(path).is_ok_and(|current| current == *identity)
+}
+
+fn still_names_stamp(path: &Path, stamp: &FileStamp) -> bool {
+    oc_audio::bounded_file::open_regular_no_follow(path)
+        .and_then(|current| FileStamp::read(&current))
+        .is_ok_and(|current| current == *stamp)
 }
 
 /// File stem without the audio extension, so the sidecar sorts beside the file.
@@ -728,6 +894,22 @@ mod tests {
             bytes.extend_from_slice(&sample.to_le_bytes());
         }
         bytes
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sample_index_lock_refuses_nonregular_entries() {
+        let folder = TempDir::new("index-lock");
+        let store = SampleStore::new(folder.path());
+        let target = folder.path().join("unrelated");
+        let lock = folder.path().join(INDEX_LOCK_FILE);
+        fs::write(&target, b"keep").unwrap();
+        std::os::unix::fs::symlink(&target, &lock).unwrap();
+        assert!(store.lock_index().is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+        fs::remove_file(&lock).unwrap();
+        assert!(store.lock_index().is_ok());
+        assert!(store.lock_index().is_ok());
     }
 
     #[cfg(unix)]
@@ -1000,6 +1182,262 @@ mod tests {
             assert_eq!(fs::read(&receipt.path).unwrap().len() as u64, receipt.bytes);
             assert!(sidecar_path(store.dir(), &receipt.file).is_file());
         }
+    }
+
+    #[test]
+    fn identical_current_downloads_reuse_one_verified_pair_without_rewriting_it() {
+        let temp = TempDir::new("reuse");
+        let store = SampleStore::new(temp.path());
+        let item = item(License::cc0());
+        let fetch = fetch(&wave(&[0, 1]));
+        let first = store.pull(&item, &fetch, false).unwrap();
+        let sidecar = sidecar_path(store.dir(), &first.file);
+        let index_before = fs::read(store.index_path()).unwrap();
+        let sidecar_before = fs::read(&sidecar).unwrap();
+        let again = store.pull(&item, &fetch, false).unwrap();
+        assert_eq!(fetch.urls.lock().unwrap().len(), 2);
+        assert!(!first.reused);
+        assert!(again.reused);
+        assert_eq!(again.path, first.path);
+        assert_eq!(again.fetched_at, first.fetched_at);
+        assert_eq!(serde_json::to_value(&again).unwrap()["reused"], true);
+        assert_eq!(fs::read(store.index_path()).unwrap(), index_before);
+        assert_eq!(fs::read(sidecar).unwrap(), sidecar_before);
+        assert_eq!(store.receipts().unwrap(), vec![first]);
+    }
+
+    #[test]
+    fn quality_license_credit_and_content_changes_create_new_versions() {
+        let temp = TempDir::new("reuse-versions");
+        let store = SampleStore::new(temp.path());
+        let mut item = item(License::cc0());
+        item.quality = Quality::PreviewMp3;
+        let bytes = wave(&[0, 1]);
+        let preview = store.pull(&item, &fetch(&bytes), false).unwrap();
+
+        item.quality = Quality::Original;
+        let original = store.pull(&item, &fetch(&bytes), false).unwrap();
+        assert!(!original.reused);
+        assert_ne!(original.path, preview.path);
+        item.license = License::unknown("Fixture terms");
+        assert_eq!(
+            store.pull(&item, &fetch(&bytes), false).unwrap_err().code(),
+            Some("licence_notice")
+        );
+        let licensed = store.pull(&item, &fetch(&bytes), true).unwrap();
+        assert!(!licensed.reused);
+        assert_ne!(licensed.path, original.path);
+        assert!(licensed.licence_accepted);
+        assert_eq!(
+            store.pull(&item, &fetch(&bytes), false).unwrap_err().code(),
+            Some("licence_notice")
+        );
+
+        item.attribution = "Updated fixture credit".into();
+        let credited = store.pull(&item, &fetch(&bytes), true).unwrap();
+        assert!(!credited.reused);
+        assert_ne!(credited.path, licensed.path);
+        let changed = store.pull(&item, &fetch(&wave(&[1, 1])), true).unwrap();
+        assert!(!changed.reused);
+        assert_ne!(changed.path, credited.path);
+        for receipt in [preview, original, licensed, credited] {
+            assert_eq!(fs::read(&receipt.path).unwrap(), bytes);
+            assert!(sidecar_path(store.dir(), &receipt.file).is_file());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reuse_refuses_symlinks_forged_metadata_and_damaged_audio_without_overwriting_them() {
+        for problem in [
+            "audio alias",
+            "sidecar alias",
+            "credit",
+            "damaged audio",
+            "path",
+        ] {
+            let temp = TempDir::new("reuse-untrusted");
+            let store = SampleStore::new(temp.path());
+            let item = item(License::cc0());
+            let fetch = fetch(&wave(&[0, 1]));
+            let first = store.pull(&item, &fetch, false).unwrap();
+            let original = Path::new(&first.path);
+            let sidecar = sidecar_path(store.dir(), &first.file);
+            match problem {
+                "audio alias" | "sidecar alias" => {
+                    let public = if problem == "audio alias" {
+                        original
+                    } else {
+                        &sidecar
+                    };
+                    let other = temp.path().join("other");
+                    fs::rename(public, &other).unwrap();
+                    std::os::unix::fs::symlink(other, public).unwrap();
+                }
+                "credit" => {
+                    let mut invalid = first.clone();
+                    invalid.attribution = "Different credit".into();
+                    fs::write(
+                        &sidecar,
+                        json_document(&Sidecar {
+                            schema: SIDECAR_SCHEMA.into(),
+                            sample: invalid,
+                        })
+                        .unwrap(),
+                    )
+                    .unwrap();
+                }
+                "damaged audio" => fs::write(original, wave(&[0, 2])).unwrap(),
+                "path" => {
+                    let mut invalid = first.clone();
+                    invalid.file = "../foreign.wav".into();
+                    fs::write(
+                        store.index_path(),
+                        json_document(&Index {
+                            schema: INDEX_SCHEMA.into(),
+                            samples: vec![invalid],
+                        })
+                        .unwrap(),
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let audio_before = fs::read(original).unwrap();
+            let sidecar_before = fs::read(&sidecar).unwrap();
+            let again = store.pull(&item, &fetch, false).unwrap();
+            assert!(!again.reused, "{problem}");
+            assert_ne!(again.path, first.path, "{problem}");
+            assert_eq!(fs::read(original).unwrap(), audio_before);
+            assert_eq!(fs::read(&sidecar).unwrap(), sidecar_before);
+        }
+    }
+
+    #[test]
+    fn concurrent_identical_pulls_publish_one_pair() {
+        let folder = TempDir::new("reuse-concurrent");
+        let store = SampleStore::new(folder.path());
+        let item = item(License::cc0());
+        let fetch = fetch(&wave(&[0, 1]));
+        let ready = std::sync::Barrier::new(2);
+        let pull = || {
+            ready.wait();
+            store.pull(&item, &fetch, false).unwrap()
+        };
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(pull);
+            let second = pull();
+            (first.join().unwrap(), second)
+        });
+        assert_ne!(first.reused, second.reused);
+        assert_eq!(first.path, second.path);
+        assert_eq!(store.receipts().unwrap().len(), 1);
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn history_recovers_verified_versions_without_changing_the_index() {
+        let temp = TempDir::new("history");
+        let store = SampleStore::new(temp.path());
+        let sample = item(License::cc0());
+        let first = store.pull(&sample, &fetch(&wave(&[0, 2])), false).unwrap();
+        let mut second = store.pull(&sample, &fetch(&wave(&[1, 2])), false).unwrap();
+        assert_ne!(first.file, second.file);
+        assert_eq!(store.receipts().unwrap(), vec![second.clone()]);
+
+        fs::write(store.index_path(), b"invalid index").unwrap();
+        let page = store.history_page(0, 1, |_| true, || Ok(())).unwrap();
+        assert_eq!(page.receipts.len(), 1);
+        let remainder = store
+            .history_page(page.next_offset.unwrap(), 1, |_| true, || Ok(()))
+            .unwrap();
+        assert_eq!(remainder.receipts.len(), 1);
+        assert_ne!(page.receipts[0].file, remainder.receipts[0].file);
+        assert_eq!(fs::read(store.index_path()).unwrap(), b"invalid index");
+
+        fs::remove_file(&first.path).unwrap();
+        let second_sidecar = sidecar_path(store.dir(), &second.file);
+        second.path = "../foreign.wav".into();
+        let portable = json_document(&Sidecar {
+            schema: SIDECAR_SCHEMA.into(),
+            sample: second.clone(),
+        })
+        .unwrap();
+        fs::write(&second_sidecar, &portable).unwrap();
+        let page = store.history_page(0, 8, |_| true, || Ok(())).unwrap();
+        assert_eq!(page.receipts.len(), 1);
+        assert_eq!(
+            page.receipts[0].path,
+            store.dir().join(&second.file).display().to_string()
+        );
+
+        second.file = "../foreign.wav".into();
+        let invalid = json_document(&Sidecar {
+            schema: SIDECAR_SCHEMA.into(),
+            sample: second,
+        })
+        .unwrap();
+        fs::write(second_sidecar, invalid).unwrap();
+        assert!(
+            store
+                .history_page(0, 8, |_| true, || Ok(()))
+                .unwrap()
+                .receipts
+                .is_empty()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sample_index_never_follows_a_symlink() {
+        let temp = TempDir::new("index-alias");
+        let store = SampleStore::new(temp.path().join("project"));
+        fs::create_dir(store.dir()).unwrap();
+        let external = temp.path().join("external.json");
+        fs::write(&external, b"secret").unwrap();
+        std::os::unix::fs::symlink(&external, store.index_path()).unwrap();
+        assert!(store.receipts().is_err());
+        assert_eq!(fs::read(external).unwrap(), b"secret");
+    }
+
+    #[test]
+    fn equal_ids_from_different_providers_keep_both_credits() {
+        let temp = TempDir::new("provider-id");
+        let store = SampleStore::new(temp.path());
+        let mut source = item(License::cc0());
+        let fetch = fetch(&wave(&[0, 1]));
+        let first = store.pull(&source, &fetch, false).unwrap();
+        source.provider = "openverse".into();
+        let second = store.pull(&source, &fetch, false).unwrap();
+        let receipts = store.receipts().unwrap();
+        assert_eq!(receipts.len(), 2);
+        assert!(receipts.contains(&first));
+        assert!(receipts.contains(&second));
+    }
+
+    #[test]
+    fn an_oversized_index_is_refused_without_republishing_it() {
+        let temp = TempDir::new("oversized-index");
+        let store = SampleStore::new(temp.path());
+        let original_size = MAX_INDEX_BYTES as u64 + 1;
+        fs::File::create(store.index_path())
+            .unwrap()
+            .set_len(original_size)
+            .unwrap();
+        let error = store
+            .pull(&item(License::cc0()), &fetch(&wave(&[0, 1])), false)
+            .unwrap_err();
+        assert_eq!(error.code(), Some("sample_index_too_large"));
+        assert_eq!(
+            fs::metadata(store.index_path()).unwrap().len(),
+            original_size
+        );
+        assert!(
+            !store
+                .dir()
+                .join(store.file_name(&item(License::cc0())))
+                .exists()
+        );
     }
 
     #[test]

@@ -7,7 +7,7 @@ import { Dropdown } from "./Dropdown";
 import { EffectsRack } from "./EffectsRack";
 import { FactoryPatchBrowser, type FactoryPatchInfo } from "./FactoryPatchBrowser";
 import { PatchActionDialog } from "./PatchActionDialog";
-import { EXTRA_PRESETS } from "../data/factoryPresets";
+import { FACTORY_PRESETS, factoryParams } from "../data/factoryPresets";
 import { SynthFxEditor } from "./SynthFxEditor";
 import { SynthWaveDisplay } from "./synth/SynthWaveDisplay";
 import { SynthParameterButton } from "./synth/SynthParameterButton";
@@ -140,111 +140,13 @@ function rememberPresetDir(path: string) {
   }
 }
 
-const FACTORY_PATCHES: Record<string, [string, string | null][]> = {
-  Init: [
-    ["osc.a.waveform", "1"], ["osc.a.level", "0.78"], ["osc.a.semitones", "0"],
-    ["osc.a.pulse_width", "0.5"], ["osc.a.wavetable_position", "0"], ["osc.a.warp_mode", "0"], ["osc.a.warp_amount", "0"],
-    ["osc.a.warp_var", "0"], ["osc.a.warp2_mode", "0"], ["osc.a.warp2_amount", "0"], ["osc.a.warp2_var", "0"],
-    ["osc.a.pan", "0"],
-    ["osc.b.waveform", "2"], ["osc.b.level", "0"], ["osc.b.semitones", "0"], ["osc.b.pulse_width", "0.5"], ["osc.b.wavetable_position", "0"], ["osc.b.warp_mode", "0"], ["osc.b.warp_amount", "0"],
-    ["osc.b.warp_var", "0"], ["osc.b.warp2_mode", "0"], ["osc.b.warp2_amount", "0"], ["osc.b.warp2_var", "0"],
-    ["osc.b.unison", "1"], ["osc.b.detune", "0"], ["osc.b.width", "0"], ["osc.b.pan", "0"],
-    ["osc.c.waveform", "1"], ["osc.c.level", "0"], ["osc.c.semitones", "0"], ["osc.c.pulse_width", "0.5"], ["osc.c.wavetable_position", "0"], ["osc.c.warp_mode", "0"], ["osc.c.warp_amount", "0"],
-    ["osc.c.warp_var", "0"], ["osc.c.warp2_mode", "0"], ["osc.c.warp2_amount", "0"], ["osc.c.warp2_var", "0"],
-    ["osc.c.unison", "1"], ["osc.c.detune", "0"], ["osc.c.width", "0"], ["osc.c.pan", "0"],
-    ["sub.level", "0"], ["sub.waveform", "0"], ["sub.semitones", "-12"],
-    ["sub.fine", "0"], ["sub.pan", "0"], ["sub.initial_phase", "0"], ["sub.contiguous_phase", "0"],
-    ["noise.level", "0"], ["ring.level", "0"],
-    ["unison.voices", "2"], ["unison.detune", "7"], ["unison.width", "0.55"], ["output.gain", "0.22"],
-    ["filter.mode", "0"], ["filter.model", "0"], ["filter.cutoff", "12000"], ["filter.resonance", "0.15"], ["filter.drive", "0"], ["filter.wet", "1"], ["filter.keytrack", "0.25"], ["filter.keytrack.origin", "60"], ["filter.env.amount", "0"],
-    ["filter.routing", "0"],
-    ["filter2.enabled", "0"], ["filter2.mode", "0"], ["filter2.model", "0"], ["filter2.cutoff", "12000"], ["filter2.resonance", "0"], ["filter2.drive", "0"], ["filter2.wet", "1"],
-    ["filter_env.attack", "0.01"], ["filter_env.decay", "0.2"], ["filter_env.sustain", "0"], ["filter_env.release", "0.25"], ["filter_env.curve", "0"],
-    ["amp.attack", "0.008"], ["amp.decay", "0.16"], ["amp.sustain", "0.72"], ["amp.release", "0.28"], ["amp.curve", "0"],
-    ["velocity.to_amp", "1"],
-    ["voice.mono", "0"], ["voice.polyphony", "16"], ["voice.legato", "1"], ["voice.glide", "0.08"], ["quality.oversampling", "1"],
-    ["osc.start_phase", "0"], ["osc.random_phase", "0"],
-    ["tuning.reference_hz", "440"], ["tuning.transpose", "0"], ["tuning.fine", "0"],
-    ["lfo.shape", "0"], ["lfo.retrigger", "0"], ["lfo.sync", "0"], ["lfo.division", "2"], ["lfo.sync_div", "22"], ["lfo.rate", "5.2"], ["lfo.pitch", "0"],
-    ["lfo.smooth", "0"], ["lfo.rise", "0"], ["lfo.delay", "0"], ["lfo.bend", "0"], ["lfo.phase", "0"], ["lfo.rate_x10", "0"],
-    ["env3.attack", "0.008"], ["env3.decay", "0.16"], ["env3.sustain", "0.72"], ["env3.release", "0.28"], ["env3.curve", "0"],
-    ["env4.attack", "0.008"], ["env4.decay", "0.16"], ["env4.sustain", "0.72"], ["env4.release", "0.28"], ["env4.curve", "0"],
-    ["lfo2.shape", "0"], ["lfo2.retrigger", "0"], ["lfo2.sync", "0"], ["lfo2.division", "2"], ["lfo2.sync_div", "22"], ["lfo2.rate", "5.2"],
-    ["lfo2.smooth", "0"], ["lfo2.rise", "0"], ["lfo2.delay", "0"], ["lfo2.bend", "0"], ["lfo2.phase", "0"], ["lfo2.rate_x10", "0"],
-    ["lfo3.shape", "0"], ["lfo3.retrigger", "0"], ["lfo3.sync", "0"], ["lfo3.division", "2"], ["lfo3.sync_div", "22"], ["lfo3.rate", "5.2"],
-    ["lfo3.smooth", "0"], ["lfo3.rise", "0"], ["lfo3.delay", "0"], ["lfo3.bend", "0"], ["lfo3.phase", "0"], ["lfo3.rate_x10", "0"],
-    ["lfo4.shape", "0"], ["lfo4.retrigger", "0"], ["lfo4.sync", "0"], ["lfo4.division", "2"], ["lfo4.sync_div", "22"], ["lfo4.rate", "5.2"],
-    ["lfo4.smooth", "0"], ["lfo4.rise", "0"], ["lfo4.delay", "0"], ["lfo4.bend", "0"], ["lfo4.phase", "0"], ["lfo4.rate_x10", "0"],
-    ["lfo5.shape", "0"], ["lfo5.retrigger", "0"], ["lfo5.sync", "0"], ["lfo5.division", "2"], ["lfo5.sync_div", "22"], ["lfo5.rate", "5.2"],
-    ["lfo5.smooth", "0"], ["lfo5.rise", "0"], ["lfo5.delay", "0"], ["lfo5.bend", "0"], ["lfo5.phase", "0"], ["lfo5.rate_x10", "0"],
-    ["lfo6.shape", "0"], ["lfo6.retrigger", "0"], ["lfo6.sync", "0"], ["lfo6.division", "2"], ["lfo6.sync_div", "22"], ["lfo6.rate", "5.2"],
-    ["lfo6.smooth", "0"], ["lfo6.rise", "0"], ["lfo6.delay", "0"], ["lfo6.bend", "0"], ["lfo6.phase", "0"], ["lfo6.rate_x10", "0"],
-    ["lfo7.shape", "0"], ["lfo7.retrigger", "0"], ["lfo7.sync", "0"], ["lfo7.division", "2"], ["lfo7.sync_div", "22"], ["lfo7.rate", "5.2"],
-    ["lfo7.smooth", "0"], ["lfo7.rise", "0"], ["lfo7.delay", "0"], ["lfo7.bend", "0"], ["lfo7.phase", "0"], ["lfo7.rate_x10", "0"],
-    ["lfo8.shape", "0"], ["lfo8.retrigger", "0"], ["lfo8.sync", "0"], ["lfo8.division", "2"], ["lfo8.sync_div", "22"], ["lfo8.rate", "5.2"],
-    ["lfo8.smooth", "0"], ["lfo8.rise", "0"], ["lfo8.delay", "0"], ["lfo8.bend", "0"], ["lfo8.phase", "0"], ["lfo8.rate_x10", "0"],
-    ["lfo9.shape", "0"], ["lfo9.retrigger", "0"], ["lfo9.sync", "0"], ["lfo9.division", "2"], ["lfo9.sync_div", "22"], ["lfo9.rate", "5.2"],
-    ["lfo9.smooth", "0"], ["lfo9.rise", "0"], ["lfo9.delay", "0"], ["lfo9.bend", "0"], ["lfo9.phase", "0"], ["lfo9.rate_x10", "0"],
-    ["lfo10.shape", "0"], ["lfo10.retrigger", "0"], ["lfo10.sync", "0"], ["lfo10.division", "2"], ["lfo10.sync_div", "22"], ["lfo10.rate", "5.2"],
-    ["lfo10.smooth", "0"], ["lfo10.rise", "0"], ["lfo10.delay", "0"], ["lfo10.bend", "0"], ["lfo10.phase", "0"], ["lfo10.rate_x10", "0"],
-    ["wavetable.file", null], ["open_synth_state_file", null],
-    ["step.rate", "4"], ["step.sync", "1"], ["step.division", "0"], ["step.smoothing", "0"],
-  ],
-  "Neon Bass": [
-    ["osc.a.waveform", "1"], ["osc.a.level", "0.74"], ["osc.b.waveform", "2"],
-    ["osc.b.level", "0.22"], ["osc.b.semitones", "-12"], ["sub.level", "0.42"], ["noise.level", "0.01"],
-    ["filter.cutoff", "740"], ["filter.resonance", "0.32"], ["filter.env.amount", "3.8"], ["filter.keytrack", "0.18"],
-    ["filter_env.attack", "0.004"], ["filter_env.decay", "0.24"], ["filter_env.sustain", "0.08"], ["filter_env.release", "0.18"],
-    ["amp.attack", "0.004"], ["amp.decay", "0.18"], ["amp.sustain", "0.62"], ["amp.release", "0.14"],
-    ["voice.mono", "1"], ["voice.legato", "1"], ["voice.glide", "0.07"], ["output.gain", "0.26"],
-  ],
-  "Glass Pad": [
-    ["osc.a.waveform", "4"], ["osc.a.wavetable_position", "0.58"], ["osc.a.level", "0.58"], ["osc.b.waveform", "0"],
-    ["osc.b.level", "0.32"], ["osc.b.semitones", "12"], ["noise.level", "0.035"], ["unison.detune", "14"],
-    ["filter.cutoff", "4200"], ["filter.resonance", "0.2"], ["filter.env.amount", "1.4"],
-    ["amp.attack", "0.72"], ["amp.decay", "1.4"], ["amp.sustain", "0.78"], ["amp.release", "3.2"],
-    ["voice.mono", "0"], ["lfo.sync", "1"], ["lfo.sync_div", "16"], ["mod.1.source", "0"], ["mod.1.destination", "4"], ["mod.1.amount", "0.2"],
-  ],
-  "Pulse Pluck": [
-    ["osc.a.waveform", "2"], ["osc.a.level", "0.68"], ["osc.b.waveform", "1"], ["osc.b.level", "0.17"],
-    ["filter.cutoff", "1800"], ["filter.resonance", "0.44"], ["filter.env.amount", "4.6"],
-    ["filter_env.attack", "0"], ["filter_env.decay", "0.16"], ["filter_env.sustain", "0"], ["filter_env.release", "0.12"],
-    ["amp.attack", "0"], ["amp.decay", "0.22"], ["amp.sustain", "0.12"], ["amp.release", "0.18"], ["voice.mono", "0"],
-  ],
-};
-
-// The authored presets are plain overrides on Init, so they join the same table the
-// loader reads and inherit its macro/step/modulation resets.
-const FACTORY_PATCH_INFO = new Map<string, FactoryPatchInfo>();
-for (const preset of EXTRA_PRESETS) {
-  FACTORY_PATCHES[preset.name] = preset.params;
-  FACTORY_PATCH_INFO.set(preset.name, { name: preset.name, category: preset.category });
-}
-
-function factoryParams(name: string): [string, string | null][] {
-  const resetModulation: [string, string][] = [];
-  // An empty rack keeps a preset without FX from inheriting the last one's chain.
-  resetModulation.push(["fx.count", "0"]);
-  for (let macro = 1; macro <= 8; macro += 1) resetModulation.push([`macro.${macro}`, "0"]);
-  for (let step = 1; step <= 16; step += 1) resetModulation.push([`step.${step}`, "0"]);
-  // Init carries the env 3/4 and LFO 2–10 defaults; every one of the 64 matrix
-  // slots still needs an explicit reset so stale routes never survive a load.
-  for (let route = 1; route <= MATRIX_SLOTS; route += 1) {
-    resetModulation.push([`mod.${route}.source`, "0"], [`mod.${route}.destination`, "0"], [`mod.${route}.amount`, "0"]);
-  }
-  const merged = new Map<string, string | null>();
-  for (const [key, value] of [...FACTORY_PATCHES.Init, ...resetModulation, ...(FACTORY_PATCHES[name] ?? [])]) {
-    merged.set(key, value);
-  }
-  return [...merged];
-}
+const FACTORY_PATCH_INFO = new Map<string, FactoryPatchInfo>(
+  FACTORY_PRESETS.map(({ name, category }) => [name, { name, category }]),
+);
 
 /** Browser rows: the factory bank first, then the user library. */
 function factoryPatchInfos(library: FactoryPatchInfo[]): FactoryPatchInfo[] {
-  return [
-    ...Object.keys(FACTORY_PATCHES).map((name) => FACTORY_PATCH_INFO.get(name) ?? { name }),
-    ...library,
-  ];
+  return [...FACTORY_PATCH_INFO.values(), ...library];
 }
 
 function storedValue(preset: PresetDef, name: string, fallback: number): number {

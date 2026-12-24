@@ -9,7 +9,9 @@ use crate::tool_registry::arguments::ToolArguments;
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Query {
-    #[schemars(description = "builtin.open_synth; omit for mixer effects")]
+    #[schemars(
+        description = "builtin.open_synth, builtin.sampler, or builtin.drumkit; omit for mixer effects"
+    )]
     instrument: Option<String>,
     #[schemars(description = "Project parameter key prefix, e.g. osc.a. or filter.")]
     prefix: Option<String>,
@@ -36,6 +38,7 @@ pub(crate) fn catalog(args: &Value) -> Result<Value, String> {
 }
 
 pub(crate) fn catalog_request(q: &Query) -> Result<Value, String> {
+    use oc_device_schema::sampler::SAMPLER_PLUGIN_ID;
     use oc_engine::dsp::schema::synth;
     let Some(instrument) = q.instrument.as_deref() else {
         if q.prefix.is_some()
@@ -65,10 +68,42 @@ pub(crate) fn catalog_request(q: &Query) -> Result<Value, String> {
         }
         return Ok(value);
     };
-    if instrument != synth::SYNTH_PLUGIN_ID {
-        return Err(
-            "Supported instrument: builtin.open_synth; omit arguments for mixer devices".into(),
-        );
+    match instrument {
+        synth::SYNTH_PLUGIN_ID => {}
+        SAMPLER_PLUGIN_ID | oc_dsl::DRUMKIT_PLUGIN_ID => {
+            if [&q.prefix, &q.query, &q.group].iter().any(|filter| filter.is_some())
+                || q.offset.is_some()
+                || q.limit.is_some()
+            {
+                return Err("Sampler and drum kit metadata are small unfiltered lists. Specify only instrument.".into());
+            }
+            return Ok(if instrument == SAMPLER_PLUGIN_ID {
+                json!({
+                    "instrument": instrument,
+                    "source_keys": oc_device_schema::sampler::SOURCE_KEYS,
+                    "usage": "Use a builtin preset with one source key in params. Inline SFZ text, an SFZ path, and a single sample path are accepted in the listed precedence. SFZ regions reference WAV or FLAC files.",
+                    "sfz_envelope_release_shape": oc_device_schema::sampler::RELEASE_SHAPE,
+                })
+            } else {
+                use oc_synth::drumkit::VoiceKind;
+                let default_pads: Vec<_> = oc_dsl::instruments::DEFAULT_DRUM_PADS
+                    .iter()
+                    .map(|&(name, note, voice)| json!({"name": name, "midi_note": note, "voice": voice}))
+                    .collect();
+                let gm_voices: Vec<_> = (0..=127)
+                    .filter_map(|note| VoiceKind::from_note(note)
+                        .map(|voice| json!({"midi_note": note, "voice": voice.as_str()})))
+                    .collect();
+                json!({
+                    "instrument": instrument,
+                    "default_pads": default_pads,
+                    "voices": VoiceKind::NAMES,
+                    "gm_voice_fallbacks": gm_voices,
+                    "usage": "Declare explicit pads in an authored @kit before referring to them in clips. Each pad can use a synthesized voice or a sample file. The default_pads are the score-mode fallback kit.",
+                })
+            });
+        }
+        _ => return Err("Supported instruments: builtin.open_synth, builtin.sampler, builtin.drumkit. Omit instrument for mixer devices.".into()),
     }
     let limit = q.limit.unwrap_or(24);
     if !(1..=64).contains(&limit) {
@@ -192,7 +227,7 @@ pub(crate) fn catalog_request(q: &Query) -> Result<Value, String> {
         "primary":catalog.primary,
         "entries":page, "enums":enums, "total":total, "offset":offset, "limit":limit,
         "next_offset": if end < total { Some(end) } else { None },
-        "usage":"Concrete parameter ids/aliases and indexed family fields are project keys; use presets_set_params to apply. Status distinguishes working, partial, noOp and unreachable controls. Defaults are schema defaults, not current preset values."}),
+        "usage":"Concrete parameter ids/aliases and indexed family fields are project keys; In clip mode, use project_extract to read the authored preset and edit_subtree to apply changes. In score mode, use presets_set_params. Status distinguishes working, partial, noOp and unreachable controls. Defaults are schema defaults, not current preset values."}),
     )
 }
 
@@ -263,6 +298,28 @@ pub(crate) fn validate_synth_changes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exposes_sampler_sources_and_distinguishes_default_pads_from_gm_fallbacks() {
+        let sampler = catalog(&json!({"instrument": "builtin.sampler"})).unwrap();
+        assert_eq!(
+            sampler["source_keys"],
+            json!(oc_device_schema::sampler::SOURCE_KEYS)
+        );
+        let kit = catalog(&json!({"instrument": "builtin.drumkit"})).unwrap();
+        assert_eq!(kit["default_pads"].as_array().unwrap().len(), 7);
+        assert_eq!(
+            kit["default_pads"][0],
+            json!({"name":"kick","midi_note":36,"voice":"kick"})
+        );
+        assert!(
+            kit["gm_voice_fallbacks"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"midi_note":35,"voice":"kick"}))
+        );
+        assert!(catalog(&json!({"instrument":"builtin.drumkit","offset":1})).is_err());
+    }
+
     #[test]
     fn inherited_synth_edits_reject_unknown_keys_and_allow_legacy_repairs() {
         let before = oc_dsl::parse("@project\n@preset base\n  params: {env.3.decay: 0.2}\n@preset child\n  source: builtin\n  plugin: \"builtin.open_synth\"\n  extends: base\n").unwrap();

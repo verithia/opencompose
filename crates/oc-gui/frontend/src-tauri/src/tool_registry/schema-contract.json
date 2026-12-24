@@ -158,6 +158,23 @@
     "inputSchema": {
       "additionalProperties": false,
       "description": "Estimate attack times in the original media of a project clip or retained conversation audio file, before offset, stretch, or warp. Returns source duration, timing resolution, analyzed end, and candidate source_seconds ranked by strength. Supply exactly one of clip_index, clip_id (for clip-project sample clips), or path (retained render/reference).",
+      "oneOf": [
+        {
+          "required": [
+            "clip_index"
+          ]
+        },
+        {
+          "required": [
+            "clip_id"
+          ]
+        },
+        {
+          "required": [
+            "path"
+          ]
+        }
+      ],
       "properties": {
         "clip_id": {
           "description": "Authored sample clip ID from project_get in a clip project",
@@ -191,10 +208,10 @@
     "name": "audio_clip_transients"
   },
   {
-    "description": "Import up to 64 same-origin mono or stereo WAV stems and one optional MIDI file into a saved project with no tracks or sections. Supply explicit project-relative paths inside handoff/, where the operator staged the exports. WAVs start at 1:1 with source speed and leading silence intact. Stereo files use unity-gain balance at center, including dual-mono prints. MIDI sets the project clock and starts muted, with raw key gates and separate sustain lanes by channel. Use the current revision from project_get. Conflicting Broadcast WAV start timestamps are refused. Returns revision, import counts and the number of timestamped stems. Missing timestamps leave common origin unverified. Inspect with audio_clips_list, then verify alignment before editing.",
+    "description": "Import up to 64 same-origin mono or stereo WAV stems and one optional MIDI file into a saved project with no tracks or sections. Supply explicit project-relative paths inside handoff/, where the operator staged the exports. WAVs start at 1:1 with source speed and leading silence intact. Stereo files use unity-gain balance at center, including dual-mono prints. MIDI sets the project clock and starts muted, with raw key gates and separate sustain lanes by channel. Use the current revision from project_get. Conflicting Broadcast WAV start timestamps are refused. Returns revision, import counts and the number of timestamped stems. Missing timestamps leave common origin unverified. Inspect with project_get, then verify alignment before editing.",
     "inputSchema": {
       "additionalProperties": false,
-      "description": "Import up to 64 same-origin mono or stereo WAV stems and one optional MIDI file into a saved project with no tracks or sections. Supply explicit project-relative paths inside handoff/, where the operator staged the exports. WAVs start at 1:1 with source speed and leading silence intact. Stereo files use unity-gain balance at center, including dual-mono prints. MIDI sets the project clock and starts muted, with raw key gates and separate sustain lanes by channel. Use the current revision from project_get. Conflicting Broadcast WAV start timestamps are refused. Returns revision, import counts and the number of timestamped stems. Missing timestamps leave common origin unverified. Inspect with audio_clips_list, then verify alignment before editing.",
+      "description": "Import up to 64 same-origin mono or stereo WAV stems and one optional MIDI file into a saved project with no tracks or sections. Supply explicit project-relative paths inside handoff/, where the operator staged the exports. WAVs start at 1:1 with source speed and leading silence intact. Stereo files use unity-gain balance at center, including dual-mono prints. MIDI sets the project clock and starts muted, with raw key gates and separate sustain lanes by channel. Use the current revision from project_get. Conflicting Broadcast WAV start timestamps are refused. Returns revision, import counts and the number of timestamped stems. Missing timestamps leave common origin unverified. Inspect with project_get, then verify alignment before editing.",
       "properties": {
         "expected_revision": {
           "description": "Project revision guard; the call fails if the project moved to another revision",
@@ -2476,6 +2493,10 @@
           "minimum": 0.0,
           "type": "integer"
         },
+        "id": {
+          "description": "Inspect a bundled or installed SoundFont by its listed id",
+          "type": "string"
+        },
         "limit": {
           "description": "Programs per page, default 32, clamped to 1..64",
           "minimum": 0.0,
@@ -2537,7 +2558,7 @@
     "name": "soundfonts_remove"
   },
   {
-    "description": "Search the user's own sound folders and several external sample markets at once for drum one-shots, loops, vocals, FX and instrument phrases. The first page lists matching files from this computer first (provider local, id local:<path>, at most 10, summarised in the local field); prefer them, since they need no download and no licence. kind and the duration bounds apply to them; commercial_ok, channels and tags do not. This build hosts no catalogue. Markets with local debug plugins: openverse (an aggregator over Freesound, Jamendo, Wikimedia and others; no key), wikimedia-commons (no key), internet-archive (no key), freesound (needs FREESOUND_API_KEY or the org.opencompose.samples/freesound keyring item; a Freesound OAuth2 connection in External Sources preferences pulls the original, otherwise the 128 kbps preview), jamendo (needs JAMENDO_CLIENT_ID or the jamendo keyring item). Looperman, Splice, SampleSwap, SoundBible, Mixkit, Pixabay, Sample Focus, Bedroom Producers Blog and Cymatics are reported as unavailable with the reason and are never scraped. Each item carries its provider, id, kind, duration, licence, credit line and license_ok: CC0, public domain, CC BY and CC BY-SA need no confirmation; non-commercial, no-derivatives, GFDL and community licences are free to pull once the caller passes accept_licence to sample_pull. Every requested market appears in the providers array with available and reason, even when it could not answer, and a failing market is reported per page. A failing market's page carries a typed error_kind and skip_reason beside its message. Page with the opaque cursor from the previous result: pass it back as cursor to continue each market at its own position; next_offset still works for older callers. commercial_ok keeps only licences that allow commercial use. Read-only; downloads nothing. Name the markets with `providers` and keep `limit` small: a market that cannot be reached costs up to 15 seconds, so repeating the same broad query is the slowest thing this panel can do.",
+    "description": "Search the user's own sound folders and several external sample markets at once for drum one-shots, loops, vocals, FX and instrument phrases. The first page lists matching files from this computer first (provider local, id local:<path>, at most 10, summarised in the local field); Prefer authorized local files when they fit, since they need no download. Local rows do not report licence terms. kind and the duration bounds apply to them; commercial_ok, channels and tags do not. Use a providers array containing only local for a local-only search; an empty query browses the configured folders. Name at most 32 provider selectors. To reuse verified media already pulled into your project, use only the project provider selector with query, offset and limit. Use the returned media_path directly. Online markets require configured local plugins in debug builds. Supported plugin adapters: openverse (an aggregator over Freesound, Jamendo, Wikimedia and others; no key), wikimedia-commons (no key), internet-archive (no key), freesound (needs FREESOUND_API_KEY or the org.opencompose.samples/freesound keyring item; a Freesound OAuth2 connection in External Sources preferences pulls the original, otherwise the 128 kbps preview), jamendo (needs JAMENDO_CLIENT_ID or the jamendo keyring item). Looperman, Splice, SampleSwap, SoundBible, Mixkit, Pixabay, Sample Focus, Bedroom Producers Blog and Cymatics are reported as unavailable with the reason and are never scraped. Each item carries its provider, id, kind, duration, licence, credit line and license_ok: CC0, public domain, CC BY and CC BY-SA need no confirmation; non-commercial, no-derivatives, GFDL and community licences require user acceptance through accept_licence on sample_pull. Every requested market appears in the providers array with available and reason, even when it could not answer, and a failing market is reported per page. A failing market's page carries a typed error_kind and skip_reason beside its message. Page with the opaque cursor from the previous result: pass it back as cursor to continue each market at its own position; next_offset still works for older callers. commercial_ok keeps only licences that allow commercial use. Read-only; downloads nothing. Name the markets with `providers` and keep `limit` small: a market that cannot be reached costs up to 15 seconds, so repeating the same broad query is the slowest thing this panel can do.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -2612,10 +2633,10 @@
     "name": "sample_search"
   },
   {
-    "description": "Download one sample by provider and id from sample_search into the project's media/samples folder and return its path, media path and credit line. A local:<path> id (or provider local) copies that file from the user's sound folders into media/local-samples instead; dest and accept_licence do not apply, and it is refused with outside_folders, not_found or not_audio for a path the search did not list. The licence and attribution are written into a .json sidecar beside the audio and recorded in index.json, so they travel with the project. The id is resolved by the named provider or by its prefix (commons:, openverse:, ia:, freesound:, jamendo:); a file URL always comes from the provider, never from the caller. Pass accept_licence: true after telling the user the licence; a non-free licence (non-commercial, no-derivatives, GFDL, a community licence or an unknown one) is refused with licence_notice and its terms sentence until then, and the receipt records licence_accepted. Refused with provider_unknown for an id no market carries, provider_unavailable for a page-only market or a keyed one without its key, size_mismatch or checksum_mismatch when the declared size or checksum does not match, and project_unsaved when the project has no folder. A Freesound pull fetches the original when an OAuth2 token is stored, otherwise its preview, and quality reports which one landed. Nothing is written on a refusal.",
+    "description": "Download one sample by provider and id from sample_search into the project's media/samples folder and return its path, media path and credit line. A local:<path> id (or provider local) copies that file from the user's sound folders into media/local-samples instead; dest and accept_licence do not apply, and it is refused with outside_folders, not_found or not_audio for a path the search did not list. The licence and attribution are written into a .json sidecar beside the audio and recorded in index.json, so they travel with the project. The id is resolved by the named provider or by its prefix (commons:, openverse:, ia:, freesound:, jamendo:); a file URL always comes from the provider, never from the caller. Pass accept_licence: true after telling the user the licence; a non-free licence (non-commercial, no-derivatives, GFDL, a community licence or an unknown one) is refused with licence_notice and its terms sentence until then, and the receipt records licence_accepted. Refused with provider_unknown for an id no market carries, provider_unavailable for a page-only market or a keyed one without its key, size_mismatch or checksum_mismatch when the declared size or checksum does not match, and project_unsaved when the project has no folder. A Freesound pull fetches the original when an OAuth2 token is stored, otherwise its preview, and quality reports which one landed. Online pulls report reused when a current download matches verified project audio and its receipt. Nothing is written on a refusal.",
     "inputSchema": {
       "additionalProperties": false,
-      "description": "Download one sample by provider and id from sample_search into the project's media/samples folder and return its path, media path and credit line. A local:<path> id (or provider local) copies that file from the user's sound folders into media/local-samples instead; dest and accept_licence do not apply, and it is refused with outside_folders, not_found or not_audio for a path the search did not list. The licence and attribution are written into a .json sidecar beside the audio and recorded in index.json, so they travel with the project. The id is resolved by the named provider or by its prefix (commons:, openverse:, ia:, freesound:, jamendo:); a file URL always comes from the provider, never from the caller. Pass accept_licence: true after telling the user the licence; a non-free licence (non-commercial, no-derivatives, GFDL, a community licence or an unknown one) is refused with licence_notice and its terms sentence until then, and the receipt records licence_accepted. Refused with provider_unknown for an id no market carries, provider_unavailable for a page-only market or a keyed one without its key, size_mismatch or checksum_mismatch when the declared size or checksum does not match, and project_unsaved when the project has no folder. A Freesound pull fetches the original when an OAuth2 token is stored, otherwise its preview, and quality reports which one landed. Nothing is written on a refusal.",
+      "description": "Download one sample by provider and id from sample_search into the project's media/samples folder and return its path, media path and credit line. A local:<path> id (or provider local) copies that file from the user's sound folders into media/local-samples instead; dest and accept_licence do not apply, and it is refused with outside_folders, not_found or not_audio for a path the search did not list. The licence and attribution are written into a .json sidecar beside the audio and recorded in index.json, so they travel with the project. The id is resolved by the named provider or by its prefix (commons:, openverse:, ia:, freesound:, jamendo:); a file URL always comes from the provider, never from the caller. Pass accept_licence: true after telling the user the licence; a non-free licence (non-commercial, no-derivatives, GFDL, a community licence or an unknown one) is refused with licence_notice and its terms sentence until then, and the receipt records licence_accepted. Refused with provider_unknown for an id no market carries, provider_unavailable for a page-only market or a keyed one without its key, size_mismatch or checksum_mismatch when the declared size or checksum does not match, and project_unsaved when the project has no folder. A Freesound pull fetches the original when an OAuth2 token is stored, otherwise its preview, and quality reports which one landed. Online pulls report reused when a current download matches verified project audio and its receipt. Nothing is written on a refusal.",
       "properties": {
         "accept_licence": {
           "default": false,
@@ -3139,6 +3160,10 @@
       "additionalProperties": false,
       "description": "Render a time window exactly like render_range and return a WAV of it inline, so you can listen to the part you are working on. The clip is shaped for the model's audio input: mono at 16 kHz by default (the rate and channel count the provider keeps), and `channel` selects which side you hear — mono is the equal-weight downmix, left or right isolates one side, stereo keeps both when the model accepts two channels. `clip_sample_rate` overrides the inline rate (8000..48000). Use tracks to select zero-based positions in project order. In a clip project you hear all placements and instruments on each selected visible row, with other rows isolated from the mix while detector feeds are retained. The inline clip is capped at 30 s and 2 MiB of base64. If truncated=true, continue from next_start_s. The full render is written to the requested path or temporary scratch. full_render_format, inline_audio_format and source_render_format report their respective sample rates, channels, frame counts and spans. The pre_encode measurements describe that full-rate window and its saved format, even when the inline clip is truncated. A saved panel session may keep an operator copy subject to its archive format and storage limits.",
       "properties": {
+        "bus": {
+          "description": "Listen to one bus's processed return with the whole graph active. Do not combine with target or track selectors",
+          "type": "string"
+        },
         "channel": {
           "description": "Which side to hear: mono (downmix, default), left, right or stereo",
           "type": "string"
@@ -3197,6 +3222,10 @@
           "minimum": 0.0,
           "type": "integer"
         },
+        "preRoll": {
+          "description": "Wall-clock warm-up per plugin instance before rendering (0..600 s, default 0)",
+          "type": "number"
+        },
         "start": {
           "description": "Range start in seconds; use with end",
           "type": "number"
@@ -3225,6 +3254,23 @@
     "inputSchema": {
       "additionalProperties": false,
       "description": "Hear a bounded window from an unprocessed clip source, an attached audio reference, or a saved arrangement render. Use exactly one of clip_index, clip_id (for clip-project sample clips), or an exact retained path from the current AI conversation. Times are relative to the source file, including for saved renders. Compare with audition_range for the current edited arrangement. Returns inline WAV and the actual source range heard. Does not write the project.",
+      "oneOf": [
+        {
+          "required": [
+            "clip_index"
+          ]
+        },
+        {
+          "required": [
+            "clip_id"
+          ]
+        },
+        {
+          "required": [
+            "path"
+          ]
+        }
+      ],
       "properties": {
         "channel": {
           "description": "Mono (default), left, right, or stereo",
@@ -3618,7 +3664,7 @@
     "name": "meter_snapshot"
   },
   {
-    "description": "Without arguments, list built-in mixer effects. For authoritative OpenSynth parameters use instrument builtin.open_synth, optionally prefix (e.g. osc.a. or mod.1.), query, or group. Returns bounded pages with ranges, units, defaults, enums, aliases, indexed families and implementation status; use next_offset for more. Defaults are not current preset values. Every entry carries primary: the ten to twenty parameters that carry the device — start there instead of reading every page. Prefer prefix or query over paging: pages hold 24 entries and the syntax has hundreds.",
+    "description": "Without arguments, list built-in mixer effects. Query builtin.sampler for sample source keys or builtin.drumkit for pads and synthesized voices. For authoritative OpenSynth parameters use instrument builtin.open_synth, optionally prefix (e.g. osc.a. or mod.1.), query, or group. Returns bounded pages with ranges, units, defaults, enums, aliases, indexed families and implementation status; use next_offset for more. Defaults are not current preset values. Every entry carries primary: the ten to twenty parameters that carry the device — start there instead of reading every page. Prefer prefix or query over paging: pages hold 24 entries and the syntax has hundreds.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -3627,7 +3673,7 @@
           "type": "string"
         },
         "instrument": {
-          "description": "builtin.open_synth; omit for mixer effects",
+          "description": "builtin.open_synth, builtin.sampler, or builtin.drumkit; omit for mixer effects",
           "type": "string"
         },
         "limit": {
@@ -3655,13 +3701,35 @@
     "name": "devices_catalog"
   },
   {
-    "description": "List the device preset library: the shipped factory bank merged with the user library under ~/.opencompose, optionally for one device. Every row carries source (factory or user), shadows (a user row replaced a factory row with the same id) and deletable (false for factory rows). A broken user file is reported in warnings while the factory rows still list.",
+    "description": "List mixer insert presets, or choose device builtin.open_synth for paged factory and profile user patch discovery. For OpenSynth, filter by source and query, then pass a listed factory id to get a portable authored preset declaration. User patches return metadata and desktop loading guidance.",
     "inputSchema": {
       "additionalProperties": false,
-      "description": "List the device preset library: the shipped factory bank merged with the user library under ~/.opencompose, optionally for one device. Every row carries source (factory or user), shadows (a user row replaced a factory row with the same id) and deletable (false for factory rows). A broken user file is reported in warnings while the factory rows still list.",
+      "description": "List mixer insert presets, or choose device builtin.open_synth for paged factory and profile user patch discovery. For OpenSynth, filter by source and query, then pass a listed factory id to get a portable authored preset declaration. User patches return metadata and desktop loading guidance.",
       "properties": {
         "device": {
           "description": "Optional device id from devices_catalog; omit to list every device",
+          "type": "string"
+        },
+        "id": {
+          "description": "OpenSynth only: exact preset id from a listing",
+          "type": "string"
+        },
+        "limit": {
+          "description": "OpenSynth page length, 1 to 24 (default 12)",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "offset": {
+          "description": "OpenSynth listing offset from next_offset",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "query": {
+          "description": "OpenSynth only: case-insensitive name/category search",
+          "type": "string"
+        },
+        "source": {
+          "description": "OpenSynth only: factory, user or all (default all)",
           "type": "string"
         }
       },

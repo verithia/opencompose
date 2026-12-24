@@ -2385,13 +2385,15 @@ const SEPARATION_CLIS: [(&str, &[&str]); 2] =
     [("demucs", &["-o"]), ("spleeter", &["separate", "-o"])];
 
 /// What every band-mode response says about itself.
+const MAX_SEPARATION_INPUT_BYTES: usize = 256 * 1024 * 1024;
+
 const BAND_STEM_WARNING: &str =
     "band mode is a 200 Hz low/high filter split — an approximation, not a source separation";
 
 /// The `separate_stems` payload: no app state, so MCP and the panel share it.
 pub fn separate_stems_tool(args: &Value) -> Result<Value, String> {
     let request = SeparateStemsArgs::decode(args).map_err(|error| error.to_string())?;
-    separate_stems_cancellable_request(&request, None)
+    separate_stems_cancellable_request(&request, None, false)
 }
 
 pub(crate) fn separate_stems_cancellable(
@@ -2399,12 +2401,13 @@ pub(crate) fn separate_stems_cancellable(
     cancel: Option<&AtomicBool>,
 ) -> Result<Value, String> {
     let request = SeparateStemsArgs::decode(args).map_err(|error| error.to_string())?;
-    separate_stems_cancellable_request(&request, cancel)
+    separate_stems_cancellable_request(&request, cancel, false)
 }
 
 fn separate_stems_cancellable_request(
     request: &SeparateStemsArgs,
     cancel: Option<&AtomicBool>,
+    bound_output: bool,
 ) -> Result<Value, String> {
     separator_process::check_cancelled(cancel)?;
     let managed = if request.mode == SeparateStemsMode::Band {
@@ -2417,6 +2420,7 @@ fn separate_stems_cancellable_request(
         std::env::var_os("PATH").as_deref(),
         managed.as_ref(),
         cancel,
+        bound_output,
     )
 }
 
@@ -2426,7 +2430,7 @@ fn separate_stems_with(
     search_path: Option<&std::ffi::OsStr>,
 ) -> Result<Value, String> {
     let request = SeparateStemsArgs::decode(args).map_err(|error| error.to_string())?;
-    separate_stems_with_provider_cancellable(&request, search_path, None, None)
+    separate_stems_with_provider_cancellable(&request, search_path, None, None, false)
 }
 
 #[cfg(test)]
@@ -2436,7 +2440,7 @@ fn separate_stems_with_provider(
     managed: Option<&crate::plugin_store::separator_runtime::ResolvedRuntime>,
 ) -> Result<Value, String> {
     let request = SeparateStemsArgs::decode(args).map_err(|error| error.to_string())?;
-    separate_stems_with_provider_cancellable(&request, search_path, managed, None)
+    separate_stems_with_provider_cancellable(&request, search_path, managed, None, false)
 }
 
 fn separate_stems_with_provider_cancellable(
@@ -2444,6 +2448,7 @@ fn separate_stems_with_provider_cancellable(
     search_path: Option<&std::ffi::OsStr>,
     managed: Option<&crate::plugin_store::separator_runtime::ResolvedRuntime>,
     cancel: Option<&AtomicBool>,
+    bound_paths: bool,
 ) -> Result<Value, String> {
     separator_process::check_cancelled(cancel)?;
     let path = request.path.clone();
@@ -2464,6 +2469,9 @@ fn separate_stems_with_provider_cancellable(
     }
     let (out_dir, implicit_out_dir) = match request.out_dir.as_deref() {
         Some(dir) => (std::path::PathBuf::from(dir), None),
+        None if bound_paths => {
+            return Err("the session requires a workspace output directory".into());
+        }
         None => {
             let directory = tempfile::Builder::new()
                 .prefix("opencompose-stems-")
@@ -2472,8 +2480,32 @@ fn separate_stems_with_provider_cancellable(
             (directory.path().to_path_buf(), Some(directory))
         }
     };
-    std::fs::create_dir_all(&out_dir)
-        .map_err(|error| format!("could not create out_dir {}: {error}", out_dir.display()))?;
+    if !bound_paths {
+        std::fs::create_dir_all(&out_dir)
+            .map_err(|error| format!("could not create out_dir {}: {error}", out_dir.display()))?;
+    }
+    let canonical = out_dir
+        .canonicalize()
+        .map_err(|error| format!("could not resolve the stem output directory: {error}"))?;
+    if bound_paths && canonical != out_dir {
+        return Err("the stem output directory changed during separation".into());
+    }
+    let out_dir = canonical;
+    let output = crate::project_ownership::open_directory_handle(&out_dir)
+        .ok_or("could not verify the stem output directory")?;
+    let check_output = || {
+        (crate::project_ownership::still_names_directory(&out_dir, &output)
+            && out_dir.canonicalize().ok().as_ref() == Some(&out_dir))
+        .then_some(())
+        .ok_or_else(|| "the stem output directory changed during separation".to_owned())
+    };
+    let pinned_input = bound_paths
+        .then(|| stage_bound_separation_source(source))
+        .transpose()?;
+    separator_process::check_cancelled(cancel)?;
+    let input_source = pinned_input
+        .as_ref()
+        .map_or(source, |input| input.path.as_path());
     let provider = managed
         .map(|runtime| {
             let mut command = runtime.command();
@@ -2489,18 +2521,22 @@ fn separate_stems_with_provider_cancellable(
         });
     let decoded_input = if managed.is_some()
         && mode != SeparateStemsMode::Band
-        && !source
+        && !input_source
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
     {
-        Some(decode_separation_input(source, &out_dir)?)
+        check_output()?;
+        let staging = pinned_input
+            .as_ref()
+            .map_or(out_dir.as_path(), |input| input.directory.path());
+        Some(decode_separation_input(input_source, staging)?)
     } else {
         None
     };
     let input_source = decoded_input
         .as_ref()
         .map(|input| input.path.as_path())
-        .unwrap_or(source);
+        .unwrap_or(input_source);
     separator_process::check_cancelled(cancel)?;
     let mut warnings: Vec<String> = Vec::new();
     let mode = if request.runtime_id.is_some() {
@@ -2511,7 +2547,7 @@ fn separate_stems_with_provider_cancellable(
     let (method, stems) = match mode {
         SeparateStemsMode::Band => (
             "band".to_owned(),
-            band_stems(input_source, &out_dir, &mut warnings, cancel)?,
+            band_stems(input_source, &out_dir, &mut warnings, cancel, &check_output)?,
         ),
         SeparateStemsMode::External => {
             let Some((name, command)) = provider else {
@@ -2524,6 +2560,7 @@ fn separate_stems_with_provider_cancellable(
                 &out_dir,
                 managed.is_some(),
                 cancel,
+                &check_output,
             )
             .map_err(|error| format!("refused: external separation with {name} failed: {error}"))?;
             (format!("external:{name}"), stems)
@@ -2537,6 +2574,7 @@ fn separate_stems_with_provider_cancellable(
                     &out_dir,
                     managed.is_some(),
                     cancel,
+                    &check_output,
                 ) {
                     Ok(stems) => (format!("external:{name}"), stems),
                     Err(error) => {
@@ -2546,21 +2584,35 @@ fn separate_stems_with_provider_cancellable(
                         ));
                         (
                             "band".to_owned(),
-                            band_stems(input_source, &out_dir, &mut warnings, cancel)?,
+                            band_stems(
+                                input_source,
+                                &out_dir,
+                                &mut warnings,
+                                cancel,
+                                &check_output,
+                            )?,
                         )
                     }
                 }
             }
             None => (
                 "band".to_owned(),
-                band_stems(input_source, &out_dir, &mut warnings, cancel)?,
+                band_stems(input_source, &out_dir, &mut warnings, cancel, &check_output)?,
             ),
         },
     };
-    if let Some(grid) = crate::render_grid::read(source) {
+    check_output()?;
+    let grid = match pinned_input.as_ref() {
+        Some(input) => input.grid.clone(),
+        None => crate::render_grid::read(source),
+    };
+    if let Some(grid) = grid {
         for stem in &stems {
-            if let Some(stem_path) = stem["path"].as_str() {
-                crate::render_grid::write(std::path::Path::new(stem_path), &grid);
+            if let Some(stem_path) = stem["path"].as_str().map(std::path::Path::new)
+                && stem_path.starts_with(&out_dir)
+                && stem_path.canonicalize().ok().as_deref() == Some(stem_path)
+            {
+                crate::render_grid::write(stem_path, &grid);
             }
         }
     }
@@ -2578,6 +2630,70 @@ fn separate_stems_with_provider_cancellable(
     }))
 }
 
+struct BoundSeparationSource {
+    directory: tempfile::TempDir,
+    path: std::path::PathBuf,
+    grid: Option<crate::render_grid::RenderGrid>,
+}
+
+fn stage_bound_separation_source(
+    source: &std::path::Path,
+) -> Result<BoundSeparationSource, String> {
+    use std::io::Read;
+    let unavailable = || "The session separation source changed while opening.".to_owned();
+    let file = oc_audio::bounded_file::BoundedRegularFile::try_open_no_follow(
+        source,
+        MAX_SEPARATION_INPUT_BYTES,
+    )
+    .map_err(|_| "Open a regular separation source up to 256 MiB inside the session scope.")?;
+    let parent = source.parent().ok_or_else(unavailable)?;
+    let parent_handle =
+        crate::project_ownership::open_directory_handle(parent).ok_or_else(unavailable)?;
+    let stamp =
+        crate::project_ownership::FileStamp::read(file.handle()).map_err(|_| unavailable())?;
+    let verify = || {
+        if source.canonicalize().ok().as_deref() != Some(source)
+            || !crate::project_ownership::still_names_media_file(
+                source,
+                &parent_handle,
+                stamp.identity,
+            )
+            || crate::project_ownership::FileStamp::read(file.handle())
+                .ok()
+                .as_ref()
+                != Some(&stamp)
+        {
+            return Err(unavailable());
+        }
+        Ok(())
+    };
+    verify()?;
+    // Native and external separators both receive a private copy of the
+    // admitted file. Neither reopens its mutable workspace pathname.
+    let directory = tempfile::Builder::new()
+        .prefix("opencompose-separation-input-")
+        .tempdir()
+        .map_err(|error| format!("Cannot stage separation source: {error}"))?;
+    let path = directory
+        .path()
+        .join(source.file_name().ok_or_else(unavailable)?);
+    let mut staged = std::fs::File::create_new(&path)
+        .map_err(|error| format!("Cannot stage separation source: {error}"))?;
+    let length = file.metadata().len();
+    let copied = std::io::copy(&mut file.handle().take(length + 1), &mut staged)
+        .map_err(|error| format!("Cannot stage separation source: {error}"))?;
+    if copied != length {
+        return Err(unavailable());
+    }
+    let grid = crate::render_grid::read(source);
+    verify()?;
+    Ok(BoundSeparationSource {
+        directory,
+        path,
+        grid,
+    })
+}
+
 struct SeparationInput {
     _directory: tempfile::TempDir,
     path: std::path::PathBuf,
@@ -2592,7 +2708,7 @@ fn decode_separation_input(
         .metadata()
         .map_err(|e| format!("Cannot read separation source: {e}"))?
         .len()
-        > 256 * 1024 * 1024
+        > MAX_SEPARATION_INPUT_BYTES as u64
     {
         return Err("Compressed separation source exceeds the 256 MiB input limit".into());
     }
@@ -2678,10 +2794,14 @@ fn run_separation(
     out_dir: &std::path::Path,
     managed: bool,
     cancel: Option<&AtomicBool>,
+    check_output: &impl Fn() -> Result<(), String>,
 ) -> Result<Vec<Value>, String> {
+    check_output()?;
     let run_dir = stage_stems(out_dir)?;
     command.arg(run_dir.path()).arg(source);
     separator_process::run(name, command, separator_process::RUN_TIMEOUT, cancel)?;
+    check_output()?;
+    run_dir.verify()?;
     let files = wav_files_under(run_dir.path());
     if files.is_empty() {
         return Err(format!(
@@ -2716,12 +2836,51 @@ fn run_separation(
         ));
     }
     separator_process::check_cancelled(cancel)?;
-    let _ = run_dir.keep();
+    check_output()?;
+    run_dir.publish()?;
     Ok(stems)
 }
 
-fn stage_stems(out_dir: &std::path::Path) -> Result<tempfile::TempDir, String> {
-    tempfile::Builder::new()
+struct StagedStems {
+    directory: Option<tempfile::TempDir>,
+    original: std::fs::File,
+}
+
+impl StagedStems {
+    fn path(&self) -> &std::path::Path {
+        self.directory.as_ref().expect("staged stems").path()
+    }
+
+    fn verify(&self) -> Result<(), String> {
+        let path = self.path();
+        if crate::project_ownership::still_names_directory(path, &self.original)
+            && path.canonicalize().ok().as_deref() == Some(path)
+        {
+            Ok(())
+        } else {
+            Err("the staged stem directory changed during separation".into())
+        }
+    }
+
+    fn publish(mut self) -> Result<(), String> {
+        self.verify()?;
+        let _ = self.directory.take().expect("staged stems").keep();
+        Ok(())
+    }
+}
+
+impl Drop for StagedStems {
+    fn drop(&mut self) {
+        if self.directory.is_some() && self.verify().is_err() {
+            // The original directory may have moved. Never remove the
+            // replacement as part of cleaning up this run.
+            let _ = self.directory.take().expect("staged stems").keep();
+        }
+    }
+}
+
+fn stage_stems(out_dir: &std::path::Path) -> Result<StagedStems, String> {
+    let directory = tempfile::Builder::new()
         .prefix("separate-")
         .tempdir_in(out_dir)
         .map_err(|error| {
@@ -2729,7 +2888,17 @@ fn stage_stems(out_dir: &std::path::Path) -> Result<tempfile::TempDir, String> {
                 "could not stage separation in {}: {error}",
                 out_dir.display()
             )
-        })
+        })?;
+    let Some(original) = crate::project_ownership::open_directory_handle(directory.path()) else {
+        let _ = directory.keep();
+        return Err("could not verify the staged stem directory".into());
+    };
+    let stage = StagedStems {
+        directory: Some(directory),
+        original,
+    };
+    stage.verify()?;
+    Ok(stage)
 }
 
 fn wav_files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -2767,12 +2936,14 @@ fn band_stems(
     out_dir: &std::path::Path,
     warnings: &mut Vec<String>,
     cancel: Option<&AtomicBool>,
+    check_output: &impl Fn() -> Result<(), String>,
 ) -> Result<Vec<Value>, String> {
     separator_process::check_cancelled(cancel)?;
     let buffer = oc_engine::analysis::read_wav(source)
         .map_err(|error| format!("could not read {}: {error}", source.display()))?;
     let split = oc_engine::stems::band_split(&buffer)?;
     separator_process::check_cancelled(cancel)?;
+    check_output()?;
     let run_dir = stage_stems(out_dir)?;
     warnings.push(BAND_STEM_WARNING.to_owned());
     let mut stems = vec![
@@ -2790,7 +2961,8 @@ fn band_stems(
         )?);
     }
     separator_process::check_cancelled(cancel)?;
-    let _ = run_dir.keep();
+    check_output()?;
+    run_dir.publish()?;
     Ok(stems)
 }
 
@@ -3329,7 +3501,7 @@ fn dispatch_audition(
         end_bar: request.end_bar,
         tracks: request.tracks,
         stems: false,
-        pre_roll: None,
+        pre_roll: request.pre_roll,
         float_wav: request.float_wav.unwrap_or(false),
     };
     let filter = commands::RangeFilter {
@@ -3360,6 +3532,7 @@ fn dispatch_audition(
         request.path,
         range,
         filter_ref,
+        request.bus.as_deref(),
         channel,
         target_rate.clamp(8_000, 48_000),
         state,
@@ -4303,14 +4476,8 @@ fn dispatch_builtin_tool(
         ToolId::SoundfontsList => {
             let request = crate::agent_tools::soundfonts::SoundfontsListArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            if let Some(path) = request.path.as_deref() {
-                Ok(json!({ "inspection": crate::soundfont_store::inspect_page(
-                    std::path::Path::new(path),
-                    request.bank,
-                    request.query.as_deref(),
-                    request.offset.unwrap_or(0),
-                    request.limit,
-                )? }))
+            if let Some(inspection) = request.inspection(&crate::soundfont_store::dir())? {
+                Ok(json!({ "inspection": inspection }))
             } else {
                 let view = index(app).view()?;
                 to_value(crate::soundfont_store::listing(
@@ -4342,7 +4509,18 @@ fn dispatch_builtin_tool(
         ToolId::SampleSearch => {
             let request =
                 crate::samples::SearchArgs::decode(args).map_err(|error| error.to_string())?;
-            crate::samples::search_request(&request).map_err(ToolError::from)
+            let response = if crate::samples::project_history::selected(&request) {
+                crate::samples::project_history::search(&state(app), &request, None)
+            } else {
+                crate::samples::search_request(&request)
+            };
+            response.map_err(|error| {
+                let message = error.message();
+                match error.code() {
+                    Some(code) => ToolError::new(code, message),
+                    None => ToolError::from(message),
+                }
+            })
         }
         ToolId::SamplePull => {
             let request = crate::agent_tools::sample::SamplePullArgs::decode(args)
@@ -4516,6 +4694,7 @@ fn dispatch_builtin_tool(
                 filter_ref,
                 request.bus,
                 &state(app),
+                crate::state::terminal_caller(caller),
             )?)
         }
         ToolId::RenderCompatReport => {
@@ -4530,6 +4709,10 @@ fn dispatch_builtin_tool(
         ToolId::AuditionRange => dispatch_audition(&state(app), args, caller, None),
         ToolId::AudioAnalyze => audio_analyze_tool(args).map_err(ToolError::from),
         ToolId::AnalyzeNotes => analyze_notes_tool(args).map_err(ToolError::from),
+        ToolId::SeparateStems if crate::state::terminal_caller(caller) => {
+            let request = SeparateStemsArgs::decode(args).map_err(|error| error.to_string())?;
+            separate_stems_cancellable_request(&request, cancel, true).map_err(ToolError::from)
+        }
         ToolId::SeparateStems => separate_stems_tool(args).map_err(ToolError::from),
         ToolId::AudioCompare => {
             crate::agent_tools::audio_analysis::dispatch_cancellable(id, args, cancel)
@@ -4580,11 +4763,8 @@ fn dispatch_builtin_tool(
         ToolId::DevicePresetsList => {
             let request = crate::agent_tools::device::DevicePresetsListArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            crate::device_presets::list_value(
-                &crate::device_presets::user_path(),
-                request.device.as_deref(),
-            )
-            .map_err(ToolError::from)
+            crate::device_presets::list_request(&request, &commands::preset_library())
+                .map_err(ToolError::from)
         }
         ToolId::DevicePresetApply => {
             let request = crate::agent_tools::device::DevicePresetApplyArgs::decode(args)
@@ -8056,6 +8236,40 @@ providers:
             .collect()
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn session_separation_uses_a_private_copy_and_refuses_source_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        let file = workspace.join("input.wav");
+        std::fs::write(&file, b"original input").unwrap();
+        let staged = stage_bound_separation_source(&file).unwrap();
+        std::fs::write(&file, b"replacement").unwrap();
+        assert_eq!(std::fs::read(&staged.path).unwrap(), b"original input");
+        let alias = workspace.join("alias.wav");
+        std::os::unix::fs::symlink(&file, &alias).unwrap();
+        assert!(stage_bound_separation_source(&alias).is_err());
+    }
+
+    #[test]
+    fn staged_stems_refuse_publication_and_preserve_a_replacement_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let staged = stage_stems(&root).unwrap();
+        let public = staged.path().to_owned();
+        let original = root.join("original");
+        std::fs::rename(&public, &original).unwrap();
+        std::fs::create_dir(&public).unwrap();
+        std::fs::write(public.join("unrelated"), b"preserve").unwrap();
+
+        assert!(staged.publish().is_err());
+        assert_eq!(
+            std::fs::read(public.join("unrelated")).unwrap(),
+            b"preserve"
+        );
+        assert!(original.is_dir());
+    }
+
     #[test]
     fn separate_stems_band_mode_writes_low_and_high_with_the_tone_split() {
         let dir = temp_dir("stems-band");
@@ -8378,6 +8592,7 @@ providers:
                     None,
                     Some(&runtime),
                     Some(&cancel),
+                    false,
                 )
             });
             let ready = dir.path().join("separator.ready");

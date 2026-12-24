@@ -28,7 +28,11 @@ impl Default for Network {
     }
 }
 
-pub(crate) const UNAVAILABLE: &str = "no local sample-search plugin is installed";
+pub(crate) const UNAVAILABLE: &str = if cfg!(debug_assertions) {
+    "no local sample-search plugin is installed with a valid manifest"
+} else {
+    "no local sample-search plugin can load in this release build"
+};
 
 /// Whether a local provider plugin with this id has a manifest.
 pub fn is_installed(id: &str) -> bool {

@@ -3,7 +3,7 @@ id: diagnose-a-sound
 title: Diagnose a sound and correct the cause
 when: A lead, arp, kick, vocal or sample sounds wrong and repeated parameter changes are not improving it.
 category: analysis
-version: 1
+version: 2
 tools: [read_skill, project_get, project_extract, devices_catalog, audition_clip_source, render_range, audition_range, audio_compare, audio_analyze]
 ---
 State the intended role and one audible failure in a named passage.
@@ -34,11 +34,9 @@ Listen for the predicted cue and a side effect, including the following note.
 If the cue does not improve, restore the before state and test the next cause.
 Do not accumulate an unrelated chain to conceal an unverified source problem.
 
-For existing retained renders, a four-second stereo listening pair is:
-```json
-{"reference":"/project/before.wav","candidate":"/project/after.wav","duration":4,"listen":true,"listening_only":true,"channel":"stereo","clip_sample_rate":48000}
-```
-Replace both paths; inspect delivered matching and provider channel support.
+For a terminal comparison, set `retain_audio: true` on each render and pass
+the two returned source_render references to audio_compare. Hear each passage
+with audition_clip_source. Check the delivered channels before judging width.
 
 ## Finish the decision
 Keep the simpler treatment when neither change is clearly better in context.

@@ -756,6 +756,7 @@ mod tests {
             sha256: "00".repeat(32),
             fetched_at: 0,
             licence_accepted: false,
+            reused: false,
         }
     }
 

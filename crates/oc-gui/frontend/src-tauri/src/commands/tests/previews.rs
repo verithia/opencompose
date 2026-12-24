@@ -1408,6 +1408,55 @@ fn a_bus_tap_renders_the_return_and_refuses_an_unknown_bus() {
         "the return carries the send"
     );
 
+    let request = RangeRequest {
+        start_bar: Some(1),
+        end_bar: Some(3),
+        pre_roll: Some(0.001),
+        float_wav: true,
+        ..Default::default()
+    };
+    let preview_path = dir.path().join("preview.wav");
+    let preview = crate::commands::render::audition_cancellable_filtered(
+        Some(preview_path.display().to_string()),
+        request.clone(),
+        None,
+        Some("space"),
+        crate::commands::AuditionChannel::Stereo,
+        48_000,
+        &state,
+        false,
+        None,
+    )
+    .expect("audition uses the same bus tap and warm-up settings");
+    assert_eq!(preview.bus.as_deref(), Some("space"));
+    assert_eq!(
+        preview.full_render_format.frames,
+        Some(rendered.frames as u64)
+    );
+    assert_eq!(read_preview(&preview.path).1, samples);
+    use base64::Engine as _;
+    let inline = base64::engine::general_purpose::STANDARD
+        .decode(&preview.audio.base64)
+        .unwrap();
+    let expected = oc_engine::wav::pcm_wav_bytes(&samples, rate, 2).unwrap();
+    assert_eq!(inline, expected, "inline audio must carry the tapped bus");
+
+    let error = crate::commands::render::audition_cancellable_filtered(
+        None,
+        request,
+        Some(&crate::commands::RangeFilter {
+            exclude_tracks: Some(vec![0]),
+            ..Default::default()
+        }),
+        Some("space"),
+        crate::commands::AuditionChannel::Stereo,
+        48_000,
+        &state,
+        false,
+        None,
+    )
+    .unwrap_err();
+    assert!(error.contains("Omit target and track selectors"));
     let refused = render_range_for_agent(
         path,
         RangeRequest {

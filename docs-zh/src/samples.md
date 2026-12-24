@@ -8,7 +8,7 @@ OpenCompose 会搜索别人的采样目录，并一次下载一个文件到你�
 
 ## 本地服务插件 {#local-provider-plugins}
 
-每个市场的搜索都通过一个本地服务插件进行：这是一个独立的程序，应用每次请求都会启动它。只有调试构建会加载这些插件。在发布构建中，每个市场都会报告 `no local sample-search plugin is installed`。已签名的插件索引中也不会列出它们。
+每个市场的搜索都通过一个本地服务插件进行：这是一个独立的程序，应用每次请求都会启动它。只有调试构建会加载这些插件。在发布构建中，提供程序化搜索的市场会报告本地采样搜索插件无法加载。已签名的插件索引中也不会列出它们。
 
 要在调试构建中使用，先编译适配程序：
 
@@ -16,7 +16,7 @@ OpenCompose 会搜索别人的采样目录，并一次下载一个文件到你�
 cargo build -p oc-sample --features local-provider-runner --bin oc-sample-provider
 ```
 
-然后在 `~/.opencompose/sample-providers/` 中为每个市场添加一个 JSON 清单，文件名就是市场 id。`OPENCOMPOSE_SAMPLE_PLUGIN_DIR` 可以指向别的文件夹。例如 `wikimedia-commons.json`：
+然后在所选配置目录的 `sample-providers/` 中为每个市场添加一个 JSON 清单，文件名就是市场 id。默认配置目录为 `~/.opencompose`。`OPENCOMPOSE_CONFIG_DIR` 可选择私有配置目录，`OPENCOMPOSE_SAMPLE_PLUGIN_DIR` 可覆盖其中的服务插件目录。例如 `wikimedia-commons.json`：
 
 ```json
 {
@@ -268,9 +268,10 @@ Jamendo 提供知识共享许可的音乐，只需客户端 ID，没有 OAuth �
   index.json
 ```
 
-- 文件名为 `<market>-<slug>-<id hash>.<ext>`：同一个 id 的文件名不变，便于阅读，也不含工程路径不能容纳的字符。扩展名取决于应用在文件中检测到的音频容器。如果文件名已被占用，下载会在名字后加上文件校验和的一部分和一个序号，而不会覆盖现有文件。
+- 文件名为 `<market>-<slug>-<id hash>.<ext>`：同一个 id 的文件名不变，便于阅读，也不含工程路径不能容纳的字符。扩展名取决于应用在文件中检测到的音频容器。无法复用已有音频或附属文件时，下载会使用带版本号的文件名。
 - 附属文件使用 `opencompose.sample.v1` 格式：收据、许可证和署名。
-- `index.json` 使用 `opencompose.samples.v1` 格式，每个 id 一条收据。再次下载同一个 id 会替换它的收据，而不会新增一行。
+- `index.json` 使用 `opencompose.samples.v1` 格式，保存每个服务及 id 组合的最新收据。存储会拒绝超过 16 MiB 的索引，并保留现有文件。
+- 另存为会验证音频和收据是否一致，再复制 `media/samples` 中已引用的收据或 `media/local-samples` 中已采用片段的收据。迁移工程前，请恢复市场采样的正确收据及其对应的音频。
 
 下载按以下顺序进行，拒绝或失败都不会改变文件夹：
 
@@ -278,7 +279,8 @@ Jamendo 提供知识共享许可的音乐，只需客户端 ID，没有 OAuth �
 2. 下载，最多 96 MiB；
 3. 核对声明的大小，然后核对声明的 SHA-256；
 4. 检查音频容器；
-5. 把音频、附属文件和更新后的索引写入一个私有的暂存文件夹，再放到位。替换 `index.json` 是最后一步；任何一步失败，本次下载已放好的文件都会被删除。
+5. 如果该服务及 id 的最新收据、可移植附属文件和已有音频均与本次下载及署名相符，就返回现有路径及 `reused: true`。复用仍要求本次下载、服务凭据和许可确认。
+6. 否则把音频、附属文件和更新后的索引写入一个私有的暂存文件夹，再放到位。替换 `index.json` 是最后一步；任何一步失败，本次下载已放好的文件都会被删除。
 
 ## 面板 {#the-panel}
 
@@ -321,9 +323,11 @@ Jamendo 提供知识共享许可的音乐，只需客户端 ID，没有 OAuth �
 
 ## 智能体工具 {#agent-tools}
 
-`sample_search` 接受 `query`、`kind`、`min_seconds`、`max_seconds`、`channels`、`tags`、`providers`（数组；省略时使用默认搜索）、`provider`（旧的单市场写法）、`offset`、`limit`、`commercial_ok` 和 `cursor`。它返回上文描述的搜索结果，每条结果都带有 `provider`、`provider_name` 和 `license_ok`。
+`sample_search` 接受 `query`、`kind`、`min_seconds`、`max_seconds`、`channels`、`tags`、`providers`（数组；省略时使用默认搜索）、`provider`（旧的单市场写法）、`offset`、`limit`、`commercial_ok` 和 `cursor`。它返回上文描述的搜索结果，每条结果都带有 `provider`、`provider_name` 和 `license_ok`。使用 `providers: ["local"]` 可仅搜索本地文件，此时空查询会浏览已配置的音色文件夹。每次搜索最多接受 32 个市场选择项，同一市场的别名只发起一次查询。
 
-与面板一样，智能体搜索的第一页先列出你的音色文件夹中匹配的文件：最多 10 个，带有 `provider: "local"`、形如 `local:<path>` 的 id、名称、类型、格式以及在音色文件夹之下的路径。`local` 字段给出它们的 `count`、是否还有更多匹配（`truncated`）以及搜索了多少个 `folders`，`count` 中也包含它们。`kind` 和时长限制适用于这些文件；`commercial_ok`、`channels` 和 `tags` 不适用，因为你自己的文件没有许可证和标签。通过 `cursor` 或 `offset` 获取的页面只列出市场结果。
+使用 `providers: ["project"]` 可查找已下载到保存工程的 `media/samples` 文件夹中的采样。可按名称、服务或原始 id 搜索，也可用空查询浏览。结果包含已验证的校验和以及可直接使用的相对 `media_path`。每次最多检查 1,024 个目录条目，返回最多八条结果及其许可和署名。使用 `next_offset` 查看后续结果。`scan_truncated` 表示超出扫描范围。即使原始索引或服务不可用，音频旁边的可移植收据仍然可以用于查找。
+
+与面板一样，智能体搜索的第一页先列出你的音色文件夹中匹配的文件：最多 10 个，带有 `provider: "local"`、形如 `local:<path>` 的 id、名称、类型、格式以及在音色文件夹之下的路径。`local` 字段给出它们的 `count`、是否还有更多匹配（`truncated`）以及搜索了多少个 `folders`，`count` 中也包含它们。`kind` 和时长限制适用于这些文件；`commercial_ok`、`channels` 和 `tags` 不适用，因为本地结果不提供市场许可证或标签。复用前应确认文件来源的使用条款。通过 `cursor` 或 `offset` 获取的页面只列出市场结果。
 
 `sample_pull` 接受 `id`、可选的 `provider`（省略时由 id 前缀推断）、可选的 `dest` 和 `accept_licence`。它默认写入 `<project>/media/samples`，并返回 `path`、可移植的 `media/samples/...` 路径、许可证、署名、SHA-256、`quality`，如果是预览还会附上警告。Freesound 下载在有已保存的 OAuth2 令牌时使用该令牌，返回 `quality: "original"`；没有令牌或原始文件被拒时，返回 `quality: "preview_mp3"`。`local:` id 或 `provider: "local"` 会像**添加**一样把该文件复制到 `<project>/media/local-samples`，并返回它的 `media_path`；`dest` 和 `accept_licence` 不适用。只有位于被搜索的音色文件夹中的音频文件才会被复制，其他路径会以 `outside_folders`、`not_found` 或 `not_audio` 拒绝。
 

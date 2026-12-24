@@ -8,6 +8,7 @@ license.workspace = true
 description = "Sample marketplace client: provider seam, licence rule and local store"
 
 [dependencies]
+oc-audio = { path = "../oc-audio", default-features = false }
 same-file = "1.0.6"
 serde.workspace = true
 serde_json.workspace = true

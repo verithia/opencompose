@@ -3,7 +3,7 @@ id: effects-and-devices
 title: Effects and devices
 when: Adding an EQ, compressor or any other device to a track, bus or master; or when an effects block fails to parse.
 category: mixing
-version: 7
+version: 8
 tools: [project_extract, edit_subtree, project_validate, devices_catalog]
 ---
 Use `project_extract` to inspect the owning preset, bus or master.
@@ -15,6 +15,9 @@ An edit to a preset chain affects all instruments using that output.
 
 Start with `devices_catalog`. Use the returned `dsl_id` in DSL, such as
 `de_esser` for UI id `de-esser`. Read parameter names, ranges and units there.
+For an OpenSynth rack module, read that module’s parameter list in the OpenSynth
+catalog. Use the mixer catalog for inserts, even when the rack and mixer effects
+have similar names.
 Catalog unit `fraction` means a physical number: compression/multiband `mix=0.4` is 40% wet.
 For native percentage controls such as reverb mix use `mix=40%`.
 Use bare physical numbers for fractional controls and check the result at matched gain.
@@ -43,6 +46,8 @@ in mono, check for a competing frequency range or cancellation, then return to
 stereo to confirm balance. A useful solo EQ setting can differ from the mix setting.
 For parallel space, send to a fully wet effect on a bus routed to master. The send
 controls new signal entering the effect; the return fader controls the whole tail.
+Air Exciter returns only the generated high band. Put it on a parallel return
+to keep the dry signal.
 Key a compressor after reverb from the vocal if words need to stay forward; compare
 at similar playback level and check recovery between phrases. For a baked-in tail,
 read `separated-vocal-mixing`.

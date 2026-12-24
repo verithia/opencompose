@@ -151,6 +151,7 @@ impl Destination {
 pub(crate) struct HandoffMedia {
     directory: PathBuf,
     handle: File,
+    media_handle: File,
     versioned_root: ProjectMedia,
     stems: Vec<HandoffStem>,
     keep: bool,
@@ -197,7 +198,12 @@ impl HandoffMedia {
 
     fn check(&self) -> Result<(), String> {
         self.versioned_root.destination_root()?;
-        if still_names_directory(&self.directory, &self.handle) {
+        if self
+            .directory
+            .parent()
+            .is_some_and(|media| still_names_directory(media, &self.media_handle))
+            && still_names_directory(&self.directory, &self.handle)
+        {
             return Ok(());
         }
         Err("The handoff media folder changed during the import.".into())
@@ -220,7 +226,7 @@ impl HandoffMedia {
         target: PathBuf,
         expected_bytes: u64,
     ) -> Result<(), String> {
-        let mut input = File::open(source)
+        let mut input = open_regular_no_follow(source)
             .map_err(|error| format!("Cannot read {}: {error}", source.display()))?;
         self.check()?;
         let file = File::create_new(&target)
@@ -264,20 +270,25 @@ impl HandoffMedia {
     fn create(root: &Path, versioned_root: ProjectMedia) -> Result<Self, String> {
         versioned_root.destination_root()?;
         let media = root.join("media");
-        fs::create_dir_all(&media)
-            .map_err(|error| format!("Cannot create the project media directory: {error}"))?;
-        if media
-            .canonicalize()
-            .map_err(|error| error.to_string())?
-            .parent()
-            != Some(root)
-        {
-            return Err("The project media directory resolves outside the project folder.".into());
+        match fs::create_dir(&media) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(format!(
+                    "Cannot create the project media directory: {error}"
+                ));
+            }
         }
+        let media_handle = open_directory_handle(&media)
+            .ok_or("The project media directory must be inside the project folder.")?;
         loop {
             let serial = IMPORT_SERIAL.fetch_add(1, Ordering::Relaxed);
             let name = format!("handoff-{}-{serial}", std::process::id());
             let directory = media.join(name);
+            versioned_root.destination_root()?;
+            if !still_names_directory(&media, &media_handle) {
+                return Err("The project media directory changed during the import.".into());
+            }
             match fs::create_dir(&directory) {
                 Ok(()) => {
                     let handle = open_directory_handle(&directory)
@@ -285,6 +296,7 @@ impl HandoffMedia {
                     return Ok(Self {
                         directory,
                         handle,
+                        media_handle,
                         versioned_root,
                         stems: Vec::new(),
                         keep: false,
@@ -548,7 +560,7 @@ pub(crate) fn read_handoff_midi(path: &Path) -> Result<Vec<u8>, String> {
         return Err("Select a staged MIDI file.".into());
     }
     let mut data = Vec::new();
-    File::open(path)
+    open_regular_no_follow(path)
         .and_then(|file| file.take(MAX_MIDI_BYTES + 1).read_to_end(&mut data))
         .map_err(|error| format!("Cannot read the MIDI file: {error}"))?;
     if data.len() as u64 > MAX_MIDI_BYTES {
@@ -1240,6 +1252,25 @@ mod tests {
         assert!(state.lock_inner().project.tracks.is_empty());
 
         write_stem(&root.join("handoff/Drums.wav"), 4_000, 1.0);
+        #[cfg(unix)]
+        {
+            let alias_target = root.join("different-media");
+            fs::create_dir(&alias_target).unwrap();
+            let link = root.join("media");
+            std::os::unix::fs::symlink(&alias_target, &link).unwrap();
+            assert!(
+                import_aligned_stems_for_agent(
+                    &state,
+                    vec!["handoff/Drums.wav".into()],
+                    revision,
+                    "http"
+                )
+                .is_err()
+            );
+            assert_eq!(fs::read_dir(alias_target).unwrap().count(), 0);
+            assert_eq!(state.lock_inner().revision, revision);
+            fs::remove_file(link).unwrap();
+        }
         let summary = import_aligned_stems_for_agent(
             &state,
             vec!["handoff/Drums.wav".into()],

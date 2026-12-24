@@ -160,7 +160,6 @@ pub(crate) fn stage_clips_with_expectation(
         if let ClipContent::Sample(sample) = &clip.content {
             let audio = Path::new(&sample.sample);
             collection.add(audio, &clip.name)?;
-            collection.add_sample_credit(audio, &clip.name)?;
         }
     }
     for preset in &project.presets {
@@ -496,18 +495,28 @@ impl Collection {
     }
 
     fn add_sample_credit(&mut self, audio: &Path, owner: &str) -> Result<(), String> {
-        use crate::samples::{credit, local::PROJECT_DIR};
-        if self.in_place || !audio.starts_with(PROJECT_DIR) {
+        use crate::samples::{SAMPLES_SUBDIR, credit, local::PROJECT_DIR};
+        let pulled = audio.parent() == Some(Path::new(SAMPLES_SUBDIR));
+        if self.in_place || (!pulled && !audio.starts_with(PROJECT_DIR)) {
             return Ok(());
         }
-        let path = credit::companion_path(audio);
+        let path = if pulled {
+            oc_sample::store::sample_sidecar_path(audio)
+        } else {
+            credit::companion_path(audio)
+        };
         let (Some(bytes), Some(parent), Some(name)) =
             (self.files.get(audio), path.parent(), path.file_name())
         else {
             return Ok(());
         };
-        if self.files.contains_key(&path) {
-            return Ok(());
+        if let Some(existing) = self.files.get(&path) {
+            return if pulled {
+                credit::verify_market_credit(existing, audio, bytes)
+                    .map_err(|error| format!("{owner}: {error}"))
+            } else {
+                Ok(())
+            };
         }
         let parent = self
             .root
@@ -519,7 +528,7 @@ impl Collection {
         }
         let _reading = ResourceLocks::read_sample_directory(&parent)
             .map_err(|_| format!("{owner}: cannot reserve the sample folder for reading"))?;
-        if let Some(credit) = credit::read_for_audio(&parent.join(name), bytes)
+        if let Some(credit) = credit::read_for_audio(&parent.join(name), audio, bytes, pulled)
             .map_err(|e| format!("{owner}: {e}"))?
         {
             if self.files.len() >= MAX_FILES || self.bytes() + credit.len() > MAX_TOTAL_BYTES {
@@ -565,6 +574,9 @@ impl Collection {
 
     /// Copy one file into the collection.
     fn insert(&mut self, path: &Path, owner: &str) -> Result<(), String> {
+        if self.files.contains_key(path) {
+            return Ok(());
+        }
         let source = self
             .root
             .join(path)
@@ -601,7 +613,8 @@ impl Collection {
             return Err("Resource changed during collection".into());
         }
         self.files.insert(path.into(), bytes);
-        Ok(())
+        drop(_reading);
+        self.add_sample_credit(path, owner)
     }
 
     /// Copy a directory the engine searches (`sampler.root`), following the same bounds.
@@ -783,9 +796,6 @@ fn prepare_collection(
     let (destination, mut collection) = collection_roots(old, new, origin)?;
     for declaration in media::declarations(project) {
         collection.declare(&declaration)?;
-    }
-    for clip in project.audio_clips() {
-        collection.add_sample_credit(Path::new(&clip.file), &clip.name)?;
     }
     Ok((destination, collection))
 }

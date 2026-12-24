@@ -1595,7 +1595,7 @@ pub fn render_range_for_agent(
     bus: Option<String>,
     state: &AppState,
 ) -> Result<RangeRenderResult, String> {
-    render_range_for_agent_filtered(output_path, request, None, bus, state)
+    render_range_for_agent_filtered(output_path, request, None, bus, state, false)
 }
 
 pub fn render_range_for_agent_filtered(
@@ -1604,6 +1604,7 @@ pub fn render_range_for_agent_filtered(
     filter: Option<&RangeFilter>,
     bus: Option<String>,
     state: &AppState,
+    require_canonical_output: bool,
 ) -> Result<RangeRenderResult, String> {
     let (revision, window_s, bar_s) = {
         let inner = state.lock_inner();
@@ -1643,6 +1644,7 @@ pub fn render_range_for_agent_filtered(
         bus.as_deref(),
         state,
         None,
+        require_canonical_output,
     )?
     .publish(false)?
     .rendered)
@@ -1750,7 +1752,7 @@ fn stage_window<'a>(
     state: &'a AppState,
     cancellation: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<StagedWindow<'a>, String> {
-    stage_window_filtered(output_path, request, None, bus, state, cancellation)
+    stage_window_filtered(output_path, request, None, bus, state, cancellation, false)
 }
 
 fn stage_window_filtered<'a>(
@@ -1760,7 +1762,14 @@ fn stage_window_filtered<'a>(
     bus: Option<&str>,
     state: &'a AppState,
     cancellation: Option<Arc<std::sync::atomic::AtomicBool>>,
+    require_canonical_output: bool,
 ) -> Result<StagedWindow<'a>, String> {
+    if bus.is_some()
+        && (request.tracks.is_some()
+            || filter.is_some_and(|f| f.exclude_tracks.is_some() || f.is_targeted()))
+    {
+        return Err("A bus tap renders the whole graph. Omit target and track selectors.".into());
+    }
     if let (Some(start), Some(end)) = (request.start_s, request.end_s)
         && (!start.is_finite() || !end.is_finite() || start < 0.0)
     {
@@ -1785,6 +1794,11 @@ fn stage_window_filtered<'a>(
             parent.display()
         ));
     }
+
+    let output_files = output_path
+        .as_deref()
+        .map(|path| RangeFiles::new(Path::new(path), require_canonical_output))
+        .transpose()?;
 
     let plugins = fork_offline_plugin_instances_with_cancel(
         state,
@@ -1946,11 +1960,6 @@ fn stage_window_filtered<'a>(
     // graph is never muted: a sidechain key on another track must keep
     // ducking the return that is being observed.
     let tapped_bus = bus;
-    if tapped_bus.is_some() && request.tracks.is_some() {
-        return Err(
-            "a bus tap renders the whole graph; do not combine it with a track subset".into(),
-        );
-    }
     if let Some(bus) = tapped_bus
         && !project.buses.iter().any(|candidate| candidate.name == bus)
     {
@@ -2000,13 +2009,13 @@ fn stage_window_filtered<'a>(
     };
     cache.clear_render_controls();
     let grid = crate::render_grid::RenderGrid::from_properties(&project.properties);
-    let (mut destination, staged) = match (output_path.as_deref(), scratch_bytes) {
-        (Some(path), None) => {
-            let mut files = RangeFiles::new(Path::new(path))?;
+    let (mut destination, staged) = match (output_path.as_deref(), output_files, scratch_bytes) {
+        (Some(path), Some(mut files), None) => {
+            files.check()?;
             let staged = files.stage(Path::new(path));
             (RangeOutput::Files(files), staged)
         }
-        (None, Some(bytes)) => {
+        (None, None, Some(bytes)) => {
             let scratch = ScratchRender::reserve(bytes)?;
             let staged = scratch.path().to_owned();
             (RangeOutput::Scratch(scratch), staged)
@@ -2040,6 +2049,7 @@ fn stage_window_filtered<'a>(
         let RangeOutput::Files(files) = &mut destination else {
             return Err("Stems require an explicit output path".into());
         };
+        files.check()?;
         let staged_stem = files.stage(&path);
         let pre_encode =
             oc_engine::encode::encode_to_file(&staged_stem, &stem_spec, buffer)?.into();
@@ -2080,7 +2090,7 @@ fn stage_window_filtered<'a>(
             partial_render: !missing_sfz_samples.is_empty(),
             missing_sfz_samples,
         },
-        samples: rendered.audio,
+        samples: tapped.unwrap_or(rendered.audio),
         output: destination,
         grid,
         revision: plugins.revision,
@@ -2174,6 +2184,8 @@ pub struct AuditionRangeResult {
     pub source_render_format: Option<AuditionSpan>,
     pub cache_hit: bool,
     pub tracks: Vec<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bus: Option<String>,
     /// Full-rate saved window before encoding, even when inline audio is truncated.
     pub pre_encode: RangeEncodingReport,
     pub audio: AuditionAudio,
@@ -2204,6 +2216,7 @@ pub fn audition_range(
         output_path,
         request,
         None,
+        None,
         channel,
         target_rate,
         state,
@@ -2217,6 +2230,7 @@ fn audition_range_with_handoff(
     output_path: Option<String>,
     mut request: RangeRequest,
     filter: Option<&RangeFilter>,
+    bus: Option<&str>,
     channel: AuditionChannel,
     target_rate: u32,
     state: &AppState,
@@ -2224,7 +2238,15 @@ fn audition_range_with_handoff(
     cancellation: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<AuditionRangeResult, String> {
     request.stems = false;
-    let staged = stage_window_filtered(output_path, request, filter, None, state, cancellation)?;
+    let staged = stage_window_filtered(
+        output_path,
+        request,
+        filter,
+        bus,
+        state,
+        cancellation,
+        false,
+    )?;
     // A provider that takes one channel cannot hear a stereo clip, so the
     // request is narrowed to what the surface accepts and the result says so.
     let (clip, channels, truncated) = audition_clip(
@@ -2277,6 +2299,7 @@ fn audition_range_with_handoff(
         ),
         cache_hit: rendered.cache_hit,
         tracks: rendered.tracks,
+        bus: rendered.bus,
         pre_encode: rendered.pre_encode,
         audio: AuditionAudio {
             mime: "audio/wav",
@@ -2511,6 +2534,7 @@ pub fn audition_range_for_agent(
         output_path,
         request,
         None,
+        None,
         channel,
         target_rate,
         state,
@@ -2524,6 +2548,7 @@ pub(crate) fn audition_cancellable_filtered(
     output_path: Option<String>,
     request: RangeRequest,
     filter: Option<&RangeFilter>,
+    bus: Option<&str>,
     channel: AuditionChannel,
     target_rate: u32,
     state: &AppState,
@@ -2534,6 +2559,7 @@ pub(crate) fn audition_cancellable_filtered(
         output_path,
         request,
         filter,
+        bus,
         channel,
         target_rate,
         state,

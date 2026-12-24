@@ -3,7 +3,7 @@ id: design-future-bass-wobble
 title: Design a future-bass wobble
 when: Create or refine rhythmic filter movement in a future-bass bassline or pulsing chord layer.
 category: production
-version: 3
+version: 4
 tools: [devices_catalog, project_get, project_extract, project_insert, edit_subtree, render_range, audition_range, audio_analyze]
 ---
 Read translate-a-production-technique before borrowing another synth's knob values.
@@ -18,8 +18,8 @@ Query `devices_catalog` for `builtin.open_synth` with the `lfo.`, `mod.`, `filte
 and `osc.a.` prefixes. Use a rich oscillator through a low-pass filter. For saw
 chords, read `design-and-verify-supersaw`. Start dry with room between stabs.
 
-These values assume an audible source. Merge with `presets_set_params` and use
-a free `mod.N` slot.
+These values assume an audible source. Merge them into the preset’s `params`
+with the offered subtree editor and use a free `mod.N` slot.
 ```json
 {"filter.mode":0,"filter.cutoff":600,"filter.resonance":0.15,"lfo.sync":1,"lfo.sync_div":25,"lfo.retrigger":1,"lfo.pitch":0,"mod.1.source":0,"mod.1.destination":0,"mod.1.amount":0.12,"mod.1.bipolar":1,"output.gain":0.5}
 ```

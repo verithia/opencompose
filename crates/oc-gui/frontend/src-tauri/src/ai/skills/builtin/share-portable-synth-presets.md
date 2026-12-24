@@ -3,32 +3,28 @@ id: share-portable-synth-presets
 title: Share and reuse portable synth presets
 when: Deliver an OpenSynth sound with its samples and inserts, or reuse a received .ocppatch bundle in another project.
 category: sound-design
-version: 2
-tools: [project_get, edit_subtree, render_range, audio_compare, audition_range]
+version: 3
+tools: [project_get, project_extract, render_range, audio_compare, audition_range]
 ---
-Inspect the named preset with presets_list. Confirm the intended sound and complete
-insert chain, including output ownership. A bundle captures OpenSynth and its samples,
-it does not distribute a hosted plugin, its installer or a whole arrangement.
-Remove external insert sidechains before sharing, or print the sound instead.
-A track or bus used as a compressor key is not a portable part of a synth preset.
+Find the named preset with project_get and inspect its insert chain and output
+ownership with project_extract. A portable bundle captures OpenSynth, its samples
+and internal inserts. Remove external insert sidechains before sharing or render
+audio for delivery. Keep the source project and its media.
 
-Save the project first. Finish editing and commit the active transaction, then export
-in a new panel turn. Call preset_bundle_export with name and the current
-expected_revision from project_get. It writes a new file inside handoff/ and returns
-its path and size. Repeated exports do not overwrite earlier deliveries.
-The GUI equivalent is Share preset in the OpenSynth patch menu.
+Use the desktop OpenSynth patch menu for bundle export and import. Save the source
+project, finish any active edit, then select **Share preset**. OpenCompose writes
+a new bundle inside the project's `handoff/` folder.
 
-Stage a received bundle inside the saved recipient project's handoff/ folder.
-Create or select an existing OpenSynth preset as the destination. Read the current
-revision, then call preset_bundle_import with path, destination name and revision.
-The name and track references stay; the whole voice and insert chain are replaced.
-The library keeps a reusable copy and numbers a duplicate library name. Undo restores
-the previous project sound but leaves the imported library copy available.
-The GUI equivalent is Load in the OpenSynth patch menu, choosing the .ocppatch file.
+Stage a received bundle in the saved recipient project's `handoff/` folder.
+Select the destination OpenSynth preset and choose **Load** in the patch menu.
+The destination name and track references stay while the voice and its inserts
+are replaced. The library keeps a separate reusable copy.
 
 For a portability check, use a disposable recipient and the same short MIDI phrase,
 velocity, sample rate and mixer routing as the sender. Render matched passages before
-and after with render_range, then compare and listen with audio_compare and audition_range.
+and after with render_range. In a terminal session, set `retain_audio: true` and
+use both returned `source_render` paths with audio_compare. Use audition_range to
+hear the edited section.
 Account for track, bus and master effects outside the exported preset. Those are not
 in the bundle. Confirm the recipient still renders after the original project samples
 and exchange file are unavailable. Do not remove the operator's working source files.

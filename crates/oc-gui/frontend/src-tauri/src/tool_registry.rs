@@ -153,29 +153,79 @@ pub fn panel_tool_in(name: &str, selection: Option<&[String]>) -> Result<ToolSpe
 /// Enforce the advertised schema for panel calls. MCP keeps its historical
 /// coercion rules; the panel is strict about types, enums and unknown keys.
 pub fn validate_args(def: &ToolSpec, args: &Value) -> Result<(), String> {
-    if !args.is_object() {
-        return Err(format!("'{}' expects a JSON object", def.name));
-    }
-    validate_node(&def.schema, args, def.name)
+    validate_args_detailed(def, args).map_err(|error| format!("'{}': {error}", def.name))
 }
 
-fn validate_node(schema: &Value, value: &Value, tool: &str) -> Result<(), String> {
+/// An argument failure contains only trusted schema keys and constraints.
+/// Request values and unknown keys may contain source text or host paths.
+#[derive(Debug)]
+pub(crate) struct ArgumentViolation {
+    pub field: Option<String>,
+    pub reason: &'static str,
+    pub message: String,
+}
+
+impl std::fmt::Display for ArgumentViolation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(field) = &self.field {
+            write!(f, "{field}: ")?;
+        }
+        f.write_str(&self.message)
+    }
+}
+
+pub(crate) fn validate_args_detailed(
+    def: &ToolSpec,
+    args: &Value,
+) -> Result<(), ArgumentViolation> {
+    if !args.is_object() {
+        return Err(ArgumentViolation {
+            field: None,
+            reason: "type",
+            message: "Expected a JSON object".into(),
+        });
+    }
+    validate_node(&def.schema, args, "")
+}
+
+fn validate_node(schema: &Value, value: &Value, path: &str) -> Result<(), ArgumentViolation> {
+    let violation = |reason, message| ArgumentViolation {
+        field: (!path.is_empty()).then(|| path.to_owned()),
+        reason,
+        message,
+    };
+    let child = |key: &str| {
+        if path.is_empty() {
+            key.to_owned()
+        } else {
+            format!("{path}.{key}")
+        }
+    };
     if let Some(options) = schema.get("oneOf").and_then(Value::as_array)
         && options
             .iter()
-            .filter(|option| validate_node(option, value, tool).is_ok())
+            .filter(|option| validate_node(option, value, path).is_ok())
             .count()
             != 1
     {
-        return Err(format!(
-            "'{tool}': arguments must match exactly one schema alternative"
-        ));
+        let selectors = options
+            .iter()
+            .filter_map(|option| option["required"].as_array())
+            .filter_map(|keys| (keys.len() == 1).then(|| keys[0].as_str()).flatten())
+            .collect::<Vec<_>>();
+        let message = if selectors.len() == options.len() {
+            format!("Use exactly one of {}", selectors.join(", "))
+        } else {
+            "Arguments must match exactly one schema alternative".into()
+        };
+        return Err(violation("alternative", message));
     }
-    if let Some(enum_values) = schema.get("enum").and_then(Value::as_array)
-        && !enum_values.contains(value)
+    if let Some(choices) = schema.get("enum").and_then(Value::as_array)
+        && !choices.contains(value)
     {
-        return Err(format!(
-            "'{tool}': value {value} is not one of {enum_values:?}"
+        return Err(violation(
+            "enum",
+            format!("Choose one of {}", schema["enum"]),
         ));
     }
     if let Some(kinds) = schema.get("type") {
@@ -185,45 +235,51 @@ fn validate_node(schema: &Value, value: &Value, tool: &str) -> Result<(), String
             _ => vec![],
         };
         if !allowed.is_empty() && !allowed.iter().any(|kind| matches_type(kind, value)) {
-            return Err(format!(
-                "'{tool}': expected {}, got {value}",
-                allowed.join(" or ")
+            return Err(violation(
+                "type",
+                format!("Expected {}", allowed.join(" or ")),
             ));
         }
     }
     if let Some(minimum) = schema.get("minimum").and_then(Value::as_f64)
         && value.as_f64().is_some_and(|number| number < minimum)
     {
-        return Err(format!("'{tool}': value must be at least {minimum}"));
+        return Err(violation(
+            "minimum",
+            format!("Value must be at least {minimum}"),
+        ));
     }
     if let Some(maximum) = schema.get("maximum").and_then(Value::as_f64)
         && value.as_f64().is_some_and(|number| number > maximum)
     {
-        return Err(format!("'{tool}': value must be at most {maximum}"));
+        return Err(violation(
+            "maximum",
+            format!("Value must be at most {maximum}"),
+        ));
     }
     if let Some(items) = schema.get("items")
         && let Some(values) = value.as_array()
     {
-        for item in values {
-            validate_node(items, item, tool)?;
-        }
-    }
-    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
-        let object = value.as_object().expect("object checked above");
-        if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
-            for key in object.keys() {
-                if !properties.contains_key(key) {
-                    return Err(format!("'{tool}': unknown argument '{key}'"));
-                }
-            }
-        }
-        for (key, property) in properties {
-            if let Some(inner) = object.get(key) {
-                validate_node(property, inner, tool)?;
-            }
+        for (index, item) in values.iter().enumerate() {
+            validate_node(items, item, &format!("{path}[{index}]"))?;
         }
     }
     if let Some(object) = value.as_object() {
+        if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+            for (key, property) in properties {
+                if let Some(inner) = object.get(key) {
+                    validate_node(property, inner, &child(key))?;
+                }
+            }
+            if schema.get("additionalProperties") == Some(&Value::Bool(false))
+                && object.keys().any(|key| !properties.contains_key(key))
+            {
+                return Err(violation(
+                    "unknown_field",
+                    "An argument is outside the tool schema".into(),
+                ));
+            }
+        }
         for required in schema
             .get("required")
             .and_then(Value::as_array)
@@ -232,7 +288,11 @@ fn validate_node(schema: &Value, value: &Value, tool: &str) -> Result<(), String
             .filter_map(Value::as_str)
         {
             if !object.contains_key(required) {
-                return Err(format!("'{tool}': missing argument '{required}'"));
+                return Err(ArgumentViolation {
+                    field: Some(child(required)),
+                    reason: "required",
+                    message: "Required argument is missing".into(),
+                });
             }
         }
     }
@@ -295,7 +355,7 @@ pub fn catalog() -> Vec<ToolSpec> {
             "Estimate attack times in the original media of a project clip, before offset, stretch, or warp. Returns source duration, timing resolution, analyzed end, and candidate source_seconds ranked by strength. Use source_seconds for warp anchors and audition to verify musical placement.",
         ),
         arguments::tool::<crate::agent_tools::project_mutation::ImportAlignedStemsArgs>(
-            "Import up to 64 same-origin mono or stereo WAV stems and one optional MIDI file into a saved project with no tracks or sections. Supply explicit project-relative paths inside handoff/, where the operator staged the exports. WAVs start at 1:1 with source speed and leading silence intact. Stereo files use unity-gain balance at center, including dual-mono prints. MIDI sets the project clock and starts muted, with raw key gates and separate sustain lanes by channel. Use the current revision from project_get. Conflicting Broadcast WAV start timestamps are refused. Returns revision, import counts and the number of timestamped stems. Missing timestamps leave common origin unverified. Inspect with audio_clips_list, then verify alignment before editing.",
+            "Import up to 64 same-origin mono or stereo WAV stems and one optional MIDI file into a saved project with no tracks or sections. Supply explicit project-relative paths inside handoff/, where the operator staged the exports. WAVs start at 1:1 with source speed and leading silence intact. Stereo files use unity-gain balance at center, including dual-mono prints. MIDI sets the project clock and starts muted, with raw key gates and separate sustain lanes by channel. Use the current revision from project_get. Conflicting Broadcast WAV start timestamps are refused. Returns revision, import counts and the number of timestamped stems. Missing timestamps leave common origin unverified. Inspect with project_get, then verify alignment before editing.",
         ),
         arguments::tool::<crate::agent_tools::audio_clip::AudioClipEditRangeArgs>(
             "Split or trim an audio clip using the same undoable edits as the timeline. Supply exactly one of split_at or trim_to. Optional trim_edge identifies the dragged edge when snapping a fine offset back to its unchanged musical anchor. Positions use one-based bar and beat and zero-based subdivision. Use audio_clips_list first and refresh it after a split because indices can change.",
@@ -483,10 +543,10 @@ pub fn catalog() -> Vec<ToolSpec> {
             "Delete an installed instrument pack from the user's soundfont folder. Refused when the pack is not installed.",
         ),
         arguments::tool::<crate::samples::SearchArgs>(
-            "Search the user's own sound folders and several external sample markets at once for drum one-shots, loops, vocals, FX and instrument phrases. The first page lists matching files from this computer first (provider local, id local:<path>, at most 10, summarised in the local field); prefer them, since they need no download and no licence. kind and the duration bounds apply to them; commercial_ok, channels and tags do not. This build hosts no catalogue. Markets with local debug plugins: openverse (an aggregator over Freesound, Jamendo, Wikimedia and others; no key), wikimedia-commons (no key), internet-archive (no key), freesound (needs FREESOUND_API_KEY or the org.opencompose.samples/freesound keyring item; a Freesound OAuth2 connection in External Sources preferences pulls the original, otherwise the 128 kbps preview), jamendo (needs JAMENDO_CLIENT_ID or the jamendo keyring item). Looperman, Splice, SampleSwap, SoundBible, Mixkit, Pixabay, Sample Focus, Bedroom Producers Blog and Cymatics are reported as unavailable with the reason and are never scraped. Each item carries its provider, id, kind, duration, licence, credit line and license_ok: CC0, public domain, CC BY and CC BY-SA need no confirmation; non-commercial, no-derivatives, GFDL and community licences are free to pull once the caller passes accept_licence to sample_pull. Every requested market appears in the providers array with available and reason, even when it could not answer, and a failing market is reported per page. A failing market's page carries a typed error_kind and skip_reason beside its message. Page with the opaque cursor from the previous result: pass it back as cursor to continue each market at its own position; next_offset still works for older callers. commercial_ok keeps only licences that allow commercial use. Read-only; downloads nothing. Name the markets with `providers` and keep `limit` small: a market that cannot be reached costs up to 15 seconds, so repeating the same broad query is the slowest thing this panel can do.",
+            "Search the user's own sound folders and several external sample markets at once for drum one-shots, loops, vocals, FX and instrument phrases. The first page lists matching files from this computer first (provider local, id local:<path>, at most 10, summarised in the local field); Prefer authorized local files when they fit, since they need no download. Local rows do not report licence terms. kind and the duration bounds apply to them; commercial_ok, channels and tags do not. Use a providers array containing only local for a local-only search; an empty query browses the configured folders. Name at most 32 provider selectors. To reuse verified media already pulled into your project, use only the project provider selector with query, offset and limit. Use the returned media_path directly. Online markets require configured local plugins in debug builds. Supported plugin adapters: openverse (an aggregator over Freesound, Jamendo, Wikimedia and others; no key), wikimedia-commons (no key), internet-archive (no key), freesound (needs FREESOUND_API_KEY or the org.opencompose.samples/freesound keyring item; a Freesound OAuth2 connection in External Sources preferences pulls the original, otherwise the 128 kbps preview), jamendo (needs JAMENDO_CLIENT_ID or the jamendo keyring item). Looperman, Splice, SampleSwap, SoundBible, Mixkit, Pixabay, Sample Focus, Bedroom Producers Blog and Cymatics are reported as unavailable with the reason and are never scraped. Each item carries its provider, id, kind, duration, licence, credit line and license_ok: CC0, public domain, CC BY and CC BY-SA need no confirmation; non-commercial, no-derivatives, GFDL and community licences require user acceptance through accept_licence on sample_pull. Every requested market appears in the providers array with available and reason, even when it could not answer, and a failing market is reported per page. A failing market's page carries a typed error_kind and skip_reason beside its message. Page with the opaque cursor from the previous result: pass it back as cursor to continue each market at its own position; next_offset still works for older callers. commercial_ok keeps only licences that allow commercial use. Read-only; downloads nothing. Name the markets with `providers` and keep `limit` small: a market that cannot be reached costs up to 15 seconds, so repeating the same broad query is the slowest thing this panel can do.",
         ),
         arguments::tool::<crate::agent_tools::sample::SamplePullArgs>(
-            "Download one sample by provider and id from sample_search into the project's media/samples folder and return its path, media path and credit line. A local:<path> id (or provider local) copies that file from the user's sound folders into media/local-samples instead; dest and accept_licence do not apply, and it is refused with outside_folders, not_found or not_audio for a path the search did not list. The licence and attribution are written into a .json sidecar beside the audio and recorded in index.json, so they travel with the project. The id is resolved by the named provider or by its prefix (commons:, openverse:, ia:, freesound:, jamendo:); a file URL always comes from the provider, never from the caller. Pass accept_licence: true after telling the user the licence; a non-free licence (non-commercial, no-derivatives, GFDL, a community licence or an unknown one) is refused with licence_notice and its terms sentence until then, and the receipt records licence_accepted. Refused with provider_unknown for an id no market carries, provider_unavailable for a page-only market or a keyed one without its key, size_mismatch or checksum_mismatch when the declared size or checksum does not match, and project_unsaved when the project has no folder. A Freesound pull fetches the original when an OAuth2 token is stored, otherwise its preview, and quality reports which one landed. Nothing is written on a refusal.",
+            "Download one sample by provider and id from sample_search into the project's media/samples folder and return its path, media path and credit line. A local:<path> id (or provider local) copies that file from the user's sound folders into media/local-samples instead; dest and accept_licence do not apply, and it is refused with outside_folders, not_found or not_audio for a path the search did not list. The licence and attribution are written into a .json sidecar beside the audio and recorded in index.json, so they travel with the project. The id is resolved by the named provider or by its prefix (commons:, openverse:, ia:, freesound:, jamendo:); a file URL always comes from the provider, never from the caller. Pass accept_licence: true after telling the user the licence; a non-free licence (non-commercial, no-derivatives, GFDL, a community licence or an unknown one) is refused with licence_notice and its terms sentence until then, and the receipt records licence_accepted. Refused with provider_unknown for an id no market carries, provider_unavailable for a page-only market or a keyed one without its key, size_mismatch or checksum_mismatch when the declared size or checksum does not match, and project_unsaved when the project has no folder. A Freesound pull fetches the original when an OAuth2 token is stored, otherwise its preview, and quality reports which one landed. Online pulls report reused when a current download matches verified project audio and its receipt. Nothing is written on a refusal.",
         ),
         arguments::tool::<crate::agent_tools::plugins::PluginsScanArgs>(
             "Scan installed CLAP/VST2/VST3/AU plugins (metadata only). Set rescan=true to retry bundles an earlier scan quarantined.",
@@ -590,10 +650,10 @@ pub fn catalog() -> Vec<ToolSpec> {
             "Read the live mixer's current published meters without starting playback or rendering. Returns the same available/reason/playing state, master channels, mono state, master/track/bus peak and RMS levels in dBFS, gain reduction/effect bands and ceiling margins in dB, clipping latches, optional short-term LUFS (3-second window), stereo correlation and goniometer, and spectrum when already enabled. Unavailable or absent readings are not zero or silence measurements; paused readings may retain the last published chunk. This is live monitoring, not an offline analysis of current edits. For a reproducible headless measurement use render_range then audio_analyze.",
         ),
         arguments::tool::<crate::device_catalog::Query>(
-            "Without arguments, list built-in mixer effects. For authoritative OpenSynth parameters use instrument builtin.open_synth, optionally prefix (e.g. osc.a. or mod.1.), query, or group. Returns bounded pages with ranges, units, defaults, enums, aliases, indexed families and implementation status; use next_offset for more. Defaults are not current preset values. Every entry carries primary: the ten to twenty parameters that carry the device — start there instead of reading every page. Prefer prefix or query over paging: pages hold 24 entries and the syntax has hundreds.",
+            "Without arguments, list built-in mixer effects. Query builtin.sampler for sample source keys or builtin.drumkit for pads and synthesized voices. For authoritative OpenSynth parameters use instrument builtin.open_synth, optionally prefix (e.g. osc.a. or mod.1.), query, or group. Returns bounded pages with ranges, units, defaults, enums, aliases, indexed families and implementation status; use next_offset for more. Defaults are not current preset values. Every entry carries primary: the ten to twenty parameters that carry the device — start there instead of reading every page. Prefer prefix or query over paging: pages hold 24 entries and the syntax has hundreds.",
         ),
         arguments::tool::<crate::agent_tools::device::DevicePresetsListArgs>(
-            "List the device preset library: the shipped factory bank merged with the user library under ~/.opencompose, optionally for one device. Every row carries source (factory or user), shadows (a user row replaced a factory row with the same id) and deletable (false for factory rows). A broken user file is reported in warnings while the factory rows still list.",
+            "List mixer insert presets, or choose device builtin.open_synth for paged factory and profile user patch discovery. For OpenSynth, filter by source and query, then pass a listed factory id to get a portable authored preset declaration. User patches return metadata and desktop loading guidance.",
         ),
         arguments::tool::<crate::agent_tools::device::DevicePresetApplyArgs>(
             "Apply a device preset to the effect insert at index on target, as one undo entry. The preset must belong to the device the insert holds: a preset for another device is refused with the same sentence the apply_device_preset command returns. An unknown preset id is refused by name. Use device_presets_list for ids and devices_catalog for the insert's device.",

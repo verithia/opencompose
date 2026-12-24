@@ -19,6 +19,20 @@ pub enum ConfigRootError {
     Io(io::Error),
 }
 
+impl ConfigRootError {
+    /// Stable reason for CLI startup failures.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::EmptyOverride => "empty_override",
+            Self::RelativeOverride => "relative_override",
+            Self::AlreadyInitialized => "already_initialized",
+            Self::NotPrivateDirectory => "not_private_directory",
+            Self::UnsupportedLocation => "unsupported_location",
+            Self::Io(_) => "io",
+        }
+    }
+}
+
 impl std::fmt::Display for ConfigRootError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

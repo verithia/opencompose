@@ -360,6 +360,7 @@ impl<'a> ArchiveSweep<'a> {
     pub(super) fn attach_reference(
         &mut self,
         source: &Path,
+        input: std::fs::File,
     ) -> Result<(PathBuf, crate::commands::AuditionSpan), String> {
         let ext = source
             .extension()
@@ -373,8 +374,6 @@ impl<'a> ArchiveSweep<'a> {
             return Err(format!("Unsupported reference audio format '.{ext}'"));
         }
         use std::io::Read;
-        let input = std::fs::File::open(source)
-            .map_err(|error| format!("Could not open reference audio: {error}"))?;
         let meta = input
             .metadata()
             .map_err(|error| format!("Could not read reference audio: {error}"))?;
@@ -438,8 +437,20 @@ impl<'a> ArchiveSweep<'a> {
 
         // Decode non-WAV/MP3 reference into stereo WAV so saved_audition_render_path
         // and every analysis tool can read it without external codecs.
+        // A private copy feeds the path-based decoder without reopening
+        // the workspace file after admission.
+        let mut staged_input = tempfile::Builder::new()
+            .prefix(".reference-input-")
+            .suffix(&format!(".{ext}"))
+            .tempfile_in(self.root)
+            .map_err(|error| format!("Could not stage reference audio: {error}"))?;
+        let copied = std::io::copy(&mut input.take(meta.len() + 1), staged_input.as_file_mut())
+            .map_err(|error| format!("Could not stage reference audio: {error}"))?;
+        if copied != meta.len() {
+            return Err("Reference audio changed while saving".into());
+        }
         let decoded = oc_engine::media_cache::shared()
-            .decoded(source)
+            .decoded(staged_input.path())
             .map_err(|error| format!("Could not decode reference audio: {error}"))?;
         let frames = decoded.frames();
         let estimated = (frames as u64).saturating_mul(8).saturating_add(4096);

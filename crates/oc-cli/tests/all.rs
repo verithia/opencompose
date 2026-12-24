@@ -48,6 +48,54 @@ pub fn ocp() -> Command {
     command
 }
 
+#[test]
+fn session_start_reports_invalid_configuration_profile() {
+    use std::fs;
+    let directory = tempfile::tempdir_in(oc_audio::private_fs::test_root()).unwrap();
+    let existing = directory.path().join("existing");
+    fs::create_dir(&existing).unwrap();
+    let fixture = existing.join("keep.txt");
+    fs::write(&fixture, "untouched").unwrap();
+    let output = ocp()
+        .env("OPENCOMPOSE_CONFIG_DIR", &existing)
+        .args(["session", "start"])
+        .output()
+        .unwrap();
+    let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(reply["code"], "configuration");
+    assert_eq!(reply["reason"], "not_private_directory");
+    let message = reply["message"].as_str().unwrap();
+    assert!(message.contains("dedicated private OpenCompose profile directory"));
+    assert!(!message.contains(&*existing.to_string_lossy()));
+    assert_eq!(fs::read_to_string(fixture).unwrap(), "untouched");
+    assert_eq!(fs::read_dir(existing).unwrap().count(), 1);
+}
+
+#[test]
+fn session_call_explains_malformed_input_without_a_host() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("project.ocp");
+    std::fs::write(&project, "@project Test").unwrap();
+    let input = directory.path().join("request.json");
+    std::fs::write(&input, "{ malformed request").unwrap();
+    let output = ocp()
+        .args(["session", "call", "project_get", "--id", "summary"])
+        .arg("--workspace")
+        .arg(directory.path())
+        .arg("--project")
+        .arg(project)
+        .args(["--host", "host", "--session", "conversation", "--file"])
+        .arg(input)
+        .output()
+        .unwrap();
+    let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(reply["code"], "invalid_json");
+    assert!(reply["message"].as_str().unwrap().contains("--file"));
+    assert!(!reply.to_string().contains("malformed request"));
+}
+
 /// Score-only engine fixtures enter the CLI as explicit playback snapshots.
 fn snapshot(source: &str) -> Vec<u8> {
     oc_dsl::diff::compressed::encode_project(&oc_dsl::parse(source).unwrap()).unwrap()

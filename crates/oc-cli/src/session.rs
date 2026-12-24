@@ -413,7 +413,6 @@ impl Session {
         let session = self.session.ok_or("binding_required")?;
         let binding =
             json!({"workspace":workspace,"project":project,"session":session,"host":host});
-        let endpoint = Endpoint::read()?;
         let mut request = match self.command {
             Action::Start { .. } | Action::Discover | Action::Shutdown => unreachable!(),
             Action::Attach => json!({"action":"attach"}),
@@ -424,7 +423,7 @@ impl Session {
                 json!({"action":"invoke","id":input.id,"calls":[{"tool":tool,"args":input.value()?}]})
             }
             Action::Batch { input } => {
-                json!({"action":"invoke","id":input.id,"calls":input.value()?})
+                json!({"action":"invoke","id":input.id,"batch":true,"calls":input.value()?})
             }
             Action::Progress { id } => json!({"action":"progress","id":id}),
             Action::Cancel { id } => json!({"action":"cancel","id":id}),
@@ -432,7 +431,7 @@ impl Session {
             Action::Detach => json!({"action":"detach"}),
         };
         request["binding"] = binding;
-        endpoint.post(&request)
+        Endpoint::read()?.post(&request)
     }
 
     fn shutdown(self) -> Result<Value> {
@@ -460,12 +459,37 @@ impl Session {
     }
 
     pub fn print(self) -> bool {
-        let value = self
-            .run(start)
-            .unwrap_or_else(|code| json!({"ok":false,"code":code}));
+        let value = self.run(start).unwrap_or_else(local_failure_reply);
         println!("{value}");
         value["ok"] == true
     }
+}
+
+fn local_failure_reply(code: &'static str) -> Value {
+    let mut reply = json!({"ok":false,"code":code});
+    let message = match code {
+        "arguments" => "For start, supply exactly one of --title and --session. Omit --host.",
+        "binding_required" => {
+            "Supply the host, conversation, workspace, and project from session start or discover."
+        }
+        "invalid_json" => "Supply valid JSON on standard input or through --file.",
+        "read_failed" => "Could not read the request body. Check the input or --file.",
+        "too_large" => "The request exceeds the session input limit.",
+        "path" => "Supply a saved project inside the specified workspace directory.",
+        "host_missing" => {
+            "The windowless host executable was not found. Supply its path with --host-bin."
+        }
+        "start_failed" => {
+            "The windowless host exited before becoming ready. Check the host executable and selected profile."
+        }
+        "start_timeout" => "The windowless host did not become ready before the startup timeout.",
+        "project" => {
+            "The host could not open the project. Check the saved project with ocp validate."
+        }
+        _ => return reply,
+    };
+    reply["message"] = json!(message);
+    reply
 }
 
 fn owner_proof(host: &str, pid: u32) -> Result<String> {
@@ -578,6 +602,20 @@ mod tests {
     use super::*;
     use clap::Parser;
     use std::net::TcpListener;
+
+    #[test]
+    fn local_session_failures_explain_input_and_startup_errors() {
+        for (code, guidance) in [
+            ("invalid_json", "standard input"),
+            ("binding_required", "session start or discover"),
+            ("host_missing", "--host-bin"),
+            ("project", "ocp validate"),
+        ] {
+            let reply = local_failure_reply(code);
+            assert_eq!(reply["code"], code);
+            assert!(reply["message"].as_str().unwrap().contains(guidance));
+        }
+    }
 
     #[test]
     fn desktop_discovery_keeps_binding_json_and_prints_only_the_known_hint() {

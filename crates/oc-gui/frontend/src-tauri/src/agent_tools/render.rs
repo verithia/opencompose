@@ -172,6 +172,15 @@ pub struct AuditionRangeArgs {
         description = "Save the full-rate output as 32-bit float WAV. The inline listening format stays the same"
     )]
     pub float_wav: Option<bool>,
+    #[serde(rename = "preRoll")]
+    #[schemars(
+        description = "Wall-clock warm-up per plugin instance before rendering (0..600 s, default 0)"
+    )]
+    pub pre_roll: Option<f64>,
+    #[schemars(
+        description = "Listen to one bus's processed return with the whole graph active. Do not combine with target or track selectors"
+    )]
+    pub bus: Option<String>,
     #[schemars(description = "Which side to hear: mono (downmix, default), left, right or stereo")]
     pub channel: Option<String>,
     #[schemars(description = "Inline clip rate in Hz, 8000..48000; default 16000")]
@@ -194,6 +203,8 @@ impl ToolArguments for AuditionRangeArgs {
         "output_id",
         "dry",
         "float_wav",
+        "preRoll",
+        "bus",
         "channel",
         "clip_sample_rate",
     ];
@@ -222,6 +233,7 @@ pub struct AuditionClipSourceArgs {
 
 impl ToolArguments for AuditionClipSourceArgs {
     const ID: ToolId = ToolId::AuditionClipSource;
+    const SELECTORS: &'static [&'static str] = &["clip_index", "clip_id", "path"];
     const FIELD_ORDER: &'static [&'static str] = &[
         "clip_index",
         "clip_id",

@@ -20,6 +20,12 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+/// The caller's admitted operations and whether they form an atomic batch.
+pub(super) struct Invocation {
+    pub(super) calls: Vec<policy::Call>,
+    pub(super) batch: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct Version {
     revision: u64,
@@ -357,6 +363,9 @@ fn resolve_workspace_input(
     let canonical_ws = workspace
         .canonicalize()
         .map_err(|_| DispatchFailure::Protocol(Error::Binding))?;
+    if canonical_ws != workspace {
+        return Err(DispatchFailure::Protocol(Error::Binding));
+    }
     let joined = if candidate.is_absolute() {
         candidate.to_path_buf()
     } else {
@@ -385,19 +394,29 @@ fn resolve_workspace_output(
     let canonical_ws = workspace
         .canonicalize()
         .map_err(|_| DispatchFailure::Protocol(Error::Binding))?;
+    if canonical_ws != workspace {
+        return Err(DispatchFailure::Protocol(Error::Binding));
+    }
     let joined = if candidate.is_absolute() {
         candidate.to_path_buf()
     } else {
         canonical_ws.join(candidate)
     };
-    // Verify the nearest existing ancestor stays inside the bound workspace
-    // so symlinks or out-of-workspace paths can never be targeted.
+    // An existing symlink, including a dangling one, cannot name an output.
     let mut probe = joined.as_path();
-    while !probe.exists() {
-        let Some(parent) = probe.parent() else {
-            return Err(DispatchFailure::Protocol(Error::Unavailable));
-        };
-        probe = parent;
+    loop {
+        match probe.symlink_metadata() {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(DispatchFailure::Protocol(Error::Unavailable));
+            }
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                probe = probe
+                    .parent()
+                    .ok_or(DispatchFailure::Protocol(Error::Unavailable))?;
+            }
+            Err(_) => return Err(DispatchFailure::Protocol(Error::Unavailable)),
+        }
     }
     let canonical_ancestor = probe
         .canonicalize()
@@ -408,7 +427,11 @@ fn resolve_workspace_output(
     let remainder = joined
         .strip_prefix(probe)
         .map_err(|_| DispatchFailure::Protocol(Error::Unavailable))?;
-    Ok(canonical_ancestor.join(remainder))
+    if remainder.as_os_str().is_empty() {
+        Ok(canonical_ancestor)
+    } else {
+        Ok(canonical_ancestor.join(remainder))
+    }
 }
 
 impl Client<'_> {
@@ -429,10 +452,11 @@ impl Client<'_> {
         version: Version,
         clips: bool,
         meta: SessionMeta,
-        calls: Vec<policy::Call>,
+        invocation: Invocation,
         mut receipt: receipt::Receipt,
     ) -> Result<Value> {
         let _running = Running(self.host);
+        let Invocation { calls, batch } = invocation;
         let tools = calls
             .iter()
             .filter_map(policy::Call::identity)
@@ -457,15 +481,24 @@ impl Client<'_> {
             commit.reply["result"] = result;
             return Ok(receipt.acknowledge(commit, true));
         }
-        let checked = policy::check(calls, &meta, clips, self.host.edits, version.revision);
-        let delivery = checked
-            .and_then(|calls| self.execute(binding, version, &meta, calls, &mut receipt, &tools));
+        let delivery = policy::check(
+            calls,
+            batch,
+            &meta,
+            clips,
+            self.host.edits,
+            version.revision,
+        )
+        .and_then(|calls| {
+            self.execute(binding, version, &meta, calls, &mut receipt, &tools)
+                .map_err(Error::reply)
+        });
         let mut reply = match delivery {
             Ok(Delivery::Committed { commit, recorded }) => {
                 return Ok(receipt.acknowledge(*commit, recorded));
             }
             Ok(Delivery::Reply(reply)) => reply,
-            Err(error) => error.reply(),
+            Err(reply) => reply,
         };
         reply["host"] = json!(binding.host);
         if !reply["revision"].is_u64() {
@@ -513,6 +546,18 @@ impl Client<'_> {
             return Err(DispatchFailure::Protocol(Error::Cancelled));
         }
         match id {
+            ToolId::DevicePresetsList => {
+                use crate::agent_tools::device::DevicePresetsListArgs;
+                use crate::tool_registry::arguments::ToolArguments;
+                let request = DevicePresetsListArgs::decode(args)
+                    .map_err(|error| DispatchFailure::tool("catalog", None, error.to_string()))?;
+                let library = oc_engine::preset::PresetLibrary::at(
+                    crate::private_fs::config_dir().join("presets"),
+                );
+                crate::device_presets::list_request(&request, &library)
+                    .map(Dispatched::from)
+                    .map_err(|error| DispatchFailure::tool("catalog", None, error))
+            }
             ToolId::ContentLibraries => {
                 let listing = content_library::list(&content_library::default_catalogue_path())
                     .map_err(|error| DispatchFailure::tool("catalog", None, error))?;
@@ -521,14 +566,49 @@ impl Client<'_> {
                     soundfont_store::installed(&soundfont_store::dir())
                         .map_err(|error| DispatchFailure::tool("catalog", None, error))?
                 );
-                listing["discovered_soundfonts"] = json!([]);
+                listing["discovered_soundfonts"] = json!(
+                    soundfont_store::bundled_discovered()
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                );
                 Ok(listing.into())
             }
-            ToolId::SoundfontsList => Ok(json!(
-                soundfont_store::registered_listing(&soundfont_store::dir(), &[])
-                    .map_err(|error| DispatchFailure::tool("catalog", None, error))?
-            )
-            .into()),
+            ToolId::SoundfontsList => {
+                use crate::agent_tools::soundfonts::SoundfontsListArgs;
+                use crate::tool_registry::arguments::ToolArguments;
+                let catalog_error = |error| DispatchFailure::tool("catalog", None, error);
+                let request = SoundfontsListArgs::decode(args)
+                    .map_err(|error| catalog_error(error.to_string()))?;
+                let dir = soundfont_store::dir();
+                if let Some(inspection) = request.inspection(&dir).map_err(catalog_error)? {
+                    return Ok(json!({"inspection": inspection}).into());
+                }
+                let mut listing =
+                    soundfont_store::registered_listing(&dir, &[]).map_err(catalog_error)?;
+                listing
+                    .discovered
+                    .extend(soundfont_store::bundled_discovered());
+                Ok(json!(listing).into())
+            }
+            ToolId::SampleSearch => {
+                use crate::samples::{SearchArgs, project_history};
+                use crate::tool_registry::arguments::ToolArguments;
+                let request = SearchArgs::decode(args)
+                    .map_err(|error| DispatchFailure::tool("samples", None, error.to_string()))?;
+                if project_history::selected(&request) {
+                    project_history::search(self.state, &request, Some(&binding.workspace))
+                        .map(Dispatched::from)
+                        .map_err(|error| {
+                            DispatchFailure::tool(
+                                "samples",
+                                error.code().map(str::to_owned),
+                                error.message(),
+                            )
+                        })
+                } else {
+                    (self.dispatch)(id, args, owner)
+                }
+            }
             ToolId::AudioReferenceAttach => {
                 let path = args["path"]
                     .as_str()
@@ -602,7 +682,33 @@ impl Client<'_> {
                 let resolved = resolve_workspace_output(&binding.workspace, raw_path)?;
                 let mut scoped = args.clone();
                 scoped["path"] = json!(resolved);
-                (self.dispatch)(id, &scoped, owner)
+                scoped
+                    .as_object_mut()
+                    .expect("validated object")
+                    .remove("retain_audio");
+                let mut delivery = (self.dispatch)(id, &scoped, owner)?;
+                if args["retain_audio"] == true
+                    && delivery.value["ok"] != false
+                    && !cancel.load(Ordering::Acquire)
+                {
+                    let retained = self
+                        .check_workspace(binding)
+                        .ok()
+                        .and(resolved.to_str())
+                        .and_then(|path| {
+                            self.host
+                                .store
+                                .attach_reference_audio(&binding.session, &binding.workspace, path)
+                                .ok()
+                        });
+                    delivery.value["source_render_unavailable"] = json!(retained.is_none());
+                    if let Some(retained) = retained {
+                        delivery.value["source_render"] = retained["source_render"].clone();
+                        delivery.value["source_render_format"] =
+                            retained["source_render_format"].clone();
+                    }
+                }
+                Ok(delivery)
             }
             ToolId::SeparateStems => {
                 let raw_path = args["path"]
@@ -614,10 +720,12 @@ impl Client<'_> {
                 };
                 let mut scoped = args.clone();
                 scoped["path"] = json!(input);
-                if let Some(raw_out) = args.get("out_dir").and_then(Value::as_str) {
-                    let out = resolve_workspace_output(&binding.workspace, raw_out)?;
-                    scoped["out_dir"] = json!(out);
+                let raw_out = args["out_dir"].as_str().unwrap_or(".");
+                let out = resolve_workspace_output(&binding.workspace, raw_out)?;
+                if crate::project_ownership::open_directory_handle(&out).is_none() {
+                    return Err(DispatchFailure::Protocol(Error::Unavailable));
                 }
+                scoped["out_dir"] = json!(out);
                 (self.dispatch)(id, &scoped, owner)
             }
             ToolId::AnalyzeNotes | ToolId::AudioAnalyze | ToolId::AudioCompare => {
@@ -674,6 +782,7 @@ impl Client<'_> {
         }
         // Only placement operations preserve target IDs across staged edits.
         let placements = calls.len() > 1 && calls.iter().all(|c| c.id == ToolId::ClipOperation);
+        let multiple_calls = calls.len() > 1;
         let first = calls[0].id;
         let edit = first.metadata().mutation;
         let history = matches!(first, ToolId::Undo | ToolId::Redo);
@@ -769,7 +878,9 @@ impl Client<'_> {
                 receipt.start()?;
             }
             let args_preview = bounded_args_preview(&call.args);
-            let result = if audition {
+            let result = if let Err(error) = self.check_workspace(binding) {
+                Err(DispatchFailure::Protocol(error))
+            } else if audition {
                 super::super::dispatch_audition(
                     self.state,
                     &call.args,
@@ -802,7 +913,12 @@ impl Client<'_> {
             let dispatched = match result {
                 Ok(dispatched) => dispatched,
                 Err(DispatchFailure::Protocol(error)) => {
-                    let message = format!("{error:?}");
+                    let mut reply = error.reply();
+                    reply["tool"] = json!(call.id.name());
+                    reply["stage"] = json!("dispatch");
+                    if multiple_calls {
+                        reply["index"] = json!(index);
+                    }
                     call_entries.push(ExternalCallEntry {
                         tool: call.id.name().to_owned(),
                         args_preview,
@@ -810,7 +926,7 @@ impl Client<'_> {
                         error_code: serde_json::to_value(error)
                             .ok()
                             .and_then(|v| v.as_str().map(str::to_owned)),
-                        error_message: Some(sanitize_error_message(&message)),
+                        error_message: error.message().map(str::to_owned),
                         result_preview: None,
                         result_sha: None,
                         warnings: 0,
@@ -826,7 +942,7 @@ impl Client<'_> {
                             "calls": call_entries,
                         }
                     }));
-                    return Err(error);
+                    return Ok(Delivery::Reply(reply));
                 }
                 Err(DispatchFailure::Tool {
                     stage,

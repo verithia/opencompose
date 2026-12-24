@@ -40,6 +40,27 @@ pub struct DocumentBase {
 }
 
 pub(crate) fn scope_schema(id: ToolId, clips: bool, schema: &mut Value) {
+    if matches!(id, ToolId::AudioClipTransients | ToolId::AuditionClipSource) {
+        let excluded = if clips { "clip_index" } else { "clip_id" };
+        schema["properties"]
+            .as_object_mut()
+            .expect("argument schema")
+            .remove(excluded);
+        schema["oneOf"]
+            .as_array_mut()
+            .expect("selector schema")
+            .retain(|selector| selector["required"][0] != excluded);
+        if id == ToolId::AuditionClipSource {
+            let clip = if clips { "clip_id" } else { "clip_index" };
+            schema["description"] = json!(format!(
+                "Hear a bounded window from one clip source or retained conversation audio file. Supply exactly one of {clip} or path. Times are relative to the source file. Returns inline WAV and the actual range heard."
+            ));
+            schema["properties"]["path"]["description"] = json!(
+                "Exact retained source_render path from this conversation. Omit when supplying a clip selector."
+            );
+        }
+        return;
+    }
     if !matches!(id, ToolId::ProjectEdit | ToolId::ProjectInsert) {
         return;
     }
@@ -209,6 +230,14 @@ pub(crate) fn panel_tools(selection: Option<&[String]>, clips: bool) -> Vec<Valu
     }
     for tool in &mut tools {
         super::project_query::scope_schema(tool, clips);
+        if let Some(id) = tool["name"].as_str().and_then(ToolId::parse)
+            && matches!(id, ToolId::AudioClipTransients | ToolId::AuditionClipSource)
+        {
+            scope_schema(id, clips, &mut tool["inputSchema"]);
+            if id == ToolId::AuditionClipSource {
+                tool["description"] = tool["inputSchema"]["description"].clone();
+            }
+        }
     }
     tools
 }
@@ -263,6 +292,7 @@ pub(crate) fn allowed(id: ToolId) -> bool {
             | AudioClipTransients
             | ImportAlignedStems
             | RenderRange
+            | RenderCompatReport
             | RenderOffline
             | RenderStems
             | AuditionRange

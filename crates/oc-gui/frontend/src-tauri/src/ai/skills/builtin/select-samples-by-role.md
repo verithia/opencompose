@@ -3,15 +3,19 @@ id: select-samples-by-role
 title: Choose samples for a musical role
 when: Finding, auditioning and choosing one-shots, loops or textures that fit a part instead of collecting arbitrary samples.
 category: production
-version: 3
-tools: [read_skill, project_get, content_libraries, sample_search, sample_pull, project_extract, project_validate, edit_subtree, render_range, audio_compare, audition_range, audio_analyze]
+version: 5
+tools: [read_skill, project_get, content_libraries, sample_search, sample_pull, project_extract, project_validate, edit_subtree, render_range, audio_reference_attach, audio_compare, audition_range, audio_analyze]
 ---
 Define the missing role before searching: short kick body, dry hat texture,
 breathy vocal answer, sustained string layer, or a top loop without a kick.
 Record target tempo, register, density, tail length and available space.
 Inspect project_extract and content_libraries for authorized local candidates before another download.
+Use sample_search with the project provider to find verified audio already in
+the project. If an item has already_present, reuse media_path without pulling it again.
 sample_search lists the user's own matching files first (provider local);
-prefer one, and sample_pull its local: id to copy it into the project.
+prefer one and use sample_pull with its local: id to copy it into the project.
+Use providers=[local] to search only those folders. If no online markets are
+available, check the returned reasons and work from authorized local files.
 
 ## Search for properties, then listen
 Use sample_search with a specific query, appropriate kind and small limit.
@@ -33,8 +37,9 @@ Use the returned media_path as the sample path. For example, replace the illustr
   @clip hit [1:1 - 2:1] | sample: "media/hit.wav"
 ```
 Validate the addition in the current project and use edit_subtree, preserving existing music.
-Hear the placement with audition_range. To compare the source and a saved render_range file,
-use audio_compare with listen=true and listening_only=true for a shared 0.4–8 second passage.
+Hear the placement with audition_range. To compare takes in a terminal session,
+pass their retained source_render paths to audio_compare. Use audio_reference_attach
+first to retain a workspace file that has no source_render path.
 
 ## Choose what earns its place
 Keep the rest of the phrase fixed while swapping candidates at matched level.

@@ -141,6 +141,7 @@ pub struct AudioClipTransientsArgs {
 
 impl ToolArguments for AudioClipTransientsArgs {
     const ID: ToolId = ToolId::AudioClipTransients;
+    const SELECTORS: &'static [&'static str] = &["clip_index", "clip_id", "path"];
     const FIELD_ORDER: &'static [&'static str] = &[
         "clip_index",
         "clip_id",
@@ -149,21 +150,6 @@ impl ToolArguments for AudioClipTransientsArgs {
         "duration_seconds",
         "limit",
     ];
-
-    fn decode(value: &Value) -> Result<Self, crate::tool_registry::arguments::ArgumentError> {
-        let decoded = <Self as serde::Deserialize>::deserialize(value).map_err(|error| {
-            crate::tool_registry::arguments::ArgumentError::decode::<Self>(value, error)
-        })?;
-        if decoded.clip_index.is_none() && decoded.clip_id.is_none() && decoded.path.is_none() {
-            return Err(
-                crate::tool_registry::arguments::ArgumentError::missing_field(
-                    Self::ID,
-                    "clip_index",
-                ),
-            );
-        }
-        Ok(decoded)
-    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -388,11 +374,14 @@ mod tests {
     }
 
     #[test]
-    fn typed_audio_clip_reports_a_missing_clip_index() {
+    fn typed_audio_clip_reports_selector_alternatives() {
         use crate::tool_registry::arguments::ArgumentErrorCode;
         let error = AudioClipTransientsArgs::decode(&json!({"duration_seconds": 1.0})).unwrap_err();
-        assert_eq!(error.code, ArgumentErrorCode::Missing);
-        assert_eq!(error.field.as_deref(), Some("clip_index"));
+        assert_eq!(error.code, ArgumentErrorCode::Alternative);
+        assert!(error.to_string().contains("clip_index, clip_id, path"));
+        assert!(
+            AudioClipTransientsArgs::decode(&json!({"clip_id":1,"path":"reference.wav"})).is_err()
+        );
     }
 
     #[test]

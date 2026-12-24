@@ -7,15 +7,26 @@ use crate::tool_registry::ToolId;
 use crate::tool_registry::arguments::ToolArguments;
 
 #[derive(Debug, Deserialize, JsonSchema)]
-/// List the device preset library: the shipped factory bank merged with the user library under ~/.opencompose, optionally for one device. Every row carries source (factory or user), shadows (a user row replaced a factory row with the same id) and deletable (false for factory rows). A broken user file is reported in warnings while the factory rows still list.
+/// List mixer insert presets, or choose device builtin.open_synth for paged factory and profile user patch discovery. For OpenSynth, filter by source and query, then pass a listed factory id to get a portable authored preset declaration. User patches return metadata and desktop loading guidance.
 pub struct DevicePresetsListArgs {
     #[schemars(description = "Optional device id from devices_catalog; omit to list every device")]
     pub device: Option<String>,
+    #[schemars(description = "OpenSynth only: exact preset id from a listing")]
+    pub id: Option<String>,
+    #[schemars(description = "OpenSynth only: case-insensitive name/category search")]
+    pub query: Option<String>,
+    #[schemars(description = "OpenSynth only: factory, user or all (default all)")]
+    pub source: Option<String>,
+    #[schemars(description = "OpenSynth listing offset from next_offset")]
+    pub offset: Option<usize>,
+    #[schemars(description = "OpenSynth page length, 1 to 24 (default 12)")]
+    pub limit: Option<usize>,
 }
 
 impl ToolArguments for DevicePresetsListArgs {
     const ID: ToolId = ToolId::DevicePresetsList;
-    const FIELD_ORDER: &'static [&'static str] = &["device"];
+    const FIELD_ORDER: &'static [&'static str] =
+        &["device", "id", "query", "source", "offset", "limit"];
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

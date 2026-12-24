@@ -207,13 +207,20 @@ impl Receipt {
         binding: &Binding,
         id: &str,
         calls: &[Call],
+        batch: bool,
         authorize: impl Fn(ToolId) -> Result<()>,
     ) -> Result<Self> {
         if calls.is_empty() || calls.len() > 16 {
             return Err(Error::Arguments);
         }
         let entry = Entry::new(store, binding, id)?;
-        let hash = digest(json!(calls).to_string());
+        // Multi-call invokes already carry batch semantics in the call count.
+        let request = if batch && calls.len() == 1 {
+            json!({"batch": calls})
+        } else {
+            json!(calls)
+        };
+        let hash = digest(request.to_string());
         let tools = calls.iter().filter_map(Call::identity).collect::<Vec<_>>();
         let cacheable =
             tools.len() == 1 && !tools[0].metadata().mutation && tools[0] != ToolId::AuditionRange;

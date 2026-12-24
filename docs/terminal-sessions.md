@@ -10,6 +10,8 @@ Read the `workflow` array in the successful `start`, `discover` or `attach`
 reply before requesting tools. Pass it to the model in order if a harness
 consumes the JSON. The guide reflects the current host, project kind and edit
 policy. Regular status polls omit it. Run discovery again if you need it.
+Use the tool names from `session tools` with `available: true`. Read
+`session schema NAME` before calling an unfamiliar tool.
 
 For local changes, extract and replace one owner. Keep the server as the
 source of truth. Avoid generating a parallel copy of the song in a script.
@@ -73,7 +75,7 @@ folder without its private profile marker.
     scope=(--workspace "$(dirname "$project")" --project "$project")
     ready=$("$cli" session "${scope[@]}" start \
         --host-bin "$app/Contents/MacOS/$executable" --title Sketch) || {
-        plutil -extract code raw - <<<"$ready" >&2
+        printf '%s\n' "$ready" >&2
         exit 1
     }
     host=$(plutil -extract host raw - <<<"$ready")
@@ -194,7 +196,7 @@ Continue in the same shell. This program uses the command's JSON output
 and submits the registry argument object on standard input. For a file use
 `call NAME --id ID --file args.json`. Use `batch --id ID` to apply edits in
 one revision with one undo entry. A batch accepts up to 16 operations and
-1 MiB of combined mutation arguments. Use a fresh ID for each new operation.
+1 MiB of combined mutation arguments. Use `call` for reads, undo, and redo. Use a fresh ID for each new operation.
 
 ```sh
 export ready
@@ -330,9 +332,14 @@ rate for both passages and reports `comparison_sample_rate`. Set
 `allow_mismatch: false` to require equal rates and frame counts. Whole-file
 comparisons are strict by default. Retrieve listening clips separately with
 `artifact` or `audition_clip_source`. Use WAV archive settings for note analysis.
-The `content_libraries` and `soundfonts_list` tools accept an empty object and return local registrations
-only. They skip directory scans, alternate catalogs, SoundFont inspection
-and index lookup. Use the desktop for those tasks.
+Use `content_libraries {}` for registered libraries or `soundfonts_list {}`
+for installed SoundFonts. Both list the bundled GM bank when available. Pass
+an id from `soundfonts_list` to inspect its programs. Use `bank`, `query`
+and `inspection.next_offset` to filter and page through the results. Directory
+scans, alternate catalogs, arbitrary SoundFont paths and signed-index lookup
+are available through the desktop workflow. For sampler source keys and
+drum-kit voices, query `devices_catalog` with `instrument: "builtin.sampler"`
+or `instrument: "builtin.drumkit"`.
 
 A structured clip operation that introduces a playback gap fails with
 `clip.playback`. The host rolls back the batch, including earlier steps.
@@ -423,6 +430,9 @@ workspace-contained audio tools:
 - **Targeted & paged audition:** `audition_range` and `render_range` accept
   `tracks`, `exclude_tracks`, `clip_id`, `placement_id` (auto-windowing when
   `start`/`end` are omitted), `instrument_id`, `output_id`, and `dry: true`.
+  Both accept `bus` to hear a processed return with the full graph and sidechain
+  feeds active. Omit target and track selectors for a bus tap. Set `preRoll`
+  for host warm-up in seconds. It leaves the published time window unchanged.
   When inline audition audio is capped, `audition_range` returns `truncated: true`
   with `delivered_end_s`, `next_start_s` for contiguous continuation, and the
   untruncated file in `source_render`, when retained. Read
@@ -431,8 +441,19 @@ workspace-contained audio tools:
   a workspace-contained audio file into the conversation archive and returns a
   `source_render` path usable by `audio_analyze`, `audio_compare`,
   `analyze_notes`, `audition_clip_source`, and `audio_clip_transients`.
-  With `--allow-edits`, `render_range`, `separate_stems`, `sample_pull`, and
-  `import_aligned_stems` operate strictly inside the bound workspace.
+  With edit permission, `sample_pull` writes to `media/samples` beside the
+  bound project. A local pull reads from the configured sound folders and
+  copies to `media/local-samples`. The session schema accepts no `dest`.
+  `render_range` requires an existing parent directory inside the workspace.
+  With `retain_audio: true`, the same call attaches the exported mix for analysis
+  and returns a `source_render` path with file-relative geometry. If retention
+  fails, `source_render_unavailable` is true and the workspace export remains
+  available. References expire when the archive reclaims them.
+  `separate_stems` uses an existing workspace directory for its output, with
+  the workspace root as the default. It stages a private copy of the input
+  (up to 256 MiB). External separators run with the host's permissions.
+  Stage files for `import_aligned_stems`
+  in the bound project's `handoff/` directory.
 
 ## Recover from a failed request
 
@@ -449,6 +470,14 @@ write-through replacement on Windows. These depend on the underlying
 filesystem honoring the operating system's flush requests. Receipts
 preserve the original host and revision and require current access.
 
+- On `configuration`, read the startup `reason` and `message`. Select a
+  dedicated private OpenCompose profile if your configured directory is refused.
+- On `invalid_json`, check the JSON supplied on standard input or in `--file`.
+- On `archive`, use a reference retained by the selected conversation.
+  If the reference expired, attach or render it again.
+- On `invalid_args`, read the validation `reason`, `message`, and `field`
+  when available. In a batch, `index` identifies the refused call starting
+  from zero. Admission failures leave the project and undo history unchanged.
 - Run `session progress ID` from another shell with the same binding.
   It returns completed and total call counts while running, then the stored
   reply. `session cancel ID` requests cancellation before finalization.

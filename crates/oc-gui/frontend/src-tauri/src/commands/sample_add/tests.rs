@@ -263,6 +263,71 @@ fn market_add_checks_licence_then_keeps_one_credit_pair_without_an_index() {
 }
 
 #[test]
+fn save_as_preserves_verified_market_sidecar_and_rejects_mismatched_provenance() {
+    use oc_sample::store::{SampleStore, sample_sidecar_path};
+
+    let project = tempfile::tempdir().unwrap();
+    let fetch = Audio(wave());
+    let store = SampleStore::new(project.path().join(crate::samples::SAMPLES_SUBDIR));
+    let receipt = store.pull(&market_item("commons"), &fetch, true).unwrap();
+    let file = PathBuf::from(&receipt.path);
+    let sidecar = sample_sidecar_path(&file);
+    let bytes = std::fs::read(&sidecar).unwrap();
+    let relative = format!("{}/{}", crate::samples::SAMPLES_SUBDIR, receipt.file);
+    let source = format!(
+        "@project\n  tempo: 120\n@track Track\n  @clip audio [1:1 - 2:1] | sample: \"{relative}\"\n"
+    );
+
+    for tamper in [true, false] {
+        let original = project.path().join(if tamper {
+            "tampered.ocp"
+        } else {
+            "verified.ocp"
+        });
+        let mut document: Value = serde_json::from_slice(&bytes).unwrap();
+        if tamper {
+            document["file"] = json!("../different.wav");
+        }
+        std::fs::write(&sidecar, serde_json::to_vec(&document).unwrap()).unwrap();
+        let state = authored_state(&original, &source);
+        let destination = tempfile::tempdir().unwrap();
+        let saved = destination.path().join("saved.ocp");
+        let result =
+            crate::commands::project::save_file_inner(Some(saved.display().to_string()), &state);
+        let copied_audio = destination.path().join(&relative);
+        let copied_sidecar = sample_sidecar_path(&copied_audio);
+        if tamper {
+            assert!(
+                result
+                    .unwrap_err()
+                    .contains("sample receipt does not match its audio")
+            );
+            assert!(!copied_audio.exists());
+            assert!(!copied_sidecar.exists());
+            assert!(!saved.exists());
+            continue;
+        }
+        result.unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(std::fs::read(&copied_audio).unwrap(), fetch.0);
+        let saved_credit = std::fs::read(copied_sidecar).unwrap();
+        assert!(oc_sample::store::sidecar_matches_audio(
+            &saved_credit,
+            &copied_audio,
+            &fetch.0
+        ));
+        assert_eq!(
+            SampleStore::new(copied_audio.parent().unwrap())
+                .history_page(0, 1, |_| true, || Ok(()))
+                .unwrap()
+                .receipts
+                .len(),
+            1
+        );
+    }
+}
+
+#[test]
 fn save_as_ignores_stale_and_unrelated_sample_credit() {
     let original = tempfile::tempdir().unwrap();
     let state = authored_state(

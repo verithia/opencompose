@@ -54,7 +54,7 @@ fn the_bundled_gm_bank_resolves_from_the_macos_resource_directory() {
 
     let expected = bank.canonicalize().unwrap();
     assert_eq!(
-        super::default_soundfont_in(Some(&exe_dir), &root),
+        crate::soundfont_store::default_soundfont_in(Some(&exe_dir), Some(&root)),
         Some(expected)
     );
 

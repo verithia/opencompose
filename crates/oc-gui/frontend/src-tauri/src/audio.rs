@@ -5437,47 +5437,7 @@ fn find_default_soundfont() -> Option<PathBuf> {
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
     let cwd = std::env::current_dir().unwrap_or_default();
-    default_soundfont_in(exe_dir.as_deref(), &cwd)
-}
-
-/// The search order used at startup and by tests: the executable's directory
-/// first (a packaged app), then the working directory (a development checkout).
-fn default_soundfont_in(exe_dir: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
-    // Try relative to the executable (works in packaged app)
-    let relative_candidates = [
-        "soundfonts/FluidR3Mono_GM.sf3",
-        "../soundfonts/FluidR3Mono_GM.sf3",
-        "../../soundfonts/FluidR3Mono_GM.sf3",
-        "../Resources/soundfonts/FluidR3Mono_GM.sf3", // macOS .app bundle
-    ];
-
-    if let Some(exe_dir) = exe_dir {
-        for c in &relative_candidates {
-            let p = exe_dir.join(c);
-            if p.is_file() {
-                return Some(p.canonicalize().unwrap_or(p));
-            }
-        }
-    }
-
-    // Fallback: try relative to current working directory (for development
-    // builds before Tauri bundle resources are copied).
-    let cwd_candidates = [
-        "soundfonts/FluidR3Mono_GM.sf3",
-        "../soundfonts/FluidR3Mono_GM.sf3",
-        "../../soundfonts/FluidR3Mono_GM.sf3",
-        "crates/oc-gui/frontend/src-tauri/resources/soundfonts/FluidR3Mono_GM.sf3",
-    ];
-    for c in &cwd_candidates {
-        let p = cwd.join(c);
-        if p.is_file() {
-            return Some(p.canonicalize().unwrap_or(p));
-        }
-    }
-
-    // The resource directory is not always next to the executable (deb and
-    // AppImage), so Tauri's resolver gets the final say in setup().
-    None
+    crate::soundfont_store::default_soundfont_in(exe_dir.as_deref(), Some(&cwd))
 }
 
 mod edit_cursor;

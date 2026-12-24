@@ -73,15 +73,41 @@ fn parse(bytes: &[u8]) -> Option<Credit> {
     serde_json::from_slice(bytes).ok()
 }
 
+pub(crate) fn verify_market_credit(
+    bytes: &[u8],
+    audio_path: &Path,
+    audio: &[u8],
+) -> Result<(), String> {
+    oc_sample::store::sidecar_matches_audio(bytes, audio_path, audio)
+        .then_some(())
+        .ok_or_else(|| "The market sample receipt does not match its audio. Restore the matching media and credit before relocating the project.".into())
+}
+
 /// Keep the exact bytes that qualify against the audio in the collection.
-pub(crate) fn read_for_audio(path: &Path, audio: &[u8]) -> Result<Option<Vec<u8>>, String> {
+pub(crate) fn read_for_audio(
+    path: &Path,
+    audio_path: &Path,
+    audio: &[u8],
+    pulled: bool,
+) -> Result<Option<Vec<u8>>, String> {
     use oc_audio::bounded_file::{FileAccess, ReadError};
-    let file = match BoundedRegularFile::try_open_no_follow(path, MAX_BYTES) {
+    let file = match BoundedRegularFile::try_open_no_follow(
+        path,
+        if pulled {
+            oc_sample::store::MAX_SIDECAR_BYTES
+        } else {
+            MAX_BYTES
+        },
+    ) {
         Ok(file) => file,
         Err(ReadError::Io(FileAccess::Missing, _)) => return Ok(None),
         Err(_) => return Err("Cannot open the sample credit within its size limit.".into()),
     };
     let bytes = file.read().map_err(|_| "Cannot read the sample credit.")?;
+    if pulled {
+        verify_market_credit(&bytes, audio_path, audio)?;
+        return Ok(Some(bytes));
+    }
     let Some(credit) = parse(&bytes) else {
         return Ok(None);
     };
