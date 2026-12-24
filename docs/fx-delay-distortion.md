@@ -124,15 +124,14 @@ Consequences:
 - The offline renderer keeps the graph's `pre_master_latency_samples` as a
   leading silence and grows the file by that amount (the existing convention
   for source latency). PDC aligns the tracks, not the file origin.
-- Stems are captured before the per-track PDC delay (and before the lead-in
-  trim), so a stem is offset by its own rack latency; a parallel dry branch
-  also appears at its own path latency. The stems are 6097 frames longer than
-  the dry render and start at different offsets.
-- A rack's latency is the serial sum of its enabled modules. A delay in each of
-  two **parallel** branches is counted twice; the rack cannot report one latency
-  that aligns both branches. The parallel delay is in one branch and the
-  serial sum equals the maximum path because the post-parallel distortion is
-  serial. This is the remaining topology limit.
+- Stems are captured before the per-track PDC delay and the lead-in trim.
+  Each stem therefore includes the latency of its own rack. Inside that rack,
+  the dry and processed paths already line up at each parallel join.
+- Serial stages add their delays. A parallel split uses the longest audible
+  branch and delays shorter branches to match. At 48 kHz, a Delay on each of
+  two parallel branches adds 3000 frames. A Distortion after the join brings
+  the total to 3097. The [rack layout](fx-utils-split-bode.md) applies the
+  same rule to nested splits during preparation and playback.
 
 ### 1.7 Failure modes
 
@@ -266,6 +265,8 @@ is not a hidden offset.
 - `delay_full_wet_is_level_neutral` — full wet within 0.2 dB of the dry.
 - `delay_tail_decays_to_silence`.
 - `fx_rack_latency_matches_the_chain` — delay + distortion, disabled modules 0.
+- `rack_layout_aligns_nested_siblings_and_skips_disabled_or_bypassed_children`
+  checks the reported latency against the arrival of the summed impulse.
 - `distortion_oversampler_is_latency_aligned_and_flat` — peak/best lag 97,
   identity gain.
 - `distortion_shaper_modes_have_distinct_transfers` — six modes × three drives,
@@ -287,8 +288,6 @@ is not a hidden offset.
 
 ## 5. What is still missing
 
-- A single rack latency cannot align both sides of a parallel split when both
-  branches contain a delay; the serial sum is reported.
 - The delay's L/R offset, stereo cross-mix, bandwidth control, tempo sync and
   tape modulation are not modelled.
 - The distortion's mode strings and pre/post tone switch are not imported.

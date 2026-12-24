@@ -16,7 +16,7 @@ use oc_dsp::AudioEffect;
 use oc_dsp::biquad::{BiquadCoefficients, BiquadState};
 use oc_dsp::compander::{Compander, lookahead_samples};
 use oc_dsp::fft::{Complex, Fft};
-use oc_dsp::frequency_shift::StereoQuadrature;
+use oc_dsp::frequency_shift::{QUADRATURE_LATENCY, StereoQuadrature};
 use oc_dsp::kernel::{HALF_BAND_CENTER, HALF_BAND_TAPS, half_band_kernel, kaiser, sinc};
 use oc_dsp::multiband::MultibandCompressor;
 use serde::{Deserialize, Serialize};
@@ -509,6 +509,8 @@ struct FxModule {
     /// Unmodulated values. `values` is reset from this on every FX-modulation
     /// control tick so a removed route leaves no residue.
     base_values: [f64; MAX_FX_VALUE_SLOTS],
+    /// Restoring the base values can change the cached timing profile.
+    timing_modulated: bool,
     /// Occurrence index in this type's retained pool of prepared time-effect states.
     time_slot: usize,
     /// Slot of the post-mix imported output trim; [`usize::MAX`] means unity.
@@ -538,6 +540,7 @@ impl FxModule {
             enabled: fx.enabled,
             values,
             base_values: values,
+            timing_modulated: false,
             time_slot,
             level_out_slot: fx_param_slot(fx.fx_type, "level_out").unwrap_or(usize::MAX),
         }
@@ -555,6 +558,7 @@ impl Default for FxModule {
             enabled: false,
             values,
             base_values: values,
+            timing_modulated: false,
             time_slot: 0,
             level_out_slot: usize::MAX,
         }
@@ -597,30 +601,19 @@ fn live_fx_parameter(fx_type: SynthFxType, name: &str) -> Option<LiveFxParameter
 /// render graph uses for source delay compensation; it must match
 /// [`SynthFxChain::latency_samples`] for the same modules.
 pub fn fx_rack_latency(fx: &[SynthFx], sample_rate: f64) -> usize {
-    let mut total = 0;
-    for module in fx.iter().take(MAX_SYNTH_FX) {
-        if !module.enabled {
-            continue;
-        }
-        total += match module.fx_type {
-            // The delay reports its fixed 62.5 ms even at wet 0, because the
-            // dry path is delayed too.
-            SynthFxType::Delay => delay_latency_samples(sample_rate),
-            SynthFxType::Distortion => DISTORTION_LATENCY,
-            SynthFxType::Compressor if module.param("limiter").unwrap_or(1.0) >= 0.5 => {
-                lookahead_samples(sample_rate)
-            }
-            SynthFxType::Conv => CONV_LATENCY,
-            SynthFxType::Multiband if module.param("phase_mode").map(f64::round) == Some(2.0) => {
-                oc_dsp::crossover::LINEAR_DELAY
-            }
-            _ => 0,
-        };
+    let mut modules = [FxModule::default(); MAX_SYNTH_FX];
+    let count = fx.len().min(MAX_SYNTH_FX);
+    for (module, source) in modules.iter_mut().zip(fx) {
+        *module = FxModule::from_patch(source, 0);
     }
-    total
+    let modules = &modules[..count];
+    RackLayout::new(modules)
+        .measure(modules, sample_rate.max(8_000.0), TimingMode::Active)
+        .total
+        .latency
 }
 
-fn branch_count(module: &FxModule, band: usize) -> usize {
+fn branch_size(module: &FxModule, band: usize) -> usize {
     let slots: &[usize] = match module.fx_type {
         SynthFxType::Split => &[SPLIT_COUNT1, SPLIT_COUNT2],
         SynthFxType::Split3 => &[SPLIT3_COUNT1, SPLIT3_COUNT2, SPLIT3_COUNT3],
@@ -1289,12 +1282,6 @@ impl CompressorState {
         };
         compander.process_frame(left, right)
     }
-
-    fn latency_samples(&self) -> usize {
-        self.compander
-            .as_ref()
-            .map_or(0, |compander| compander.latency_samples())
-    }
 }
 
 /// Three-band compander from `oc-dsp`, configured from the module palette.
@@ -1364,13 +1351,6 @@ impl MultibandState {
         // Global make-up is a linear gain; the preset stores it as an amplitude.
         let makeup = 10f64.powf(values[MB_MAKEUP].min(MAX_FX_STATIC_GAIN_DB) / 20.0);
         (f64::from(buffer[0]) * makeup, f64::from(buffer[1]) * makeup)
-    }
-
-    fn latency_samples(&self) -> usize {
-        self.compressor
-            .as_ref()
-            .map(|compressor| compressor.latency_samples() as usize)
-            .unwrap_or(0)
     }
 }
 
@@ -1884,10 +1864,6 @@ impl DelayState {
             self.dry_left = vec![0.0; DELAY_LATENCY_MAX_SAMPLES].into_boxed_slice();
             self.dry_right = vec![0.0; DELAY_LATENCY_MAX_SAMPLES].into_boxed_slice();
         }
-    }
-
-    fn latency_samples(&self) -> usize {
-        self.latency
     }
 
     fn process(
@@ -2556,6 +2532,19 @@ impl ConvolutionChannel {
     }
 }
 
+fn conv_ir_frames(preset: usize, sr: f64) -> usize {
+    ((CONV_PRESETS[preset].seconds * sr).round() as usize).clamp(CONV_BLOCK, MAX_IR_SAMPLES)
+}
+
+fn conv_predelay_frames(seconds: f64, sr: f64) -> usize {
+    ((seconds.clamp(0.0, 0.2) * sr).round() as usize).min(MAX_PREDELAY_SAMPLES - 2)
+}
+
+fn conv_damping_coefficient(damping: f64, sr: f64) -> f64 {
+    let cutoff = (20_000.0 * (2_000.0f64 / 20_000.0).powf(damping)).min(sr * 0.45);
+    1.0 - (-TAU * cutoff / sr).exp()
+}
+
 /// Conv: true-stereo partitioned convolution of two generated IR channels.
 struct ConvState {
     fft: Fft,
@@ -2597,10 +2586,6 @@ impl ConvState {
         }
     }
 
-    fn latency_samples(&self) -> usize {
-        CONV_LATENCY
-    }
-
     fn reset(&mut self) {
         self.left.reset();
         self.right.reset();
@@ -2623,8 +2608,7 @@ impl ConvState {
         }
         self.ir_rate = sr;
         self.ir_preset = preset;
-        let seconds = CONV_PRESETS[preset].seconds;
-        let samples = ((seconds * sr).round() as usize).clamp(CONV_BLOCK, MAX_IR_SAMPLES);
+        let samples = conv_ir_frames(preset, sr);
         self.left.ir_samples = samples;
         self.right.ir_samples = samples;
         generate_ir(
@@ -2654,8 +2638,7 @@ impl ConvState {
         sr: f64,
     ) -> (f64, f64) {
         self.prepare(sr, conv_preset_for_size(values[0]));
-        let predelay = values[2].clamp(0.0, 0.2);
-        let delay = ((predelay * sr).round() as usize).min(MAX_PREDELAY_SAMPLES - 2);
+        let delay = conv_predelay_frames(values[2], sr);
         let len = self.predelay_left.len();
         self.predelay_left[self.predelay_write] = left;
         self.predelay_right[self.predelay_write] = right;
@@ -2668,8 +2651,7 @@ impl ConvState {
         let wet_right = self.right.push(&self.fft, pre_right);
         let damping = values[1].clamp(0.0, 1.0);
         if damping > 0.0 {
-            let cutoff = (20_000.0 * (2_000.0f64 / 20_000.0).powf(damping)).min(sr * 0.45);
-            let coefficient = 1.0 - (-TAU * cutoff / sr).exp();
+            let coefficient = conv_damping_coefficient(damping, sr);
             self.damp_left += coefficient * (wet_left - self.damp_left);
             self.damp_right += coefficient * (wet_right - self.damp_right);
         } else {
@@ -3192,9 +3174,14 @@ impl BodeDelay {
 
     fn read(&self, delay: f64, sr: f64) -> (f64, f64) {
         let len = self.left.len();
-        let samples = (delay.clamp(0.0, MAX_DELAY_SECONDS) * sr).round() as usize;
-        let read = (self.write + len - samples.max(1).min(len - 2)) % len;
+        let samples = Self::delay_frames(delay, sr);
+        let read = (self.write + len - samples) % len;
         (self.left[read], self.right[read])
+    }
+
+    fn delay_frames(delay: f64, sr: f64) -> usize {
+        ((delay.clamp(0.0, MAX_DELAY_SECONDS) * sr).round() as usize)
+            .clamp(1, MAX_DELAY_SAMPLES - 2)
     }
 
     fn write(&mut self, left: f64, right: f64) {
@@ -3207,12 +3194,16 @@ impl BodeDelay {
 #[derive(Default)]
 struct BodeState {
     quadrature: StereoQuadrature,
+    dry: [[f64; 2]; QUADRATURE_LATENCY],
+    dry_write: usize,
     phase: f64,
 }
 
 impl BodeState {
     fn reset(&mut self) {
         self.quadrature.reset();
+        self.dry.fill([0.0; 2]);
+        self.dry_write = 0;
         self.phase = 0.0;
     }
 
@@ -3265,28 +3256,334 @@ impl BodeState {
         let wet_left = mid_left + side_left;
         let wet_right = mid_right - side_right;
         delay.write(wet_left, wet_right);
+        let [left, right] = std::mem::replace(&mut self.dry[self.dry_write], [left, right]);
+        self.dry_write = (self.dry_write + 1) % QUADRATURE_LATENCY;
         mix_stereo(left, right, wet_left, wet_right, mix)
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct FxBranch {
     start: usize,
     end: usize,
 }
 
-/// Cached tree layout for one rack slot. Child chains follow their node in the
-/// patch, so load resolves the spans and the audio path only walks them.
-#[derive(Clone, Copy, Default)]
+/// Prepared serial and sibling spans shared by the planner and by processing.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct FxLayout {
     end: usize,
+    branch_count: usize,
     branches: [FxBranch; MAX_FX_BRANCHES],
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct RackLayout([FxLayout; MAX_SYNTH_FX]);
+
+#[derive(Clone, Copy, Default)]
+struct FxTiming {
+    latency: usize,
+    /// Last frame influenced by an input at frame zero.
+    duration: usize,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct BranchTiming {
+    delay: usize,
+    audible: bool,
+    bypass: bool,
+}
+
+#[derive(Default)]
+struct RackTiming {
+    total: FxTiming,
+    branches: [[BranchTiming; MAX_FX_BRANCHES]; MAX_SYNTH_FX],
+}
+
+#[derive(Clone, Copy)]
+enum TimingMode {
+    Active,
+    Capacity,
+}
+
+impl RackLayout {
+    fn new(modules: &[FxModule]) -> Self {
+        let mut rack = Self::default();
+        rack.build(modules, 0, modules.len());
+        rack
+    }
+
+    fn build(&mut self, modules: &[FxModule], start: usize, end: usize) {
+        let mut index = start;
+        while index < end {
+            let module = &modules[index];
+            let branch_count = match module.fx_type {
+                SynthFxType::Split | SynthFxType::SplitMs => 2,
+                SynthFxType::Split3 | SynthFxType::ParallelRack => 3,
+                _ => 0,
+            };
+            let mut child = index + 1;
+            let mut layout = FxLayout {
+                branch_count,
+                ..FxLayout::default()
+            };
+            for (band, branch) in layout.branches[..branch_count].iter_mut().enumerate() {
+                let child_end = end.min(child + branch_size(module, band));
+                self.build(modules, child, child_end);
+                *branch = FxBranch {
+                    start: child,
+                    end: child_end,
+                };
+                child = child_end;
+            }
+            layout.end = child;
+            self.0[index] = layout;
+            index = child;
+        }
+    }
+
+    fn measure(&self, modules: &[FxModule], sr: f64, mode: TimingMode) -> RackTiming {
+        let mut timing = RackTiming::default();
+        timing.total = self.measure_range(
+            modules,
+            FxBranch {
+                start: 0,
+                end: modules.len(),
+            },
+            sr,
+            mode,
+            &mut timing.branches,
+        );
+        timing
+    }
+
+    fn measure_range(
+        &self,
+        modules: &[FxModule],
+        scope: FxBranch,
+        sr: f64,
+        mode: TimingMode,
+        alignment: &mut [[BranchTiming; MAX_FX_BRANCHES]; MAX_SYNTH_FX],
+    ) -> FxTiming {
+        let capacity = matches!(mode, TimingMode::Capacity);
+        let mut serial = FxTiming::default();
+        let mut index = scope.start;
+        while index < scope.end {
+            let layout = self.0[index];
+            let module = &modules[index];
+            let slot = index;
+            index = layout.end;
+            if !module.enabled && !capacity {
+                continue;
+            }
+            let mut timing = module_timing(module, sr, mode);
+            if layout.branch_count != 0 {
+                let mut paths = [FxTiming::default(); MAX_FX_BRANCHES];
+                let mut branches = [BranchTiming::default(); MAX_FX_BRANCHES];
+                for (band, &branch) in layout.branches[..layout.branch_count].iter().enumerate() {
+                    let (bypass, gain) = branch_controls(module, band);
+                    if gain == 0.0 && !capacity {
+                        continue;
+                    }
+                    branches[band].audible = true;
+                    branches[band].bypass = bypass && !capacity;
+                    if !branches[band].bypass {
+                        paths[band] = self.measure_range(modules, branch, sr, mode, alignment);
+                    }
+                    timing.latency = timing.latency.max(paths[band].latency);
+                }
+                for (band, branch) in branches[..layout.branch_count].iter_mut().enumerate() {
+                    if !branch.audible {
+                        continue;
+                    }
+                    if capacity {
+                        branch.delay = paths
+                            .iter()
+                            .enumerate()
+                            .filter(|(other, _)| *other != band)
+                            .map(|(_, path)| path.latency)
+                            .max()
+                            .unwrap_or(0);
+                    } else {
+                        branch.delay = timing.latency - paths[band].latency;
+                        timing.duration = timing.duration.max(paths[band].duration + branch.delay);
+                    }
+                }
+                alignment[slot] = branches;
+            }
+            serial.latency += timing.latency;
+            serial.duration += timing.duration;
+        }
+        serial
+    }
+}
+
+fn branch_controls(module: &FxModule, band: usize) -> (bool, f64) {
+    let values = &module.values;
+    match module.fx_type {
+        SynthFxType::Split => (
+            values[[SPLIT_BYPASS1, SPLIT_BYPASS2][band]] >= 0.5,
+            values[[SPLIT_GAIN1, SPLIT_GAIN2][band]],
+        ),
+        SynthFxType::Split3 => (
+            values[[SPLIT3_BYPASS1, SPLIT3_BYPASS2, SPLIT3_BYPASS3][band]] >= 0.5,
+            values[[SPLIT3_GAIN1, SPLIT3_GAIN2, SPLIT3_GAIN3][band]],
+        ),
+        SynthFxType::SplitMs => (
+            values[[SPLIT_MS_BYPASS1, SPLIT_MS_BYPASS2][band]] >= 0.5,
+            values[[SPLIT_MS_GAIN1, SPLIT_MS_GAIN2][band]],
+        ),
+        SynthFxType::ParallelRack => (false, values[PARALLEL_GAINS[band]]),
+        _ => (false, 0.0),
+    }
+}
+
+fn module_timing(module: &FxModule, sr: f64, mode: TimingMode) -> FxTiming {
+    let capacity = matches!(mode, TimingMode::Capacity);
+    let values = &module.values;
+    let latency = match module.fx_type {
+        SynthFxType::Delay => delay_latency_samples(sr),
+        SynthFxType::Distortion => DISTORTION_LATENCY,
+        SynthFxType::Compressor if capacity || prepared_value(module, "limiter") >= 0.5 => {
+            lookahead_samples(sr.round())
+        }
+        SynthFxType::Conv => CONV_LATENCY,
+        SynthFxType::Bode => QUADRATURE_LATENCY,
+        SynthFxType::Multiband
+            if capacity || prepared_value(module, "phase_mode").round() == 2.0 =>
+        {
+            oc_dsp::crossover::LINEAR_DELAY
+        }
+        _ => 0,
+    };
+    let tail = if capacity {
+        0
+    } else {
+        match module.fx_type {
+            SynthFxType::Delay if values[3] > 0.0 => {
+                let tap = delay_time_samples(values[0], sr).ceil() as usize;
+                let feedback = values[1].clamp(0.0, 1.0);
+                if feedback == 1.0 {
+                    (TAIL_CAP_SECONDS * sr).ceil() as usize
+                } else {
+                    tap + (tap + latency) * decay_repeats(feedback)
+                }
+            }
+            SynthFxType::Reverb if values[4] > 0.0 => {
+                (reverb_tail_seconds(values[0], values[2]) * sr).ceil() as usize
+            }
+            SynthFxType::Chorus if values[3] > 0.0 => (0.08 * sr).ceil() as usize,
+            SynthFxType::Flanger if values[3] > 0.0 => {
+                let depth = values[1].clamp(0.0, 1.0);
+                let tap = ((0.0005 + depth * 0.0045) * sr).ceil() as usize;
+                tap * (1 + decay_repeats(values[2].clamp(0.0, 0.85)))
+            }
+            SynthFxType::HyperD if values[4] > 0.0 => (0.15 * sr).ceil() as usize,
+            SynthFxType::Conv if values[4] > 0.0 => {
+                let damping = values[1].clamp(0.0, 1.0);
+                let filter = if damping > 0.0 {
+                    let pole = 1.0 - conv_damping_coefficient(damping, sr);
+                    (1e-6_f64.ln() / pole.ln()).ceil() as usize
+                } else {
+                    0
+                };
+                conv_predelay_frames(values[2], sr)
+                    + conv_ir_frames(conv_preset_for_size(values[0]), sr)
+                    - 1
+                    + filter
+            }
+            SynthFxType::Bode if values[BODE_MIX] > 0.0 => {
+                let repeat = BodeDelay::delay_frames(values[BODE_DELAY], sr) + 2 * latency;
+                latency + repeat * decay_repeats(values[BODE_FEEDBACK].clamp(0.0, 0.95))
+            }
+            _ => 0,
+        }
+    };
+    FxTiming {
+        latency,
+        duration: latency + tail,
+    }
+}
+
+fn prepared_value(module: &FxModule, parameter: &str) -> f64 {
+    let slot = fx_param_slot(module.fx_type, parameter).expect("registered FX timing parameter");
+    module.values[slot]
+}
+
+fn affects_rack_timing(name: &str) -> bool {
+    matches!(
+        name,
+        "bypass1"
+            | "bypass2"
+            | "bypass3"
+            | "gain1"
+            | "gain2"
+            | "gain3"
+            | "limiter"
+            | "phase_mode"
+            | "mix"
+            | "time"
+            | "feedback"
+            | "size"
+            | "predelay"
+            | "depth"
+            | "damp"
+            | "delay"
+    )
+}
+
+fn decay_repeats(feedback: f64) -> usize {
+    if feedback == 0.0 {
+        0
+    } else {
+        (1e-4_f64.ln() / feedback.ln()).ceil().min(200.0) as usize
+    }
+}
+
+#[derive(Default)]
+struct BranchDelay {
+    samples: Vec<(f64, f64)>,
+    write: usize,
+    valid: usize,
+}
+
+impl BranchDelay {
+    fn prepare(&mut self, frames: usize) {
+        if frames > self.samples.len() {
+            self.samples.resize(frames, (0.0, 0.0));
+            self.reset();
+        }
+    }
+
+    fn reset(&mut self) {
+        self.write = 0;
+        self.valid = 0;
+    }
+
+    fn process(&mut self, input: (f64, f64), delay: usize) -> (f64, f64) {
+        if delay == 0 {
+            return input;
+        }
+        let length = self.samples.len();
+        debug_assert!(delay <= length);
+        let output = if self.valid >= delay {
+            self.samples[(self.write + length - delay) % length]
+        } else {
+            (0.0, 0.0)
+        };
+        self.samples[self.write] = input;
+        self.write = (self.write + 1) % length;
+        self.valid = (self.valid + 1).min(length);
+        output
+    }
 }
 
 pub struct SynthFxChain {
     modules: [FxModule; MAX_SYNTH_FX],
     count: usize,
-    layout: [FxLayout; MAX_SYNTH_FX],
+    layout: RackLayout,
+    timing: RackTiming,
+    branch_delays: [[BranchDelay; MAX_FX_BRANCHES]; MAX_SYNTH_FX],
+    timing_dirty: bool,
     drives: [DriveState; MAX_SYNTH_FX],
     distortions: [DistortionState; MAX_SYNTH_FX],
     compressors: [CompressorState; MAX_SYNTH_FX],
@@ -3304,7 +3601,7 @@ pub struct SynthFxChain {
     flangers: Vec<FlangerState>,
     bode_delays: Vec<BodeDelay>,
     convolutions: Vec<ConvState>,
-    tail_remaining: u64,
+    input_silence: u64,
     tail_samples: u64,
     sample_rate: f64,
 }
@@ -3320,7 +3617,10 @@ impl SynthFxChain {
         Self {
             modules: [FxModule::default(); MAX_SYNTH_FX],
             count: 0,
-            layout: [FxLayout::default(); MAX_SYNTH_FX],
+            layout: RackLayout::default(),
+            timing: RackTiming::default(),
+            branch_delays: std::array::from_fn(|_| std::array::from_fn(|_| BranchDelay::default())),
+            timing_dirty: false,
             drives: [DriveState::default(); MAX_SYNTH_FX],
             distortions: std::array::from_fn(|_| DistortionState::new()),
             compressors: std::array::from_fn(|_| CompressorState::default()),
@@ -3350,7 +3650,7 @@ impl SynthFxChain {
             convolutions: (0..INITIAL_TIME_INSTANCES)
                 .map(|_| ConvState::new())
                 .collect(),
-            tail_remaining: 0,
+            input_silence: u64::MAX,
             tail_samples: 0,
             sample_rate: 48_000.0,
         }
@@ -3361,7 +3661,7 @@ impl SynthFxChain {
     }
 
     pub fn tail_active(&self) -> bool {
-        self.tail_remaining > 0
+        self.input_silence < self.tail_samples
     }
 
     /// Restore every live parameter slot from its imported base value. Called
@@ -3370,6 +3670,7 @@ impl SynthFxChain {
     /// This is a bounded copy over the fixed rack: no allocation or locks.
     pub fn reset_modulation(&mut self) {
         for module in &mut self.modules[..self.count] {
+            self.timing_dirty |= std::mem::take(&mut module.timing_modulated);
             module.values = module.base_values;
         }
     }
@@ -3432,8 +3733,11 @@ impl SynthFxChain {
         for state in &mut self.convolutions {
             state.reset();
         }
-        self.tail_remaining = 0;
-        self.refresh_tail();
+        for delay in self.branch_delays.iter_mut().flatten() {
+            delay.reset();
+        }
+        self.input_silence = u64::MAX;
+        self.refresh_timing();
     }
 
     /// Current live value of one native parameter. `None` when the module or
@@ -3457,6 +3761,10 @@ impl SynthFxChain {
         let Some(slot) = fx_param_slot(module.fx_type, name) else {
             return;
         };
+        if module.values[slot] != value && affects_rack_timing(name) {
+            module.timing_modulated = true;
+            self.timing_dirty = true;
+        }
         module.values[slot] = value;
     }
 
@@ -3495,7 +3803,7 @@ impl SynthFxChain {
             SynthFxType::Compressor => self.compressors[index].configure(&module.values),
             _ => {}
         }
-        self.refresh_tail();
+        self.refresh_timing();
     }
 
     /// Prepare a patch's topology and copy its parameter palette. Call this on
@@ -3559,8 +3867,10 @@ impl SynthFxChain {
         self.convolutions
             .resize_with(time_counts[5].max(self.convolutions.len()), ConvState::new);
         self.count = count;
-        self.layout = [FxLayout::default(); MAX_SYNTH_FX];
-        self.build_layout(0, count);
+        let layout = RackLayout::new(&self.modules[..count]);
+        let topology_changed = topology_changed || self.layout != layout;
+        self.layout = layout;
+        self.prepare_branch_delays();
         self.prepare_convolutions();
         self.prepare_multibands();
         self.prepare_compressors();
@@ -3568,7 +3878,7 @@ impl SynthFxChain {
         if topology_changed {
             self.reset();
         } else {
-            self.refresh_tail();
+            self.refresh_timing();
         }
     }
 
@@ -3628,137 +3938,64 @@ impl SynthFxChain {
     /// Algorithmic latency of the enabled rack modules, in samples. The
     /// engine reports it as the track's source latency.
     pub fn latency_samples(&self) -> usize {
-        let mut total = 0;
-        for (index, module) in self.modules[..self.count].iter().enumerate() {
-            if !module.enabled {
-                continue;
-            }
-            match module.fx_type {
-                SynthFxType::Delay => {
-                    total += self.delays[module.time_slot].latency_samples();
-                }
-                SynthFxType::Distortion => {
-                    total += DISTORTION_LATENCY;
-                }
-                SynthFxType::Compressor => {
-                    total += self.compressors[index].latency_samples();
-                }
-                SynthFxType::Conv => {
-                    total += self.convolutions[module.time_slot].latency_samples();
-                }
-                SynthFxType::Multiband => {
-                    total += self.multibands[index].latency_samples();
-                }
-                _ => {}
-            }
+        if self.timing_dirty {
+            self.layout
+                .measure(
+                    &self.modules[..self.count],
+                    self.sample_rate,
+                    TimingMode::Active,
+                )
+                .total
+                .latency
+        } else {
+            self.timing.total.latency
         }
-        total
     }
 
-    /// Resolve one serial span into branch spans and return its end. Child
-    /// counts are structural and read only here; gains stay live parameters.
-    fn build_layout(&mut self, start: usize, end: usize) -> usize {
-        let mut index = start;
-        while index < end {
-            let module = self.modules[index];
-            let mut child = index + 1;
-            let mut layout = FxLayout {
-                end: child,
-                branches: [FxBranch::default(); MAX_FX_BRANCHES],
-            };
-            let branches = match module.fx_type {
-                SynthFxType::Split => 2,
-                SynthFxType::Split3 => 3,
-                SynthFxType::SplitMs => 2,
-                SynthFxType::ParallelRack => PARALLEL_BRANCHES,
-                _ => 0,
-            };
-            for band in 0..branches {
-                let count = branch_count(&module, band);
-                let child_end = self.build_layout(child, end.min(child + count));
-                layout.branches[band] = FxBranch {
-                    start: child,
-                    end: child_end,
-                };
-                child = child_end;
-            }
-            layout.end = child;
-            self.layout[index] = layout;
-            index = child;
+    fn prepare_branch_delays(&mut self) {
+        // Export supports up to 192 kHz. Larger negotiated rates are prepared
+        // at their actual rate on the same control-plane path.
+        let sr = self.sample_rate.max(192_000.0);
+        let capacity = self
+            .layout
+            .measure(&self.modules[..self.count], sr, TimingMode::Capacity);
+        for (delay, branch) in self
+            .branch_delays
+            .iter_mut()
+            .flatten()
+            .zip(capacity.branches.iter().flatten())
+        {
+            delay.prepare(branch.delay);
         }
-        end
     }
 
-    fn refresh_tail(&mut self) {
-        let sr = self.sample_rate.max(8_000.0);
-        let mut tail = 0u64;
-        for module in self.modules[..self.count].iter() {
-            if !module.enabled {
-                continue;
+    fn refresh_timing(&mut self) {
+        let timing = self.layout.measure(
+            &self.modules[..self.count],
+            self.sample_rate,
+            TimingMode::Active,
+        );
+        for ((delay, previous), next) in self
+            .branch_delays
+            .iter_mut()
+            .flatten()
+            .zip(self.timing.branches.iter().flatten())
+            .zip(timing.branches.iter().flatten())
+        {
+            if previous != next {
+                delay.reset();
             }
-            let mix = match module.fx_type {
-                SynthFxType::Delay => module.values[3],
-                SynthFxType::Reverb => module.values[4],
-                SynthFxType::Chorus => module.values[3],
-                SynthFxType::Flanger => module.values[3],
-                SynthFxType::Bode => module.values[BODE_MIX],
-                SynthFxType::HyperD => module.values[4],
-                SynthFxType::Conv => module.values[4],
-                _ => 0.0,
-            };
-            if mix <= 0.0 {
-                continue;
-            }
-            let seconds = match module.fx_type {
-                SynthFxType::Delay => {
-                    let time = delay_time_samples(module.values[0], sr) / sr;
-                    let feedback = module.values[1].clamp(0.0, 1.0);
-                    let repeats = (1e-4f64.ln() / feedback.max(1e-3).ln())
-                        .ceil()
-                        .clamp(1.0, 200.0);
-                    time + time * repeats
-                }
-                SynthFxType::Reverb => reverb_tail_seconds(module.values[0], module.values[2]),
-                SynthFxType::Chorus => 0.08,
-                SynthFxType::Flanger => {
-                    let depth = module.values[1].clamp(0.0, 1.0);
-                    let delay = 0.0005 + depth * 0.0045;
-                    let feedback = module.values[2].clamp(0.0, 0.85);
-                    let repeats = (1e-4f64.ln() / feedback.max(1e-3).ln())
-                        .ceil()
-                        .clamp(1.0, 200.0);
-                    delay + delay * repeats
-                }
-                SynthFxType::HyperD => 0.15,
-                SynthFxType::Conv => {
-                    let preset = conv_preset_for_size(module.values[0]);
-                    CONV_PRESETS[preset].seconds + CONV_LATENCY as f64 / sr
-                }
-                SynthFxType::Bode => {
-                    let delay = module.values[BODE_DELAY].clamp(0.0, MAX_DELAY_SECONDS);
-                    let feedback = module.values[BODE_FEEDBACK].clamp(0.0, 0.95);
-                    if feedback <= 0.0 {
-                        0.0
-                    } else {
-                        let repeats = (1e-4f64.ln() / feedback.max(1e-3).ln())
-                            .ceil()
-                            .clamp(1.0, 200.0);
-                        delay.max(0.01) + delay.max(0.01) * repeats
-                    }
-                }
-                _ => 0.0,
-            };
-            tail = tail.max((seconds * sr).round() as u64);
         }
-        self.tail_samples = tail.min((TAIL_CAP_SECONDS * sr).round() as u64);
-        if self.tail_remaining > self.tail_samples {
-            self.tail_remaining = self.tail_samples;
-        }
+        let cap = (TAIL_CAP_SECONDS * self.sample_rate).round() as usize;
+        self.tail_samples = timing.total.duration.min(timing.total.latency + cap) as u64;
+        self.timing = timing;
+        self.timing_dirty = false;
     }
 
     /// Prepare the rack for the output rate before publishing a live instrument.
     pub fn prepare_live(&mut self, sample_rate: f64) {
         self.prepare_sample_rate(sample_rate);
+        self.prepare_branch_delays();
         self.prepare_time_effects(false);
     }
 
@@ -3770,7 +4007,7 @@ impl SynthFxChain {
             self.prepare_multibands();
             self.prepare_compressors();
             self.prepare_time_effects(true);
-            self.refresh_tail();
+            self.refresh_timing();
         }
     }
 
@@ -3782,12 +4019,15 @@ impl SynthFxChain {
         }
         let sr = sample_rate.max(8_000.0);
         self.prepare_sample_rate(sr);
-        if left.abs().max(right.abs()) > 1e-6 {
-            self.tail_remaining = self.tail_samples;
-        } else {
-            self.tail_remaining = self.tail_remaining.saturating_sub(1);
+        if self.timing_dirty {
+            self.refresh_timing();
         }
-        let (left, right) = self.process_range(0, self.count, left, right, sr, 0);
+        if left != 0.0 || right != 0.0 {
+            self.input_silence = 0;
+        } else {
+            self.input_silence = self.input_silence.saturating_add(1);
+        }
+        let (left, right) = self.process_range(0, self.count, left, right, sr);
         [left, right]
     }
 
@@ -3839,8 +4079,8 @@ impl SynthFxChain {
         (next_left * level_out, next_right * level_out)
     }
 
-    /// Walk one serial span. Split and parallel nodes own child spans from
-    /// `build_layout`.
+    /// Walk a prepared serial span. Skipping a disabled router also skips its
+    /// children, and the next sibling starts at the same layout boundary.
     fn process_range(
         &mut self,
         start: usize,
@@ -3848,108 +4088,73 @@ impl SynthFxChain {
         left: f64,
         right: f64,
         sr: f64,
-        depth: usize,
     ) -> (f64, f64) {
         let mut left = left;
         let mut right = right;
         let mut index = start;
         while index < end {
-            let module = self.modules[index];
-            let layout = self.layout[index];
-            let next = if layout.end > index {
-                layout.end
-            } else {
-                index + 1
-            };
-            if !module.enabled {
-                index = next;
-                continue;
+            let next = self.layout.0[index].end;
+            let module = &self.modules[index];
+            if module.enabled {
+                (left, right) = match module.fx_type {
+                    SynthFxType::Split => self.process_split(index, left, right, sr),
+                    SynthFxType::Split3 => self.process_split3(index, left, right, sr),
+                    SynthFxType::SplitMs => self.process_split_ms(index, left, right, sr),
+                    SynthFxType::ParallelRack => self.process_parallel(index, left, right, sr),
+                    _ => self.process_module(index, left, right, sr),
+                };
             }
-            let (next_left, next_right) = match module.fx_type {
-                SynthFxType::Split => self.process_split(index, left, right, sr, depth),
-                SynthFxType::Split3 => self.process_split3(index, left, right, sr, depth),
-                SynthFxType::SplitMs => self.process_split_ms(index, left, right, sr, depth),
-                SynthFxType::ParallelRack => self.process_parallel(index, left, right, sr, depth),
-                _ => self.process_module(index, left, right, sr),
-            };
-            left = next_left;
-            right = next_right;
             index = next;
         }
         (left, right)
     }
 
-    /// Run one band or parallel branch and apply its gain. Silencing a branch
-    /// skips its state so a muted branch contributes exactly zero.
-    // DSP hot path; a parameter struct would be rebuilt per call.
-    #[allow(clippy::too_many_arguments)]
     fn process_branch(
         &mut self,
-        branch: FxBranch,
-        left: f64,
-        right: f64,
+        index: usize,
+        band: usize,
+        input: (f64, f64),
         sr: f64,
-        depth: usize,
-        bypass: bool,
-        gain: f64,
     ) -> (f64, f64) {
-        if gain == 0.0 {
+        let timing = self.timing.branches[index][band];
+        if !timing.audible {
             return (0.0, 0.0);
         }
-        let (left, right) = if bypass || branch.start >= branch.end || depth >= MAX_SYNTH_FX {
+        let module = &self.modules[index];
+        let (_, gain) = branch_controls(module, band);
+        let is_send = module.fx_type == SynthFxType::ParallelRack;
+        let (left, right) = if is_send {
+            (input.0 * gain, input.1 * gain)
+        } else {
+            input
+        };
+        let branch = self.layout.0[index].branches[band];
+        let output = if timing.bypass {
             (left, right)
         } else {
-            self.process_range(branch.start, branch.end, left, right, sr, depth + 1)
+            self.process_range(branch.start, branch.end, left, right, sr)
         };
-        (left * gain, right * gain)
+        let (left, right) = self.branch_delays[index][band].process(output, timing.delay);
+        // Split gains trim the return. Parallel gains scale the send.
+        if is_send {
+            (left, right)
+        } else {
+            (left * gain, right * gain)
+        }
     }
 
-    fn process_split(
-        &mut self,
-        index: usize,
-        left: f64,
-        right: f64,
-        sr: f64,
-        depth: usize,
-    ) -> (f64, f64) {
-        let module = self.modules[index];
-        let values = &module.values;
-        let layout = self.layout[index];
+    fn process_split(&mut self, index: usize, left: f64, right: f64, sr: f64) -> (f64, f64) {
+        let values = &self.modules[index].values;
         let freq = values[SPLIT_FREQ].clamp(20.0, 20_000.0).min(sr * 0.45);
         let (lows, highs) = self.crossovers[index].split_2(left, right, freq, sr);
-        let low = self.process_branch(
-            layout.branches[0],
-            lows[0],
-            lows[1],
-            sr,
-            depth,
-            values[SPLIT_BYPASS1] >= 0.5,
-            values[SPLIT_GAIN1],
-        );
-        let high = self.process_branch(
-            layout.branches[1],
-            highs[0],
-            highs[1],
-            sr,
-            depth,
-            values[SPLIT_BYPASS2] >= 0.5,
-            values[SPLIT_GAIN2],
-        );
-        let level_out = Self::level_out(&module);
+        let low = self.process_branch(index, 0, (lows[0], lows[1]), sr);
+        let high = self.process_branch(index, 1, (highs[0], highs[1]), sr);
+        let level_out = Self::level_out(&self.modules[index]);
         ((low.0 + high.0) * level_out, (low.1 + high.1) * level_out)
     }
 
-    fn process_split3(
-        &mut self,
-        index: usize,
-        left: f64,
-        right: f64,
-        sr: f64,
-        depth: usize,
-    ) -> (f64, f64) {
-        let module = self.modules[index];
-        let values = &module.values;
-        let layout = self.layout[index];
+    fn process_split3(&mut self, index: usize, left: f64, right: f64, sr: f64) -> (f64, f64) {
+        let values = &self.modules[index].values;
         let freq1 = values[SPLIT3_FREQ].clamp(20.0, 20_000.0).min(sr * 0.45);
         let freq2 = values[SPLIT3_FREQ2].clamp(20.0, 20_000.0).min(sr * 0.45);
         let freq2 = if freq2 <= freq1 {
@@ -3958,107 +4163,33 @@ impl SynthFxChain {
             freq2
         };
         let (lows, mids, highs) = self.crossovers[index].split_3(left, right, freq1, freq2, sr);
-        let low = self.process_branch(
-            layout.branches[0],
-            lows[0],
-            lows[1],
-            sr,
-            depth,
-            values[SPLIT3_BYPASS1] >= 0.5,
-            values[SPLIT3_GAIN1],
-        );
-        let mid = self.process_branch(
-            layout.branches[1],
-            mids[0],
-            mids[1],
-            sr,
-            depth,
-            values[SPLIT3_BYPASS2] >= 0.5,
-            values[SPLIT3_GAIN2],
-        );
-        let high = self.process_branch(
-            layout.branches[2],
-            highs[0],
-            highs[1],
-            sr,
-            depth,
-            values[SPLIT3_BYPASS3] >= 0.5,
-            values[SPLIT3_GAIN3],
-        );
-        let level_out = Self::level_out(&module);
+        let low = self.process_branch(index, 0, (lows[0], lows[1]), sr);
+        let mid = self.process_branch(index, 1, (mids[0], mids[1]), sr);
+        let high = self.process_branch(index, 2, (highs[0], highs[1]), sr);
+        let level_out = Self::level_out(&self.modules[index]);
         (
             (low.0 + mid.0 + high.0) * level_out,
             (low.1 + mid.1 + high.1) * level_out,
         )
     }
 
-    fn process_split_ms(
-        &mut self,
-        index: usize,
-        left: f64,
-        right: f64,
-        sr: f64,
-        depth: usize,
-    ) -> (f64, f64) {
-        let module = self.modules[index];
-        let values = &module.values;
-        let layout = self.layout[index];
+    fn process_split_ms(&mut self, index: usize, left: f64, right: f64, sr: f64) -> (f64, f64) {
         let mid = (left + right) * 0.5;
         let side = (left - right) * 0.5;
-        let mid = self.process_branch(
-            layout.branches[0],
-            mid,
-            mid,
-            sr,
-            depth,
-            values[SPLIT_MS_BYPASS1] >= 0.5,
-            values[SPLIT_MS_GAIN1],
-        );
-        let side = self.process_branch(
-            layout.branches[1],
-            side,
-            side,
-            sr,
-            depth,
-            values[SPLIT_MS_BYPASS2] >= 0.5,
-            values[SPLIT_MS_GAIN2],
-        );
-        let level_out = Self::level_out(&module);
+        let mid = self.process_branch(index, 0, (mid, mid), sr);
+        let side = self.process_branch(index, 1, (side, side), sr);
+        let level_out = Self::level_out(&self.modules[index]);
         ((mid.0 + side.0) * level_out, (mid.1 - side.1) * level_out)
     }
 
-    fn process_parallel(
-        &mut self,
-        index: usize,
-        left: f64,
-        right: f64,
-        sr: f64,
-        depth: usize,
-    ) -> (f64, f64) {
-        let module = self.modules[index];
-        let values = &module.values;
-        let layout = self.layout[index];
+    fn process_parallel(&mut self, index: usize, left: f64, right: f64, sr: f64) -> (f64, f64) {
         let mut out = (0.0, 0.0);
         for band in 0..PARALLEL_BRANCHES {
-            // A parallel branch gain is a send level, so it scales the branch
-            // input rather than trimming its processed output.
-            let gain = values[PARALLEL_GAINS[band]];
-            if gain == 0.0 {
-                continue;
-            }
-            let branch = self.process_branch(
-                layout.branches[band],
-                left * gain,
-                right * gain,
-                sr,
-                depth,
-                false,
-                1.0,
-            );
+            let branch = self.process_branch(index, band, (left, right), sr);
             out.0 += branch.0;
             out.1 += branch.1;
         }
-        let level_out = Self::level_out(&module);
+        let level_out = Self::level_out(&self.modules[index]);
         (out.0 * level_out, out.1 * level_out)
     }
 }
