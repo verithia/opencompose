@@ -989,8 +989,7 @@ mod worker_snapshot_tests {
 
     #[test]
     fn sparse_prefix_keeps_active_sends_and_idle_branch_latency() {
-        let score = oc_dsl::authored::parse(
-            r#"@project
+        let source = r#"@project
   tempo: 120
 @preset tone | source: builtin, plugin: "builtin.test_tone"
   params: {frequency: 200, amplitude: 0.25}
@@ -1014,11 +1013,28 @@ mod worker_snapshot_tests {
   @clip late [8q - 12q]
     - i | preset: tone, routes: [later]
       @0q F4 q
-"#,
-        )
-        .unwrap()
-        .lower()
-        .unwrap();
+"#;
+        let moving = r#"@master
+  effects:
+    - multiband: phase_mode=linear, crossover_1=160Hz
+@clip sweep | automation: master.fx1.crossover_1
+  @0 160Hz
+  @2 380Hz
+@track control
+  clip: sweep [0 - 2]
+"#;
+        for extra in ["", moving] {
+            let score = oc_dsl::authored::parse(&format!("{source}{extra}"))
+                .unwrap()
+                .lower()
+                .unwrap();
+            assert!(spill::exact_prefix(&score));
+            assert_eq!(spill::eligible(&score), extra.is_empty());
+            check_origin_prefix(&score);
+        }
+    }
+
+    fn check_origin_prefix(score: &Project) {
         let rate = 8_000;
         let workers = |n| crate::render_parallel::RenderWorkerOptions::from_pin(Some(n), || 4);
         let mut reference = RenderCache::new();
@@ -1026,12 +1042,12 @@ mod worker_snapshot_tests {
         let mut plugins = HashMap::new();
         let font = Path::new("");
         let full = reference
-            .render_full(&score, font, rate, &mut plugins)
+            .render_full(score, font, rate, &mut plugins)
             .unwrap();
         let selected: Vec<_> = (0..score.tracks.len()).collect();
         let (prefix, master) = RenderCache::new()
             .render_selection_scratch(
-                &score,
+                score,
                 font,
                 rate,
                 &mut plugins,

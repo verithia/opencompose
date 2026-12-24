@@ -546,7 +546,7 @@ impl RenderCache {
             )));
             return Ok(RenderedMaster::Owned(Vec::new()));
         }
-        // Static origin mixes need only the future source frames consumed by
+        // Eligible origin mixes need only the future source frames consumed by
         // master latency compensation. Keep the same graph for the mix, then
         // finish its input delays when the instruments report their latency.
         let mut prefix_graph = None;
@@ -556,7 +556,7 @@ impl RenderCache {
         let prefix_request;
         let scope = if let RenderScope::Prefix(request, end) = scope
             && request.start_sample == 0
-            && spill::eligible(project)
+            && spill::exact_prefix(project)
         {
             let graph = self.graph_for(project, sample_rate, None)?;
             let latency = u64::from(graph.master_chain.latency_samples());
@@ -2391,17 +2391,21 @@ impl RenderCache {
             .min(track_bufs.len() + graph.bus_chains.len());
         let hosted = crate::graph::declares_hosted_inserts(project);
         let mut scheduled = None;
-        if purpose == GraphMixPurpose::FullAudio
-            && selection.is_none()
+        // An origin prefix owns its entire mix from frame zero. Its empty
+        // source slots are supported by the same offline DAG as a full mix.
+        let can_schedule = matches!(
+            purpose,
+            GraphMixPurpose::FullAudio | GraphMixPurpose::SparsePrefix
+        ) && selection.is_none()
             && window.is_none()
             && control_only.is_empty()
             && stems.is_none()
             && self.aux_buffers.is_empty()
             && !hosted
-            && workers > 1
-            && permits_offline_flow(&graph, mix_memory, layout.render_total)
-            && let Ok(mut pool) = BlockWorkers::offline(workers, "offline-cache")
-        {
+            && workers > 1;
+        let whole_flow =
+            can_schedule && permits_offline_flow(&graph, mix_memory, layout.render_total);
+        if whole_flow && let Ok(mut pool) = BlockWorkers::offline(workers, "offline-cache") {
             let transport = project_transport(project, timeline_start, graph.sample_rate);
             // A failed job may have mutated its chain. Never retry that graph.
             scheduled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2534,6 +2538,26 @@ impl RenderCache {
             self.full_mix_widths = graph.track_widths().to_vec();
             return Ok(GraphMixOutput {
                 master: Vec::new(),
+                layout,
+                spilled: false,
+            });
+        }
+
+        // A large routing graph can exceed the whole-span scratch cap even
+        // though the track PCM fits. Feed the resident post-insert buffers
+        // through the bounded graph without writing and reading a spool.
+        if can_schedule
+            && !whole_flow
+            && purpose == GraphMixPurpose::SparsePrefix
+            && self.spill_retain_window.is_some()
+            && timeline_start == 0
+            && let Some(inputs) = spill::MixInputs::resident(self, &layout, &graph, &track_bufs)
+        {
+            let master =
+                self.mix_input_blocks(project, &layout, graph, inputs, stems, worker_options)?;
+            crate::stage_log::push("mix + buses + master", mix_start);
+            return Ok(GraphMixOutput {
+                master,
                 layout,
                 spilled: false,
             });

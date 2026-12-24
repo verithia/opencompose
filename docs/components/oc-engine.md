@@ -87,6 +87,9 @@ For an eligible cold mix from frame zero, the renderer builds the graph once
 and adds only the master latency to the requested source span, within the
 window guard. It updates input alignment when the sources report their delays.
 Empty lanes can retain their routing slots without materializing silence.
+An origin render may run automated bus and master inserts, including a
+multiband crossover with a fixed latency. That pass processes every frame
+from zero. Skipping silent spans requires a separate, stricter check.
 The bus scheduler can skip a static chain that maps silence to silence only
 on this disposable pass, after it gathers all sends. A later block with
 silent input can still have a tail.
@@ -202,8 +205,13 @@ and master follow the graph's dependency order. Both paths share failure
 checks, width publication and latency trimming. A one-shot schedule transfers
 the master buffer directly. Before preparation the renderer budgets one extra
 stereo buffer per pre-fader source and per bus. When that scratch exceeds
-128 MiB or the remaining whole-span PCM budget, it uses separate insert and
-routing passes.
+128 MiB or the remaining whole-span PCM budget, the renderer separates
+the insert and routing passes. An eligible prefix starting at frame zero
+can still run the routing DAG one block at a time. It borrows the resident
+post-insert buffers and feeds them to the same block mixer used for a
+source spool. The renderer checks the cache, working PCM, master, block
+buffers and graph scratch before handing over the graph. If those buffers
+would exceed the budget, it keeps the admitted serial routing pass.
 
 A selection, width proof, stem capture or auxiliary-output pass can require
 pre-routing buffers. Hosted inserts can require thread-owned teardown and

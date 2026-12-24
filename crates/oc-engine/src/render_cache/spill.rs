@@ -1,4 +1,4 @@
-//! Render admitted source batches once and replay their PCM through the graph.
+//! Run bounded graph blocks over either resident post-insert PCM or a source spool.
 
 use super::*;
 use crate::clip_pcm::{ClipPcm, PcmBuilder, ScratchDisk};
@@ -35,10 +35,29 @@ pub(super) struct Plan<'a> {
 /// A fresh origin mix can skip permanently unfed buses. Reached buses
 /// process every block to drain tails. Track gain precedes width measurement.
 pub(super) fn eligible(project: &Project) -> bool {
+    mixer_supports(project, MixScope::Sparse)
+}
+
+/// At the origin the entire mixer runs from its initial state. The prepared
+/// graph owns latency, including any reservation for automation. We can trim
+/// source lookahead without promising that arbitrary spans can be skipped.
+pub(super) fn exact_prefix(project: &Project) -> bool {
+    mixer_supports(project, MixScope::Origin)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum MixScope {
+    Sparse,
+    Origin,
+}
+
+fn mixer_supports(project: &Project, scope: MixScope) -> bool {
     let fixed_tempo = project.properties.tempo_map.is_empty();
     let spill_effect = |effect: &Effect| {
         partition_invariant(effect, fixed_tempo)
-            || (effect.effect_type == EffectType::StereoMatrix && effect.sidechain_source.is_none())
+            || (effect.sidechain_source.is_none()
+                && (effect.effect_type == EffectType::StereoMatrix
+                    || (scope == MixScope::Origin && effect.effect_type == EffectType::Multiband)))
     };
     independent_tracks(project)
         && project.presets.iter().all(|preset| {
@@ -50,12 +69,12 @@ pub(super) fn eligible(project: &Project) -> bool {
         && project.buses.iter().all(|bus| {
             bus.effects.iter().all(spill_effect)
                 && bus.input_routes.is_empty()
-                && bus.automation.is_empty()
+                && (scope == MixScope::Origin || bus.automation.is_empty())
         })
         && project.master.iter().all(|master| {
             master.effects.iter().all(spill_effect)
                 && master.input_routes.is_empty()
-                && master.automation.is_empty()
+                && (scope == MixScope::Origin || master.automation.is_empty())
         })
 }
 
@@ -127,9 +146,94 @@ struct StoredSpan {
     timeline: Range<usize>,
 }
 
-struct SpilledSources {
-    pcm: ClipPcm,
+/// Both storage modes feed the same graph, transport clock and master crop.
+/// Spans in a spool use file offsets. A resident track is already contiguous.
+pub(super) struct MixInputs<'a> {
+    pcm: MixPcm<'a>,
     tracks: Vec<TrackPcm>,
+}
+
+enum MixPcm<'a> {
+    Spool(ClipPcm),
+    Resident {
+        buffers: &'a [Vec<f32>],
+        memory: PcmBudget,
+        block_frames: usize,
+    },
+}
+
+impl<'a> MixInputs<'a> {
+    fn spooled(pcm: ClipPcm, tracks: Vec<TrackPcm>) -> Self {
+        Self {
+            pcm: MixPcm::Spool(pcm),
+            tracks,
+        }
+    }
+
+    /// Check block storage before taking the graph. If the extra staging
+    /// buffers do not fit, the already admitted serial mix is still usable.
+    pub(super) fn resident(
+        cache: &RenderCache,
+        layout: &MixLayout,
+        graph: &AudioGraph,
+        buffers: &'a [Vec<f32>],
+    ) -> Option<Self> {
+        let mut memory = cache.mix_pcm_budget;
+        for samples in cache.track_buffers.iter().flatten().chain(buffers) {
+            memory.mono(samples.capacity(), 1).ok()?;
+        }
+        let block_frames = admit_blocks(
+            layout,
+            graph,
+            buffers.len(),
+            None,
+            layout.render_total,
+            &mut memory,
+        )
+        .ok()?;
+        if !super::cache::permits_offline_flow(graph, memory, block_frames) {
+            return None;
+        }
+        let tracks = buffers
+            .iter()
+            .map(|samples| TrackPcm {
+                timeline: 0..samples.len() / 2,
+                width: SourceWidth::of_buffer(samples),
+                spans: Vec::new(),
+            })
+            .collect();
+        Some(Self {
+            pcm: MixPcm::Resident {
+                buffers,
+                memory,
+                block_frames,
+            },
+            tracks,
+        })
+    }
+
+    fn read(
+        &self,
+        index: usize,
+        frames: Range<usize>,
+        buffer: &mut Vec<f32>,
+    ) -> Result<(), String> {
+        match &self.pcm {
+            MixPcm::Spool(file) => self.tracks[index].read(file, frames, buffer),
+            MixPcm::Resident { buffers, .. } => {
+                let samples = &buffers[index];
+                buffer.clear();
+                if frames.start * 2 < samples.len() {
+                    buffer.extend_from_slice(
+                        &samples[frames.start * 2..(frames.end * 2).min(samples.len())],
+                    );
+                }
+                // Empty feeds and route delays can extend beyond the source.
+                buffer.resize(frames.len() * 2, 0.0);
+                Ok(())
+            }
+        }
+    }
 }
 
 fn source_feed_ranges(
@@ -649,11 +753,8 @@ impl RenderCache {
         } else {
             MixLayout::new(&graph, self.sample_rate, frames, &self.track_source_tails)?
         };
-        let sources = SpilledSources {
-            pcm: spool.finish()?,
-            tracks,
-        };
-        let master = self.mix_spilled_blocks(
+        let sources = MixInputs::spooled(spool.finish()?, tracks);
+        let master = self.mix_input_blocks(
             expanded,
             &layout,
             graph,
@@ -695,48 +796,62 @@ impl RenderCache {
                 TrackPcm::append(&mut spool, &mut file_frame, &samples, self.cancel.as_ref())?;
             tracks.push(track);
         }
-        let sources = SpilledSources {
-            pcm: spool.finish()?,
-            tracks,
-        };
+        let sources = MixInputs::spooled(spool.finish()?, tracks);
         // The spool owns the source PCM during playback. Clear cache products
         // and keep the source slots dirty so the next request can refill them.
         self.discard_cached_pcm();
-        self.mix_spilled_blocks(project, layout, graph, sources, capture, workers)
+        self.mix_input_blocks(project, layout, graph, sources, capture, workers)
     }
 
-    fn mix_spilled_blocks(
+    pub(super) fn mix_input_blocks(
         &mut self,
         project: &Project,
         layout: &MixLayout,
         mut graph: AudioGraph,
-        sources: SpilledSources,
+        sources: MixInputs<'_>,
         capture: &mut Option<crate::graph::StemCapture>,
         workers: RenderWorkerOptions,
     ) -> Result<Vec<f32>, String> {
-        let SpilledSources { pcm, tracks } = sources;
+        let tracks = &sources.tracks;
         let cancel = self.cancel.clone();
         let cancel = cancel.as_ref();
-        let retained = self.spill_retain_window.as_ref().map(|win| {
-            let start = win.start.min(layout.output_total);
-            let end = win.end.min(layout.output_total).max(start);
-            start..end
-        });
+        let retained = self
+            .spill_retain_window
+            .as_ref()
+            .filter(|_| matches!(sources.pcm, MixPcm::Spool(_)))
+            .map(|win| {
+                let start = win.start.min(layout.output_total);
+                let end = win.end.min(layout.output_total).max(start);
+                start..end
+            });
         let win_render = retained
             .as_ref()
             .map(|win| (win.start + layout.master_latency)..(win.end + layout.master_latency));
         let retained_master_frames = retained
             .as_ref()
             .map_or(layout.render_total, |win| win.len());
-        let mut memory = self.mix_pcm_budget;
-        let block_frames = admit_blocks(
-            layout,
-            &graph,
-            tracks.len(),
-            capture.as_ref(),
-            retained_master_frames,
-            &mut memory,
-        )?;
+        let (memory, block_frames) = match &sources.pcm {
+            MixPcm::Resident {
+                memory,
+                block_frames,
+                ..
+            } => {
+                debug_assert!(capture.is_none());
+                (*memory, *block_frames)
+            }
+            MixPcm::Spool(_) => {
+                let mut memory = self.mix_pcm_budget;
+                let frames = admit_blocks(
+                    layout,
+                    &graph,
+                    tracks.len(),
+                    capture.as_ref(),
+                    retained_master_frames,
+                    &mut memory,
+                )?;
+                (memory, frames)
+            }
+        };
         let parallelism = workers.workers().min(tracks.len() + graph.bus_chains.len());
         let mut pool = (parallelism > 1
             && capture.is_none()
@@ -753,7 +868,7 @@ impl RenderCache {
         graph
             .prepare(block_frames)
             .map_err(|error| error.to_string())?;
-        let feeds = source_feed_ranges(project, &mut graph, &tracks, capture.as_ref());
+        let feeds = source_feed_ranges(project, &mut graph, tracks, capture.as_ref());
         let mut buffers = vec![Vec::new(); tracks.len()];
         let mut master = Vec::new();
         master
@@ -777,11 +892,11 @@ impl RenderCache {
                     return Err(render_cancel::cancelled());
                 }
                 let end = loop_end.min(start + block_frames);
-                for ((track, buffer), feed) in tracks.iter().zip(&mut buffers).zip(&feeds) {
+                for (index, (buffer, feed)) in buffers.iter_mut().zip(&feeds).enumerate() {
                     if end <= feed.start || start >= feed.end {
                         buffer.clear();
                     } else {
-                        track.read(&pcm, start..end, buffer)?;
+                        sources.read(index, start..end, buffer)?;
                     }
                 }
                 let transport = project_transport(project, start as u64, self.sample_rate);
@@ -976,13 +1091,10 @@ mod tests {
                     TrackPcm::append(&mut spool, &mut file_frame, samples, None).unwrap()
                 })
                 .collect();
-            SpilledSources {
-                pcm: spool.finish().unwrap(),
-                tracks,
-            }
+            MixInputs::spooled(spool.finish().unwrap(), tracks)
         };
         let mut graph = build(&score);
-        let SpilledSources { tracks, .. } = sources();
+        let MixInputs { tracks, .. } = sources();
         assert!(eligible(&score));
         assert!((1..4).all(|index| graph.track_route_delay_frames(index) == DELAY as u32));
         assert_eq!(
@@ -1015,7 +1127,7 @@ mod tests {
             cache.sample_rate = RATE;
             cache.stem_block_sink = Some(Box::new(|_, _, _, _| Ok(())));
             cache
-                .mix_spilled_blocks(
+                .mix_input_blocks(
                     &score,
                     &layout,
                     build(&score),
@@ -1027,6 +1139,19 @@ mod tests {
         };
         let actual = render(None);
         assert!(bits(&actual).eq(bits(&render(Some(Default::default())))));
+        let buffers = vec![vec![], vec![], pulse.clone(), vec![-0.0, 0.0]];
+        let mut cache = RenderCache::new();
+        cache.sample_rate = RATE;
+        cache.mix_pcm_budget = PcmBudget::with_limit(1024);
+        assert!(MixInputs::resident(&cache, &layout, &graph, &buffers).is_none());
+        cache.mix_pcm_budget = PcmBudget::default();
+        let inputs = MixInputs::resident(&cache, &layout, &graph, &buffers).unwrap();
+        let workers = RenderWorkerOptions::from_pin(Some("4"), || 4);
+        let resident = cache
+            .mix_input_blocks(&score, &layout, build(&score), inputs, &mut None, workers)
+            .unwrap();
+        assert_eq!(cache.counters.offline_graph_dag, 1);
+        assert!(bits(&actual).eq(bits(&resident)));
         for frame in [first, last] {
             let delayed = (frame + DELAY) * 2;
             assert!(
