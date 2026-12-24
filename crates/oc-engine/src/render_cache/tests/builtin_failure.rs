@@ -172,18 +172,22 @@ fn worker_normalization_matches_authoritative_parameters_and_exact_pcm() {
     let untrimmed = crate::preset::builtin_track_params_untrimmed(&project, Some(preset), track);
     let events = events();
     let clock = oc_dsl::timing::ProjectClock::new(&project.properties).unwrap();
+    let job = BuiltinTrackJob {
+        synth_base: None,
+        index: 0,
+        plugin_id: oc_synth::synth::PLUGIN_ID.into(),
+        preset_name: preset.name.clone(),
+        params: untrimmed,
+        trim_preset: Some(preset.clone()),
+        full_program: None,
+        events: events.clone(),
+        performance: None,
+    };
+    let mut other = job.clone();
+    other.index = 1;
+    other.trim_preset = None;
     let rendered = render_builtin_tracks_parallel(
-        vec![BuiltinTrackJob {
-            synth_base: None,
-            index: 0,
-            plugin_id: oc_synth::synth::PLUGIN_ID.into(),
-            preset_name: preset.name.clone(),
-            params: untrimmed,
-            trim_preset: Some(preset.clone()),
-            full_program: None,
-            events: events.clone(),
-            performance: None,
-        }],
+        vec![job, other],
         BuiltinRenderContext {
             sample_pool: None,
             total_samples: 1600,
@@ -193,7 +197,7 @@ fn worker_normalization_matches_authoritative_parameters_and_exact_pcm() {
             resource_root: None,
             clock: &clock,
             cancel: None,
-            worker_options: crate::render_parallel::RenderWorkerOptions::default(),
+            worker_options: crate::render_parallel::RenderWorkerOptions::new(2.try_into().unwrap()),
         },
     )
     .unwrap();

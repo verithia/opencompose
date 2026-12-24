@@ -1,4 +1,486 @@
 #[test]
+fn fresh_note_render_is_bit_exact_after_eliding_leading_silence() {
+    fn on(note: u8, velocity: u8) -> MidiMessage {
+        MidiMessage::NoteOn {
+            channel: 0,
+            note,
+            velocity,
+        }
+    }
+
+    fn off(note: u8) -> MidiMessage {
+        MidiMessage::NoteOff { channel: 0, note }
+    }
+
+    let events = [
+        (0, on(60, 113)),
+        (230, on(67, 91)),
+        (544, off(67)),
+        (825, off(60)),
+        (3_500, on(57, 104)),
+        (4_177, off(57)),
+    ]
+    .map(|(time_samples, event)| MidiEvent {
+        time_samples,
+        event,
+        track_index: 0,
+    });
+    let unshifted: Vec<_> = events.iter().collect();
+    let patch = SynthPatch {
+        oscillator_a_waveform: Waveform::Wavetable,
+        oscillator_a_wavetable_position: 0.35,
+        oscillator_a_warp_mode: WarpMode::Pwm,
+        oscillator_a_warp_amount: 0.38,
+        oscillator_random_phase: 0.8,
+        detune_cents: 18.0,
+        unison_voices: 3,
+        noise_level: 0.16,
+        sub_level: 0.35,
+        sub_initial_phase: 0.25,
+        amp_damping: 0.6,
+        filter_envelope_amount: 2.5,
+        filter2_enabled: true,
+        lfo_shape_type: LfoShapeType::RandomHold,
+        lfo_rate: 12.5,
+        step_rate: 14.0,
+        release: 0.025,
+        ..Default::default()
+    };
+    const OUTPUT_FRAMES: usize = 7_000;
+    for (monophonic, sample_rate) in [(false, 48_000), (true, 44_100)] {
+        let patch = SynthPatch {
+            monophonic,
+            legato: monophonic,
+            glide_time: if monophonic { 0.015 } else { 0.0 },
+            ..patch.clone()
+        };
+        assert!(patch.can_shift_fresh_notes());
+        let expected =
+            render_track_with_patch(&unshifted, OUTPUT_FRAMES, sample_rate, patch.clone(), 137.0);
+        assert!(expected.iter().any(|sample| sample.abs() > 0.01));
+        for lead in [1, 257, 43_123] {
+            let mut shifted = fresh_note_lane_setup().to_vec();
+            shifted.extend(events.clone().map(|mut event| {
+                event.time_samples += lead as u64;
+                event
+            }));
+            assert_eq!(
+                OpenSynth::shiftable_note_program(&shifted),
+                Some(&shifted[3..])
+            );
+            let shifted: Vec<_> = shifted.iter().collect();
+            let actual = render_track_with_patch(
+                &shifted,
+                OUTPUT_FRAMES + lead,
+                sample_rate,
+                patch.clone(),
+                137.0,
+            );
+            let (silence, actual) = actual.split_at(lead * 2);
+            assert!(silence.iter().all(|sample| sample.to_bits() == 0));
+            assert!(
+                actual
+                    .iter()
+                    .zip(&expected)
+                    .all(|(actual, expected)| actual.to_bits() == expected.to_bits()),
+                "lead {lead}, sample rate {sample_rate}, monophonic {monophonic}"
+            );
+        }
+    }
+}
+
+fn fresh_note_lane_setup() -> [MidiEvent; 3] {
+    [
+        MidiMessage::ProgramChange {
+            channel: 0,
+            program: 42,
+        },
+        MidiMessage::ControlChange {
+            channel: 0,
+            controller: 7,
+            value: 110,
+        },
+        MidiMessage::ControlChange {
+            channel: 0,
+            controller: 10,
+            value: 40,
+        },
+    ]
+    .map(|event| MidiEvent {
+        time_samples: 0,
+        event,
+        track_index: 0,
+    })
+}
+
+#[test]
+fn fresh_note_shift_requires_frame_zero_setup_and_an_ordered_note_program() {
+    let setup = fresh_note_lane_setup();
+    let note_on = MidiEvent {
+        time_samples: 256,
+        event: MidiMessage::NoteOn {
+            channel: 0,
+            note: 60,
+            velocity: 96,
+        },
+        track_index: 0,
+    };
+    assert_eq!(OpenSynth::shiftable_note_program(&setup), Some(&setup[3..]),);
+
+    let mut later_setup = setup[1].clone();
+    later_setup.time_samples = 256;
+    let modulation = MidiEvent {
+        event: MidiMessage::ControlChange {
+            channel: 0,
+            controller: 1,
+            value: 32,
+        },
+        ..setup[1].clone()
+    };
+    let mut earlier_note = note_on.clone();
+    earlier_note.time_samples = 255;
+    let invalid_note = MidiEvent {
+        event: MidiMessage::NoteOff {
+            channel: 0,
+            note: 128,
+        },
+        ..note_on.clone()
+    };
+    for candidate in [
+        [later_setup, note_on.clone()],
+        [note_on.clone(), setup[2].clone()],
+        [modulation, note_on.clone()],
+        [note_on.clone(), earlier_note],
+        [note_on, invalid_note],
+    ] {
+        assert!(OpenSynth::shiftable_note_program(&candidate).is_none());
+    }
+}
+
+#[test]
+fn fresh_note_shift_rejects_patch_state_that_requires_original_time() {
+    let base = SynthPatch::default();
+    assert!(base.can_shift_fresh_notes());
+    for patch in [
+        SynthPatch {
+            lfo_pitch_cents: 20.0,
+            ..base.clone()
+        },
+        SynthPatch {
+            mod_routes: vec![ModRoute {
+                source: ModSource::Step,
+                destination: ModDestination::WavetablePositionA,
+                amount: 0.25,
+                ..Default::default()
+            }],
+            ..base.clone()
+        },
+        SynthPatch {
+            arpeggiator: Some(arpeggiator::ArpSettings {
+                beats_per_step: 0.25,
+                gate: 0.5,
+                descending: false,
+            }),
+            ..base.clone()
+        },
+        SynthPatch {
+            fx: vec![SynthFx::new(SynthFxType::Flanger)],
+            ..base.clone()
+        },
+        SynthPatch {
+            sub_contiguous_phase: true,
+            ..base.clone()
+        },
+        SynthPatch {
+            sampler: Some(Default::default()),
+            ..base.clone()
+        },
+        SynthPatch {
+            oscillator_c_waveform: Waveform::Spectral,
+            ..base
+        },
+    ] {
+        assert!(!patch.can_shift_fresh_notes());
+    }
+}
+
+#[test]
+fn offline_lfo_selection_matches_full_runtime_with_routes_and_automation() {
+    let mut patch = SynthPatch {
+        lfo_pitch_cents: 14.0,
+        lfo_rate: 24.0,
+        lfo_shape_type: LfoShapeType::RandomHold,
+        lfo_rise: 0.03,
+        release: 0.5,
+        fx: vec![SynthFx::new(SynthFxType::Flanger)],
+        fx_mod_routes: vec![FxModRoute {
+            source: ModSource::Lfo4,
+            fx_index: 0,
+            parameter: FxParam::Depth,
+            amount: 0.5,
+            bipolar: false,
+        }],
+        ..Default::default()
+    };
+    patch.mod_routes[0] = ModRoute {
+        source: ModSource::Lfo10,
+        auxiliary: Some(ModSource::Lfo2),
+        destination: ModDestination::FilterCutoff,
+        amount: 0.25,
+        ..Default::default()
+    };
+    patch.mod_routes[1] = ModRoute {
+        source: ModSource::Lfo6,
+        destination: ModDestination::Pitch,
+        amount: 0.0,
+        pitch_range: 12.0,
+        ..Default::default()
+    };
+    patch.extra_lfos[0].shape_type = LfoShapeType::ChaosA;
+    patch.extra_lfos[0].smooth = 0.15;
+    patch.extra_lfos[0].rate = 15.0;
+    patch.extra_lfos[2].retrigger = true;
+    patch.extra_lfos[4].shape_type = LfoShapeType::ChaosB;
+    patch.extra_lfos[4].rate = 19.0;
+    patch.extra_lfos[8].rate = 16.0;
+
+    let mut events = vec![
+        MidiEvent {
+            time_samples: 0,
+            event: MidiMessage::NoteOn {
+                channel: 0,
+                note: 60,
+                velocity: 101,
+            },
+            track_index: 0,
+        },
+        MidiEvent {
+            time_samples: 3_300,
+            event: MidiMessage::NoteOn {
+                channel: 0,
+                note: 67,
+                velocity: 89,
+            },
+            track_index: 0,
+        },
+    ];
+    const RATE: u32 = 48_000;
+    const FRAMES: usize = 5_000;
+    let mut immutable_output = None;
+    for automated in [false, true] {
+        if automated {
+            events.insert(
+                1,
+                MidiEvent {
+                    time_samples: 2_401,
+                    event: MidiMessage::PluginParam {
+                        name: "mod.2.amount".into(),
+                        value: 0.8,
+                    },
+                    track_index: 0,
+                },
+            );
+        }
+        let mut live = OpenSynth::new(patch.clone());
+        assert_eq!(live.used_lfo_lanes(), 0b10_0000_1011);
+        assert_eq!(live.lfo_lanes, ALL_LFO_LANES);
+        let events: Vec<_> = events.iter().collect();
+        let actual = render_track_with_patch(&events, FRAMES, RATE, patch.clone(), 120.0);
+        let mut program = events.iter().copied().peekable();
+        for (frame, actual) in actual.chunks_exact(2).enumerate() {
+            while program
+                .peek()
+                .is_some_and(|event| event.time_samples == frame as u64)
+            {
+                live.send_midi(&program.next().unwrap().event).unwrap();
+            }
+            assert_eq!(
+                [actual[0].to_bits(), actual[1].to_bits()],
+                live.next_stereo(RATE).map(f32::to_bits),
+                "frame {frame}, automated {automated}"
+            );
+        }
+        if let Some(immutable_output) = &immutable_output {
+            assert_ne!(&actual, immutable_output);
+        } else {
+            immutable_output = Some(actual);
+        }
+    }
+}
+
+#[test]
+fn pending_trim_matches_eager_pcm_with_clipping_idle_gaps_and_automation() {
+    use std::cell::Cell;
+
+    const FRAMES: usize = 5_500;
+    const RATE: u32 = 48_000;
+    const TRIM_DB: f64 = 9.25;
+    let mut events = [(257, true), (511, false), (2_600, true), (3_800, false)]
+        .map(|(time_samples, on)| MidiEvent {
+            time_samples,
+            event: if on {
+                MidiMessage::NoteOn {
+                    channel: 0,
+                    note: 60,
+                    velocity: 110,
+                }
+            } else {
+                MidiMessage::NoteOff {
+                    channel: 0,
+                    note: 60,
+                }
+            },
+            track_index: 0,
+        })
+        .to_vec();
+    let base_patch = SynthPatch {
+        oscillator_a_waveform: Waveform::Wavetable,
+        oscillator_a_wavetable_position: 0.35,
+        oscillator_a_level: 0.9,
+        gain: 14.0,
+        attack: 0.0,
+        release: 0.002,
+        filter_wet: 0.0,
+        ..Default::default()
+    };
+    for (automated, with_rack, gain) in [
+        (false, false, 14.0),
+        (false, true, 14.0),
+        (false, false, -14.0),
+        (true, false, 14.0),
+    ] {
+        if automated && events.len() == 4 {
+            events.insert(
+                1,
+                MidiEvent {
+                    time_samples: 432,
+                    event: MidiMessage::PluginParam {
+                        name: "output.gain".into(),
+                        value: 0.26,
+                    },
+                    track_index: 0,
+                },
+            );
+        }
+        let patch = SynthPatch {
+            gain,
+            fx: if with_rack {
+                vec![SynthFx::new(SynthFxType::Chorus)]
+            } else {
+                Vec::new()
+            },
+            ..base_patch.clone()
+        };
+        let events: Vec<_> = events.iter().collect();
+        let expected = try_render_track_with_patch_and_clock_cancellable(
+            &events,
+            FRAMES,
+            RATE,
+            SynthPatch {
+                loudness_gain: 10.0_f64.powf(TRIM_DB / 20.0),
+                ..patch.clone()
+            },
+            120.0,
+            None,
+            None,
+        )
+        .unwrap();
+        let calls = Cell::new(0);
+        let actual = try_render_track_with_pending_trim(
+            &events,
+            FRAMES,
+            RATE,
+            patch,
+            120.0,
+            None,
+            None,
+            Some(&|| {
+                calls.set(calls.get() + 1);
+                TRIM_DB
+            }),
+        )
+        .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(actual.len(), expected.len());
+        assert!(
+            actual
+                .iter()
+                .zip(&expected)
+                .all(|(actual, expected)| actual.to_bits() == expected.to_bits())
+        );
+        assert!(actual[..514].iter().all(|sample| sample.to_bits() == 0));
+        assert!(actual.iter().any(|sample| sample.abs() > 0.48));
+        if !with_rack {
+            assert!(
+                actual[2_000..4_000]
+                    .iter()
+                    .all(|sample| sample.to_bits() == 0)
+            );
+        }
+    }
+}
+
+#[test]
+fn pending_trim_respects_render_errors_and_cancellation() {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let note = MidiEvent {
+        time_samples: 0,
+        event: MidiMessage::NoteOn {
+            channel: 0,
+            note: 60,
+            velocity: 110,
+        },
+        track_index: 0,
+    };
+    let invalid = MidiEvent {
+        time_samples: 2,
+        event: MidiMessage::NativeVoice(NativeVoiceEvent::Pitch {
+            token: 1,
+            semitones: f64::NAN,
+        }),
+        track_index: 0,
+    };
+    let calls = Cell::new(0);
+    let cancel = AtomicBool::new(false);
+    let resolve = || {
+        calls.set(calls.get() + 1);
+        cancel.store(true, Ordering::Relaxed);
+        3.0
+    };
+    let invalid_render = try_render_track_with_pending_trim(
+        &[&note, &invalid],
+        128,
+        48_000,
+        SynthPatch::default(),
+        120.0,
+        None,
+        Some(&cancel),
+        Some(&resolve),
+    );
+    assert_eq!(
+        invalid_render.unwrap_err(),
+        "native voice pitch outside range"
+    );
+    assert_eq!(calls.get(), 0);
+    for _ in 0..2 {
+        let cancelled = try_render_track_with_pending_trim(
+            &[&note],
+            128,
+            48_000,
+            SynthPatch::default(),
+            120.0,
+            None,
+            Some(&cancel),
+            Some(&resolve),
+        );
+        assert_eq!(cancelled.unwrap_err(), "render cancelled");
+        assert_eq!(calls.get(), 1);
+    }
+}
+
+#[test]
 fn a_stop_after_native_preparation_is_observed_inside_the_first_block() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -11,6 +493,7 @@ fn a_stop_after_native_preparation_is_observed_inside_the_first_block() {
         120.0,
         None,
         Some(&cancel),
+        None,
         |patch, tempo| {
             let synth = super::OpenSynth::new_with_tempo(patch, tempo);
             // The preflight poll has passed. The loop must check again
@@ -1884,7 +2367,7 @@ fn inter_harmonic_floor(samples: &[f64], f0: f64) -> f64 {
 fn readout_window_reads_the_taps_the_modulo_form_reads() {
     use super::{READOUT_ROWS, READOUT_TAPS, readout_tables};
 
-    /// The pre-change formulation: blend each tap, wrap with `rem_euclid`.
+    /// Blend adjacent coefficient rows directly and wrap each sample index.
     fn modulo_read(
         table: &super::ReadoutTable,
         block: &[f64],
@@ -1898,16 +2381,16 @@ fn readout_window_reads_the_taps_the_modulo_form_reads() {
         let row_index = row.floor() as usize;
         let row_mix = row - row.floor();
         let taps = table.taps;
-        let mut sum = 0.0;
+        let mut sums = [0.0; 4];
         for index in 0..taps {
             let first = table.rows[row_index * taps + index];
             let second = table.rows[(row_index + 1) * taps + index];
             let coefficient = first + (second - first) * row_mix;
             let sample = ((first_sample + index) as isize - table.center as isize)
                 .rem_euclid(level_len as isize) as usize;
-            sum += coefficient * block[sample];
+            sums[index % 4] += coefficient * block[sample];
         }
-        sum
+        (sums[0] + sums[1]) + (sums[2] + sums[3])
     }
 
     for (tier, &taps) in READOUT_TAPS.iter().enumerate() {
@@ -1923,14 +2406,14 @@ fn readout_window_reads_the_taps_the_modulo_form_reads() {
                 // helper are read against the same reference.
                 for phase in [
                     step as f64 / 64.0,
-                    step as f64 / 64.0 - 0.25,
+                    (step as f64 + 0.170_56) / 64.0 - 0.25,
                     -f64::EPSILON / 8.0,
                 ] {
                     let actual = table.read_padded(&padded, None, level_len, phase, 0.0);
                     let expected = modulo_read(table, &block, level_len, phase);
-                    let scale = expected.abs().max(1e-12);
-                    assert!(
-                        (actual - expected).abs() <= 1e-12 * scale,
+                    assert_eq!(
+                        actual.to_bits(),
+                        expected.to_bits(),
                         "tier {tier} level {level_len} phase {phase}: {actual} vs {expected}"
                     );
                 }
@@ -3077,6 +3560,73 @@ fn selectable_unison_stack_is_bounded_deterministic_and_audibly_distinct() {
     assert_eq!(bounded.unison_voices, MAX_UNISON_VOICES);
 }
 
+#[test]
+fn saved_live_and_modulated_unison_widths_render_identically() {
+    let patch = SynthPatch {
+        unison_voices: 5,
+        detune_cents: 20.0,
+        stereo_width: 0.0,
+        oscillator_b_waveform: Waveform::Wavetable,
+        oscillator_b_level: 0.5,
+        oscillator_b_unison: 3,
+        oscillator_b_detune_cents: 15.0,
+        oscillator_b_stereo_width: 0.0,
+        oscillator_c_waveform: Waveform::Wavetable,
+        oscillator_c_level: 0.4,
+        oscillator_c_unison: 4,
+        oscillator_c_detune_cents: 10.0,
+        oscillator_c_stereo_width: 0.0,
+        ..Default::default()
+    };
+    let mut saved = OpenSynth::new(SynthPatch {
+        stereo_width: 0.25,
+        oscillator_b_stereo_width: 0.5,
+        oscillator_c_stereo_width: 0.75,
+        ..patch.clone()
+    });
+    let mut live = OpenSynth::new(patch.clone());
+    live.set_param("unison.width", 0.25);
+    live.set_param("osc.b.width", 0.5);
+    live.set_param("osc.c.width", 0.75);
+
+    let mut modulated_patch = patch.clone();
+    modulated_patch.oscillator_b_stereo_width = 0.5;
+    modulated_patch.oscillator_c_stereo_width = 0.75;
+    modulated_patch.macros[0] = 1.0;
+    modulated_patch.mod_routes[0] = ModRoute {
+        source: ModSource::Macro1,
+        destination: ModDestination::StereoWidth,
+        amount: 0.25,
+        bipolar: false,
+        curve: 0.0,
+        slew_up: 0.0,
+        slew_down: 0.0,
+        ..Default::default()
+    };
+    let mut modulated = OpenSynth::new(modulated_patch);
+    let mut narrow = OpenSynth::new(patch);
+    for synth in [&mut saved, &mut live, &mut modulated, &mut narrow] {
+        synth.note_on(0, 60, 110);
+    }
+    let mut differs_from_narrow = false;
+    for _ in 0..512 {
+        let expected = saved.next_stereo(48_000).map(f32::to_bits);
+        assert_eq!(expected, live.next_stereo(48_000).map(f32::to_bits));
+        assert_eq!(expected, modulated.next_stereo(48_000).map(f32::to_bits));
+        differs_from_narrow |= expected != narrow.next_stereo(48_000).map(f32::to_bits);
+    }
+    assert!(differs_from_narrow);
+
+    modulated.set_param("mod.1.amount", 0.0);
+    modulated.set_param("stereo_width", 0.25);
+    for _ in 0..128 {
+        assert_eq!(
+            saved.next_stereo(48_000).map(f32::to_bits),
+            modulated.next_stereo(48_000).map(f32::to_bits)
+        );
+    }
+}
+
 /// Steady-window amplitude of one frequency, Hann-windowed and scaled to a
 /// full-scale sinusoid.
 fn steady_amplitude(samples: &[[f32; 2]], frequency: f64) -> f64 {
@@ -3437,19 +3987,20 @@ fn cached_unison_pan_sides_match_the_direct_law_for_live_widths() {
         synth.set_param("osc.b.unison", count as f64);
         synth.set_param("osc.c.unison", count as f64);
         let (positions, _, _) = unison_layout(count, 7.0);
-        for sides in [
-            synth.unison_pan_sides,
-            synth.unison_b_pan_sides,
-            synth.unison_c_pan_sides,
-        ] {
-            for width in [-0.0, 0.0, 0.1, 0.5, 0.72, 1.0] {
-                let spread = unison_pan_spread(width);
-                for (index, &position) in positions[..count].iter().enumerate() {
-                    let expected = unison_pan(position, count, width);
-                    let actual = sides[index] * spread;
-                    assert_eq!(actual.to_bits(), expected.to_bits());
-                    let (left, right) = unison_pan_gains(actual, width);
-                    let (expected_left, expected_right) = unison_pan_gains(expected, width);
+        for width in [-0.0, 0.0, 0.1, 0.5, 0.72, 1.0] {
+            for name in ["unison.width", "osc.b.width", "osc.c.width"] {
+                synth.set_param(name, width);
+            }
+            for (index, &position) in positions[..count].iter().enumerate() {
+                let pan = unison_pan(position, count, width);
+                let live = synth.unison_pan_sides[index] * unison_pan_spread(width);
+                assert_eq!(live.to_bits(), pan.to_bits());
+                let (expected_left, expected_right) = unison_pan_gains(pan, width);
+                for (left, right) in [
+                    synth.unison_pan_gains[index],
+                    synth.unison_b_pan_gains[index],
+                    synth.unison_c_pan_gains[index],
+                ] {
                     assert_eq!(left.to_bits(), expected_left.to_bits());
                     assert_eq!(right.to_bits(), expected_right.to_bits());
                 }
@@ -3779,7 +4330,7 @@ fn amp_envelope_is_available_as_a_matrix_source() {
     let voice = Voice::new(0, 60, 100, 0);
     let value = modulation_source(
         ModSource::AmpEnvelope,
-        &[0.0; 10],
+        &[LfoRuntime::default(); 10],
         &[0.42, 0.1, 0.2, 0.3],
         &voice,
         &[0.0; 4],

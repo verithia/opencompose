@@ -405,6 +405,16 @@ impl<'a> TrimQueue<'a> {
         }
     }
 
+    /// Leading unique probes can run alongside their voices. Leave at
+    /// least half the team available for rendering. Repeated keys already
+    /// have a separate preparation wave on the same worker pool.
+    pub(crate) fn concurrent_probes(&self, workers: usize) -> &[&'a PresetDef] {
+        if self.can_overlap_repeats() {
+            return &[];
+        }
+        &self.pending[..self.pending.len().min(workers / 2)]
+    }
+
     /// Independent one-off jobs can measure their own gain without waiting
     /// for another track. A single cold key cannot be split across workers.
     pub(crate) fn can_overlap_repeats(&self) -> bool {

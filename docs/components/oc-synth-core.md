@@ -47,7 +47,18 @@ An oscillator resolves the combined sync factor and pulse-width correction
 when it prepares the two warp slots. Unison members reuse those values and
 retain separate phases. A voice without active modulation routes skips
 matrix evaluation. Routes that change warp settings prepare the corresponding
-values again.
+values again. Fixed unison weights and channel gains are prepared when
+their controls change. Width modulation still updates the active spread.
+An immutable offline note program can omit unused LFOs after checking the
+voice and rack routes. Live processing and parameter events keep the clocks
+available for later edits.
+
+The offline renderer can start a voice while the engine measures its level.
+It holds at most three seconds of stereo samples after the FX rack in double
+precision. Their storage and the corresponding output together fit within
+the original output allocation. The same master gain and soft clip then
+finish the prefix before the remaining frames render. Parameter changes
+require the trim before processing starts.
 
 ## Rules
 
