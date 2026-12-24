@@ -8,9 +8,9 @@
 //! markers ask for, which is what keeps every anchor on its beat at any speed.
 //!
 //! A section may then take the clip's own transposition, and, when the clip
-//! preserves formants, a shift equal and opposite to that section's tape shift
-//! so the voice keeps its size while the pitch moves. That compensation is
-//! bounded: a speed that would need more than [`MAX_FORMANT_SEMITONES`] is
+//! preserves formants, a shift opposite to both the section's tape shift and
+//! the explicit transposition so the voice keeps its size while the pitch moves.
+//! Compensation beyond [`MAX_FORMANT_SEMITONES`] is
 //! refused before any audio is allocated instead of being clamped silently.
 //!
 //! [`StretchPlan::sections`] is the single owner of what the sections are, so
@@ -56,23 +56,24 @@ impl StretchPlan {
     /// Formant shift one section needs, in cents.
     ///
     /// A section that reads `source` frames and writes `output` frames has moved
-    /// the pitch by the tape shift; preserving formants asks for the opposite of
-    /// it on top of the clip's own displacement.
+    /// the pitch by the tape shift. The explicit pitch step then moves that
+    /// envelope again by its actual resampling ratio. Cancel both on top of the
+    /// clip's requested formant displacement.
     fn section_formants(&self, section: &LinkedSection) -> f32 {
         if !self.preserve_formants || section.source.is_empty() || section.output == 0 {
             return self.formant_cents;
         }
-        let ratio = section.source.len() as f64 / section.output as f64;
+        let ratio = section.source.len() as f64 / section.output as f64 * self.pitch_ratio;
         self.formant_cents - (1200.0 * ratio.log2()) as f32
     }
 
-    /// Refuse a speed that asks for more formant compensation than exists.
+    /// Check the same combined correction the section renderer applies.
     pub(super) fn validate_formants(&self, frames: usize) -> Result<(), String> {
         let limit = MAX_FORMANT_SEMITONES as f32 * 100.0 + 0.1;
         for section in self.sections(frames) {
             if self.section_formants(&section).abs() > limit {
                 return Err(format!(
-                    "formant compensation at the selected speed exceeds \
+                    "formant compensation at the selected speed and pitch exceeds \
                      ±{MAX_FORMANT_SEMITONES} semitones"
                 ));
             }

@@ -223,8 +223,10 @@ window.
   shortening the clip.
 - **Formant movement** — a transposition moves the formants by default.
   `preserve_formants: true` applies an approximate inverse spectral-envelope
-  shift to the processed clip. `formant:` adds an independent shift in
-  semitones. The combined correction must fit within ±12 semitones.
+  shift to the processed clip. With `keep_pitch: false`, each warp section
+  compensates for both its tape speed and the explicit `pitch:` setting.
+  `formant:` adds an independent shift in semitones. The combined correction
+  must fit within ±12 semitones in every section.
 - **Live and render rungs differ** — the pitch step resamples at the rung each
   path chose (`live_resample` for the streaming lane, the export rung for a
   render), so the two can differ by that kernel. Pin both to the same rung and
