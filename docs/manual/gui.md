@@ -830,6 +830,12 @@ changes; an explicit theme or language stays as you set it. The same settings
 are in Preferences, and **Help & About → Getting started** reopens setup without
 replacing the project.
 
+Open **Preferences → Display** to try a different palette. The source editor
+and the AI panel use the same colours for OCP code. **Default → Dark** uses
+muted highlights for long editing sessions. Choose **Classic → Signal** for
+stronger contrast and visible control outlines. Changing the palette leaves
+track colours saved in the project intact.
+
 Choose **Play test sound** to hear a quiet built-in phrase, **Stop test sound**
 to end it, or **Audio settings** to choose the output. You need no API key and
 no plugins. In the workspace chooser, **Create starter sketch** asks for a new

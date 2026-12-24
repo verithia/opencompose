@@ -167,40 +167,50 @@ describe("themeStore", () => {
     expect(document.documentElement.dataset.theme).toBe("ivory");
   });
 
-  it.each([
-    { name: "ivory", dark: false },
-    { name: "graphite", dark: true },
-  ])("matches the $name swatches and keeps text readable", async ({ dark }) => {
-    stubMatchMedia(dark);
-    const themeStore = await loadThemeStore();
-    themeStore.initTheme();
-
+  it("matches each picker swatch and keeps controls and highlighted source readable", async () => {
+    const themes = await loadThemeStore();
     const style = document.createElement("style");
-    style.textContent = readFileSync(`${process.cwd()}/src/styles/daw/tokens.css`, "utf8");
+    style.textContent = ["daw/tokens.css", "catppuccin.css"]
+      .map(file => readFileSync(`${process.cwd()}/src/styles/${file}`, "utf8")).join("\n");
     document.head.append(style);
     try {
-      const css = getComputedStyle(document.documentElement);
-      const token = (name: string) => css.getPropertyValue(name).trim().toLowerCase();
-      const colors = themeStore.variant().colors;
-      for (const [swatch, property] of [
-        ["bg", "--bg-primary"],
-        ["surface", "--bg-surface"],
-        ["accent", "--accent"],
-        ["rail", "--accent-cool"],
-      ] as const) {
-        expect(colors[swatch].toLowerCase()).toBe(token(property));
-      }
+      for (const family of themes.catalog) {
+        for (const variant of family.variants) {
+          themes.setTheme(family.id, variant.id);
+          const css = getComputedStyle(document.documentElement);
+          const token = (name: string) => css.getPropertyValue(name).trim().toLowerCase();
+          const ratio = (ink: string, base: string) => contrastRatio(token(ink), token(base));
+          const check = (ink: string, base: string) => {
+            expect(ratio(ink, base), `${variant.css} · ${ink} on ${base}`).toBeGreaterThanOrEqual(4.5);
+          };
+          expect(document.documentElement.dataset.theme).toBe(variant.css);
+          for (const [swatch, property] of [
+            ["bg", "--bg-primary"], ["surface", "--bg-surface"],
+            ["accent", "--accent"], ["rail", "--accent-cool"],
+          ] as const) {
+            expect(variant.colors[swatch].toLowerCase(), variant.css).toBe(token(property));
+          }
 
-      for (const background of ["--bg-primary", "--bg-secondary", "--bg-surface"]) {
-        for (const foreground of ["--text-primary", "--text-secondary", "--text-muted", "--accent"]) {
-          expect(contrastRatio(token(foreground), token(background)), `${foreground} on ${background}`)
-            .toBeGreaterThanOrEqual(4.5);
+          for (const base of ["--bg-primary", "--bg-secondary", "--bg-surface"]) {
+            for (const ink of ["--text-primary", "--text-secondary", "--text-muted", "--accent"]) {
+              check(ink, base);
+            }
+          }
+          // jsdom leaves custom property aliases unresolved.
+          const onAccent = token("--accent-contrast").replace(/^var\((--[\w-]+)\)$/, (_, alias: string) => token(alias));
+          expect(contrastRatio(onAccent, token("--accent")), variant.css).toBeGreaterThanOrEqual(4.5);
+
+          for (const ink of [
+            "--code-text", "--syn-comment", "--syn-keyword", "--syn-property", "--syn-string",
+            "--syn-pitch", "--syn-duration", "--syn-dynamics", "--syn-articulation",
+          ]) {
+            check(ink, "--code-bg");
+            // Default Dark deliberately keeps even highlighted strings below
+            // the brightness of ordinary interface text. Signal stays high contrast.
+            if (variant.css === "graphite") expect(ratio(ink, "--code-bg"), ink).toBeLessThan(10);
+          }
         }
       }
-
-      // jsdom leaves custom-property aliases unresolved in getComputedStyle.
-      const actionText = token("--accent-contrast").replace(/^var\((--[\w-]+)\)$/, (_, alias: string) => token(alias));
-      expect(contrastRatio(actionText, token("--accent")), "text on the primary action").toBeGreaterThanOrEqual(4.5);
     } finally {
       style.remove();
     }
