@@ -46,8 +46,10 @@ these rules for human contributors.
    touch the filesystem or network, including during seek, reset and parameter
    changes. Playback streams from its first correct block.
 8. **Typed boundaries.** Use enums and structs inside; keep JSON and raw strings
-   at adapters. Never infer state or errors from English text. Never rename a
-   persisted key or wire identifier without a migration.
+   at adapters. Never infer state or errors from English text. Migrate changes to
+   released keys and wire identifiers. Built-in device compatibility starts
+   with the first official release. Test against the devices and states
+   shipped in each release. Do not add migrations for development snapshots.
 9. **Untrusted input is bounded, and failure is atomic.** A failed edit, import
    or install leaves the document, undo history and published files unchanged.
 10. **Every change ships with a test** at the layer that owns the behavior, and
