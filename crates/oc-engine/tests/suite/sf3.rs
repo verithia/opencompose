@@ -105,8 +105,8 @@ fn an_ogg_sample_decodes_into_the_existing_preset_model() {
     assert_eq!((header.loop_start, header.loop_end), (0, TONE_FRAMES));
 
     let preset = &font.presets[0];
-    assert_eq!(preset.zones.len(), 1);
-    let zone = &preset.zones[0];
+    assert_eq!(preset.zones().len(), 1);
+    let zone = &preset.zones()[0];
     assert_eq!((zone.start, zone.end), (0, 22_080));
     assert_eq!((zone.loop_start, zone.loop_end), (0, 22_050));
     assert_eq!(zone.root_key, 60);
@@ -288,8 +288,8 @@ fn a_raw_soundfont_still_takes_the_pcm_path_whatever_its_name() {
     assert!(!renamed.compressed);
     assert_eq!(renamed.sample_bank.frames(), font.sample_bank.frames());
     assert_eq!(
-        renamed.presets[0].zones[0].end,
-        font.presets[0].zones[0].end
+        renamed.presets[0].zones()[0].end,
+        font.presets[0].zones()[0].end
     );
     assert!((renamed.sample_bank.point(100) - font.sample_bank.point(100)).abs() < 1e-9);
 }

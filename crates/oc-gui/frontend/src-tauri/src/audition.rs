@@ -2016,7 +2016,7 @@ mod tests {
             };
             let preset = &font.presets[index];
             let zone_peak_db = preset
-                .zones
+                .zones()
                 .iter()
                 .map(|zone| {
                     let peak = (zone.start..zone.end).fold(0.0f32, |loudest, frame| {
@@ -2026,7 +2026,7 @@ mod tests {
                 })
                 .fold(f64::NEG_INFINITY, f64::max);
             let attenuation_db = preset
-                .zones
+                .zones()
                 .iter()
                 .map(|zone| f64::from(zone.attenuation_cb) * 0.04)
                 .fold(f64::NEG_INFINITY, f64::max);
@@ -2034,10 +2034,10 @@ mod tests {
                 "GM_LEVEL preset={} program={program} zones={} loudest_sample_db={zone_peak_db:.2} \
                  loudest_zone_attenuation_db={attenuation_db:.2}",
                 preset.name,
-                preset.zones.len()
+                preset.zones().len()
             );
             for zone in preset
-                .zones
+                .zones()
                 .iter()
                 .filter(|zone| zone.matches(60, 100))
                 .take(3)
@@ -2154,7 +2154,7 @@ mod tests {
             controllers[10] = 64;
             controllers[11] = 127;
             let attenuation_db = preset
-                .zones
+                .zones()
                 .iter()
                 .filter(|zone| zone.matches(60, 100))
                 .map(|zone| {
@@ -2192,7 +2192,7 @@ mod tests {
                  peak_db={peak:.2} rms_db={rms:.2}",
                 bank.display(),
                 preset.name,
-                preset.zones.len()
+                preset.zones().len()
             );
         }
     }

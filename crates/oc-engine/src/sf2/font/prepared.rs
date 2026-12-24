@@ -390,7 +390,7 @@ fn sample_coverage(font: &SoundFont, admitted: &Admission) -> Vec<usize> {
             if !admitted.programs[index] || preset_keys == Some(0) {
                 continue;
             }
-            for zone in &preset.zones {
+            for zone in preset.zones() {
                 if let Some(keys_for_preset) = preset_keys {
                     if !zone_has_key(zone, keys_for_preset) {
                         continue;

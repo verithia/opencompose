@@ -168,8 +168,9 @@ Two details keep the documented level law intact:
   that starts late in the swell enters at the layer the ramp is already at.
 
 A bank with one velocity layer uses hard selection. Bank preparation indexes
-key and velocity ranges and retains the zone order within each layer. Bank
-preparation limits this index to 64 MiB. Admitted dispatch and rendering
+key and velocity ranges and retains the zone order within each layer. The
+expanded zone records and their modulation data have a 256 MiB preparation
+budget per bank. The separate note index has a 64 MiB budget. Dispatch and rendering
 reuse the index, the voice pool and send buffers. The player visits the
 layers the note crosses over the remainder of its ramp.
 When the crossfade needs more than the 128 available voices, the player uses

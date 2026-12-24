@@ -663,7 +663,7 @@ impl Sf2Renderer {
         let Some(preset_index) = self.channels[channel].preset else {
             return;
         };
-        let runs = self.font.presets[preset_index].notes.runs(note);
+        let runs = self.font.presets[preset_index].velocity_runs(note);
         let mut specs = [VoiceSpec::default(); MAX_VOICES];
         let layer_count = if runs.len() > 1 {
             self.dynamic_ramp().map_or(0, |ramp| {
@@ -694,7 +694,7 @@ impl Sf2Renderer {
             dynamic,
         } in specs.into_iter().take(count)
         {
-            let zone = &self.font.presets[preset_index].zones[index];
+            let zone = &self.font.presets[preset_index].zones()[index];
             if zone.exclusive_class != 0 && exclusive_count < exclusive_classes.len() {
                 exclusive_classes[exclusive_count] = zone.exclusive_class;
                 exclusive_count += 1;
@@ -882,7 +882,7 @@ impl Sf2Renderer {
             let Some(zone) = font
                 .presets
                 .get(voice.preset)
-                .and_then(|preset| preset.zones.get(voice.zone))
+                .and_then(|preset| preset.zones().get(voice.zone))
             else {
                 continue;
             };
@@ -918,7 +918,7 @@ impl Sf2Renderer {
                     voice.finished = true;
                     continue;
                 };
-                let Some(zone) = preset.zones.get(voice.zone) else {
+                let Some(zone) = preset.zones().get(voice.zone) else {
                     voice.finished = true;
                     continue;
                 };
@@ -951,7 +951,7 @@ impl Sf2Renderer {
                     voice.finished = true;
                     continue;
                 };
-                let Some(zone) = preset.zones.get(voice.zone) else {
+                let Some(zone) = preset.zones().get(voice.zone) else {
                     voice.finished = true;
                     continue;
                 };
