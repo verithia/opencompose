@@ -789,7 +789,7 @@ impl MultibandCompressor {
             self.last_gr_db = max_gr;
             let (dry_left, dry_right) = self.dry_delayed(dry_left, dry_right, self.audio_delay());
             let mix = self.mix * slot.map_or(1.0, |values| f64::from(values[frame / 2]));
-            let [output_left, output_right] = super::crossover::mix_bands(
+            let [output_left, output_right] = self.crossover.mix_bands(
                 [dry_left, dry_right],
                 neutral,
                 [wet_left, wet_right],
@@ -1594,6 +1594,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn crossing_the_dry_endpoint_does_not_flip_phase_in_one_frame() {
+        let mut fx = compressor(2, Slope::Oct24, PhaseMode::Minimum);
+        fx.set_param("crossover_1", 1_000.0);
+        let input = sine(1_000.0, 0.3, 2_400);
+        let mut output = input.clone();
+        // Toggle at the crest so a raw/allpass switch would jump by 0.6.
+        let start = 972 * 2;
+        let end = 1_932 * 2;
+        fx.set_param("mix", 0.0);
+        fx.process(&mut output[..start], SR);
+        fx.set_param("mix", 1e-6);
+        fx.process(&mut output[start..end], SR);
+        fx.set_param("mix", 0.0);
+        fx.process(&mut output[end..], SR);
+        assert_eq!(&output[..start], &input[..start]);
+        assert!(output[end - 96] < -0.29);
+        let settled = end + 2 * 144;
+        assert_eq!(&output[settled..], &input[settled..]);
+        for edge in [start, end] {
+            assert!((output[edge] - output[edge - 2]).abs() < 0.02);
+        }
+        fx.reset();
+        fx.set_param("mix", 1.0);
+        let mut restart = input.clone();
+        fx.process(&mut restart, SR);
+        assert_ne!(&restart[..96], &input[..96]);
     }
 
     #[test]

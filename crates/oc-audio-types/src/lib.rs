@@ -305,7 +305,8 @@ pub struct AudioProcessContext<'a> {
 }
 
 /// A slot's latency-compensated stereo input and one wet amount per frame.
-/// Amount zero includes hard bypass and must return the unfiltered dry frame.
+/// Zero requests the unfiltered dry path. A phase-rotating processor can
+/// crossfade the transition before settling at that exact endpoint.
 #[derive(Clone, Copy)]
 pub struct ParallelMix<'a> {
     pub dry: &'a [f32],

@@ -342,7 +342,8 @@ impl Compander {
         wet_right *= makeup;
 
         let [mixed_left, mixed_right] =
-            super::crossover::mix_bands([left, right], neutral, [wet_left, wet_right], self.mix);
+            self.crossover
+                .mix_bands([left, right], neutral, [wet_left, wet_right], self.mix);
         if self.limiter_enabled {
             self.limiter.process(mixed_left, mixed_right)
         } else {

@@ -25,19 +25,6 @@ use std::f64::consts::PI;
 /// Largest number of bands a crossover can split into.
 pub const MAX_BANDS: usize = 4;
 
-/// The unprocessed band sum has the same phase as the wet signal. Blending
-/// the raw input with an allpass instead would create a notch at each split.
-/// A fully dry or bypassed stage still returns the delay-aligned input.
-pub(crate) fn mix_bands(raw: [f64; 2], neutral: [f64; 2], wet: [f64; 2], amount: f64) -> [f64; 2] {
-    if amount <= 0.0 {
-        raw
-    } else if amount >= 1.0 {
-        wet
-    } else {
-        std::array::from_fn(|i| neutral[i] + (wet[i] - neutral[i]) * amount)
-    }
-}
-
 /// Lowest crossover frequency the design accepts.
 pub const MIN_FREQ_HZ: f64 = 20.0;
 /// Splits are clamped below this fraction of the sample rate.
@@ -696,6 +683,9 @@ pub struct MultibandCrossover {
     dynamic_stages: [[DynamicStage; MAX_BANDS]; MAX_BANDS - 1],
     transient: TransientControl,
     linear: LinearSplitter,
+    mix_position: Option<u32>,
+    mix_transition_frames: u32,
+    last_active_mix: f64,
 }
 
 impl MultibandCrossover {
@@ -713,6 +703,9 @@ impl MultibandCrossover {
             dynamic_stages: [[DynamicStage::default(); MAX_BANDS]; MAX_BANDS - 1],
             transient: TransientControl::default(),
             linear: LinearSplitter::new(sample_rate),
+            mix_position: None,
+            mix_transition_frames: (sr * 0.003).round().max(1.0) as u32,
+            last_active_mix: 0.0,
         };
         crossover.transient.configure(sr);
         for row in &mut crossover.dynamic_stages {
@@ -776,6 +769,7 @@ impl MultibandCrossover {
                 stage.reset();
             }
         }
+        self.mix_position = None;
         self.transient.reset();
         if phase.is_linear() {
             self.linear.configure(self.bands, self.freqs, self.slope);
@@ -829,6 +823,41 @@ impl MultibandCrossover {
         bands
     }
 
+    /// At partial wet levels both paths must share the crossover phase.
+    /// Raw bypass can be in opposite phase. Crossfade only on entering or
+    /// leaving bypass, keeping the initial and settled endpoints exact.
+    pub(crate) fn mix_bands(
+        &mut self,
+        raw: [f64; 2],
+        neutral: [f64; 2],
+        wet: [f64; 2],
+        amount: f64,
+    ) -> [f64; 2] {
+        let length = self.mix_transition_frames;
+        let position = self
+            .mix_position
+            .get_or_insert(if amount > 0.0 { length } else { 0 });
+        if amount > 0.0 {
+            self.last_active_mix = amount;
+            *position = (*position + 1).min(length);
+        } else {
+            *position = position.saturating_sub(1);
+            if *position == 0 {
+                return raw;
+            }
+        }
+        let active = if self.last_active_mix >= 1.0 {
+            wet
+        } else {
+            std::array::from_fn(|i| neutral[i] + (wet[i] - neutral[i]) * self.last_active_mix)
+        };
+        if *position == length {
+            return active;
+        }
+        let fraction = f64::from(*position) / f64::from(length);
+        std::array::from_fn(|i| raw[i] + (active[i] - raw[i]) * fraction)
+    }
+
     /// Split one block for `Linear` mode. `out` uses a
     /// `[band][channel][LINEAR_MAX_BLOCK]` layout.
     pub fn linear_split(&mut self, left: &[f64], right: &[f64], out: &mut [f64], frames: usize) {
@@ -859,6 +888,7 @@ impl MultibandCrossover {
                 stage.reset();
             }
         }
+        self.mix_position = None;
         self.transient.reset();
         self.linear.reset_state();
     }

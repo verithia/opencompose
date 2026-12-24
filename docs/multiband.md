@@ -27,7 +27,9 @@ time (see [Lookahead](#lookahead)).
 Minimum and Dynamic rotate phase. For a partial mix the device blends
 the processed bands with their unprocessed sum so they share the same
 phase. Insert wet and device mix multiply. Set either to zero or bypass
-the slot to hear the original input with the same delay. Linear mode
+the slot to hear the original input with the same delay. Entering or
+leaving the fully dry state during playback uses a 3 ms crossfade to
+avoid an abrupt phase reversal at the crossover. Linear mode
 aligns the dry signal by its exact sample delay.
 
 ## Crossover
