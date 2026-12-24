@@ -452,8 +452,9 @@ overshoots it.
 
 On short calls, including the OpenSynth rack's one-frame calls, the
 splitter evaluates the leading taps of the same filter directly. It
-accumulates up to 128 frames in its existing input buffer and uses the
-FFT to carry their remaining response into the next block. The first
+accumulates up to 256 frames in its existing input buffer. The FFT that
+completes a block supplies any outstanding frames and carries the remaining
+response into the next block. The first
 frame is available immediately with the same 1024-frame group delay.
 
 The audio path allocates nothing: all filter states, FFT twiddles, bit-reversal

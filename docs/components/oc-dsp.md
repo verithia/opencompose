@@ -77,14 +77,22 @@ consume sparse control events before splitting and preserves offsets into
 the original block for the sidechain and all other lanes.
 
 The host prepares the initial Linear response after setting the preset.
-During playback the splitter captures an immutable target at each control
-boundary and spreads the inverse transforms across four slots. At the next
-boundary it flushes pending input with the previous response pair and installs
-the complete bank. Both channels use the same real filters. Packing left and
-right into the real and imaginary parts during a blend keeps the number of
-forward FFTs at two. Reset cancels unfinished work. A caller without a
-preparation pass or with a different first automation point pays for the
-initial design on the first input block.
+This pass uses the full transform to preserve the static reference samples.
+During playback the splitter captures a target at each control boundary
+and spreads the inverse transforms across four slots. The masks are real
+and even. `Fft::inverse_even_prefix` folds the 16,384-point design grid into
+a 4,096-point complex transform and recovers just the taps the window uses.
+It shares the convolution plan and scratch. The grid and FIR length stay
+fixed. Reset cancels unfinished work and invalidates any live response.
+
+At the next boundary the splitter flushes pending input with the previous
+response pair and installs the complete bank. Short blocks pack left and
+right into the real and imaginary parts of one transform. A blend uses one
+transform for each response. The convolution that fills a 256-frame head
+returns only the outputs the caller has yet to receive. Earlier outputs
+have already been evaluated directly. A caller without a preparation pass
+or with a different first automation point pays for the initial design on
+the first input block.
 
 The [crossover timing contract](../multiband.md#moving-a-crossover) applies
 to one-frame processing, normal host buffers and offline renders. Tests check
