@@ -6020,7 +6020,7 @@ mod tests {
     #[test]
     fn catalog_shape_is_pinned() {
         let catalog = synth_catalog();
-        assert_eq!(catalog.version, 4);
+        assert_eq!(catalog.version, 5);
         assert_eq!(catalog.params.len(), 122);
         for (key, default) in [
             ("osc.a.waveform", 1.0),

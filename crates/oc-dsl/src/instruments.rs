@@ -731,23 +731,21 @@ mod tests {
     fn the_factory_bank_matches_the_injected_keys_patch() {
         let source = include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../oc-gui/frontend/src/data/factoryPresets.ts"
+            "/../oc-gui/frontend/src/data/openSynthFactory.json"
         ));
-        let start = source
-            .find("name: \"Muted Grand\"")
+        let factory: serde_json::Value = serde_json::from_str(source).unwrap();
+        let muted_grand = factory["patches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|patch| patch["id"] == "muted-grand")
             .expect("Muted Grand is in the factory bank");
-        let block = &source[start..];
-        let block = &block[block.find("params: [").expect("params block")..];
-        let block = &block[..block.find("\n    ],").expect("params block end")];
-        let mut bank = std::collections::BTreeMap::new();
-        for chunk in block.split("[\"").skip(1) {
-            let (key, rest) = chunk.split_once("\", \"").expect("key and value");
-            let (value, _) = rest.split_once('"').expect("value ends");
-            bank.insert(
-                key.to_string(),
-                value.parse::<f64>().expect("numeric value"),
-            );
-        }
+        let overrides: Vec<(String, String)> =
+            serde_json::from_value(muted_grand["params"].clone()).unwrap();
+        let bank: std::collections::BTreeMap<_, _> = overrides
+            .into_iter()
+            .map(|(key, value)| (key, value.parse::<f64>().expect("numeric value")))
+            .collect();
 
         let project = project(
             "@project\n@track keys | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 2:1]\n    C4 w mf\n",

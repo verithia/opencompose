@@ -64,6 +64,13 @@ pub(crate) fn scope_clip_skill(skill: &mut Value, selection: Option<&[String]>) 
 /// The terminal has no panel-local subtree editor. Supply instructions
 /// only for the tools admitted by this conversation and host.
 pub(crate) fn terminal_clip_skill(skill: &mut Value, names: &std::collections::BTreeSet<&str>) {
+    if skill["id"] == "diagnose-a-sound"
+        && let Some(body) = skill["body"].as_str()
+        && let Some((shared, paired)) = body.split_once("## Paired playback in the panel\n")
+        && let Some((_, finish)) = paired.split_once("## Finish the decision\n")
+    {
+        skill["body"] = Value::String(format!("{shared}## Finish the decision\n{finish}"));
+    }
     if skill["id"] == "dsl-subtree-paths" {
         if let Some(body) = skill["body"].as_str() {
             let mut text = body
@@ -199,6 +206,42 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .contains(&json!("audition_range"))
+        );
+    }
+
+    #[test]
+    fn terminal_diagnosis_uses_retained_audio_and_omits_panel_paired_args() {
+        let request = json!({"id":"diagnose-a-sound"});
+        let original = dispatch(ToolId::ReadSkill, &request).unwrap().unwrap();
+        let mut panel = original.clone();
+        scope_clip_skill(&mut panel, None);
+        assert!(
+            panel["body"]
+                .as_str()
+                .unwrap()
+                .contains("\"listening_only\":true")
+        );
+
+        let names = [
+            "audio_compare",
+            "audio_analyze",
+            "audition_clip_source",
+            "render_range",
+        ]
+        .into_iter()
+        .collect();
+        let mut terminal = original;
+        terminal_clip_skill(&mut terminal, &names);
+        let body = terminal["body"].as_str().unwrap();
+        assert!(body.contains("retain_audio: true") && body.contains("source_render"));
+        assert!(body.contains("## Finish the decision"));
+        assert!(!body.contains("listening_only") && !body.contains("clip_sample_rate"));
+        assert!(
+            terminal["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|tool| { tool.as_str().is_some_and(|name| names.contains(name)) })
         );
     }
 

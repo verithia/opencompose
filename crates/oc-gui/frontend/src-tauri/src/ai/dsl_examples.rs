@@ -83,6 +83,28 @@ fn clip_prompt_is_a_playable_document() {
 }
 
 #[test]
+fn score_prompt_uses_canonical_builtin_effect_names() {
+    let file: ExampleFile = serde_json::from_str(EXAMPLES).unwrap();
+    let example = file
+        .examples
+        .iter()
+        .find(|example| example.id == "track-clip")
+        .unwrap();
+    let listed = example
+        .note
+        .split_once("Built-in effects: ")
+        .unwrap()
+        .1
+        .split_once('.')
+        .unwrap()
+        .0;
+    for name in listed.split(", ") {
+        let effect = oc_dsl::ast::EffectType::builtin_from_name(name).expect(name);
+        assert_eq!(effect.lane_name(), name);
+    }
+}
+
+#[test]
 fn score_prompt_drums_match_the_default_kit() {
     let file: ExampleFile = serde_json::from_str(EXAMPLES).unwrap();
     let example = file
@@ -92,7 +114,7 @@ fn score_prompt_drums_match_the_default_kit() {
         .unwrap();
     let advertised = example
         .note
-        .split_once("Default kit pads: ")
+        .split_once("Drums: ")
         .unwrap()
         .1
         .trim_end_matches('.');

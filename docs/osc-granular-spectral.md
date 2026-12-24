@@ -10,9 +10,7 @@ Oscillator slots A, B and C select their engine through the normal
 `osc.a/b/c.waveform` field (`5` = granular, `6` = spectral via
 `set_param`/JSON). The source patch lives in `SynthPatch::granular[slot]` and
 `SynthPatch::spectral[slot]`; a slot whose engine has no patch or whose sample
-failed to decode renders silence. Authored validation warns on a source
-waveform selection when the preset declares no patch source. Loading the
-patch is what confirms whether its source sample is usable.
+failed to decode renders silence, never a substituted wavetable.
 
 ## Granular engine
 
@@ -230,3 +228,9 @@ sample data, per-grain warp, custom position curves, and certain warp
 variations. Choose a local sample file if a preset needs an embedded source.
 Replacing the sample rebuilds its oscillator instance. Modulating its
 existing controls continues to work on sounding notes.
+
+## Authored source checks
+
+Authored validation warns on a source
+waveform selection when the preset declares no patch source. Loading the
+patch is what confirms whether its source sample is usable.

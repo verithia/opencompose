@@ -47,6 +47,16 @@ describe("panel system prompt", () => {
     expect(buildSystemPrompt({ ...ctx, clips: true, projectDsl: projectDsl.repeat(90_000) }, capabilities, readers)).toBe(prompt);
   });
 
+  it("uses the clip example without score-only reference sections", () => {
+    const prompt = buildSystemPrompt({ ...ctx, clips: true }, capabilities, []);
+    expect(prompt).toContain("A complete example follows.");
+    expect(prompt).toContain("@clip line");
+    expect(prompt).not.toContain("## DSL Syntax Reference");
+    expect(prompt).not.toContain("### Named patterns");
+    expect(prompt).not.toContain("Built-in effects: eq, passive_eq");
+    expect(prompt).not.toContain("Drums: kick, snare, hat_closed");
+  });
+
   it("keeps the score target and advertises only the available project readers", () => {
     const projectDsl = "// private marker".repeat(90_000);
     const projectPath = "track:Chosen part";
@@ -321,6 +331,7 @@ describe("panel system prompt", () => {
     expect(prompt).toContain("mix: | vol: -3dB, pan: 0, send(reverb: 30%), send(delay: 15%)");
     expect(prompt).toContain("Built-in effects: eq, passive_eq");
     expect(prompt).toContain("Drums: kick, snare, hat_closed");
+    expect(prompt).toContain("Drums: kick, snare, hat_closed, hat_open, tom, clap, rim.");
   });
 
   it("tells the model to read names before setting them", () => {

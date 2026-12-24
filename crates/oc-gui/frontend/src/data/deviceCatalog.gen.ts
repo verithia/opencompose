@@ -5853,7 +5853,7 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "default": 50.0,
           "curve": "linear",
           "steps": null,
-          "description": "Level of the wet-only air band. Use a parallel return to keep the dry signal. Zero gives silence."
+          "description": "Level of the synthesised air band; zero is exact silence."
         },
         {
           "id": "drive",

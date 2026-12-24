@@ -1267,21 +1267,21 @@ pub fn patch_from_params_in(
         extra_roots.push(resolve(extra));
     }
 
-    let mut patch = if let Some(text) = string(oc_device_schema::sampler::SFZ_TEXT) {
+    let mut patch = if let Some(text) = string("sampler.sfz_text") {
         let mut roots = Vec::new();
         if let Some(root) = root {
             roots.push(root.to_path_buf());
         }
         roots.extend(extra_roots.iter().cloned());
         patch_from_sfz_text(text, &roots)
-    } else if let Some(file) = string(oc_device_schema::sampler::SFZ_FILE) {
+    } else if let Some(file) = string("sampler.sfz_file") {
         let path = resolve(file);
         let text = match sources.entry(path.clone()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => entry.insert(read_sfz(&path)?),
         };
         parse_sfz_file(&path, text, &extra_roots)
-    } else if let Some(file) = string(oc_device_schema::sampler::SAMPLE_FILE) {
+    } else if let Some(file) = string("sampler.sample_file") {
         let sample = resolve(file);
         if !sample.exists() {
             return Err(format!(
