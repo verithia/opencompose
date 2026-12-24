@@ -2685,10 +2685,10 @@ impl ReadoutTable {
                 assert!(TAPS.is_multiple_of(4));
             }
             for start in (0..TAPS).step_by(4) {
-                for lane in 0..4 {
+                for (lane, sum) in current.iter_mut().enumerate() {
                     let i = start + lane;
                     let c = first_row[i] + (second_row[i] - first_row[i]) * row_mix;
-                    current[lane] += c * first[i];
+                    *sum += c * first[i];
                     next[lane] += c * second[i];
                 }
             }
@@ -2700,10 +2700,10 @@ impl ReadoutTable {
                 assert!(TAPS.is_multiple_of(4));
             }
             for start in (0..TAPS).step_by(4) {
-                for lane in 0..4 {
+                for (lane, sum) in current.iter_mut().enumerate() {
                     let i = start + lane;
                     let c = first_row[i] + (second_row[i] - first_row[i]) * row_mix;
-                    current[lane] += c * first[i];
+                    *sum += c * first[i];
                 }
             }
             (current[0] + current[1]) + (current[2] + current[3])
