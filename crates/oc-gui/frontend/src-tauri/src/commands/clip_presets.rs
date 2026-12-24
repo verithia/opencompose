@@ -748,9 +748,7 @@ mod tests {
             },
         )
         .await;
-        let error = result
-            .err()
-            .expect("overlapping MPE preset must be refused");
+        let error = result.expect_err("overlapping MPE preset must be refused");
         assert_eq!(error.code, "clip.invalid_param");
         assert!(error.message.contains("MPE lower and upper zones"));
         let inner = state.lock_inner();

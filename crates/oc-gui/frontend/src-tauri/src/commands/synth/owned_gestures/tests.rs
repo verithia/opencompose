@@ -160,9 +160,7 @@ fn an_mpe_edit_that_overlaps_a_child_preset_is_never_published() {
         "mpe.lower_last".into(),
         Some("9".into()),
     );
-    let error = result
-        .err()
-        .expect("colliding child preset must refuse the edit");
+    let error = result.expect_err("colliding child preset must refuse the edit");
     assert!(error.contains("Preset 'child': MPE lower and upper zones"));
     assert_eq!(inner.project, project);
     assert_eq!(inner.dsl_source, dsl);
