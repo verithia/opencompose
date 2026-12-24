@@ -780,3 +780,21 @@ fn refused_clip_rename_keeps_shared_owners_even_after_reference_discovery() {
     );
     assert!(Shared::ptr_eq(&project.buses[0], &before.buses[0]));
 }
+
+#[test]
+fn portable_synth_capture_refuses_authored_sidechain_receivers() {
+    let source = r#"@project
+@preset Voice | source: builtin, plugin: "builtin.open_synth"
+  effects:
+    - duck | compression: ratio=2:1
+@clip target | length: 1q
+  - receiver | preset: Voice
+@bus trigger | routes: [clip(target).receiver.out(main).fx(duck).sidechain1]
+"#;
+    let project = oc_dsl::authored::parse(source).unwrap();
+    let error = project.portable_synth_preset("Voice").unwrap_err();
+    assert!(
+        error.contains("Voice") && error.contains("sidechain") && error.contains("target"),
+        "{error}"
+    );
+}

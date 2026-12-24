@@ -286,7 +286,6 @@ fn decode(bytes: &[u8]) -> Result<Delta<String>> {
     Ok(delta)
 }
 
-#[cfg(test)]
 pub(super) fn pair(old: (&Project, &str), new: (&Project, &str)) -> Result<(Vec<u8>, Vec<u8>)> {
     let EncodedPair {
         forward, inverse, ..

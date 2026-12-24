@@ -114,7 +114,7 @@ impl EditReply {
         )
     }
 
-    pub(in crate::commands) fn saved_header(
+    pub(in crate::commands) fn saved_source(
         base: DocumentBase,
         score: &ast::Project,
         authored: Option<&ClipDocument>,

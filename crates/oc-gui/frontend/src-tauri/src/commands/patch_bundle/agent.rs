@@ -4,10 +4,11 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use super::super::clip_presets;
 use super::super::handoff::{HandoffVersion, ensure_handoff_folder, staged_path};
 use super::super::shared::resync_with_undo;
 use super::super::synth::{load_synth_patch_into_project, param_text};
-use super::{import, preset_library, sound_preset_from_project, stage_export};
+use super::{capture_sound_preset, import, preset_library, stage_export};
 use crate::state::{AppState, UndoEdit, UndoScope};
 
 #[derive(Serialize)]
@@ -34,7 +35,7 @@ pub(crate) fn export_bundle_for_agent(
         let inner = state.lock_inner();
         inner.refuse_in_transaction().map_err(|_| "Finish the active edit transaction before sharing a preset. In the AI panel, export in a new turn.")?;
         let version = HandoffVersion::capture(&inner, expected_revision, None)?;
-        let preset = sound_preset_from_project(&inner.project, name, name, None, vec![])?;
+        let preset = capture_sound_preset(&inner, name, name, None, vec![])?;
         (version, preset)
     };
     let root = version.project_root()?;
@@ -84,15 +85,27 @@ pub(crate) fn import_bundle_for_agent(
     expected_revision: u64,
     caller: &str,
 ) -> Result<BundleImport, String> {
-    let version = {
+    let (version, base, authored) = {
         let inner = state.lock_inner();
         let version = HandoffVersion::capture(&inner, expected_revision, Some(caller))?;
-        if !crate::device_catalog::is_open_synth_preset(&inner.project, name) {
+        let is_open_synth = if let Some(doc) = &inner.authored {
+            doc.project
+                .presets
+                .iter()
+                .any(|preset| preset.name == name && clip_presets::is_opensynth_preset(preset))
+        } else {
+            crate::device_catalog::is_open_synth_preset(&inner.project, name)
+        };
+        if !is_open_synth {
             return Err(format!(
                 "Choose an existing OpenSynth project preset, then import into it: {name}"
             ));
         }
-        version
+        (
+            version,
+            crate::commands::DocumentBase::capture(&inner),
+            inner.authored.clone(),
+        )
     };
     if !path
         .extension()
@@ -104,34 +117,83 @@ pub(crate) fn import_bundle_for_agent(
     let root = version.project_root()?;
     let path = staged_path(&root, path)?;
     let imported = import(&path, &preset_library())?;
+    let params: Vec<_> = imported
+        .params
+        .iter()
+        .map(|(key, value)| (key.clone(), Some(param_text(value))))
+        .collect();
+    let clip_edit = if let Some(doc) = authored {
+        let effects = imported
+            .effects
+            .iter()
+            .map(|effect| {
+                let effect_type = match &effect.effect_type {
+                    oc_dsl::ast::EffectType::Plugin(id) => format!("plugin:{id}"),
+                    kind => kind.lane_name().into(),
+                };
+                clip_presets::EffectInput {
+                    effect_type,
+                    label: effect.label.clone(),
+                    bypass: effect.bypass,
+                    params: effect
+                        .params
+                        .iter()
+                        .map(|(key, value)| (key.clone(), param_text(value)))
+                        .collect(),
+                }
+            })
+            .collect();
+        let request = clip_presets::Request {
+            base,
+            preset_name: name.into(),
+            action: clip_presets::Action::SetParams {
+                params: params.clone(),
+                replace_synth: true,
+                effects: Some(effects),
+                patch_label: Some(imported.name.clone()),
+            },
+        };
+        Some(
+            clip_presets::stage(doc.project, doc.session.as_ref(), request)
+                .map_err(|issue| issue.message)?
+                .0
+                .ok_or("The bundled patch could not be applied to the authored preset")?,
+        )
+    } else {
+        None
+    };
     let mut inner = state.lock_inner();
     version.verify(&inner, Some(caller))?;
     if version.project_root()? != root {
         return Err("The project directory moved during preset import.".into());
     }
-    let mut candidate = inner.project.clone();
-    let params = imported
-        .params
-        .iter()
-        .map(|(key, value)| (key.clone(), Some(param_text(value))))
-        .collect();
-    load_synth_patch_into_project(
-        &mut candidate,
-        name,
-        Some(&imported.name),
-        params,
-        imported.effects,
-    )?;
-    oc_dsl::validate(&candidate)
-        .map_err(|errors| super::super::shared::validation_text(&errors))?;
-    let old = std::mem::replace(&mut inner.project, candidate);
+    let edit = UndoEdit::new("load preset bundle", UndoScope::Preset);
+    if let Some(candidate) = clip_edit {
+        inner
+            .commit_playable_clip(
+                candidate,
+                edit,
+                expected_revision,
+                Some(caller),
+                PartialEq::eq,
+            )
+            .map_err(|issue| issue.message)?;
+    } else {
+        let mut candidate = inner.project.clone();
+        load_synth_patch_into_project(
+            &mut candidate,
+            name,
+            Some(&imported.name),
+            params,
+            imported.effects,
+        )?;
+        oc_dsl::validate(&candidate)
+            .map_err(|errors| super::super::shared::validation_text(&errors))?;
+        let old = std::mem::replace(&mut inner.project, candidate);
+        inner.audio.invalidate_live_synth(name);
+        resync_with_undo(&mut inner, old, edit)?;
+    }
     inner.presets.reload_library();
-    inner.audio.invalidate_live_synth(name);
-    resync_with_undo(
-        &mut inner,
-        old,
-        UndoEdit::new("load preset bundle", UndoScope::Preset),
-    )?;
     Ok(BundleImport {
         name: name.into(),
         library_name: imported.name,

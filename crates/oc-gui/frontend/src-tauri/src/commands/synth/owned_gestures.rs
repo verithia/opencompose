@@ -1,6 +1,9 @@
 //! Owner-scoped synth mutations and automation, admitted under the document lock.
 
 use super::*;
+use crate::commands::shared::{
+    DocumentBase, ProjectMedia, check_replacement_state, replacement_state_path,
+};
 use crate::state::{
     AppStateInner, AutomationGestureBaseline, ScoreAutomationEdit, UndoGestureToken,
 };
@@ -188,13 +191,29 @@ pub(super) fn apply_parameter_batch(
         params.len(),
         effects.len()
     );
-    // A newer click owns the project; leave this request's copy of it alone.
+    let current = |inner: &AppStateInner| -> Result<bool, String> {
+        if let Some(token) = owner {
+            require_mutation_owner(inner, token)?;
+        }
+        Ok(!ticket.is_some_and(|ticket| state.patch_load.superseded(ticket)))
+    };
     let mut inner = state.lock_inner();
-    if let Some(token) = owner {
-        require_mutation_owner(&inner, token)?;
-    }
-    if ticket.is_some_and(|ticket| state.patch_load.superseded(ticket)) {
+    if !current(&inner)? {
         return Ok(snapshot(&inner));
+    }
+    if replace_synth && let Some(path) = replacement_state_path(&params) {
+        let base = DocumentBase::capture(&inner);
+        let media = ProjectMedia::capture(&inner);
+        drop(inner);
+        let checked = check_replacement_state(path, media.root());
+        inner = state.lock_inner();
+        if !current(&inner)? {
+            return Ok(snapshot(&inner));
+        }
+        if !base.matches(&inner) {
+            return Err("The project changed while loading the preset. Select it again.".into());
+        }
+        checked?;
     }
     let old_project = inner.project.clone();
     if replace_synth {

@@ -54,7 +54,7 @@ fn parallel_builtin_tracks_are_deterministic_and_faster() {
     };
     let expected_latency = patch.fx_latency_samples(48_000) as u32;
     let params = PatchDocument {
-        version: 1,
+        version: PatchDocument::PORTABLE_VERSION,
         name: "parallel-perf".into(),
         author: "test".into(),
         category: "test".into(),

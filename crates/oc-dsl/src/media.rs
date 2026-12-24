@@ -74,6 +74,13 @@ pub enum PluginStateEncoding {
     ImportedVst3Resource,
 }
 
+/// Identify a state reference in a raw project parameter, including aliases.
+pub fn plugin_state_parameter(
+    key: &str,
+) -> Option<(Option<PluginStateBackend>, PluginStateEncoding)> {
+    normalized_plugin_state_parameter(&normalized(key))
+}
+
 /// Look up a parameter key after removing separators and applying ASCII lowercase.
 pub fn normalized_plugin_state_parameter(
     key: &str,
@@ -115,7 +122,7 @@ fn effect_state_file(effect: &Effect) -> Option<&str> {
         return None;
     }
     let (encoding, value) = effect.params.iter().rev().find_map(|(key, value)| {
-        normalized_plugin_state_parameter(&normalized(key)).map(|(_, encoding)| (encoding, value))
+        plugin_state_parameter(key).map(|(_, encoding)| (encoding, value))
     })?;
     match (encoding, value) {
         (PluginStateEncoding::File, ParamValue::String(path)) if !path.trim().is_empty() => {

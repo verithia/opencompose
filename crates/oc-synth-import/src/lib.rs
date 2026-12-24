@@ -98,7 +98,6 @@ pub fn load_project_patch(
     params: &[(String, ParamValue)],
     root: Option<&std::path::Path>,
 ) -> Result<SynthPatch, String> {
-    use std::io::Read;
     let path = |value: &ParamValue| asset_path(value, root);
     let mut patch = SynthPatch::default();
     if let Some((_, value)) = params
@@ -106,14 +105,7 @@ pub fn load_project_patch(
         .rev()
         .find(|(k, _)| k == "open_synth_state_file")
     {
-        let document_path = path(value)?;
-        let mut bytes = Vec::new();
-        std::fs::File::open(&document_path)
-            .map_err(|e| e.to_string())?
-            .take(32 * 1024 * 1024 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
-        patch = document::PatchDocument::from_json(&bytes)?.into_patch_at(&document_path)?;
+        patch = document::PatchDocument::read_at(&path(value)?)?;
     }
     if let Some((_, value)) = params.iter().rev().find(|(k, _)| k == "serum_file") {
         let file = path(value)?;

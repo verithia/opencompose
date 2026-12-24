@@ -281,7 +281,7 @@ fn native_document_project_relocates_and_rejects_missing_state() {
     let root = std::env::temp_dir().join(format!("pgen-native-state-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
     let mut document = PatchDocument {
-        version: 1,
+        version: PatchDocument::PORTABLE_VERSION,
         name: "Custom".into(),
         author: "OpenCompose".into(),
         category: "test".into(),

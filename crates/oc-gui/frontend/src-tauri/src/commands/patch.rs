@@ -124,8 +124,8 @@ pub async fn save_patch_to_library(
     let (preset, root) = {
         let state = app.state::<AppState>();
         let inner = state.lock_inner();
-        let preset = sound_preset_from_project(
-            &inner.project,
+        let preset = capture_sound_preset(
+            &inner,
             preset_name.as_deref().unwrap_or(&name),
             &name,
             category.as_deref(),
@@ -295,7 +295,22 @@ pub(crate) fn save_patch_to_library_with(
     library.save_project_patch(preset, None, overwrite)
 }
 
-/// Build the library entry for one project preset.
+/// Resolve the preset in its authored context before taking its library snapshot.
+pub(crate) fn capture_sound_preset(
+    inner: &crate::state::AppStateInner,
+    preset_name: &str,
+    name: &str,
+    category: Option<&str>,
+    tags: Vec<String>,
+) -> Result<SoundPreset, String> {
+    let Some(doc) = &inner.authored else {
+        return sound_preset_from_project(&inner.project, preset_name, name, category, tags);
+    };
+    let preset = doc.project.portable_synth_preset(preset_name)?;
+    sound_preset(preset, name, category, tags)
+}
+
+/// Build the library entry for one score preset.
 pub(crate) fn sound_preset_from_project(
     project: &ast::Project,
     preset_name: &str,
@@ -304,8 +319,35 @@ pub(crate) fn sound_preset_from_project(
     tags: Vec<String>,
 ) -> Result<SoundPreset, String> {
     let preset = oc_dsl::preset::resolve_preset(&project.presets, preset_name)?;
+    sound_preset(preset, name, category, tags)
+}
+
+fn sound_preset(
+    preset: ast::PresetDef,
+    name: &str,
+    category: Option<&str>,
+    tags: Vec<String>,
+) -> Result<SoundPreset, String> {
     if preset.plugin.as_deref() != Some(oc_synth::synth::PLUGIN_ID) {
-        return Err(format!("Preset '{preset_name}' is not an OpenSynth patch"));
+        return Err(format!(
+            "Preset '{}' is not an OpenSynth patch",
+            preset.name
+        ));
+    }
+    for (specified, field) in [
+        (preset.bend_range.is_some(), "bend_range"),
+        (preset.state.is_some(), "state"),
+        (preset.create_from.is_some(), "create_from"),
+        (preset.file.is_some(), "file"),
+        (preset.program.is_some(), "program"),
+        (preset.root_note.is_some(), "root_note"),
+    ] {
+        if specified {
+            return Err(format!(
+                "Preset '{}' declares {field}, which a standalone OpenSynth patch cannot carry. Remove that project setting or capture its settings as OpenSynth controls first.",
+                preset.name
+            ));
+        }
     }
     let category = category
         .map(PresetCategory::from_slug)

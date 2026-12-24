@@ -46,7 +46,7 @@ fn patch_file(patch: &SynthPatch, tag: &str) -> PathBuf {
     std::fs::create_dir_all(TEMP).expect("temp dir");
     let path = Path::new(TEMP).join(format!("{tag}.json"));
     let document = PatchDocument {
-        version: 1,
+        version: PatchDocument::PORTABLE_VERSION,
         name: format!("fx-neutrality-{tag}"),
         author: "OpenCompose".into(),
         category: "probe".into(),

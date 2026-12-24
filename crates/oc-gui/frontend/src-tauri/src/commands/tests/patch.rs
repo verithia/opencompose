@@ -6,7 +6,8 @@ use crate::commands::project::{
     duplicate_track_in_project, duplicate_track_inner, open_project, save_file_inner,
 };
 use crate::commands::synth::{
-    import_external_preset_at, load_synth_patch_into_project, randomize_preset_in_project,
+    import_external_preset_at, load_synth_patch_into_project, param_text,
+    randomize_preset_in_project,
 };
 
 use super::support::*;
@@ -422,10 +423,38 @@ fn loading_a_full_patch_clears_parameters_it_does_not_declare() {
 }
 
 #[test]
+fn patch_batch_text_preserves_typed_controls_and_ambiguous_strings() {
+    use ParamValue::*;
+    for value in [
+        Bool(true),
+        Bool(false),
+        Number(1.0),
+        Db(-0.3),
+        Time(0.123456789012345),
+        Frequency(220.5),
+        Cents(-50.0),
+        Percentage(37.25),
+        Array(vec![]),
+        Array(vec![0.0, 0.125, 1.0]),
+        String("0010".into()),
+        String("false".into()),
+        String("5ms".into()),
+        String(" [] ".into()),
+        String(r#"a\b"c"#.into()),
+    ] {
+        let decoded = crate::commands::shared::parse_param_value(&param_text(&value)).unwrap();
+        assert_eq!(decoded, value);
+    }
+}
+
+#[test]
 fn library_round_trip_uses_a_temporary_directory() {
     let temp = TempDir::new("patch-library");
     let library = PresetLibrary::at(temp.path());
-    let project = project();
+    let mut project = project();
+    project.presets[0].effects[0]
+        .params
+        .retain(|(key, _)| key != "mix");
 
     for (preset, name) in [("source", "source"), ("child", "Library child")] {
         let entry = sound_preset_from_project(&project, preset, name, Some("pad"), vec![]).unwrap();
@@ -435,22 +464,45 @@ fn library_round_trip_uses_a_temporary_directory() {
     let scan = library.scan();
     assert!(scan.warnings.is_empty(), "{:?}", scan.warnings);
     assert_eq!(scan.presets.len(), 2);
-    let source = scan
-        .presets
-        .iter()
-        .find(|preset| preset.name == "source")
-        .unwrap();
-    assert_eq!(source.params, params(&project, "source"));
-    assert_eq!(source.patch.as_deref(), Some("Glass Pad"));
-    assert_eq!(source.effects, project.presets[0].effects);
-    let child = scan
-        .presets
-        .iter()
-        .find(|preset| preset.name == "Library child")
-        .unwrap();
-    let resolved = oc_dsl::preset::resolve_preset(&project.presets, "child").unwrap();
-    assert_eq!(child.params, resolved.params);
-    assert_eq!(child.effects, resolved.effects);
+    for (preset, name) in [("source", "source"), ("child", "Library child")] {
+        let saved = scan
+            .presets
+            .iter()
+            .find(|entry| entry.name == name)
+            .unwrap();
+        let resolved = oc_dsl::preset::resolve_preset(&project.presets, preset).unwrap();
+        let original = oc_synth::synth::load_project_patch(&resolved.params, None).unwrap();
+        let restored = oc_synth::synth::load_project_patch(&saved.params, None).unwrap();
+        assert_eq!(
+            serde_json::to_value(&restored).unwrap(),
+            serde_json::to_value(&original).unwrap()
+        );
+        assert!(
+            saved
+                .params
+                .iter()
+                .any(|(key, _)| key == "open_synth_state_file")
+        );
+        assert_eq!(saved.patch, resolved.patch);
+        assert_eq!(saved.effects.len(), resolved.effects.len());
+        for (saved, source) in saved.effects.iter().zip(resolved.effects) {
+            assert_eq!(saved.effect_type, source.effect_type);
+            assert_eq!(saved.label, source.label);
+            assert_eq!(saved.bypass, source.bypass);
+            assert!(saved.params.starts_with(&source.params));
+            let source_processor =
+                oc_engine::dsp::try_create_effect(&source.effect_type, &source.params, 48_000)
+                    .unwrap();
+            let stored_mix = saved.params.iter().find(|(key, _)| key == "mix").unwrap();
+            let saved_processor =
+                oc_engine::dsp::try_create_effect(&saved.effect_type, &saved.params, 48_000)
+                    .unwrap();
+            assert_eq!(
+                saved_processor.get_param(&stored_mix.0),
+                source_processor.get_param(&stored_mix.0)
+            );
+        }
+    }
 }
 
 #[test]
@@ -480,10 +532,22 @@ fn library_patch_reuses_its_inherited_wavetable_from_another_project() {
         }
         writer.finalize().unwrap();
     }
-    let project = oc_dsl::parse(
-        "@project\n@preset parent\n  source: builtin\n  plugin: \"builtin.open_synth\"\n  params: {wavetable.file: \"table.wav\", osc.a.waveform: 4}\n@preset child\n  extends: parent\n  params: {output.gain: 0.17}\n",
-    ).unwrap();
-    let entry = sound_preset_from_project(&project, "child", "Saved child", None, vec![]).unwrap();
+    let source_text = r#"@ocp "0.1.0"
+@project
+@preset parent
+  source: builtin
+  plugin: "builtin.open_synth"
+  params: {wavetable.file: "table.wav", osc.a.waveform: 4}
+@preset child
+  extends: parent
+  params: {output.gain: 0.17}
+"#;
+    let source_project_path = source.path().join("source.ocp");
+    std::fs::write(&source_project_path, source_text).unwrap();
+    let mut source_project = test_state();
+    open_project(&mut source_project, source_text, Some(source_project_path)).unwrap();
+    let entry =
+        capture_sound_preset(&source_project, "child", "Saved child", None, vec![]).unwrap();
     let original = entry.params.clone();
     let render = |params, root| {
         let patch = load_project_patch(params, Some(root)).unwrap();
@@ -495,17 +559,23 @@ fn library_patch_reuses_its_inherited_wavetable_from_another_project() {
     };
     let reference = render(&original, source.path());
     assert_ne!(reference, render(&original, receiver.path()));
-    let mut legacy = entry.clone();
-    legacy.name = "Legacy child".into();
-    library.save(&legacy).unwrap();
+    let error = library.save(&entry).unwrap_err();
+    assert!(
+        error.contains("requires a saved project directory"),
+        "{error}"
+    );
+    assert!(library.scan().presets.is_empty());
     library
-        .save_project_patch(&entry, Some(source.path()), false)
+        .save_project_patch(
+            &entry,
+            crate::commands::shared::project_root(&source_project).as_deref(),
+            false,
+        )
         .unwrap();
     std::fs::remove_file(source.path().join(table)).unwrap();
     let scan = library.scan();
-    assert_eq!(scan.presets.len(), 2);
-    assert_eq!(scan.warnings.len(), 1);
-    assert!(scan.warnings[0].contains("Legacy child"));
+    assert_eq!(scan.presets.len(), 1);
+    assert!(scan.warnings.is_empty(), "{:?}", scan.warnings);
     let saved = scan
         .presets
         .into_iter()
@@ -523,36 +593,43 @@ fn library_patch_reuses_its_inherited_wavetable_from_another_project() {
         state.parent(),
         Some(library_dir.path().join("assets").as_path())
     );
-    let mut receiving_project = oc_dsl::parse(
-        "@project\n@preset target\n  source: builtin\n  plugin: \"builtin.open_synth\"\n",
+    let receiver_path = receiver.path().join("receiver.ocp");
+    let mut receiving_project = test_state();
+    open_project(
+        &mut receiving_project,
+        "@ocp \"0.1.0\"\n@project\n@preset target\n  source: builtin\n  plugin: \"builtin.open_synth\"\n",
+        Some(receiver_path.clone()),
     )
     .unwrap();
     let params = saved
         .params
         .into_iter()
-        .map(|(name, value)| {
-            let text = match value {
-                ParamValue::String(text) => text,
-                ParamValue::Number(number) => number.to_string(),
-                other => panic!("unexpected fixture value {other:?}"),
-            };
-            (name, Some(text))
-        })
+        .map(|(name, value)| (name, Some(param_text(&value))))
         .collect();
     load_synth_patch_into_project(
-        &mut receiving_project,
+        &mut receiving_project.project,
         "target",
         Some(&saved.name),
         params,
         saved.effects,
     )
     .unwrap();
-    let reopened = oc_dsl::parse(&oc_dsl::serialize(&receiving_project)).unwrap();
+    let receiving_text = oc_dsl::serialize(&receiving_project.project);
+    std::fs::write(&receiver_path, &receiving_text).unwrap();
+    drop(receiving_project);
+    let mut reopened = test_state();
+    open_project(&mut reopened, &receiving_text, Some(receiver_path)).unwrap();
     assert_eq!(
-        render(&reopened.presets[0].params, receiver.path()),
+        render(
+            &reopened.project.presets[0].params,
+            crate::commands::shared::project_root(&reopened)
+                .as_deref()
+                .unwrap()
+        ),
         reference
     );
-    let restored = oc_dsl::preset::resolve_preset(&project.presets, "child").unwrap();
+    let restored =
+        oc_dsl::preset::resolve_preset(&source_project.project.presets, "child").unwrap();
     assert_eq!(
         restored.params, original,
         "library save only changes the snapshot"

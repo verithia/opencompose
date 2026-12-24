@@ -11,8 +11,15 @@ patch, the voice pool and the block-level processing. The sampler, the granular
 and spectral sources and the arpeggiator are modules of this crate because they
 feed the same voice path and must obey the same realtime rules.
 
-`SynthPatch` parameter names are a versioned project-file ABI: documents in the
-wild name them, so they stay stable.
+The [project version](../versioning.md) governs the meaning of `SynthPatch`
+controls. A separate storage number identifies the patch encoding. It never
+selects a synth algorithm.
+
+`PatchDocument` reads and writes portable version 2. Wavetables are embedded.
+Each referenced sample must be a regular file beside the document. The loader
+checks the document and resolves those names from its own directory. External
+preset import projects a typed `SynthPatch` directly into editable controls
+and keeps the source for state those controls cannot express.
 
 ## Key types
 
@@ -20,7 +27,7 @@ wild name them, so they stay stable.
 |---|---|
 | [`OpenSynth`](../api/oc_synth_core/synth/struct.OpenSynth.html) | The polyphonic instrument: note events in, stereo audio out. Single-threaded by contract. |
 | [`SynthPatch`](../api/oc_synth_core/synth/struct.SynthPatch.html) | The full parameter set, including the FX chain tree and the mod matrix. |
-| [`PatchDocument`](../api/oc_synth_core/synth/document/struct.PatchDocument.html) | A self-contained patch file: version, metadata and an embedded full state, never overrides against changing defaults. |
+| [`PatchDocument`](../api/oc_synth_core/synth/document/struct.PatchDocument.html) | A portable voice state with metadata and optional sibling sample files. |
 | [`SamplerPatch`](../api/oc_synth_core/sampler/struct.SamplerPatch.html) | Sample regions, loop modes, velocity curves and the amp envelope for `source: sample`. |
 | `WaveformPreview`, `waveform_preview` | One-screen preview data for the patch editor. |
 

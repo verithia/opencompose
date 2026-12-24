@@ -1,6 +1,6 @@
 //! Bounded, fail-closed collection of project-relative resources for Save As.
 //! Plugin binaries and opaque plugin-internal external libraries are not collected.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
@@ -42,9 +42,9 @@ pub fn save(project: &Project, source: &str, old: Option<&Path>, new: &Path) -> 
         .map(|_| ())
 }
 
-pub(crate) struct StagedScore {
+pub(crate) struct StagedProject<T> {
     pub(crate) file: StagedFile,
-    pub(crate) rewritten: Option<(Project, String)>,
+    pub(crate) rewritten: Option<(T, String)>,
 }
 
 /// Copy the assets and sync the score without replacing the destination.
@@ -61,7 +61,7 @@ pub(crate) fn stage_score(
     old: Option<&Path>,
     new: &Path,
     library: Option<&Path>,
-) -> Result<StagedScore, String> {
+) -> Result<StagedProject<Project>, String> {
     let expected = test_expectation(new)?;
     stage_score_with_expectation(project, source, old, new, library, expected, None)
 }
@@ -74,18 +74,13 @@ pub(crate) fn stage_score_with_expectation(
     library: Option<&Path>,
     expected: crate::project_ownership::FileExpectation,
     origin: Option<&ProjectOrigin>,
-) -> Result<StagedScore, String> {
+) -> Result<StagedProject<Project>, String> {
     if std::fs::symlink_metadata(new).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err("Refusing to save through a project symlink".into());
     }
     let (destination, mut collection) = prepare_collection(project, old, new, origin)?;
-    let moved = old
-        .and_then(Path::parent)
-        .and_then(|parent| parent.canonicalize().ok())
-        .as_deref()
-        != Some(destination.as_path());
-    let rewritten = if moved && let Some(library) = library {
-        let paths = collection.add_library_patches(project, library)?;
+    let rewritten = {
+        let paths = collection.add_library_patches(library)?;
         if paths.is_empty() {
             None
         } else {
@@ -115,11 +110,9 @@ pub(crate) fn stage_score_with_expectation(
             }
             Some((next, rewritten))
         }
-    } else {
-        None
     };
     let source = rewritten.as_ref().map_or(source, |(_, text)| text);
-    Ok(StagedScore {
+    Ok(StagedProject {
         file: stage_text(collection, &destination, new, source, expected)?,
         rewritten,
     })
@@ -146,7 +139,7 @@ pub(crate) fn stage_clips(
     new: &Path,
 ) -> Result<StagedFile, String> {
     let expected = test_expectation(new)?;
-    stage_clips_with_expectation(project, source, old, new, expected, None)
+    Ok(stage_clips_with_expectation(project, source, old, new, None, expected, None)?.file)
 }
 
 pub(crate) fn stage_clips_with_expectation(
@@ -154,9 +147,10 @@ pub(crate) fn stage_clips_with_expectation(
     source: &str,
     old: Option<&Path>,
     new: &Path,
+    library: Option<&Path>,
     expected: crate::project_ownership::FileExpectation,
     origin: Option<&ProjectOrigin>,
-) -> Result<StagedFile, String> {
+) -> Result<StagedProject<oc_dsl::authored::Project>, String> {
     use oc_dsl::authored::{ClipContent, PresetSource};
     if std::fs::symlink_metadata(new).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err("Refusing to save through a project symlink".into());
@@ -191,7 +185,18 @@ pub(crate) fn stage_clips_with_expectation(
     for declaration in oc_dsl::media::authored_parameter_media(project) {
         collection.declare(&declaration)?;
     }
-    stage_text(collection, &destination, new, source, expected)
+    let paths = collection.add_library_patches(library)?;
+    let rewritten = if paths.is_empty() {
+        None
+    } else {
+        let tree = oc_dsl::authored::scan_source(source).map_err(|e| e.to_string())?;
+        Some(tree.relocate_synth_states(project, &paths)?)
+    };
+    let source = rewritten.as_ref().map_or(source, |(_, text)| text);
+    Ok(StagedProject {
+        file: stage_text(collection, &destination, new, source, expected)?,
+        rewritten,
+    })
 }
 
 /// Own the temporary file and copied assets until the document accepts the write.
@@ -357,6 +362,9 @@ struct Collection {
     has_relative: bool,
     observed_source: Option<(PathBuf, ProjectOrigin)>,
     files: BTreeMap<PathBuf, Vec<u8>>,
+    collected_synth_documents: BTreeSet<PathBuf>,
+    absolute_synth_states: BTreeSet<String>,
+    plain_save: bool,
     in_place: bool,
     references: References,
     warnings: Vec<String>,
@@ -370,6 +378,9 @@ impl Collection {
             has_relative: false,
             observed_source: None,
             files: BTreeMap::new(),
+            collected_synth_documents: BTreeSet::new(),
+            absolute_synth_states: BTreeSet::new(),
+            plain_save: false,
             in_place: false,
             references: References::default(),
             warnings: Vec::new(),
@@ -406,6 +417,9 @@ impl Collection {
     fn declare(&mut self, declaration: &MediaDeclaration) -> Result<(), String> {
         let path = PathBuf::from(&declaration.path);
         let kind = declaration.kind;
+        if !self.plain_save && kind == MediaKind::SynthDocument && path.is_absolute() {
+            self.absolute_synth_states.insert(declaration.path.clone());
+        }
         if self.reserve_reference(&path, matches!(kind, MediaKind::Directory))? {
             return Ok(());
         }
@@ -439,30 +453,46 @@ impl Collection {
                 }
                 Ok(())
             }
-            MediaKind::SynthDocument => self
-                .add_synth_document(&path, &declaration.owner)
-                .map(|_| ()),
+            MediaKind::SynthDocument => self.add_synth_document(&path, &declaration.owner),
             MediaKind::File => self.add(&path, &declaration.owner),
         }
     }
 
-    /// Collect a native state and report whether it is portable.
-    fn add_synth_document(&mut self, path: &Path, owner: &str) -> Result<bool, String> {
+    /// Collect the checked document and its sibling sample files as a unit.
+    fn add_synth_document(&mut self, path: &Path, owner: &str) -> Result<(), String> {
         use oc_synth::synth::document::PatchDocument;
-        self.add(path, owner)?;
-        let Some(bytes) = self.files.get(path) else {
-            return Ok(false);
-        };
-        let document = PatchDocument::from_json(bytes)
-            .map_err(|error| format!("OpenSynth state {}: {error}", path.display()))?;
-        if document.version != PatchDocument::PORTABLE_VERSION {
-            return Ok(false);
+
+        if path.is_absolute() {
+            return self.add(path, owner);
         }
+        relative(path)?;
+        // A generic file declaration may already have copied the document
+        // bytes. Its sample dependencies still need one traversal per save.
+        if self.collected_synth_documents.contains(path) {
+            return Ok(());
+        }
+        if !self.files.contains_key(path) {
+            self.insert(path, owner)?;
+        }
+        let document = PatchDocument::from_json(&self.files[path])
+            .map_err(|error| format!("{owner}: OpenSynth state {}: {error}", path.display()))?;
         let parent = path.parent().unwrap_or(Path::new(""));
         for sample in document.sample_paths() {
-            self.add(&parent.join(sample), owner)?;
+            let sample = parent.join(sample);
+            if !std::fs::symlink_metadata(self.root.join(&sample))
+                .is_ok_and(|metadata| metadata.is_file())
+            {
+                return Err(format!(
+                    "{owner}: portable patch sample is missing or invalid: {}",
+                    sample.display()
+                ));
+            }
+            if !self.files.contains_key(&sample) {
+                self.insert(&sample, owner)?;
+            }
         }
-        Ok(true)
+        self.collected_synth_documents.insert(path.to_owned());
+        Ok(())
     }
 
     fn add_sample_credit(&mut self, audio: &Path, owner: &str) -> Result<(), String> {
@@ -670,33 +700,18 @@ impl Collection {
 
     fn add_library_patches(
         &mut self,
-        project: &Project,
-        library: &Path,
+        library: Option<&Path>,
     ) -> Result<BTreeMap<String, String>, String> {
+        let Some(library) = library.filter(|_| !self.absolute_synth_states.is_empty()) else {
+            return Ok(BTreeMap::new());
+        };
         let root =
             std::path::absolute(library.join("assets")).map_err(|error| error.to_string())?;
         let mut paths = BTreeMap::new();
         let mut group = Collection::new(&root);
-        let params = project
-            .presets
-            .iter()
-            .map(|preset| preset.params.as_slice())
-            .chain(
-                project
-                    .tracks
-                    .iter()
-                    .filter_map(|track| track.engine_params.as_deref()),
-            )
-            .flatten();
-        for (key, value) in params {
-            let oc_dsl::ast::ParamValue::String(original) = value else {
-                continue;
-            };
+        for original in &self.absolute_synth_states {
             let path = Path::new(original);
-            if key != "open_synth_state_file"
-                || path.parent() != Some(&root)
-                || paths.contains_key(original)
-            {
+            if path.parent() != Some(&root) {
                 continue;
             }
             let Some(file) = path.file_name().and_then(|name| name.to_str()) else {
@@ -717,12 +732,8 @@ impl Collection {
                 ));
             }
             group.root = root.canonicalize().map_err(|error| error.to_string())?;
-            if !group
-                .add_synth_document(Path::new(file), &format!("OpenSynth library state {file}"))?
-            {
-                group.files.remove(Path::new(file));
-                continue;
-            }
+            group
+                .add_synth_document(Path::new(file), &format!("OpenSynth library state {file}"))?;
             paths.insert(original.clone(), format!("media/patches/library/{file}"));
         }
         group.files = group
@@ -799,6 +810,10 @@ fn collection_roots(
         Ok(source) => {
             let mut collection = Collection::new(&source);
             collection.in_place = source == destination;
+            // A new name in the same directory can reuse relative files,
+            // but must still gather library voices for the new project.
+            collection.plain_save =
+                collection.in_place && old.is_some_and(|p| p.file_name() == new.file_name());
             collection
         }
         Err(error)
@@ -1178,7 +1193,7 @@ mod tests {
         use oc_synth::synth::{SynthPatch, document::PatchDocument};
         let f = Fixture::new();
         let document = PatchDocument {
-            version: 1,
+            version: PatchDocument::PORTABLE_VERSION,
             name: "Save As".into(),
             author: "OpenCompose".into(),
             category: "test".into(),
@@ -1255,7 +1270,15 @@ mod tests {
             std::fs::read(f.new_dir().join("media/tone.wav")).unwrap(),
             sample
         );
+        // The same file can be declared as media before two presets use it.
+        // Collect its dependencies once, consistently with the captured bytes.
+        let mut collection = Collection::new(&f.old().canonicalize().unwrap());
+        let path = Path::new("media/voice.json");
+        collection.add(path, "media").unwrap();
+        collection.add_synth_document(path, "voice").unwrap();
+        assert_eq!(collection.files[Path::new("media/tone.wav")], sample);
         std::fs::remove_dir_all(media).unwrap();
+        collection.add_synth_document(path, "layer").unwrap();
         assert_eq!(before, render(&reopened, f.new_dir()));
     }
 

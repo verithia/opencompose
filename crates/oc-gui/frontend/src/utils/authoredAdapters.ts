@@ -245,15 +245,16 @@ export function authoredPresetUsage(authored: AuthoredLike): Record<string, stri
 }
 
 export function paramValueToRawString(pv: ParamValue): string {
-  if ("Number" in pv) return String(pv.Number);
-  if ("Db" in pv) return `${pv.Db}dB`;
-  if ("Percentage" in pv) return `${pv.Percentage}%`;
-  if ("Frequency" in pv) return `${pv.Frequency}Hz`;
-  if ("Cents" in pv) return `${pv.Cents}c`;
-  if ("Time" in pv) return `${pv.Time}s`;
+  const numberText = (value: number) => Object.is(value, -0) ? "-0" : String(value);
+  if ("Number" in pv) return numberText(pv.Number);
+  if ("Db" in pv) return `${numberText(pv.Db)}dB`;
+  if ("Percentage" in pv) return `${numberText(pv.Percentage)}%`;
+  if ("Frequency" in pv) return `${numberText(pv.Frequency)}Hz`;
+  if ("Cents" in pv) return `${numberText(pv.Cents)}ct`;
+  if ("Time" in pv) return `${numberText(pv.Time)}s`;
   if ("Bool" in pv) return pv.Bool ? "true" : "false";
-  if ("String" in pv) return pv.String;
-  return "";
+  if ("String" in pv) return JSON.stringify(pv.String);
+  return `[${pv.Array.map(numberText).join(", ")}]`;
 }
 
 export function effectTypeToString(type: EffectType): string {

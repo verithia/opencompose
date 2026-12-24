@@ -348,6 +348,7 @@ export const previewDrumPad = (presetName: string, note: number, velocity: numbe
 
 export type AuthoredEffectInput = {
   effect_type: string;
+  label?: string;
   bypass?: boolean;
   params?: [string, string][];
 };

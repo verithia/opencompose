@@ -755,6 +755,59 @@ pub(super) fn with_checkpoint(
         .ok()
 }
 
+impl UndoEntry {
+    fn from_clip_edit(edit: UndoEdit, forward: Vec<u8>, inverse: Vec<u8>) -> Self {
+        Self {
+            id: fresh_entry_id(),
+            author: edit.author.unwrap_or_else(crate::edit_history::acting),
+            cause: edit.cause,
+            forward,
+            inverse,
+            tag: edit.tag,
+            scopes: edit.scopes,
+            timestamp: SystemTime::now(),
+        }
+    }
+}
+
+/// A collection changes real preset parameters. Encode it before publication
+/// so that replay can cross the path change without weakening its base check.
+pub(crate) struct CollectedClip {
+    next: super::PreparedClip,
+    entry: UndoEntry,
+}
+
+impl CollectedClip {
+    pub(crate) fn prepare(
+        before: (&authored::Project, &str),
+        project: authored::Project,
+        source: String,
+    ) -> Result<Self, String> {
+        let version = oc_dsl::version::resolve(before.0.version.as_deref())
+            .map_err(|error| error.to_string())?
+            .number();
+        let next = Candidate::with_saved_header(project, source, version)?.into_prepared()?;
+        let (forward, inverse) = delta::pair(before, (&next.document.project, &next.source))?;
+        let edit = UndoEdit::new("Collect OpenSynth patches", crate::state::UndoScope::Preset);
+        Ok(Self {
+            next,
+            entry: UndoEntry::from_clip_edit(edit, forward, inverse),
+        })
+    }
+
+    pub(crate) fn source(&self) -> &authored::Shared<String> {
+        &self.next.source
+    }
+
+    pub(crate) fn install(self, inner: &mut crate::state::AppStateInner) {
+        inner.project = self.next.score;
+        inner.authored = Some(self.next.document);
+        inner.dsl_source = self.next.source;
+        inner.undo.push_clip_entry(self.entry);
+        inner.bump_revision();
+    }
+}
+
 impl UndoStack {
     pub(in crate::state) fn clip_entry(
         &self,
@@ -825,16 +878,7 @@ impl UndoStack {
             inverse,
             provisional,
         } = local.unwrap_or_else(|| delta::pair_with_ranges(old, new, ranges, mode))?;
-        let entry = UndoEntry {
-            id: fresh_entry_id(),
-            author: edit.author.unwrap_or_else(crate::edit_history::acting),
-            cause: edit.cause,
-            forward,
-            inverse,
-            tag: edit.tag,
-            scopes: edit.scopes,
-            timestamp: SystemTime::now(),
-        };
+        let entry = UndoEntry::from_clip_edit(edit, forward, inverse);
         Ok(PreparedClipEntry { entry, provisional })
     }
 

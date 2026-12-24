@@ -139,7 +139,7 @@ fn oscillator_fraction_schema_preserves_20_key_identity_bits_defaults_and_extrem
 }
 
 #[test]
-fn oscillator_fraction_schema_preserves_optional_serde_and_document_versions() {
+fn oscillator_fraction_schema_preserves_optional_serde_in_portable_documents() {
     let mut encoded = serde_json::to_value(SynthPatch::default()).unwrap();
     for oscillator in ['a', 'b', 'c'] {
         for field in ["warp_amount", "warp_var", "warp2_amount", "warp2_var"] {
@@ -156,24 +156,23 @@ fn oscillator_fraction_schema_preserves_optional_serde_and_document_versions() {
     ] {
         encoded.as_object_mut().unwrap().remove(field);
     }
-    for version in [1, document::PatchDocument::PORTABLE_VERSION] {
-        let mut document = document::PatchDocument::from_json(&serde_json::to_vec(&serde_json::json!({
-            "version": version, "name": "Unit fraction", "author": "OpenCompose", "category": "Synth", "use_policy": "Test", "patch": encoded,
-        })).unwrap()).unwrap();
-        for key in KEYS {
-            let expected = oc_device_schema::synth::dsp_normalization(key)
-                .unwrap()
-                .domain
-                .default;
-            assert_eq!(
-                field(&mut document.patch, key).to_bits(),
-                expected.to_bits(),
-                "version {version} {key}"
-            );
-        }
-        let roundtrip = document::PatchDocument::from_json(&document.to_json().unwrap()).unwrap();
-        assert_eq!(roundtrip.version, version);
+    let mut document = document::PatchDocument::from_json(&serde_json::to_vec(&serde_json::json!({
+        "version": document::PatchDocument::PORTABLE_VERSION,
+        "name": "Unit fraction", "author": "OpenCompose", "category": "Synth", "use_policy": "Test", "patch": encoded,
+    })).unwrap()).unwrap();
+    for key in KEYS {
+        let expected = oc_device_schema::synth::dsp_normalization(key)
+            .unwrap()
+            .domain
+            .default;
+        assert_eq!(
+            field(&mut document.patch, key).to_bits(),
+            expected.to_bits(),
+            "{key}"
+        );
     }
+    let roundtrip = document::PatchDocument::from_json(&document.to_json().unwrap()).unwrap();
+    assert_eq!(roundtrip.version, document::PatchDocument::PORTABLE_VERSION);
     for required in [
         "oscillator_a_wavetable_position",
         "oscillator_b_wavetable_position",

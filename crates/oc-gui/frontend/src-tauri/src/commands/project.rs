@@ -13,6 +13,8 @@ use oc_dsl::timing::{PROJECT_TEMPO_BPM, valid_tempo};
 
 use crate::process_lock::{LockError, ProcessLock};
 use crate::project_ownership::{ProjectLease, project_source_limit};
+use crate::project_persist::PreparedHeader;
+use crate::state::clip_document::CollectedClip;
 use crate::state::{AppState, AppStateInner};
 use crate::state::{UndoEdit, UndoScope};
 use oc_audio::bounded_file::ReadError;
@@ -1266,7 +1268,7 @@ pub fn save_file_inner(path: Option<String>, state: &AppState) -> Result<String,
 /// A save captured under the document lock, written without it.
 pub(crate) struct SaveRequest {
     document: SaveDocument,
-    header: Option<crate::project_persist::PreparedHeader>,
+    source_change: Option<SavedSource>,
     pub(crate) dsl_source: oc_dsl::authored::Shared<String>,
     /// The path the document had when it was captured; `None` for an untitled
     /// project, whose recovery copies are keyed by absence of a path.
@@ -1298,6 +1300,11 @@ pub(crate) struct SaveRequest {
     expected_target: Option<crate::project_ownership::FileExpectation>,
     /// The fingerprint installed by this save, recorded as the document base.
     published_fingerprint: Option<crate::project_ownership::FileFingerprint>,
+}
+
+enum SavedSource {
+    Header(Box<PreparedHeader>),
+    Collected(Box<CollectedClip>),
 }
 
 enum SaveDocument {
@@ -1451,7 +1458,7 @@ fn capture_save(
                 relocated: false,
             },
         },
-        header: None,
+        source_change: None,
         dsl_source: inner.dsl_source.clone(),
         old_path: inner.file_path.clone(),
         origin: inner.project_origin.clone(),
@@ -1506,28 +1513,40 @@ fn stage_save(
     library: &Path,
 ) -> Result<crate::project_resources::StagedFile, String> {
     let expected = ensure_expected_target(request)?;
-    let (written, clip) = match &request.document {
-        SaveDocument::Clips(project) => (project.version.as_deref(), Some(project.as_ref())),
-        SaveDocument::Score { project, .. } => (project.ocp_version.as_deref(), None),
-    };
-    let header = crate::project_persist::PreparedHeader::new(&request.dsl_source, written, clip)?;
-    if let Some(header) = &header {
-        request.dsl_source = header.source.clone();
-        if let SaveDocument::Score { project, .. } = &mut request.document {
-            project.ocp_version = Some(header.version.to_owned());
-        }
-    }
-    request.header = header;
     let file = match &mut request.document {
-        SaveDocument::Clips(document) => crate::project_resources::stage_clips_with_expectation(
-            document,
-            &request.dsl_source,
-            request.old_path.as_deref(),
-            &request.save_path,
-            expected,
-            request.origin.as_ref(),
-        )?,
+        SaveDocument::Clips(document) => {
+            let written = document.version.as_deref();
+            let source = oc_dsl::version::source_for_save(&request.dsl_source, written)
+                .map_err(|e| e.to_string())?;
+            let prepared = crate::project_resources::stage_clips_with_expectation(
+                document,
+                &source,
+                request.old_path.as_deref(),
+                &request.save_path,
+                Some(library),
+                expected,
+                request.origin.as_ref(),
+            )?;
+            if let Some((next, text)) = prepared.rewritten {
+                let collection =
+                    CollectedClip::prepare((document, &request.dsl_source), next, text)?;
+                request.dsl_source = collection.source().clone();
+                request.source_change = Some(SavedSource::Collected(Box::new(collection)));
+            } else if let std::borrow::Cow::Owned(stamped) = source {
+                let header = PreparedHeader::from_stamped(stamped, written, Some(document))?;
+                request.dsl_source = header.source.clone();
+                request.source_change = Some(SavedSource::Header(Box::new(header)));
+            }
+            prepared.file
+        }
         SaveDocument::Score { project, relocated } => {
+            if let Some(header) =
+                PreparedHeader::new(&request.dsl_source, project.ocp_version.as_deref(), None)?
+            {
+                request.dsl_source = header.source.clone();
+                project.ocp_version = Some(header.version.to_owned());
+                request.source_change = Some(SavedSource::Header(Box::new(header)));
+            }
             let prepared = crate::project_resources::stage_score_with_expectation(
                 project,
                 &request.dsl_source,
@@ -1593,7 +1612,11 @@ fn publish_locked(
     }
     let base = DocumentBase::capture(inner);
     inner.save_epoch = inner.save_epoch.saturating_add(1);
-    let mut stamped_from = None;
+    let collected = matches!(
+        request.source_change.as_ref(),
+        Some(SavedSource::Collected(_))
+    );
+    let mut saved_from = None;
     if let SaveDocument::Score {
         project,
         relocated: true,
@@ -1607,14 +1630,17 @@ fn publish_locked(
             **project = touch.old_project;
         }
         inner.bump_revision();
-    } else if let Some(header) = request.header.take() {
+    } else if let Some(change) = request.source_change.take() {
         let previous = (
             super::shared::published_score(inner, &inner.project).clone(),
             inner.authored.clone(),
             inner.dsl_source.clone(),
         );
-        header.install(inner);
-        stamped_from = Some(previous);
+        match change {
+            SavedSource::Collected(collection) => collection.install(inner),
+            SavedSource::Header(header) => header.install(inner),
+        }
+        saved_from = Some(previous);
     }
     if request.changes_path() || inner.project_origin.is_none() {
         inner.project_origin = request.destination_origin.take();
@@ -1659,8 +1685,9 @@ fn publish_locked(
     }
     let root = request.save_path.parent().map(Path::to_path_buf);
     let relocated = request.relocated_score();
-    let repointed =
-        relocated.is_some() || needs_repoint(inner.audio.resource_root.as_deref(), root.as_deref());
+    let repointed = collected
+        || relocated.is_some()
+        || needs_repoint(inner.audio.resource_root.as_deref(), root.as_deref());
     if repointed {
         inner.audio.resource_root = root;
         // Play can win the lock before the deferred warm-up. Its load must
@@ -1676,8 +1703,8 @@ fn publish_locked(
             &request.dsl_source,
             inner,
         ))
-    } else if let Some((score, clip, source)) = &stamped_from {
-        Some(EditReply::saved_header(
+    } else if let Some((score, clip, source)) = &saved_from {
+        Some(EditReply::saved_source(
             base,
             score,
             clip.as_ref(),
@@ -1733,7 +1760,7 @@ pub(super) fn save_with_retirement(
     library: &Path,
     finish_move: impl FnOnce(),
 ) -> Result<SavedFile, ProjectError> {
-    let (published, save_epoch) = {
+    let (published, save_epoch, revision) = {
         // Prepare and sync the project and its media off-lock. Only the
         // atomic replacement shares the publication check with the live
         // document.
@@ -1790,12 +1817,14 @@ pub(super) fn save_with_retirement(
         } else {
             request.save_epoch
         };
-        (published, epoch)
+        let revision = if published.is_some() {
+            inner.revision
+        } else {
+            request.revision
+        };
+        (published, epoch, revision)
     };
     finish_relocation(&mut request, state, finish_move);
-    let revision = request.revision.saturating_add(u64::from(
-        request.relocated_score().is_some() && published.is_some(),
-    ));
     let accepted = published.is_some();
     let (repointed, saved_snapshot) = published.unwrap_or_default();
     // The file is on disk either way; an edit that landed meanwhile only keeps

@@ -2475,6 +2475,7 @@ async function loadSynthPatch(
     try {
       const fxInputs: api.AuthoredEffectInput[] = effects.map(fx => ({
         effect_type: effectTypeToString(fx.effect_type),
+        ...(fx.label ? { label: fx.label } : {}),
         bypass: fx.bypass ?? false,
         params: fx.params.map(([k, v]) => [k, paramValueToRawString(v)] as [string, string]),
       }));

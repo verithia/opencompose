@@ -1024,23 +1024,17 @@ pub(crate) fn import_external_preset_at(
         oc_synth::synth::foreign_preset::infer_content_root(path).as_deref(),
         &mut diagnostics,
     );
-    let document = oc_synth::synth::document::PatchDocument {
-        version: 1,
-        name: if metadata.name.trim().is_empty() {
-            label.clone()
-        } else {
-            metadata.name.clone()
-        },
-        author: if metadata.author.trim().is_empty() {
-            "OpenCompose".into()
-        } else {
-            metadata.author.clone()
-        },
-        category: "import".into(),
-        use_policy: "project preset".into(),
-        patch,
+    let name = if metadata.name.trim().is_empty() {
+        &label
+    } else {
+        &metadata.name
     };
-    let mut params: Vec<(String, Option<String>)> = document
+    if [name, &metadata.author].into_iter().any(|field| {
+        !field.trim().is_empty() && field.len() > oc_synth::synth::document::MAX_METADATA_BYTES
+    }) {
+        return Err(format!("{label}: invalid preset metadata"));
+    }
+    let mut params: Vec<(String, Option<String>)> = patch
         .to_project_params()
         .map_err(|error| format!("{label}: {error}"))?
         .iter()
@@ -1076,10 +1070,9 @@ pub(super) fn param_text(value: &ast::ParamValue) -> String {
         ast::ParamValue::Percentage(number) => format!("{number}%"),
         ast::ParamValue::Frequency(number) => format!("{number}Hz"),
         ast::ParamValue::Cents(number) => format!("{number}ct"),
-        ast::ParamValue::Time(number) if *number < 1.0 => format!("{}ms", number * 1000.0),
         ast::ParamValue::Time(number) => format!("{number}s"),
-        ast::ParamValue::String(text) => text.clone(),
-        ast::ParamValue::Bool(flag) => u8::from(*flag).to_string(),
+        ast::ParamValue::String(text) => serde_json::to_string(text).expect("JSON string"),
+        ast::ParamValue::Bool(flag) => flag.to_string(),
         ast::ParamValue::Array(values) => format!(
             "[{}]",
             values
