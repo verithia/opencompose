@@ -22,8 +22,8 @@ pub(crate) struct Oversampler4x {
     up: [[f64; PHASE_TAPS]; 4],
     /// History kept doubled as a mirror, so a tap walks back from the write head
     /// without a modulo and without a bounds check.
-    input: [[f64; 2 * HISTORY]; 2],
-    shaped: [[f64; 2 * TAPS]; 2],
+    input: [[f64; 2]; 2 * HISTORY],
+    shaped: [[f64; 2]; 2 * TAPS],
     input_pos: usize,
     shaped_pos: usize,
 }
@@ -55,8 +55,8 @@ impl Oversampler4x {
         Self {
             coefficients,
             up,
-            input: [[0.0; 2 * HISTORY]; 2],
-            shaped: [[0.0; 2 * TAPS]; 2],
+            input: [[0.0; 2]; 2 * HISTORY],
+            shaped: [[0.0; 2]; 2 * TAPS],
             input_pos: 0,
             shaped_pos: 0,
         }
@@ -78,42 +78,32 @@ impl Oversampler4x {
     where
         F: FnMut([f64; 2]) -> [f64; 2],
     {
-        for (channel, &value) in frame.iter().enumerate() {
-            self.input[channel][self.input_pos] = value;
-            self.input[channel][self.input_pos + HISTORY] = value;
-        }
-        let head = self.input_pos + HISTORY;
+        self.input[self.input_pos] = frame;
+        self.input[self.input_pos + HISTORY] = frame;
+        let window = &self.input[self.input_pos + 1..][..HISTORY];
         // Each branch adds its taps in the order the four separate loops did, so
         // this pass changes no sum.
         let mut branches = [[0.0; 2]; 4];
         for tap in 0..SHARED_TAPS {
-            let left = self.input[0][head - tap];
-            let right = self.input[1][head - tap];
+            let [left, right] = window[HISTORY - 1 - tap];
             for (branch, sum) in branches.iter_mut().enumerate() {
                 let coefficient = self.up[branch][tap];
                 sum[0] += coefficient * left;
                 sum[1] += coefficient * right;
             }
         }
-        let left = self.input[0][head - SHARED_TAPS];
-        let right = self.input[1][head - SHARED_TAPS];
+        let [left, right] = window[0];
         branches[0][0] += self.up[0][SHARED_TAPS] * left;
         branches[0][1] += self.up[0][SHARED_TAPS] * right;
 
         let mut wet = [0.0; 2];
         for (phase, branch) in branches.into_iter().enumerate() {
             let shaped = shape(branch);
-            for (channel, &value) in shaped.iter().enumerate() {
-                self.shaped[channel][self.shaped_pos] = value;
-                self.shaped[channel][self.shaped_pos + TAPS] = value;
-            }
+            self.shaped[self.shaped_pos] = shaped;
+            self.shaped[self.shaped_pos + TAPS] = shaped;
             if phase == 0 {
-                wet = dot2::<CHAINS>(
-                    &self.coefficients,
-                    &self.shaped[0],
-                    &self.shaped[1],
-                    self.shaped_pos + TAPS,
-                );
+                let window = &self.shaped[self.shaped_pos + 1..][..TAPS];
+                wet = dot2::<CHAINS>(&self.coefficients, window);
             }
             self.shaped_pos += 1;
             if self.shaped_pos == TAPS {
@@ -128,8 +118,8 @@ impl Oversampler4x {
     }
 
     pub(crate) fn reset(&mut self) {
-        self.input = [[0.0; 2 * HISTORY]; 2];
-        self.shaped = [[0.0; 2 * TAPS]; 2];
+        self.input = [[0.0; 2]; 2 * HISTORY];
+        self.shaped = [[0.0; 2]; 2 * TAPS];
         self.input_pos = 0;
         self.shaped_pos = 0;
     }
@@ -139,28 +129,24 @@ impl Oversampler4x {
 /// `[start - i]`. `CHAINS` partial sums per channel break the dependent add
 /// chain; the reduction is a balanced tree, so `CHAINS` is a power of two.
 #[inline(always)]
-fn dot2<const CHAINS: usize>(
-    coefficients: &[f64],
-    left: &[f64],
-    right: &[f64],
-    start: usize,
-) -> [f64; 2] {
+fn dot2<const CHAINS: usize>(coefficients: &[f64], window: &[[f64; 2]]) -> [f64; 2] {
     debug_assert!(CHAINS.is_power_of_two());
     let taps = coefficients.len();
+    let start = taps - 1;
     let mut sums = [[0.0; 2]; CHAINS];
     let mut tap = 0;
     while tap + CHAINS <= taps {
         for (chain, sum) in sums.iter_mut().enumerate() {
             let coefficient = coefficients[tap + chain];
             let index = start - tap - chain;
-            sum[0] += coefficient * left[index];
-            sum[1] += coefficient * right[index];
+            sum[0] += coefficient * window[index][0];
+            sum[1] += coefficient * window[index][1];
         }
         tap += CHAINS;
     }
     while tap < taps {
-        sums[0][0] += coefficients[tap] * left[start - tap];
-        sums[0][1] += coefficients[tap] * right[start - tap];
+        sums[0][0] += coefficients[tap] * window[start - tap][0];
+        sums[0][1] += coefficients[tap] * window[start - tap][1];
         tap += 1;
     }
     let mut width = CHAINS;

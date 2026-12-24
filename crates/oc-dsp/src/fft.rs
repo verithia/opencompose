@@ -2,52 +2,55 @@
 
 use std::f64::consts::TAU;
 use std::hint::black_box;
+use std::sync::Arc;
 
-#[derive(Debug, Clone, Copy, Default)]
-/// A complex sample used by the in-house FFT.
-pub struct Complex {
-    pub re: f64,
-    pub im: f64,
+/// Common complex sample representation for the reference and SIMD plans.
+pub use rustfft::num_complex::Complex64 as Complex;
+
+/// Prepared SIMD transforms for the moving crossover. The static reference
+/// uses the deterministic radix-2 plan below. Both inverses include 1/N.
+pub(crate) struct BlockFft {
+    forward: Arc<dyn rustfft::Fft<f64>>,
+    inverse: Arc<dyn rustfft::Fft<f64>>,
+    scratch: Vec<Complex>,
 }
 
-impl Complex {
-    #[inline]
-    /// Create a complex value.
-    pub fn new(re: f64, im: f64) -> Self {
-        Self { re, im }
-    }
-
-    #[inline]
-    /// The complex conjugate.
-    pub fn conjugate(self) -> Self {
+impl BlockFft {
+    pub(crate) fn new(size: usize) -> Self {
+        let mut planner = rustfft::FftPlanner::new();
+        let forward = planner.plan_fft_forward(size);
+        let inverse = planner.plan_fft_inverse(size);
+        let scratch = forward
+            .get_inplace_scratch_len()
+            .max(inverse.get_inplace_scratch_len());
         Self {
-            re: self.re,
-            im: -self.im,
+            forward,
+            inverse,
+            scratch: vec![Complex::default(); scratch],
         }
     }
 
-    #[inline]
-    /// Component-wise addition.
-    pub fn plus(self, other: Self) -> Self {
-        Self {
-            re: self.re + other.re,
-            im: self.im + other.im,
-        }
+    pub(crate) fn forward(&mut self, data: &mut [Complex]) {
+        self.transform(data, false);
     }
 
-    fn sub(self, other: Self) -> Self {
-        Self {
-            re: self.re - other.re,
-            im: self.im - other.im,
-        }
+    pub(crate) fn inverse(&mut self, data: &mut [Complex]) {
+        self.transform(data, true);
     }
 
-    #[inline]
-    /// Complex multiplication.
-    pub fn times(self, other: Self) -> Self {
-        Self {
-            re: self.re * other.re - self.im * other.im,
-            im: self.re * other.im + self.im * other.re,
+    fn transform(&mut self, data: &mut [Complex], inverse: bool) {
+        let plan = if inverse {
+            &self.inverse
+        } else {
+            &self.forward
+        };
+        assert_eq!(data.len(), plan.len());
+        plan.process_with_scratch(data, &mut self.scratch);
+        if inverse {
+            let scale = 1.0 / data.len() as f64;
+            for sample in data {
+                *sample *= scale;
+            }
         }
     }
 }
@@ -108,13 +111,13 @@ impl Fft {
     pub(crate) fn inverse_even_prefix(
         &self,
         spectrum: &[Complex],
-        quarter: &Fft,
+        quarter: &mut BlockFft,
         work: &mut [Complex],
         taps: &mut [f64],
     ) {
         let m = self.size / 2;
         let q = self.size / 4;
-        assert!(q >= 2 && quarter.size == q && work.len() == q);
+        assert!(q >= 2 && quarter.forward.len() == q && work.len() == q);
         assert!(spectrum.len() > m && taps.len() <= m && !taps.is_empty());
 
         // A length-m DCT-I reduction. Fold opposite bins into an even
@@ -145,10 +148,10 @@ impl Fft {
             // Unpack the inverse of the interleaved real sequence. The
             // quarter transform already includes 1/q, leaving a factor 1/4.
             let a = work[i];
-            let b = work[(q - i) % q].conjugate();
-            let d = a.sub(b);
-            let angle = self.twiddles[2 * i].conjugate();
-            let y = a.plus(b).plus(Complex::new(d.im, -d.re).times(angle));
+            let b = work[(q - i) % q].conj();
+            let d = a - b;
+            let angle = self.twiddles[2 * i].conj();
+            let y = a + b + Complex::new(d.im, -d.re) * angle;
             pair[0] = y.re * 0.125;
             if pair.len() == 2 {
                 odd -= y.im * 0.25;
@@ -172,15 +175,11 @@ impl Fft {
             for start in (0..self.size).step_by(length) {
                 for offset in 0..half {
                     let twiddle = self.twiddles[offset * step];
-                    let twiddle = if inverse {
-                        twiddle.conjugate()
-                    } else {
-                        twiddle
-                    };
+                    let twiddle = if inverse { twiddle.conj() } else { twiddle };
                     let even = data[start + offset];
-                    let odd = data[start + offset + half].times(twiddle);
-                    data[start + offset] = even.plus(odd);
-                    data[start + offset + half] = even.sub(odd);
+                    let odd = data[start + offset + half] * twiddle;
+                    data[start + offset] = even + odd;
+                    data[start + offset + half] = even - odd;
                 }
             }
             length *= 2;
@@ -203,7 +202,7 @@ mod tests {
     fn folded_even_inverse_matches_full_transform_with_dirty_scratch() {
         for size in [8, 64, 16_384] {
             let plan = Fft::new(size);
-            let quarter = Fft::new(size / 4);
+            let mut quarter = BlockFft::new(size / 4);
             let mut bins = vec![Complex::default(); size];
             for i in 0..=size / 2 {
                 let bin = Complex::new((i as f64 * 0.37).cos() + i as f64 / size as f64, 0.0);
@@ -212,7 +211,7 @@ mod tests {
             }
             let mut work = vec![Complex::new(f64::NAN, f64::NAN); size / 4];
             let mut taps = vec![0.0; (size / 2).min(1025)];
-            plan.inverse_even_prefix(&bins[..=size / 2], &quarter, &mut work, &mut taps);
+            plan.inverse_even_prefix(&bins[..=size / 2], &mut quarter, &mut work, &mut taps);
             plan.inverse(&mut bins);
             for (index, (&tap, bin)) in taps.iter().zip(&bins).enumerate() {
                 assert!((tap - bin.re).abs() < 1e-12, "size {size}, tap {index}");

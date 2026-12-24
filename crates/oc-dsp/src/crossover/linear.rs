@@ -3,12 +3,12 @@
 use super::{
     DIRECT_FRAMES, LINEAR_DELAY, LINEAR_FFT, LINEAR_MAX_BLOCK, LINEAR_TAPS, MAX_BANDS, Slope,
 };
-use crate::fft::{Complex, Fft};
+use crate::fft::{BlockFft, Complex, Fft};
 
 const DESIGN_FFT: usize = 16_384;
 const LINEAR_KAISER_BETA: f64 = 10.0;
 // Keep the control clock on the input timeline, independent of host buffers.
-const CONTROL_FRAMES: usize = LINEAR_DELAY / 2;
+pub(super) const CONTROL_FRAMES: usize = LINEAR_DELAY / 2;
 
 // A target belongs to the clock edge that sampled it. Later writes must
 // never leak into half of a filter bank that is still being prepared.
@@ -67,10 +67,15 @@ pub(super) struct LinearSplitter {
     clock: usize,
     started: bool,
     live_response: bool,
+    dry: Vec<[f64; 2]>,
+    dry_pos: usize,
     fading: bool,
     slope: Slope,
     fft: Fft,
     design_fft: Fft,
+    block_fft: BlockFft,
+    response_fft: BlockFft,
+    response_bins: Vec<f64>,
     input: Vec<Complex>,
     scratch: Vec<Complex>,
     current: Response,
@@ -81,6 +86,7 @@ pub(super) struct LinearSplitter {
     taps: Vec<f64>,
     design_time: Vec<Complex>,
     remainder: Vec<f64>,
+    bin_powers: Vec<f64>,
     window: Vec<f64>,
     #[cfg(test)]
     designs: usize,
@@ -98,10 +104,15 @@ impl LinearSplitter {
             clock: 0,
             started: false,
             live_response: false,
+            dry: vec![[0.; 2]; LINEAR_DELAY],
+            dry_pos: 0,
             fading: false,
             slope: Slope::Oct24,
             fft: Fft::new(LINEAR_FFT),
             design_fft: Fft::new(DESIGN_FFT),
+            block_fft: BlockFft::new(LINEAR_FFT),
+            response_fft: BlockFft::new(LINEAR_FFT / 4),
+            response_bins: vec![0.; LINEAR_FFT / 2],
             input: vec![Complex::default(); 2 * LINEAR_FFT],
             scratch: vec![Complex::default(); LINEAR_FFT],
             current: Response::new(),
@@ -112,6 +123,7 @@ impl LinearSplitter {
             taps: vec![0.0; MAX_BANDS * LINEAR_TAPS],
             design_time: vec![Complex::default(); DESIGN_FFT],
             remainder: vec![0.0; DESIGN_FFT / 2 + 1],
+            bin_powers: vec![0.0; DESIGN_FFT / 2 + 1],
             window: kaiser_window(LINEAR_TAPS, LINEAR_KAISER_BETA),
             #[cfg(test)]
             designs: 0,
@@ -141,6 +153,10 @@ impl LinearSplitter {
         if self.started || self.freqs[..active] == self.target[..active] {
             return;
         }
+        for (i, power) in self.bin_powers.iter_mut().enumerate() {
+            *power =
+                (i as f64 * self.sample_rate / DESIGN_FFT as f64).powi(self.slope.order() as i32);
+        }
         self.begin_design(0);
         self.design_until(CONTROL_FRAMES);
         self.install_response();
@@ -162,7 +178,9 @@ impl LinearSplitter {
         // Distribute the long inverse FFTs across the control period. The
         // midpoint of each slot avoids the direct-head convolution flush.
         let slot = CONTROL_FRAMES / MAX_BANDS;
-        while design.next_band < self.bands && design.next_band * slot + slot / 2 < end {
+        while design.next_band < self.bands - usize::from(self.started)
+            && design.next_band * slot + slot / 2 < end
+        {
             let band = design.next_band;
             self.prepare_mask(band, design.freqs);
             if band >= design.first_changed {
@@ -177,7 +195,7 @@ impl LinearSplitter {
         let Some(design) = self.design.take() else {
             return;
         };
-        debug_assert_eq!(design.next_band, self.bands);
+        debug_assert_eq!(design.next_band, self.bands - usize::from(self.started));
         self.freqs = design.freqs;
         self.live_response = self.started;
         std::mem::swap(&mut self.previous, &mut self.current);
@@ -187,32 +205,43 @@ impl LinearSplitter {
         let taps = first_changed * DIRECT_FRAMES;
         self.current.spectrum[..bins].copy_from_slice(&self.previous.spectrum[..bins]);
         self.current.head[..taps].copy_from_slice(&self.previous.head[..taps]);
-        for band in first_changed..self.bands {
+        for band in first_changed..design.next_band {
             self.install_band(band);
         }
     }
 
     fn prepare_mask(&mut self, band: usize, freqs: [f64; MAX_BANDS - 1]) {
         let order = self.slope.order();
+        if self.started {
+            // The ordered bin powers depend only on the structural
+            // slope and sample rate. Retuning changes one scalar per split.
+            let split_power = freqs[band].powi(order as i32);
+            for ((bin, rest), power) in self
+                .design_time
+                .iter_mut()
+                .zip(&mut self.remainder)
+                .zip(&self.bin_powers)
+            {
+                let factor = *rest / (split_power + power);
+                *rest = factor * power;
+                bin.re = factor * split_power;
+            }
+            return;
+        }
         for (index, remainder) in self.remainder.iter_mut().enumerate() {
             let gain = if band + 1 == self.bands {
                 *remainder
             } else {
                 // Full initial preparation preserves the reference rounding.
-                // A moving bank only needs a small positive integer power.
                 let hz = index as f64 * self.sample_rate / DESIGN_FFT as f64;
                 let x = hz / freqs[band];
-                let ratio = if self.started {
-                    x.powi(order as i32)
-                } else {
-                    x.powf(order as f64)
-                };
+                let ratio = x.powf(order as f64);
                 let low = *remainder * (1.0 / (1.0 + ratio));
                 *remainder *= ratio / (1.0 + ratio);
                 low
             };
             self.design_time[index] = Complex { re: gain, im: 0.0 };
-            if !self.started && index > 0 && index < DESIGN_FFT / 2 {
+            if index > 0 && index < DESIGN_FFT / 2 {
                 self.design_time[DESIGN_FFT - index] = Complex { re: gain, im: 0.0 };
             }
         }
@@ -230,7 +259,7 @@ impl LinearSplitter {
             // mask resolution and Kaiser window stay the same.
             self.design_fft.inverse_even_prefix(
                 &self.design_time,
-                &self.fft,
+                &mut self.block_fft,
                 &mut self.scratch,
                 &mut taps[LINEAR_DELAY..],
             );
@@ -253,20 +282,59 @@ impl LinearSplitter {
     fn install_band(&mut self, band: usize) {
         let offset = band * LINEAR_FFT;
         let taps = &self.taps[band * LINEAR_TAPS..][..LINEAR_TAPS];
-        self.scratch[LINEAR_TAPS..].fill(Complex::default());
-        for (sample, tap) in self.scratch.iter_mut().zip(taps) {
-            *sample = Complex::new(*tap, 0.0);
-        }
         self.current.head[band * DIRECT_FRAMES..][..DIRECT_FRAMES]
             .copy_from_slice(&taps[..DIRECT_FRAMES]);
-        self.fft.forward(&mut self.scratch);
-        self.current.spectrum[offset..offset + LINEAR_FFT].copy_from_slice(&self.scratch);
+        let response = &mut self.current.spectrum[offset..][..LINEAR_FFT];
+        if !self.started {
+            response[LINEAR_TAPS..].fill(Complex::default());
+            for (sample, tap) in response.iter_mut().zip(taps) {
+                *sample = Complex::new(*tap, 0.0);
+            }
+            self.fft.forward(response);
+            return;
+        }
+        // A live kernel is even about its centre. Transform its positive
+        // half as a real cosine series, then apply the quarter-cycle delay.
+        // Only the Nyquist bin needs a separate alternating sum.
+        const _: () = assert!(LINEAR_FFT == 4 * LINEAR_DELAY);
+        let half = LINEAR_FFT / 2;
+        self.design_time[LINEAR_DELAY + 1..=half].fill(Complex::default());
+        let mut nyquist = taps[LINEAR_DELAY];
+        for (i, &x) in taps[LINEAR_DELAY..].iter().enumerate() {
+            self.design_time[i].re = x;
+            if i > 0 {
+                nyquist += if i % 2 == 0 { 2. * x } else { -2. * x };
+            }
+        }
+        self.fft.inverse_even_prefix(
+            &self.design_time,
+            &mut self.response_fft,
+            &mut self.scratch[..LINEAR_FFT / 4],
+            &mut self.response_bins,
+        );
+        let gain = LINEAR_FFT as f64;
+        for (group, bins) in response[..half]
+            .chunks_exact_mut(4)
+            .zip(self.response_bins.chunks_exact(4))
+        {
+            group[0] = Complex::new(gain * bins[0], 0.);
+            group[1] = Complex::new(0., -gain * bins[1]);
+            group[2] = Complex::new(-gain * bins[2], 0.);
+            group[3] = Complex::new(0., gain * bins[3]);
+        }
+        response[half] = Complex::new(nyquist, 0.);
+        let (lower, upper) = response.split_at_mut(half);
+        for (x, y) in upper[1..].iter_mut().zip(lower.iter().rev()) {
+            *x = y.conj();
+        }
     }
 
     pub(super) fn reset_state(&mut self) {
         // A fresh pass must start with the canonical cold response even
         // when the last sweep ended exactly on the new initial setting.
-        if self.live_response {
+        self.dry.fill([0.; 2]);
+        self.dry_pos = 0;
+        if self.live_response || self.design.is_some() {
             self.freqs.fill(0.0);
             self.live_response = false;
         }
@@ -321,9 +389,42 @@ impl LinearSplitter {
                 self.design_until(self.clock + span);
             }
             self.split_span(&left[offset..], &right[offset..], &mut out[offset..], span);
+            self.update_residual(&left[offset..], &right[offset..], &mut out[offset..], span);
             self.started = true;
             self.clock = (self.clock + span) % CONTROL_FRAMES;
             offset += span;
+        }
+    }
+
+    // The complementary masks sum to one. Their windowed impulse
+    // responses therefore add to a pure delay, including during a fade
+    // weighted at input time. Keep the delay warm before the first move.
+    fn update_residual(&mut self, left: &[f64], right: &[f64], out: &mut [f64], frames: usize) {
+        let last = (self.bands - 1) * 2 * LINEAR_MAX_BLOCK;
+        let mut i = 0;
+        while i < frames {
+            let len = (frames - i).min(LINEAR_DELAY - self.dry_pos);
+            let delay = &mut self.dry[self.dry_pos..self.dry_pos + len];
+            if self.live_response {
+                for (k, &[l, r]) in delay.iter().enumerate() {
+                    out[last + i + k] = l;
+                    out[last + LINEAR_MAX_BLOCK + i + k] = r;
+                }
+            }
+            for (k, values) in delay.iter_mut().enumerate() {
+                *values = [left[i + k], right[i + k]];
+            }
+            self.dry_pos = (self.dry_pos + len) % LINEAR_DELAY;
+            i += len;
+        }
+        if self.live_response {
+            let (bands, residual) = out.split_at_mut(last);
+            for (lane_index, lane) in bands.chunks_exact(LINEAR_MAX_BLOCK).enumerate() {
+                let c = (lane_index % 2) * LINEAR_MAX_BLOCK;
+                for (dst, src) in residual[c..][..frames].iter_mut().zip(lane) {
+                    *dst -= src;
+                }
+            }
         }
     }
 
@@ -348,7 +449,7 @@ impl LinearSplitter {
                 *slot = Complex::new(value - old, old);
             }
             if end < DIRECT_FRAMES {
-                for band in 0..self.bands {
+                for band in 0..self.bands - usize::from(self.live_response) {
                     let lane = band * 2 + channel;
                     let taps = &self.current.head[band * DIRECT_FRAMES..][..end];
                     let previous = &self.previous.head[band * DIRECT_FRAMES..][..end];
@@ -382,7 +483,7 @@ impl LinearSplitter {
         // Short spans pay the cost of a full convolution many times per
         // period. Pack their two real inputs as we do for each fade branch.
         // Keep independent channels for long stationary overlap-add runs.
-        let packed = self.fading || frames <= CONTROL_FRAMES;
+        let packed = self.live_response || frames <= CONTROL_FRAMES;
         if packed {
             // Both channels see the same real FIR. A complex transform of
             // L + iR applies it to both at once. Transpose the two weighted
@@ -395,24 +496,28 @@ impl LinearSplitter {
         let inputs = if packed && !self.fading { 1 } else { 2 };
         for input in self.input.chunks_exact_mut(LINEAR_FFT).take(inputs) {
             input[frames..].fill(Complex::default());
-            self.fft.forward(input);
+            if packed {
+                self.block_fft.forward(input);
+            } else {
+                self.fft.forward(input);
+            }
         }
         let (first, second) = self.input.split_at(LINEAR_FFT);
-        for band in 0..self.bands {
+        for band in 0..self.bands - usize::from(self.live_response) {
             let start = band * LINEAR_FFT;
             let response = &self.current.spectrum[start..][..LINEAR_FFT];
             if packed {
                 if self.fading {
                     let old = &self.previous.spectrum[start..][..LINEAR_FFT];
                     for i in 0..LINEAR_FFT {
-                        self.scratch[i] = first[i].times(response[i]).plus(second[i].times(old[i]));
+                        self.scratch[i] = first[i] * response[i] + second[i] * old[i];
                     }
                 } else {
                     for i in 0..LINEAR_FFT {
-                        self.scratch[i] = first[i].times(response[i]);
+                        self.scratch[i] = first[i] * response[i];
                     }
                 }
-                self.fft.inverse(&mut self.scratch);
+                self.block_fft.inverse(&mut self.scratch);
                 for channel in 0..2 {
                     let lane = 2 * band + channel;
                     Self::emit(
@@ -429,7 +534,7 @@ impl LinearSplitter {
                 // Preserve the single-response operation order and rounding.
                 for (channel, input) in [first, second].into_iter().enumerate() {
                     for i in 0..LINEAR_FFT {
-                        self.scratch[i] = input[i].times(response[i]);
+                        self.scratch[i] = input[i] * response[i];
                     }
                     self.fft.inverse(&mut self.scratch);
                     Self::emit(
@@ -521,7 +626,7 @@ mod tests {
                     assert!(lane[..zero.len()].iter().all(|&value| value.abs() < 1e-12));
                 }
             }
-            assert_eq!(split.designs, 3 * MAX_BANDS);
+            assert_eq!(split.designs, MAX_BANDS + 2 * (MAX_BANDS - 1));
         });
         assert_eq!(operations, 0);
     }
@@ -545,7 +650,7 @@ mod tests {
         split.split(&zero, &zero, &mut out, CONTROL_FRAMES);
         split.split(&zero, &zero, &mut out, 1);
         assert_eq!(split.freqs, upper);
-        assert_eq!(split.designs, before + 2);
+        assert_eq!(split.designs, before + 1);
         for (old, new) in split.previous.spectrum[..2 * LINEAR_FFT]
             .iter()
             .zip(&split.current.spectrum)
@@ -638,7 +743,7 @@ mod tests {
                 }
             }
             // The initial snap and seven designs, independent of host size.
-            let designs = 8 * MAX_BANDS;
+            let designs = MAX_BANDS + 7 * (MAX_BANDS - 1);
             assert_eq!(split.designs - before, designs);
             // Reset discards both tails. The first frequency applies without
             // fading from the previous run, ignoring intermediate writes.
