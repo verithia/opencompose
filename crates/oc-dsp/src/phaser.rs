@@ -6,6 +6,7 @@ use std::f64::consts::PI;
 const STAGES: usize = 6;
 const STAGGER: [f64; STAGES] = [1.0, 1.32, 1.74, 2.30, 3.04, 4.02];
 const CENTER_HZ: f64 = 600.0;
+const MAX_STAGE_ANGLE: f64 = PI * 0.45;
 
 /// A six-stage allpass phaser with a swept centre frequency.
 pub struct Phaser {
@@ -32,7 +33,7 @@ impl Phaser {
             depth: 0.5,
             feedback: 0.3,
             mix: 0.5,
-            sample_rate,
+            sample_rate: sample_rate.max(1),
         }
     }
 }
@@ -40,7 +41,7 @@ impl Phaser {
 impl AudioEffect for Phaser {
     fn process(&mut self, buffer: &mut [f32], _sample_rate: u32) {
         let sample_rate = self.sample_rate as f64;
-        let phase_inc = self.rate_hz / sample_rate;
+        let phase_inc = (self.rate_hz / sample_rate).fract();
         let wet = self.mix;
         let dry = 1.0 - wet;
 
@@ -48,12 +49,14 @@ impl AudioEffect for Phaser {
             for (channel, sample) in frame.iter_mut().enumerate() {
                 let lfo = (2.0 * PI * (self.phase + channel as f64 * 0.25)).sin();
                 let centre = CENTER_HZ * 2.0_f64.powf(lfo * self.depth * 2.5);
-                let centre = centre.clamp(40.0, sample_rate * 0.45);
                 let input = *sample as f64;
                 let mut signal = input + self.feedback * self.feedback_state[channel].tanh();
 
                 for (stage, &stagger) in STAGGER.iter().enumerate() {
-                    let tangent = (PI * centre * stagger / sample_rate).tan().min(6.3138);
+                    // Limit each stage before prewarping. Crossing Nyquist
+                    // reverses the tangent's sign and puts the pole outside the unit circle.
+                    let angle = (PI * centre * stagger / sample_rate).min(MAX_STAGE_ANGLE);
+                    let tangent = angle.tan();
                     let coefficient = (1.0 - tangent) / (1.0 + tangent);
                     let output = coefficient * signal + self.state_x[channel][stage]
                         - coefficient * self.state_y[channel][stage];
@@ -152,4 +155,87 @@ fn phaser_stays_bounded_at_extreme_settings() {
         .collect();
     effect.process(&mut audio, 48000);
     assert!(audio.iter().all(|v| v.is_finite() && v.abs() <= 4.0));
+}
+
+#[test]
+fn phaser_sweep_peak_stays_stable_across_sample_rates() {
+    for sample_rate in [
+        8_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 96_000, 192_000,
+    ] {
+        for feedback in [0.0, 0.95] {
+            let mut effect = Phaser::new(sample_rate);
+            effect.set_param("rate", 0.05);
+            effect.set_param("depth", 1.0);
+            effect.set_param("feedback", feedback);
+            effect.set_param("mix", 1.0);
+            let mut audio = vec![0.0; sample_rate as usize];
+            // The right channel starts at the top of its sweep in every rate.
+            audio[..2].copy_from_slice(&[-0.5, 1.0]);
+            effect.process(&mut audio, sample_rate);
+            assert!(
+                audio.iter().all(|v| v.is_finite() && v.abs() <= 2.0),
+                "{sample_rate} Hz, feedback {feedback}"
+            );
+            assert!(audio.iter().any(|v| v.abs() > 0.05));
+            assert!(audio[audio.len() - 64..].iter().all(|v| v.abs() < 0.001));
+        }
+    }
+}
+
+#[test]
+fn phaser_live_changes_ignore_nonfinite_values_and_reset_to_a_fresh_state() {
+    let sample_rate = 24_000;
+    let settings = [
+        ("rate", 10.0),
+        ("depth", 1.0),
+        ("feedback", 0.95),
+        ("mix", 1.0),
+    ];
+    let input: Vec<f32> = (0..(sample_rate / 5))
+        .flat_map(|i| {
+            let sample =
+                (2.0 * PI * 110.0 * f64::from(i) / f64::from(sample_rate)).sin() as f32 * 0.4;
+            [sample, -sample]
+        })
+        .collect();
+    let mut whole = Phaser::new(sample_rate);
+    let mut split = Phaser::new(sample_rate);
+    for (param, value) in settings {
+        whole.set_param(param, value);
+        split.set_param(param, value);
+    }
+    let mut one_block = input.clone();
+    whole.process(&mut one_block, sample_rate);
+    let mut many_blocks = input.clone();
+    for block in many_blocks.chunks_mut(74) {
+        for (param, value) in settings {
+            for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                split.set_param(param, invalid);
+            }
+            assert_eq!(split.get_param(param), Some(value));
+        }
+        split.process(block, sample_rate);
+    }
+    assert_eq!(one_block, many_blocks);
+    assert!(many_blocks.iter().all(|v| v.is_finite() && v.abs() <= 4.0));
+
+    for (param, value) in [
+        ("rate", 0.5),
+        ("depth", 0.5),
+        ("feedback", 0.3),
+        ("mix", 0.0),
+    ] {
+        split.set_param(param, value);
+    }
+    let mut dry = input.clone();
+    split.process(&mut dry, sample_rate);
+    assert_eq!(dry, input);
+
+    split.set_param("mix", 0.5);
+    split.reset();
+    let mut reset = input.clone();
+    split.process(&mut reset, sample_rate);
+    let mut fresh = input;
+    Phaser::new(sample_rate).process(&mut fresh, sample_rate);
+    assert_eq!(reset, fresh);
 }

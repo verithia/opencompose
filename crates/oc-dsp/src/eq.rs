@@ -1,7 +1,7 @@
 //! Parametric EQ — 3-band (low shelf + parametric mid + high shelf).
 
 use super::AudioEffect;
-use super::biquad::{BiquadFilter, FilterType};
+use super::biquad::{BiquadFilter, EQ_RATE_CEILING, FilterType};
 
 #[test]
 fn independent_eq_controls_survive_sequential_updates_and_reset() {
@@ -46,18 +46,18 @@ pub struct ParametricEq {
     low: BiquadFilter,
     mid: BiquadFilter,
     high: BiquadFilter,
-    #[allow(dead_code)]
-    sample_rate: u32,
 }
 
 impl ParametricEq {
     /// Prepare the processor at the given sample rate.
     pub fn new(sample_rate: u32) -> Self {
+        let band = |shape, hz, q| {
+            BiquadFilter::with_rate_ceiling(shape, hz, q, 0.0, sample_rate, EQ_RATE_CEILING)
+        };
         Self {
-            low: BiquadFilter::new(FilterType::LowShelf, 200.0, 0.707, 0.0, sample_rate),
-            mid: BiquadFilter::new(FilterType::Peak, 1000.0, 1.0, 0.0, sample_rate),
-            high: BiquadFilter::new(FilterType::HighShelf, 8000.0, 0.707, 0.0, sample_rate),
-            sample_rate,
+            low: band(FilterType::LowShelf, 200.0, 0.707),
+            mid: band(FilterType::Peak, 1000.0, 1.0),
+            high: band(FilterType::HighShelf, 8000.0, 0.707),
         }
     }
 }
@@ -174,4 +174,26 @@ fn three_band_eq_matches_its_reference_impulse_response() {
     eq.process(&mut impulse, 48000);
     let actual: [u32; 16] = std::array::from_fn(|i| impulse[i].to_bits());
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn eq_keeps_20_khz_at_cd_rate_and_bounds_the_filter_at_lower_rates() {
+    for (rate, cutoff) in [(44_100, 20_000.0), (32_000, 15_680.0)] {
+        for (frequency, gain) in [
+            ("low_freq", "low_gain"),
+            ("mid_freq", "mid_gain"),
+            ("high_freq", "high_gain"),
+        ] {
+            let mut eq = ParametricEq::new(rate);
+            eq.set_param(frequency, 20_000.0);
+            eq.set_param(gain, 12.0);
+            eq.set_param("q", 10.0);
+            assert_eq!(eq.get_param(frequency), Some(cutoff));
+            let mut impulse = [0.0; 16_384];
+            impulse[0] = 1.0;
+            eq.process(&mut impulse, rate);
+            assert!(impulse.iter().all(|x| x.is_finite()));
+            assert!(impulse[16_000..].iter().all(|x| x.abs() < 1e-6));
+        }
+    }
 }

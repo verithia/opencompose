@@ -6,7 +6,7 @@
 //! output power and applies a matching makeup so loudness stays neutral.
 
 use super::AudioEffect;
-use super::biquad::{BiquadCoefficients, FilterType};
+use super::biquad::{BiquadCoefficients, EQ_RATE_CEILING as FILTER_RATE_CEILING, FilterType};
 use super::kweight::KWeightChannel;
 use super::oversampler::fir::{FIR_2X_LATENCY, Fir2x};
 use super::oversampler::polyphase::Polyphase2x;
@@ -23,7 +23,7 @@ pub const BAND_COUNT: usize = DYNAMIC_EQ_CENTER_FREQUENCIES.len();
 pub const MIN_FREQ: f64 = 20.0;
 /// Highest band frequency.
 pub const MAX_FREQ: f64 = 20_000.0;
-const FILTER_RATE_CEILING: f64 = 0.49;
+
 /// Lowest band Q.
 pub const MIN_Q: f64 = oc_device_schema::DYNAMIC_EQ_Q_RANGE.0;
 /// Highest band Q.
