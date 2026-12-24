@@ -2,7 +2,7 @@
 //! parsing and container validation, including extensible and projected WAVs.
 use super::{DecodeBudget, push_decoded};
 use hound::{Sample, SampleFormat, WavReader};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// WavSpec exposes valid bits, but a 24-bit sample can occupy three **or**
@@ -36,6 +36,38 @@ impl Sample for First {
     fn as_i16(self) -> i16 {
         self.value.as_i16()
     }
+}
+
+/// Fixed-width WAV can prove its length by reading the first sample and
+/// checking the last byte. Hound supplies the container width even for
+/// extensible WAV. A claimed frame count alone cannot prove a valid tail.
+pub(super) fn duration(path: &Path) -> Option<f64> {
+    let mut reader = oc_audio::wav::open_reader(path).ok()?;
+    let spec = reader.spec();
+    let samples = reader.len();
+    if spec.sample_rate == 0 || spec.channels == 0 || samples as usize > super::MAX_DECODED_SAMPLES
+    {
+        return None;
+    }
+    let frames = reader.duration();
+    if samples > 0 {
+        let bytes = match spec.sample_format {
+            SampleFormat::Float => {
+                reader.samples::<f32>().next()?.ok()?;
+                4
+            }
+            SampleFormat::Int => reader.samples::<First>().next()?.ok()?.bytes,
+        };
+        if samples > 1 {
+            let mut raw = reader.into_inner();
+            raw.seek(SeekFrom::Current(
+                i64::from(samples - 1) * i64::from(bytes) - 1,
+            ))
+            .ok()?;
+            raw.read_exact(&mut [0]).ok()?;
+        }
+    }
+    Some(f64::from(frames) / f64::from(spec.sample_rate))
 }
 
 pub(super) fn read_24(

@@ -10,6 +10,8 @@ use std::ops::Range;
 use std::sync::OnceLock;
 
 pub(super) mod batches;
+mod program;
+pub(super) use program::{Inputs, Program};
 #[cfg(test)]
 mod hosted_tests;
 
@@ -22,6 +24,7 @@ pub(crate) fn disk_pool() -> &'static ScratchDisk {
 }
 
 pub(super) struct Plan<'a> {
+    pub(super) program: Program<'a>,
     pub(super) frames: u64,
     pub(super) batches: Vec<Vec<usize>>,
     pub(super) plugins: &'a mut HashMap<String, ClapInstance>,
@@ -360,7 +363,7 @@ impl RenderCache {
         requested: &Project,
         expanded: &Project,
         soundfont: &Path,
-        plan: Plan<'_>,
+        mut plan: Plan<'_>,
         disk: &ScratchDisk,
     ) -> Result<Vec<f32>, String> {
         let frames =
@@ -381,7 +384,10 @@ impl RenderCache {
         scratch.set_pre_roll_seconds(self.pre_roll_seconds)?;
         scratch.cancel = cancel.cloned();
         self.refresh_clip_fingerprints(expanded, self.sample_rate);
-        let clip_fingerprints = self.track_clip_fingerprints.clone();
+        scratch.sample_rate = self.sample_rate;
+        scratch
+            .track_clip_fingerprints
+            .clone_from(&self.track_clip_fingerprints);
 
         // The PCM builder owns its file and disk lease, including on refusal.
         // The process pool and volume checks also cover concurrent exports.
@@ -463,29 +469,14 @@ impl RenderCache {
             .iter()
             .enumerate()
             .filter(|(index, track_def)| {
-                tracks[*index].is_none() && is_direct_drumkit_track(expanded, track_def)
+                tracks[*index].is_none()
+                    && plan.program.single_lane(*index).is_some()
+                    && is_direct_drumkit_track(expanded, track_def)
             })
             .map(|(index, _)| index)
             .collect();
         if !kit_indices.is_empty() {
-            let settings = InterpretSettings {
-                sample_rate: self.sample_rate,
-                ..Default::default()
-            };
-            let all_events = crate::interpret::try_interpret_render_at(
-                expanded,
-                &settings,
-                self.resource_root.as_deref(),
-            )?;
-            let mut events_by_track: Vec<Vec<&crate::interpret::MidiEvent>> =
-                vec![Vec::new(); count];
-            for event in &all_events {
-                if event.track_index < count {
-                    events_by_track[event.track_index].push(event);
-                }
-            }
-            let full_programs = super::window::mono_proof::source_programs(&all_events, count);
-            let mut kit_pool = oc_synth::sampler::SamplePool::default();
+            let mut kit_pool = plan.program.pool.lock().unwrap_or_else(|e| e.into_inner());
             for index in kit_indices {
                 if render_cancel::stopped(cancel) {
                     return Err(render_cancel::cancelled());
@@ -497,9 +488,14 @@ impl RenderCache {
                     .and_then(|name| expanded.presets.iter().find(|p| p.name == name));
                 let params =
                     crate::preset::builtin_track_params_untrimmed(expanded, preset, track_def);
-                let window_events: Vec<&crate::interpret::MidiEvent> = events_by_track[index]
+                let lane = plan
+                    .program
+                    .single_lane(index)
+                    .expect("one direct kit lane");
+                let window_events: Vec<_> = plan
+                    .program
+                    .lane(lane)
                     .iter()
-                    .copied()
                     .filter(|event| event.time_samples < plan.frames)
                     .collect();
                 let mut spans = Vec::new();
@@ -532,13 +528,14 @@ impl RenderCache {
                         },
                     )
                 };
-                let (warnings, symmetry) = match full_programs.get(index).and_then(Option::as_ref) {
+                let (warnings, symmetry) = match plan.program.proofs.program(lane) {
                     Some(program) => program.with_context(render_with_context),
                     None => render_with_context(&oc_audio::ChannelSymmetryContext::default()),
                 }?;
                 for warning in warnings {
                     crate::render_warnings::push(warning);
                 }
+                super::builtin::finish_sample_preparation(&mut kit_pool);
                 self.track_source_latencies[index] = 0;
                 self.track_channel_symmetry[index] = symmetry;
                 tracks[index] = Some(TrackPcm::from_parts(spans, width));
@@ -554,6 +551,7 @@ impl RenderCache {
             if batch.is_empty() {
                 continue;
             }
+            let inputs = plan.program.take_batch(&batch);
             scratch.render_scoped(
                 requested,
                 soundfont,
@@ -562,6 +560,8 @@ impl RenderCache {
                 RenderPass {
                     timeline: Some(expanded),
                     scope: RenderScope::SourceBatch {
+                        program: &plan.program,
+                        inputs,
                         tracks: &batch,
                         frames: plan.frames,
                     },
@@ -605,7 +605,7 @@ impl RenderCache {
             plan.workers,
         )?;
         self.refresh_clip_fingerprints(expanded, self.sample_rate);
-        if self.track_clip_fingerprints != clip_fingerprints {
+        if self.track_clip_fingerprints != scratch.track_clip_fingerprints {
             return Err("Render clip media changed during the spill pass".into());
         }
         self.duration_seconds = master.len() as f64 / (2.0 * f64::from(self.sample_rate));
@@ -1074,6 +1074,7 @@ mod tests {
                 &score,
                 unused,
                 Plan {
+                    program: program::Fixture::new(&score, 8000).program(),
                     frames: 40000,
                     batches: fixture_batches(&score, &costs),
                     plugins: &mut HashMap::new(),
@@ -1328,6 +1329,7 @@ mod tests {
                     &score,
                     soundfont,
                     Plan {
+                        program: program::Fixture::new(&score, 8000).program(),
                         frames: frames as u64,
                         batches: fixture_batches(&score, &costs),
                         plugins: &mut HashMap::new(),
@@ -1360,6 +1362,7 @@ mod tests {
                     &score,
                     Path::new("unused.sf2"),
                     Plan {
+                        program: program::Fixture::new(&score, 8000).program(),
                         frames: frames as u64,
                         batches: fixture_batches(&score, &vec![frames; score.tracks.len()]),
                         plugins: &mut HashMap::new(),
@@ -1493,6 +1496,7 @@ mod tests {
                 &score,
                 unused,
                 Plan {
+                    program: program::Fixture::new(&score, 8000).program(),
                     frames: frames as u64,
                     batches: fixture_batches(&score, &costs),
                     plugins: &mut HashMap::new(),
@@ -1526,6 +1530,7 @@ mod tests {
             &score,
             Path::new("unused.sf2"),
             Plan {
+                program: program::Fixture::new(&score, 8000).program(),
                 frames: 40000,
                 batches: fixture_batches(&score, &costs),
                 plugins: &mut HashMap::new(),

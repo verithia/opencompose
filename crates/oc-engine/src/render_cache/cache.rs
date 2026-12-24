@@ -190,6 +190,7 @@ impl RenderCache {
                 return Err(error.to_string().into());
             }
         }
+        let prefix = matches!(pass.scope, RenderScope::Prefix(..));
         let mut inputs = PreparedInputs::default();
         let result = self.render_scoped_inner(
             project,
@@ -203,7 +204,7 @@ impl RenderCache {
             self.discard_cached_pcm();
         } else {
             self.vst_state_files = inputs.state_files;
-            if matches!(result, Ok(RenderedMaster::Cached | RenderedMaster::Reused)) {
+            if prefix || matches!(result, Ok(RenderedMaster::Cached | RenderedMaster::Reused)) {
                 self.master_identity = inputs.master;
             }
         }
@@ -272,7 +273,7 @@ impl RenderCache {
             .map_err(|error| error.to_string())?;
         let RenderPass {
             timeline,
-            scope,
+            mut scope,
             target,
             workers: worker_options,
         } = pass;
@@ -296,22 +297,32 @@ impl RenderCache {
         // source lane with its own instrument and inserts, and a track's
         // lanes are summed before its effects. The layout is part of the cache
         // identity: a changed split makes every cached source buffer stale.
-        let lanes = crate::source_lanes::plan(project)?;
-        let lane_project = lanes.tracks();
+        let planned;
+        let (batch, inputs_batch) = match &mut scope {
+            RenderScope::SourceBatch {
+                program, inputs, ..
+            } => (Some(*program), Some(std::mem::take(inputs))),
+            _ => (None, None),
+        };
+        let (lane_project, targets) = if let Some(program) = batch {
+            (program.project, program.targets)
+        } else {
+            planned = crate::source_lanes::plan(project)?;
+            (planned.tracks(), planned.targets.as_slice())
+        };
         // The outer full pass prepared the request owners. Reapplying their
         // state between batches would reset prior MIDI and controller history.
-        if !matches!(scope, RenderScope::SourceBatch { .. }) {
+        if batch.is_none() {
             super::clap_prepare::prepare_clap_render_owners(
                 lane_project,
                 plugin_instances,
                 self.resource_root.as_deref(),
             )?;
         }
-        let targets = &lanes.targets;
         let num_tracks = project.tracks.len();
         let num_lanes = targets.len();
-        if self.lane_targets != *targets {
-            self.lane_targets.clone_from(targets);
+        if self.lane_targets != targets {
+            self.lane_targets = targets.to_vec();
             self.mark_all_dirty();
             self.aux_buffers.clear();
         }
@@ -321,152 +332,32 @@ impl RenderCache {
             && self.stem_capture.is_none()
             && self.stem_block_sink.is_none()
             && plugin_instances.is_empty();
-        let mut sampler_files = cache_master.then(master::SamplerFiles::default);
-        let mut stamps = HashMap::new();
-        if cache_master && let Ok(stamp) = native_state_stamp(soundfont_path) {
-            stamps.insert(soundfont_path.to_owned(), stamp);
-        }
-        for file in oc_dsl::media::insert_state_files(project) {
-            let path = self.resource_root.as_deref().map_or_else(
-                || PathBuf::from(file),
-                |root| oc_dsl::media::resolve(root, Path::new(file)),
-            );
-            // A selected chain is responsible for refusing a broken state file.
-            // Watch present files even when a render does not select their chain.
-            if let Ok(stamp) = native_state_stamp(&path) {
-                stamps.insert(path, stamp);
+        let cache_prefix = matches!(scope, RenderScope::Prefix(..))
+            && plugin_instances.is_empty()
+            && master::native_master(project, true);
+        // The outer spill pass validated the same lanes and owns their
+        // dependencies. A PCM batch has no independently reusable output.
+        let mut sampler_files = None;
+        if batch.is_none() {
+            let (stamps, files) = self.native_resources(
+                project,
+                lane_project,
+                authored_presets,
+                soundfont_path,
+                cache_master || cache_prefix,
+            )?;
+            sampler_files = files;
+            if stamps != self.native_state_stamps || (cache_master && sampler_files.is_none()) {
+                self.mark_all_dirty();
+                self.native_state_stamps = stamps;
             }
         }
-        for clip in project.audio_clips() {
-            if let Ok(path) =
-                crate::audio_clip::resolve_path(&clip.file, self.resource_root.as_deref())
-                && !stamps.contains_key(&path)
-                && let Ok(stamp) = native_state_stamp(&path)
-            {
-                stamps.insert(path, stamp);
-            }
+        if cache_prefix && let Some(files) = sampler_files.take() {
+            inputs.master = master::MasterIdentity::admit(requested_project, soundfont_path, files);
         }
-        for preset in &lane_project.presets {
-            if matches!(preset.source.as_deref(), None | Some("soundfont"))
-                && let Some(file) = preset.file.as_deref()
-            {
-                let path = self.resource_root.as_deref().map_or_else(
-                    || PathBuf::from(file),
-                    |root| oc_dsl::media::resolve(root, Path::new(file)),
-                );
-                if !stamps.contains_key(&path)
-                    && let Ok(stamp) = native_state_stamp(&path)
-                {
-                    stamps.insert(path, stamp);
-                }
-            }
-        }
-        for track in &lane_project.tracks {
-            if crate::render_cancel::stopped(cancel.as_ref()) {
-                return Err(ScopedRenderError::Cancelled);
-            }
-            let preset = lane_project
-                .presets
-                .iter()
-                .find(|p| Some(&p.name) == track.preset.as_ref());
-            if let Some(preset) = preset
-                && let Some(path) = vst_instrument_state_path(
-                    authored_presets,
-                    preset,
-                    track,
-                    self.resource_root.as_deref(),
-                )
-                && !stamps.contains_key(&path)
-                && let Ok(stamp) = native_state_stamp(&path)
-            {
-                stamps.insert(path, stamp);
-            }
-            let params = crate::preset::builtin_track_params_untrimmed(lane_project, preset, track);
-            // Imported patches may read sibling assets outside the declared
-            // document. They still require normal instrument preparation.
-            if params.iter().any(|(name, _)| {
-                matches!(
-                    name.as_str(),
-                    "open_synth_state_file" | "serum_file" | "serum_root"
-                )
-            }) {
-                sampler_files = None;
-            }
-            if preset.and_then(|p| p.plugin.as_deref()) == Some(oc_synth::sampler::PLUGIN_ID)
-                && let Some(files) = &mut sampler_files
-                && files
-                    .observe(&params, self.resource_root.as_deref(), &mut stamps)
-                    .is_none()
-            {
-                sampler_files = None;
-            }
-            if preset.and_then(|p| p.plugin.as_deref()) == Some(oc_synth::audio_region::PLUGIN_ID) {
-                let (document, path) =
-                    oc_synth::audio_region::load_document(&params, self.resource_root.as_deref())?;
-                stamps.insert(path.clone(), native_state_stamp(&path)?);
-                for file in document.media_files()? {
-                    let media = path.parent().ok_or("missing region root")?.join(file);
-                    stamps.insert(media.clone(), native_state_stamp(&media)?);
-                }
-            }
-            for (_, value) in params.iter().filter(|(name, _)| {
-                matches!(
-                    name.as_str(),
-                    "open_synth_state_file"
-                        | "wavetable.file"
-                        | "sampler.sfz_file"
-                        | "sampler.sample_file"
-                )
-            }) {
-                let oc_dsl::ast::ParamValue::String(value) = value else {
-                    return Err("native synth resource must be a path string".into());
-                };
-                let path = Path::new(value);
-                let resolved = if path.is_absolute() {
-                    path.to_path_buf()
-                } else {
-                    self.resource_root
-                        .as_ref()
-                        .ok_or("relative OpenSynth state requires project resource root")?
-                        .join(path)
-                };
-                stamps.insert(resolved.clone(), native_state_stamp(&resolved)?);
-            }
-            if preset.and_then(|p| p.plugin.as_deref()) == Some(oc_synth::drumkit::PLUGIN_ID) {
-                for (_, value) in params
-                    .iter()
-                    .filter(|(name, _)| name.starts_with("layer.") && name.ends_with(".sample"))
-                {
-                    let oc_dsl::ast::ParamValue::String(value) = value else {
-                        continue;
-                    };
-                    if value.is_empty() {
-                        continue;
-                    }
-                    let path = Path::new(value);
-                    let resolved = if path.is_absolute() {
-                        path.to_path_buf()
-                    } else {
-                        self.resource_root
-                            .as_ref()
-                            .ok_or("relative drum-kit sample requires project resource root")?
-                            .join(path)
-                    };
-                    // A missing sample is reported by the instrument and stays silent.
-                    if !stamps.contains_key(&resolved) && resolved.is_file() {
-                        stamps.insert(resolved.clone(), native_state_stamp(&resolved)?);
-                    }
-                }
-            }
-        }
-        if stamps != self.native_state_stamps || (cache_master && sampler_files.is_none()) {
-            self.mark_all_dirty();
-            self.native_state_stamps = stamps;
-        }
-
         // A range already refreshed the exact played timeline before choosing
         // a full or subset request. Direct renders need the same validation.
-        if !fingerprints_ready {
+        if !fingerprints_ready && batch.is_none() {
             self.refresh_clip_fingerprints(project, sample_rate);
         }
         if scope.is_full()
@@ -483,18 +374,23 @@ impl RenderCache {
             }
             return Ok(RenderedMaster::Reused);
         }
-        let mut source_chains = lane_project
-            .tracks
-            .iter()
-            .map(|lane| {
-                crate::source_lanes::effect_chain_with_resources(
-                    project,
-                    lane,
-                    sample_rate,
-                    self.resource_root.as_deref(),
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let (mut source_chains, scheduled) = if let Some(inputs) = inputs_batch {
+            (inputs.chains, Some((inputs.performance, inputs.events)))
+        } else {
+            let chains = lane_project
+                .tracks
+                .iter()
+                .map(|lane| {
+                    crate::source_lanes::effect_chain_with_resources(
+                        project,
+                        lane,
+                        sample_rate,
+                        self.resource_root.as_deref(),
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            (chains, None)
+        };
         self.track_source_tails = vec![0; num_tracks];
         for (lane, chain) in source_chains.iter().enumerate() {
             let target = targets[lane];
@@ -503,51 +399,57 @@ impl RenderCache {
         }
         let progress_total = num_tracks.max(1);
         let mut progress_done = 0usize;
-        crate::render::validate_gain_project(project)?;
-        // A clean source buffer must not hide an invalid instrument edit.
-        for track in &lane_project.tracks {
-            if let Some(preset) = track
-                .preset
-                .as_deref()
-                .and_then(|name| lane_project.presets.iter().find(|p| p.name == name))
-                && (preset.source.as_deref() == Some("builtin")
-                    || preset
-                        .plugin
-                        .as_deref()
-                        .is_some_and(|id| id.starts_with("builtin.")))
-            {
-                validate_builtin_plugin_id(preset.plugin.as_deref().unwrap_or("builtin.test_tone"))
+        // Every source batch borrows the outer pass's validated project and
+        // live owners. Revalidate on a new request, never per PCM partition.
+        if batch.is_none() {
+            crate::render::validate_gain_project(project)?;
+            // A clean source buffer must not hide an invalid instrument edit.
+            for track in &lane_project.tracks {
+                if let Some(preset) = track
+                    .preset
+                    .as_deref()
+                    .and_then(|name| lane_project.presets.iter().find(|p| p.name == name))
+                    && (preset.source.as_deref() == Some("builtin")
+                        || preset
+                            .plugin
+                            .as_deref()
+                            .is_some_and(|id| id.starts_with("builtin.")))
+                {
+                    validate_builtin_plugin_id(
+                        preset.plugin.as_deref().unwrap_or("builtin.test_tone"),
+                    )
                     .map_err(|error| {
                         format!(
                             "Preset '{}' on track '{}': {error}",
                             preset.name, track.name
                         )
                     })?;
+                }
             }
-        }
 
-        // Never substitute a different instrument when the caller failed to
-        // instantiate a declared CLAP preset. Check before discovery or audio
-        // allocation so this failure is deterministic even without a registry.
-        for track in &lane_project.tracks {
-            if let Some(preset) = lane_project
-                .presets
-                .iter()
-                .find(|p| Some(&p.name) == track.preset.as_ref())
-                && preset.source.as_deref() == Some("clap")
-                && !plugin_instances.contains_key(&preset.name)
-            {
-                return Err(format!(
-                    "CLAP preset '{}' has no loaded instance; refusing SoundFont fallback",
-                    preset.name
-                )
-                .into());
+            // Never substitute a different instrument when the caller failed to
+            // instantiate a declared CLAP preset. Check before discovery or audio
+            // allocation so this failure is deterministic even without a registry.
+            for track in &lane_project.tracks {
+                if let Some(preset) = lane_project
+                    .presets
+                    .iter()
+                    .find(|p| Some(&p.name) == track.preset.as_ref())
+                    && preset.source.as_deref() == Some("clap")
+                    && !plugin_instances.contains_key(&preset.name)
+                {
+                    return Err(format!(
+                        "CLAP preset '{}' has no loaded instance; refusing SoundFont fallback",
+                        preset.name
+                    )
+                    .into());
+                }
             }
+            if let Some(error) = oc_host::plugin_preset_render_error(lane_project) {
+                return Err(error.into());
+            }
+            validate_aux_sends(lane_project)?;
         }
-        if let Some(error) = oc_host::plugin_preset_render_error(lane_project) {
-            return Err(error.into());
-        }
-        validate_aux_sends(lane_project)?;
 
         // Resize track arrays if project changed
         while self.track_buffers.len() < num_tracks {
@@ -606,16 +508,20 @@ impl RenderCache {
             sample_rate,
             ..Default::default()
         };
-        let mut performance =
-            prepare_performance_tracks(lane_project, sample_rate, plugin_instances)?;
-        // The legacy interpreter remains fail-closed for callers without a
-        // faithful backend. Only this checked path separates representations.
-        let note_project = note_source_project(lane_project);
-        let mut all_events = interpret::try_interpret_render_at(
-            &note_project,
-            &settings,
-            self.resource_root.as_deref(),
-        )?;
+        // Only the checked render interpreter may separate the native and
+        // legacy representations. Batches consume its original decisions.
+        let (mut performance, mut all_events) = if let Some(prepared) = scheduled {
+            prepared
+        } else {
+            let performance =
+                prepare_performance_tracks(lane_project, sample_rate, plugin_instances)?;
+            let events = interpret::try_interpret_render_at(
+                &note_source_project(lane_project),
+                &settings,
+                self.resource_root.as_deref(),
+            )?;
+            (performance, events)
+        };
         // Reuse the regular preparation, validation and MIDI timeline before
         // the ordinary scratch renderer truncates its input and adds tails.
         if let RenderScope::SamplerWindow(_, end) = scope
@@ -657,22 +563,27 @@ impl RenderCache {
         };
         // Certify the whole authored source program before a window truncates
         // its events. The actual prepared instrument owns the proof.
-        let mut source_programs =
-            if scope.window().is_some() || matches!(scope, RenderScope::SourceBatch { .. }) {
+        let prepared;
+        let source_proof_plan = if let Some(program) = batch {
+            program.proofs
+        } else {
+            let mut programs = if scope.window().is_some() {
                 super::window::mono_proof::source_programs(&all_events, num_lanes)
             } else {
                 vec![None; num_lanes]
             };
-        for (program, performance) in source_programs.iter_mut().zip(&performance) {
-            if performance.is_some() {
-                *program = None;
+            for (program, performance) in programs.iter_mut().zip(&performance) {
+                if performance.is_some() {
+                    *program = None;
+                }
             }
-        }
-        let source_proof_plan = super::window::mono_proof::SourceProofPlan::new(
-            lane_project,
-            source_programs,
-            self.resource_root.as_deref(),
-        );
+            prepared = super::window::mono_proof::SourceProofPlan::new(
+                lane_project,
+                programs,
+                self.resource_root.as_deref(),
+            );
+            &prepared
+        };
         // Remove ALL generated defaults for explicit performance tracks.
         all_events.retain(|event| performance[event.track_index].is_none());
         if let Some(tracks) = scope.tracks() {
@@ -709,19 +620,26 @@ impl RenderCache {
             .flat_map(|events| events.iter())
             .map(|event| event.sample)
             .max();
-        crate::stage_log::push("interpret", interpret_start);
-        let mut audio_end = crate::audio_clip::project_end_frame(project, sample_rate)?;
-        for track in &lane_project.tracks {
-            let preset = lane_project
-                .presets
-                .iter()
-                .find(|p| Some(&p.name) == track.preset.as_ref());
-            if preset.and_then(|p| p.plugin.as_deref()) == Some(oc_synth::audio_region::PLUGIN_ID) {
-                let (document, _) = oc_synth::audio_region::load_document(
-                    &crate::preset::builtin_track_params_untrimmed(lane_project, preset, track),
-                    self.resource_root.as_deref(),
-                )?;
-                audio_end = audio_end.max(document.end_frame(sample_rate)?);
+        if batch.is_none() {
+            crate::stage_log::push("interpret", interpret_start);
+        }
+        let mut audio_end = 0;
+        if batch.is_none() {
+            audio_end = crate::audio_clip::project_end_frame(project, sample_rate)?;
+            for track in &lane_project.tracks {
+                let preset = lane_project
+                    .presets
+                    .iter()
+                    .find(|p| Some(&p.name) == track.preset.as_ref());
+                if preset.and_then(|p| p.plugin.as_deref())
+                    == Some(oc_synth::audio_region::PLUGIN_ID)
+                {
+                    let (document, _) = oc_synth::audio_region::load_document(
+                        &crate::preset::builtin_track_params_untrimmed(lane_project, preset, track),
+                        self.resource_root.as_deref(),
+                    )?;
+                    audio_end = audio_end.max(document.end_frame(sample_rate)?);
+                }
             }
         }
         let arrangement_end =
@@ -884,6 +802,17 @@ impl RenderCache {
                     project,
                     soundfont_path,
                     spill::Plan {
+                        program: spill::Program::new(
+                            lane_project,
+                            targets,
+                            spill::Inputs {
+                                events: all_events,
+                                performance,
+                                chains: source_chains,
+                            },
+                            source_proof_plan,
+                            num_tracks,
+                        ),
                         frames: total_frames,
                         batches: spill::batches::plan(lane_project, targets, &batch_costs)
                             .map_err(ScopedRenderError::PcmBudget)?,
@@ -1780,6 +1709,7 @@ impl RenderCache {
             let rendered = render_builtin_tracks_parallel(
                 jobs,
                 BuiltinRenderContext {
+                    sample_pool: batch.map(|program| &program.pool),
                     total_samples,
                     start_sample: scope.window().map_or(0, |scope| scope.start_sample),
                     sample_rate,

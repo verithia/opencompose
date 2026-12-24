@@ -137,6 +137,7 @@ fn unknown_builtin_live_source_and_native_performance_name_the_failed_plugin() {
             performance: Some(Vec::new()),
         }],
         BuiltinRenderContext {
+            sample_pool: None,
             total_samples: 1024,
             start_sample: 0,
             sample_rate: 48_000,
@@ -182,6 +183,7 @@ fn worker_normalization_matches_authoritative_parameters_and_exact_pcm() {
             performance: None,
         }],
         BuiltinRenderContext {
+            sample_pool: None,
             total_samples: 1600,
             start_sample: 0,
             sample_rate: 8000,
@@ -241,6 +243,7 @@ fn unsafe_normalization_cannot_enter_a_builtin_worker() {
             performance: None,
         }],
         BuiltinRenderContext {
+            sample_pool: None,
             total_samples: 1600,
             start_sample: 0,
             sample_rate: 8000,

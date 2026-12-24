@@ -8,7 +8,7 @@
 //! Threading: [`DrumKit::from_params`] decodes every sample once. Note-on,
 //! note-off, and [`DrumKit::next_stereo`] never allocate, lock, or spawn.
 
-use crate::sampler::{DecodedSample, SamplePool, decode_sample, read_stereo};
+use crate::sampler::{DecodedSample, SamplePool, read_stereo, sample_duration_seconds};
 use oc_dsl::ast::ParamValue;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -455,11 +455,10 @@ impl SampleDurations {
                 if layer.sample.as_os_str().is_empty() {
                     continue;
                 }
-                let duration = self.0.entry(layer.sample.clone()).or_insert_with(|| {
-                    let sample = decode_sample(&layer.sample).ok()?;
-                    (sample.rate() > 0)
-                        .then(|| sample.frame_count() as f64 / f64::from(sample.rate()))
-                });
+                let duration = self
+                    .0
+                    .entry(layer.sample.clone())
+                    .or_insert_with(|| sample_duration_seconds(&layer.sample));
                 if let Some(seconds) = *duration {
                     sample_tail = sample_tail.max(seconds + pad.release);
                 }
@@ -567,6 +566,52 @@ impl DrumKit {
 
     /// Build independent pad and voice state using one graph's media pool.
     pub fn from_kit_in(kit: &Kit, sample_rate: u32, pool: &mut SamplePool) -> Result<Self, String> {
+        Self::prepare_pads(kit, sample_rate, pool, |_| true)
+    }
+
+    /// Offline tracks have a closed event list. Load all velocity layers of
+    /// every struck pad, preserving nearest-layer fallback, choke and rotation.
+    /// A sounding lane must include future strikes in its width proof. A
+    /// silent prefix can defer them entirely without claiming dual mono.
+    pub fn prepare_events(
+        params: &[(String, ParamValue)],
+        events: &[&crate::MidiEvent],
+        sample_rate: u32,
+        root: Option<&Path>,
+        context: &oc_audio::ChannelSymmetryContext<'_>,
+        pool: &mut SamplePool,
+    ) -> Result<(Self, oc_audio::ChannelSymmetry), String> {
+        let kit = kit_from_params(params, root)?;
+        let mut struck = [false; 256];
+        for event in events {
+            if let crate::MidiMessage::NoteOn { note, .. } = event.event {
+                struck[usize::from(note)] = true;
+            }
+        }
+        let sounding = struck.contains(&true);
+        if sounding {
+            for event in context.midi {
+                if let oc_audio::MidiInputMessage::NoteOn { key, .. } = event {
+                    struck[usize::from(*key)] = true;
+                }
+            }
+        }
+        let instrument =
+            Self::prepare_pads(&kit, sample_rate, pool, |note| struck[usize::from(note)])?;
+        let symmetry = if sounding {
+            instrument.channel_symmetry(context)
+        } else {
+            oc_audio::ChannelSymmetry::Unknown
+        };
+        Ok((instrument, symmetry))
+    }
+
+    fn prepare_pads(
+        kit: &Kit,
+        sample_rate: u32,
+        pool: &mut SamplePool,
+        include: impl Fn(u8) -> bool,
+    ) -> Result<Self, String> {
         let sample_rate = sample_rate.max(1);
         let rate = f64::from(sample_rate);
         let max_voices = kit.max_voices.clamp(1, MAX_VOICES);
@@ -575,38 +620,15 @@ impl DrumKit {
         let mut pads = Vec::with_capacity(kit.pads.len());
 
         for (pad_index, pad) in kit.pads.iter().enumerate() {
-            let mut layers = Vec::with_capacity(pad.layers.len());
-            let mut layer_warned = false;
-            for (index, layer) in pad.layers.iter().enumerate() {
-                let decoded = if layer.sample.as_os_str().is_empty() {
-                    None
-                } else {
-                    match pool.kit_layer(&layer.sample, pad.reverse) {
-                        Ok(sample) => Some(sample),
-                        Err(error) => {
-                            layer_warned = true;
-                            if missing.insert(layer.sample.clone()) {
-                                let warning = format!(
-                                    "drumkit pad '{}' layer {}: {} (silent)",
-                                    pad.name, index, error
-                                );
-                                log::warn!("{warning}");
-                                warnings.push(warning);
-                            }
-                            None
-                        }
-                    }
-                };
-                layers.push(RuntimeLayer {
-                    low: layer.low,
-                    high: layer.high,
-                    gain: layer.gain,
-                    sample: decoded,
-                });
-            }
+            // Diagnose the whole declaration even when this render skips the pad.
+            // Only struck pads need to open media and report decode errors.
             let voice = pad_voice(pad);
-            let playable = layers.iter().any(|layer| layer.sample.is_some());
-            if !playable && voice.is_none() && !layer_warned {
+            if voice.is_none()
+                && pad
+                    .layers
+                    .iter()
+                    .all(|layer| layer.sample.as_os_str().is_empty())
+            {
                 let warning = format!(
                     "drumkit pad '{}' (note {}): no sample layer and no synthesised voice for name '{}' or MIDI note {}, so its hits are silent; the voices it can use are {}",
                     pad.name,
@@ -627,6 +649,37 @@ impl DrumKit {
                 );
                 log::warn!("{warning}");
                 warnings.push(warning);
+            }
+            // Synthesised fallback noise uses the authored pad index as seed.
+            if !include(pad.note) {
+                continue;
+            }
+            let mut layers = Vec::with_capacity(pad.layers.len());
+            for (index, layer) in pad.layers.iter().enumerate() {
+                let decoded = if layer.sample.as_os_str().is_empty() {
+                    None
+                } else {
+                    match pool.kit_layer(&layer.sample, pad.reverse) {
+                        Ok(sample) => Some(sample),
+                        Err(error) => {
+                            if missing.insert(layer.sample.clone()) {
+                                let warning = format!(
+                                    "drumkit pad '{}' layer {}: {} (silent)",
+                                    pad.name, index, error
+                                );
+                                log::warn!("{warning}");
+                                warnings.push(warning);
+                            }
+                            None
+                        }
+                    }
+                };
+                layers.push(RuntimeLayer {
+                    low: layer.low,
+                    high: layer.high,
+                    gain: layer.gain,
+                    sample: decoded,
+                });
             }
             pads.push(RuntimePad {
                 note: pad.note,
@@ -1379,8 +1432,8 @@ pub fn try_render_track_with_symmetry_in(
     if sample_rate == 0 || total_samples.checked_mul(2).is_none() {
         return Err("invalid drum-kit render size".into());
     }
-    let mut kit = DrumKit::from_params_in(params, root, sample_rate, pool)?;
-    let symmetry = kit.channel_symmetry(context);
+    let (mut kit, symmetry) =
+        DrumKit::prepare_events(params, events, sample_rate, root, context, pool)?;
     let warnings = kit.warnings().to_vec();
     let output = kit.render_events_track(events, total_samples, sample_rate)?;
     Ok((output, warnings, symmetry))
@@ -1406,8 +1459,8 @@ where
     if sample_rate == 0 || total_samples.checked_mul(2).is_none() {
         return Err("invalid drum-kit render size".into());
     }
-    let mut kit = DrumKit::from_params_in(params, root, sample_rate, pool)?;
-    let symmetry = kit.channel_symmetry(context);
+    let (mut kit, symmetry) =
+        DrumKit::prepare_events(params, events, sample_rate, root, context, pool)?;
     let warnings = kit.warnings().to_vec();
     if events.is_empty() || total_samples == 0 {
         return Ok((warnings, symmetry));
@@ -2059,6 +2112,50 @@ mod tests {
             },
             track_index: 0,
         }
+    }
+
+    #[test]
+    fn offline_kit_keeps_the_original_pad_seed_and_checks_future_stereo_hits() {
+        use oc_audio::{ChannelSymmetry, ChannelSymmetryContext, MidiInputMessage};
+        let mut entries = one_pad("kick", 36);
+        entries.extend(one_pad("snare", 38));
+        entries.push(("pad.kick.pan".to_owned(), ParamValue::Number(0.8)));
+        let hit = note_event(0, 38, 110);
+        let events = [&hit];
+        let mut pool = SamplePool::default();
+        let midi = [38, 36].map(|key| MidiInputMessage::NoteOn {
+            channel: 0,
+            key,
+            velocity: 110,
+        });
+        let (mut filtered, proof) = DrumKit::prepare_events(
+            &entries,
+            &events,
+            48000,
+            None,
+            &ChannelSymmetryContext::complete(&[], &midi[..1], &[]),
+            &mut pool,
+        )
+        .unwrap();
+        assert_eq!(proof, ChannelSymmetry::DualMono);
+        assert_eq!(filtered.pads.len(), 1);
+        let mut complete = DrumKit::from_params(&entries, None, 48000).unwrap();
+        let expected = complete.render_events_track(&events, 4096, 48000).unwrap();
+        assert!(peak(&expected) > 0.0);
+        assert_eq!(
+            filtered.render_events_track(&events, 4096, 48000).unwrap(),
+            expected
+        );
+        let (_, future) = DrumKit::prepare_events(
+            &entries,
+            &events,
+            48000,
+            None,
+            &ChannelSymmetryContext::complete(&[], &midi, &[]),
+            &mut pool,
+        )
+        .unwrap();
+        assert_eq!(future, ChannelSymmetry::Unknown);
     }
 
     fn render_events(

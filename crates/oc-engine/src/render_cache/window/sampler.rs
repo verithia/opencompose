@@ -15,7 +15,7 @@ use std::fmt::Write;
 // At most 64 MiB of interleaved history. Scratch grows with the block size,
 // never the length of the program. Bound the decoded assets independently.
 pub(super) const MAX_FRAMES: usize = 8 * 1024 * 1024;
-const MAX_ASSET_BYTES: usize = 256 * 1024 * 1024;
+pub(in crate::render_cache) const MAX_ASSET_BYTES: usize = 256 * 1024 * 1024;
 const BLOCK: usize = 32_768;
 // Simultaneous lane buffers plus routing scratch, independent of the retained
 // history and decoded media. Reject excessive fanout before building the graph.
