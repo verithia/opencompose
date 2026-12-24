@@ -868,6 +868,14 @@ impl RenderCache {
         graph
             .prepare(block_frames)
             .map_err(|error| error.to_string())?;
+        // Cropped windows reuse a single scratch block, so their master
+        // must be processed immediately. Only retained PCM can be pipelined.
+        let mut master_batch =
+            if schedule && win_render.is_none() && layout.render_total > block_frames {
+                graph.offline_master_batch()
+            } else {
+                None
+            };
         let feeds = source_feed_ranges(project, &mut graph, tracks, capture.as_ref());
         let mut buffers = vec![Vec::new(); tracks.len()];
         let mut master = Vec::new();
@@ -918,10 +926,18 @@ impl RenderCache {
                             samples,
                             workers,
                             dest,
+                            master_batch.as_mut(),
                         )
                     }))
                     .map_err(|_| "Render refused: an offline graph worker panicked")?
                     .map_err(|error| error.to_string())?;
+                    // On a declined block, drain its predecessors before the
+                    // synchronous fallback advances the same master state.
+                    if let Some(batch) = master_batch.as_mut()
+                        && (!schedule || end == loop_end || batch.full())
+                    {
+                        batch.finish(&mut graph, dest, workers, cancel)?;
+                    }
                     produced_scratch = schedule && win_render.is_some();
                 }
                 #[cfg(test)]

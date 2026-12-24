@@ -3790,15 +3790,12 @@ impl AudioGraph {
             self.sample_rate,
             transport,
         );
-        let target = self.master_gain;
-        self.ramps.master.set_target(target, ramp_frames);
-        if self.ramps.master.is_settled() {
-            if target != 1.0 {
-                simd::apply_uniform_gain(master_buf, target);
-            }
-        } else {
-            self.ramps.master.apply(master_buf);
-        }
+        Self::apply_master_gain(
+            master_buf,
+            &mut self.ramps.master,
+            self.master_gain,
+            ramp_frames,
+        );
         drop(master_stage);
     }
 

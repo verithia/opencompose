@@ -31,6 +31,10 @@
 //! writes them. A bus therefore starts as soon as the tracks it hears are
 //! done instead of after every source in the project.
 
+#[cfg(feature = "plugin-host")]
+mod master;
+#[cfg(feature = "plugin-host")]
+use master::MasterBatch;
 mod ready;
 
 use super::prepared::{PreparedBus, PreparedGraph, SignalSlot};
@@ -742,7 +746,7 @@ fn buses_capacity(graph: &AudioGraph) -> usize {
 enum BlockOutput<'a> {
     Copy(&'a mut [f32]),
     #[cfg(feature = "plugin-host")]
-    Append(usize, &'a mut Vec<f32>),
+    Append(usize, &'a mut Vec<f32>, Option<&'a mut MasterBatch>),
     #[cfg(feature = "plugin-host")]
     Take(usize, &'a mut Vec<f32>),
 }
@@ -1063,11 +1067,12 @@ impl AudioGraph {
         samples: usize,
         workers: &mut BlockWorkers,
         output: &mut Vec<f32>,
+        batch: Option<&mut MasterBatch>,
     ) -> Result<bool, PreparationError> {
         self.process_scheduled_block::<false>(
             tracks,
             Some(transport),
-            BlockOutput::Append(samples, output),
+            BlockOutput::Append(samples, output, batch),
             workers,
             TrackInput::PostInsert,
         )
@@ -1109,7 +1114,7 @@ impl AudioGraph {
         let samples = match &output {
             BlockOutput::Copy(buffer) => buffer.len(),
             #[cfg(feature = "plugin-host")]
-            BlockOutput::Take(samples, _) | BlockOutput::Append(samples, _) => *samples,
+            BlockOutput::Take(samples, _) | BlockOutput::Append(samples, _, _) => *samples,
         };
         let no_aux = HashMap::new();
         // A device may change latency between blocks. Only offline work can
@@ -1177,8 +1182,17 @@ impl AudioGraph {
         plan.unbind();
         prepared.parallel = Some(parallel);
         let mut master = std::mem::take(&mut prepared.master);
-        let ramp_frames = gain_ramp::ramp_frames(self.sample_rate);
-        self.finish_master(&mut master, &prepared, transport, ramp_frames, None);
+        match &output {
+            #[cfg(feature = "plugin-host")]
+            BlockOutput::Append(_, _, Some(_)) => {}
+            _ => self.finish_master(
+                &mut master,
+                &prepared,
+                transport,
+                gain_ramp::ramp_frames(self.sample_rate),
+                None,
+            ),
+        }
         match output {
             BlockOutput::Copy(buffer) => {
                 buffer.copy_from_slice(&master);
@@ -1186,7 +1200,13 @@ impl AudioGraph {
                 self.prepared = Some(prepared);
             }
             #[cfg(feature = "plugin-host")]
-            BlockOutput::Append(_, buffer) => {
+            BlockOutput::Append(_, buffer, batch) => {
+                if let Some(batch) = batch {
+                    batch.push(
+                        buffer.len(),
+                        transport.expect("post-insert blocks carry a clock"),
+                    );
+                }
                 buffer.extend_from_slice(&master);
                 prepared.master = master;
                 self.prepared = Some(prepared);

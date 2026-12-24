@@ -213,6 +213,15 @@ source spool. The renderer checks the cache, working PCM, master, block
 buffers and graph scratch before handing over the graph. If those buffers
 would exceed the budget, it keeps the admitted serial routing pass.
 
+When a scheduled offline pass keeps its output, consecutive master inserts
+may share the existing workers across up to 64 blocks. Each job waits for
+the preceding insert on its block and for its own preceding block. Jobs on
+the same diagonal have disjoint state and samples. The batch stores only
+transport snapshots and offsets. A cancellation is checked at every diagonal.
+The pass drains earlier blocks before a synchronous fallback. A cropped
+scratch buffer, live controls, side inputs, metering and hosted processors
+keep their immediate processing order.
+
 A selection, width proof, stem capture or auxiliary-output pass can require
 pre-routing buffers. Hosted inserts can require thread-owned teardown and
 main-loop service. These requests keep the separate insert and routing
