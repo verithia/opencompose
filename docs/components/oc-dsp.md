@@ -76,6 +76,16 @@ in `crossover/linear.rs`. The compressor uses `linear_frames_until_update` to
 consume sparse control events before splitting and preserves offsets into
 the original block for the sidechain and all other lanes.
 
+The host prepares the initial Linear response after setting the preset.
+During playback the splitter captures an immutable target at each control
+boundary and spreads the inverse transforms across four slots. At the next
+boundary it flushes pending input with the previous response pair and installs
+the complete bank. Both channels use the same real filters. Packing left and
+right into the real and imaginary parts during a blend keeps the number of
+forward FFTs at two. Reset cancels unfinished work. A caller without a
+preparation pass or with a different first automation point pays for the
+initial design on the first input block.
+
 The [crossover timing contract](../multiband.md#moving-a-crossover) applies
 to one-frame processing, normal host buffers and offline renders. Tests check
 the IIR state conversion against an independent integrator, the moving FIR

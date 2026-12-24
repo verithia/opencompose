@@ -103,8 +103,14 @@ The transient detector, per-band gain envelopes and delay lines keep running.
 
 Linear uses a clock tied to the input stream. At frames 0, 512, 1024 and so on,
 it reads the most recent target for each split, including writes on that frame.
-A shorter pulse entirely between reads can be skipped. A new response is
-needed only for the bands affected by a change. Each input sample contributes
+A shorter pulse entirely between reads can be skipped. After the initial
+setting, each change takes one interval to prepare and one to blend. At
+48 kHz a target arriving exactly on a boundary starts blending 10.67 ms later.
+A target just after that boundary waits almost 21.33 ms for the blend to
+start. The calculation is spread across the interval, one long inverse FFT
+per affected band. All bands switch together.
+
+Each input sample contributes
 to the old and new responses with complementary weights over 512 frames.
 The complete tail of that sample uses the same weights. Pending short blocks
 finish their overlap-add contribution before a response can be replaced.

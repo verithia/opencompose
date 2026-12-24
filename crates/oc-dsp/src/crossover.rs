@@ -785,6 +785,13 @@ impl MultibandCrossover {
         std::array::from_fn(|i| raw[i] + (active[i] - raw[i]) * fraction)
     }
 
+    /// Prepare the initial response once the preset is complete.
+    pub(crate) fn prepare_linear(&mut self) {
+        if self.phase.is_linear() {
+            self.linear.prepare();
+        }
+    }
+
     /// Maximum input span sharing the current linear crossover targets.
     pub(crate) fn linear_frames_until_update(&self) -> usize {
         self.linear.frames_until_update()

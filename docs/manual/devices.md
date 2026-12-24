@@ -162,10 +162,11 @@ Multiband splits the signal into `band_count` bands (`two_bands`,
 `48db`) and `phase_mode` (`minimum`, `dynamic`, `linear`). Use an automation
 clip to move an active crossover in Hz. Two bands use the first crossover,
 three use the first two, and four use all three. Minimum and Dynamic smooth
-the sweep. Linear reads the target every 512 input frames and blends the
-change over the next 512 frames (about 11 ms at 48 kHz). Very short changes
-between updates can be missed. Moving a crossover keeps the device delay
-and any sound still passing through the filters.
+the sweep. Linear checks the target every 512 input frames. It prepares the
+filters for one interval and blends the change over the next. Each interval
+lasts about 11 ms at 48 kHz. Very short changes between checks can be missed.
+Moving a crossover keeps the device delay and any sound still passing through
+the filters.
 
 Each band has
 `enabled`, `threshold`, `range`, `ratio`, `attack`, `release`, `knee`, `makeup`,

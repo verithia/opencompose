@@ -967,6 +967,11 @@ impl MultibandCompressor {
 }
 
 impl AudioEffect for MultibandCompressor {
+    fn prepare_block(&mut self, _max_frames: usize) -> Result<(), oc_audio::BlockPreparationError> {
+        self.crossover.prepare_linear();
+        Ok(())
+    }
+
     fn process_parallel(
         &mut self,
         buffer: &mut [f32],
