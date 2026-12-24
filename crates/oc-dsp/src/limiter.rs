@@ -99,11 +99,34 @@ fn prepared_coefficients(phases: usize) -> &'static [f64] {
     TABLES[phases - 1].get_or_init(|| true_peak_coefficients_for(phases))
 }
 
+fn interpolated_peaks<const TAPS: usize, const PHASES: usize>(
+    history: &[[f64; 2]; TAPS],
+    position: usize,
+    table: &[[f64; PHASES]],
+    peaks: &mut [f64; 2],
+) {
+    let mut left = [0.0_f64; PHASES];
+    let mut right = [0.0_f64; PHASES];
+    // Read each stereo tap once and keep the independent phase sums
+    // adjacent for vectorization.
+    for (tap, coefficients) in table.iter().enumerate() {
+        let frame = history[(position + TAPS - tap) % TAPS];
+        for phase in 0..PHASES {
+            left[phase] += frame[0] * coefficients[phase];
+            right[phase] += frame[1] * coefficients[phase];
+        }
+    }
+    for phase in 0..PHASES {
+        peaks[0] = peaks[0].max(left[phase].abs());
+        peaks[1] = peaks[1].max(right[phase].abs());
+    }
+}
+
 /// Polyphase true-peak detector over interleaved stereo frames.
 pub struct TruePeakDetector {
     phases: usize,
     coeffs: &'static [f64],
-    history: [[f64; TRUE_PEAK_TAPS]; 2],
+    history: [[f64; 2]; TRUE_PEAK_TAPS],
     position: usize,
 }
 
@@ -128,30 +151,57 @@ impl TruePeakDetector {
         Self {
             phases: coeffs.len() / TRUE_PEAK_TAPS,
             coeffs,
-            history: [[0.0; TRUE_PEAK_TAPS]; 2],
+            history: [[0.0; 2]; TRUE_PEAK_TAPS],
             position: 0,
         }
     }
 
     /// Peak of each channel across every interpolated phase this frame.
     pub fn peak_stereo(&mut self, left: f32, right: f32) -> (f64, f64) {
-        self.history[0][self.position] = f64::from(left);
-        self.history[1][self.position] = f64::from(right);
-        let mut peak_l = f64::from(left.abs());
-        let mut peak_r = f64::from(right.abs());
-        for phase in 0..self.phases {
-            let (mut left_sum, mut right_sum) = (0.0_f64, 0.0_f64);
-            for tap in 0..TRUE_PEAK_TAPS {
-                let index = (self.position + TRUE_PEAK_TAPS - tap) % TRUE_PEAK_TAPS;
-                let coefficient = self.coeffs[tap * self.phases + phase];
-                left_sum += self.history[0][index] * coefficient;
-                right_sum += self.history[1][index] * coefficient;
+        self.peak_stereo_f64(f64::from(left), f64::from(right))
+    }
+
+    /// Preserve the precision of decoded buffers as well as the render tap.
+    pub fn peak_stereo_f64(&mut self, left: f64, right: f64) -> (f64, f64) {
+        self.history[self.position] = [left, right];
+        let mut peaks = [left.abs(), right.abs()];
+        // The standard oversampling factors share the output guard's tap
+        // traversal. Each phase still accumulates its taps in source order.
+        match self.phases {
+            4 => interpolated_peaks(
+                &self.history,
+                self.position,
+                self.coeffs.as_chunks::<4>().0,
+                &mut peaks,
+            ),
+            8 => interpolated_peaks(
+                &self.history,
+                self.position,
+                self.coeffs.as_chunks::<8>().0,
+                &mut peaks,
+            ),
+            16 => interpolated_peaks(
+                &self.history,
+                self.position,
+                self.coeffs.as_chunks::<16>().0,
+                &mut peaks,
+            ),
+            _ => {
+                for phase in 0..self.phases {
+                    let (mut l, mut r) = (0.0, 0.0);
+                    for tap in 0..TRUE_PEAK_TAPS {
+                        let index = (self.position + TRUE_PEAK_TAPS - tap) % TRUE_PEAK_TAPS;
+                        let coefficient = self.coeffs[tap * self.phases + phase];
+                        l += self.history[index][0] * coefficient;
+                        r += self.history[index][1] * coefficient;
+                    }
+                    peaks[0] = peaks[0].max(l.abs());
+                    peaks[1] = peaks[1].max(r.abs());
+                }
             }
-            peak_l = peak_l.max(left_sum.abs());
-            peak_r = peak_r.max(right_sum.abs());
         }
         self.position = (self.position + 1) % TRUE_PEAK_TAPS;
-        (peak_l, peak_r)
+        (peaks[0], peaks[1])
     }
 
     /// Peak across the two channels and every interpolated phase this frame.
@@ -167,7 +217,7 @@ impl TruePeakDetector {
 
     /// Clear the sample history and phase position.
     pub fn reset(&mut self) {
-        self.history = [[0.0; TRUE_PEAK_TAPS]; 2];
+        self.history = [[0.0; 2]; TRUE_PEAK_TAPS];
         self.position = 0;
     }
 }
@@ -504,24 +554,6 @@ impl OutputPeakGuard {
         self.channels.iter_mut().for_each(Detector::clear);
     }
 
-    fn interpolated_peaks(&self, table: &[[f64; OUTPUT_PEAK_PHASES]], peaks: &mut [f64; 2]) {
-        let mut left = [0.0_f64; OUTPUT_PEAK_PHASES];
-        let mut right = [0.0_f64; OUTPUT_PEAK_PHASES];
-        // Read each stereo tap once and keep the independent phase sums
-        // adjacent for vectorization.
-        for (tap, coefficients) in table.iter().enumerate() {
-            let frame = self.history[(self.position + OUTPUT_PEAK_TAPS - tap) % OUTPUT_PEAK_TAPS];
-            for phase in 0..OUTPUT_PEAK_PHASES {
-                left[phase] += frame[0] * coefficients[phase];
-                right[phase] += frame[1] * coefficients[phase];
-            }
-        }
-        for phase in 0..OUTPUT_PEAK_PHASES {
-            peaks[0] = peaks[0].max(left[phase].abs());
-            peaks[1] = peaks[1].max(right[phase].abs());
-        }
-    }
-
     fn limit(
         &mut self,
         input: [f64; 2],
@@ -544,9 +576,19 @@ impl OutputPeakGuard {
         for kernel in self.kernels {
             if max_sample * kernel.max_weight > trigger {
                 let mut interpolated = [0.0; 2];
-                self.interpolated_peaks(&kernel.coarse, &mut interpolated);
+                interpolated_peaks(
+                    &self.history,
+                    self.position,
+                    &kernel.coarse,
+                    &mut interpolated,
+                );
                 if interpolated[0].max(interpolated[1]) + max_sample * kernel.max_delta > trigger {
-                    self.interpolated_peaks(&kernel.fine, &mut interpolated);
+                    interpolated_peaks(
+                        &self.history,
+                        self.position,
+                        &kernel.fine,
+                        &mut interpolated,
+                    );
                 }
                 peaks[0] = peaks[0].max(interpolated[0]);
                 peaks[1] = peaks[1].max(interpolated[1]);
@@ -2069,6 +2111,38 @@ mod tests {
                     .map(|c| c.to_bits())
                     .eq(fresh.iter().map(|c| c.to_bits()))
             );
+        }
+    }
+
+    #[test]
+    fn stereo_phase_sums_match_the_scalar_detector_across_wrap_and_reset() {
+        for phases in 1..=TRUE_PEAK_MAX_PHASES {
+            let mut detector = TruePeakDetector::with_phases(phases);
+            let coefficients = true_peak_coefficients_for(phases);
+            for pass in 0..2 {
+                detector.reset();
+                let mut history = [[0.0; 2]; TRUE_PEAK_TAPS];
+                for n in 0..3 * TRUE_PEAK_TAPS {
+                    let t = (n + pass) as f64;
+                    let input = [(t * 0.41).sin(), (t * 1.73).cos()];
+                    history.rotate_right(1);
+                    history[0] = input;
+                    let mut expected = input.map(f64::abs);
+                    for phase in 0..phases {
+                        for ch in 0..2 {
+                            let mut sum = 0.;
+                            for (tap, frame) in history.iter().enumerate() {
+                                sum += frame[ch] * coefficients[tap * phases + phase];
+                            }
+                            expected[ch] = expected[ch].max(sum.abs());
+                        }
+                    }
+                    assert_eq!(
+                        detector.peak_stereo_f64(input[0], input[1]),
+                        (expected[0], expected[1])
+                    );
+                }
+            }
         }
     }
 

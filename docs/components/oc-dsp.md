@@ -114,6 +114,14 @@ the IIR state conversion against an independent integrator, the moving FIR
 against two static responses, and authored sweeps against actual band energy.
 Retuning must preserve latency, flush no audible history and allocate nothing.
 
+## True-peak measurements
+
+The limiter, export checks and decoded audio analysis use the same
+`TruePeakDetector`. The detector and the output guard traverse each stereo
+tap once and accumulate the interpolation phases side by side. Independent
+channel pairs start with empty history. Offline analysis drains the final
+interpolation window with silence and keeps decoded samples at full precision.
+
 ## Exact references and portable laws
 
 The DeEsser defaults, multiband pre-lookahead defaults and FDN brightness tests

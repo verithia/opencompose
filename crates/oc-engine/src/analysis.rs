@@ -1275,7 +1275,7 @@ pub(crate) fn measure_stereo_interleaved_cancellable(
     )
 }
 
-use oc_dsp::limiter::{TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, TruePeakDetector, true_peak_coefficients};
+use oc_dsp::limiter::{TRUE_PEAK_TAPS, TruePeakDetector};
 pub use oc_dsp::loudness::{
     CEILING_LUFS, FLOOR_LUFS, LOUDNESS_OFFSET_LU, SHORT_TERM_SECONDS, ShortTermLoudness,
 };
@@ -1287,34 +1287,6 @@ fn finish_true_peak(mut peak: f64, mut push_silence: impl FnMut() -> f64) -> f64
         peak = peak.max(push_silence());
     }
     peak
-}
-
-fn true_peak_channel_peak(channel: &[f64], coeffs: &[f64]) -> f64 {
-    if channel.is_empty() {
-        return 0.0;
-    }
-    let mut history = [0.0_f64; TRUE_PEAK_TAPS];
-    let mut position = 0;
-    let mut push = |sample: f64| {
-        history[position] = sample;
-        let mut peak = sample.abs();
-        for phase in 0..TRUE_PEAK_PHASES {
-            let mut sum = 0.0_f64;
-            for tap in 0..TRUE_PEAK_TAPS {
-                let index = (position + TRUE_PEAK_TAPS - tap) % TRUE_PEAK_TAPS;
-                sum += history[index] * coeffs[tap * TRUE_PEAK_PHASES + phase];
-            }
-            peak = peak.max(sum.abs());
-        }
-        position = (position + 1) % TRUE_PEAK_TAPS;
-        peak
-    };
-    let peak = channel
-        .iter()
-        .copied()
-        .map(&mut push)
-        .fold(0.0_f64, f64::max);
-    finish_true_peak(peak, || push(0.0))
 }
 
 /// 4x polyphase true-peak estimate in dBFS for interleaved stereo samples.
@@ -1341,12 +1313,21 @@ pub(crate) fn true_peak_dbfs_with_checkpoint(
 
 /// True-peak estimate for a decoded buffer of any channel count.
 pub fn true_peak_buffer(buffer: &AudioBuffer) -> f64 {
-    let coeffs = true_peak_coefficients();
-    let peak = buffer
-        .channels
-        .iter()
-        .map(|channel| true_peak_channel_peak(channel, &coeffs))
-        .fold(0.0_f64, f64::max);
+    let mut peak = 0.0_f64;
+    let mut detector = TruePeakDetector::new();
+    for pair in buffer.channels.chunks(2) {
+        detector.reset();
+        let left = &pair[0];
+        let right = pair.get(1).map_or(&[][..], Vec::as_slice);
+        for i in 0..left.len().max(right.len()) {
+            let (a, b) = detector.peak_stereo_f64(
+                left.get(i).copied().unwrap_or(0.0),
+                right.get(i).copied().unwrap_or(0.0),
+            );
+            peak = peak.max(a).max(b);
+        }
+        peak = finish_true_peak(peak, || detector.peak(0.0, 0.0));
+    }
     db(peak)
 }
 
@@ -3985,7 +3966,7 @@ mod tests {
             assert_eq!(estimate, true_peak_dbfs(&padded));
 
             let signal = stereo.chunks_exact(2).map(|frame| f64::from(frame[1]));
-            for count in [1, 2, 4] {
+            for count in [1, 2, 3, 4] {
                 let mut channels = vec![vec![0.0; stereo.len() / 2]; count - 1];
                 channels.push(signal.clone().collect());
                 let buffer = AudioBuffer {
