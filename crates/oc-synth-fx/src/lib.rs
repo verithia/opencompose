@@ -2420,6 +2420,7 @@ struct ConvolutionChannel {
     partitions: usize,
     ir_samples: usize,
     write_partition: usize,
+    valid_partitions: usize,
     input_block: Box<[f64]>,
     fill: usize,
     output_block: Box<[f64]>,
@@ -2438,6 +2439,7 @@ impl ConvolutionChannel {
             partitions: 1,
             ir_samples: CONV_BLOCK,
             write_partition: 0,
+            valid_partitions: 0,
             input_block: vec![0.0; CONV_BLOCK].into_boxed_slice(),
             fill: 0,
             output_block: vec![0.0; CONV_BLOCK].into_boxed_slice(),
@@ -2464,7 +2466,7 @@ impl ConvolutionChannel {
             let base = partition * CONV_BINS;
             self.spectra[base..base + CONV_BINS].copy_from_slice(&self.spectrum[..CONV_BINS]);
         }
-        self.history.fill(Complex::default());
+        self.valid_partitions = 0;
         self.overlap.fill(0.0);
         self.output_block.fill(0.0);
         self.input_block.fill(0.0);
@@ -2474,7 +2476,7 @@ impl ConvolutionChannel {
     }
 
     fn reset(&mut self) {
-        self.history.fill(Complex::default());
+        self.valid_partitions = 0;
         self.spectrum.fill(Complex::default());
         self.accum.fill(Complex::default());
         self.input_block.fill(0.0);
@@ -2514,21 +2516,31 @@ impl ConvolutionChannel {
         fft.forward(&mut self.spectrum);
         let base = self.write_partition * CONV_BINS;
         self.history[base..base + CONV_BINS].copy_from_slice(&self.spectrum[..CONV_BINS]);
-        self.accum.fill(Complex::default());
-        for partition in 0..self.partitions {
-            let ir_base = partition * CONV_BINS;
-            let input_base = ((self.write_partition + self.partitions - partition)
-                % self.partitions)
-                * CONV_BINS;
-            for bin in 0..CONV_BINS {
-                self.accum[bin] = self.accum[bin]
-                    .plus(self.spectra[ir_base + bin].times(self.history[input_base + bin]));
+        // The ring's true prefix after reset grows by one partition per
+        // hop. Walk the two contiguous runs from newest to oldest, so the
+        // inner products keep the original summation order without modulo.
+        self.valid_partitions = (self.valid_partitions + 1).min(self.partitions);
+        let active = &self.history[..self.partitions * CONV_BINS];
+        let (newer, older) = active.split_at(base + CONV_BINS);
+        let history = newer
+            .rchunks_exact(CONV_BINS)
+            .chain(older.rchunks_exact(CONV_BINS));
+        let accum = &mut self.accum[..CONV_BINS];
+        accum.fill(Complex::default());
+        for (ir, input) in self
+            .spectra
+            .chunks_exact(CONV_BINS)
+            .zip(history)
+            .take(self.valid_partitions)
+        {
+            for ((sum, a), b) in accum.iter_mut().zip(ir).zip(input) {
+                *sum += *a * *b;
             }
         }
         self.accum[0].im = 0.0;
         self.accum[CONV_BLOCK].im = 0.0;
         for bin in 1..CONV_BLOCK {
-            self.accum[2 * CONV_BLOCK - bin] = self.accum[bin].conjugate();
+            self.accum[2 * CONV_BLOCK - bin] = self.accum[bin].conj();
         }
         fft.inverse(&mut self.accum);
         for index in 0..CONV_BLOCK {

@@ -1854,7 +1854,7 @@ fn inter_harmonic_floor(samples: &[f64], f0: f64) -> f64 {
     10.0 * (inter.max(1e-300) / harmonic.max(1e-300)).log10()
 }
 
-/// The run-split, tier-unrolled window has to read exactly the taps the
+/// The padded, tier-unrolled window has to read exactly the taps the
 /// modulo form reads, at every tier and at levels narrower than the kernel.
 #[test]
 fn readout_window_reads_the_taps_the_modulo_form_reads() {
@@ -1887,17 +1887,22 @@ fn readout_window_reads_the_taps_the_modulo_form_reads() {
     }
 
     for (tier, &taps) in READOUT_TAPS.iter().enumerate() {
-        for &level_len in &[4usize, 8, 16, 32, 64, 256] {
+        for &level_len in &[1usize, 2, 4, 8, 16, 32, 64, 256] {
             let block: Vec<f64> = (0..level_len)
                 .map(|index| ((index as f64) * 0.618_033_988_75).sin())
                 .collect();
             let table = &readout_tables()[tier][3];
+            let padded = super::pad_readout_frames(&block, level_len, taps);
             assert_eq!(table.taps, taps);
             for step in 0..64 {
                 // Wrapped and unwrapped phases, so both branches of the wrap
                 // helper are read against the same reference.
-                for phase in [step as f64 / 64.0, step as f64 / 64.0 - 0.25] {
-                    let actual = table.read(&block, level_len, phase);
+                for phase in [
+                    step as f64 / 64.0,
+                    step as f64 / 64.0 - 0.25,
+                    -f64::EPSILON / 8.0,
+                ] {
+                    let actual = table.read_padded(&padded, None, level_len, phase, 0.0);
                     let expected = modulo_read(table, &block, level_len, phase);
                     let scale = expected.abs().max(1e-12);
                     assert!(
@@ -1921,15 +1926,17 @@ fn two_frame_readout_matches_separate_reads_bit_for_bit() {
                 let second: Vec<f64> = (0..level_len)
                     .map(|index| (index as f64 * 0.271).cos())
                     .collect();
+                let first = super::pad_readout_frames(&first, level_len, table.taps);
+                let second = super::pad_readout_frames(&second, level_len, table.taps);
                 for sample in 0..level_len {
                     for fraction in [0.0, 0.031_24, 0.031_26, 0.514, 0.999] {
                         let phase = (sample as f64 + fraction) / level_len as f64;
-                        let current = table.read(&first, level_len, phase);
-                        let next = table.read(&second, level_len, phase);
+                        let current = table.read_padded(&first, None, level_len, phase, 0.0);
+                        let next = table.read_padded(&second, None, level_len, phase, 0.0);
                         for mix in [0.001, 0.37, 0.999] {
                             let expected = current + (next - current) * mix;
                             let actual =
-                                table.read_frames(&first, Some(&second), level_len, phase, mix);
+                                table.read_padded(&first, Some(&second), level_len, phase, mix);
                             assert_eq!(actual.to_bits(), expected.to_bits());
                         }
                     }

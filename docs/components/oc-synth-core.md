@@ -39,8 +39,9 @@ code), `oc-synth-fx` (the rack after the voice sum) and `oc-device-schema`
 
 For continuous wavetable reads between two frames, the oscillator computes
 each interpolation coefficient once for both frames. It keeps independent
-sums in the same order as the scalar read. Wrapped windows use the general
-read path.
+sums in the same order as the scalar read. Built-in tables receive a cyclic extension
+after decimation so reads across a frame boundary stay contiguous. Imported
+tables retain their original polyphase reader and delay compensation.
 
 ## Rules
 

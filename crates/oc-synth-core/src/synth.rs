@@ -2548,7 +2548,8 @@ pub struct CustomWavetable {
 
 #[derive(Debug)]
 struct MipChain {
-    /// Level `l` holds `frame_count` blocks of `frame_size >> l` samples.
+    /// Imported tables and single-cycle banks are tightly packed. Each
+    /// default-bank frame also holds the cyclic guard of its readout tier.
     levels: Vec<Vec<f64>>,
 }
 
@@ -2599,6 +2600,7 @@ const READOUT_BETA: f64 = 4.0;
 /// interpolating between neighbours instead of wrapping back to delay zero.
 struct ReadoutTable {
     taps: usize,
+    #[cfg(test)]
     center: usize,
     rows: Box<[f64]>,
 }
@@ -2622,14 +2624,10 @@ impl ReadoutTable {
         }
         Self {
             taps,
+            #[cfg(test)]
             center,
             rows: rows.into_boxed_slice(),
         }
-    }
-
-    #[inline(always)]
-    fn read(&self, data: &[f64], level_len: usize, phase: f64) -> f64 {
-        self.read_frames(data, None, level_len, phase, 0.0)
     }
 
     /// Read one position against the position frame(s) it spans. `second` is the
@@ -2637,7 +2635,7 @@ impl ReadoutTable {
     /// read the same fractional delay, so the blended coefficient row is built
     /// once here instead of once per frame.
     #[inline(always)]
-    fn read_frames(
+    fn read_padded(
         &self,
         first: &[f64],
         second: Option<&[f64]>,
@@ -2649,16 +2647,16 @@ impl ReadoutTable {
         // coefficient blend and the dot product both unroll.
         match self.taps {
             READOUT_SHORT_TAPS => self
-                .read_frames_taps::<READOUT_SHORT_TAPS>(first, second, level_len, phase, frame_mix),
+                .read_padded_taps::<READOUT_SHORT_TAPS>(first, second, level_len, phase, frame_mix),
             READOUT_MID_TAPS => self
-                .read_frames_taps::<READOUT_MID_TAPS>(first, second, level_len, phase, frame_mix),
+                .read_padded_taps::<READOUT_MID_TAPS>(first, second, level_len, phase, frame_mix),
             _ => self
-                .read_frames_taps::<READOUT_LONG_TAPS>(first, second, level_len, phase, frame_mix),
+                .read_padded_taps::<READOUT_LONG_TAPS>(first, second, level_len, phase, frame_mix),
         }
     }
 
     #[inline(always)]
-    fn read_frames_taps<const TAPS: usize>(
+    fn read_padded_taps<const TAPS: usize>(
         &self,
         first: &[f64],
         second: Option<&[f64]>,
@@ -2669,146 +2667,65 @@ impl ReadoutTable {
         debug_assert_eq!(self.taps, TAPS);
         let phase_position = wrap_unit(phase) * level_len as f64;
         // Non-negative, so truncating the cast equals `floor` without its cost.
-        let mut first_sample = phase_position as usize;
-        if first_sample >= level_len {
-            first_sample -= level_len;
-        }
-        let fraction = phase_position - first_sample as f64;
+        let integral = phase_position as usize;
+        let fraction = phase_position - integral as f64;
+        // rem_euclid of a tiny negative value can round up to exactly 1.
+        let first_sample = if integral == level_len { 0 } else { integral };
         let row = fraction * READOUT_ROWS as f64;
         let row_index = row as usize;
         let row_mix = row - row_index as f64;
         let first_row = &self.rows[row_index * TAPS..][..TAPS];
         let second_row = &self.rows[(row_index + 1) * TAPS..][..TAPS];
-        let start = first_sample as isize - self.center as isize;
-        if let Some(second) = second
-            && start >= 0
-            && start as usize + TAPS <= level_len
-        {
-            let start = start as usize;
-            let first = &first[start..start + TAPS];
-            let second = &second[start..start + TAPS];
-            let mut current = [0.0; 4];
+        let first = &first[first_sample..][..TAPS];
+        let mut current = [0.0; 4];
+        if let Some(second) = second {
+            let second = &second[first_sample..][..TAPS];
             let mut next = [0.0; 4];
-            // Keep each frame's four accumulation chains while interpolating
-            // the coefficient and loading the tap window in the same loop.
+            const {
+                assert!(TAPS.is_multiple_of(4));
+            }
             for start in (0..TAPS).step_by(4) {
                 for lane in 0..4 {
-                    let index = start + lane;
-                    let coefficient =
-                        first_row[index] + (second_row[index] - first_row[index]) * row_mix;
-                    current[lane] += coefficient * first[index];
-                    next[lane] += coefficient * second[index];
+                    let i = start + lane;
+                    let c = first_row[i] + (second_row[i] - first_row[i]) * row_mix;
+                    current[lane] += c * first[i];
+                    next[lane] += c * second[i];
                 }
             }
-            let current = (current[0] + current[1]) + (current[2] + current[3]);
-            let next = (next[0] + next[1]) + (next[2] + next[3]);
-            return current + (next - current) * frame_mix;
-        }
-        let mut coefficients = [0.0; TAPS];
-        for (index, coefficient) in coefficients.iter_mut().enumerate() {
-            *coefficient = first_row[index] + (second_row[index] - first_row[index]) * row_mix;
-        }
-        let current = dot_window(&coefficients, start, level_len, first);
-        match second {
-            Some(second) => {
-                let next = dot_window(&coefficients, start, level_len, second);
-                current + (next - current) * frame_mix
-            }
-            None => current,
-        }
-    }
-}
-
-/// Dot a blended coefficient row against one block, wrapping the tap window.
-#[inline(always)]
-fn dot_window<const TAPS: usize>(
-    coefficients: &[f64; TAPS],
-    start: isize,
-    level_len: usize,
-    data: &[f64],
-) -> f64 {
-    if start >= 0 && start as usize + TAPS <= level_len {
-        let data = &data[start as usize..start as usize + TAPS];
-        let mut sum = [0.0; 4];
-        let mut index = 0;
-        while index + 4 <= TAPS {
-            sum[0] += coefficients[index] * data[index];
-            sum[1] += coefficients[index + 1] * data[index + 1];
-            sum[2] += coefficients[index + 2] * data[index + 2];
-            sum[3] += coefficients[index + 3] * data[index + 3];
-            index += 4;
-        }
-        while index < TAPS {
-            sum[index & 3] += coefficients[index] * data[index];
-            index += 1;
-        }
-        return (sum[0] + sum[1]) + (sum[2] + sum[3]);
-    }
-    let mut sum = [0.0; 4];
-    let len = level_len as isize;
-    // The window is [start, start + TAPS): one wrap covers it when a level is at
-    // least one window wide, narrower levels walk the modulo.
-    if level_len >= TAPS {
-        let mut offset = 0;
-        let mut start = start;
-        if start < 0 {
-            let run = (-start) as usize;
-            let from = (len + start) as usize;
-            accumulate(&mut sum, &coefficients[..run], &data[from..from + run]);
-            offset = run;
-            start = 0;
-        }
-        let remaining = TAPS - offset;
-        if start + remaining as isize > len {
-            let head = (len - start) as usize;
-            let from = start as usize;
-            accumulate(
-                &mut sum,
-                &coefficients[offset..offset + head],
-                &data[from..from + head],
-            );
-            accumulate(
-                &mut sum,
-                &coefficients[offset + head..],
-                &data[..remaining - head],
-            );
+            let a = (current[0] + current[1]) + (current[2] + current[3]);
+            let b = (next[0] + next[1]) + (next[2] + next[3]);
+            a + (b - a) * frame_mix
         } else {
-            let from = start as usize;
-            accumulate(
-                &mut sum,
-                &coefficients[offset..],
-                &data[from..from + remaining],
-            );
-        }
-    } else {
-        let mut sample = start.rem_euclid(len) as usize;
-        for (index, &coefficient) in coefficients.iter().enumerate() {
-            sum[index & 3] += coefficient * data[sample];
-            sample += 1;
-            if sample == level_len {
-                sample = 0;
+            const {
+                assert!(TAPS.is_multiple_of(4));
             }
+            for start in (0..TAPS).step_by(4) {
+                for lane in 0..4 {
+                    let i = start + lane;
+                    let c = first_row[i] + (second_row[i] - first_row[i]) * row_mix;
+                    current[lane] += c * first[i];
+                }
+            }
+            (current[0] + current[1]) + (current[2] + current[3])
         }
     }
-    (sum[0] + sum[1]) + (sum[2] + sum[3])
 }
 
-/// Four independent accumulator chains: a single chain would stall on the
-/// floating-point add latency for every tap.
-#[inline(always)]
-fn accumulate(sum: &mut [f64; 4], coefficients: &[f64], data: &[f64]) {
-    let mut index = 0;
-    while index + 4 <= coefficients.len() {
-        sum[0] += coefficients[index] * data[index];
-        sum[1] += coefficients[index + 1] * data[index + 1];
-        sum[2] += coefficients[index + 2] * data[index + 2];
-        sum[3] += coefficients[index + 3] * data[index + 3];
-        index += 4;
+/// Pad each built-in frame once so a whole readout window is contiguous
+/// even for levels shorter than the kernel. Decimate before padding.
+fn pad_readout_frames(data: &[f64], len: usize, taps: usize) -> Vec<f64> {
+    debug_assert!(len > 0 && data.len().is_multiple_of(len));
+    let stride = len + taps - 1;
+    let center = (taps / 2 - 1) % len;
+    let mut padded = Vec::with_capacity(data.len() / len * stride);
+    for frame in data.chunks_exact(len) {
+        padded.extend((0..stride).map(|i| frame[(i + len - center) % len]));
     }
-    while index < coefficients.len() {
-        sum[index & 3] += coefficients[index] * data[index];
-        index += 1;
-    }
+    padded
+}
+
+fn readout_taps(level: usize) -> usize {
+    READOUT_TAPS[READOUT_TIER[level.min(MIP_LEVEL_LIMIT - 1)]]
 }
 
 fn readout_tables() -> &'static [[ReadoutTable; READOUT_BINS]; READOUT_TAPS.len()] {
@@ -2973,6 +2890,11 @@ impl CustomWavetable {
                 }
                 levels.push(data);
             }
+            if !self.imported_readout {
+                for (level, data) in levels.iter_mut().enumerate() {
+                    *data = pad_readout_frames(data, self.frame_size >> level, readout_taps(level));
+                }
+            }
             MipChain { levels }
         })
     }
@@ -3068,11 +2990,16 @@ impl CustomWavetable {
         let second_frame = (first_frame + 1).min(self.frame_count - 1);
         let frame_mix = frame_position - first_frame as f64;
         let data = &mips.levels[level];
-        let first_block = &data[first_frame * level_len..];
+        let stride = if self.imported_readout {
+            level_len
+        } else {
+            level_len + readout_taps(level) - 1
+        };
+        let first_block = &data[first_frame * stride..];
         let second_block = if frame_mix == 0.0 {
             None
         } else {
-            Some(&data[second_frame * level_len..])
+            Some(&data[second_frame * stride..])
         };
         if self.imported_readout {
             let first = read_polyphase(first_block, level_len, phase);
@@ -3086,7 +3013,7 @@ impl CustomWavetable {
         }
         // Both position frames read the same fractional delay, so the blended
         // coefficient row is built once here instead of once per frame.
-        readout_table(level, bin).read_frames(
+        readout_table(level, bin).read_padded(
             first_block,
             second_block,
             level_len,
@@ -3788,6 +3715,17 @@ impl Voice {
     }
 
     fn tick_envelopes(&mut self, steps: &EnvelopeSteps, curves: &[EnvelopeCurve; 4]) -> bool {
+        if self.amplitude_stage == EnvStage::Sustain
+            && self.filter_stage == EnvStage::Sustain
+            && self.env3_stage == EnvStage::Sustain
+            && self.env4_stage == EnvStage::Sustain
+        {
+            self.amplitude_level = steps.amplitude.sustain;
+            self.filter_level = steps.filter.sustain;
+            self.env3_level = steps.env3.sustain;
+            self.env4_level = steps.env4.sustain;
+            return true;
+        }
         // A scale of 1 leaves the step bit-identical, so an undamped patch
         // renders exactly as it did before `amp.damping` existed. The scales are
         // time multipliers, so they divide the phase advance.
@@ -4282,6 +4220,7 @@ fn unison_voice_weights(count: usize) -> [f64; MAX_UNISON_VOICES] {
 struct LfoRuntime {
     /// Refreshed with the modulation increments after live patch edits.
     triangle: bool,
+    direct_triangle: bool,
     output: f64,
     /// One-pole state for the per-LFO `Smooth` parameter.
     smooth_state: f64,
@@ -4320,7 +4259,32 @@ impl LfoRuntime {
     }
 }
 
+/// Level routes operate in the square-root domain. Convert on patch writes,
+/// then share the unmodulated values across all notes and samples.
+#[derive(Clone, Copy)]
+struct LevelSlots {
+    a: f64,
+    b: f64,
+    c: f64,
+    sub: f64,
+    noise: f64,
+}
+
+impl LevelSlots {
+    fn from_patch(patch: &SynthPatch) -> Self {
+        let slot = |level: f64| level.max(AMPLITUDE_FRACTION.min).sqrt();
+        Self {
+            a: slot(patch.oscillator_a_level),
+            b: slot(patch.oscillator_b_level),
+            c: slot(patch.oscillator_c_level),
+            sub: slot(patch.sub_level),
+            noise: slot(patch.noise_level),
+        }
+    }
+}
+
 pub struct OpenSynth {
+    level_slots: LevelSlots,
     arpeggiators: Option<[arpeggiator::Arpeggiator; 16]>,
     arp_sample_rate: u32,
     patch: SynthPatch,
@@ -4991,6 +4955,7 @@ impl OpenSynth {
                 })
             }),
             arp_sample_rate: 48000,
+            level_slots: LevelSlots::from_patch(&patch),
             patch,
             voices: Vec::with_capacity(MAX_VOICES),
             spare_voices: Vec::with_capacity(MAX_VOICES),
@@ -6072,6 +6037,7 @@ impl OpenSynth {
     }
 
     fn refresh_parameter_caches(&mut self, name: &str) {
+        self.level_slots = LevelSlots::from_patch(&self.patch);
         if name.starts_with("mod.") {
             self.refresh_active_mod_routes();
         }
@@ -6563,15 +6529,34 @@ impl OpenSynth {
     fn rebuild_lfo_runtime(&mut self, sample_rate: u32) {
         let sr = sample_rate.max(1) as f64;
         for index in 0..10 {
-            let (smooth, shape) = if index == 0 {
-                (self.patch.lfo_smooth, &self.patch.lfo_shape)
+            let (smooth, shape, bend, rise, delay) = if index == 0 {
+                (
+                    self.patch.lfo_smooth,
+                    &self.patch.lfo_shape,
+                    self.patch.lfo_bend,
+                    self.patch.lfo_rise,
+                    self.patch.lfo_delay,
+                )
             } else {
                 let settings = &self.patch.extra_lfos[index - 1];
-                (settings.smooth, &settings.shape)
+                (
+                    settings.smooth,
+                    &settings.shape,
+                    settings.bend,
+                    settings.rise,
+                    settings.delay,
+                )
             };
+            let kind = self.lfo_shape_type(index);
             let runtime = &mut self.lfo_runtime[index];
             runtime.triangle = shape.is_triangle();
             runtime.smooth_coeff = smoothing_coefficient(smooth, MAX_LFO_SMOOTH_SECONDS, sr);
+            runtime.direct_triangle = runtime.triangle
+                && matches!(kind, LfoShapeType::Curve | LfoShapeType::Path)
+                && bend == 0.0
+                && delay <= 0.0
+                && rise <= 0.0
+                && runtime.smooth_coeff >= 1.0;
         }
     }
 
@@ -6844,6 +6829,20 @@ impl OpenSynth {
     /// Shape every LFO for the current sample; the voice loop only reads outputs.
     fn update_lfo_runtime(&mut self, inv_sample_rate: f64) {
         for index in 0..10 {
+            // Straight triangles still advance all state. A live edit can
+            // enable a fade or smoothing on the following frame.
+            let runtime = &mut self.lfo_runtime[index];
+            runtime.age += inv_sample_rate;
+            if runtime.direct_triangle {
+                let phase = if index == 0 {
+                    self.lfo_phase
+                } else {
+                    self.extra_lfo_phases[index - 1]
+                };
+                runtime.output = triangle_value(phase);
+                runtime.smooth_state = runtime.output;
+                continue;
+            }
             let (shape_type, phase, hold, rise, delay, bend) = if index == 0 {
                 (
                     self.patch.lfo_shape_type,
@@ -6869,7 +6868,6 @@ impl OpenSynth {
             } else {
                 &self.patch.extra_lfos[index - 1].shape
             };
-            self.lfo_runtime[index].age += inv_sample_rate;
             let phase = warp_lfo_phase(phase, bend);
             let shaped = match shape_type {
                 // A three-point path uses the same linear segments as a
@@ -6980,10 +6978,13 @@ impl OpenSynth {
         if let Some(player) = &mut self.sample_player {
             sample_owner_count = player.next_owned_stereo(sample_rate, &mut self.sample_scratch);
         }
+        let mut expired = false;
         for voice in &mut self.voices {
             if !voice.tick_envelopes(&self.envelope_steps, &self.envelope_curves) {
+                expired = true;
                 continue;
             }
+            expired |= voice.amplitude_stage == EnvStage::Release && voice.amplitude_level <= 0.0;
             let envelopes = [
                 voice.amplitude_level,
                 voice.filter_level,
@@ -7001,11 +7002,7 @@ impl OpenSynth {
             let mut pitch_semitones = bend + lfo_pitch + voice.note_expression.tuning;
             // Level slots are gains, so a level route adds in the amplitude
             // domain: L^2 restores the gain the patch stores.
-            let mut oscillator_mix = self
-                .patch
-                .oscillator_b_level
-                .max(AMPLITUDE_FRACTION.min)
-                .sqrt();
+            let mut oscillator_mix = self.level_slots.b;
             let mut resonance = self.patch.filter_resonance;
             let mut stereo_width = self.patch.stereo_width;
             let mut pulse_width_a = self.patch.oscillator_a_pulse_width;
@@ -7013,24 +7010,16 @@ impl OpenSynth {
             let mut wavetable_position_a = self.patch.oscillator_a_wavetable_position;
             let mut oscillator_b_tuning = self.patch.oscillator_b_semitones;
             let mut filter_drive = self.patch.filter_drive;
-            let mut oscillator_c_level = self
-                .patch
-                .oscillator_c_level
-                .max(AMPLITUDE_FRACTION.min)
-                .sqrt();
+            let mut oscillator_c_level = self.level_slots.c;
             let mut wavetable_position_b = self.patch.oscillator_b_wavetable_position;
             let mut wavetable_position_c = self.patch.oscillator_c_wavetable_position;
             let mut filter2_cutoff_octaves = 0.0;
             let mut filter2_resonance = self.patch.filter2_resonance;
             let mut filter2_drive = self.patch.filter2_drive;
-            let mut oscillator_a_level = self
-                .patch
-                .oscillator_a_level
-                .max(AMPLITUDE_FRACTION.min)
-                .sqrt();
-            let mut noise_level = self.patch.noise_level.max(AMPLITUDE_FRACTION.min).sqrt();
+            let mut oscillator_a_level = self.level_slots.a;
+            let mut noise_level = self.level_slots.noise;
             // The slot parameter is sqrt-normalised: L^2 restores the linear knob.
-            let mut sub_level = self.patch.sub_level.max(AMPLITUDE_FRACTION.min).sqrt();
+            let mut sub_level = self.level_slots.sub;
             let mut filter_wet = self.patch.filter_wet;
             let mut filter2_wet = self.patch.filter2_wet;
             let mut warp_a = self.patch.oscillator_a_warp_amount;
@@ -7897,9 +7886,11 @@ impl OpenSynth {
         self.sub_free_phase = (self.sub_free_phase + self.last_sub_increment).fract();
         // A late-jump attack can sit at exactly 0 for many samples; only a
         // finished release ends the voice.
-        self.retain_voices(|voice| {
-            voice.amplitude_stage != EnvStage::Release || voice.amplitude_level > 0.0
-        });
+        if expired {
+            self.retain_voices(|voice| {
+                voice.amplitude_stage != EnvStage::Release || voice.amplitude_level > 0.0
+            });
+        }
         if sample_owner_count > 0 {
             self.prune_sample_owners();
         }
@@ -8975,9 +8966,9 @@ fn default_boundary_slopes()
             for (bin, row) in slopes[level].iter_mut().enumerate() {
                 let table = readout_table(level, bin);
                 for (frame, slope) in row.iter_mut().enumerate() {
-                    let block = &data[frame * level_len..];
-                    let after = table.read(block, level_len, epsilon);
-                    let before = table.read(block, level_len, 1.0 - epsilon);
+                    let block = &data[frame * (level_len + table.taps - 1)..];
+                    let after = table.read_padded(block, None, level_len, epsilon, 0.);
+                    let before = table.read_padded(block, None, level_len, 1.0 - epsilon, 0.);
                     *slope = (after - before) / (2.0 * epsilon);
                 }
             }

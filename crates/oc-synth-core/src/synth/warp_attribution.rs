@@ -187,15 +187,17 @@ fn readout_cost_probe() {
     let second: Vec<f64> = default_shapes_table().samples[256..512].to_vec();
     for (tier, &taps) in READOUT_TAPS.iter().enumerate() {
         let table = &readout_tables()[tier][4];
+        let first = pad_readout_frames(&block, block.len(), taps);
+        let next = pad_readout_frames(&second, block.len(), taps);
         bench(&format!("built-in read, {taps:2} taps"), volume, |phase| {
-            table.read(&block, block.len(), phase)
+            table.read_padded(&first, None, block.len(), phase, 0.0)
         });
         // The audio path reads the next position frame too, which shares the
         // blended coefficient row.
         bench(
             &format!("built-in read, {taps:2} taps, two frames"),
             volume,
-            |phase| table.read_frames(&block, Some(&second), block.len(), phase, 0.37),
+            |phase| table.read_padded(&first, Some(&next), block.len(), phase, 0.37),
         );
     }
 }
