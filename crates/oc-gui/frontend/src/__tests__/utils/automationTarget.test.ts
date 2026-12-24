@@ -18,6 +18,9 @@ it.each([
   ["de-esser", "band_processing", "lookahead"],
   ["limiter", "true_peak", "lookahead"],
   ["multiband", "phase_mode", "lookahead"],
+  ["multiband", "band_count", "band1_ratio_below"],
+  ["multiband", "slope", "band1_threshold_below"],
+  ["multiband", "crossover_1", "band1_threshold"],
   ["tuner", "mode", "amount"],
   ["dynamic-eq", "oversample_fir", "oversample"],
 ])("keeps %s %s static and %s available for automation", (deviceId, fixed, live) => {

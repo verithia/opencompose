@@ -68,7 +68,7 @@ Automation clips and control links cannot target these settings.
 | Dynamic EQ | `oversample_fir` |
 | De-esser | `band_processing` |
 | Limiter | `true_peak` |
-| Multiband | `phase_mode` |
+| Multiband | `phase_mode`, `band_count`, `slope`, `crossover_1` through `crossover_3` |
 | Tuner | `mode` |
 
 You can still automate lookahead. The mixer reserves 20 ms for an automated
@@ -161,7 +161,12 @@ Multiband splits the signal into `band_count` bands (`two_bands`,
 `three_bands`, `four_bands`) at `crossover_1..3`, with `slope` (`6db` to
 `48db`) and `phase_mode` (`minimum`, `dynamic`, `linear`). Each band has
 `enabled`, `threshold`, `range`, `ratio`, `attack`, `release`, `knee`, `makeup`,
-`lookahead`, `solo` and `mute`. `mix` blends the whole device.
+`lookahead`, `solo` and `mute`. To lift quiet sounds, set `threshold_below`
+and `ratio_below` on the band and use a positive `range`. For example,
+`band1_threshold_below=-40dB, band1_ratio_below=2, band1_range=6dB`
+limits the lift to 6 dB. At partial `mix`, the dry and processed bands
+share the same crossover phase. Zero mix returns the original input with
+the device delay.
 
 - A static `lookahead` of zero adds no delay beyond the crossover. All bands
   share the device delay. A band's own `lookahead` moves its detector tap

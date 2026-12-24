@@ -1240,11 +1240,11 @@ pub static DEVICES: &[DeviceSchema] = &[
         category: DeviceCategory::Dynamics,
         params: &[
             with_description(
-                enum_param("band_count", "Band Count", &MULTIBAND_COUNTS, 0),
+                enum_param("band_count", "Band Count", &MULTIBAND_COUNTS, 0).static_only(),
                 "Two to four bands; the active splits are the first N-1 crossovers.",
             ),
             with_description(
-                enum_param("slope", "Slope", &MULTIBAND_SLOPES, 2),
+                enum_param("slope", "Slope", &MULTIBAND_SLOPES, 2).static_only(),
                 "Butterworth/Linkwitz-Riley slope of every split.",
             ),
             with_description(
@@ -1260,7 +1260,8 @@ pub static DEVICES: &[DeviceSchema] = &[
                     20_000.0,
                     1_000.0,
                     Log,
-                ),
+                )
+                .static_only(),
                 "Lowest split frequency.",
             ),
             with_description(
@@ -1272,7 +1273,8 @@ pub static DEVICES: &[DeviceSchema] = &[
                     20_000.0,
                     4_000.0,
                     Log,
-                ),
+                )
+                .static_only(),
                 "Second split frequency; used by three and four bands.",
             ),
             with_description(
@@ -1284,7 +1286,8 @@ pub static DEVICES: &[DeviceSchema] = &[
                     20_000.0,
                     10_000.0,
                     Log,
-                ),
+                )
+                .static_only(),
                 "Third split frequency; used by four bands.",
             ),
             with_description(
@@ -1309,7 +1312,7 @@ pub static DEVICES: &[DeviceSchema] = &[
                     0.0,
                     Linear,
                 ),
-                "Compander pivot; the gain law is zero at threshold.",
+                "Upper threshold for gain reduction. Knee rounds the transition.",
             ),
             with_description(
                 param("band1_range", "Band 1 Range", Db, -60.0, 60.0, 0.0, Linear),
@@ -1317,7 +1320,31 @@ pub static DEVICES: &[DeviceSchema] = &[
             ),
             with_description(
                 param("band1_ratio", "Band 1 Ratio", Ratio, 1.0, 20.0, 1.0, Log),
-                "Gain-law slope below and above threshold; 1:1 is neutral.",
+                "Downward compression ratio. Set Upward Ratio separately to lift quiet signals.",
+            ),
+            with_description(
+                param(
+                    "band1_threshold_below",
+                    "Band 1 Lower Threshold",
+                    Db,
+                    -60.0,
+                    0.0,
+                    -60.0,
+                    Linear,
+                ),
+                "Start lifting quiet signals below this level, capped at the upper threshold.",
+            ),
+            with_description(
+                param(
+                    "band1_ratio_below",
+                    "Band 1 Upward Ratio",
+                    Ratio,
+                    1.0,
+                    20.0,
+                    1.0,
+                    Log,
+                ),
+                "Use a positive range and a ratio above 1 to lift quiet signals.",
             ),
             with_description(
                 param("band1_attack", "Band 1 Attack", Ms, 0.1, 200.0, 10.0, Log),
@@ -1398,6 +1425,30 @@ pub static DEVICES: &[DeviceSchema] = &[
                 "Bipolar clamp on the gain change. +N allows +-N dB (boost quiet, cut loud); -N cuts only, at most N dB; 0 is neutral.",
             ),
             param("band2_ratio", "Band 2 Ratio", Ratio, 1.0, 20.0, 1.0, Log),
+            with_description(
+                param(
+                    "band2_threshold_below",
+                    "Band 2 Lower Threshold",
+                    Db,
+                    -60.0,
+                    0.0,
+                    -60.0,
+                    Linear,
+                ),
+                "Start lifting quiet signals below this level, capped at the upper threshold.",
+            ),
+            with_description(
+                param(
+                    "band2_ratio_below",
+                    "Band 2 Upward Ratio",
+                    Ratio,
+                    1.0,
+                    20.0,
+                    1.0,
+                    Log,
+                ),
+                "Use a positive range and a ratio above 1 to lift quiet signals.",
+            ),
             param("band2_attack", "Band 2 Attack", Ms, 0.1, 200.0, 10.0, Log),
             param(
                 "band2_release",
@@ -1456,6 +1507,30 @@ pub static DEVICES: &[DeviceSchema] = &[
                 "Bipolar clamp on the gain change. +N allows +-N dB (boost quiet, cut loud); -N cuts only, at most N dB; 0 is neutral.",
             ),
             param("band3_ratio", "Band 3 Ratio", Ratio, 1.0, 20.0, 1.0, Log),
+            with_description(
+                param(
+                    "band3_threshold_below",
+                    "Band 3 Lower Threshold",
+                    Db,
+                    -60.0,
+                    0.0,
+                    -60.0,
+                    Linear,
+                ),
+                "Start lifting quiet signals below this level, capped at the upper threshold.",
+            ),
+            with_description(
+                param(
+                    "band3_ratio_below",
+                    "Band 3 Upward Ratio",
+                    Ratio,
+                    1.0,
+                    20.0,
+                    1.0,
+                    Log,
+                ),
+                "Use a positive range and a ratio above 1 to lift quiet signals.",
+            ),
             param("band3_attack", "Band 3 Attack", Ms, 0.1, 200.0, 10.0, Log),
             param(
                 "band3_release",
@@ -1514,6 +1589,30 @@ pub static DEVICES: &[DeviceSchema] = &[
                 "Bipolar clamp on the gain change. +N allows +-N dB (boost quiet, cut loud); -N cuts only, at most N dB; 0 is neutral.",
             ),
             param("band4_ratio", "Band 4 Ratio", Ratio, 1.0, 20.0, 1.0, Log),
+            with_description(
+                param(
+                    "band4_threshold_below",
+                    "Band 4 Lower Threshold",
+                    Db,
+                    -60.0,
+                    0.0,
+                    -60.0,
+                    Linear,
+                ),
+                "Start lifting quiet signals below this level, capped at the upper threshold.",
+            ),
+            with_description(
+                param(
+                    "band4_ratio_below",
+                    "Band 4 Upward Ratio",
+                    Ratio,
+                    1.0,
+                    20.0,
+                    1.0,
+                    Log,
+                ),
+                "Use a positive range and a ratio above 1 to lift quiet signals.",
+            ),
             param("band4_attack", "Band 4 Attack", Ms, 0.1, 200.0, 10.0, Log),
             param(
                 "band4_release",
@@ -2708,7 +2807,12 @@ mod tests {
                 ("de-esser", "band_processing"),
                 ("dynamic-eq", "oversample_fir"),
                 ("limiter", "true_peak"),
+                ("multiband", "band_count"),
+                ("multiband", "crossover_1"),
+                ("multiband", "crossover_2"),
+                ("multiband", "crossover_3"),
                 ("multiband", "phase_mode"),
+                ("multiband", "slope"),
                 ("tuner", "mode"),
             ]
         );
@@ -3275,7 +3379,7 @@ mod tests {
     fn multiband_exposes_mode_slope_range_and_enable_controls() {
         let device = find_device("multiband").unwrap();
         assert_eq!(device.name, "Multiband Compander");
-        assert_eq!(device.params.len(), 57);
+        assert_eq!(device.params.len(), 65);
         let count = device.param("band_count").unwrap();
         assert_eq!(count.kind, ParamKind::Enum);
         assert_eq!(count.options, &["2 Bands", "3 Bands", "4 Bands"]);
@@ -3312,7 +3416,16 @@ mod tests {
                 .expect("missing enable");
             assert_eq!(enabled.kind, ParamKind::Bool);
             assert_eq!(enabled.default, 1.0);
-            for field in ["threshold", "ratio", "attack", "release", "knee", "makeup"] {
+            for field in [
+                "threshold",
+                "threshold_below",
+                "ratio",
+                "ratio_below",
+                "attack",
+                "release",
+                "knee",
+                "makeup",
+            ] {
                 let id = format!("band{band}_{field}");
                 assert!(device.param(&id).is_some(), "missing {id}");
             }

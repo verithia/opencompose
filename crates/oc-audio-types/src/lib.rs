@@ -304,6 +304,37 @@ pub struct AudioProcessContext<'a> {
     pub input: AudioProcessInput<'a>,
 }
 
+/// A slot's latency-compensated stereo input and one wet amount per frame.
+/// Amount zero includes hard bypass and must return the unfiltered dry frame.
+#[derive(Clone, Copy)]
+pub struct ParallelMix<'a> {
+    pub dry: &'a [f32],
+    pub wet: &'a [f32],
+}
+
+impl ParallelMix<'_> {
+    pub fn blend(self, output: &mut [f32]) {
+        debug_assert_eq!(self.dry.len(), output.len());
+        debug_assert_eq!(self.wet.len(), output.len() / 2);
+        for ((frame, dry), &wet) in output
+            .chunks_exact_mut(2)
+            .zip(self.dry.chunks_exact(2))
+            .zip(self.wet)
+        {
+            if wet == 1.0 {
+                continue;
+            }
+            for (sample, dry) in frame.iter_mut().zip(dry) {
+                *sample = if wet == 0.0 {
+                    *dry
+                } else {
+                    *dry * (1.0 - wet) + *sample * wet
+                };
+            }
+        }
+    }
+}
+
 /// A prepared stereo processor that renders one bounded block at a time.
 pub trait AudioEffect: Send {
     /// Maximum queued MIDI messages per prepared native block; zero refuses MIDI.
@@ -363,6 +394,20 @@ pub trait AudioEffect: Send {
             AudioProcessInput::Control(control) => {
                 self.process_with_control(buffer, control, context.sample_rate, transport);
             }
+        }
+    }
+
+    /// Devices whose neutral path rotates phase can mix against their own
+    /// aligned input while they still have access to the crossover outputs.
+    fn process_parallel(
+        &mut self,
+        buffer: &mut [f32],
+        context: AudioProcessContext<'_>,
+        mix: ParallelMix<'_>,
+    ) {
+        self.process_with_context(buffer, context);
+        if !self.processing_failed() {
+            mix.blend(buffer);
         }
     }
 

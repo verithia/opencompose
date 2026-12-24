@@ -24,6 +24,12 @@ allpasses and is flat in magnitude. The per-band delay stages are the lookahead
 line: they are all the same length, so the sum stays flat and only moves in
 time (see [Lookahead](#lookahead)).
 
+Minimum and Dynamic rotate phase. For a partial mix the device blends
+the processed bands with their unprocessed sum so they share the same
+phase. Insert wet and device mix multiply. Set either to zero or bypass
+the slot to hear the original input with the same delay. Linear mode
+aligns the dry signal by its exact sample delay.
+
 ## Crossover
 
 ### Slopes
@@ -160,16 +166,21 @@ material. Below `threshold_below` the boost is unchanged: a −40 dBFS band with
 
 ### Gain law and Range
 
-The static gain law is symmetric around the threshold:
+Each band has two thresholds. Above `threshold`, `ratio` sets the cut.
+Below `threshold_below`, `ratio_below` sets the lift. The effective lower
+threshold cannot pass the upper one. Both settings keep their authored
+values when automation crosses them. A ratio of 1 disables that direction.
 
-```
-slope = 1 - 1/ratio
-over  = level_db - threshold_db
-gain  = -slope * over          (with a quadratic soft knee of `knee` dB)
-```
+For a hard knee, the distance past either threshold is zero on the neutral
+side. A knee of width `k` replaces the corner with a quadratic tangent to both
+lines. For signed distance `d` between `-k/2` and `k/2`, use
+`(d + k/2)² / (2k)`. Count distance downwards for the lower threshold and
+upwards for the upper one. Multiply each distance by `1 - 1/ratio` for
+its direction and subtract the cut from the lift. The two knees can overlap.
 
-Positive gain means a boost below threshold; negative gain means a cut above
-threshold. `range` is a bipolar clamp on that gain change:
+For example, set `band1_threshold_below=-40dB`, `band1_ratio_below=2`
+and `band1_range=6dB`. A steady input at −50 dB requests 5 dB of lift.
+The range limits the resulting gain change.
 
 | Range | Clamp | Behaviour |
 |---|---|---|
@@ -246,8 +257,8 @@ behaviour:
 
 ```
 
-The enum is written by index in that line: `band1_detector=1` is `Key`, `0` is
-`In band`.
+Use `band1_detector=key` or `band1_detector=1` for the external key.
+Use `in_band` or `0` for the band's own signal.
 
 A measured probe with a 100 Hz + 5 kHz signal and a 1 kHz key: with the key
 loud, the 100 Hz band drops by more than 60 % while the 5 kHz band stays within
@@ -332,9 +343,11 @@ Per band (`N` = 1..4):
 | Id | Unit | Range | Default | Meaning |
 |---|---|---|---|---|
 | `bandN_enabled` | bool | 0/1 | 1 | Bypass this band's dynamic gain change and makeup. |
-| `bandN_threshold` | dB | −60–0 | 0 | Compander pivot. |
+| `bandN_threshold` | dB | −60–0 | 0 | Upper threshold for compression. |
 | `bandN_range` | dB | −60–+60 | 0 | Bipolar gain-change clamp (see above). |
-| `bandN_ratio` | ratio | 1–20 | 1 | Gain-law slope. |
+| `bandN_ratio` | ratio | 1–20 | 1 | Downward ratio. |
+| `bandN_threshold_below` | dB | −60–0 | −60 | Lower threshold for upward compression. |
+| `bandN_ratio_below` | ratio | 1–20 | 1 | Upward ratio. |
 | `bandN_attack` | ms | 0.1–200 | 10 | Fast-stage 63% time. |
 | `bandN_release` | ms | 10–2000 | 100 | Fast-stage release; slow stage is 3×. |
 | `bandN_knee` | dB | 0–24 | 6 | Soft-knee width. |
@@ -344,17 +357,13 @@ Per band (`N` = 1..4):
 | `bandN_mute` | bool | 0/1 | 0 | Drop this band from the sum; mute wins over solo. |
 | `bandN_detector` | enum | In band / Key | In band | `Key` takes this band's detector level from the audio key input instead of the split signal. |
 
-### Id compatibility
+### Automation and preparation
 
-`band_count`, `crossover_1..3`, `mix`, and every
-`bandN_threshold/ratio/attack/release/knee/makeup` are stable ids with fixed
-names and units, so stored projects keep loading. `detector` defaults to
-`Peak`. `bandN_ratio` is the compander slope inside the range clamp, so a
-non-zero `bandN_range` is needed for any gain change. `slope`, `phase_mode`, `bandN_range`,
-`bandN_enabled`, `lookahead`, `bandN_lookahead`, `bandN_solo` and `bandN_mute`
-default to the plain split-and-sum path: `lookahead = 0` and no solo or mute
-keep the render bit-identical to the stored digest, which
-`defaults_render_the_pre_lookahead_digest` pins.
+Set the phase, band count, slope and crossover frequencies on the device.
+The mixer prepares the new filters before audio starts. Linear mode splits
+each block once, then applies each band control at its scheduled sample.
+Each automated control has a bounded row of offsets. Two writes at one
+offset use the last value. A reset clears pending values.
 
 ## Latency
 
@@ -366,9 +375,9 @@ keep the render bit-identical to the stored digest, which
 
 `lookahead` is truncated to whole frames at the current sample rate, and the
 reported latency uses that same frame count, so 5 ms at 48 kHz is exactly 240
-frames and 1264 frames in Linear mode. Changing `lookahead` moves the reported
-latency, so the graph must be prepared again; a project that never sets it keeps
-the zero-latency IIR path.
+frames and 1264 frames in Linear mode. Editing a static `lookahead` prepares a new
+delay plan. Automation reserves 20 ms and moves the detector tap within
+that delay. The IIR path with a fixed zero lookahead has no latency.
 
 The linear reconstruction error after compensation is below 1e-9 in the
 crossover test and below 1e-6 through the full device (f32 output). With a
@@ -435,5 +444,5 @@ solo, and asserts zero allocations.
 - `lookahead_delays_the_dry_path_in_minimum_mode`
 - `per_band_lookahead_cannot_exceed_the_shared_line`
 - `per_band_lookahead_anticipates_that_bands_detector`
-- `defaults_render_the_pre_lookahead_digest`
+- `neutral_band_sums_have_stable_phase_across_mixes`
 - `four_bands_do_not_allocate_in_minimum_or_linear_mode` (oc-engine integration)

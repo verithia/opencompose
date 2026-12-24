@@ -326,9 +326,12 @@ impl Compander {
     /// Process one stereo frame. Never allocates.
     pub fn process_frame(&mut self, left: f64, right: f64) -> (f64, f64) {
         let split = self.crossover.process_frame(left, right);
+        let mut neutral = [0.0; 2];
         let mut wet_left = 0.0;
         let mut wet_right = 0.0;
         for (band, split) in self.bands.iter_mut().zip(split.iter()) {
+            neutral[0] += split[0];
+            neutral[1] += split[1];
             let gain_db = band.process(split[0], split[1]);
             let gain = db_to_linear(gain_db);
             wet_left += split[0] * gain;
@@ -338,9 +341,8 @@ impl Compander {
         wet_left *= makeup;
         wet_right *= makeup;
 
-        let mix = self.mix;
-        let mixed_left = left + (wet_left - left) * mix;
-        let mixed_right = right + (wet_right - right) * mix;
+        let [mixed_left, mixed_right] =
+            super::crossover::mix_bands([left, right], neutral, [wet_left, wet_right], self.mix);
         if self.limiter_enabled {
             self.limiter.process(mixed_left, mixed_right)
         } else {
@@ -553,6 +555,19 @@ mod tests {
         let latency = compander.latency_samples();
         let gain = level_db(&output, latency + frames / 2) - level_db(&input, frames / 2);
         assert!(gain.abs() < 0.05, "transparency gain {gain:+.3} dB");
+    }
+
+    #[test]
+    fn neutral_parallel_mix_preserves_the_band_sum_near_the_phase_reversal() {
+        let input = sine(550.0, 0.1, 4_800);
+        let wet = render(&mut quiet_compander(), &input);
+        for mix in [0.25, 0.5, 0.75] {
+            let mut compander = quiet_compander();
+            compander.set_param("mix", mix);
+            let output = render(&mut compander, &input);
+            assert!((level_db(&output, 2_400) - level_db(&input, 2_400)).abs() < 0.01);
+            assert!(output.iter().zip(&wet).all(|(a, b)| (a - b).abs() < 1e-10));
+        }
     }
 
     #[test]

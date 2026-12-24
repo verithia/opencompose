@@ -317,18 +317,7 @@ impl Compressor {
     fn static_gr_db(&self, input_db: f64) -> f64 {
         let slope = self.compression_slope;
         let over = input_db - self.threshold_db;
-        let gain = if self.knee_db <= 1.0e-7 {
-            over.max(0.0)
-        } else {
-            let half = self.knee_db / 2.0;
-            if over <= -half {
-                0.0
-            } else if over >= half {
-                over
-            } else {
-                half * ((over + half) / self.knee_db).powi(2)
-            }
-        };
+        let gain = super::detector::knee_excess(over, self.knee_db);
         (slope * gain).clamp(0.0, self.range_db)
     }
 

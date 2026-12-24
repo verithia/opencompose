@@ -24,6 +24,20 @@ use std::f64::consts::PI;
 
 /// Largest number of bands a crossover can split into.
 pub const MAX_BANDS: usize = 4;
+
+/// The unprocessed band sum has the same phase as the wet signal. Blending
+/// the raw input with an allpass instead would create a notch at each split.
+/// A fully dry or bypassed stage still returns the delay-aligned input.
+pub(crate) fn mix_bands(raw: [f64; 2], neutral: [f64; 2], wet: [f64; 2], amount: f64) -> [f64; 2] {
+    if amount <= 0.0 {
+        raw
+    } else if amount >= 1.0 {
+        wet
+    } else {
+        std::array::from_fn(|i| neutral[i] + (wet[i] - neutral[i]) * amount)
+    }
+}
+
 /// Lowest crossover frequency the design accepts.
 pub const MIN_FREQ_HZ: f64 = 20.0;
 /// Splits are clamped below this fraction of the sample rate.

@@ -334,6 +334,11 @@ fn graph_configuration_has_a_specific_diagnostic_and_requires_a_static_value() {
     for (device, control) in [
         ("de_esser", "band_processing"),
         ("multiband", "phase_mode"),
+        ("multiband", "band_count"),
+        ("multiband", "slope"),
+        ("multiband", "crossover_1"),
+        ("multiband", "crossover_2"),
+        ("multiband", "crossover_3"),
         ("tuner", "mode"),
         ("limiter", "true_peak"),
         ("dynamic_eq", "oversample_fir"),

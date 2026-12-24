@@ -160,6 +160,35 @@ mod control_units_tests {
     }
 
     #[test]
+    fn linear_multiband_uses_offsets_for_a_dense_lane_and_replays_after_reset() {
+        let text = source(
+            "multiband",
+            "phase_mode=linear, band_count=four_bands, band1_range=6dB, band1_ratio_below=2:1",
+            Some(("band1_threshold_below", "-50dB", "-20dB")),
+        );
+        let mut prepared = graph(&text);
+        let chain = &mut prepared.master_chain;
+        assert!(chain.effects[0].supports_param_offsets());
+        assert_eq!(chain.effects[0].get_param("band1_ratio_below"), Some(2.0));
+        let mut runs = [[0.001; BLOCK * 32]; 2];
+        let ops = crate::test_alloc::operations(|| {
+            for (i, samples) in runs.iter_mut().enumerate() {
+                if i != 0 {
+                    chain.reset();
+                }
+                for block in samples.chunks_exact_mut(BLOCK * 2) {
+                    chain.process(block, RATE);
+                }
+            }
+        });
+        assert_eq!(ops, 0);
+        assert_eq!(runs[0], runs[1]);
+        assert!(runs[0][2048..].iter().any(|x| x.abs() > 0.0009));
+        let last = chain.effects[0].get_param("band1_threshold_below").unwrap();
+        assert!((-50.0..-49.0).contains(&last) && last > -50.0, "{last}");
+    }
+
+    #[test]
     fn multiband_detector_labels_select_the_key_on_each_band() {
         for band in 1..=4 {
             let key = format!("band{band}_detector");

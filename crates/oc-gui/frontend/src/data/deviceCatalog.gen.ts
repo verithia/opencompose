@@ -3848,7 +3848,8 @@ export const DEVICE_CATALOG: DevicesCatalog = {
             "3 Bands",
             "4 Bands"
           ],
-          "description": "Two to four bands; the active splits are the first N-1 crossovers."
+          "description": "Two to four bands; the active splits are the first N-1 crossovers.",
+          "static_only": true
         },
         {
           "id": "slope",
@@ -3867,7 +3868,8 @@ export const DEVICE_CATALOG: DevicesCatalog = {
             "36 dB/oct",
             "48 dB/oct"
           ],
-          "description": "Butterworth/Linkwitz-Riley slope of every split."
+          "description": "Butterworth/Linkwitz-Riley slope of every split.",
+          "static_only": true
         },
         {
           "id": "phase_mode",
@@ -3896,7 +3898,8 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "default": 1000.0,
           "curve": "log",
           "steps": null,
-          "description": "Lowest split frequency."
+          "description": "Lowest split frequency.",
+          "static_only": true
         },
         {
           "id": "crossover_2",
@@ -3907,7 +3910,8 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "default": 4000.0,
           "curve": "log",
           "steps": null,
-          "description": "Second split frequency; used by three and four bands."
+          "description": "Second split frequency; used by three and four bands.",
+          "static_only": true
         },
         {
           "id": "crossover_3",
@@ -3918,7 +3922,8 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "default": 10000.0,
           "curve": "log",
           "steps": null,
-          "description": "Third split frequency; used by four bands."
+          "description": "Third split frequency; used by four bands.",
+          "static_only": true
         },
         {
           "id": "mix",
@@ -3963,7 +3968,7 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "default": 0.0,
           "curve": "linear",
           "steps": null,
-          "description": "Compander pivot; the gain law is zero at threshold."
+          "description": "Upper threshold for gain reduction. Knee rounds the transition."
         },
         {
           "id": "band1_range",
@@ -3985,7 +3990,29 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "default": 1.0,
           "curve": "log",
           "steps": null,
-          "description": "Gain-law slope below and above threshold; 1:1 is neutral."
+          "description": "Downward compression ratio. Set Upward Ratio separately to lift quiet signals."
+        },
+        {
+          "id": "band1_threshold_below",
+          "name": "Band 1 Lower Threshold",
+          "unit": "dB",
+          "min": -60.0,
+          "max": 0.0,
+          "default": -60.0,
+          "curve": "linear",
+          "steps": null,
+          "description": "Start lifting quiet signals below this level, capped at the upper threshold."
+        },
+        {
+          "id": "band1_ratio_below",
+          "name": "Band 1 Upward Ratio",
+          "unit": "ratio",
+          "min": 1.0,
+          "max": 20.0,
+          "default": 1.0,
+          "curve": "log",
+          "steps": null,
+          "description": "Use a positive range and a ratio above 1 to lift quiet signals."
         },
         {
           "id": "band1_attack",
@@ -4126,6 +4153,28 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "steps": null
         },
         {
+          "id": "band2_threshold_below",
+          "name": "Band 2 Lower Threshold",
+          "unit": "dB",
+          "min": -60.0,
+          "max": 0.0,
+          "default": -60.0,
+          "curve": "linear",
+          "steps": null,
+          "description": "Start lifting quiet signals below this level, capped at the upper threshold."
+        },
+        {
+          "id": "band2_ratio_below",
+          "name": "Band 2 Upward Ratio",
+          "unit": "ratio",
+          "min": 1.0,
+          "max": 20.0,
+          "default": 1.0,
+          "curve": "log",
+          "steps": null,
+          "description": "Use a positive range and a ratio above 1 to lift quiet signals."
+        },
+        {
           "id": "band2_attack",
           "name": "Band 2 Attack",
           "unit": "ms",
@@ -4257,6 +4306,28 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "steps": null
         },
         {
+          "id": "band3_threshold_below",
+          "name": "Band 3 Lower Threshold",
+          "unit": "dB",
+          "min": -60.0,
+          "max": 0.0,
+          "default": -60.0,
+          "curve": "linear",
+          "steps": null,
+          "description": "Start lifting quiet signals below this level, capped at the upper threshold."
+        },
+        {
+          "id": "band3_ratio_below",
+          "name": "Band 3 Upward Ratio",
+          "unit": "ratio",
+          "min": 1.0,
+          "max": 20.0,
+          "default": 1.0,
+          "curve": "log",
+          "steps": null,
+          "description": "Use a positive range and a ratio above 1 to lift quiet signals."
+        },
+        {
           "id": "band3_attack",
           "name": "Band 3 Attack",
           "unit": "ms",
@@ -4386,6 +4457,28 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "default": 1.0,
           "curve": "log",
           "steps": null
+        },
+        {
+          "id": "band4_threshold_below",
+          "name": "Band 4 Lower Threshold",
+          "unit": "dB",
+          "min": -60.0,
+          "max": 0.0,
+          "default": -60.0,
+          "curve": "linear",
+          "steps": null,
+          "description": "Start lifting quiet signals below this level, capped at the upper threshold."
+        },
+        {
+          "id": "band4_ratio_below",
+          "name": "Band 4 Upward Ratio",
+          "unit": "ratio",
+          "min": 1.0,
+          "max": 20.0,
+          "default": 1.0,
+          "curve": "log",
+          "steps": null,
+          "description": "Use a positive range and a ratio above 1 to lift quiet signals."
         },
         {
           "id": "band4_attack",

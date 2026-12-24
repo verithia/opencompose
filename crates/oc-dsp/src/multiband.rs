@@ -21,7 +21,7 @@ use super::AudioEffect;
 use super::crossover::{
     LINEAR_DELAY, LINEAR_MAX_BLOCK, MAX_BANDS, MultibandCrossover, PhaseMode, Slope,
 };
-use super::detector::db_to_linear;
+use super::detector::{db_to_linear, knee_excess};
 
 /// Lowest value a band range control accepts, in dB.
 pub const MIN_RANGE_DB: f64 = -60.0;
@@ -332,29 +332,13 @@ impl Band {
     /// Static gain change in dB: down-compression above `threshold`, up
     /// compression below `threshold_below`, neutral in between.
     fn gain_law(&self, level_db: f64) -> f64 {
-        if level_db < self.threshold_below_db {
-            let slope = 1.0 - 1.0 / self.ratio_below;
-            if slope > 0.0 {
-                return slope * (self.threshold_below_db - level_db);
-            }
-        }
-        let slope = 1.0 - 1.0 / self.ratio;
-        if slope <= 0.0 {
-            return 0.0;
-        }
-        let over = level_db - self.threshold_db;
-        let knee = self.knee_db;
-        if knee <= 0.0 {
-            return if over > 0.0 { -slope * over } else { 0.0 };
-        }
-        let half = 0.5 * knee;
-        if over > half {
-            -slope * (over - 0.25 * knee)
-        } else if over < -half {
-            0.0
-        } else {
-            -slope * over * over.abs() / knee
-        }
+        // Keep both authored values intact when two moving thresholds cross.
+        // Overlapping knees contribute continuously to the same gain target.
+        let lower = self.threshold_below_db.min(self.threshold_db);
+        let boost = (1.0 - self.ratio_below.recip()) * knee_excess(lower - level_db, self.knee_db);
+        let cut =
+            (1.0 - self.ratio.recip()) * knee_excess(level_db - self.threshold_db, self.knee_db);
+        boost - cut
     }
 
     fn process(&mut self, level_db: f64) -> f64 {
@@ -486,6 +470,14 @@ struct DetectorFrame {
     key: KeyLevel,
 }
 
+/// Only automated linear-phase controls need storage. Each registered name
+/// owns one bounded row. At most one value wins per frame, in writer order.
+struct LinearLane {
+    parameter: &'static str,
+    values: Box<[f64]>,
+    end: usize,
+}
+
 /// A band-split compressor with per-band threshold, ratio, time and makeup.
 pub struct MultibandCompressor {
     band_count: usize,
@@ -502,6 +494,7 @@ pub struct MultibandCompressor {
     in_left: Vec<f64>,
     in_right: Vec<f64>,
     linear_bands: Vec<f64>,
+    linear_lanes: Vec<LinearLane>,
     dry_left: Vec<f64>,
     dry_right: Vec<f64>,
     dry_pos: usize,
@@ -541,6 +534,7 @@ impl MultibandCompressor {
             in_left: vec![0.0; LINEAR_MAX_BLOCK],
             in_right: vec![0.0; LINEAR_MAX_BLOCK],
             linear_bands: vec![0.0; MAX_BANDS * 2 * LINEAR_MAX_BLOCK],
+            linear_lanes: Vec::new(),
             dry_left: vec![0.0; LINEAR_DELAY + capacity],
             dry_right: vec![0.0; LINEAR_DELAY + capacity],
             dry_pos: 0,
@@ -754,7 +748,12 @@ impl MultibandCompressor {
         !self.band_mute[index] && (!any_solo || self.band_solo[index])
     }
 
-    fn process_iir(&mut self, buffer: &mut [f32], sidechain: Option<&[[f32; 2]]>) {
+    fn process_iir(
+        &mut self,
+        buffer: &mut [f32],
+        sidechain: Option<&[[f32; 2]]>,
+        slot: Option<&[f32]>,
+    ) {
         let mut frame = 0;
         while frame + 1 < buffer.len() {
             let dry_left = buffer[frame] as f64;
@@ -762,12 +761,15 @@ impl MultibandCompressor {
             let split = self.crossover.process_frame(dry_left, dry_right);
             self.write_detectors(dry_left, dry_right, sidechain, frame / 2);
             let any_solo = self.any_solo();
+            let mut neutral = [0.0; 2];
             let mut wet_left = 0.0;
             let mut wet_right = 0.0;
             let mut max_gr: f64 = 0.0;
             for (index, &[split_left, split_right]) in split[..self.band_count].iter().enumerate() {
                 let [audio_left, audio_right, detector_left, detector_right] =
                     self.delay_band(index, split_left, split_right);
+                neutral[0] += audio_left;
+                neutral[1] += audio_right;
                 let level_db = self.detector_level_db(
                     index,
                     detector_left,
@@ -786,21 +788,13 @@ impl MultibandCompressor {
             }
             self.last_gr_db = max_gr;
             let (dry_left, dry_right) = self.dry_delayed(dry_left, dry_right, self.audio_delay());
-            let mix = self.mix;
-            let output_left = if mix >= 1.0 {
-                wet_left
-            } else if mix <= 0.0 {
-                dry_left
-            } else {
-                dry_left + (wet_left - dry_left) * mix
-            };
-            let output_right = if mix >= 1.0 {
-                wet_right
-            } else if mix <= 0.0 {
-                dry_right
-            } else {
-                dry_right + (wet_right - dry_right) * mix
-            };
+            let mix = self.mix * slot.map_or(1.0, |values| f64::from(values[frame / 2]));
+            let [output_left, output_right] = super::crossover::mix_bands(
+                [dry_left, dry_right],
+                neutral,
+                [wet_left, wet_right],
+                mix,
+            );
             buffer[frame] = output_left as f32;
             buffer[frame + 1] = output_right as f32;
             self.advance_delays();
@@ -824,6 +818,9 @@ impl MultibandCompressor {
     }
 
     fn process_linear(&mut self, buffer: &mut [f32], sidechain: Option<&[[f32; 2]]>) {
+        // The FIR kernels depend only on static parameters. Split once per
+        // block, then apply the queued controls at the original frame offsets.
+        let mut lanes = std::mem::take(&mut self.linear_lanes);
         let frames = buffer.len() / 2;
         let mut offset = 0;
         while offset < frames {
@@ -838,9 +835,15 @@ impl MultibandCompressor {
                 &mut self.linear_bands,
                 block,
             );
-            let any_solo = self.any_solo();
             let mut max_gr: f64 = 0.0;
             for frame in 0..block {
+                for lane in &mut lanes {
+                    let value = std::mem::replace(&mut lane.values[frame], f64::NAN);
+                    if value.is_finite() {
+                        self.set_param(lane.parameter, value);
+                    }
+                }
+                let any_solo = self.any_solo();
                 let dry_in_left = self.in_left[frame];
                 let dry_in_right = self.in_right[frame];
                 self.write_detectors(dry_in_left, dry_in_right, sidechain, offset + frame);
@@ -892,18 +895,45 @@ impl MultibandCompressor {
             self.last_gr_db = max_gr;
             offset += block;
         }
+        // A short final or transport-split block owns only its own events.
+        // Discard any over-scheduled points without clearing whole rows.
+        for lane in &mut lanes {
+            if frames < lane.end {
+                lane.values[frames..lane.end].fill(f64::NAN);
+            }
+            lane.end = 0;
+        }
+        self.linear_lanes = lanes;
     }
 
     fn process_input(&mut self, buffer: &mut [f32], sidechain: Option<&[[f32; 2]]>) {
         if self.phase.is_linear() {
             self.process_linear(buffer, sidechain);
         } else {
-            self.process_iir(buffer, sidechain);
+            self.process_iir(buffer, sidechain, None);
         }
     }
 }
 
 impl AudioEffect for MultibandCompressor {
+    fn process_parallel(
+        &mut self,
+        buffer: &mut [f32],
+        context: oc_audio::AudioProcessContext<'_>,
+        mix: oc_audio::ParallelMix<'_>,
+    ) {
+        if self.phase.is_linear() {
+            self.process_with_context(buffer, context);
+            mix.blend(buffer);
+            return;
+        }
+        let key = match context.input {
+            oc_audio::AudioProcessInput::Sidechain(samples) => Some(samples.as_chunks::<2>().0),
+            _ => None,
+        };
+        self.process_iir(buffer, key, Some(mix.wet));
+    }
+
     fn supports_sidechain(&self) -> bool {
         true
     }
@@ -923,6 +953,9 @@ impl AudioEffect for MultibandCompressor {
     }
 
     fn set_param(&mut self, name: &str, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
         match name {
             "band_count" => {
                 let bands = 2 + value.round().clamp(0.0, 2.0) as usize;
@@ -968,9 +1001,6 @@ impl AudioEffect for MultibandCompressor {
                 }
             }
             "lookahead" => {
-                if !value.is_finite() {
-                    return;
-                }
                 let ms = value.clamp(0.0, MAX_LOOKAHEAD_MS);
                 let frames = ((self.sample_rate as f64 * ms * 0.001) as usize)
                     .min(self.lookahead_capacity());
@@ -994,7 +1024,50 @@ impl AudioEffect for MultibandCompressor {
     fn prepare_parameter(&mut self, name: &str) -> Option<oc_audio::PreparedParameterHandle> {
         self.lookahead_reserved |=
             oc_device_schema::automation::reserves_latency("multiband", name);
+        if self.phase.is_linear()
+            && let Some(param) = oc_device_schema::find_device("multiband")?.param(name)
+            && !param.static_only
+            && !self
+                .linear_lanes
+                .iter()
+                .any(|lane| lane.parameter == param.id)
+        {
+            self.linear_lanes.push(LinearLane {
+                parameter: param.id,
+                values: vec![f64::NAN; LINEAR_MAX_BLOCK].into_boxed_slice(),
+                end: 0,
+            });
+        }
         None
+    }
+
+    fn supports_param_offsets(&self) -> bool {
+        self.phase.is_linear() && !self.linear_lanes.is_empty()
+    }
+
+    fn max_block_frames(&self) -> u32 {
+        if self.supports_param_offsets() {
+            LINEAR_MAX_BLOCK as u32
+        } else {
+            u32::MAX
+        }
+    }
+
+    fn queue_param_at(&mut self, name: &str, value: f64, offset: u32) -> bool {
+        let offset = offset as usize;
+        if !value.is_finite() || !self.phase.is_linear() || offset >= LINEAR_MAX_BLOCK {
+            return false;
+        }
+        let Some(lane) = self
+            .linear_lanes
+            .iter_mut()
+            .find(|lane| lane.parameter == name)
+        else {
+            return false;
+        };
+        lane.values[offset] = value;
+        lane.end = lane.end.max(offset + 1);
+        true
     }
 
     fn get_param(&self, name: &str) -> Option<f64> {
@@ -1043,6 +1116,10 @@ impl AudioEffect for MultibandCompressor {
 
     fn reset(&mut self) {
         self.crossover.reset();
+        for lane in &mut self.linear_lanes {
+            lane.values.fill(f64::NAN);
+            lane.end = 0;
+        }
         for band in &mut self.bands {
             band.reset();
         }
@@ -1157,6 +1234,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn two_knees_have_continuous_gain_and_slope_and_no_unrequested_lift() {
+        let mut band = Band::new(SR);
+        band.threshold_db = -20.0;
+        band.ratio = 4.0;
+        band.knee_db = 12.0;
+        for (input, gain) in [(-26.0, 0.0), (-20.0, -1.125), (-14.0, -4.5), (-8.0, -9.0)] {
+            assert_eq!(band.gain_law(input), gain);
+        }
+        for level in -90..=0 {
+            assert!(band.gain_law(level as f64) <= 0.0);
+        }
+        band.threshold_below_db = -40.0;
+        band.ratio_below = 2.0;
+        assert_eq!(band.gain_law(-40.0), 0.75);
+        assert_eq!(band.gain_law(-50.0), 5.0);
+        let step = 1.0e-5;
+        for edge in [-46.0, -34.0, -26.0, -14.0] {
+            let center = band.gain_law(edge);
+            let left = (center - band.gain_law(edge - step)) / step;
+            let right = (band.gain_law(edge + step) - center) / step;
+            assert!(
+                (left - right).abs() < 1e-6,
+                "knee at {edge}: {left} vs {right}"
+            );
+        }
+        band.knee_db = 0.0;
+        band.threshold_below_db = -10.0;
+        assert_eq!(band.gain_law(-20.0), 0.0);
+        assert_eq!(band.gain_law(-24.0), 2.0);
+        assert_eq!(band.gain_law(-16.0), -3.0);
     }
 
     #[test]
@@ -1455,6 +1565,35 @@ mod tests {
             worst = worst.max((actual - expected).abs());
         }
         assert!(worst < 1e-6, "linear reconstruction error was {worst}");
+    }
+
+    #[test]
+    fn parallel_mix_preserves_neutral_splits_and_the_exact_dry_endpoint() {
+        let mut input = sine(1_000.0, 0.1, 2_400);
+        input[1] = -0.3;
+        for phase in [PhaseMode::Minimum, PhaseMode::Dynamic] {
+            for slope in Slope::ALL {
+                for count in 2..=4 {
+                    let mut fx = compressor(count, slope, phase);
+                    let mut wet = input.clone();
+                    fx.process(&mut wet, SR);
+                    for mix in [0.0, 0.25, 0.5, 0.75] {
+                        fx.reset();
+                        fx.set_param("mix", mix);
+                        let mut output = input.clone();
+                        fx.process(&mut output, SR);
+                        let expected = if mix == 0.0 { &input } else { &wet };
+                        assert!(
+                            output
+                                .iter()
+                                .zip(expected)
+                                .all(|(a, b)| (a - b).abs() < 1e-6),
+                            "{phase:?}, {slope:?}, {count} bands, mix {mix}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1793,9 +1932,8 @@ mod tests {
     }
 
     #[test]
-    fn defaults_render_the_pre_lookahead_digest() {
-        // Pinned from the device before per-band lookahead and solo/mute
-        // existed: every default path must stay bit-identical.
+    fn neutral_band_sums_have_stable_phase_across_mixes() {
+        // A neutral split sums to the same allpass at any nonzero mix.
         let frames = 24_000;
         let mut input = Vec::with_capacity(frames * 2);
         for n in 0..frames {
@@ -1814,8 +1952,9 @@ mod tests {
         let mut expected_hashes = Vec::new();
         for (phase, mix, expected) in [
             (0.0, 1.0, 0x09ce_a6a1_7ea4_e4da_u64),
-            (0.0, 0.4, 0x3c68_e3d6_0d96_453c),
-            (1.0, 0.6, 0xb564_709f_55e4_4390),
+            (0.0, 0.4, 0x09ce_a6a1_7ea4_e4da),
+            (1.0, 1.0, 0x3cd0_3aa5_1e8c_bf9e),
+            (1.0, 0.6, 0x3cd0_3aa5_1e8c_bf9e),
             (
                 2.0,
                 1.0,
@@ -2172,8 +2311,7 @@ mod tests {
         input
     }
 
-    /// A device with one active band, built without touching `detector`, so the
-    /// digest pins the arithmetic the device had before the control existed.
+    /// Exercise the gain law on an active band without selecting a detector.
     fn active_low_band() -> MultibandCompressor {
         let mut device = compressor(2, Slope::Oct24, PhaseMode::Minimum);
         device.set_param("crossover_1", 120.0);
@@ -2199,23 +2337,22 @@ mod tests {
     }
 
     #[test]
-    fn detector_mode_is_off_by_default_and_keeps_the_pinned_digest() {
-        // Pinned from the render before the `detector` control existed. An
-        // active band, so the digest covers the gain law, not just the sum.
-        const PINNED: u64 = 0x9821_4045_5a67_e314;
+    fn default_detector_matches_explicit_peak_and_differs_from_programme() {
         let mut untouched = active_low_band();
         assert_eq!(untouched.get_param("detector"), Some(0.0));
-        assert_eq!(active_digest(&mut untouched), PINNED);
+        let default_digest = active_digest(&mut untouched);
+        // Pin a render with both ballistics and the quadratic knee active.
+        assert_eq!(default_digest, 0x2d19_7c11_657a_e473);
 
         let mut explicit = active_low_band();
         explicit.set_param("detector", 0.0);
-        assert_eq!(active_digest(&mut explicit), PINNED);
+        assert_eq!(active_digest(&mut explicit), default_digest);
 
         let mut programme = active_low_band();
         programme.set_param("detector", 1.0);
         assert_ne!(
             active_digest(&mut programme),
-            PINNED,
+            default_digest,
             "the programme mode must change the render"
         );
         assert_eq!(programme.get_param("detector"), Some(1.0));
@@ -2536,6 +2673,63 @@ mod tests {
             fx.process(&mut in_band, SR);
             assert_eq!(disconnected, in_band, "{phase:?}");
         }
+    }
+
+    #[test]
+    fn linear_automation_lands_after_one_split_with_no_stale_offsets_or_allocations() {
+        let mut fx = compressor(4, Slope::Oct24, PhaseMode::Linear);
+        for name in ["band1_makeup", "band1_makeup", "band1_mute", "crossover_1"] {
+            fx.prepare_parameter(name);
+        }
+        assert!(fx.supports_param_offsets());
+        assert_eq!(fx.linear_lanes.len(), 2);
+        assert!(!fx.queue_param_at("crossover_1", 200.0, 0));
+        assert!(!fx.queue_param_at("band1_makeup", 1.0, LINEAR_MAX_BLOCK as u32));
+        assert!(!fx.queue_param_at("band1_makeup", f64::NAN, 0));
+        fx.set_param("band1_solo", 1.0);
+        let input = sine(230.0, 0.1, LINEAR_MAX_BLOCK);
+        let mut reference = input.clone();
+        fx.process(&mut reference, SR);
+        let mut actual = input;
+        let makeup = |frame: usize| (frame % 19) as f64 - 9.0;
+        let ops = oc_test_support::operations(|| {
+            assert!(fx.queue_param_at("band1_mute", 1.0, 1200));
+            fx.reset();
+            for i in 0..LINEAR_MAX_BLOCK {
+                assert!(fx.queue_param_at("band1_makeup", -12.0, i as u32));
+                assert!(fx.queue_param_at("band1_makeup", makeup(i), i as u32));
+            }
+            assert!(fx.queue_param_at("band1_mute", 1.0, 1601));
+            assert!(fx.queue_param_at("band1_mute", 0.0, 1717));
+            fx.process(&mut actual, SR);
+        });
+        assert_eq!(ops, 0);
+        assert!(reference[2400..].iter().any(|x| x.abs() > 0.05));
+        for (i, (&plain, &out)) in reference.iter().zip(&actual).enumerate() {
+            let frame = i / 2;
+            let gain = if (1601..1717).contains(&frame) {
+                0.0
+            } else {
+                db_to_linear(makeup(frame))
+            };
+            assert!(
+                (f64::from(plain) * gain - f64::from(out)).abs() < 1e-6,
+                "frame {frame}"
+            );
+        }
+        assert_eq!(
+            fx.get_param("band1_makeup"),
+            Some(makeup(LINEAR_MAX_BLOCK - 1))
+        );
+        assert!(
+            fx.linear_lanes
+                .iter()
+                .all(|lane| lane.values.iter().all(|v| v.is_nan()))
+        );
+        assert!(fx.queue_param_at("band1_mute", 1.0, 17));
+        fx.process(&mut actual[..16], SR);
+        fx.process(&mut actual[..64], SR);
+        assert_eq!(fx.get_param("band1_mute"), Some(0.0));
     }
 
     #[test]

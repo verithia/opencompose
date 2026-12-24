@@ -736,7 +736,6 @@ impl AutomatedEffect {
                 position = chunk_end;
             }
             self.events = events;
-            self.blend_slot(buffer);
             return;
         }
 
@@ -778,15 +777,6 @@ impl AutomatedEffect {
             position = segment_end;
         }
         self.events = events;
-        self.blend_slot(buffer);
-    }
-
-    fn blend_slot(&self, buffer: &mut [f32]) {
-        if let Some(slot) = &self.slot
-            && !self.inner.processing_failed()
-        {
-            slot.blend(buffer);
-        }
     }
 
     fn process_chunk(
@@ -802,14 +792,17 @@ impl AutomatedEffect {
             Detector::Key(key) => AudioProcessInput::Sidechain(key),
             Detector::Control(control) => AudioProcessInput::Control(control),
         };
-        self.inner.process_with_context(
-            segment,
-            AudioProcessContext {
-                sample_rate: self.sample_rate,
-                transport,
-                input,
-            },
-        );
+        let context = AudioProcessContext {
+            sample_rate: self.sample_rate,
+            transport,
+            input,
+        };
+        if let Some(slot) = &self.slot {
+            self.inner
+                .process_parallel(segment, context, slot.span(position, chunk_end));
+        } else {
+            self.inner.process_with_context(segment, context);
+        }
     }
 }
 

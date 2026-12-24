@@ -151,22 +151,10 @@ impl SlotMix {
         weights[last..].fill(self.current.audible_wet());
     }
 
-    pub(super) fn blend(&self, buffer: &mut [f32]) {
-        for ((frame, dry), &wet) in buffer
-            .chunks_exact_mut(2)
-            .zip(self.dry.chunks_exact(2))
-            .zip(&self.wet_values)
-        {
-            if wet == 1.0 {
-                continue;
-            }
-            for (sample, dry) in frame.iter_mut().zip(dry) {
-                *sample = if wet == 0.0 {
-                    *dry
-                } else {
-                    *dry * (1.0 - wet) + *sample * wet
-                };
-            }
+    pub(super) fn span(&self, start: usize, end: usize) -> oc_audio::ParallelMix<'_> {
+        oc_audio::ParallelMix {
+            dry: &self.dry[start * 2..end * 2],
+            wet: &self.wet_values[start..end],
         }
     }
 }
@@ -200,6 +188,41 @@ mod tests {
         fn name(&self) -> &str {
             "latent gain"
         }
+    }
+
+    #[test]
+    fn slot_wet_uses_the_multiband_phase_reference_but_bypass_is_dry() {
+        let clock = Arc::new(ProjectClock::new(&Default::default()).unwrap());
+        let input: Vec<_> = (0..4_800)
+            .flat_map(|frame| {
+                let sample = ((frame as f32 * std::f32::consts::TAU) / 48.0).sin() * 0.1;
+                [sample, -sample]
+            })
+            .collect();
+        let render = |enabled: bool, slot: f64, mix: f64| {
+            let mut device = oc_dsp::multiband::MultibandCompressor::new(48_000);
+            device.set_param("lookahead", 2.0);
+            device.set_param("mix", mix);
+            device.set_param("band1_makeup", 6.0);
+            let mut fx =
+                AutomatedEffect::new(Box::new(device), Vec::new(), 48_000, None, clock.clone())
+                    .unwrap()
+                    .with_slot_mix(slot, enabled)
+                    .unwrap();
+            fx.prepare_block(313).unwrap();
+            let mut result = input.clone();
+            for chunk in result.chunks_mut(626) {
+                fx.process(chunk, 48_000);
+            }
+            result
+        };
+        let parallel = render(true, 0.5, 0.5);
+        let internal = render(true, 1.0, 0.25);
+        assert_eq!(parallel, internal);
+        let bypass = render(false, 1.0, 1.0);
+        assert_eq!(bypass, render(true, 0.0, 1.0));
+        assert_eq!(&bypass[..192], &[0.0; 192]);
+        assert_eq!(&bypass[192..], &input[..input.len() - 192]);
     }
 
     #[test]

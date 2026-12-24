@@ -12,7 +12,7 @@ pub mod wav;
 
 pub use oc_audio_types::{
     AudioEffect, AudioProcessContext, AudioProcessInput, BlockPreparationError, ChannelSymmetry,
-    ChannelSymmetryContext, MidiInputError, MidiInputEvent, MidiInputMessage,
+    ChannelSymmetryContext, MidiInputError, MidiInputEvent, MidiInputMessage, ParallelMix,
     PluginMusicalPosition, PluginTransport, PreparedParameterError, PreparedParameterHandle,
     PreparedParameterOutcome, PreparedParameterOwner, ProcessingFailureReport, TransportBlockError,
     TransportRangeError,
