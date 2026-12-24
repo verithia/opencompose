@@ -105,47 +105,76 @@ pub fn validate_project_mpe_params(params: &[(String, ParamValue)]) -> Result<()
     }
 }
 
+/// Effective project asset references in PROJECT_ASSET_KEYS order. The
+/// importer and request-local preparations use the same last assignments.
+pub fn project_patch_asset_paths(
+    params: &[(String, ParamValue)],
+) -> [Option<&ParamValue>; PROJECT_ASSET_KEYS.len()] {
+    let [native, foreign, root, wavetable] = PROJECT_ASSET_KEYS.map(|key| {
+        params
+            .iter()
+            .rev()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value)
+    });
+    [
+        native,
+        foreign,
+        foreign.and(root.filter(|value| matches!(value, ParamValue::String(_)))),
+        wavetable,
+    ]
+}
+
 /// Build a patch from preset parameters, including an external state or preset file.
 pub fn load_project_patch(
     params: &[(String, ParamValue)],
     root: Option<&std::path::Path>,
 ) -> Result<SynthPatch, String> {
+    apply_project_patch_params(load_project_patch_assets(params, root)?, params)
+}
+
+/// Resolve a patch's asset layer once so multiple lanes can share its media.
+pub fn load_project_patch_assets(
+    params: &[(String, ParamValue)],
+    root: Option<&std::path::Path>,
+) -> Result<SynthPatch, String> {
     let path = |value: &ParamValue| asset_path(value, root);
+    let [native, foreign, content_root, wavetable] = project_patch_asset_paths(params);
     let mut patch = SynthPatch::default();
-    if let Some((_, value)) = params
-        .iter()
-        .rev()
-        .find(|(k, _)| k == "open_synth_state_file")
-    {
+    if let Some(value) = native {
         patch = document::PatchDocument::read_at(&path(value)?)?;
     }
-    if let Some((_, value)) = params.iter().rev().find(|(k, _)| k == "serum_file") {
+    if let Some(value) = foreign {
         let file = path(value)?;
-        let content_root = params
-            .iter()
-            .rev()
-            .find(|(key, _)| key == "serum_root")
-            .and_then(|(_, value)| {
-                let ParamValue::String(text) = value else {
-                    return None;
-                };
-                let path = std::path::PathBuf::from(text);
-                Some(if path.is_absolute() {
-                    path
-                } else {
-                    root.map(|root| root.join(&path)).unwrap_or(path)
-                })
-            });
+        let content_root = content_root.and_then(|value| {
+            let ParamValue::String(text) = value else {
+                return None;
+            };
+            let path = std::path::PathBuf::from(text);
+            Some(if path.is_absolute() {
+                path
+            } else {
+                root.map(|root| root.join(&path)).unwrap_or(path)
+            })
+        });
         let content_root = content_root.or_else(|| foreign_preset::infer_content_root(&file));
         let preset = foreign_preset::ForeignPreset::load(&file)?;
         patch = preset.to_synth_patch(content_root.as_deref());
     }
-    if let Some((_, value)) = params.iter().rev().find(|(k, _)| k == "wavetable.file") {
+    if let Some(value) = wavetable {
         let file = path(value)?;
         patch.custom_wavetable = Some(CustomWavetable::load(
             file.to_str().ok_or("Synth resource path is not UTF-8")?,
         )?);
     }
+    Ok(patch)
+}
+
+/// Apply the exact lane overrides on top of the resolved asset layer.
+pub fn apply_project_patch_params(
+    mut patch: SynthPatch,
+    params: &[(String, ParamValue)],
+) -> Result<SynthPatch, String> {
     let numeric: Vec<_> = params
         .iter()
         .filter(|(key, _)| key != "wavetable.file")

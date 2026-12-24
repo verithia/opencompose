@@ -1,6 +1,8 @@
 //! Built-in synth and sampler track rendering.
 
 use super::*;
+use oc_synth::synth::SynthPatch;
+use std::sync::Arc;
 
 /// Bound the decoded assets kept between offline instruments. Each
 /// prepared voice owns its samples and survives eviction of the lookup map.
@@ -31,6 +33,7 @@ pub(super) fn validate_builtin_plugin_id(plugin_id: &str) -> Result<(), String> 
 /// Owned data for one built-in track render job.
 #[derive(Clone)]
 pub(super) struct BuiltinTrackJob {
+    pub(super) synth_base: Option<Arc<SynthPatch>>,
     pub(super) index: usize,
     pub(super) plugin_id: String,
     pub(super) preset_name: String,
@@ -182,8 +185,11 @@ pub(super) fn render_builtin_tracks_parallel(
                             }
                             let binding =
                                 oc_synth::native_performance::program_binding(&params)?;
-                            let patch =
-                                oc_synth::synth::load_project_patch(&params, resource_root)?;
+                            let patch = prepare_synth_patch(
+                                &params,
+                                resource_root,
+                                job.synth_base.as_deref(),
+                            )?;
                             let latency = patch.fx_latency_samples(sample_rate) as u32;
                             let buffer = oc_synth::native_performance::render(
                                 commands,
@@ -208,6 +214,7 @@ pub(super) fn render_builtin_tracks_parallel(
                                 cancel,
                                 job.full_program.as_ref(),
                                 Some(pool),
+                                job.synth_base.as_deref(),
                             ).map(|mut result| { result.index = job.index; result })
                         }
                     })().map_err(|error| format!("Built-in plugin '{}' for preset '{}' on render lane {}: {error}", job.plugin_id, job.preset_name, job.index));
@@ -290,6 +297,7 @@ pub(super) fn render_builtin_project_with_latency(
         cancel,
         None,
         None,
+        None,
     )
     .map(|result| (result.audio, result.latency))
 }
@@ -308,6 +316,7 @@ fn render_builtin_project_with_symmetry(
     cancel: Option<&crate::render_cancel::CancelToken>,
     full_program: Option<&super::window::mono_proof::SourceProgram>,
     sample_pool: Option<&Mutex<oc_synth::sampler::SamplePool>>,
+    synth_base: Option<&SynthPatch>,
 ) -> Result<BuiltinTrackOutput, String> {
     let output = |audio, latency, symmetry| BuiltinTrackOutput {
         index: 0,
@@ -383,9 +392,10 @@ fn render_builtin_project_with_symmetry(
         return Ok(output(buffer, 0, symmetry));
     }
     if plugin_id == oc_synth::synth::PLUGIN_ID {
-        let patch = oc_synth::synth::load_project_patch(
+        let patch = prepare_synth_patch(
             params.map(Vec::as_slice).unwrap_or(&[]),
             resource_root,
+            synth_base,
         )?;
         let symmetry = full_program.map_or(Unknown, |program| {
             program.with_context(|context| patch.channel_symmetry(context))
@@ -424,6 +434,17 @@ fn render_builtin_project_with_symmetry(
         0,
         Unknown,
     ))
+}
+
+fn prepare_synth_patch(
+    params: &[(String, ParamValue)],
+    resource_root: Option<&Path>,
+    base: Option<&SynthPatch>,
+) -> Result<SynthPatch, String> {
+    match base {
+        Some(base) => oc_synth::synth::apply_project_patch_params(base.clone(), params),
+        None => oc_synth::synth::load_project_patch(params, resource_root),
+    }
 }
 
 /// Render a track through a builtin plugin (test tone, etc.).

@@ -72,6 +72,7 @@ fn same_preset_lanes_each_contribute_their_own_declared_tail() {
         48_000,
         None,
         InstrumentTailProbes {
+            synth: None,
             vst3: |plan| {
                 Ok((plan.parameters.last().unwrap().native_value.unwrap() * 10_000.0) as u32)
             },
@@ -102,6 +103,7 @@ fn a_fixture_preset_does_not_end_the_project_tail_reduction() {
         48_000,
         None,
         InstrumentTailProbes {
+            synth: None,
             vst3: |plan| {
                 Ok((plan.parameters.last().unwrap().native_value.unwrap() * 10_000.0) as u32)
             },

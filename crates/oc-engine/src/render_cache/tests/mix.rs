@@ -92,6 +92,7 @@ fn parallel_builtin_tracks_are_deterministic_and_faster() {
         .unwrap_or(8);
     let jobs: Vec<super::BuiltinTrackJob> = (0..track_count)
         .map(|index| super::BuiltinTrackJob {
+            synth_base: None,
             full_program: None,
             trim_preset: None,
             index,

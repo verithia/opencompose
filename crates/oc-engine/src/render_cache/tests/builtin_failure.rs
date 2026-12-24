@@ -127,6 +127,7 @@ fn unknown_builtin_live_source_and_native_performance_name_the_failed_plugin() {
     let clock = oc_dsl::timing::ProjectClock::new(&project.properties).unwrap();
     let error = render_builtin_tracks_parallel(
         vec![BuiltinTrackJob {
+            synth_base: None,
             full_program: None,
             trim_preset: None,
             index: 0,
@@ -173,6 +174,7 @@ fn worker_normalization_matches_authoritative_parameters_and_exact_pcm() {
     let clock = oc_dsl::timing::ProjectClock::new(&project.properties).unwrap();
     let rendered = render_builtin_tracks_parallel(
         vec![BuiltinTrackJob {
+            synth_base: None,
             index: 0,
             plugin_id: oc_synth::synth::PLUGIN_ID.into(),
             preset_name: preset.name.clone(),
@@ -233,6 +235,7 @@ fn unsafe_normalization_cannot_enter_a_builtin_worker() {
     let clock = oc_dsl::timing::ProjectClock::new(&project.properties).unwrap();
     let result = render_builtin_tracks_parallel(
         vec![BuiltinTrackJob {
+            synth_base: None,
             index: 0,
             plugin_id: oc_synth::synth::PLUGIN_ID.into(),
             preset_name: "unsafe".into(),

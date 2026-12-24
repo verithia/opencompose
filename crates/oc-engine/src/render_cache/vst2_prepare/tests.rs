@@ -226,6 +226,7 @@ fn project_tail(
         48_000,
         None,
         InstrumentTailProbes {
+            synth: None,
             vst3: super::super::vst3_tail::execute_probe,
             vst2: probe,
         },

@@ -56,6 +56,10 @@ A full render follows effect tails along the project's signal routes. It adds
 the durations of inserts in series and keeps the longest parallel path,
 including the common master chain. The automatic tail allowance is capped
 at 30 seconds. Delay with tempo sync reserves up to two seconds per tap.
+The source horizon includes OpenSynth's release and the drain of its active
+rack. Preset and placement overrides feed that calculation and the render
+through the same resolved asset snapshot. Explicit windows keep their own
+end frame.
 
 When you bounce a track with release enabled, the allowance covers source
 release, insert latency and the track chain's ring-out. Both reverbs report

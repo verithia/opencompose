@@ -1765,6 +1765,24 @@ impl SynthPatch {
         fx::fx_rack_latency(&self.fx, f64::from(sample_rate))
     }
 
+    /// Bound on the rack's output after the voice sum has gone silent.
+    pub fn fx_drain_samples(&self, sample_rate: u32) -> usize {
+        fx::fx_rack_drain_samples(&self.fx, f64::from(sample_rate))
+    }
+
+    /// Embedded table samples retained by a shared, resolved patch.
+    pub fn embedded_wavetable_samples(&self) -> usize {
+        [
+            self.custom_wavetable.as_ref(),
+            self.oscillator_b_wavetable.as_ref(),
+            self.oscillator_c_wavetable.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|table| table.samples.len())
+        .sum()
+    }
+
     fn waveforms(&self) -> [Waveform; 3] {
         [
             self.oscillator_a_waveform,

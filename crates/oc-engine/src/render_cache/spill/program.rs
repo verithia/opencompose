@@ -16,6 +16,7 @@ pub(in crate::render_cache) struct Program<'a> {
     pub(in crate::render_cache) project: &'a Project,
     pub(in crate::render_cache) targets: &'a [usize],
     pub(in crate::render_cache) proofs: &'a SourceProofPlan,
+    pub(in crate::render_cache) synth_assets: Option<&'a source_horizon::SynthAssets>,
     pub(in crate::render_cache) pool: Mutex<oc_synth::sampler::SamplePool>,
     by_lane: Vec<Vec<MidiEvent>>,
     direct: Vec<Option<usize>>,
@@ -47,10 +48,19 @@ impl<'a> Program<'a> {
             by_lane,
             direct,
             proofs,
+            synth_assets: None,
             pool: Mutex::default(),
             chains: inputs.chains,
             performance: inputs.performance,
         }
+    }
+
+    pub(in crate::render_cache) fn with_synth_assets(
+        mut self,
+        assets: &'a source_horizon::SynthAssets,
+    ) -> Self {
+        self.synth_assets = Some(assets);
+        self
     }
 
     pub(super) fn single_lane(&self, track: usize) -> Option<usize> {

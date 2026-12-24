@@ -601,6 +601,15 @@ fn live_fx_parameter(fx_type: SynthFxType, name: &str) -> Option<LiveFxParameter
 /// render graph uses for source delay compensation; it must match
 /// [`SynthFxChain::latency_samples`] for the same modules.
 pub fn fx_rack_latency(fx: &[SynthFx], sample_rate: f64) -> usize {
+    patch_timing(fx, sample_rate).latency
+}
+
+/// Frames needed after the last sample enters the rack, including its latency.
+pub fn fx_rack_drain_samples(fx: &[SynthFx], sample_rate: f64) -> usize {
+    patch_timing(fx, sample_rate).bounded_duration(sample_rate.max(8_000.0))
+}
+
+fn patch_timing(fx: &[SynthFx], sample_rate: f64) -> FxTiming {
     let mut modules = [FxModule::default(); MAX_SYNTH_FX];
     let count = fx.len().min(MAX_SYNTH_FX);
     for (module, source) in modules.iter_mut().zip(fx) {
@@ -610,7 +619,6 @@ pub fn fx_rack_latency(fx: &[SynthFx], sample_rate: f64) -> usize {
     RackLayout::new(modules)
         .measure(modules, sample_rate.max(8_000.0), TimingMode::Active)
         .total
-        .latency
 }
 
 fn branch_size(module: &FxModule, band: usize) -> usize {
@@ -3286,6 +3294,13 @@ struct FxTiming {
     duration: usize,
 }
 
+impl FxTiming {
+    fn bounded_duration(self, sample_rate: f64) -> usize {
+        let cap = (TAIL_CAP_SECONDS * sample_rate).round() as usize;
+        self.duration.min(self.latency.saturating_add(cap))
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct BranchTiming {
     delay: usize,
@@ -3986,8 +4001,7 @@ impl SynthFxChain {
                 delay.reset();
             }
         }
-        let cap = (TAIL_CAP_SECONDS * self.sample_rate).round() as usize;
-        self.tail_samples = timing.total.duration.min(timing.total.latency + cap) as u64;
+        self.tail_samples = timing.total.bounded_duration(self.sample_rate) as u64;
         self.timing = timing;
         self.timing_dirty = false;
     }

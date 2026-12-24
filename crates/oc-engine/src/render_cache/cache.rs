@@ -80,6 +80,7 @@ pub(super) enum RenderedMaster {
 #[derive(Default)]
 struct PreparedInputs {
     state_files: VstStateFiles,
+    synth_assets: source_horizon::SynthAssets,
     master: Option<Box<master::MasterIdentity>>,
 }
 
@@ -699,15 +700,27 @@ impl RenderCache {
             scope.end_sample - scope.start_sample
         } else {
             let mut ends = vec![0; num_lanes];
+            let mut active_lanes = vec![false; num_lanes];
             for event in &all_events {
                 let end = ends
                     .get_mut(event.track_index)
                     .ok_or("instrument horizon event lane out of range")?;
                 *end = (*end).max(event.time_samples);
+                active_lanes[event.track_index] = true;
             }
-            for (end, commands) in ends.iter_mut().zip(&performance) {
+            for (lane, (end, commands)) in ends.iter_mut().zip(&performance).enumerate() {
                 if let Some(last) = commands.as_ref().and_then(|commands| commands.last()) {
                     *end = (*end).max(last.sample);
+                    active_lanes[lane] = true;
+                }
+            }
+            if let Some(tracks) = scope.tracks() {
+                let mut selected = vec![false; num_tracks];
+                for &track in tracks {
+                    selected[track] = true;
+                }
+                for (active, &target) in active_lanes.iter_mut().zip(targets) {
+                    *active &= selected[target];
                 }
             }
             #[cfg(test)]
@@ -724,6 +737,10 @@ impl RenderCache {
                 InstrumentTailProbes {
                     vst3: self.vst3_tail_probe,
                     vst2: self.vst2_tail_probe,
+                    synth: Some(source_horizon::SynthHorizonContext {
+                        assets: &mut inputs.synth_assets,
+                        active_lanes: &active_lanes,
+                    }),
                 },
             )?;
             // Tail probes have admitted the same state files required by
@@ -807,6 +824,12 @@ impl RenderCache {
             extra_frames.push(extra);
         }
         let mut source_memory = PcmBudget::default();
+        let synth_assets = batch
+            .and_then(|program| program.synth_assets)
+            .unwrap_or(&inputs.synth_assets);
+        synth_assets
+            .admit(&mut source_memory)
+            .map_err(ScopedRenderError::PcmBudget)?;
         if matches!(scope, RenderScope::DirectClips(..)) {
             direct_audio::admit_width_probes(
                 &mut source_memory,
@@ -881,7 +904,8 @@ impl RenderCache {
                         },
                         source_proof_plan,
                         num_tracks,
-                    ),
+                    )
+                    .with_synth_assets(&inputs.synth_assets),
                     frames: total_frames,
                     batches,
                     plugins: plugin_instances,
@@ -1771,6 +1795,7 @@ impl RenderCache {
                         );
                     }
                     BuiltinTrackJob {
+                        synth_base: synth_assets.cached(&params),
                         full_program: source_proof_plan.program(i),
                         index: i,
                         preset_name: preset.map_or("", |p| p.name.as_str()).to_owned(),
