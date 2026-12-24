@@ -7024,6 +7024,31 @@ fn warp_flags_match_the_original_mode_predicates() {
 }
 
 #[test]
+fn prepared_warp_pair_preserves_sync_and_pwm_rules() {
+    for first in WarpMode::ALL {
+        for second in WarpMode::ALL {
+            let pair = WarpParams::new(first, 0.25, 0.7, second, 0.65, 0.3);
+            let mut sync: f64 = 1.0;
+            let mut phase_slots = 0;
+            let mut pwm = None;
+            for slot in [pair.slot1, pair.slot2] {
+                if slot.mode == WarpMode::Sync {
+                    sync *= warp_mod::sync_factor(slot.amount);
+                }
+                if slot.mode.is_phase_warp() {
+                    phase_slots += 1;
+                    if slot.mode == WarpMode::Pwm && slot.amount < 1.0 {
+                        pwm = Some(slot.amount);
+                    }
+                }
+            }
+            assert_eq!(pair.sync_factor, sync);
+            assert_eq!(pair.pwm_amount, if phase_slots == 1 { pwm } else { None });
+        }
+    }
+}
+
+#[test]
 fn duplicate_route_grouping_preserves_the_sample_stream() {
     let mut patch = SynthPatch::default();
     patch.macros[0] = 0.7;

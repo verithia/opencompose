@@ -164,7 +164,7 @@ fn warp_stage_attribution_probe() {
 
     let warp = WarpParams::new(WarpMode::BendPos, 0.7, 0.0, WarpMode::Off, 0.0, 0.0);
     bench("sync_factor, no sync", volume, |phase| {
-        phase + warp.sync_factor()
+        phase + warp.sync_factor
     });
     bench("advance_sync_window, no sync", volume, |phase| {
         let mut window = phase;

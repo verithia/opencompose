@@ -157,7 +157,7 @@ pub(super) fn stage(
     // Bit-identical to the fast path's corner correction (see `pwm_corner_correction`).
     if waveform == Waveform::Wavetable
         && custom_wavetable.is_none()
-        && let Some(amount) = pwm_slot_amount(warp)
+        && let Some(amount) = pwm_slot_amount([warp.slot1, warp.slot2])
     {
         let boundary_slope = default_boundary_slope(mip.level, mip.bin, wavetable_position);
         output += pwm_corner_correction(phase, dt, amount, boundary_slope);

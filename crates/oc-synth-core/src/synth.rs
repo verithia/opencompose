@@ -7034,95 +7034,97 @@ impl OpenSynth {
             let mut source_morph = [0.0f64; 3];
             let mut source_bend = [0.0f64; 3];
             let mut voice_amp = 1.0;
-            // Evaluate each source used by the active matrix once per voice.
-            // Worst-case 64 routes often share a handful of sources, so this
-            // turns the route loop into an array index instead of 64 matches.
-            let mut source_values = [0.0f64; MOD_SOURCE_TABLE.len()];
-            let mut source_mask = self.active_source_mask;
-            while source_mask != 0 {
-                let index = source_mask.trailing_zeros() as usize;
-                source_values[index] = modulation_source(
-                    MOD_SOURCE_TABLE[index],
-                    &lfo_values,
-                    &envelopes,
-                    voice,
-                    &self.patch.macros,
-                    &self.patch.extra_macros,
-                    expressive_pressure,
-                    self.mod_wheel[voice.channel.min(15) as usize],
-                    step,
-                );
-                source_mask &= source_mask - 1;
-            }
-            for group in &self.route_groups[..self.route_group_count] {
-                let route = &self.compiled_mod_routes[group.first as usize];
-                // `amount` already includes the destination's unit scale.
-                let value = route.value(&source_values);
-                let shaped = shape_mod_value(value, route.curve);
-                let value = if route.immediate_slew() {
-                    // Every member still records the target, exactly like the
-                    // per-route path; a later slew edit must start from it.
-                    for offset in 0..group.len as usize {
-                        voice.route_slew[group.first as usize + offset] = shaped;
-                    }
-                    shaped
-                } else {
-                    let state = &mut voice.route_slew[group.first as usize];
-                    *state = slew_step(*state, shaped, route.slew_up, route.slew_down);
-                    *state
-                };
-                for _ in 0..group.len {
-                    match route.destination {
-                        ModDestination::FilterCutoff => cutoff_octaves += value,
-                        ModDestination::Pitch => pitch_semitones += value,
-                        ModDestination::OscillatorMix => oscillator_mix += value,
-                        ModDestination::Resonance => resonance += value,
-                        ModDestination::StereoWidth => stereo_width += value,
-                        ModDestination::PulseWidthA => pulse_width_a += value,
-                        ModDestination::RingModLevel => ring_mod_level += value,
-                        ModDestination::WavetablePositionA => wavetable_position_a += value,
-                        ModDestination::OscillatorBTuning => oscillator_b_tuning += value,
-                        ModDestination::FilterDrive => filter_drive += value,
-                        ModDestination::OscillatorCLevel => oscillator_c_level += value,
-                        ModDestination::WavetablePositionB => wavetable_position_b += value,
-                        ModDestination::WavetablePositionC => wavetable_position_c += value,
-                        ModDestination::Filter2Cutoff => filter2_cutoff_octaves += value,
-                        ModDestination::Filter2Resonance => filter2_resonance += value,
-                        ModDestination::Filter2Drive => filter2_drive += value,
-                        ModDestination::OscillatorALevel => oscillator_a_level += value,
-                        ModDestination::NoiseLevel => noise_level += value,
-                        ModDestination::SubLevel => sub_level += value,
-                        ModDestination::FilterWet => filter_wet += value,
-                        ModDestination::Filter2Wet => filter2_wet += value,
-                        // VoiceAmp's centre is 0.5; a bipolar route spans
-                        // half the range, a unipolar route the full range.
-                        ModDestination::VoiceAmp => {
-                            voice_amp += if route.bipolar { value } else { value * 2.0 }
+            if self.route_group_count != 0 {
+                // Evaluate each source used by the active matrix once per voice.
+                // Worst-case 64 routes often share a handful of sources, so this
+                // turns the route loop into an array index instead of 64 matches.
+                let mut source_values = [0.0f64; MOD_SOURCE_TABLE.len()];
+                let mut source_mask = self.active_source_mask;
+                while source_mask != 0 {
+                    let index = source_mask.trailing_zeros() as usize;
+                    source_values[index] = modulation_source(
+                        MOD_SOURCE_TABLE[index],
+                        &lfo_values,
+                        &envelopes,
+                        voice,
+                        &self.patch.macros,
+                        &self.patch.extra_macros,
+                        expressive_pressure,
+                        self.mod_wheel[voice.channel.min(15) as usize],
+                        step,
+                    );
+                    source_mask &= source_mask - 1;
+                }
+                for group in &self.route_groups[..self.route_group_count] {
+                    let route = &self.compiled_mod_routes[group.first as usize];
+                    // `amount` already includes the destination's unit scale.
+                    let value = route.value(&source_values);
+                    let shaped = shape_mod_value(value, route.curve);
+                    let value = if route.immediate_slew() {
+                        // Every member still records the target, exactly like the
+                        // per-route path; a later slew edit must start from it.
+                        for offset in 0..group.len as usize {
+                            voice.route_slew[group.first as usize + offset] = shaped;
                         }
-                        ModDestination::WarpAmountA => warp_a += value,
-                        ModDestination::WarpAmountB => warp_b += value,
-                        ModDestination::WarpAmountC => warp_c += value,
-                        ModDestination::Warp2AmountA => warp2_a += value,
-                        ModDestination::Warp2AmountB => warp2_b += value,
-                        ModDestination::Warp2AmountC => warp2_c += value,
-                        ModDestination::SourceDensityA => source_density[0] += value,
-                        ModDestination::SourceDensityB => source_density[1] += value,
-                        ModDestination::SourceDensityC => source_density[2] += value,
-                        ModDestination::SourcePositionA => source_position[0] += value,
-                        ModDestination::SourcePositionB => source_position[1] += value,
-                        ModDestination::SourcePositionC => source_position[2] += value,
-                        ModDestination::SourceMorphA => source_morph[0] += value,
-                        ModDestination::SourceMorphB => source_morph[1] += value,
-                        ModDestination::SourceMorphC => source_morph[2] += value,
-                        ModDestination::SourceBendA => source_bend[0] += value,
-                        ModDestination::SourceBendB => source_bend[1] += value,
-                        ModDestination::SourceBendC => source_bend[2] += value,
+                        shaped
+                    } else {
+                        let state = &mut voice.route_slew[group.first as usize];
+                        *state = slew_step(*state, shaped, route.slew_up, route.slew_down);
+                        *state
+                    };
+                    for _ in 0..group.len {
+                        match route.destination {
+                            ModDestination::FilterCutoff => cutoff_octaves += value,
+                            ModDestination::Pitch => pitch_semitones += value,
+                            ModDestination::OscillatorMix => oscillator_mix += value,
+                            ModDestination::Resonance => resonance += value,
+                            ModDestination::StereoWidth => stereo_width += value,
+                            ModDestination::PulseWidthA => pulse_width_a += value,
+                            ModDestination::RingModLevel => ring_mod_level += value,
+                            ModDestination::WavetablePositionA => wavetable_position_a += value,
+                            ModDestination::OscillatorBTuning => oscillator_b_tuning += value,
+                            ModDestination::FilterDrive => filter_drive += value,
+                            ModDestination::OscillatorCLevel => oscillator_c_level += value,
+                            ModDestination::WavetablePositionB => wavetable_position_b += value,
+                            ModDestination::WavetablePositionC => wavetable_position_c += value,
+                            ModDestination::Filter2Cutoff => filter2_cutoff_octaves += value,
+                            ModDestination::Filter2Resonance => filter2_resonance += value,
+                            ModDestination::Filter2Drive => filter2_drive += value,
+                            ModDestination::OscillatorALevel => oscillator_a_level += value,
+                            ModDestination::NoiseLevel => noise_level += value,
+                            ModDestination::SubLevel => sub_level += value,
+                            ModDestination::FilterWet => filter_wet += value,
+                            ModDestination::Filter2Wet => filter2_wet += value,
+                            // VoiceAmp's centre is 0.5; a bipolar route spans
+                            // half the range, a unipolar route the full range.
+                            ModDestination::VoiceAmp => {
+                                voice_amp += if route.bipolar { value } else { value * 2.0 }
+                            }
+                            ModDestination::WarpAmountA => warp_a += value,
+                            ModDestination::WarpAmountB => warp_b += value,
+                            ModDestination::WarpAmountC => warp_c += value,
+                            ModDestination::Warp2AmountA => warp2_a += value,
+                            ModDestination::Warp2AmountB => warp2_b += value,
+                            ModDestination::Warp2AmountC => warp2_c += value,
+                            ModDestination::SourceDensityA => source_density[0] += value,
+                            ModDestination::SourceDensityB => source_density[1] += value,
+                            ModDestination::SourceDensityC => source_density[2] += value,
+                            ModDestination::SourcePositionA => source_position[0] += value,
+                            ModDestination::SourcePositionB => source_position[1] += value,
+                            ModDestination::SourcePositionC => source_position[2] += value,
+                            ModDestination::SourceMorphA => source_morph[0] += value,
+                            ModDestination::SourceMorphB => source_morph[1] += value,
+                            ModDestination::SourceMorphC => source_morph[2] += value,
+                            ModDestination::SourceBendA => source_bend[0] += value,
+                            ModDestination::SourceBendB => source_bend[1] += value,
+                            ModDestination::SourceBendC => source_bend[2] += value,
+                        }
                     }
                 }
+                // +6 dB: a `VoiceAmp` route is a gain stage, and one route may
+                // not carry a macro past the instrument headroom on its own.
+                voice_amp = voice_amp.clamp(0.0, MAX_VOICE_AMP);
             }
-            // +6 dB: a `VoiceAmp` route is a gain stage, and one route may
-            // not carry a macro past the instrument headroom on its own.
-            voice_amp = voice_amp.clamp(0.0, MAX_VOICE_AMP);
             oscillator_mix = oscillator_mix.clamp(AMPLITUDE_FRACTION.min, AMPLITUDE_FRACTION.max);
             resonance = resonance.clamp(0.0, 1.0);
             stereo_width = stereo_width.clamp(UNIT_FRACTION.min, UNIT_FRACTION.max);
@@ -7335,7 +7337,7 @@ impl OpenSynth {
                 let detuned =
                     base * self.oscillator_a_ratio * self.unison_ratios[oscillator] * inv_sr;
                 // Every sync slot scales this shared increment.
-                let increment = (detuned * warp_a_params.sync_factor()).min(1.0);
+                let increment = (detuned * warp_a_params.sync_factor).min(1.0);
                 let step = increment * inv_oversampling;
                 let (window, restarted) = advance_sync_window(
                     warp_a_params,
@@ -7413,7 +7415,7 @@ impl OpenSynth {
                 let spread = unison_pan_spread(b_width);
                 for unison in 0..b_count {
                     let detuned = base * oscillator_b_ratio * self.unison_b_ratios[unison] * inv_sr;
-                    let increment = (detuned * warp_b_params.sync_factor()).min(1.0);
+                    let increment = (detuned * warp_b_params.sync_factor).min(1.0);
                     let step = increment * inv_oversampling;
                     let (window, restarted) = advance_sync_window(
                         warp_b_params,
@@ -7508,7 +7510,7 @@ impl OpenSynth {
                 for unison in 0..c_count {
                     let detuned =
                         base * self.oscillator_c_ratio * self.unison_c_ratios[unison] * inv_sr;
-                    let increment = (detuned * warp_c_params.sync_factor()).min(1.0);
+                    let increment = (detuned * warp_c_params.sync_factor).min(1.0);
                     let step = increment * inv_oversampling;
                     let (window, restarted) = advance_sync_window(
                         warp_c_params,
@@ -8642,6 +8644,8 @@ impl WarpSlot {
 struct WarpParams {
     slot1: WarpSlot,
     slot2: WarpSlot,
+    sync_factor: f64,
+    pwm_amount: Option<f64>,
 }
 
 impl WarpParams {
@@ -8653,9 +8657,20 @@ impl WarpParams {
         amount2: f64,
         var2: f64,
     ) -> Self {
+        let slot1 = WarpSlot::new(mode1, amount1, var1);
+        let slot2 = WarpSlot::new(mode2, amount2, var2);
+        // Both slots scale the same sync increment. Resolve the two-slot
+        // topology once per parameter change for all unison members.
+        let sync_factor = [slot1, slot2]
+            .into_iter()
+            .filter(|slot| slot.has(WARP_SYNC))
+            .map(|slot| warp_mod::sync_factor(slot.amount))
+            .product();
         Self {
-            slot1: WarpSlot::new(mode1, amount1, var1),
-            slot2: WarpSlot::new(mode2, amount2, var2),
+            slot1,
+            slot2,
+            sync_factor,
+            pwm_amount: pwm_slot_amount([slot1, slot2]),
         }
     }
 
@@ -8663,16 +8678,6 @@ impl WarpParams {
         // Every mode outside the warp-stage sets is a readout no-op, so an
         // empty flag union is exactly the old `is_bypass()` pair.
         (self.slot1.flags | self.slot2.flags) == 0
-    }
-
-    /// Only sync scales the shared increment, and both slots
-    /// multiply into it.
-    fn sync_factor(self) -> f64 {
-        [self.slot1, self.slot2]
-            .into_iter()
-            .filter(|slot| slot.has(WARP_SYNC))
-            .map(|slot| warp_mod::sync_factor(slot.amount))
-            .product()
     }
 
     fn has_sync(self) -> bool {
@@ -8829,10 +8834,15 @@ fn oscillator_sample_with_warp(
     // cycle boundary; the read cannot band-limit the two corners that makes.
     if waveform == Waveform::Wavetable
         && custom_wavetable.is_none()
-        && let Some(amount) = pwm_slot_amount(warp)
+        && let Some(amount) = warp.pwm_amount
     {
         let boundary_slope = default_boundary_slope(mip.level, mip.bin, wavetable_position);
         output += pwm_corner_correction(phase, dt, amount, boundary_slope);
+    }
+    if (warp.slot1.flags | warp.slot2.flags) & (WARP_EVENODD | WARP_DIST | WARP_SYNC | WARP_RM_GAIN)
+        == 0
+    {
+        return output * gain;
     }
     for slot in [warp.slot1, warp.slot2] {
         if slot.has(WARP_EVENODD) {
@@ -8884,9 +8894,9 @@ fn poly_blamp(phase: f64, dt: f64) -> f64 {
 /// The one phase-warp slot when it is a PWM map below the identity amount.
 /// Chained phase maps and `amount == 1` (a full-width ramp) have no corners of
 /// their own, so they keep the plain readout.
-fn pwm_slot_amount(warp: WarpParams) -> Option<f64> {
+fn pwm_slot_amount(slots: [WarpSlot; 2]) -> Option<f64> {
     let mut amount = None;
-    for slot in [warp.slot1, warp.slot2] {
+    for slot in slots {
         if slot.has(WARP_PHASE) {
             if slot.mode != WarpMode::Pwm || amount.is_some() {
                 return None;

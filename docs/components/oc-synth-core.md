@@ -43,6 +43,12 @@ sums in the same order as the scalar read. Built-in tables receive a cyclic exte
 after decimation so reads across a frame boundary stay contiguous. Imported
 tables retain their original polyphase reader and delay compensation.
 
+An oscillator resolves the combined sync factor and pulse-width correction
+when it prepares the two warp slots. Unison members reuse those values and
+retain separate phases. A voice without active modulation routes skips
+matrix evaluation. Routes that change warp settings prepare the corresponding
+values again.
+
 ## Rules
 
 - Realtime: no allocation, no locks and no threads after construction. The
