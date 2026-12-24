@@ -5,7 +5,10 @@ twice on a track. Because both placements share the clip, editing the notes
 updates both repetitions; to make the second placement quieter, add placement
 trim or automation.
 
-The `@ocp` version line is optional. Formatting a project preserves its existing version.
+Put `@ocp` first to make the project's version explicit. You can omit it
+in handwritten source. Formatting preserves the header or its absence.
+See [Project versioning and compatibility](../versioning.md) for the
+release rules on missing versions and upgrades.
 
 ```ocp
 @ocp "0.1.0"
@@ -61,7 +64,7 @@ A preset supplies the sound for every instrument that references it. Give a Soun
 
 ```ocp
 @preset dusk | source: builtin, plugin: "builtin.open_synth"
-  params: {synth_version: 2, filter.cutoff: 1400Hz}
+  params: {filter.cutoff: 1400Hz}
 
 @preset pluck | source: vst3, plugin: "vst3.example"
   create_from: native("Bank/Soft")

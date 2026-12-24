@@ -232,8 +232,8 @@ fn create_from_and_pinned_state_are_independent() {
 #[test]
 fn bus_and_master_levels_and_labelled_effects() {
     block(
-        "@bus air | mute, volume: -2dB\n  effects:\n    - tone | eq: high_shelf=2dB@4kHz\n@master | loudness: -14LUFS, vol: -1dB\n  effects:\n    - limiter: ceiling=-1dBTP",
-        "@bus air | vol: -2dB, mute\n  effects:\n    - tone | eq: high_shelf=2dB@4kHz\n\n@master | vol: -1dB, loudness: -14LUFS\n  effects:\n    - limiter: ceiling=-1dBTP",
+        "@bus air | mute, volume: -2dB\n  effects:\n    - tone | dynamic_eq: band4_freq=4kHz, band4_gain=2dB, band4_q=0.707, band4_type=high_shelf, band4_enabled=true\n@master | loudness: -14LUFS, vol: -1dB\n  effects:\n    - limiter: ceiling=-1dBTP",
+        "@bus air | vol: -2dB, mute\n  effects:\n    - tone | dynamic_eq: band4_freq=4kHz, band4_gain=2dB, band4_q=0.707, band4_type=high_shelf, band4_enabled=true\n\n@master | vol: -1dB, loudness: -14LUFS\n  effects:\n    - limiter: ceiling=-1dBTP",
     );
 }
 

@@ -1354,7 +1354,6 @@ export const esCompletion = {
   "synth.param.step_value": "Valor del paso",
   "synth.param.sub_shape": "Forma de onda del suboscilador",
   "synth.param.velocity": "Velocidad → nivel",
-  "synth.param.version": "Versión del sonido",
 
   "tempoLane.addMeter": "Añadir cambio de compás aquí",
   "tempoLane.addTempo": "Añadir punto de tempo aquí",

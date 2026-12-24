@@ -317,7 +317,7 @@ fn presets_kit_effects_and_graph_fields() {
     out(main):
       - label | plugin("test"): mix=42%
     out(2):
-      - eq: high_shelf=3dB@4kHz
+      - dynamic_eq: band4_freq=4kHz, band4_gain=3dB, band4_q=0.707, band4_type=high_shelf, band4_enabled=true
     out("Hi Hat"):
       - compression: ratio=2:1
 @preset z | source: vst3, create_from: file("a.vstpreset")

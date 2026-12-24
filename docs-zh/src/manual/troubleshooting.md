@@ -40,7 +40,7 @@ unsupported effect parameter: high_shelf
 
 先用 `ocp check --json song.ocp` 查看语法和引用错误，再用 `ocp validate --json song.ocp` 检查播放准备。若只有后者失败，请查看 `project.preflight` 中的说明，核对设备名称、参数单位和媒体文件。预检通过后，插件加载或实际采样率仍可能影响渲染。
 
-用 `ocp devices list --json` 或[内置设备](devices.md)查找参数名，并明确写出单位（如 `mix=18%`）。复合增益与频率写法可能在进入引擎前就被拒绝；例如要在 10 kHz 把高频搁架衰减 2 dB，请在 `dynamic_eq` 中分别设置 `band4_enabled=true`、`band4_type=high_shelf`、`band4_freq=10kHz`、`band4_gain=-2dB` 和 `band4_q=0.707`。旧版效果器简写规则见[DSL 兼容说明（英文）](../../dsl-compat.html)。
+用 `ocp devices list --json` 或[内置设备](devices.md)查找参数名，并明确写出单位（如 `mix=18%`）。请将均衡器的增益和频率写成独立的参数。例如，要在 10 kHz 把高频搁架衰减 2 dB，请在 `dynamic_eq` 中分别设置 `band4_enabled=true`、`band4_type=high_shelf`、`band4_freq=10kHz`、`band4_gain=-2dB` 和 `band4_q=0.707`。
 
 ## 音频乐段：找不到文件、长度不对或超出预算
 

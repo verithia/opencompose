@@ -499,18 +499,18 @@ fn check_fingerprint(name: &str, canonical: &str) {
 /// Length and FNV-1a fingerprint of the canonical text of every shipped project.
 const CANONICAL: &[(&str, usize, u64)] = &[
     ("au_dls_piano.ocp", 334, 0x8c883c105fcc0e97),
-    ("demo_ballad.ocp", 2216, 0xc4f0198538604c2e),
-    ("demo_electronic.ocp", 2918, 0x79f8ec0a59d35221),
-    ("demo_full_featured.ocp", 13375, 0x6888f761b84d181b),
-    ("demo_orchestral.ocp", 4309, 0xb88f0be1c5ed6c1c),
+    ("demo_ballad.ocp", 2257, 0xa212385718ae1e82),
+    ("demo_electronic.ocp", 2919, 0x7cac8557a379c0be),
+    ("demo_full_featured.ocp", 13437, 0x4727d3e7489c490c),
+    ("demo_orchestral.ocp", 4337, 0x8c05792c3cc3407f),
     ("demo_presets.ocp", 2060, 0xde037198172e582a),
     ("dynamic_eq.ocp", 1211, 0x716e7805781753b9),
     ("free_clap_plugins.ocp", 2150, 0x92a4a8fb2e66430f),
     ("free_plugin_warning_cases.ocp", 2592, 0x762b17c7fc2f0d8c),
     ("opensynth.ocp", 3553, 0xa32d_ed2d_090e_a8a6),
     ("opensynth_hot.ocp", 3582, 0x5886_9f9b_555f_c2fd),
-    ("opensynth_showcase.ocp", 2813, 0xcdd38ac98881f982),
-    ("session-20tracks.ocp", 36702, 0xdd3bc3fe055e1e6a),
+    ("opensynth_showcase.ocp", 2759, 0xc19e2667a7aab733),
+    ("session-20tracks.ocp", 36558, 0xd5af761e6b04f9ae),
     ("tests/reused_clap_preset.ocp", 399, 0xdd02de946794941c),
 ];
 

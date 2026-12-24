@@ -7,7 +7,7 @@ through a preset:
 @preset bass
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 1, osc.a.level: 0.74, sub.level: 0.42, filter.cutoff: 740Hz, filter.resonance: 0.32, filter.env.amount: 3.8, amp.attack: 0.004s, amp.decay: 0.18s, amp.sustain: 0.62, amp.release: 0.14s, voice.mono: true, voice.legato: true, voice.glide: 0.07s, output.gain: 0.26}
+  params: {osc.a.waveform: 1, osc.a.level: 0.74, sub.level: 0.42, filter.cutoff: 740Hz, filter.resonance: 0.32, filter.env.amount: 3.8, amp.attack: 0.004s, amp.decay: 0.18s, amp.sustain: 0.62, amp.release: 0.14s, voice.mono: true, voice.legato: true, voice.glide: 0.07s, output.gain: 0.26}
 ```
 
 `params:` is a flat `key: value` map of patch fields. The patch editor in the

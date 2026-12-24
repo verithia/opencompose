@@ -2,7 +2,7 @@
 
 先写两小节钢琴：把音符放进同一个乐段，再在轨道上放置两次。因为两处放置共享同一乐段，修改音符会同步更新两遍演奏；若想让第二遍更轻，可单独调节该处增益修整或添加自动化。
 
-`@ocp` 版本行可以省略。格式化工程时会保留原有的版本号。
+用首条声明 `@ocp` 指定工程版本。手写源码时可以省略，格式化时会保留原有版本行，也不会补写缺失的版本行。关于缺省版本和工程升级，参见[工程版本与兼容性规范（英文）](../../versioning.html)。
 
 ```ocp
 @ocp "0.1.0"
@@ -58,7 +58,7 @@
 
 ```ocp
 @preset dusk | source: builtin, plugin: "builtin.open_synth"
-  params: {synth_version: 2, filter.cutoff: 1400Hz}
+  params: {filter.cutoff: 1400Hz}
 
 @preset pluck | source: vst3, plugin: "vst3.example"
   create_from: native("Bank/Soft")

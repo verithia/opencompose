@@ -15,7 +15,7 @@ const VERSE: &str = r#"@ocp "0.2.0"
 @preset pad
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 1, osc.a.level: 0.55, filter.cutoff: 2200Hz, amp.attack: 0.01s, amp.decay: 0.2s, amp.sustain: 0.7, amp.release: 0.05s, output.gain: 0.36}
+  params: {osc.a.waveform: 1, osc.a.level: 0.55, filter.cutoff: 2200Hz, amp.attack: 0.01s, amp.decay: 0.2s, amp.sustain: 0.7, amp.release: 0.05s, output.gain: 0.36}
 
 @pattern riff | instrument: synth/pad, preset: pad
   events:

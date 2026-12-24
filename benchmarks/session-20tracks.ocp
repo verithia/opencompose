@@ -15,56 +15,56 @@
 @preset synth_pad
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 4, osc.a.wavetable_position: 0.58, osc.a.level: 0.55, osc.a.warp_mode: 2, osc.a.warp_amount: 0.35, osc.b.waveform: 0, osc.b.level: 0.28, osc.b.semitones: 12, noise.level: 0.03, unison.voices: 2, unison.detune: 10ct, unison.width: 0.7, filter.model: 1, filter.cutoff: 2800Hz, filter.resonance: 0.28, filter.env.amount: 1.8, filter_env.attack: 0.45s, filter_env.decay: 1.2s, filter_env.sustain: 0.6, filter_env.release: 1.5s, amp.attack: 0.65s, amp.decay: 1.4s, amp.sustain: 0.78, amp.release: 1.8s, voice.polyphony: 8, quality.oversampling: 1, output.gain: 0.2}
+  params: {osc.a.waveform: 4, osc.a.wavetable_position: 0.58, osc.a.level: 0.55, osc.a.warp_mode: 2, osc.a.warp_amount: 0.35, osc.b.waveform: 0, osc.b.level: 0.28, osc.b.semitones: 12, noise.level: 0.03, unison.voices: 2, unison.detune: 10ct, unison.width: 0.7, filter.model: 1, filter.cutoff: 2800Hz, filter.resonance: 0.28, filter.env.amount: 1.8, filter_env.attack: 0.45s, filter_env.decay: 1.2s, filter_env.sustain: 0.6, filter_env.release: 1.5s, amp.attack: 0.65s, amp.decay: 1.4s, amp.sustain: 0.78, amp.release: 1.8s, voice.polyphony: 8, quality.oversampling: 1, output.gain: 0.2}
   effects:
     - chorus: rate=0.28, depth=4.2, mix=24%
 
 @preset synth_lead
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 1, osc.a.level: 0.62, osc.b.waveform: 2, osc.b.level: 0.18, osc.b.semitones: -12, osc.b.unison: 2, osc.b.detune: 8ct, osc.b.width: 0.4, unison.voices: 1, unison.detune: 6ct, unison.width: 0.5, filter.model: 1, filter.cutoff: 2100Hz, filter.resonance: 0.38, filter.drive: 0.15, filter.env.amount: 3.6, filter_env.attack: 0.005s, filter_env.decay: 0.28s, filter_env.sustain: 0.35, filter_env.release: 0.3s, amp.attack: 0.008s, amp.decay: 0.35s, amp.sustain: 0.55, amp.release: 0.4s, lfo.sync: true, lfo.division: 3, mod.1.source: 0, mod.1.destination: 4, mod.1.amount: 0.12, voice.polyphony: 6, quality.oversampling: 1, output.gain: 0.22}
+  params: {osc.a.waveform: 1, osc.a.level: 0.62, osc.b.waveform: 2, osc.b.level: 0.18, osc.b.semitones: -12, osc.b.unison: 2, osc.b.detune: 8ct, osc.b.width: 0.4, unison.voices: 1, unison.detune: 6ct, unison.width: 0.5, filter.model: 1, filter.cutoff: 2100Hz, filter.resonance: 0.38, filter.drive: 0.15, filter.env.amount: 3.6, filter_env.attack: 0.005s, filter_env.decay: 0.28s, filter_env.sustain: 0.35, filter_env.release: 0.3s, amp.attack: 0.008s, amp.decay: 0.35s, amp.sustain: 0.55, amp.release: 0.4s, lfo.sync: true, lfo.division: 3, mod.1.source: 0, mod.1.destination: 4, mod.1.amount: 0.12, voice.polyphony: 6, quality.oversampling: 1, output.gain: 0.22}
   effects:
     - delay: time_l=330ms, time_r=495ms, feedback=26%, mix=16%
 
 @preset synth_bass
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 1, osc.a.level: 0.7, osc.b.waveform: 2, osc.b.level: 0.2, osc.b.semitones: -12, sub.level: 0.45, sub.semitones: -12, filter.model: 2, filter.cutoff: 640Hz, filter.resonance: 0.32, filter.drive: 0.4, filter.env.amount: 3.2, filter_env.attack: 0.003s, filter_env.decay: 0.2s, filter_env.sustain: 0.15, filter_env.release: 0.18s, amp.attack: 0.004s, amp.decay: 0.22s, amp.sustain: 0.5, amp.release: 0.12s, voice.mono: true, voice.legato: true, voice.glide: 0.06s, voice.polyphony: 1, quality.oversampling: 1, output.gain: 0.26}
+  params: {osc.a.waveform: 1, osc.a.level: 0.7, osc.b.waveform: 2, osc.b.level: 0.2, osc.b.semitones: -12, sub.level: 0.45, sub.semitones: -12, filter.model: 2, filter.cutoff: 640Hz, filter.resonance: 0.32, filter.drive: 0.4, filter.env.amount: 3.2, filter_env.attack: 0.003s, filter_env.decay: 0.2s, filter_env.sustain: 0.15, filter_env.release: 0.18s, amp.attack: 0.004s, amp.decay: 0.22s, amp.sustain: 0.5, amp.release: 0.12s, voice.mono: true, voice.legato: true, voice.glide: 0.06s, voice.polyphony: 1, quality.oversampling: 1, output.gain: 0.26}
   effects:
     - saturator: drive=16%, mix=28%
 
 @preset synth_pluck
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 2, osc.a.level: 0.62, osc.a.pulse_width: 0.32, osc.b.waveform: 1, osc.b.level: 0.2, osc.b.semitones: 12, unison.voices: 1, unison.detune: 4ct, filter.model: 0, filter.cutoff: 2600Hz, filter.resonance: 0.42, filter.env.amount: 4.2, filter_env.attack: 0s, filter_env.decay: 0.16s, filter_env.sustain: 0, filter_env.release: 0.12s, amp.attack: 0s, amp.decay: 0.2s, amp.sustain: 0.08, amp.release: 0.22s, voice.polyphony: 8, quality.oversampling: 1, output.gain: 0.24}
+  params: {osc.a.waveform: 2, osc.a.level: 0.62, osc.a.pulse_width: 0.32, osc.b.waveform: 1, osc.b.level: 0.2, osc.b.semitones: 12, unison.voices: 1, unison.detune: 4ct, filter.model: 0, filter.cutoff: 2600Hz, filter.resonance: 0.42, filter.env.amount: 4.2, filter_env.attack: 0s, filter_env.decay: 0.16s, filter_env.sustain: 0, filter_env.release: 0.12s, amp.attack: 0s, amp.decay: 0.2s, amp.sustain: 0.08, amp.release: 0.22s, voice.polyphony: 8, quality.oversampling: 1, output.gain: 0.24}
   effects:
     - chorus: rate=0.42, depth=3.5, mix=18%
 
 @preset synth_keys
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 4, osc.a.wavetable_position: 0.32, osc.a.level: 0.55, osc.a.warp_mode: 6, osc.a.warp_amount: 0.2, osc.b.waveform: 0, osc.b.level: 0.3, osc.b.semitones: 12, sub.level: 0.15, unison.voices: 1, unison.detune: 4ct, filter.model: 0, filter.cutoff: 3600Hz, filter.resonance: 0.22, filter.env.amount: 1.5, amp.attack: 0.01s, amp.decay: 0.6s, amp.sustain: 0.55, amp.release: 0.9s, voice.polyphony: 8, quality.oversampling: 1, output.gain: 0.2}
+  params: {osc.a.waveform: 4, osc.a.wavetable_position: 0.32, osc.a.level: 0.55, osc.a.warp_mode: 6, osc.a.warp_amount: 0.2, osc.b.waveform: 0, osc.b.level: 0.3, osc.b.semitones: 12, sub.level: 0.15, unison.voices: 1, unison.detune: 4ct, filter.model: 0, filter.cutoff: 3600Hz, filter.resonance: 0.22, filter.env.amount: 1.5, amp.attack: 0.01s, amp.decay: 0.6s, amp.sustain: 0.55, amp.release: 0.9s, voice.polyphony: 8, quality.oversampling: 1, output.gain: 0.2}
   effects:
     - eq: low_freq=160Hz, low_gain=-1.5dB, mid_freq=1000Hz, mid_gain=1.5dB, q=1.0, high_freq=8000Hz, high_gain=-1dB
 
 @preset synth_arp
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 2, osc.a.level: 0.5, osc.b.waveform: 4, osc.b.wavetable_position: 0.7, osc.b.level: 0.3, osc.b.semitones: 12, osc.b.unison: 1, osc.b.detune: 4ct, unison.voices: 1, unison.detune: 4ct, filter.model: 1, filter.cutoff: 4200Hz, filter.resonance: 0.3, filter.env.amount: 2.2, amp.attack: 0.002s, amp.decay: 0.18s, amp.sustain: 0.2, amp.release: 0.25s, voice.polyphony: 6, quality.oversampling: 1, output.gain: 0.2}
+  params: {osc.a.waveform: 2, osc.a.level: 0.5, osc.b.waveform: 4, osc.b.wavetable_position: 0.7, osc.b.level: 0.3, osc.b.semitones: 12, osc.b.unison: 1, osc.b.detune: 4ct, unison.voices: 1, unison.detune: 4ct, filter.model: 1, filter.cutoff: 4200Hz, filter.resonance: 0.3, filter.env.amount: 2.2, amp.attack: 0.002s, amp.decay: 0.18s, amp.sustain: 0.2, amp.release: 0.25s, voice.polyphony: 6, quality.oversampling: 1, output.gain: 0.2}
   effects:
     - delay: time_l=250ms, time_r=375ms, feedback=30%, mix=18%
 
 @preset synth_brass
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 1, osc.a.level: 0.6, osc.b.waveform: 1, osc.b.level: 0.25, osc.b.semitones: 12, unison.voices: 2, unison.detune: 7ct, unison.width: 0.5, filter.model: 1, filter.cutoff: 1900Hz, filter.resonance: 0.3, filter.drive: 0.2, filter.env.amount: 4.8, filter_env.attack: 0.02s, filter_env.decay: 0.35s, filter_env.sustain: 0.45, filter_env.release: 0.3s, amp.attack: 0.03s, amp.decay: 0.4s, amp.sustain: 0.6, amp.release: 0.35s, voice.polyphony: 6, quality.oversampling: 1, output.gain: 0.2}
+  params: {osc.a.waveform: 1, osc.a.level: 0.6, osc.b.waveform: 1, osc.b.level: 0.25, osc.b.semitones: 12, unison.voices: 2, unison.detune: 7ct, unison.width: 0.5, filter.model: 1, filter.cutoff: 1900Hz, filter.resonance: 0.3, filter.drive: 0.2, filter.env.amount: 4.8, filter_env.attack: 0.02s, filter_env.decay: 0.35s, filter_env.sustain: 0.45, filter_env.release: 0.3s, amp.attack: 0.03s, amp.decay: 0.4s, amp.sustain: 0.6, amp.release: 0.35s, voice.polyphony: 6, quality.oversampling: 1, output.gain: 0.2}
   effects:
     - saturator: drive=10%, mix=20%
 
 @preset synth_texture
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 4, osc.a.wavetable_position: 0.82, osc.a.level: 0.45, osc.a.warp_mode: 16, osc.a.warp_amount: 0.4, osc.b.waveform: 0, osc.b.level: 0.22, osc.b.semitones: 7, noise.level: 0.08, unison.voices: 2, unison.detune: 12ct, unison.width: 0.75, filter.model: 0, filter.mode: 1, filter.cutoff: 2600Hz, filter.resonance: 0.35, amp.attack: 1.2s, amp.decay: 2s, amp.sustain: 0.7, amp.release: 2.5s, voice.polyphony: 6, quality.oversampling: 1, output.gain: 0.16}
+  params: {osc.a.waveform: 4, osc.a.wavetable_position: 0.82, osc.a.level: 0.45, osc.a.warp_mode: 16, osc.a.warp_amount: 0.4, osc.b.waveform: 0, osc.b.level: 0.22, osc.b.semitones: 7, noise.level: 0.08, unison.voices: 2, unison.detune: 12ct, unison.width: 0.75, filter.model: 0, filter.mode: 1, filter.cutoff: 2600Hz, filter.resonance: 0.35, amp.attack: 1.2s, amp.decay: 2s, amp.sustain: 0.7, amp.release: 2.5s, voice.polyphony: 6, quality.oversampling: 1, output.gain: 0.16}
   effects:
     - phaser: rate=0.16, depth=55%, feedback=38%, mix=20%
 

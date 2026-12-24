@@ -234,9 +234,8 @@ Dynamic EQ (`dynamic_eq`) has twelve identical band slots plus dedicated cuts.
 In the GUI this device opens as a full curve editor (see
 [The window](gui.md)); **Add band** turns on another slot.
 
-The retired `eq: high_shelf=…`/`low_cut=…`/`notch=…` shorthand expands onto
-this device's static bands and cuts; see
-[DSL compatibility](../dsl-compat.md).
+For a static band, turn it on with its `enabled` control and set frequency
+and gain separately. Each band's dynamic section is off by default.
 
 ## Saturation
 
@@ -249,6 +248,7 @@ Distortion has `drive`, `tone`, `output` and `mix`.
 Reverb has `decay`, `predelay`, `damping`, `mix`, `modulation`, `early_late`,
 `stereo_width`, `low_cut` and `high_cut`. `predelay` runs from 0 to 300 ms, so
 the wet signal can enter up to 0.3 s after the dry one.
+Set the reverb's character with `damping`, `modulation` and `early_late`.
 
 FDN Reverb (`reverb_fdn`) has six measured decay bands and a six-band output
 EQ.

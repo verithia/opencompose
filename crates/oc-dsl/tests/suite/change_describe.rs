@@ -291,9 +291,9 @@ fn volume_and_mute_on_one_track_share_one_mix_fact() {
 #[test]
 fn track_effect_chain_reports_added_removed_changed_and_bypassed() {
     let base = "@project\n@track lead | instrument: piano/acoustic_grand\n";
-    let with_eq = "@project\n@track lead | instrument: piano/acoustic_grand\n  effects:\n    - eq: low_cut=200Hz\n";
-    let with_other_eq = "@project\n@track lead | instrument: piano/acoustic_grand\n  effects:\n    - eq: low_cut=300Hz\n";
-    let bypassed = "@project\n@track lead | instrument: piano/acoustic_grand\n  effects:\n    - eq: low_cut=200Hz, bypass=true\n";
+    let with_eq = "@project\n@track lead | instrument: piano/acoustic_grand\n  effects:\n    - dynamic_eq: low_cut_freq=200Hz, low_cut_enabled=true\n";
+    let with_other_eq = "@project\n@track lead | instrument: piano/acoustic_grand\n  effects:\n    - dynamic_eq: low_cut_freq=300Hz, low_cut_enabled=true\n";
+    let bypassed = "@project\n@track lead | instrument: piano/acoustic_grand\n  effects:\n    - dynamic_eq: low_cut_freq=200Hz, low_cut_enabled=true, bypass=true\n";
     let owner = Owner::Track {
         name: "lead".into(),
     };
@@ -302,28 +302,28 @@ fn track_effect_chain_reports_added_removed_changed_and_bypassed() {
         only(&describe_sources(base, with_eq)),
         Change::EffectAdded {
             owner: owner.clone(),
-            effect: "eq".into(),
+            effect: "dynamic_eq".into(),
         }
     );
     assert_eq!(
         only(&describe_sources(with_eq, base)),
         Change::EffectRemoved {
             owner: owner.clone(),
-            effect: "eq".into(),
+            effect: "dynamic_eq".into(),
         }
     );
     assert_eq!(
         only(&describe_sources(with_eq, with_other_eq)),
         Change::EffectChanged {
             owner: owner.clone(),
-            effect: "eq".into(),
+            effect: "dynamic_eq".into(),
         }
     );
     assert_eq!(
         only(&describe_sources(with_eq, bypassed)),
         Change::EffectBypassed {
             owner,
-            effect: "eq".into(),
+            effect: "dynamic_eq".into(),
             bypassed: true,
         }
     );
@@ -332,14 +332,14 @@ fn track_effect_chain_reports_added_removed_changed_and_bypassed() {
 #[test]
 fn master_effect_changes_use_the_master_owner() {
     let plain = "@project\n@master\n  effects:\n    - limiter\n";
-    let added = "@project\n@master\n  effects:\n    - limiter\n    - eq: low_cut=200Hz\n";
+    let added = "@project\n@master\n  effects:\n    - limiter\n    - dynamic_eq: low_cut_freq=200Hz, low_cut_enabled=true\n";
     let bypassed = "@project\n@master\n  effects:\n    - limiter: bypass=true\n";
 
     let facts = describe_sources(plain, added);
     assert!(
         facts.changes.contains(&Change::EffectAdded {
             owner: Owner::Master,
-            effect: "eq".into(),
+            effect: "dynamic_eq".into(),
         }),
         "{:?}",
         facts.changes

@@ -4,7 +4,7 @@
 import type { UnitId, UnitDefinition } from "./units.gen";
 export type SynthUnit = UnitId;
 export type SynthCurve = "linear" | "log" | "time";
-export type SynthValueKind = "continuous" | "bool" | "enum" | "string" | "array" | "metadata";
+export type SynthValueKind = "continuous" | "bool" | "enum" | "string" | "array";
 export type SynthControl = "slider" | "select" | "toggle" | "none";
 export type SupportStatus = "working" | "partial" | "noOp" | "unmapped";
 
@@ -1565,7 +1565,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "control": "select",
       "status": "partial",
       "enumId": "waveform",
-      "note": "Retired selector; folds into the LFO shape and is kept for old documents.",
+      "note": "Selects an LFO shape, including the curve defined by lfo.curve.N.",
       "aliases": []
     },
     {
@@ -1848,7 +1848,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "control": "select",
       "status": "partial",
       "enumId": "waveform",
-      "note": "Retired selector; folds into the LFO shape and is kept for old documents.",
+      "note": "Selects a built-in shape for this LFO.",
       "aliases": []
     },
     {
@@ -2518,23 +2518,6 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "default": 0.0,
       "curve": "linear",
       "kind": "continuous",
-      "control": "none",
-      "status": "working",
-      "aliases": []
-    },
-    {
-      "ids": [
-        "synth_version"
-      ],
-      "label": "synth.param.version",
-      "group": "voice",
-      "unit": "none",
-      "min": 0.0,
-      "max": 2.0,
-      "step": 1.0,
-      "default": 2.0,
-      "curve": "linear",
-      "kind": "metadata",
       "control": "none",
       "status": "working",
       "aliases": []

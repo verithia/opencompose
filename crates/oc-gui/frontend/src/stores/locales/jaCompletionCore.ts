@@ -1002,7 +1002,6 @@ export const jaCompletionCore = {
   "synth.param.mpe_upper_first": "MPE 上側ゾーンの開始チャンネル",
   "synth.param.mpe_upper_last": "MPE 上側ゾーンの終了チャンネル",
   "synth.param.fx_count": "エフェクトスロット数",
-  "synth.param.version": "音色のバージョン",
   "synth.param.file": "ファイル",
   "synth.param.macro": "マクロ",
   "synth.param.step_value": "ステップの値",

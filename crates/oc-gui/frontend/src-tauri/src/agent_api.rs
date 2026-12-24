@@ -5780,7 +5780,7 @@ providers:
   file: "vocal.wav"
 @track vox | instrument: audio/clip
   effects:
-    - reverb: type=hall, decay=1.1s, mix=40%, bypass=true
+    - reverb: decay=1.1s, mix=40%, damping=25%, modulation=20%, early_late=20%, bypass=true
 "#,
         );
         state.lock_inner().file_path = Some(dir.path().join("song.ocp"));

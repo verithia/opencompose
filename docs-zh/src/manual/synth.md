@@ -6,7 +6,7 @@ OpenSynth（`builtin.open_synth`）是内置合成器。轨道通过预设来使
 @preset bass
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 1, osc.a.level: 0.74, sub.level: 0.42, filter.cutoff: 740Hz, filter.resonance: 0.32, filter.env.amount: 3.8, amp.attack: 0.004s, amp.decay: 0.18s, amp.sustain: 0.62, amp.release: 0.14s, voice.mono: true, voice.legato: true, voice.glide: 0.07s, output.gain: 0.26}
+  params: {osc.a.waveform: 1, osc.a.level: 0.74, sub.level: 0.42, filter.cutoff: 740Hz, filter.resonance: 0.32, filter.env.amount: 3.8, amp.attack: 0.004s, amp.decay: 0.18s, amp.sustain: 0.62, amp.release: 0.14s, voice.mono: true, voice.legato: true, voice.glide: 0.07s, output.gain: 0.26}
 ```
 
 `params:` 是由音色参数组成的扁平 `key: value` 映射。桌面应用中的音色编辑器（见[主窗口](gui.md)）写入的也是同一份映射，用界面调节和手写文本完全通用。`voice.mono`、`lfo.sync`、`mod.N.bipolar`、`fx.N.enabled` 等开关均支持 `true`/`false` 或 `1`/`0`。

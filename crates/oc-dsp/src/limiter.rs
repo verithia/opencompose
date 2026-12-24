@@ -9,8 +9,8 @@
 //! - `oversampling` (0 = 4x, 1 = 8x, 2 = 16x, 0)
 //! - `link` (percent, 0..100, 100)
 //!
-//! `release_mode=fast` and `true_peak=0` are the explicit legacy path: they
-//! reproduce the pre-mastering sample-peak limiter when the lookahead is 1 ms.
+//! `release_mode=fast` and `true_peak=0` combine a fixed release time
+//! with sample-peak detection.
 //!
 //! Detection uses a polyphase windowed-sinc interpolator (32 taps per phase,
 //! Blackman-Harris window) over the same 32-frame support at every factor, so
@@ -791,7 +791,7 @@ mod tests {
             .log10()
     }
 
-    fn legacy_reference(
+    fn sample_peak_reference(
         input: &[f32],
         ceiling_lin: f64,
         release_coeff: f64,
@@ -980,22 +980,22 @@ mod tests {
     }
 
     #[test]
-    fn explicit_legacy_path_matches_the_pre_mastering_limiter_exactly() {
+    fn fast_release_with_one_ms_lookahead_matches_the_sample_peak_reference() {
         for rate in [44_100, 48_000, 96_000] {
             let input = hot_sine(997.0, 0.9, 0.0, 4800);
-            let mut upgraded = input.clone();
+            let mut actual = input.clone();
             let mut limiter = Limiter::new(rate);
             limiter.set_param("true_peak", 0.0);
             limiter.set_param("release_mode", 0.0);
             limiter.set_param("lookahead", 1.0);
-            limiter.process(&mut upgraded, rate);
-            let legacy = legacy_reference(
+            limiter.process(&mut actual, rate);
+            let expected = sample_peak_reference(
                 &input,
                 db_to_lin(-0.3),
                 limiter.release_coeff,
                 limiter.lookahead_len,
             );
-            assert_eq!(upgraded, legacy, "rate {rate}");
+            assert_eq!(actual, expected, "rate {rate}");
             assert_eq!(
                 limiter.latency_samples(),
                 ((rate as f64 * 0.001) as usize).max(1) as u32

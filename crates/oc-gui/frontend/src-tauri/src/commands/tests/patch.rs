@@ -2,7 +2,9 @@ use oc_dsl::ast::ParamValue;
 use oc_engine::preset::{PresetLibrary, SaveOutcome};
 
 use crate::commands::patch::*;
-use crate::commands::project::{duplicate_track_in_project, duplicate_track_inner};
+use crate::commands::project::{
+    duplicate_track_in_project, duplicate_track_inner, open_project, save_file_inner,
+};
 use crate::commands::synth::{
     import_external_preset_at, load_synth_patch_into_project, randomize_preset_in_project,
 };
@@ -217,11 +219,21 @@ fn save_as_new_preset_moves_only_that_track() {
 #[test]
 fn a_loaded_patch_keeps_its_name_and_provenance_through_an_ocp_round_trip() {
     let mut project = project();
+    project.ocp_version = Some(oc_dsl::DSL_VERSION.to_string());
     load_synth_patch_into_project(
         &mut project,
         "source",
-        Some("Warm Pad"),
-        vec![("filter.cutoff".into(), Some("4200".into()))],
+        Some("Neon Bass"),
+        [
+            ("osc.a.waveform", "1"),
+            ("osc.a.level", "0.74"),
+            ("filter.cutoff", "740"),
+            ("voice.mono", "1"),
+            ("amp.attack", "0.004"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.into(), Some(value.into())))
+        .collect(),
         vec![oc_dsl::ast::Effect {
             label: None,
             effect_type: oc_dsl::ast::EffectType::Delay,
@@ -232,16 +244,25 @@ fn a_loaded_patch_keeps_its_name_and_provenance_through_an_ocp_round_trip() {
     )
     .unwrap();
 
+    let dir = TempDir::new("factory-patch-round-trip");
+    std::fs::create_dir_all(dir.path()).unwrap();
     let text = oc_dsl::serialize(&project);
-    let reloaded = oc_dsl::parse(&text).expect("serialized project parses");
-    let preset = reloaded
+    let state = state_with_project(&text, dir.path());
+    let path = save_file_inner(None, &state).unwrap();
+    drop(state);
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(saved, text);
+
+    let reopened = open_project(&mut test_state(), &saved, Some(path.into())).unwrap();
+    let preset = reopened
+        .project
         .presets
         .iter()
         .find(|preset| preset.name == "source")
         .unwrap();
-    assert_eq!(preset.patch.as_deref(), Some("Warm Pad"));
+    assert_eq!(preset.patch.as_deref(), Some("Neon Bass"));
+    assert_eq!(preset.params, params(&project, "source"));
     assert_eq!(preset.effects.len(), 1);
-    assert_eq!(oc_dsl::serialize(&reloaded), text);
 }
 
 #[test]

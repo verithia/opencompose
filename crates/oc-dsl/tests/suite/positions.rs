@@ -931,7 +931,7 @@ fn near_miss_units_outside_positions_are_located_errors() {
     assert!(message.contains("dB"), "{message}");
 
     let (line, _, message) = syntax_error(
-        "@project\n@track t | instrument: synth/pad\n  effects:\n    - eq: high_cut=12khz\n",
+        "@project\n@track t | instrument: synth/pad\n  effects:\n    - dynamic_eq: high_cut_freq=12khz, high_cut_enabled=true\n",
     );
     assert_eq!(line, 4);
     assert!(message.contains("12kHz"), "{message}");

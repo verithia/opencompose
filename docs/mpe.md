@@ -144,7 +144,7 @@ requires the two buffers to be bit-identical.
 | Test | Covers |
 | --- | --- |
 | `oc-synth-core::synth::tests::mpe_bend_range_scales_channel_bend` | ±48 semitone MPE range |
-| `oc-synth-core::synth::tests::legacy_bend_keeps_the_two_semitone_law` | non-MPE compatibility |
+| `oc-synth-core::synth::tests::non_mpe_bend_defaults_to_two_semitones` | default non-MPE bend range |
 | `oc-synth-core::synth::tests::mpe_member_bends_do_not_cross_voices` | two notes, isolated bends |
 | `oc-synth-core::synth::tests::pressure_and_timbre_reach_pitch_routes` | Aftertouch/Timbre matrix routing |
 | `oc-engine::render_cache::tests::mpe::project_expression_matches_between_offline_and_streaming` | same samples in both paths |

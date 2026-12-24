@@ -279,7 +279,7 @@ describe("OpenSynth factory patch load", () => {
       ["filter.cutoff", "740"], ["osc.a.level", "0.74"], ["voice.mono", "1"],
     ]));
     expect(new Set(batch.map(([key]) => key)).size).toBe(batch.length);
-    expect(batch).toHaveLength(448);
+    expect(batch).toHaveLength(447);
     expect(batch.every(([, value]) => value === null || typeof value === "string")).toBe(true);
     expect(batch).toEqual(expect.arrayContaining([
       ["macro.8", "0"], ["step.16", "0"],

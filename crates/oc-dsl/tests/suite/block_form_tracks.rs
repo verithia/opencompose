@@ -123,7 +123,7 @@ fn track_engine_property_stays_unsupported() {
 
 #[test]
 fn track_mix_subblock_uses_colon_properties_and_does_not_swallow_neighbors() {
-    let inline = "@project \"Mix\"\n@track lead | instrument: synth/lead\n  mix: | vol: -3dB, pan: 0.1, output: main_bus, send(space: {level: 25%, tap: pre, pan: 0.5})\n  effects:\n    - eq: low_shelf=-3dB\n  engine_params: {filter.cutoff: 1400Hz}\n";
+    let inline = "@project \"Mix\"\n@track lead | instrument: synth/lead\n  mix: | vol: -3dB, pan: 0.1, output: main_bus, send(space: {level: 25%, tap: pre, pan: 0.5})\n  effects:\n    - dynamic_eq\n  engine_params: {filter.cutoff: 1400Hz}\n";
     let (project, text) = semantic_round_trip(inline);
     let track = &project.tracks[0];
     assert_eq!(track.mix.volume_db, -3.0);
@@ -151,13 +151,13 @@ fn track_mix_subblock_uses_colon_properties_and_does_not_swallow_neighbors() {
     assert!(!text.contains("output="), "{text}");
     assert!(!text.contains("mute="), "{text}");
     assert!(!text.contains("solo="), "{text}");
-    assert!(text.contains("- eq: low_shelf=-3dB"), "{text}");
+    assert!(text.contains("- dynamic_eq"), "{text}");
     assert!(
         text.contains("engine_params: {filter.cutoff: 1400Hz}"),
         "{text}"
     );
 
-    let inline_small = "@project \"Mix\"\n@track lead | instrument: synth/lead\n  mix: | vol: -3dB, pan: 0.1, output: main_bus\n  effects:\n    - eq: low_shelf=-3dB\n  engine_params: {filter.cutoff: 1400Hz}\n";
+    let inline_small = "@project \"Mix\"\n@track lead | instrument: synth/lead\n  mix: | vol: -3dB, pan: 0.1, output: main_bus\n  effects:\n    - dynamic_eq\n  engine_params: {filter.cutoff: 1400Hz}\n";
     let (from_inline, inline_text) = semantic_round_trip(inline_small);
     assert_eq!(from_inline.tracks[0].mix.pan, 0.1);
     assert!(inline_text.contains("mix: | vol: -3dB, pan: 0.1, output: main_bus"));

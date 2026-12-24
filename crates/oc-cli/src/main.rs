@@ -1144,7 +1144,6 @@ fn run() -> Result<()> {
         Commands::Parse { input, json } => project::parse(&input, json)?,
         Commands::ValidateBuiltinEffects { input, sample_rate } => {
             let project = project::read(&input)?.lower()?;
-            print_legacy_effect_warnings(&project);
             oc_engine::graph::AudioGraph::validate_builtin_graph(
                 &project,
                 sample_rate,
@@ -1371,7 +1370,6 @@ fn run() -> Result<()> {
             if let Some(step) = resample_quality {
                 project.properties.export.get_or_insert_default().resample = Some(step);
             }
-            print_legacy_effect_warnings(&project);
             // AU presets that cannot be hosted warn during the render, with the
             // unit and the reason; a resolution failure there is not fatal.
             oc_engine::render_warnings::clear();
@@ -1702,7 +1700,6 @@ fn run() -> Result<()> {
             }
             oc_dsl::validate(&project)
                 .map_err(|e| anyhow::anyhow!("Semantic validation failed: {:?}", e))?;
-            print_legacy_effect_warnings(&project);
             let sample_rate = effective_sample_rate(sample_rate, &project);
             let from_beat = bar_beat_quarters(&project.properties, &from)?;
             let to_beat = bar_beat_quarters(&project.properties, &to)?;
@@ -2834,12 +2831,6 @@ fn filename_slug(name: &str) -> String {
         "patch".into()
     } else {
         slug.to_string()
-    }
-}
-
-fn print_legacy_effect_warnings(project: &oc_dsl::ast::Project) {
-    for warning in oc_engine::dsp::legacy_warnings(project) {
-        render_output::print_warning(&warning);
     }
 }
 

@@ -2906,38 +2906,13 @@ pub struct ControlGain {
 /// carries its own mapping formula and its own smoothing time, so a single
 /// gesture can move several parameters with different responses.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(from = "ControlLinkWire")]
+#[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct ControlLink {
     pub name: String,
     pub source: ControlLinkSource,
-    /// Never empty after validation; a legacy single-target link loads as one row.
+    /// A validated link has one or more destinations.
     pub targets: Vec<ControlLinkTarget>,
-}
-
-/// The wire form keeps the old `target` field working next to `targets`.
-#[derive(Deserialize)]
-struct ControlLinkWire {
-    name: String,
-    source: ControlLinkSource,
-    #[serde(default)]
-    targets: Vec<ControlLinkTarget>,
-    #[serde(default)]
-    target: Option<ControlLinkTarget>,
-}
-
-impl From<ControlLinkWire> for ControlLink {
-    fn from(wire: ControlLinkWire) -> Self {
-        let mut targets = wire.targets;
-        if let Some(target) = wire.target {
-            targets.push(target);
-        }
-        Self {
-            name: wire.name,
-            source: wire.source,
-            targets,
-        }
-    }
 }
 
 /// Where a link's control value comes from.
@@ -3047,7 +3022,6 @@ link_formulas! {
     #[default]
     Linear => "linear",
     /// `y = 1 - x` over the normalized 0..1 position.
-    #[serde(alias = "inverted")]
     Inverted => "inverse",
     /// `y = x^2`, an ease-in that leaves the low end fine-grained.
     Exponential => "exponential",

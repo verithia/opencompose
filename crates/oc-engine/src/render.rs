@@ -3937,7 +3937,7 @@ mod tests {
 @preset rnd
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 0, osc.a.level: 0.7, lfo.shape: 4, lfo.rate: 8, mod.1.source: 0, mod.1.destination: 1, mod.1.amount: 0.5}
+  params: {osc.a.waveform: 0, osc.a.level: 0.7, lfo.shape: 4, lfo.rate: 8, mod.1.source: 0, mod.1.destination: 1, mod.1.amount: 0.5}
 
 @track lead | preset: rnd, instrument: synth/lead
   @phrase line [1:1 - 3:1]

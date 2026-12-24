@@ -13,7 +13,7 @@ const CANONICAL: &str = r#"@project "Presets"
   state: "resources/presets/soft_pluck.ocstate"
   params: {filter.cutoff: 1400Hz}
   effects:
-    - eq: low_shelf=-3dB
+    - dynamic_eq
 
 @preset file_pluck | source: vst3, plugin: "vst3.Example Synth"
   create_from: file("presets/Soft Pluck.vstpreset")
@@ -70,7 +70,7 @@ fn presets_and_kits_round_trip_in_canonical_form() {
         r#"  state: "resources/presets/soft_pluck.ocstate""#,
         "  params: {filter.cutoff: 1400Hz}",
         "  effects:",
-        "    - eq: low_shelf=-3dB",
+        "    - dynamic_eq",
         r#"@preset file_pluck | source: vst3, plugin: "vst3.Example Synth""#,
         r#"  create_from: file("presets/Soft Pluck.vstpreset")"#,
         "@kit studio_kit | max_voices: 32",

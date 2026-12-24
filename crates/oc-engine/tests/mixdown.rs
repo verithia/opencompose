@@ -8,9 +8,6 @@
 #[path = "suite/export_format.rs"]
 mod export_format;
 
-#[path = "suite/legacy_effect_shorthand.rs"]
-mod legacy_effect_shorthand;
-
 #[path = "suite/lv2.rs"]
 mod lv2;
 
@@ -30,6 +27,9 @@ mod patch_duplicate_render;
 
 #[path = "suite/phrase_variant_placement.rs"]
 mod phrase_variant_placement;
+
+#[path = "suite/shipped_demos.rs"]
+mod shipped_demos;
 
 #[path = "suite/simd_bit_identity.rs"]
 #[cfg(feature = "plugin-host")]

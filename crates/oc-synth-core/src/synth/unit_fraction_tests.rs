@@ -128,11 +128,6 @@ fn oscillator_fraction_schema_preserves_20_key_identity_bits_defaults_and_extrem
         }
     }
     let mut patch = SynthPatch::default();
-    let original = serde_json::to_value(&patch).unwrap();
-    for version in [1.0, 2.0] {
-        assert!(patch.set_param("synth_version", version));
-        assert_eq!(serde_json::to_value(&patch).unwrap(), original);
-    }
     assert!(
         !patch.set_param("osc.a.warp_shape", 0.7),
         "no invented alias"

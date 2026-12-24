@@ -35,7 +35,7 @@ beforeEach(async () => {
 describe("effect bypass field", () => {
   it("bypasses a device that has no bypass parameter", async () => {
     // Reverb never declared `bypass`; before the field, the menu was disabled.
-    const effect = makeEffect("Reverb", [["size", { Number: 0.4 }]]);
+    const effect = makeEffect("Reverb", []);
     const view = await mountSurface(() => (
       <><EffectsRack target="track:0" effects={[effect]} label="FX" /><ContextMenuLayer /></>
     ));

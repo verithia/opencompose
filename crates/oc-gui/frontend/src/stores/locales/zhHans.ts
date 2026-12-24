@@ -2275,7 +2275,6 @@ export const zhHans = {
   "synth.param.mpe_upper_first": "高区首通道",
   "synth.param.mpe_upper_last": "高区末通道",
   "synth.param.fx_count": "效果槽数量",
-  "synth.param.version": "音色版本",
   "synth.param.file": "文件",
   "synth.param.macro": "宏",
   "synth.param.step_value": "步进值",

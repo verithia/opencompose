@@ -117,7 +117,7 @@ originality, see [Compatibility and originality](compatibility.md).
 | [`mpe.md`](mpe.md) | Per-note expression. |
 | [`automation.md`](automation.md) | Automation clips, targets, curves, LFOs and control links. |
 | [`comping.md`](comping.md) | Offline take alignment and `ocp clip align`: onsets, offset, stretch, polarity and the comp crossfade. |
-| [`dsl-compat.md`](dsl-compat.md) | Retired effect shorthand the parser still accepts, and the warning it prints. |
+| [`versioning.md`](versioning.md) | Project headers, compatibility and upgrades. |
 | [`playback-latency.md`](playback-latency.md) | How a space press, seek or preview reaches its first block, and what each start path costs. |
 
 ### Platform and product

@@ -147,7 +147,7 @@ Dynamic EQ（`dynamic_eq`）提供 12 个相同的频段槽位以及独立高低
 
 在桌面应用中，Dynamic EQ 以完整曲线编辑器形式打开（见[主窗口](gui.md)）；点击**添加频段**可启用新槽位。
 
-已停用的 `eq: high_shelf=…` / `low_cut=…` / `notch=…` 简写会展开为本设备的静态频段与切滤波器，见[DSL 兼容说明（英文）](../../dsl-compat.html)。
+要使用静态频段，请用该频段的 `enabled` 开关启用它，然后分别设置频率和增益。各频段的动态处理默认关闭。
 
 ## 饱和
 
@@ -156,6 +156,7 @@ Saturator 提供 `drive` 和 `mix` 两个参数；Iron 加入了变压器饱和�
 ## 混响、延迟与调制
 
 Reverb 提供 `decay`、`predelay`、`damping`、`mix`、`modulation`、`early_late`、`stereo_width`、`low_cut` 和 `high_cut`；`predelay` 范围 0–300 ms，可让湿声最多延后 0.3 秒进入。
+使用 `damping`、`modulation` 和 `early_late` 调整混响特性。
 
 FDN Reverb（`reverb_fdn`）包含六个衰减频段和六段输出均衡器：
 

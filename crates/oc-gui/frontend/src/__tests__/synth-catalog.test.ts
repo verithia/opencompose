@@ -48,7 +48,7 @@ describe("OpenSynth parameter catalog", () => {
   it("pins the catalog shape so deleting entries fails", () => {
     expect(SYNTH_CATALOG.version).toBe(4);
     expect(SYNTH_CATALOG.pluginId).toBe("builtin.open_synth");
-    expect(SYNTH_CATALOG.params).toHaveLength(123);
+    expect(SYNTH_CATALOG.params).toHaveLength(122);
     for (const [key, value] of [["osc.a.waveform", 1], ["osc.b.waveform", 2], ["osc.c.waveform", 0],
       ["osc.a.level", 0.78], ["osc.b.level", 0], ["osc.c.level", 0]] as const) {
       expect(specForConcreteKey(key)?.ids).toEqual([key]);
@@ -56,8 +56,8 @@ describe("OpenSynth parameter catalog", () => {
     }
     expect(SYNTH_CATALOG.families).toHaveLength(7);
     expect(SYNTH_CATALOG.groups).toHaveLength(12);
-    expect(expandedKeys()).toHaveLength(1581);
-    expect(new Set(expandedKeys()).size).toBe(1581);
+    expect(expandedKeys()).toHaveLength(1580);
+    expect(new Set(expandedKeys()).size).toBe(1580);
     expect(SYNTH_CATALOG.modSources.options).toHaveLength(29);
     expect(SYNTH_CATALOG.modDestinations.options).toHaveLength(40);
     expect(SYNTH_CATALOG.modAux.options).toHaveLength(30);

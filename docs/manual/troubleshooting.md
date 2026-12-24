@@ -65,11 +65,10 @@ Plugin loading and the actual sample rate can still affect a render.
 
 Look up parameter names with `ocp devices list --json` or in
 [Built-in devices](devices.md). Give units explicitly, as in `mix=18%`.
-A combined gain and frequency can fail before it reaches the engine. For
+Write EQ gain and frequency as separate settings. For
 a 2 dB high-shelf cut at 10 kHz, use `dynamic_eq` with `band4_enabled=true`,
 `band4_type=high_shelf`, `band4_freq=10kHz`, `band4_gain=-2dB` and
-`band4_q=0.707`. See [Effect compatibility](../dsl-compat.md) for legacy
-effect shorthand rules.
+`band4_q=0.707`.
 
 ## Audio clips: missing, wrong length or over budget
 

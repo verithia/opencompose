@@ -33,8 +33,7 @@ before the peak reaches the output, and the release is program dependent.
 The ceiling is a true-peak limit. With `true_peak = 1` the gain is computed
 against `ceiling * 0.995` (−0.04 dB), a safety factor that keeps the 4x
 estimate from leaving an overshoot after reconstruction. With `true_peak = 0`
-the detector is replaced by the sample peak and the safety factor is removed;
-that is the explicit legacy path.
+the detector measures sample peaks and applies the ceiling directly.
 
 ### Attack and lookahead
 
@@ -61,8 +60,7 @@ opening).
 Four behaviours, all one-pole toward the lookahead peak (no hard clamp) and
 all using the same `release` knob:
 
-- **fast** — `τ = release_ms`. The gain returns toward unity at a fixed rate;
-  this is the pre-mastering behaviour and is kept for compatibility.
+- **fast** — `τ = release_ms`. The gain returns toward unity at a fixed rate.
 - **auto** (default) — `τ_eff = release_ms · (1 + 3 · program)` where
   `program = max(depth, memory, sustain)`:
   - `depth = clamp(GR / 12 dB, 0, 1)` — how far into limiting the current gain
@@ -151,8 +149,8 @@ starts no threads; all state is scalar or preallocated.
 | `oversampling` | enum | 4x / 8x / 16x | 4x |
 | `link` | % | 0..100 | 100 |
 
-Explicit compatibility path: `true_peak=0`, `release_mode=fast`,
-`lookahead=1` reproduces the pre-mastering sample-peak limiter exactly.
+For sample-peak detection with a fixed release time and 1 ms of lookahead,
+set `true_peak=0`, `release_mode=fast` and `lookahead=1`.
 
 ## Metering
 
@@ -199,7 +197,7 @@ ceiling margin separately from the transport's level meters.
 
 `crates/oc-dsp/src/limiter.rs`:
 
-- `explicit_legacy_path_matches_the_pre_mastering_limiter_exactly`
+- `fast_release_with_one_ms_lookahead_matches_the_sample_peak_reference`
 - `defaults_are_a_mastering_limiter`
 - `delayed_impulse_never_exceeds_declared_ceiling`
 - `true_peak_ceiling_holds_on_an_intersample_peak_signal`

@@ -492,7 +492,7 @@ mod tests {
   tempo: 180
 
 @preset Tone | source: builtin, plugin: "builtin.open_synth", bend_range: 12
-  params: {synth_version: 2, osc.a.waveform: 0, osc.a.level: 0.6}
+  params: {osc.a.waveform: 0, osc.a.level: 0.6}
 
 @track Lead
   @clip Line [0 - 12]
@@ -588,7 +588,7 @@ mod tests {
             r#"@project "Continuous bend audio"
   tempo: 120
 @preset Tone | source: builtin, plugin: "builtin.open_synth", bend_range: 12
-  params: {synth_version: 2, osc.a.waveform: 0, osc.a.unison: 1, osc.a.detune: 0, osc.a.level: 0.8, osc.b.level: 0, osc.c.level: 0, filter.cutoff: 12000Hz, amp.attack: 0.002s, amp.sustain: 1, amp.release: 0.02s, output.loudness_trim_db: 0}
+  params: {osc.a.waveform: 0, osc.a.unison: 1, osc.a.detune: 0, osc.a.level: 0.8, osc.b.level: 0, osc.c.level: 0, filter.cutoff: 12000Hz, amp.attack: 0.002s, amp.sustain: 1, amp.release: 0.02s, output.loudness_trim_db: 0}
 @track Lead
   @clip Line [0 - 4]
     - Voice | preset: Tone
@@ -1137,7 +1137,7 @@ mod tests {
   tempo: 120
     @4 60
 @preset Tone | source: builtin, plugin: "builtin.open_synth", bend_range: 12
-  params: {synth_version: 2, osc.a.waveform: 0, osc.a.unison: 1, osc.a.detune: 0, osc.a.level: 0.7, osc.b.level: 0, osc.c.level: 0, filter.cutoff: 10000Hz, amp.attack: 0.002s, amp.sustain: 1, amp.release: 0.02s, output.loudness_trim_db: 0}
+  params: {osc.a.waveform: 0, osc.a.unison: 1, osc.a.detune: 0, osc.a.level: 0.7, osc.b.level: 0, osc.c.level: 0, filter.cutoff: 10000Hz, amp.attack: 0.002s, amp.sustain: 1, amp.release: 0.02s, output.loudness_trim_db: 0}
 @clip Ramp | automation: clip(Line).Voice.pitch_bend
   @0 0ct curve=linear
   @5 1000ct
@@ -1915,7 +1915,7 @@ mod tests {
   tempo: 120
     @20 60
 @preset Tone | source: builtin, plugin: "builtin.open_synth", bend_range: 12
-  params: {synth_version: 2, osc.a.waveform: 0, osc.a.unison: 1, osc.a.detune: 0, osc.a.level: 0.7, osc.b.level: 0, osc.c.level: 0, filter.cutoff: 10000Hz, amp.attack: 0.002s, amp.sustain: 1, amp.release: 0.02s, output.loudness_trim_db: 0}
+  params: {osc.a.waveform: 0, osc.a.unison: 1, osc.a.detune: 0, osc.a.level: 0.7, osc.b.level: 0, osc.c.level: 0, filter.cutoff: 10000Hz, amp.attack: 0.002s, amp.sustain: 1, amp.release: 0.02s, output.loudness_trim_db: 0}
 @track Lead
   @clip Line [0 - 44]
     - Voice | preset: Tone

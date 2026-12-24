@@ -6,7 +6,7 @@ Use an automation clip to change one parameter over time. Put the target on the 
 @project
   tempo: 120
 @preset pad | source: builtin, plugin: "builtin.open_synth"
-  params: {synth_version: 2, filter.cutoff: 1200Hz}
+  params: {filter.cutoff: 1200Hz}
 @clip chord
   - keys | preset: pad
     [D3 F3 A3] w mp

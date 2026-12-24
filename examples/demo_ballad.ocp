@@ -72,7 +72,7 @@
 @bus hall_reverb
   routes: [master]
   effects:
-    - reverb: type=hall, size=large, decay=3.2s, predelay=30ms, mix=100%
+    - reverb: decay=3.2s, predelay=30ms, mix=100%, damping=25%, modulation=20%, early_late=20%, stereo_width=115%
     - dynamic_eq: band4_enabled=true, band4_type=high_shelf, band4_freq=10kHz, band4_gain=-2dB, band4_q=0.707
 
 @master

@@ -16,7 +16,7 @@ A bare track is a row. For a sounding test, place notes inside an instrument tha
 @project
   tempo: 108
 @preset dusk | source: builtin, plugin: "builtin.open_synth"
-  params: {synth_version: 2, filter.cutoff: 1200Hz}
+  params: {filter.cutoff: 1200Hz}
 @clip answer
   - keys | preset: dusk, vol: -6dB
     C4 h mf

@@ -436,7 +436,7 @@
   routes: [master]
   effects:
     - dynamic_eq: low_cut_enabled=true, low_cut_freq=80Hz, band1_enabled=true, band1_type=low_shelf, band1_freq=200Hz, band1_gain=-1dB, band1_q=0.707
-    - reverb: type=hall, size=large, decay=2.5s, predelay=25ms, damping=0.35, mix=35%
+    - reverb: decay=2.5s, predelay=25ms, damping=0.35, mix=35%, modulation=20%, early_late=20%, stereo_width=115%
     - delay: time_l=340ms, time_r=227ms, feedback=30%, mix=15%
     - compression: ratio=2:1, threshold=-10dB, attack=15ms, release=150ms
     - dynamic_eq: band4_enabled=true, band4_type=high_shelf, band4_freq=9kHz, band4_gain=-2dB, band4_q=0.707, band2_enabled=true, band2_type=bell, band2_freq=3kHz, band2_gain=+1dB
@@ -447,7 +447,7 @@
     - dynamic_eq: band1_enabled=true, band1_type=low_shelf, band1_freq=60Hz, band1_gain=+2dB, band1_q=0.707, high_cut_enabled=true, high_cut_freq=12kHz
     - compression: ratio=4:1, threshold=-6dB, attack=3ms, release=50ms
     - saturator: drive=15%, mix=20%
-    - reverb: type=room, decay=0.8s, mix=10%
+    - reverb: decay=0.8s, mix=10%, damping=45%, modulation=10%, early_late=60%
     - dynamic_eq: band2_enabled=true, band2_type=bell, band2_freq=4kHz, band2_gain=+1dB, band3_enabled=true, band3_type=notch, band3_freq=300Hz, band3_gain=-2dB, band3_q=4
 
 @master

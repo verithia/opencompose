@@ -106,7 +106,7 @@ fn patches_and_points_share_native_units_and_ranges() {
         }
     }
     valid(&format!(
-        "@preset p | source: {SYNTH}\n  params: {{synth_version: 2, waveform: saw, osc.b.waveform: \"sine\", lfo.rate_x10: true, lfo.rate: 0.005Hz}}"
+        "@preset p | source: {SYNTH}\n  params: {{waveform: saw, osc.b.waveform: \"sine\", lfo.rate_x10: true, lfo.rate: 0.005Hz}}"
     ));
 }
 

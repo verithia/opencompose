@@ -6,7 +6,7 @@ import { preferencesUi } from "../stores/preferencesUi";
 import { i18n } from "../stores/i18n";
 
 const TEST_PATCH: [string, string | null][] = [
-  ["synth_version", "2"], ["osc.a.waveform", "0"], ["osc.a.level", "0.12"],
+  ["osc.a.waveform", "0"], ["osc.a.level", "0.12"],
   ["osc.a.unison", "1"], ["osc.b.level", "0"], ["osc.c.level", "0"],
   ["sub.level", "0"], ["noise.level", "0"],
   ["amp.attack", "0.02"], ["amp.release", "0.12"],

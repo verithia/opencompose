@@ -85,7 +85,7 @@ effect_identities! {
 
 impl EffectType {
     /// Inserts whose entire parameter set follows the scalar contract.
-    /// Devices with shorthand or asset parameters retain their own binders.
+    /// Devices with custom parameter types retain their own binders.
     pub(crate) fn scalar_controls(&self) -> Option<&'static DeviceSchema> {
         match self {
             Self::Exciter => Some(&oc_device_schema::exciter::DEVICE),

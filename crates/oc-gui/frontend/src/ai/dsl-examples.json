@@ -72,20 +72,20 @@
       "id": "automation",
       "title": "Automation lanes",
       "wrap": "@project \"Example\"",
-      "fragment": "@track lead | instrument: synth/lead_saw\n  effects:\n    - eq: high_gain=0dB@8kHz\n  automation: brightness {1:1=20%, 5:1=90%}\n  automation: eq.high_gain [ppq=480] smoothing=25ms {1:1=-6dB, 9:1=+6dB curve=half_sine}",
+      "fragment": "@track lead | instrument: synth/lead_saw\n  effects:\n    - eq: high_gain=0dB, high_freq=8kHz\n  automation: brightness {1:1=20%, 5:1=90%}\n  automation: eq.high_gain [ppq=480] smoothing=25ms {1:1=-6dB, 9:1=+6dB curve=half_sine}",
       "note": "A bare target (`brightness`) is a control lane: a step list. `<effect>.<param>` (`eq.high_gain`, `fx2.Mix`) is an effect parameter and also takes `curve=`, `tension=`, `smoothing=`, `mode=lfo` with `speed`/`mult`."
     },
     {
       "id": "buses",
       "title": "Buses (shared routing)",
       "wrap": "@project \"Example\"",
-      "fragment": "@bus reverb\n  routes: [piano, strings]\n  effects:\n    - reverb: type=hall, decay=2.5s, mix=100%"
+      "fragment": "@bus reverb\n  routes: [piano, strings]\n  effects:\n    - reverb: decay=2.5s, mix=100%, damping=25%, modulation=20%, early_late=20%"
     },
     {
       "id": "master",
       "title": "Master",
       "wrap": "@project \"Example\"",
-      "fragment": "@master\n  effects:\n    - eq: low_shelf=+1dB@60Hz\n    - limiter: ceiling=-0.3dB\n  gain_automation: linear [1:1 - 9:1] {1:1=1, 5:1=0.5, 8:1=1}",
+      "fragment": "@master\n  effects:\n    - dynamic_eq: band1_freq=60Hz, band1_gain=+1dB, band1_q=0.707, band1_type=low_shelf, band1_enabled=true\n    - limiter: ceiling=-0.3dB\n  gain_automation: linear [1:1 - 9:1] {1:1=1, 5:1=0.5, 8:1=1}",
       "note": "`gain_automation:` is a post-insert ramp on a bus or the master: `linear` or `step`, the range, then points. Points are linear factors (0..1), not dB; the range end is exclusive."
     },
     {

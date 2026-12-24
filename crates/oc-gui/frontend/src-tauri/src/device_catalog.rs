@@ -306,7 +306,6 @@ pub(crate) fn validate_synth_value(
         )
     };
     match kind {
-        K::Metadata => return Ok(()),
         K::String => {
             return if matches!(value, V::String(_)) {
                 Ok(())
