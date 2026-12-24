@@ -1100,8 +1100,12 @@ fn live_fx_preset_edits_keep_callback_allocation_free() {
 
 #[test]
 fn live_source_and_lfo_edits_keep_callback_allocation_free() {
-    use oc_synth::synth::{OpenSynth, SynthPatch};
+    use oc_synth::synth::granular::{GrainWindow, GranularPatch};
+    use oc_synth::synth::{OpenSynth, SynthPatch, Waveform};
 
+    let root = tempfile::tempdir().unwrap();
+    let sample = root.path().join("grain.wav");
+    oc_engine::wav::write_stereo_f32_wav(&sample, &[0.05; 4096], AUDITION_RATE).unwrap();
     let name = "Lead";
     let backend = audition_backend();
     let mut audio = crate::audio::AudioState::with_backend(backend.clone());
@@ -1117,6 +1121,36 @@ fn live_source_and_lfo_edits_keep_callback_allocation_free() {
     ] {
         let mut patch = SynthPatch::default();
         patch.set_param("osc.a.waveform", initial);
+        if patch.oscillator_a_waveform == Waveform::Granular {
+            patch.granular[0] = Some(GranularPatch {
+                sample: sample.clone(),
+                channel_mode: Default::default(),
+                pitch_mode: Default::default(),
+                read_mode: Default::default(),
+                envelope: None,
+                root_note: 60.0,
+                density: 60.0,
+                grain_length: 0.03,
+                position: 0.0,
+                loop_start: 0.0,
+                loop_end: 0.0,
+                ping_pong: false,
+                loop_grains: false,
+                scan_rate: 0.0,
+                window: GrainWindow::Hann,
+                window_param: 0.5,
+                window_skew: 0.0,
+                random_offset: 0.0,
+                random_length: 0.0,
+                random_pitch: 0.0,
+                random_direction: 0.0,
+                random_pan: 0.0,
+                random_gain: 0.0,
+                reverse: false,
+                pitch_track: true,
+                seed: 1,
+            });
+        }
         patch.set_param("osc.b.waveform", 1.0);
         patch.set_param("osc.b.level", 0.25);
         let mut reference = OpenSynth::new_with_tempo(patch.clone(), 120.0);

@@ -3189,6 +3189,10 @@ fn oscillator_waveform_slot(name: &str) -> Option<usize> {
     }
 }
 
+fn oscillator_slot_label(slot: usize) -> char {
+    ['A', 'B', 'C'][slot.min(2)]
+}
+
 fn waveform_from_value(value: f64) -> Waveform {
     match value.round() as i32 {
         0 => Waveform::Sine,
@@ -4411,9 +4415,7 @@ pub struct OpenSynth {
     /// Per-owner sample output for the current frame. Reserved at construction
     /// so the audio callback never grows it.
     sample_scratch: Vec<crate::sampler::OwnedSample>,
-    /// Decoded source samples for the three granular oscillator slots.
-    granular_sources: [Option<Arc<granular::SourceSample>>; 3],
-    spectral: spectral::PreparedSpectral,
+    sources: PreparedSources,
     /// Offline preview only: per-unison contributions for one oscillator slot.
     preview_capture: Option<UnisonCapture>,
 }
@@ -4761,18 +4763,124 @@ fn svf_damping(resonance: f64, g: f64) -> f64 {
         .clamp(0.0, 2.0)
 }
 
-/// A patch with validated, shared spectral assets for instrument creation.
+/// A source error that prevents an oscillator slot from being prepared.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SynthSourcePreparationError {
+    /// Oscillator index in A/B/C order.
+    pub slot: usize,
+    pub cause: SynthSourceError,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SynthSourceError {
+    Granular(granular::GranularSourceError),
+    Spectral(spectral::SpectralSourceError),
+}
+
+impl std::fmt::Display for SynthSourcePreparationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let slot = oscillator_slot_label(self.slot);
+        let cause: &dyn std::fmt::Display = match &self.cause {
+            SynthSourceError::Granular(error) => error,
+            SynthSourceError::Spectral(error) => error,
+        };
+        write!(f, "OpenSynth oscillator {slot}: {cause}")
+    }
+}
+
+impl std::error::Error for SynthSourcePreparationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(match &self.cause {
+            SynthSourceError::Granular(error) => error,
+            SynthSourceError::Spectral(error) => error,
+        })
+    }
+}
+
 #[derive(Clone)]
-pub struct PreparedSynthPatch {
-    patch: SynthPatch,
+struct PreparedSources {
+    granular: [Option<Arc<granular::SourceSample>>; 3],
     spectral: spectral::PreparedSpectral,
 }
 
+impl PreparedSources {
+    fn prepare(
+        patch: &SynthPatch,
+        on_error: impl Fn(SynthSourcePreparationError) -> Result<(), SynthSourcePreparationError>,
+    ) -> Result<Self, SynthSourcePreparationError> {
+        let spectral = spectral::PreparedSpectral::prepare(patch, &on_error)?;
+        let mut granular = [None, None, None];
+        for (slot, waveform) in patch.waveforms().into_iter().enumerate() {
+            if waveform == Waveform::Granular {
+                match Self::prepare_granular_slot(patch, slot, &granular) {
+                    Ok(source) => granular[slot] = Some(source),
+                    Err(error) => on_error(SynthSourcePreparationError {
+                        slot,
+                        cause: SynthSourceError::Granular(error),
+                    })?,
+                }
+            }
+        }
+        Ok(Self { granular, spectral })
+    }
+
+    fn prepare_granular_slot(
+        patch: &SynthPatch,
+        slot: usize,
+        prepared: &[Option<Arc<granular::SourceSample>>; 3],
+    ) -> Result<Arc<granular::SourceSample>, granular::GranularSourceError> {
+        let settings = patch.granular[slot]
+            .as_ref()
+            .ok_or(granular::GranularSourceError::MissingSource)?;
+        settings.validate_source()?;
+        for (source, other) in prepared[..slot].iter().zip(&patch.granular[..slot]) {
+            if let (Some(source), Some(other)) = (source, other)
+                && other.sample == settings.sample
+                && other.channel_mode == settings.channel_mode
+                && other.read_mode == settings.read_mode
+            {
+                return Ok(Arc::clone(source));
+            }
+        }
+        granular::SourceSample::load_validated(settings).map(Arc::new)
+    }
+}
+
+#[derive(Debug)]
+enum WaveformEditError {
+    ChangesSourceEngine(usize),
+    SourceUnavailable(usize),
+}
+
+impl std::fmt::Display for WaveformEditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::ChangesSourceEngine(slot) => write!(
+                f,
+                "OpenSynth oscillator {}: waveform automation cannot switch source engines. Prepare the requested waveform and source in the patch.",
+                oscillator_slot_label(slot)
+            ),
+            Self::SourceUnavailable(slot) => write!(
+                f,
+                "OpenSynth oscillator {}: waveform automation requires a prepared source asset",
+                oscillator_slot_label(slot)
+            ),
+        }
+    }
+}
+
+/// A patch with validated, shared assets for its selected source oscillators.
+#[derive(Clone)]
+pub struct PreparedSynthPatch {
+    patch: SynthPatch,
+    sources: PreparedSources,
+}
+
 impl PreparedSynthPatch {
-    /// Resolve and analyze the patch's spectral assets off the render path.
-    pub fn try_new(patch: SynthPatch) -> Result<Self, spectral::SpectralPreparationError> {
-        let spectral = spectral::PreparedSpectral::prepare(&patch, Err)?;
-        Ok(Self { patch, spectral })
+    /// Resolve the patch's source assets off the render path.
+    pub fn try_new(patch: SynthPatch) -> Result<Self, SynthSourcePreparationError> {
+        let sources = PreparedSources::prepare(&patch, Err)?;
+        Ok(Self { patch, sources })
     }
 
     /// Authored patch for read-only inspection.
@@ -4780,9 +4888,9 @@ impl PreparedSynthPatch {
         &self.patch
     }
 
-    /// Build a fresh instrument, sharing the prepared spectral data.
+    /// Build a fresh instrument, sharing the prepared oscillator sources.
     pub fn into_instrument(self, tempo: f64) -> OpenSynth {
-        OpenSynth::with_prepared_spectral(self.patch, tempo, fx::SynthFxChain::new(), self.spectral)
+        OpenSynth::with_prepared_sources(self.patch, tempo, fx::SynthFxChain::new(), self.sources)
     }
 }
 
@@ -4795,30 +4903,30 @@ impl OpenSynth {
         Self::new_with_fx_chain(patch, tempo, fx::SynthFxChain::new())
     }
 
-    /// Prepare an instrument for playback, reporting any unusable spectral slot.
+    /// Prepare an instrument for playback, reporting unusable source slots.
     pub fn try_new_with_tempo(
         patch: SynthPatch,
         tempo: f64,
-    ) -> Result<Self, spectral::SpectralPreparationError> {
+    ) -> Result<Self, SynthSourcePreparationError> {
         Ok(PreparedSynthPatch::try_new(patch)?.into_instrument(tempo))
     }
 
     /// Build with a caller-supplied FX chain so an offline preview can reuse
     /// the rack's buffers instead of allocating them per render.
     fn new_with_fx_chain(patch: SynthPatch, tempo: f64, fx_chain: fx::SynthFxChain) -> Self {
-        let spectral = spectral::PreparedSpectral::prepare(&patch, |error| {
+        let sources = PreparedSources::prepare(&patch, |error| {
             log::warn!("{error}");
             Ok(())
         })
         .expect("permissive preparation logs rejected sources");
-        Self::with_prepared_spectral(patch, tempo, fx_chain, spectral)
+        Self::with_prepared_sources(patch, tempo, fx_chain, sources)
     }
 
-    fn with_prepared_spectral(
+    fn with_prepared_sources(
         patch: SynthPatch,
         tempo: f64,
         fx_chain: fx::SynthFxChain,
-        spectral: spectral::PreparedSpectral,
+        sources: PreparedSources,
     ) -> Self {
         let mut patch = patch;
         // File and project loaders reject invalid layouts. The infallible
@@ -4856,24 +4964,6 @@ impl OpenSynth {
                 }
             }
         });
-        let mut granular_sources: [Option<Arc<granular::SourceSample>>; 3] = [None, None, None];
-        for (slot, slot_source) in granular_sources.iter_mut().enumerate() {
-            if patch.waveforms()[slot] != Waveform::Granular {
-                continue;
-            }
-            let Some(settings) = patch.granular[slot].as_ref() else {
-                continue;
-            };
-            if settings.sample.as_os_str().is_empty() {
-                continue;
-            }
-            match granular::SourceSample::load_for_patch(settings) {
-                Ok(source) => *slot_source = Some(Arc::new(source)),
-                Err(error) => {
-                    log::warn!("OpenSynth granular source disabled: {error}");
-                }
-            }
-        }
         let tempo = tempo.clamp(*PROJECT_TEMPO_BPM.start(), *PROJECT_TEMPO_BPM.end());
         let mut synth = Self {
             arpeggiators: patch.arpeggiator.map(|settings| {
@@ -4985,8 +5075,7 @@ impl OpenSynth {
             fx_chain,
             sample_player,
             sample_scratch: Vec::with_capacity(crate::sampler::MAX_VOICES),
-            granular_sources,
-            spectral,
+            sources,
             preview_capture: None,
         };
         synth.refresh_active_mod_routes();
@@ -5088,16 +5177,6 @@ impl OpenSynth {
         }
     }
 
-    /// Rebuild the source engines after a waveform change. Control path only.
-    fn refresh_source_voices(&mut self) {
-        for voice in &mut self.voices {
-            voice.prepare_sources(&self.patch);
-        }
-        for voice in &mut self.spare_voices {
-            voice.prepare_sources(&self.patch);
-        }
-    }
-
     pub fn note_on(&mut self, channel: u8, note: u8, velocity: u8) {
         if let Some(arps) = &mut self.arpeggiators {
             arps[channel.min(15) as usize].note_on(note, velocity);
@@ -5151,7 +5230,9 @@ impl OpenSynth {
                 123 => self.all_notes_off(*channel),
                 _ => {}
             },
-            MidiMessage::PluginParam { name, value } => self.set_normalized_param(name, *value),
+            MidiMessage::PluginParam { name, value } => self
+                .apply_normalized_param(name, *value)
+                .map_err(|error| error.to_string())?,
             _ => {}
         }
         Ok(())
@@ -5959,6 +6040,9 @@ impl OpenSynth {
             let _ = self.set_mpe_config(config);
             return;
         }
+        if self.validate_waveform_edit(name, value).is_err() {
+            return;
+        }
         self.patch.set_signal_param(name, value);
         if name.starts_with("fx.") {
             self.fx_chain.sync_from_patch(&self.patch.fx);
@@ -6002,9 +6086,6 @@ impl OpenSynth {
         if name == "sub.semitones" || name == "sub.fine" || name == "sub.fine_cents" {
             self.refresh_sub_ratio();
         }
-        if oscillator_waveform_slot(name).is_some() {
-            self.refresh_source_voices();
-        }
         if is_envelope_duration_param(name) {
             self.invalidate_envelope_steps();
         }
@@ -6046,88 +6127,47 @@ impl OpenSynth {
         self.refresh_warp_cache();
     }
 
+    /// Set a normalized control on a prepared instrument. MIDI callers use
+    /// `send_midi` to receive any waveform preparation error.
     pub fn set_normalized_param(&mut self, name: &str, value: f64) {
+        let _ = self.apply_normalized_param(name, value);
+    }
+
+    fn apply_normalized_param(&mut self, name: &str, value: f64) -> Result<(), WaveformEditError> {
+        if !value.is_finite() {
+            return Ok(());
+        }
+        let physical = normalized_param_to_physical(name, value);
         if MpeConfig::is_parameter(name) {
-            if value.is_finite() {
-                self.set_param(name, normalized_param_to_physical(name, value));
+            self.set_param(name, physical);
+            return Ok(());
+        }
+        self.validate_waveform_edit(name, physical)?;
+        self.patch.set_signal_param(name, physical);
+        self.refresh_parameter_caches(name);
+        Ok(())
+    }
+
+    fn validate_waveform_edit(&self, name: &str, value: f64) -> Result<(), WaveformEditError> {
+        let Some(slot) = oscillator_waveform_slot(name).filter(|_| value.is_finite()) else {
+            return Ok(());
+        };
+        if !supports_live_voice_parameter(self.patch.waveforms(), name, value) {
+            return Err(WaveformEditError::ChangesSourceEngine(slot));
+        }
+        let prepared = match waveform_from_value(value) {
+            Waveform::Granular => self.sources.granular[slot].is_some(),
+            Waveform::Spectral => {
+                self.sources.spectral.sources[slot].is_some()
+                    && self.sources.spectral.inverse.is_some()
             }
-            return;
+            _ => true,
+        };
+        if prepared {
+            Ok(())
+        } else {
+            Err(WaveformEditError::SourceUnavailable(slot))
         }
-        self.patch.set_normalized_param(name, value);
-        if name.starts_with("mod.") {
-            self.refresh_active_mod_routes();
-        }
-        if matches!(
-            name,
-            "unison.detune"
-                | "detune"
-                | "osc.a.detune"
-                | "unison.voices"
-                | "osc.a.unison"
-                | "osc.a.width"
-                | "osc.b.unison"
-                | "osc.b.detune"
-                | "osc.b.width"
-                | "osc.c.unison"
-                | "osc.c.detune"
-                | "osc.c.width"
-        ) {
-            self.refresh_unison_cache();
-        }
-        if name == "osc.a.semitones" {
-            self.refresh_oscillator_a_ratio();
-        }
-        if name == "osc.b.semitones" {
-            self.refresh_oscillator_b_ratio();
-        }
-        if name == "osc.c.semitones" {
-            self.refresh_oscillator_c_ratio();
-        }
-        if name == "sub.semitones" || name == "sub.fine" || name == "sub.fine_cents" {
-            self.refresh_sub_ratio();
-        }
-        if name == "waveform" || name.ends_with(".waveform") {
-            self.refresh_source_voices();
-        }
-        if is_envelope_duration_param(name) {
-            self.invalidate_envelope_steps();
-        }
-        self.modulator_increments_sample_rate = 0;
-        if matches!(
-            name,
-            "amp.curve" | "filter_env.curve" | "env3.curve" | "env4.curve"
-        ) {
-            self.rebuild_envelope_curves();
-        }
-        if name == "lfo.pitch" {
-            self.refresh_pitch_modulation_state();
-        }
-        if matches!(name, "voice.polyphony" | "voice.mono") {
-            self.enforce_voice_limit();
-        }
-        if matches!(
-            name,
-            "tuning.reference_hz" | "tuning.transpose" | "tuning.fine"
-        ) {
-            self.invalidate_voice_frequencies();
-        }
-        if matches!(
-            name,
-            "filter.cutoff"
-                | "cutoff"
-                | "filter.resonance"
-                | "resonance"
-                | "filter.keytrack"
-                | "filter.keytrack.origin"
-                | "filter2.cutoff"
-                | "filter2.resonance"
-        ) {
-            self.invalidate_filter_coefficients();
-        }
-        if name == "filter.env.amount" {
-            self.refresh_filter_modulation_state();
-        }
-        self.refresh_warp_cache();
     }
 
     pub fn is_idle(&self) -> bool {
@@ -7201,7 +7241,7 @@ impl OpenSynth {
                 let root = self.patch.tuning_reference_hz * 2f64.powf((root_note - 69.0) / 12.0);
                 match waveforms[slot] {
                     Waveform::Granular => {
-                        let Some(source) = self.granular_sources[slot].as_ref() else {
+                        let Some(source) = self.sources.granular[slot].as_ref() else {
                             continue;
                         };
                         let Some(settings) = self.patch.granular[slot].as_ref() else {
@@ -7230,7 +7270,7 @@ impl OpenSynth {
                         source_active[slot] = true;
                     }
                     Waveform::Spectral => {
-                        let Some(source) = self.spectral.sources[slot].as_ref() else {
+                        let Some(source) = self.sources.spectral.sources[slot].as_ref() else {
                             continue;
                         };
                         let Some(settings) = self.patch.spectral[slot].as_ref() else {
@@ -7241,7 +7281,7 @@ impl OpenSynth {
                         else {
                             continue;
                         };
-                        let Some(ifft) = self.spectral.inverse.as_deref() else {
+                        let Some(ifft) = self.sources.spectral.inverse.as_deref() else {
                             continue;
                         };
                         let pitch_ratio = if settings.pitch_track {

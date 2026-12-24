@@ -10,8 +10,11 @@ Oscillator slots A, B and C select their engine through the normal
 `osc.a/b/c.waveform` field (`5` = granular, `6` = spectral via
 `set_param`/JSON). The source patch lives in `SynthPatch::granular[slot]` and
 `SynthPatch::spectral[slot]`. Playback and export report the oscillator and
-cause when a spectral slot's source is missing, unreadable or over its budget.
-A granular slot with unavailable media is silent.
+cause when a selected source is missing, unreadable or cannot be prepared.
+Choose a granular or spectral engine and its asset in the patch. Waveform
+automation can switch among ordinary waveforms and can repeat the prepared
+source waveform. Changing to or from a source engine requires preparing the
+patch again.
 
 ## Granular engine
 
@@ -21,6 +24,9 @@ A voice keeps a fixed pool of 64 grains, a 64-bit xorshift stream seeded from
 the patch and the note, a spawn accumulator and one playhead. Rendering is
 grain-local: no FFT, no look-ahead and no interpolation state beyond the source
 sample's linear read.
+
+Granular oscillators that use the same asset path, channel mode and read mode
+share the prepared source. Each oscillator keeps its own grain settings.
 
 - Grains spawn at `density` grains/second. The spawn accumulator is bounded by
   the pool, so a density change cannot grow memory or cost.

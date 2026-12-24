@@ -894,6 +894,92 @@ fn source_patch(waveform: Waveform, sample: &std::path::Path) -> SynthPatch {
     patch
 }
 
+#[test]
+fn prepared_granular_slots_share_sources_and_report_invalid_slots() {
+    use granular::GranularSourceError;
+
+    assert!(PreparedSynthPatch::try_new(SynthPatch::default()).is_ok());
+    let missing = SynthPatch {
+        oscillator_b_waveform: Waveform::Granular,
+        ..SynthPatch::default()
+    };
+    assert_eq!(
+        PreparedSynthPatch::try_new(missing).err(),
+        Some(SynthSourcePreparationError {
+            slot: 1,
+            cause: SynthSourceError::Granular(GranularSourceError::MissingSource)
+        })
+    );
+
+    let root = oc_test_support::temp_dir("opencompose-granular-preparation", "shared-source");
+    let path = root.join("source.wav");
+    let mut patch = source_patch(Waveform::Granular, &path);
+    assert!(matches!(
+        PreparedSynthPatch::try_new(patch.clone()).err(),
+        Some(SynthSourcePreparationError {
+            slot: 0,
+            cause: SynthSourceError::Granular(GranularSourceError::Decode(_))
+        })
+    ));
+    write_sampler_tone(&path, 440.0);
+    patch.oscillator_b_waveform = Waveform::Granular;
+    patch.granular[1] = patch.granular[0].clone();
+    patch.granular[1].as_mut().unwrap().density = f64::NAN;
+    let error = PreparedSynthPatch::try_new(patch.clone()).err().unwrap();
+    assert!(
+        matches!(error, SynthSourcePreparationError { slot: 1, cause: SynthSourceError::Granular(GranularSourceError::Settings(ref error)) } if error.contains("granular density"))
+    );
+    patch.granular[1].as_mut().unwrap().density = 24.0;
+    let prepared = PreparedSynthPatch::try_new(patch).unwrap();
+    assert!(Arc::ptr_eq(
+        prepared.sources.granular[0].as_ref().unwrap(),
+        prepared.sources.granular[1].as_ref().unwrap()
+    ));
+
+    std::fs::remove_file(&path).unwrap();
+    let mut synth = prepared.into_instrument(120.0);
+    synth.note_on(0, 60, 100);
+    assert!((0..4096).any(|_| synth.next_stereo(48_000)[0].abs() > 1.0e-4));
+}
+
+#[test]
+fn normalized_waveform_rejection_preserves_the_prepared_instrument() {
+    let root = oc_test_support::temp_dir("opencompose-source-automation", "unchanged");
+    let path = root.join("source.wav");
+    write_sampler_tone(&path, 440.0);
+    for waveform in [Waveform::Granular, Waveform::Spectral] {
+        let prepared = PreparedSynthPatch::try_new(source_patch(waveform, &path)).unwrap();
+        let mut edited = prepared.clone().into_instrument(120.0);
+        let mut reference = prepared.into_instrument(120.0);
+        edited.note_on(0, 60, 100);
+        reference.note_on(0, 60, 100);
+        let waveform_change = MidiMessage::PluginParam {
+            name: "osc.waveform".into(),
+            value: 0.0,
+        };
+        assert!(
+            edited
+                .send_midi(&waveform_change)
+                .unwrap_err()
+                .contains("waveform automation cannot switch source engines")
+        );
+        assert_eq!(edited.patch.waveforms()[0], waveform);
+        let repeat = MidiMessage::PluginParam {
+            name: "osc.a.waveform".into(),
+            value: f64::from(waveform as u8) / 6.0,
+        };
+        assert_eq!(
+            crate::test_alloc::operations(|| {
+                edited.send_midi(&repeat).unwrap();
+                for _ in 0..4096 {
+                    assert_eq!(edited.next_stereo(48_000), reference.next_stereo(48_000));
+                }
+            }),
+            0
+        );
+    }
+}
+
 fn render_source(waveform: Waveform) -> Vec<f32> {
     let path = std::env::temp_dir().join(format!(
         "opencompose-source-{}-{waveform:?}.wav",

@@ -127,7 +127,37 @@ impl GranularPatch {
         }
         Ok(())
     }
+
+    pub(super) fn validate_source(&self) -> Result<(), GranularSourceError> {
+        self.validate().map_err(GranularSourceError::Settings)?;
+        if self.sample.as_os_str().is_empty() {
+            return Err(GranularSourceError::MissingSource);
+        }
+        Ok(())
+    }
 }
+
+/// A granular source preparation failure before playback starts.
+#[derive(Debug, PartialEq, Eq)]
+pub enum GranularSourceError {
+    MissingSource,
+    Settings(String),
+    Decode(String),
+    ReadTables(String),
+}
+
+impl std::fmt::Display for GranularSourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingSource => f.write_str("granular oscillator has no source asset"),
+            Self::Settings(error) => f.write_str(error),
+            Self::Decode(error) => write!(f, "granular source could not be decoded ({error})"),
+            Self::ReadTables(error) => write!(f, "granular read preparation failed ({error})"),
+        }
+    }
+}
+
+impl std::error::Error for GranularSourceError {}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Playhead {
@@ -216,7 +246,7 @@ impl Playhead {
     }
 }
 
-/// Decoded source. The spectral loader uses mono; grains may retain stereo.
+/// Decoded source. Grains may use a mono mix or retain stereo.
 pub struct SourceSample {
     pub(crate) frames: Vec<f32>,
     pub(crate) channels: usize,
@@ -227,16 +257,22 @@ pub struct SourceSample {
 
 impl SourceSample {
     /// Refuse invalid settings before any source-file operation.
-    pub fn load_for_patch(patch: &GranularPatch) -> Result<Self, String> {
-        patch.validate()?;
-        let mut sample = Self::load_with_mode(&patch.sample, patch.channel_mode)?;
+    pub fn load_for_patch(patch: &GranularPatch) -> Result<Self, GranularSourceError> {
+        patch.validate_source()?;
+        Self::load_validated(patch)
+    }
+
+    pub(super) fn load_validated(patch: &GranularPatch) -> Result<Self, GranularSourceError> {
+        let mut sample = Self::load_with_mode(&patch.sample, patch.channel_mode)
+            .map_err(GranularSourceError::Decode)?;
         if patch.read_mode == ReadMode::Bandlimited {
-            sample.decimated = DecimatedSource::prepare(&sample.frames, sample.channels)?;
+            sample.decimated = DecimatedSource::prepare(&sample.frames, sample.channels)
+                .map_err(GranularSourceError::ReadTables)?;
         }
         Ok(sample)
     }
 
-    /// Decode a source using the legacy mono mix, including for spectral analysis.
+    /// Decode a source using the legacy mono mix.
     pub fn load(path: &Path) -> Result<Self, String> {
         Self::load_with_mode(path, SourceChannelMode::Mono)
     }
@@ -859,13 +895,16 @@ mod tests {
                 Ok(_) => panic!("invalid grain length was admitted"),
                 Err(error) => error,
             };
-            assert!(error.contains("granular grain_length"), "{error}");
+            assert!(
+                matches!(&error, GranularSourceError::Settings(message) if message.contains("granular grain_length")),
+                "{error}"
+            );
         }
         let mut valid = patch();
         valid.sample = PathBuf::from("missing-source-must-not-be-opened.wav");
         assert!(valid.validate().is_ok());
         let error = SourceSample::load_for_patch(&valid).err().unwrap();
-        assert!(!error.contains("granular grain_length"), "{error}");
+        assert!(matches!(error, GranularSourceError::Decode(_)), "{error}");
     }
 
     fn write_channels(path: &Path, channel_values: &[f32]) {
@@ -1035,7 +1074,9 @@ mod tests {
                 first_attack,
             });
             let error = SourceSample::load_for_patch(&settings).err().unwrap();
-            assert!(error.contains("granular envelope"));
+            assert!(
+                matches!(error, GranularSourceError::Settings(message) if message.contains("granular envelope"))
+            );
         }
     }
 
@@ -1133,6 +1174,7 @@ mod tests {
             SourceSample::load_for_patch(&patch)
                 .err()
                 .unwrap()
+                .to_string()
                 .contains("mono or stereo")
         );
         let mono = SourceSample::load(&path).unwrap();

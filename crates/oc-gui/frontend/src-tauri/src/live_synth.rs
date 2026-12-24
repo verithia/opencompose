@@ -61,7 +61,7 @@ impl KeyboardPatch {
 #[cfg(test)]
 impl From<SynthPatch> for KeyboardPatch {
     fn from(patch: SynthPatch) -> Self {
-        Self::prepare(patch).expect("test patch has usable spectral assets")
+        Self::prepare(patch).expect("test patch has usable oscillator assets")
     }
 }
 

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::granular::Playhead;
-use super::{SynthPatch, Waveform};
+use super::{SynthPatch, SynthSourceError, SynthSourcePreparationError, Waveform};
 use crate::sampler::{FrameLimitedDecodeError, decode_sample_with_frame_limit};
 
 /// Analysis and synthesis FFT size.
@@ -64,32 +64,6 @@ impl std::fmt::Display for SpectralSourceError {
 
 impl std::error::Error for SpectralSourceError {}
 
-/// A spectral source that prevents an instrument from being prepared.
-#[derive(Debug, PartialEq, Eq)]
-pub struct SpectralPreparationError {
-    /// Oscillator index, in A/B/C order.
-    pub slot: usize,
-    /// Cause of the failed preparation.
-    pub cause: SpectralSourceError,
-}
-
-impl std::fmt::Display for SpectralPreparationError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "OpenSynth oscillator {}: {}",
-            ['A', 'B', 'C'][self.slot.min(2)],
-            self.cause
-        )
-    }
-}
-
-impl std::error::Error for SpectralPreparationError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.cause)
-    }
-}
-
 #[derive(Clone, Default)]
 pub(super) struct PreparedSpectral {
     pub(super) sources: [Option<Arc<SpectralSource>>; 3],
@@ -99,17 +73,23 @@ pub(super) struct PreparedSpectral {
 impl PreparedSpectral {
     pub(super) fn prepare(
         patch: &SynthPatch,
-        on_error: impl Fn(SpectralPreparationError) -> Result<(), SpectralPreparationError>,
-    ) -> Result<Self, SpectralPreparationError> {
+        on_error: impl Fn(SynthSourcePreparationError) -> Result<(), SynthSourcePreparationError>,
+    ) -> Result<Self, SynthSourcePreparationError> {
         Self::prepare_with_budget(patch, MAX_PATCH_FRAMES, on_error)
     }
 
     fn prepare_with_budget(
         patch: &SynthPatch,
         mut remaining: usize,
-        on_error: impl Fn(SpectralPreparationError) -> Result<(), SpectralPreparationError>,
-    ) -> Result<Self, SpectralPreparationError> {
+        on_error: impl Fn(SynthSourcePreparationError) -> Result<(), SynthSourcePreparationError>,
+    ) -> Result<Self, SynthSourcePreparationError> {
         let mut prepared = Self::default();
+        let report = |slot, cause| {
+            on_error(SynthSourcePreparationError {
+                slot,
+                cause: SynthSourceError::Spectral(cause),
+            })
+        };
         for (slot, waveform) in patch.waveforms().into_iter().enumerate() {
             if waveform != Waveform::Spectral {
                 continue;
@@ -118,10 +98,7 @@ impl PreparedSpectral {
                 .as_ref()
                 .map(|settings| &settings.sample);
             let Some(asset) = asset.filter(|path| !path.as_os_str().is_empty()) else {
-                on_error(SpectralPreparationError {
-                    slot,
-                    cause: SpectralSourceError::MissingSource,
-                })?;
+                report(slot, SpectralSourceError::MissingSource)?;
                 continue;
             };
             let matching = (0..slot).find_map(|earlier| {
@@ -135,16 +112,13 @@ impl PreparedSpectral {
             }
             match SpectralSource::load_with_budget(asset, &mut remaining) {
                 Ok(source) => prepared.sources[slot] = Some(Arc::new(source)),
-                Err(cause) => on_error(SpectralPreparationError { slot, cause })?,
+                Err(cause) => report(slot, cause)?,
             }
         }
         if let Some(slot) = prepared.sources.iter().position(Option::is_some) {
             let inverse = FftPlanner::<f64>::new().plan_fft_inverse(FFT_SIZE);
             if inverse.get_inplace_scratch_len() > SpectralVoice::scratch_capacity() {
-                on_error(SpectralPreparationError {
-                    slot,
-                    cause: SpectralSourceError::InverseScratch,
-                })?;
+                report(slot, SpectralSourceError::InverseScratch)?;
             } else {
                 prepared.inverse = Some(inverse);
             }
@@ -1145,9 +1119,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             error,
-            SpectralPreparationError {
+            SynthSourcePreparationError {
                 slot: 2,
-                cause: SpectralSourceError::BudgetExceeded
+                cause: SynthSourceError::Spectral(SpectralSourceError::BudgetExceeded)
             }
         );
         synth_patch.spectral[2] = None;
@@ -1156,9 +1130,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             error,
-            SpectralPreparationError {
+            SynthSourcePreparationError {
                 slot: 2,
-                cause: SpectralSourceError::MissingSource
+                cause: SynthSourceError::Spectral(SpectralSourceError::MissingSource)
             }
         );
     }
