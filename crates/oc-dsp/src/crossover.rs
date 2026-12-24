@@ -51,6 +51,9 @@ pub const LINEAR_DELAY: usize = (LINEAR_TAPS - 1) / 2;
 pub const LINEAR_FFT: usize = 4096;
 /// Largest block the linear splitter accepts without re-planning.
 pub const LINEAR_MAX_BLOCK: usize = LINEAR_FFT - LINEAR_TAPS + 1;
+/// A rack can supply one frame at a time. Emit the front of the same FIR
+/// directly while accumulating enough input for an overlap-add update.
+const DIRECT_FRAMES: usize = 128;
 const DESIGN_FFT: usize = 16_384;
 const LINEAR_KAISER_BETA: f64 = 10.0;
 
@@ -493,6 +496,8 @@ struct LinearSplitter {
     input: Vec<Complex>,
     scratch: Vec<Complex>,
     h_freq: Vec<Complex>,
+    head: Vec<f64>,
+    pending: usize,
     overlap: Vec<f64>,
     design_time: Vec<Complex>,
     design_mask: Vec<f64>,
@@ -511,6 +516,8 @@ impl LinearSplitter {
             input: vec![Complex::default(); 2 * LINEAR_FFT],
             scratch: vec![Complex::default(); LINEAR_FFT],
             h_freq: vec![Complex::default(); MAX_BANDS * LINEAR_FFT],
+            head: vec![0.0; MAX_BANDS * DIRECT_FRAMES],
+            pending: 0,
             overlap: vec![0.0; MAX_BANDS * 2 * (LINEAR_TAPS - 1)],
             design_time: vec![Complex::default(); DESIGN_FFT],
             design_mask: vec![0.0; DESIGN_FFT / 2 + 1],
@@ -561,11 +568,18 @@ impl LinearSplitter {
                 (tap as isize - LINEAR_DELAY as isize).rem_euclid(DESIGN_FFT as isize) as usize;
             self.scratch[tap].re = self.design_time[index].re * self.window[tap];
         }
+        for (tap, sample) in self.head[band * DIRECT_FRAMES..][..DIRECT_FRAMES]
+            .iter_mut()
+            .zip(&self.scratch)
+        {
+            *tap = sample.re;
+        }
         self.fft.forward(&mut self.scratch);
         self.h_freq[offset..offset + LINEAR_FFT].copy_from_slice(&self.scratch);
     }
 
     fn reset_state(&mut self) {
+        self.pending = 0;
         self.input.fill(Complex::default());
         self.scratch.fill(Complex::default());
         self.overlap.fill(0.0);
@@ -577,18 +591,47 @@ impl LinearSplitter {
             return;
         }
         debug_assert!(frames <= LINEAR_MAX_BLOCK);
+        if self.pending > 0 && self.pending + frames > DIRECT_FRAMES {
+            // These samples have already been emitted. Only their tail is new.
+            self.convolve_block(self.pending, None);
+            self.pending = 0;
+        }
+        let end = self.pending + frames;
+        for (channel, source) in [left, right].into_iter().enumerate() {
+            let input = &mut self.input[channel * LINEAR_FFT..][..end];
+            for (slot, &value) in input[self.pending..].iter_mut().zip(&source[..frames]) {
+                *slot = Complex { re: value, im: 0.0 };
+            }
+            if frames < DIRECT_FRAMES {
+                for band in 0..self.bands {
+                    let lane = band * 2 + channel;
+                    let taps = &self.head[band * DIRECT_FRAMES..][..end];
+                    let overlap = &self.overlap[lane * (LINEAR_TAPS - 1)..][..end];
+                    let output = &mut out[lane * LINEAR_MAX_BLOCK..][..frames];
+                    for (i, dst) in output.iter_mut().enumerate() {
+                        let pos = self.pending + i;
+                        let local = input[..=pos]
+                            .iter()
+                            .rev()
+                            .zip(taps)
+                            .map(|(sample, tap)| sample.re * tap)
+                            .sum::<f64>();
+                        *dst = local + overlap[pos];
+                    }
+                }
+            }
+        }
+        if frames < DIRECT_FRAMES {
+            self.pending = end;
+        } else {
+            self.convolve_block(frames, Some(out));
+        }
+    }
+
+    fn convolve_block(&mut self, frames: usize, mut output: Option<&mut [f64]>) {
         for channel in 0..2 {
-            let input = if channel == 0 { left } else { right };
             let input_offset = channel * LINEAR_FFT;
-            for value in self.input[input_offset..input_offset + LINEAR_FFT].iter_mut() {
-                *value = Complex::default();
-            }
-            for (slot, &value) in self.input[input_offset..input_offset + frames]
-                .iter_mut()
-                .zip(input[..frames].iter())
-            {
-                slot.re = value;
-            }
+            self.input[input_offset + frames..input_offset + LINEAR_FFT].fill(Complex::default());
             self.fft
                 .forward(&mut self.input[input_offset..input_offset + LINEAR_FFT]);
             for band in 0..self.bands {
@@ -600,10 +643,12 @@ impl LinearSplitter {
                 }
                 self.fft.inverse(&mut self.scratch);
                 let overlap_offset = (band * 2 + channel) * (LINEAR_TAPS - 1);
-                let out_offset = (band * 2 + channel) * LINEAR_MAX_BLOCK;
-                for frame in 0..frames {
-                    out[out_offset + frame] =
-                        self.scratch[frame].re + self.overlap[overlap_offset + frame];
+                if let Some(out) = output.as_deref_mut() {
+                    let out_offset = (band * 2 + channel) * LINEAR_MAX_BLOCK;
+                    for frame in 0..frames {
+                        out[out_offset + frame] =
+                            self.scratch[frame].re + self.overlap[overlap_offset + frame];
+                    }
                 }
                 for tap in 0..(LINEAR_TAPS - 1) {
                     let convolution = self.scratch[frames + tap].re;
@@ -1045,6 +1090,40 @@ mod tests {
             };
             assert_eq!(crossover.latency_samples(), expected);
         }
+    }
+
+    #[test]
+    fn sample_clocked_linear_rack_matches_each_channel_and_band_of_a_full_block() {
+        let mut split = configured(4, Slope::Oct36, PhaseMode::Linear);
+        let left = sine(478.0, 0.35, LINEAR_MAX_BLOCK);
+        let right = sine(3_675.0, 0.25, LINEAR_MAX_BLOCK);
+        let mut expected = vec![0.0; MAX_BANDS * 2 * LINEAR_MAX_BLOCK];
+        let mut chunk = expected.clone();
+        split.linear_split(&left, &right, &mut expected, LINEAR_MAX_BLOCK);
+        let visits = oc_test_support::operations(|| {
+            for step in [1, 47, 127] {
+                split.reset();
+                let mut pos = 0;
+                while pos < LINEAR_MAX_BLOCK {
+                    // Enter the normal block path with an incomplete group.
+                    let size = if pos < 1_400 { step } else { 320 };
+                    let frames = size.min(LINEAR_MAX_BLOCK - pos);
+                    split.linear_split(&left[pos..], &right[pos..], &mut chunk, frames);
+                    if step == 1 && pos < 1_400 {
+                        assert_eq!(split.linear.pending, pos % DIRECT_FRAMES + 1);
+                    }
+                    for lane in 0..MAX_BANDS * 2 {
+                        let offset = lane * LINEAR_MAX_BLOCK;
+                        for i in 0..frames {
+                            let diff = chunk[offset + i] - expected[offset + pos + i];
+                            assert!(diff.abs() < 1e-10, "lane {lane} frame {}: {diff}", pos + i);
+                        }
+                    }
+                    pos += frames;
+                }
+            }
+        });
+        assert_eq!(visits, 0);
     }
 
     #[test]

@@ -413,6 +413,12 @@ overshoots it.
 
 ## Real-time safety
 
+On short calls, including the OpenSynth rack's one-frame calls, the
+splitter evaluates the leading taps of the same filter directly. It
+accumulates up to 128 frames in its existing input buffer and uses the
+FFT to carry their remaining response into the next block. The first
+frame is available immediately with the same 1024-frame group delay.
+
 The audio path allocates nothing: all filter states, FFT twiddles, bit-reversal
 tables, FIR responses, overlap buffers, and the linear dry delay are allocated
 at construction. The lookahead lines are allocated at construction too, sized
