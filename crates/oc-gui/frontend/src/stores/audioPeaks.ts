@@ -83,6 +83,10 @@ export function loadPeaks(file: string): Promise<PeakPyramid | null> {
   return request;
 }
 
+export function peaksPending(): boolean {
+  return pending.size > 0;
+}
+
 export function peaksError(): string | null {
   return error();
 }

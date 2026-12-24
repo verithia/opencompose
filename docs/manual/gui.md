@@ -110,9 +110,21 @@ and live MIDI input), **Keymap** (the shortcut list), **Performance**,
 **Storage**, **Network**, **External Sources**, **AI** and **Help & About**
 (diagnostics export).
 
+Recording uses the editor’s timeline, track names, clip previews and toolbar.
+The app fits the track rows into the video and moves a separate playhead.
+You can keep the editor in the background. Other windows stay out of the
+recording. If you change the project during recording, start a new export
+to capture the edits.
+
 The playthrough dialog estimates the arrangement length before recording and
 reports the finished duration after export. Rendered audio tails can extend
 the video past the arrangement.
+
+Videos up to one minute show the whole arrangement. Longer videos start
+with a still timeline. When the playhead reaches two thirds of the way
+across the timeline, the music scrolls under it at playback speed. Once the
+end comes into view, the timeline stops and the playhead moves to the right
+edge.
 
 A project has a file from the moment it exists. **New** asks where to put the
 project, writes the file there and refuses a path that already holds a file.

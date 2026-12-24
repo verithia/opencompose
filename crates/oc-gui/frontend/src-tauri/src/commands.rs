@@ -42,7 +42,6 @@ mod patch_bundle;
 mod performance;
 mod picture;
 mod playthrough;
-mod playthrough_text;
 mod plugin_catalog;
 pub(crate) mod plugin_host;
 mod preferences;

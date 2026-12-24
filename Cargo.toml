@@ -34,6 +34,15 @@ description = "A universal music description language bridging AI, humans, and a
 [workspace.dependencies]
 log = "0.4"
 objc2 = "0.6"
+block2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false }
+objc2-core-graphics = { version = "0.3", default-features = false }
+objc2-foundation = { version = "0.3", default-features = false }
+objc2-web-kit = { version = "0.3", default-features = false }
+cairo-rs = "0.18"
+webkit2gtk = "2"
+webview2-com = "0.38"
+windows = "0.61"
 rustfft = "6.4"
 windows-sys = "0.61"
 dirs = "6"

@@ -80,14 +80,25 @@ symphonia = { version = "0.5", default-features = false, features = ["wav", "pcm
 hound = "3"
 tempfile.workspace = true
 
-# Unicode shaping and glyph rasterization for playthrough video labels.
-cosmic-text = "0.19"
-unicode-segmentation = "1"
+# Native snapshots read only the dedicated timeline webview.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+block2.workspace = true
+objc2-core-graphics = { workspace = true, features = ["CGBitmapContext", "CGImage", "CGContext", "CGColorSpace"] }
+objc2-app-kit = { workspace = true, features = ["NSImage", "NSGraphicsContext", "objc2-core-graphics"] }
+objc2-foundation = { workspace = true, features = ["NSGeometry", "NSError", "NSValue"] }
+objc2-web-kit = { workspace = true, features = ["WKWebView", "WKSnapshotConfiguration", "block2", "objc2-app-kit"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cairo-rs.workspace = true
+webkit2gtk.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+webview2-com.workspace = true
+windows = { workspace = true, features = ["Win32_System_Com", "Win32_UI_Shell"] }
 windows-sys = { workspace = true, features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
 
 [dev-dependencies]

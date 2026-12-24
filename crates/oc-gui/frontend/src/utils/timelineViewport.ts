@@ -17,8 +17,9 @@ interface ObservedRow {
 }
 
 /** Retain row shells and keep a pointer or focus owner mounted through release. */
-export function createTimelineViewport(root: () => HTMLElement | undefined) {
-  const supported = typeof IntersectionObserver !== "undefined";
+export function createTimelineViewport(root: () => HTMLElement | undefined, recording = false) {
+  // All rows in a recording are visible. Hidden views get no intersection callbacks.
+  const supported = !recording && typeof IntersectionObserver !== "undefined";
   const rows = new Map<HTMLElement, ObservedRow>();
   let nearby: IntersectionObserver | undefined;
   let ahead: IntersectionObserver | undefined;

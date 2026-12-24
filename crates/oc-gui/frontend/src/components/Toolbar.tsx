@@ -177,6 +177,15 @@ export function Toolbar() {
     : store.project.properties.tempo;
   const meter = () => store.authored() ? projectClock(store.project.properties).meterAtBar(1)
     : store.project.properties.time_signature;
+  // Follow the same musical clock as the position display. Focusing an
+  // editable value always returns to the document's initial tempo or meter.
+  const displayedTempo = () => store.transport().playing && !tempoFocused()
+    ? projectClock(store.project.properties).tempoAt(positionBeats()) : tempo();
+  const displayedMeter = () => {
+    if (!store.transport().playing || timeSigOpen()) return meter();
+    const clock = projectClock(store.project.properties);
+    return clock.meterAtBar(clock.barBeatAt(positionBeats()).bar);
+  };
   useDocumentDraft(tempoDraft);
   useDocumentDraft(() => timeSigOpen() &&
     (numeratorDraft() !== meter().numerator || denominatorDraft() !== meter().denominator)
@@ -632,7 +641,7 @@ export function Toolbar() {
           class="tempo-input"
           aria-label={i18n.t("toolbar.tempo")}
           ref={tempoInput}
-          value={tempo()}
+          value={displayedTempo()}
           min={store.authored() ? PROJECT_TEMPO_MIN_BPM : SCORE_TEMPO_EDIT_MIN_BPM}
           max={PROJECT_TEMPO_MAX_BPM}
           step="1"
@@ -686,7 +695,7 @@ export function Toolbar() {
             aria-haspopup="dialog"
             aria-expanded={timeSigOpen()}
           >
-            {meter().numerator}/{meter().denominator}
+            {displayedMeter().numerator}/{displayedMeter().denominator}
           </button>
           <Show when={timeSigOpen()}>
             <form
