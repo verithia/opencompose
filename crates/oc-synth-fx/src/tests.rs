@@ -1,4 +1,5 @@
 use super::*;
+use std::f64::consts::SQRT_2;
 
 #[test]
 fn compressor_reports_its_lookahead_latency() {
@@ -1092,6 +1093,98 @@ fn chorus_wet_zero_is_the_unprocessed_signal() {
     for sample in [0.0, 0.1, -0.7, 1.3] {
         assert_eq!(chain.process(sample, -sample, 48_000.0), [sample, -sample]);
     }
+}
+
+#[test]
+fn chorus_feedback_preserves_typical_gain_and_bounds_coherent_taps() {
+    let mut fx = SynthFx::new(SynthFxType::Chorus);
+    for (key, value) in [
+        ("depth", 0.0),
+        ("delay", 0.5),
+        ("delay2", 0.5),
+        ("mix", 1.0),
+    ] {
+        fx.set_param(key, value);
+    }
+    let mut chain = SynthFxChain::new();
+    for sample_rate in [8_000.0, 48_000.0, 96_000.0] {
+        chain.prepare_live(sample_rate);
+        for (feedback, loop_gain) in [(0.1, 0.1 * SQRT_2), (0.3, 0.3 * SQRT_2), (0.9, 0.9)] {
+            fx.set_param("feedback", feedback);
+            chain.sync_from_patch(std::slice::from_ref(&fx));
+            chain.reset();
+            let expected = 0.01 * SQRT_2 / (1.0 - loop_gain);
+            let mut sample = [0.0; 2];
+            for _ in 0..(sample_rate as usize / 4) {
+                sample = chain.process(0.01, -0.005, sample_rate);
+                assert!(
+                    sample
+                        .iter()
+                        .all(|v| v.is_finite() && v.abs() <= expected + 1e-9),
+                    "{sample_rate} Hz, feedback {feedback}, sample {sample:?}"
+                );
+            }
+            assert!((sample[0] - expected).abs() < 1e-6);
+            assert!((sample[1] + expected * 0.5).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn chorus_live_feedback_changes_stay_bounded_and_recover() {
+    let mut fx = SynthFx::new(SynthFxType::Chorus);
+    fx.set_param("mix", 1.0);
+    fx.params
+        .iter_mut()
+        .find(|(key, _)| key == "feedback")
+        .unwrap()
+        .1 = f64::NAN;
+    let mut chain = SynthFxChain::new();
+    chain.sync_from_patch(std::slice::from_ref(&fx));
+    let sample_rate = 48_000.0;
+    chain.prepare_live(sample_rate);
+    assert_eq!(chain.module_value(0, "feedback"), Some(0.1));
+
+    let peak = 0.01 * SQRT_2 / (1.0 - 0.9) + 1e-9;
+    for block in 0..96 {
+        let feedback = [0.299, 0.3, 0.301, 0.7071, 0.9, 1.0][block % 6];
+        chain.set_module_param(0, "feedback", feedback);
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            chain.set_module_param(0, "feedback", invalid);
+        }
+        assert_eq!(chain.module_value(0, "feedback"), Some(feedback));
+        let delays = if block % 2 == 0 {
+            [0.5, 40.0]
+        } else {
+            [40.0, 0.5]
+        };
+        chain.set_module_param(0, "delay", delays[0]);
+        chain.set_module_param(0, "delay2", delays[1]);
+        chain.set_module_param(0, "depth", if block % 2 == 0 { 0.0 } else { 1.0 });
+        chain.set_module_param(0, "rate", if block % 2 == 0 { 0.01 } else { 10.0 });
+        for frame in 0..128 {
+            let input = if frame % 2 == 0 { 0.01 } else { -0.01 };
+            let wet = chain.process(input, -0.3 * input, sample_rate);
+            assert!(wet.iter().all(|v| v.is_finite() && v.abs() <= peak));
+        }
+    }
+
+    chain.set_module_param(0, "feedback", 0.9);
+    let mut last = [0.0; 2];
+    for _ in 0..(3 * sample_rate as usize) {
+        last = chain.process(0.0, 0.0, sample_rate);
+        assert!(last.iter().all(|v| v.is_finite() && v.abs() <= peak));
+    }
+    assert!(last.iter().all(|v| v.abs() < 0.001));
+
+    // Return to the patch's settings without requiring a state clear.
+    chain.reset_modulation();
+    for _ in 0..(sample_rate as usize / 4) {
+        last = chain.process(0.01, -0.005, sample_rate);
+    }
+    let expected = 0.01 * SQRT_2 / (1.0 - 0.1 * SQRT_2);
+    assert!((last[0] - expected).abs() < 1e-6);
+    assert!((last[1] + expected * 0.5).abs() < 1e-6);
 }
 
 #[test]

@@ -2758,6 +2758,13 @@ fn generate_ir(preset: usize, sr: f64, channel: usize, taps: &mut [f64], lines: 
     }
 }
 
+const CHORUS_MAX_FEEDBACK: f64 = 0.9;
+const CHORUS_FEEDBACK_KNEE: f64 = 0.3;
+const CHORUS_FEEDBACK_SPAN: f64 = CHORUS_MAX_FEEDBACK - CHORUS_FEEDBACK_KNEE;
+const CHORUS_FEEDBACK_CURVATURE: f64 = CHORUS_MAX_FEEDBACK
+    * (1.0 - std::f64::consts::FRAC_1_SQRT_2)
+    / (CHORUS_FEEDBACK_SPAN * CHORUS_FEEDBACK_SPAN);
+
 struct ChorusState {
     left: Box<[f64]>,
     right: Box<[f64]>,
@@ -2804,7 +2811,12 @@ impl ChorusState {
     ) -> (f64, f64) {
         let rate = values[0].clamp(0.01, 10.0);
         let depth = values[1].clamp(0.0, 1.0);
-        let feedback = values[2].clamp(0.0, 0.9);
+        let feedback = values[2].clamp(0.0, CHORUS_MAX_FEEDBACK);
+        // Coherent taps add up to sqrt(2) after wet staging. Ease down the
+        // high feedback settings to a maximum loop gain of 0.9 without
+        // changing the wet signal or the low feedback settings.
+        let excess = (feedback - CHORUS_FEEDBACK_KNEE).max(0.0);
+        let feedback = feedback - CHORUS_FEEDBACK_CURVATURE * excess * excess;
         let mix = values[3].clamp(0.0, 1.0);
         let base = values[5].clamp(0.5, 40.0) * 0.001;
         let base2 = values[6].clamp(0.5, 40.0) * 0.001;

@@ -356,6 +356,11 @@ editor: `drive`, `compressor`, `eq3`, `delay`, `reverb`, `chorus`, `distortion`,
 parameter values stored in the patch, but the editor has no controls for them
 yet.
 
+In the synth Chorus, two delay taps can reinforce one another. Above 30%
+feedback the return gain rises more gradually, keeping the combined loop
+gain at or below 0.9 even when both taps coincide. This adjustment leaves
+the wet mix level alone.
+
 ## Preset import
 
 **LOAD**, and the **IMPORT PRESET** action on the OSC page, open a file picker
