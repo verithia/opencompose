@@ -1,5 +1,6 @@
 //! Effect identity shared by project text, automation and command adapters.
-use crate::ast::EffectType;
+use crate::ast::{EffectType, ParamValue};
+use oc_device_schema::{DeviceSchema, ParamSchema, ParamUnit};
 
 macro_rules! effect_identities {
     ($($variant:ident => ($device:literal, $token:literal, [$($alias:literal),*])),* $(,)?) => {
@@ -83,9 +84,52 @@ effect_identities! {
 }
 
 impl EffectType {
+    /// Inserts whose entire parameter set follows the scalar contract.
+    /// Devices with shorthand or asset parameters retain their own binders.
+    pub(crate) fn scalar_controls(&self) -> Option<&'static DeviceSchema> {
+        match self {
+            Self::Exciter => Some(&oc_device_schema::exciter::DEVICE),
+            _ => None,
+        }
+    }
+
+    /// Bind a static value on a scalar insert to the unit the DSP receives.
+    /// The caller handles devices with custom controls and slot parameters.
+    pub fn scalar_insert_value(&self, name: &str, value: &ParamValue) -> Option<f64> {
+        value.insert_value(self.scalar_controls()?.param(name)?)
+    }
+
     /// A change to this setting requires a new latency-compensation plan.
     pub fn parameter_changes_latency(&self, name: &str) -> bool {
         matches!(self, Self::DynamicEq) && name == "oversample_fir"
+    }
+}
+
+impl ParamValue {
+    /// Read a scalar in the control's catalog unit, as used by an automation point.
+    pub(crate) fn control_value(&self, param: &ParamSchema) -> Option<f64> {
+        let value = match (param.unit, self) {
+            (_, Self::Number(n))
+            | (ParamUnit::Percent, Self::Percentage(n))
+            | (ParamUnit::Db, Self::Db(n))
+            | (ParamUnit::Hz, Self::Frequency(n)) => *n,
+            _ => return None,
+        };
+        (param.min..=param.max).contains(&value).then_some(value)
+    }
+
+    /// Static Air Exciter percentages use bare fractions at the DSP boundary.
+    /// Keep explicit percentages in catalog units until the range check.
+    pub(crate) fn insert_value(&self, param: &ParamSchema) -> Option<f64> {
+        if param.unit == ParamUnit::Percent {
+            if let Self::Number(n) = self {
+                return (param.min / 100.0..=param.max / 100.0)
+                    .contains(n)
+                    .then_some(*n);
+            }
+            return self.control_value(param).map(|n| n / 100.0);
+        }
+        self.control_value(param)
     }
 }
 

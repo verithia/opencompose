@@ -1,5 +1,7 @@
 //! Air exciter: synthesises a 10-16 kHz band from existing 5-8 kHz content.
 
+use oc_device_schema::exciter as schema;
+
 use super::AudioEffect;
 use super::biquad::{BiquadFilter, FilterType};
 use super::oversampler::{LATENCY, Oversampler4x};
@@ -8,18 +10,6 @@ const SOURCE_LOW_HZ: f64 = 4_800.0;
 const SOURCE_HIGH_HZ: f64 = 8_000.0;
 const SOURCE_Q: f64 = 0.707;
 const ODD_GAIN: f64 = 8.0;
-const MIN_LOW_FREQ: f64 = 9_000.0;
-const MAX_LOW_FREQ: f64 = 12_000.0;
-const MIN_HIGH_FREQ: f64 = 14_000.0;
-const MAX_HIGH_FREQ: f64 = 20_000.0;
-const MIN_AMOUNT: f64 = 0.0;
-const MAX_AMOUNT: f64 = 1.0;
-const MIN_DRIVE_DB: f64 = 0.0;
-const MAX_DRIVE_DB: f64 = 24.0;
-const MIN_CHARACTER: f64 = 0.0;
-const MAX_CHARACTER: f64 = 1.0;
-const MIN_OUTPUT_DB: f64 = -12.0;
-const MAX_OUTPUT_DB: f64 = 12.0;
 
 /// An air exciter that synthesises 10-16 kHz from 5-8 kHz content.
 pub struct Exciter {
@@ -42,6 +32,8 @@ impl Exciter {
     /// Prepare the processor at the given sample rate.
     pub fn new(sample_rate: u32) -> Self {
         let sample_rate = sample_rate.max(1);
+        let low_freq = schema::LOW_FREQ.default;
+        let high_freq = schema::HIGH_FREQ.default;
         let mut exciter = Self {
             oversampler: Oversampler4x::new(),
             source_high_pass: BiquadFilter::new(
@@ -59,21 +51,21 @@ impl Exciter {
                 sample_rate,
             ),
             output_high_pass: [
-                BiquadFilter::new(FilterType::HighPass, 9_500.0, 0.707, 0.0, sample_rate),
-                BiquadFilter::new(FilterType::HighPass, 9_500.0, 0.707, 0.0, sample_rate),
+                BiquadFilter::new(FilterType::HighPass, low_freq, 0.707, 0.0, sample_rate),
+                BiquadFilter::new(FilterType::HighPass, low_freq, 0.707, 0.0, sample_rate),
             ],
             output_low_pass: [
-                BiquadFilter::new(FilterType::LowPass, 16_000.0, 0.55, 0.0, sample_rate),
-                BiquadFilter::new(FilterType::LowPass, 16_000.0, 0.707, 0.0, sample_rate),
+                BiquadFilter::new(FilterType::LowPass, high_freq, 0.55, 0.0, sample_rate),
+                BiquadFilter::new(FilterType::LowPass, high_freq, 0.707, 0.0, sample_rate),
             ],
-            amount: 0.5,
-            drive_db: 6.0,
-            character: 0.0,
-            low_freq: 9_500.0,
-            high_freq: 16_000.0,
-            output_db: 0.0,
+            amount: schema::AMOUNT.default / 100.0,
+            drive_db: schema::DRIVE.default,
+            character: schema::CHARACTER.default / 100.0,
+            low_freq,
+            high_freq,
+            output_db: schema::OUTPUT.default,
             drive_gain: 0.0,
-            output_gain: 1.0,
+            output_gain: 10f64.powf(schema::OUTPUT.default / 20.0),
         };
         exciter.update_drive();
         exciter
@@ -128,25 +120,30 @@ impl AudioEffect for Exciter {
             return;
         }
         match name {
-            "amount" => self.amount = value.clamp(MIN_AMOUNT, MAX_AMOUNT),
+            "amount" => {
+                self.amount = value.clamp(schema::AMOUNT.min / 100.0, schema::AMOUNT.max / 100.0)
+            }
             "drive" => {
-                self.drive_db = value.clamp(MIN_DRIVE_DB, MAX_DRIVE_DB);
+                self.drive_db = value.clamp(schema::DRIVE.min, schema::DRIVE.max);
                 self.update_drive();
             }
-            "character" => self.character = value.clamp(MIN_CHARACTER, MAX_CHARACTER),
+            "character" => {
+                self.character =
+                    value.clamp(schema::CHARACTER.min / 100.0, schema::CHARACTER.max / 100.0)
+            }
             "low_freq" => {
-                self.low_freq = value.clamp(MIN_LOW_FREQ, MAX_LOW_FREQ);
+                self.low_freq = value.clamp(schema::LOW_FREQ.min, schema::LOW_FREQ.max);
                 for filter in &mut self.output_high_pass {
                     filter.set_params(self.low_freq, 0.707, 0.0);
                 }
             }
             "high_freq" => {
-                self.high_freq = value.clamp(MIN_HIGH_FREQ, MAX_HIGH_FREQ);
+                self.high_freq = value.clamp(schema::HIGH_FREQ.min, schema::HIGH_FREQ.max);
                 self.output_low_pass[0].set_params(self.high_freq, 0.55, 0.0);
                 self.output_low_pass[1].set_params(self.high_freq, 0.707, 0.0);
             }
             "output" => {
-                self.output_db = value.clamp(MIN_OUTPUT_DB, MAX_OUTPUT_DB);
+                self.output_db = value.clamp(schema::OUTPUT.min, schema::OUTPUT.max);
                 self.output_gain = 10f64.powf(self.output_db / 20.0);
             }
             _ => {}

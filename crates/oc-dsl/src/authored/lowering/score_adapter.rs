@@ -437,19 +437,15 @@ impl CheckedProject<'_> {
 
 pub(super) fn value(v: &Value) -> Result<ParamValue> {
     Ok(match v {
-        Value::Number(n) => ParamValue::Number(*n),
-        Value::Level(Level::Db(n)) | Value::TruePeak(n) => ParamValue::Db(*n),
-        Value::Level(Level::Percent(n)) => ParamValue::Percentage(*n),
-        Value::Hertz(n) => ParamValue::Frequency(*n),
-        Value::Kilohertz(n) => ParamValue::Frequency(*n * 1000.0),
         Value::Seconds(t) => ParamValue::Time(t.to_f64()),
         Value::Semitones(n) => BendInterval::from_semitones(*n).point(),
         Value::Cents(n) => BendInterval::from_cents(*n).point(),
         Value::Bool(b) => ParamValue::Bool(*b),
         Value::Symbol(s) | Value::Text(s) => ParamValue::String(s.clone()),
-        Value::Ratio(a, b) if *b > 0.0 => ParamValue::Number(a / b),
         Value::Array(items) => ParamValue::Array(items.clone()),
-        _ => return Err(gap("parameter", PlaybackGap::ParameterValue)),
+        _ => v
+            .scalar()
+            .ok_or_else(|| gap("parameter", PlaybackGap::ParameterValue))?,
     })
 }
 

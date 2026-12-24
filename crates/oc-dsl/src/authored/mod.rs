@@ -625,6 +625,23 @@ pub enum Value {
     Array(Vec<f64>),
 }
 
+impl Value {
+    /// Convert numeric spellings before either validation or score lowering.
+    /// No strings or arrays are cloned while checking scalar controls.
+    fn scalar(&self) -> Option<crate::ast::ParamValue> {
+        use crate::ast::ParamValue;
+        Some(match self {
+            Self::Number(n) => ParamValue::Number(*n),
+            Self::Level(Level::Db(n)) | Self::TruePeak(n) => ParamValue::Db(*n),
+            Self::Level(Level::Percent(n)) => ParamValue::Percentage(*n),
+            Self::Hertz(n) => ParamValue::Frequency(*n),
+            Self::Kilohertz(n) => ParamValue::Frequency(*n * 1000.0),
+            Self::Ratio(a, b) if *b > 0.0 => ParamValue::Number(a / b),
+            _ => return None,
+        })
+    }
+}
+
 /// Band parameters contain a scalar frequency, never another parameter tree.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

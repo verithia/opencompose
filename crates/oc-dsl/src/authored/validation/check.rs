@@ -3,6 +3,11 @@ use crate::{address::CanonicalParameter, midi};
 use FindingKind as F;
 use window::Clock;
 
+enum AssignmentOwner<'a> {
+    Preset(&'a PresetDefinition),
+    Effect(&'a Effect),
+}
+
 fn duplicate<'a>(
     seen: &mut HashSet<&'a str>,
     site: Site,
@@ -282,9 +287,7 @@ impl<'a> Context<'a> {
             self.pad_notes.insert(p.id, notes);
         }
         self.assignments(
-            Device::Preset(p.id),
-            p.source.is_open_synth(),
-            &p.params,
+            AssignmentOwner::Preset(p),
             site.at(r.field(p.id.0, "params")),
             r,
         )?;
@@ -333,14 +336,12 @@ impl<'a> Context<'a> {
         }
         None
     }
-    fn assignments(
-        &self,
-        device: Device,
-        open_synth: bool,
-        params: &[(ParameterIdentity, Value)],
-        site: Site,
-        r: &mut Report,
-    ) -> Check {
+    fn assignments(&self, owner: AssignmentOwner<'_>, site: Site, r: &mut Report) -> Check {
+        let (device, params) = match owner {
+            AssignmentOwner::Preset(p) => (Device::Preset(p.id), &p.params),
+            AssignmentOwner::Effect(fx) => (Device::Effect(fx.id), &fx.attributes),
+        };
+        let open_synth = matches!(owner, AssignmentOwner::Preset(p) if p.source.is_open_synth());
         let mut seen = HashSet::new();
         let mut spans = None;
         for (i, (parameter, value)) in params.iter().enumerate() {
@@ -357,12 +358,20 @@ impl<'a> Context<'a> {
                 }
                 _ => None,
             };
+            let invalid_insert = match (&owner, &identity) {
+                (AssignmentOwner::Effect(fx), CanonicalParameter::Schema(key)) => {
+                    values::invalid_insert(fx, key, value)
+                }
+                _ => None,
+            };
             let issue = if !seen.insert(identity) {
                 F::DuplicateParameter {
                     device,
                     parameter: parameter.clone(),
                 }
             } else if let Some(issue) = self.missing_id(device, parameter) {
+                issue
+            } else if let Some(issue) = invalid_insert {
                 issue
             } else if let Some(domain) = domain {
                 F::InvalidValue {
@@ -379,7 +388,7 @@ impl<'a> Context<'a> {
                 .get_or_insert_with(|| r.assignments(device).unwrap_or_default())
                 .get(i)
                 .map(|&(key, value)| match issue {
-                    F::InvalidValue { .. } => value,
+                    F::InvalidValue { .. } | F::InvalidEffectValue { .. } => value,
                     _ => key,
                 });
             r.issue(site.at(at), issue)?;
@@ -388,15 +397,12 @@ impl<'a> Context<'a> {
     }
     fn effect_ids(&self, effects: &[Effect], owner: &str, r: &mut Report) -> Check {
         for effect in effects {
-            let site = r.site(effect.id.0, owner);
+            let site = Site {
+                entry: effect.label.as_deref(),
+                ..r.site(effect.id.0, owner)
+            };
             values::dynamic_eq_widths(effect, site, r)?;
-            self.assignments(
-                Device::Effect(effect.id),
-                false,
-                &effect.attributes,
-                site,
-                r,
-            )?;
+            self.assignments(AssignmentOwner::Effect(effect), site, r)?;
         }
         Ok(())
     }

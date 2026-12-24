@@ -177,7 +177,7 @@ Stereo Width 的 `amount` 为 0–200%：100% 保持原样，0% 为单声道，2
 
 Doubler 提供 `voices`、`delay`、`rate`、`depth`、`detune`（音分）、`focus`（让低频保持单声道的高通）和 `mix`。
 
-Air Exciter 提供 `amount`、`drive`、`character`、`low_freq`、`high_freq` 和 `output`。
+Air Exciter 只输出新生成的高频信号。要保留干声，可以把信号另送一路到并行总线，调节回送电平来混合。`low_freq` 的范围是 9–12 kHz，`high_freq` 是 14–20 kHz，均包含端点。`amount` 和 `character` 的范围是 0%–100%，`drive` 是 0–24 dB，`output` 是 −12 至 +12 dB。`amount` 或 `drive` 设为零时，回送静音。
 
 Ducked Send 提供 `predelay`、`depth`、`attack`、`release`、`threshold` 和 `width`，将干声路由到检测器输入即可触发闪避。
 

@@ -332,6 +332,12 @@ pub enum FindingKind {
         domain: ValueDomain,
         subject: ValueSubject,
     },
+    #[error("effect '{effect}' parameter '{parameter}' expects {expected}")]
+    InvalidEffectValue {
+        effect: String,
+        parameter: String,
+        expected: String,
+    },
     #[error("duplicate parameter {parameter:?} on {device:?}")]
     DuplicateParameter {
         device: Device,
@@ -486,6 +492,11 @@ impl Finding {
                 "authored.invalid_mapping",
                 Automation,
                 "Use bare numeric inputs and map them into the range of a continuous effect parameter.",
+            ),
+            InvalidEffectValue { .. } => (
+                "authored.invalid_value",
+                Automation,
+                "Use the effect control's unit and inclusive range.",
             ),
             InvalidValue { domain, .. } => ("authored.invalid_value", Automation, domain.hint()),
             DuplicateParameter { .. } => (

@@ -26,6 +26,7 @@ pub mod clip_controls;
 pub mod delay;
 mod dynamic_eq;
 pub mod effect_slot;
+pub mod exciter;
 pub mod flanger;
 pub mod frequency_shift;
 pub mod frontend;
@@ -2163,43 +2164,7 @@ pub static DEVICES: &[DeviceSchema] = &[
         ],
         ports: AUDIO_IN,
     },
-    DeviceSchema {
-        id: "exciter",
-        name: "Air Exciter",
-        category: DeviceCategory::Color,
-        params: &[
-            with_description(
-                param("amount", "Amount", Percent, 0.0, 100.0, 50.0, Linear),
-                "Level of the synthesised air band; zero is exact silence.",
-            ),
-            with_description(
-                param("drive", "Drive", Db, 0.0, 24.0, 6.0, Linear),
-                "Drive into the harmonic law; zero is exact silence.",
-            ),
-            with_description(
-                param("character", "Character", Percent, 0.0, 100.0, 0.0, Linear),
-                "Even-to-odd blend: 0 is the alias-safe square law, 100 the oversampled cubic law.",
-            ),
-            with_description(
-                param("low_freq", "Low Band", Hz, 9_000.0, 12_000.0, 9_500.0, Log),
-                "Fourth-order high-pass on the synthesised band.",
-            ),
-            with_description(
-                param(
-                    "high_freq",
-                    "High Band",
-                    Hz,
-                    14_000.0,
-                    20_000.0,
-                    16_000.0,
-                    Log,
-                ),
-                "Fourth-order low-pass on the synthesised band.",
-            ),
-            param("output", "Output", Db, -12.0, 12.0, 0.0, Linear),
-        ],
-        ports: AUDIO_IN,
-    },
+    exciter::DEVICE,
     DeviceSchema {
         id: "ducked-send",
         name: "Ducked Send",
