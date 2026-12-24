@@ -905,3 +905,132 @@ fn bank_select_reaches_the_preset_the_channel_asked_for() {
     assert!((selected_tone(&[cc(0, 1), cc(32, 1)]) - 2_205.0).abs() < 4.0);
     assert!((selected_tone(&[cc(0, 1), cc(32, 17), cc(0, 0), cc(32, 0)]) - 441.0).abs() < 4.0);
 }
+
+#[test]
+fn sf2_bend_precedes_the_first_sample_and_follows_overlapping_onsets() {
+    let (path, base) = looped_font(1);
+    for rate in [44_100, 48_000] {
+        let note = |channel, note| MidiMessage::NoteOn {
+            channel,
+            note,
+            velocity: 127,
+        };
+        let bend = MidiMessage::PitchBend {
+            channel: 0,
+            value: 4096,
+        };
+        let mut before = Sf2Renderer::new(rate, &path).unwrap();
+        let mut after = Sf2Renderer::new(rate, &path).unwrap();
+        before.send(&bend).unwrap();
+        before.send(&note(0, 60)).unwrap();
+        after.send(&note(0, 60)).unwrap();
+        after.send(&bend).unwrap();
+        let body = before.render_samples(rate as usize / 4);
+        assert_eq!(body, after.render_samples(rate as usize / 4));
+        let expected = base * 2.0_f64.powf(1.0 / 12.0);
+        let frequency = zero_crossing_frequency(&left(&body), f64::from(rate));
+        assert!((frequency - expected).abs() < 1.0, "{rate}: {frequency} Hz");
+
+        before.send(&note(0, 72)).unwrap();
+        before.send(&note(1, 67)).unwrap();
+        before
+            .send(&MidiMessage::NoteOff {
+                channel: 0,
+                note: 60,
+            })
+            .unwrap();
+        let overlap = left(&before.render_samples(rate as usize / 8));
+        for (tuned, untuned) in [
+            (2.0 * expected, 2.0 * base),
+            (
+                base * 2.0_f64.powf(7.0 / 12.0),
+                expected * 2.0_f64.powf(7.0 / 12.0),
+            ),
+        ] {
+            let tuned_energy = sf2_analysis::goertzel(&overlap, f64::from(rate), tuned);
+            let untuned_energy = sf2_analysis::goertzel(&overlap, f64::from(rate), untuned);
+            assert!(
+                tuned_energy > untuned_energy * 20.0,
+                "{rate}: tuned {tuned_energy}, mistuned {untuned_energy}"
+            );
+        }
+        let release =
+            sf2_analysis::goertzel(&overlap[..rate as usize / 25], f64::from(rate), expected);
+        assert!(release > 0.001, "the original pitch survives note release");
+    }
+}
+
+#[test]
+fn sf2_channel_modes_release_pedal_held_loops_and_isolate_channels() {
+    let rate = 44_100;
+    for mode in [1, 3] {
+        let (path, _) = looped_font(mode);
+        let new_player = || {
+            let mut player = Sf2Renderer::new(rate, &path).unwrap();
+            for channel in [0, 1] {
+                player
+                    .send(&MidiMessage::ControlChange {
+                        channel,
+                        controller: 64,
+                        value: 127,
+                    })
+                    .unwrap();
+                player
+                    .send(&MidiMessage::NoteOn {
+                        channel,
+                        note: 60,
+                        velocity: 127,
+                    })
+                    .unwrap();
+            }
+            player
+        };
+        let cc = |channel, controller| MidiMessage::ControlChange {
+            channel,
+            controller,
+            value: 0,
+        };
+        let mut player = new_player();
+        player
+            .send(&MidiMessage::NoteOff {
+                channel: 0,
+                note: 60,
+            })
+            .unwrap();
+        let held = player.render_samples(rate as usize / 10);
+        assert_eq!(player.active_voices(), 2);
+        assert!(rms(&held) > 0.05);
+        player.send(&cc(0, 121)).unwrap();
+        player.render_samples(rate as usize);
+        assert_eq!(player.active_voices(), 1, "CC121, mode {mode}");
+        player.send(&cc(1, 120)).unwrap();
+        assert_eq!(player.active_voices(), 0, "CC120, mode {mode}");
+        assert!(player.render_samples(128).iter().all(|&value| value == 0.0));
+
+        let mut player = new_player();
+        player.send(&cc(0, 123)).unwrap();
+        player.render_samples(rate as usize / 10);
+        assert_eq!(
+            player.active_voices(),
+            2,
+            "CC123 keeps the sustained key, mode {mode}"
+        );
+        player.send(&cc(0, 64)).unwrap();
+        player.render_samples(rate as usize);
+        assert_eq!(
+            player.active_voices(),
+            1,
+            "CC64 releases one channel, mode {mode}"
+        );
+        player.send(&cc(1, 64)).unwrap();
+        player.render_samples(rate as usize);
+        assert_eq!(
+            player.active_voices(),
+            1,
+            "the other key is still physically held"
+        );
+        player.send(&cc(1, 123)).unwrap();
+        player.render_samples(rate as usize);
+        assert_eq!(player.active_voices(), 0);
+    }
+}

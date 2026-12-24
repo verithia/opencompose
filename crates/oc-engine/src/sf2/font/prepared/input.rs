@@ -742,6 +742,7 @@ mod tests {
                 bank: 0,
                 program: 1,
                 zones: font.presets[0].zones.clone(),
+                notes: Arc::clone(&font.presets[0].notes),
             });
             Arc::new(font)
         };

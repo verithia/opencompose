@@ -13,9 +13,6 @@ use super::player::DynamicRamp;
 /// Voices past this count steal the oldest one, so a note-on never allocates.
 pub(crate) const MAX_VOICES: usize = 128;
 
-/// Velocity layers one note may crossfade through; the ladder is per voice.
-pub(crate) const MAX_DYNAMIC_LAYERS: usize = 8;
-
 /// Attenuation in dB that counts as silence: the format's 96 dB envelope floor.
 const SILENCE_DB: f32 = 96.0;
 
@@ -282,67 +279,53 @@ impl FilterState {
 }
 
 /// How one voice follows a hairpin's velocity-layer crossfade.
+#[derive(Clone, Copy)]
 pub(crate) struct DynamicLayer {
     /// The velocity the note was played at; the level law uses it.
     base_velocity: u8,
     /// The ramp this voice follows, in absolute output frames.
     ramp: DynamicRamp,
-    /// Ascending layer-centre velocities.
-    ladder: [u8; MAX_DYNAMIC_LAYERS],
-    ladder_len: u8,
-    /// This voice's own rung on the ladder.
-    layer: u8,
+    centres: LayerCentres,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LayerCentres {
+    pub(super) previous: Option<u8>,
+    pub(super) current: u8,
+    pub(super) next: Option<u8>,
+}
+
+impl LayerCentres {
+    pub(super) fn overlaps(self, low: f32, high: f32) -> bool {
+        self.previous
+            .is_none_or(|previous| high > f32::from(previous))
+            && self.next.is_none_or(|next| low < f32::from(next))
+    }
 }
 
 impl DynamicLayer {
-    /// One voice's state on a ladder of ascending layer-centre velocities.
-    pub(crate) fn new(base_velocity: u8, ramp: DynamicRamp, ladder: &[u8], layer: usize) -> Self {
-        let mut fixed = [0u8; MAX_DYNAMIC_LAYERS];
-        let len = ladder.len().min(MAX_DYNAMIC_LAYERS);
-        fixed[..len].copy_from_slice(&ladder[..len]);
+    pub(super) fn new(base_velocity: u8, ramp: DynamicRamp, centres: LayerCentres) -> Self {
         Self {
             base_velocity,
             ramp,
-            ladder: fixed,
-            ladder_len: len as u8,
-            layer: layer.min(len.saturating_sub(1)) as u8,
+            centres,
         }
     }
 
     /// Crossfade weight for this voice at an absolute output frame.
     fn weight(&self, frame: u64) -> f32 {
-        // The ramp moves the level; the layer follows the same position in the
-        // velocity domain, so the two are one gesture.
+        // Level and layer selection use the same ramp in the velocity domain.
         let velocity = f32::from(self.base_velocity) * self.ramp.gain_at(frame).sqrt();
-        self.ladder_weight(velocity)
-    }
-
-    /// Linear crossfade between the two rungs that bracket `velocity`.
-    fn ladder_weight(&self, velocity: f32) -> f32 {
-        let len = usize::from(self.ladder_len).min(MAX_DYNAMIC_LAYERS);
-        if len <= 1 {
-            return 1.0;
-        }
-        let first = f32::from(self.ladder[0]);
-        if velocity <= first {
-            return if self.layer == 0 { 1.0 } else { 0.0 };
-        }
-        for index in 0..len - 1 {
-            let low = f32::from(self.ladder[index]);
-            let high = f32::from(self.ladder[index + 1]);
-            if velocity <= high {
-                let fraction = (velocity - low) / (high - low).max(f32::EPSILON);
-                return match usize::from(self.layer) {
-                    layer if layer == index => 1.0 - fraction,
-                    layer if layer == index + 1 => fraction,
-                    _ => 0.0,
-                };
-            }
-        }
-        if usize::from(self.layer) + 1 == len {
-            1.0
+        let centre = f32::from(self.centres.current);
+        if velocity <= centre {
+            self.centres.previous.map_or(1.0, |previous| {
+                let previous = f32::from(previous);
+                ((velocity - previous) / (centre - previous)).clamp(0.0, 1.0)
+            })
         } else {
-            0.0
+            self.centres.next.map_or(1.0, |next| {
+                1.0 - ((velocity - centre) / (f32::from(next) - centre)).clamp(0.0, 1.0)
+            })
         }
     }
 }
@@ -578,6 +561,7 @@ impl Voice {
 
     /// Keep the note sounding after its key is up; the pedal releases it later.
     pub fn hold_for_pedal(&mut self) {
+        self.key_down = false;
         self.pedal = true;
     }
 
@@ -642,7 +626,7 @@ impl Voice {
             self.finished = true;
             return;
         }
-        let looping = zone.sample_mode.loops_now(self.key_down);
+        let looping = zone.sample_mode.loops_now(self.key_down || self.pedal);
         if looping && self.position >= zone.loop_end as f64 {
             let loop_length = (zone.loop_end - zone.loop_start) as f64;
             let over = self.position - zone.loop_end as f64;
@@ -935,9 +919,24 @@ mod tests {
             target_velocity: 96,
         };
         // The bank splits at velocity 64; the centres are the run midpoints.
-        let ladder = [32u8, 95];
-        let low = DynamicLayer::new(33, ramp, &ladder, 0);
-        let high = DynamicLayer::new(33, ramp, &ladder, 1);
+        let low = DynamicLayer::new(
+            33,
+            ramp,
+            LayerCentres {
+                previous: None,
+                current: 32,
+                next: Some(95),
+            },
+        );
+        let high = DynamicLayer::new(
+            33,
+            ramp,
+            LayerCentres {
+                previous: Some(32),
+                current: 95,
+                next: None,
+            },
+        );
         // The low layer carries the start, the high layer the end.
         assert!(low.weight(0) > 0.98);
         assert!(high.weight(100) > 0.98);

@@ -74,6 +74,8 @@ pub enum Error {
     Invalid(String),
     #[error("SoundFont decoded waveform exceeds the {limit}-byte streaming preparation limit")]
     PreparationLimit { limit: usize },
+    #[error("SoundFont note-zone index exceeds the {limit}-byte preparation limit")]
+    NoteIndexLimit { limit: usize },
 }
 
 /// Loop behaviour from the `sampleModes` generator.
@@ -450,6 +452,7 @@ pub struct Preset {
     pub bank: u16,
     pub program: u16,
     pub zones: Vec<Zone>,
+    pub(super) notes: Arc<super::note_index::NoteIndex>,
 }
 
 /// An `inst` record; kept for diagnostics and parser tests.
@@ -1426,7 +1429,12 @@ fn split_global(zones: &[GenSet], identity: Generator) -> (Option<GenSet>, &[Gen
 // Zone resolution
 // ============================================================================
 
-fn resolve_presets(region: &RawRegion, frames: usize, warnings: &mut Vec<String>) -> Vec<Preset> {
+fn resolve_presets(
+    region: &RawRegion,
+    frames: usize,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<Preset>, Error> {
+    let mut index_budget = super::note_index::INDEX_BYTES;
     let frames = frames as i64;
     let mut presets = Vec::with_capacity(region.preset_headers.len());
     for (index, header) in region.preset_headers.iter().enumerate() {
@@ -1505,14 +1513,16 @@ fn resolve_presets(region: &RawRegion, frames: usize, warnings: &mut Vec<String>
                 }
             }
         }
+        let notes = super::note_index::NoteIndex::prepare(&zones, &mut index_budget)?;
         presets.push(Preset {
+            notes: Arc::new(notes),
             name: header.name.clone(),
             bank: header.bank,
             program: header.program,
             zones,
         });
     }
-    presets
+    Ok(presets)
 }
 
 fn resolve_zone(
@@ -1763,7 +1773,7 @@ impl<'a> RawBank<'a> {
         sample_headers: Vec<SampleHeader>,
     ) -> Result<BankLayout, Error> {
         self.region.sample_headers = sample_headers;
-        let presets = resolve_presets(&self.region, frames, &mut self.warnings);
+        let presets = resolve_presets(&self.region, frames, &mut self.warnings)?;
 
         if presets.is_empty() {
             return Err(Error::Invalid(
