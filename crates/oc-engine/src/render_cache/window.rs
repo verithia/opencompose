@@ -173,10 +173,11 @@ impl RenderCache {
         let mix_end = usize::try_from(request.end_sample.min(horizon as u64))
             .map_err(|_| "range length exceeds platform size".to_string())?;
         let graph = self.graph_for(project, sample_rate, Some(selected))?;
-        let layout = MixLayout::new(&graph, sample_rate, mix_end, &self.track_source_tails)?;
-        // Post-FX frames that can still reach the output: the program plus the
+        // Post-FX frames that can still reach the output: the window plus the
         // master chain's latency.
-        let needed = mix_end + layout.master_latency;
+        let needed = mix_end
+            .checked_add(graph.master_chain.latency_samples() as usize)
+            .ok_or("window with master latency exceeds platform size")?;
 
         // A track whose chain reads another track's signal only has a valid
         // snapshot when that source is selected too; otherwise recompute.
@@ -229,6 +230,7 @@ impl RenderCache {
                 purpose: GraphMixPurpose::Audio,
                 sample_rate,
                 total_samples: mix_end,
+                tail_end: mix_end,
                 timeline_start: 0,
                 selection: Some(selected),
                 window: Some(&window),

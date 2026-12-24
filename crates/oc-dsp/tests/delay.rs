@@ -136,3 +136,67 @@ fn delay_feedback_filter_changes_repeats_and_clears_on_reset() {
         assert!(measure(pass) > 8.0 * measure(stop), "{filter:?}");
     }
 }
+
+#[test]
+fn delay_tail_preserves_the_last_audible_ping_pong_repeat() {
+    let mut delay = StereoDelay::new(RATE);
+    for (name, value) in [
+        ("time_l", 10.0),
+        ("time_r", 15.0),
+        ("feedback", 0.5),
+        ("mix", 1.0),
+        ("routing", DelayRouting::PingPong.code()),
+    ] {
+        delay.set_param(name, value);
+    }
+    let tail = delay.tail_samples() as usize;
+    let mut audio = vec![0.0; (tail + 100) * 2];
+    audio[0] = 1.0;
+    delay.process(&mut audio, RATE);
+    let frames = audio.as_chunks::<2>().0;
+    for echo in 0..=10 {
+        let cycle = echo / 2;
+        let side = echo % 2;
+        let frame = cycle * 25 + if side == 0 { 10 } else { 25 };
+        assert!(frame <= tail);
+        assert_eq!(frames[frame][side], 0.5_f32.powi(echo as i32));
+        assert_eq!(frames[frame][1 - side], 0.0);
+    }
+    assert!(
+        frames[tail + 1..]
+            .iter()
+            .flatten()
+            .all(|x| x.abs() < 0.0005)
+    );
+}
+
+#[test]
+fn delay_tail_uses_fractional_tempo_and_feedback_filter_bounds() {
+    let rate = 8_000;
+    let mut delay = StereoDelay::new(rate);
+    delay.set_param("time_l", 10.03125);
+    delay.set_param("time_r", 5.0);
+    delay.set_param("feedback", 0.0);
+    assert_eq!(delay.tail_samples(), 80);
+    delay.set_param("interpolate", 1.0);
+    assert_eq!(delay.tail_samples(), 81);
+    delay.set_param("tempo_sync", 1.0);
+    assert_eq!(delay.tail_samples(), 16_000);
+
+    delay.set_param("tempo_sync", 0.0);
+    delay.set_param("feedback", 0.8);
+    let base = delay.tail_samples();
+    delay.set_param("feedback_cutoff", 20.0);
+    delay.set_param("feedback_filter", FeedbackFilter::LowPass.code());
+    let filtered = delay.tail_samples();
+    assert!(filtered > base);
+    let mut audio = vec![0.0; (filtered as usize + rate as usize / 10) * 2];
+    audio[0] = 1.0;
+    delay.process(&mut audio, rate);
+    assert!(audio[2 * base as usize..].iter().any(|x| x.abs() > 1e-6));
+    assert!(
+        audio[2 * filtered as usize..]
+            .iter()
+            .all(|x| x.abs() < 1e-6)
+    );
+}

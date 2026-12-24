@@ -1,12 +1,21 @@
 //! Six-stage first-order allpass phaser with a swept centre frequency.
 
 use super::AudioEffect;
+use super::delay::feedback_echo_tail;
 use std::f64::consts::PI;
 
 const STAGES: usize = 6;
 const STAGGER: [f64; STAGES] = [1.0, 1.32, 1.74, 2.30, 3.04, 4.02];
 const CENTER_HZ: f64 = 600.0;
 const MAX_STAGE_ANGLE: f64 = PI * 0.45;
+const MAX_FEEDBACK: f64 = 0.95;
+
+fn stage_coefficient(frequency: f64, rate: f64) -> f64 {
+    // Limit each stage before prewarping. Crossing Nyquist reverses the
+    // tangent's sign and puts the pole outside the unit circle.
+    let tangent = (PI * frequency / rate).min(MAX_STAGE_ANGLE).tan();
+    (1.0 - tangent) / (1.0 + tangent)
+}
 
 /// A six-stage allpass phaser with a swept centre frequency.
 pub struct Phaser {
@@ -19,6 +28,9 @@ pub struct Phaser {
     feedback: f64,
     mix: f64,
     sample_rate: u32,
+    depth_automated: bool,
+    feedback_automated: bool,
+    mix_automated: bool,
 }
 
 impl Phaser {
@@ -34,6 +46,9 @@ impl Phaser {
             feedback: 0.3,
             mix: 0.5,
             sample_rate: sample_rate.max(1),
+            depth_automated: false,
+            feedback_automated: false,
+            mix_automated: false,
         }
     }
 }
@@ -53,11 +68,7 @@ impl AudioEffect for Phaser {
                 let mut signal = input + self.feedback * self.feedback_state[channel].tanh();
 
                 for (stage, &stagger) in STAGGER.iter().enumerate() {
-                    // Limit each stage before prewarping. Crossing Nyquist
-                    // reverses the tangent's sign and puts the pole outside the unit circle.
-                    let angle = (PI * centre * stagger / sample_rate).min(MAX_STAGE_ANGLE);
-                    let tangent = angle.tan();
-                    let coefficient = (1.0 - tangent) / (1.0 + tangent);
+                    let coefficient = stage_coefficient(centre * stagger, sample_rate);
                     let output = coefficient * signal + self.state_x[channel][stage]
                         - coefficient * self.state_y[channel][stage];
                     self.state_x[channel][stage] = signal;
@@ -83,10 +94,20 @@ impl AudioEffect for Phaser {
         match name {
             "rate" => self.rate_hz = value.clamp(0.05, 10.0),
             "depth" => self.depth = value.clamp(0.0, 1.0),
-            "feedback" => self.feedback = value.clamp(0.0, 0.95),
+            "feedback" => self.feedback = value.clamp(0.0, MAX_FEEDBACK),
             "mix" => self.mix = value.clamp(0.0, 1.0),
             _ => {}
         }
+    }
+
+    fn prepare_parameter(&mut self, name: &str) -> Option<oc_audio::PreparedParameterHandle> {
+        match name {
+            "depth" => self.depth_automated = true,
+            "feedback" => self.feedback_automated = true,
+            "mix" => self.mix_automated = true,
+            _ => {}
+        }
+        None
     }
 
     fn get_param(&self, name: &str) -> Option<f64> {
@@ -104,6 +125,34 @@ impl AudioEffect for Phaser {
         self.state_y = [[0.0; STAGES]; 2];
         self.feedback_state = [0.0; 2];
         self.phase = 0.0;
+    }
+
+    fn tail_samples(&self) -> u32 {
+        if self.mix == 0.0 && !self.mix_automated {
+            return 0;
+        }
+        let depth = if self.depth_automated {
+            1.0
+        } else {
+            self.depth
+        };
+        let feedback = if self.feedback_automated {
+            MAX_FEEDBACK
+        } else {
+            self.feedback
+        };
+        let rate = f64::from(self.sample_rate);
+        let spread = 2.0_f64.powf(depth * 2.5);
+        let pass = STAGGER.into_iter().fold(0_u32, |total, stagger| {
+            // The coefficient is monotone over the sweep. Its largest
+            // magnitude sets a stage's settling time for each feedback pass.
+            let centre = CENTER_HZ * stagger;
+            let pole = stage_coefficient(centre / spread, rate)
+                .abs()
+                .max(stage_coefficient(centre * spread, rate).abs());
+            total.saturating_add(1 + (1e-4_f64.ln() / pole.ln()).ceil() as u32)
+        });
+        feedback_echo_tail(pass, feedback, 0)
     }
 
     fn name(&self) -> &str {
@@ -238,4 +287,35 @@ fn phaser_live_changes_ignore_nonfinite_values_and_reset_to_a_fresh_state() {
     let mut fresh = input;
     Phaser::new(sample_rate).process(&mut fresh, sample_rate);
     assert_eq!(reset, fresh);
+}
+
+#[test]
+fn phaser_declares_ring_out_for_its_filter_and_feedback() {
+    for rate in [8_000, 24_000, 48_000, 192_000] {
+        let mut effect = Phaser::new(rate);
+        effect.set_param("mix", 1.0);
+        effect.set_param("depth", 1.0);
+        effect.set_param("feedback", 0.0);
+        let no_feedback = effect.tail_samples();
+        assert!(no_feedback > 0);
+        for feedback in [0.0, 0.95] {
+            effect.set_param("feedback", feedback);
+            let tail = effect.tail_samples() as usize;
+            let mut signal = vec![0.0; (tail + rate as usize / 10) * 2];
+            signal[..2].copy_from_slice(&[1.0, 1.0]);
+            effect.reset();
+            effect.process(&mut signal, rate);
+            assert!(
+                signal[2..tail * 2]
+                    .iter()
+                    .any(|sample| sample.abs() > 0.001)
+            );
+            assert!(
+                signal[tail * 2..]
+                    .iter()
+                    .all(|sample| sample.abs() < 0.0005)
+            );
+        }
+        assert!(effect.tail_samples() > no_feedback);
+    }
 }

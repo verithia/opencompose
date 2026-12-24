@@ -50,6 +50,20 @@ parameter surface and the routable sidechain input labels. VST2 and VST3
 inspection can return the control owner without running a render probe in
 that owner.
 
+## Render and bounce tails
+
+A full render follows effect tails along the project's signal routes. It adds
+the durations of inserts in series and keeps the longest parallel path,
+including the common master chain. The automatic tail allowance is capped
+at 30 seconds. Delay with tempo sync reserves up to two seconds per tap.
+
+When you bounce a track with release enabled, the allowance covers source
+release, insert latency and the track chain's ring-out. Both reverbs report
+their decay for this bounce, and their decay leaves the full mix length
+unchanged. Prepared automation can extend the allowance even when the
+authored mix is dry. The automatic bounce allowance is capped at four
+seconds. An explicit frame or beat range returns the requested span.
+
 ## Offline PCM allocation
 
 The whole-span renderer checks a 1 GiB PCM budget before allocating source

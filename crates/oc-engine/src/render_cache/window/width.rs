@@ -410,6 +410,7 @@ mod tests {
                     purpose: GraphMixPurpose::TrackWidths,
                     sample_rate: 8_000,
                     total_samples: 128,
+                    tail_end: usize::MAX,
                     timeline_start: 0,
                     selection: Some(&[0]),
                     window: None,

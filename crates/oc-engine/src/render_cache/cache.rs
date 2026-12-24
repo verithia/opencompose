@@ -746,6 +746,16 @@ impl RenderCache {
         let total_samples = usize::try_from(total_frames)
             .map_err(|_| "instrument tail render length exceeds platform size".to_string())?;
 
+        let tail_end = if scope.window().is_some() {
+            // A guarded prefix already covers every frame this pass will read.
+            total_samples
+        } else if let Some(taps) = requested_taps {
+            // An exact tap can reach into the tail beyond the source horizon.
+            usize::try_from(taps.start.saturating_add(taps.frames as u64)).unwrap_or(usize::MAX)
+        } else {
+            usize::MAX
+        };
+
         // Source lanes and cached track PCM can coexist while their outputs
         // are folded. Include each independently captured auxiliary pair.
         let selected = scope.tracks();
@@ -778,7 +788,10 @@ impl RenderCache {
         let mut extra_frames = Vec::with_capacity(num_lanes);
         for (&track, chain) in targets.iter().zip(&source_chains) {
             let extra = u64::from(chain.latency_samples())
-                .checked_add(bounded_tail_samples(chain.tail_samples(), sample_rate))
+                .checked_add(
+                    bounded_tail_samples(chain.tail_samples(), sample_rate)
+                        .min(tail_end.saturating_sub(total_samples) as u64),
+                )
                 .ok_or("Source insert render length overflow")?;
             // Direct clips decode straight into the already charged track
             // buffer. They have no separate instrument or insert lane PCM.
@@ -2047,6 +2060,7 @@ impl RenderCache {
                     },
                     sample_rate,
                     total_samples,
+                    tail_end,
                     timeline_start,
                     selection: if scope.widths_only() || requested_taps.is_some() {
                         scope.tracks()
@@ -2205,6 +2219,7 @@ impl RenderCache {
             purpose,
             sample_rate,
             total_samples,
+            tail_end,
             timeline_start,
             selection,
             window,
@@ -2213,7 +2228,13 @@ impl RenderCache {
         crate::processing_failure::graph(&graph, self.cancel.as_ref())
             .map_err(|error| error.to_string())?;
         let mix_start = std::time::Instant::now();
-        let layout = MixLayout::new(&graph, sample_rate, total_samples, &self.track_source_tails)?;
+        let layout = MixLayout::through(
+            &graph,
+            sample_rate,
+            total_samples,
+            &self.track_source_tails,
+            tail_end,
+        )?;
         log::info!(
             target: "oc_engine::render_clock",
             "offline mix clock: timeline_start_frame={timeline_start} sample_rate={sample_rate} \

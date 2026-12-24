@@ -638,7 +638,17 @@ impl RenderCache {
         graph
             .finish_source_latencies(&self.track_source_latencies)
             .map_err(|error| error.to_string())?;
-        let layout = MixLayout::new(&graph, self.sample_rate, frames, &self.track_source_tails)?;
+        let layout = if let Some(window) = &self.spill_retain_window {
+            MixLayout::through(
+                &graph,
+                self.sample_rate,
+                frames,
+                &self.track_source_tails,
+                window.end,
+            )?
+        } else {
+            MixLayout::new(&graph, self.sample_rate, frames, &self.track_source_tails)?
+        };
         let sources = SpilledSources {
             pcm: spool.finish()?,
             tracks,

@@ -15,6 +15,25 @@ Because the devices are pure functions of their state and input, they are
 tested per device, bit-identity tested across SIMD backends, and measured for CPU
 cost through the `perf-tests` feature.
 
+## Mixer delay and modulation
+
+Chorus sweeps a stereo pair of taps about a 7 ms centre at shallow depths.
+At deeper settings the centre rises with depth, keeping the shortest tap at
+least one sample behind the input. Flanger sweeps forward from its minimum
+delay through the full Depth setting. With multiple voices, Spread scales
+the delay and sweep for each voice.
+
+Legacy Reverb applies predelay before splitting the input into early
+reflections and the late field. Both histories advance at zero predelay or
+zero early level, so changes use the current timeline. Comb modulation
+moves to either side of each nominal delay within reserved history.
+
+Delay, Chorus, Flanger and Phaser declare their wet ring-out for full renders.
+The delay budgets include the longest tap, the configured feedback and
+feedback-filter settling where applicable. Phaser uses the slowest poles
+across its sweep. A prepared automation lane reserves the parameter's
+supported range where that range can extend the tail.
+
 ## Key types
 
 | Type | Role |

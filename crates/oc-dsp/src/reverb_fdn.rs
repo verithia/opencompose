@@ -8,6 +8,9 @@
 use super::AudioEffect;
 use super::biquad::{BiquadCoefficients, BiquadState, FilterType};
 
+const MAX_PREDELAY_MS: f64 = 500.0;
+const MAX_DECAY_RATE_PERCENT: f64 = 200.0;
+const MAX_DECAY_BAND_DB: f64 = 12.0;
 const FDN_LINES: usize = 16;
 const TANK_LINES: usize = 2;
 const TILT_BANDS: usize = 6;
@@ -1057,6 +1060,9 @@ pub struct ReverbFdn {
     predelay_ms: f64,
     width_percent: f64,
     mix_percent: f64,
+    predelay_automated: bool,
+    mix_automated: bool,
+    decay_automated: bool,
     t60_mid: f64,
     band_t60: [f64; TILT_BANDS],
     decay_band_db: [f64; TILT_BANDS],
@@ -1080,7 +1086,7 @@ impl ReverbFdn {
     pub fn with_seed(sample_rate: u32, seed: u32) -> Self {
         let seed = seed.max(1);
         let rate = sample_rate as f64;
-        let predelay_len = (0.5 * rate) as usize + 1;
+        let predelay_len = (MAX_PREDELAY_MS * 0.001 * rate).round() as usize + 1;
         let early_len = (0.2 * rate) as usize + 1;
         let er_pole_value = er_pole(rate);
         let er_gain_scale = (1.0 - er_pole(48_000.0)) / (1.0 - er_pole_value);
@@ -1136,6 +1142,9 @@ impl ReverbFdn {
             predelay_ms: 0.0,
             width_percent: 100.0,
             mix_percent: 30.0,
+            predelay_automated: false,
+            mix_automated: false,
+            decay_automated: false,
             t60_mid: 2.85,
             band_t60: [1.0; TILT_BANDS],
             decay_band_db: [0.0; TILT_BANDS],
@@ -1406,7 +1415,7 @@ impl AudioEffect for ReverbFdn {
             return;
         }
         if let Some(band) = decay_band_index(name) {
-            self.decay_band_db[band] = value.clamp(-24.0, 12.0);
+            self.decay_band_db[band] = value.clamp(-24.0, MAX_DECAY_BAND_DB);
             self.recompute_space();
             return;
         }
@@ -1442,7 +1451,7 @@ impl AudioEffect for ReverbFdn {
             }
             "space" => self.set_space_percent(value),
             "decay_rate" => {
-                self.decay_rate_percent = value.clamp(50.0, 200.0);
+                self.decay_rate_percent = value.clamp(50.0, MAX_DECAY_RATE_PERCENT);
                 self.recompute_space();
             }
             "brightness" => {
@@ -1466,7 +1475,7 @@ impl AudioEffect for ReverbFdn {
                 self.recompute_distance();
             }
             "predelay" => {
-                self.predelay_ms = value.clamp(0.0, 500.0);
+                self.predelay_ms = value.clamp(0.0, MAX_PREDELAY_MS);
                 self.predelay_samples =
                     (self.predelay_ms * 0.001 * self.sample_rate as f64).round() as usize;
             }
@@ -1474,6 +1483,21 @@ impl AudioEffect for ReverbFdn {
             "mix" => self.mix_percent = value.clamp(0.0, 100.0),
             _ => {}
         }
+    }
+
+    fn prepare_parameter(&mut self, name: &str) -> Option<oc_audio::PreparedParameterHandle> {
+        match name {
+            "mix" => self.mix_automated = true,
+            "predelay" => self.predelay_automated = true,
+            "decay" | "space" | "decay_rate" | "brightness" | "damping" => {
+                self.decay_automated = true;
+            }
+            _ if decay_band_index(name).is_some() || decay_eq_param(name).is_some() => {
+                self.decay_automated = true;
+            }
+            _ => {}
+        }
+        None
     }
 
     fn get_param(&self, name: &str) -> Option<f64> {
@@ -1561,18 +1585,33 @@ impl AudioEffect for ReverbFdn {
     }
 
     fn bounce_tail_samples(&self) -> u32 {
-        // A fully dry reverb passes no wet signal, so a bounce keeps nothing.
-        if self.mix_percent <= 0.0 {
+        if self.mix_percent <= 0.0 && !self.mix_automated {
             return 0;
         }
         // The slowest band sets the audible ring-out; the decay trims and the
         // decay rate are already folded into `band_t60`.
-        let slowest = self
-            .band_t60
-            .iter()
-            .fold(0.0_f64, |slowest, band| slowest.max(*band));
+        let slowest = if self.decay_automated {
+            // At every Space point the highest Brightness target is bounded
+            // by the slowest band at 75%. Each shaped trim can add its full
+            // gain to that band. The bounce planner applies its duration cap.
+            let bright = measured_brightness_ratios(75.0);
+            let slowest = SPACE_BAND_T60
+                .iter()
+                .flat_map(|bands| bands.iter().zip(bright))
+                .map(|(seconds, ratio)| seconds * ratio)
+                .fold(0.0_f64, f64::max);
+            let trim = 10.0_f64.powf(MAX_DECAY_BAND_DB * TILT_BANDS as f64 / 20.0);
+            slowest * MAX_DECAY_RATE_PERCENT * 0.01 * trim
+        } else {
+            self.band_t60.into_iter().fold(0.0_f64, f64::max)
+        };
+        let predelay = if self.predelay_automated {
+            MAX_PREDELAY_MS
+        } else {
+            self.predelay_ms
+        };
         let rate = f64::from(self.sample_rate.max(1));
-        let seconds = slowest + self.predelay_ms * 0.001;
+        let seconds = slowest + predelay * 0.001;
         (seconds * rate).round().clamp(0.0, f64::from(u32::MAX)) as u32
     }
 }

@@ -45,11 +45,12 @@ out     = (1 - mix) * dry + mix * wet
   depths are `depth * {1.00, 0.86, 1.14, 0.92}` clamped to 1–3 ms. The phases
   are `{0.00, 0.37, 0.71, 0.58}` of a cycle. The multipliers are our choice:
   different rates and starting phases are what keeps two voices from locking.
-- `detune` is a **read-rate** offset, not a resample of the voice. It is applied
-  with alternating sign across the voices, so a pair stays centred on the dry
-  pitch while each voice drifts apart and beats. The accumulated offset is
-  clamped at ±60 ms; a note held long enough at 20 cents (about 5 s one way)
-  stops drifting and holds its delay instead of running off the line.
+- `detune` changes each read head's speed by the pitch ratio
+  `2^(±cents / 1200)` at every sample rate. The signs alternate across voices.
+  Automation changes this speed from the current offset, and zero cents holds
+  that offset until it changes again or playback resets the device. The
+  accumulated offset can move up to 60 ms in either direction. The advancing
+  voice stops shortening its delay when it reaches one frame.
 - `mix` is a crossfade between the dry input and the wet path. The wet path
   always contains the dry low band, so the bottom stays mono at every mix.
 

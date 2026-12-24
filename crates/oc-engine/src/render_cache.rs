@@ -190,11 +190,28 @@ impl MixLayout {
         program: usize,
         source_tails: &[u32],
     ) -> Result<Self, String> {
-        let tail = usize::try_from(bounded_tail_samples(
-            graph.max_effect_tail_with_sources(source_tails),
-            sample_rate,
-        ))
-        .map_err(|_| "effect tail render length exceeds platform size".to_string())?;
+        Self::through(graph, sample_rate, program, source_tails, usize::MAX)
+    }
+
+    /// Keep tails only as far as the pass's last requested program frame.
+    pub(super) fn through(
+        graph: &AudioGraph,
+        sample_rate: u32,
+        program: usize,
+        source_tails: &[u32],
+        end: usize,
+    ) -> Result<Self, String> {
+        let allowance = end.saturating_sub(program);
+        let tail = if allowance == 0 {
+            0
+        } else {
+            usize::try_from(bounded_tail_samples(
+                graph.max_effect_tail_with_sources(source_tails),
+                sample_rate,
+            ))
+            .map_err(|_| "effect tail render length exceeds platform size".to_string())?
+            .min(allowance)
+        };
         let output_total = program
             .checked_add(graph.pre_master_latency_samples() as usize)
             .and_then(|samples| samples.checked_add(tail))
@@ -344,6 +361,8 @@ struct GraphMixOptions<'a> {
     purpose: GraphMixPurpose<'a>,
     sample_rate: u32,
     total_samples: usize,
+    /// Exclusive bound on the program plus ring-out, before latency margins.
+    tail_end: usize,
     timeline_start: u64,
     selection: Option<&'a [usize]>,
     window: Option<&'a WindowMix<'a>>,
