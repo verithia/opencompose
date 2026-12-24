@@ -2,6 +2,7 @@
 //! parameter needs host metadata to establish its particular range.
 use super::*;
 use crate::address::MixControl;
+use oc_device_schema::{ParamSchema, effect_slot::SlotControl};
 use synth_control::SynthControl;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -31,6 +32,7 @@ pub(super) enum ValueRule {
     Level,
     Hosted,
     Synth(SynthControl),
+    Effect(&'static ParamSchema),
 }
 
 impl ValueRule {
@@ -49,17 +51,28 @@ impl ValueRule {
         }
     }
 
-    pub(super) fn domain(&self) -> ValueDomain {
-        match self {
+    pub(super) fn invalid_point(&self, target: &Address, point: PointId) -> FindingKind {
+        let domain = match self {
+            Self::Effect(param) => return invalid_control(&target.to_string(), param),
             Self::Pan => ValueDomain::Pan,
             Self::Level => ValueDomain::Level,
             Self::Hosted => ValueDomain::Hosted,
             Self::Synth(_) => ValueDomain::Synth,
+        };
+        FindingKind::InvalidValue {
+            domain,
+            subject: ValueSubject::Automation {
+                target: target.clone(),
+                point,
+            },
         }
     }
 
     pub(super) fn accepts(&self, value: &Value) -> bool {
         match (self, value) {
+            (Self::Effect(param), _) => value
+                .scalar()
+                .is_some_and(|v| v.control_value(param).is_some()),
             (Self::Synth(control), _) => control.native(value).is_some(),
             (Self::Pan, Value::Number(n)) => super::super::valid_pan(*n),
             (Self::Level, Value::Level(Level::Percent(n))) => n.is_finite() && *n >= 0.,
@@ -84,6 +97,37 @@ impl ValueRule {
             }
             _ => false,
         }
+    }
+}
+
+fn invalid_control(effect: &str, param: &ParamSchema) -> FindingKind {
+    let unit = param.unit.as_str();
+    FindingKind::InvalidEffectValue {
+        effect: effect.into(),
+        parameter: param.id.into(),
+        expected: format!("{}{unit} to {}{unit}", param.min, param.max),
+    }
+}
+
+pub(super) fn invalid_insert(effect: &Effect, key: &str, value: &Value) -> Option<FindingKind> {
+    if key == "bypass" || key == SlotControl::WET_ID {
+        return None;
+    }
+    let controls = effect.device.scalar_controls()?;
+    let label = effect
+        .label
+        .as_deref()
+        .unwrap_or_else(|| effect.device.lane_name());
+    match controls.param(key) {
+        Some(param) => {
+            let native = value.scalar().and_then(|v| v.insert_value(param));
+            native.is_none().then(|| invalid_control(label, param))
+        }
+        None => Some(FindingKind::InvalidEffectValue {
+            effect: label.into(),
+            parameter: key.into(),
+            expected: "a declared device control".into(),
+        }),
     }
 }
 

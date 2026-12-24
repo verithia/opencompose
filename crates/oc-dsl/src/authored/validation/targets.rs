@@ -202,6 +202,12 @@ impl<'a> Context<'a> {
                         if let Some(bounds) = mapped {
                             mapping::check_receiver(&fx.device, key, bounds)
                                 .map_err(|reason| Box::new(F::InvalidMapping { reason }))?;
+                        } else if let Some(param) = fx
+                            .device
+                            .scalar_controls()
+                            .and_then(|params| params.param(key))
+                        {
+                            rule = Some(ValueRule::Effect(param));
                         }
                     }
                     CanonicalParameter::Hosted(_)
@@ -428,16 +434,7 @@ impl<'a> Context<'a> {
                 for point in &a.points {
                     if !rule.accepts(&point.value) {
                         let at = r.site(point.id.0, &clip.name).at(r.point_value(point.id));
-                        r.issue(
-                            at,
-                            F::InvalidValue {
-                                domain: rule.domain(),
-                                subject: ValueSubject::Automation {
-                                    target: a.target.clone(),
-                                    point: point.id,
-                                },
-                            },
-                        )?;
+                        r.issue(at, rule.invalid_point(&a.target, point.id))?;
                     }
                 }
             }

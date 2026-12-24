@@ -4480,6 +4480,7 @@ fn validate_effect(
     use oc_device_schema::effect_slot::SlotControl;
     let start = errors.len();
     let label = owner.label();
+    let controls = effect.effect_type.scalar_controls();
     for (name, value) in &effect.params {
         if name == SlotControl::WET_ID
             && let Err(reason) = crate::automation::slot_point_value(SlotControl::Wet, value)
@@ -4487,6 +4488,18 @@ fn validate_effect(
             errors.push(ValidationError::InvalidValue {
                 field: format!("{label}.effect.{name}"),
                 value: reason,
+            });
+        }
+        if let Some(params) = controls
+            && name != SlotControl::WET_ID
+            && params
+                .param(name)
+                .and_then(|p| value.insert_value(p))
+                .is_none()
+        {
+            errors.push(ValidationError::InvalidEffectParam {
+                effect: effect.effect_type.lane_name().into(),
+                param: name.clone(),
             });
         }
     }

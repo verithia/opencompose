@@ -1459,3 +1459,62 @@ fn sample_route_options_report_master_buses_duplicates_and_detectors() {
         None
     );
 }
+
+#[test]
+fn exciter_checks_the_authored_insert_before_rendering() {
+    for (owner, chain) in [
+        ("Tone", "@preset Tone | source: builtin\n  effects:\n    "),
+        (
+            "Kit",
+            "@preset Kit | source: clap\n  effects:\n    out(2):\n      ",
+        ),
+        ("air", "@bus air\n  effects:\n    "),
+        ("master", "@master\n  effects:\n    "),
+    ] {
+        let text = format!(
+            "{chain}- texture | exciter: amount=27%, drive=7dB, character=54%, low_freq=6200Hz, high_freq=14800Hz, output=-0.15dB"
+        );
+        let f = one(&text, "authored.invalid_value", owner, "6200Hz");
+        for word in ["texture", "low_freq", "9000", "12000", "Hz"] {
+            assert!(f.to_string().contains(word), "{f}");
+        }
+    }
+}
+
+#[test]
+fn exciter_checks_units_and_limits_including_both_frequency_edges() {
+    let source = |params: &str| format!("@bus air\n  effects:\n    - exciter: {params}");
+    for params in [
+        "low_freq=9kHz, high_freq=14kHz, amount=0%, character=100%, drive=0dB, output=-12dB",
+        "low_freq=12000Hz, high_freq=20000Hz, amount=100%, character=0%, drive=24dB, output=12dB",
+        "low_freq=9300, amount=0.5, character=1, bypass=true",
+    ] {
+        let text = source(params);
+        let doc = parse_document(&text).unwrap();
+        assert_eq!(validate(&doc), vec![], "{params}");
+        doc.project.lower().unwrap();
+    }
+    for (key, token) in [
+        ("low_freq", "12.01kHz"),
+        ("high_freq", "13999Hz"),
+        ("high_freq", "20001Hz"),
+        ("low_freq", "9500dB"),
+        ("drive", "7%"),
+        ("character", "110%"),
+        ("amount", "1.1"),
+        ("drive", "25dB"),
+        ("output", "-13dB"),
+    ] {
+        let text = source(&format!("{key}={token}"));
+        one(&text, "authored.invalid_value", "air", token);
+        assert!(parse(&text).unwrap().lower().is_err(), "{text}");
+    }
+}
+
+#[test]
+fn exciter_automation_checks_the_control_at_the_point() {
+    let text = "@bus air\n  effects:\n    - texture | exciter: drive=6dB\n@clip sweep | automation: bus(air).fx(texture).low_freq\n  @0 9kHz\n  @1 6200Hz";
+    one(text, "authored.invalid_value", "sweep", "6200Hz");
+    let valid = text.replace("6200Hz", "12000Hz");
+    assert!(parse(&valid).unwrap().validate().is_empty());
+}

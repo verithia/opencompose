@@ -293,8 +293,12 @@ device panel shows it like any other control. The curve views for `eq` and
 Doubler has `voices`, `delay`, `rate`, `depth`, `detune` (cents), `focus` (a
 high-pass that keeps the low end mono), and `mix`.
 
-Air Exciter has `amount`, `drive`, `character`, `low_freq`, `high_freq`, and
-`output`.
+Air Exciter produces only the new high-frequency band. To keep the dry
+signal, send a copy to a parallel bus and blend the return. Set `low_freq`
+from 9 to 12 kHz and `high_freq` from 14 to 20 kHz. Both ranges include
+their endpoints. Use `amount` and `character` from 0% to 100%, `drive` from
+0 to 24 dB and `output` from −12 to +12 dB. Setting `amount` or `drive`
+to zero silences the return.
 
 Ducked Send has `predelay`, `depth`, `attack`, `release`, `threshold`, and
 `width`. Route the dry key to the detector input.

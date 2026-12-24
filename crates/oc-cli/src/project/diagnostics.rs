@@ -160,6 +160,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn check_and_preflight_identify_the_same_invalid_insert_before_loading_audio() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("insert.ocp");
+        let text =
+            "@preset Tone | source: builtin\n  effects:\n    - texture | exciter: low_freq=6200Hz";
+        std::fs::write(&path, text).unwrap();
+        for playback in [false, true] {
+            let mut diagnostics = Vec::new();
+            assert!(collect(&path, playback, &mut diagnostics).is_err());
+            let [error] = diagnostics.as_slice() else {
+                panic!("expected one insert error, got {diagnostics:?}");
+            };
+            assert_eq!(error["code"], "authored.invalid_value");
+            assert_eq!(error["owner"], "Tone");
+            assert_eq!(error["entry"], "texture");
+            assert_eq!(error["start"], text.find("6200Hz").unwrap());
+            assert_eq!(error["end"], text.len());
+        }
+    }
+
+    #[test]
     fn check_reports_removed_syntax_with_the_parser_diagnostic() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("old.ocp");

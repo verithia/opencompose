@@ -535,6 +535,8 @@ fn checked_effects_reject_wrong_units_unknown_parameters_and_clamping() {
         (E::Doubler, "delay", P::Time(1.0)),
         (E::Doubler, "voices", P::Percentage(20.0)),
         (E::Exciter, "drive", P::Percentage(20.0)),
+        (E::Exciter, "low_freq", P::Frequency(6200.0)),
+        (E::Exciter, "character", P::Number(1.01)),
         (E::DuckedSend, "predelay", P::Time(0.5)),
         (E::DuckedSend, "width", P::Db(2.0)),
         (E::Resonance, "depth", P::Percentage(20.0)),
@@ -1512,9 +1514,7 @@ pub(crate) fn typed_builtin_value(
         (E::Doubler, "detune", P::Cents(cents)) => Some(*cents),
         (E::Doubler, "delay" | "depth", P::Time(seconds)) => Some(seconds * 1000.0),
         (E::Doubler, "rate" | "focus", P::Frequency(hz)) => Some(*hz),
-        (E::Exciter, "amount" | "character", P::Percentage(percent)) => Some(*percent / 100.0),
-        (E::Exciter, "drive" | "output", P::Db(db)) => Some(*db),
-        (E::Exciter, "low_freq" | "high_freq", P::Frequency(hz)) => Some(*hz),
+        (E::Exciter, name, value) => effect_type.scalar_insert_value(name, value),
         (E::DuckedSend, "predelay" | "attack" | "release", P::Time(seconds)) => {
             Some(seconds * 1000.0)
         }
@@ -1646,7 +1646,6 @@ pub(crate) fn typed_builtin_value(
             | E::Iron
             | E::PassiveEq
             | E::Doubler
-            | E::Exciter
             | E::DuckedSend
             | E::Fet
             | E::Resonance
