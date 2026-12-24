@@ -33,6 +33,20 @@ impl Version {
         self.revision
     }
 
+    pub(super) fn follows_header_save(self, before: Self) -> bool {
+        self.document_start == before.document_start
+            && self.revision == before.revision
+            && self.epoch == before.epoch.wrapping_add(1)
+    }
+
+    pub(super) fn content_epoch(self) -> u64 {
+        self.epoch
+    }
+
+    pub(super) fn with_content_epoch(self, epoch: u64) -> Self {
+        Self { epoch, ..self }
+    }
+
     pub(super) fn of(inner: &AppStateInner) -> Self {
         Self {
             revision: inner.revision,
@@ -1021,16 +1035,24 @@ impl Client<'_> {
                 )
             })
             .flatten();
-        // Document evidence names the committed source, never a sparse reply fragment.
-        let source = changed
+        // Standalone publication may supply the omitted header. Record the
+        // bytes it will write so receipt recovery can verify them after restart.
+        let stamped = (changed && self.host.standalone() && inner.project.ocp_version.is_none())
+            .then(|| oc_dsl::version::source_for_save(&inner.dsl_source, None).ok())
+            .flatten()
+            .and_then(|source| crate::project_data::content_sha256_bytes(source.as_bytes()));
+        let source = (changed && stamped.is_none())
             .then(|| state::clip_document::EditSource::capture_indexed(&inner))
             .flatten();
-        let fallback = (changed && source.is_none())
+        let fallback = (changed && stamped.is_none() && source.is_none())
             .then(|| crate::project_data::content_sha256_bytes(inner.dsl_source.as_bytes()))
             .flatten();
         drop(inner);
         drop(before);
-        let source_hash = source.and_then(|text| text.source_sha256()).or(fallback);
+        let saved_content_epoch = stamped.as_ref().map(|_| current.epoch.wrapping_add(1));
+        let source_hash = stamped
+            .or_else(|| source.and_then(|text| text.source_sha256()))
+            .or(fallback);
         let mut reply = json!({
             "ok":true, "code":null, "host": binding.host, "revision":current.revision,
             "content_epoch":current.epoch, "changed":changed, "ui_synced":update.is_none()
@@ -1075,6 +1097,7 @@ impl Client<'_> {
         let document = source_hash.map(|source_sha256| DocumentEvidence {
             source_sha256,
             history,
+            saved_content_epoch,
         });
         let mut commit = Commit {
             host: binding.host.clone(),

@@ -127,6 +127,16 @@ pub struct ProjectPatch {
     pub changes: Vec<PatchOp>,
 }
 
+impl ProjectPatch {
+    /// Build a patch from validated operations using the ordinary history label.
+    pub fn from_changes(changes: Vec<PatchOp>) -> Self {
+        Self {
+            label: generate_label(&changes),
+            changes,
+        }
+    }
+}
+
 /// Authored project header, kept separate from musical properties. Explicit
 /// `None` values clear either field when the patch is applied or inverted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +199,67 @@ pub enum PatchOp {
     ReorderPatterns(Vec<String>),
     /// Declaration order after bus membership/content changes.
     ReorderBuses(Vec<String>),
+    /// Replace one automation lane in an existing track.
+    SetTrackAutomation(TrackAutomationEdit),
+}
+
+/// A lane replacement or removal. The track name guards the stored index.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackAutomationEdit {
+    pub track_index: usize,
+    pub track_name: String,
+    pub param: String,
+    pub lane: Option<AutomationLane>,
+}
+
+impl TrackAutomationEdit {
+    /// The matching lane's slot in the track's clip pool.
+    pub fn lane_slot(track: &Track, param: &str) -> Option<usize> {
+        let clips = track.clips.iter();
+        let first_lane = clips
+            .as_slice()
+            .partition_point(|clip| clip.as_automation().is_none());
+        clips
+            .skip(first_lane)
+            .position(|clip| clip.as_automation().is_some_and(|lane| lane.param == param))
+            .map(|index| first_lane + index)
+    }
+
+    /// Install the prepared replacement in its checked pool slot.
+    pub fn install(track: &mut Track, slot: Option<usize>, lane: Option<AutomationLane>) {
+        match (slot, lane) {
+            (Some(slot), Some(lane)) => {
+                *track
+                    .clips
+                    .iter_mut()
+                    .nth(slot)
+                    .and_then(TimelineClip::as_automation_mut)
+                    .expect("the checked pool slot contains the target automation lane") = lane;
+            }
+            (Some(slot), None) => {
+                track.clips.remove(slot);
+            }
+            (None, Some(lane)) => track.push_automation(lane),
+            (None, None) => {}
+        }
+    }
+
+    fn inverse(&self, project: &Project) -> Self {
+        let lane = project
+            .tracks
+            .get(self.track_index)
+            .filter(|track| track.name == self.track_name)
+            .and_then(|track| {
+                Self::lane_slot(track, &self.param)
+                    .and_then(|slot| track.clips[slot].as_automation().cloned())
+            });
+        Self {
+            track_index: self.track_index,
+            track_name: self.track_name.clone(),
+            param: self.param.clone(),
+            lane,
+        }
+    }
 }
 
 /// One audio clip in a patch, with its position in the `@audio_clip` sequence.
@@ -300,8 +371,7 @@ pub fn diff(old: &Project, new: &Project) -> Result<Option<ProjectPatch>, serde_
         debug_assert_eq!(old, new, "project change detection lost an edit");
         Ok(None)
     } else {
-        let label = generate_label(&changes);
-        Ok(Some(ProjectPatch { label, changes }))
+        Ok(Some(ProjectPatch::from_changes(changes)))
     }
 }
 
@@ -340,6 +410,11 @@ pub enum PatchApplyError {
         index: usize,
         track_count: usize,
     },
+    InvalidTrackAutomation {
+        index: usize,
+        track: String,
+        param: String,
+    },
 }
 
 impl std::fmt::Display for PatchApplyError {
@@ -353,6 +428,14 @@ impl std::fmt::Display for PatchApplyError {
             Self::InvalidRemoveTrackIndex { index, track_count } => write!(
                 f,
                 "Cannot remove track at index {index}: project has {track_count} tracks"
+            ),
+            Self::InvalidTrackAutomation {
+                index,
+                track,
+                param,
+            } => write!(
+                f,
+                "Cannot edit automation '{param}' in track '{track}' at index {index}"
             ),
             Self::InvalidReorder { list, reason } => {
                 let list = match list {
@@ -488,6 +571,25 @@ fn apply_patch_in_place(
                     project.tracks.push(track.clone());
                 }
             }
+            PatchOp::SetTrackAutomation(edit) => {
+                let track = project
+                    .tracks
+                    .get_mut(edit.track_index)
+                    .filter(|track| {
+                        track.name == edit.track_name
+                            && edit
+                                .lane
+                                .as_ref()
+                                .is_none_or(|lane| lane.param == edit.param)
+                    })
+                    .ok_or_else(|| PatchApplyError::InvalidTrackAutomation {
+                        index: edit.track_index,
+                        track: edit.track_name.clone(),
+                        param: edit.param.clone(),
+                    })?;
+                let slot = TrackAutomationEdit::lane_slot(track, &edit.param);
+                TrackAutomationEdit::install(track, slot, edit.lane.clone());
+            }
             PatchOp::RemoveTrack(index) => {
                 if *index >= project.tracks.len() {
                     return Err(PatchApplyError::InvalidRemoveTrackIndex {
@@ -596,6 +698,9 @@ pub fn invert_patch(old: &Project, new: &Project, patch: &ProjectPatch) -> Proje
                 if let Some(old_pattern) = old.patterns.iter().find(|p| p.name == *name) {
                     inverse_changes.push(PatchOp::SetPattern(old_pattern.clone()));
                 }
+            }
+            PatchOp::SetTrackAutomation(edit) => {
+                inverse_changes.push(PatchOp::SetTrackAutomation(edit.inverse(old)));
             }
             PatchOp::SetTrack { .. } | PatchOp::RemoveTrack(_) | PatchOp::ReorderTracks(_) => {
                 if !tracks_inverted {
@@ -869,6 +974,9 @@ fn generate_label(changes: &[PatchOp]) -> String {
             PatchOp::SetPattern(p) => format!("Modified pattern '{}'", p.name),
             PatchOp::RemovePattern(n) => format!("Removed pattern '{}'", n),
             PatchOp::SetTrack { track, .. } => format!("Modified track '{}'", track.name),
+            PatchOp::SetTrackAutomation(edit) => {
+                format!("Edited automation on '{}'", edit.track_name)
+            }
             PatchOp::RemoveTrack(_) => "Removed track".to_string(),
             PatchOp::ReorderTracks(_) => "Reordered tracks".to_string(),
             PatchOp::SetBus(b) => format!("Modified bus '{}'", b.name),
@@ -893,6 +1001,7 @@ fn generate_label(changes: &[PatchOp]) -> String {
                 PatchOp::SetTrack { .. } | PatchOp::RemoveTrack(_) | PatchOp::ReorderTracks(_) => {
                     "track"
                 }
+                PatchOp::SetTrackAutomation(_) => "automation",
                 PatchOp::SetBus(_) | PatchOp::RemoveBus(_) => "bus",
                 PatchOp::SetMaster(_) => "master",
                 PatchOp::SetSections(_) => "sections",

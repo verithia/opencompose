@@ -607,7 +607,7 @@ fn scoped_score_validation_checks_tracks_with_previously_suppressed_errors() {
     use oc_dsl::{error::ValidationError, validator::ScoreValidation};
 
     let mut score = oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "Pattern swell"
   tempo: 120
   time_signature: 4/4

@@ -228,7 +228,7 @@ fn sfizz_default_state_preserves_equal_temperament() {
     .unwrap();
     for (pitch, expected) in [("A3", 220.0), ("A4", 440.0), ("A5", 880.0)] {
         let source = format!(
-            "@ocp \"0.2.0\"\n@project \"Tuning diagnostic\"\n  tempo: 60\n@preset sine\n  source: sample\n  plugin: \"sfizz\"\n  file: \"sine.sfz\"\n@track probe | preset: sine\n  @phrase held [1:1 - 2:1]\n    @0 {pitch} h v=100\n"
+            "@ocp \"0.1.0\"\n@project \"Tuning diagnostic\"\n  tempo: 60\n@preset sine\n  source: sample\n  plugin: \"sfizz\"\n  file: \"sine.sfz\"\n@track probe | preset: sine\n  @phrase held [1:1 - 2:1]\n    @0 {pitch} h v=100\n"
         );
         let project = oc_dsl::parse(&source).unwrap();
         let mut cache = super::RenderCache::new();

@@ -19,7 +19,7 @@ use super::support::{TempDir, state_with_project, test_state};
 
 /// A preset chain that ends in a plugin effect, so the chain covers both a
 /// built-in and a hosted entry.
-const PRESET_CHAIN: &str = r#"@ocp "0.2.0"
+const PRESET_CHAIN: &str = r#"@ocp "0.1.0"
 
 @project "preset chain"
   tempo: 120

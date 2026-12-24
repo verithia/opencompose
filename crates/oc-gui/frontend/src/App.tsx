@@ -622,6 +622,13 @@ export default function App() {
                 <span class="status-error selectable">{store.error()}</span>
               </Show>
               <Show when={!store.error()}>
+                <Show when={store.assumedVersion()}>
+                  {version => (
+                    <span class="status-chip selectable" role="status">
+                      {i18n.t("project.assumedVersion", { version: version() })}
+                    </span>
+                  )}
+                </Show>
                 <span class="status-chip">{statusProject().tracks.length} {i18n.t("status.tracks")}</span>
                 <span class="status-chip">{statusProject().buses.length} {i18n.t("status.buses")}</span>
                 <span class="status-chip">{statusKey()}</span>

@@ -73,7 +73,7 @@ impl<'a> PublishedEdits<'a> {
     }
 }
 
-pub(super) struct TextPatch {
+pub(in crate::commands) struct TextPatch {
     pub(super) edits: Vec<(usize, usize, String)>,
     pub(super) prefix: usize,
     pub(super) suffix: usize,
@@ -81,6 +81,34 @@ pub(super) struct TextPatch {
 }
 
 impl TextPatch {
+    pub(in crate::commands) fn score(
+        project: &oc_dsl::ast::Project,
+        before: &str,
+        after: &str,
+    ) -> Self {
+        Self::between(
+            &View {
+                authored: None,
+                score: project,
+                source: before,
+            },
+            &View {
+                authored: None,
+                score: project,
+                source: after,
+            },
+            None,
+        )
+    }
+
+    pub(in crate::commands) fn score_fragments(edits: Vec<(usize, usize, String)>) -> Self {
+        Self {
+            edits,
+            prefix: 0,
+            suffix: 0,
+            source: 0..0,
+        }
+    }
     pub(super) fn between(
         before: &View<'_>,
         after: &View<'_>,

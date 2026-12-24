@@ -1,6 +1,6 @@
 //! Hairpins: `cresc` / `dim` parse, survive `fmt`, and expand to track gain.
 
-const SWELL: &str = r#"@ocp "0.2.0"
+const SWELL: &str = r#"@ocp "0.1.0"
 @project "swell"
   tempo: 120
   time_signature: 4/4
@@ -212,7 +212,7 @@ fn export_shows_the_expanded_clip_on_the_track() {
 
 // ---- Pattern hairpins -------------------------------------------------------
 
-const PATTERN_SWELL: &str = r#"@ocp "0.2.0"
+const PATTERN_SWELL: &str = r#"@ocp "0.1.0"
 @project "pattern swell"
   tempo: 120
   time_signature: 4/4
@@ -336,7 +336,7 @@ fn a_pattern_without_hairpins_serializes_as_before() {
 
 #[test]
 fn a_loop_seam_cuts_each_pattern_ramp_at_its_own_repetition() {
-    let source = r#"@ocp "0.2.0"
+    let source = r#"@ocp "0.1.0"
 @project "looped swell"
   tempo: 120
   time_signature: 4/4

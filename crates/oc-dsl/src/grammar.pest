@@ -80,7 +80,6 @@ project_header_property = _{
     mpe_prop |
     export_prop |
     live_resample_prop |
-    automation_normalization_prop |
     picture_clock_prop |
     playlist_rows_prop
 }
@@ -113,11 +112,6 @@ swing_subdivision_prop = { "swing_subdivision:" ~ swing_subdivision_value }
 swing_subdivision_value = @{ "8th" | "16th" }
 solo_mode_prop = { "solo_mode:" ~ solo_mode_value }
 solo_mode_value = @{ "upstream" | "both" }
-
-// Version of the normalized automation table that stored synth lanes use.
-// Absent is version 1 (the original table); 2 is the widened table.
-automation_normalization_prop = { "automation_normalization:" ~ normalization_version }
-normalization_version = @{ "1" | "2" }
 
 mpe_prop = { "mpe:" ~ "{" ~ (mpe_setting ~ ("," ~ mpe_setting)*)? ~ "}" }
 mpe_setting = _{ mpe_zone_prop | mpe_bend_range_prop }

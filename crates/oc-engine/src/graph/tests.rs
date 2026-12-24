@@ -3594,7 +3594,7 @@ fn manual_offset_survives_the_when_recording_bypass() {
     );
 }
 
-const SOLO_MODES_FIXTURE: &str = r#"@ocp "0.2.0"
+const SOLO_MODES_FIXTURE: &str = r#"@ocp "0.1.0"
 
 @project "solo modes"
   tempo: 120
@@ -4258,7 +4258,7 @@ fn bypassed_inserts_reserve_their_processing_owner_even_before_activation() {
 #[test]
 fn a_streaming_graph_build_reports_each_hosted_plugin_it_loads() {
     let project = oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "build report"
   tempo: 120
   time_signature: 4/4

@@ -16,7 +16,7 @@ use crate::state::AppState;
 
 use super::support::TempDir;
 
-const SONG: &str = r#"@ocp "0.2.0"
+const SONG: &str = r#"@ocp "0.1.0"
 
 @project "window guard"
   tempo: 120

@@ -51,7 +51,7 @@ pub(crate) fn parse_with_limits(
     source: &str,
     limits: SourceLimits,
 ) -> (Option<Project>, Vec<DiagnosticInfo>) {
-    let analysis = analyze_with_limits(source, limits);
+    let analysis = analyze_with_limits(source, limits, None);
     let project = match analysis.cache {
         CacheAdmission::Admitted { project, .. } => project.map(|project| *project),
         CacheAdmission::Rejected => None,
@@ -61,9 +61,37 @@ pub(crate) fn parse_with_limits(
     (project, diagnostics)
 }
 
-pub(crate) fn analyze_with_limits(source: &str, limits: SourceLimits) -> DocumentAnalysis<'_> {
+pub(crate) fn analyze_with_limits(
+    source: &str,
+    limits: SourceLimits,
+    previous: Option<oc_dsl::version::ResolvedVersion>,
+) -> DocumentAnalysis<'_> {
     match authored::parse_with_limits(source, limits) {
         Ok(document) => {
+            let written = document.project.version.as_deref();
+            let admitted = if let Some(previous) = previous {
+                oc_dsl::version::check_edit(previous.written(), written)
+            } else {
+                oc_dsl::version::resolve(written).map(drop)
+            };
+            if let Err(error) = admitted {
+                let finding = authored::validation::Finding {
+                    kind: authored::validation::FindingKind::Version(error),
+                    owner: "@ocp".into(),
+                    entry: None,
+                    span: document.source.blocks.first().map(|line| line.span),
+                    related: Vec::new(),
+                };
+                return DocumentAnalysis {
+                    cache: CacheAdmission::Admitted {
+                        source,
+                        project: None,
+                    },
+                    errors: crate::validate::diagnostics(&document, vec![finding]),
+                    warnings: Vec::new(),
+                    signatures: Vec::new(),
+                };
+            }
             let report = authored::validation::diagnostics(&document);
             let mut errors = crate::validate::diagnostics(&document, report.findings);
             let signatures = document

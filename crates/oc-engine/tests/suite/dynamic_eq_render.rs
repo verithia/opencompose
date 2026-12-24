@@ -4,7 +4,7 @@ use std::path::Path;
 
 use oc_engine::render::render_to_buffer_per_track;
 
-const PROJECT: &str = r#"@ocp "0.2.0"
+const PROJECT: &str = r#"@ocp "0.1.0"
 
 @project "Dynamic EQ four bars"
   tempo: 120

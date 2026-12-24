@@ -51,7 +51,7 @@ fn looped_font() -> PathBuf {
 
 fn builtin_project(marks: &str, polyphony: u32) -> Project {
     let source = format!(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "pedal builtin"
   tempo: 120
   time_signature: 4/4
@@ -73,7 +73,7 @@ fn builtin_project(marks: &str, polyphony: u32) -> Project {
 #[cfg(feature = "plugin-host")]
 fn soundfont_project(marks: &str) -> Project {
     let source = format!(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "pedal soundfont"
   tempo: 120
   time_signature: 4/4
@@ -187,7 +187,7 @@ fn the_interpreter_emits_cc64_and_lifts_it_at_the_phrase_end() {
 
 #[test]
 fn a_clipped_pattern_places_its_pedal_at_the_clip_start() {
-    let source = r#"@ocp "0.2.0"
+    let source = r#"@ocp "0.1.0"
 @project "pedal clip"
   tempo: 120
   time_signature: 4/4

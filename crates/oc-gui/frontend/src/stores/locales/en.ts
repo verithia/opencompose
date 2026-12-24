@@ -2512,6 +2512,7 @@ export const en = {
     "ai.sessions.detached": "No workspace",
     "ai.sessions.inUse": "Another OpenCompose process has this conversation open.",
     "project.invalidClock": "The project clock is invalid.",
+    "project.assumedVersion": "Using project version {version}. Saving will write the missing header.",
     "project.inUse": "Another OpenCompose process has this project open. The current project stays open.",
     "project.saveChanged": "The project changed before it could be saved. Try saving again.",
     "project.finishDraft": "Apply or cancel the current edit first.",

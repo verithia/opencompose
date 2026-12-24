@@ -9,7 +9,7 @@ use crate::commands::groups::{ClipRef, apply_group, apply_move_clip_group, apply
 use crate::commands::shared::resync_with_undo;
 use crate::state::{UndoEdit, UndoScope};
 
-const SONG: &str = r#"@ocp "0.2.0"
+const SONG: &str = r#"@ocp "0.1.0"
 
 @project "groups"
   tempo: 120

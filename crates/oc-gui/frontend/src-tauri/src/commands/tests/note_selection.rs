@@ -13,7 +13,7 @@ use crate::state::AppState;
 use super::support::{TempDir, state_with_project};
 
 /// Four sixteenths a step apart, so a one-beat move cannot collapse two notes.
-const PHRASE: &str = r#"@ocp "0.2.0"
+const PHRASE: &str = r#"@ocp "0.1.0"
 @project "note selection fixture"
   tempo: 120
   time_signature: 4/4
@@ -27,7 +27,7 @@ const PHRASE: &str = r#"@ocp "0.2.0"
 
 /// Two phrases on one track: the roll's track view flattens them, so one
 /// gesture has to cover both.
-const TWO_PHRASES: &str = r#"@ocp "0.2.0"
+const TWO_PHRASES: &str = r#"@ocp "0.1.0"
 @project "note selection two phrase fixture"
   tempo: 120
   time_signature: 4/4
@@ -39,7 +39,7 @@ const TWO_PHRASES: &str = r#"@ocp "0.2.0"
     @0 E4 q mf
 "#;
 
-const PATTERN: &str = r#"@ocp "0.2.0"
+const PATTERN: &str = r#"@ocp "0.1.0"
 @project "note selection pattern fixture"
   tempo: 120
   time_signature: 4/4
@@ -53,7 +53,7 @@ const PATTERN: &str = r#"@ocp "0.2.0"
 
 /// A two-bar pattern with a note in the second bar, so shortening it has
 /// something past the new end to keep or trim.
-const LONG_PATTERN: &str = r#"@ocp "0.2.0"
+const LONG_PATTERN: &str = r#"@ocp "0.1.0"
 @project "pattern bounds fixture"
   tempo: 120
   time_signature: 4/4
@@ -572,7 +572,7 @@ fn trimming_a_pattern_removes_notes_past_the_new_end_in_one_entry() {
 }
 
 /// Three hits with distinct names, so a removal can only match one of them.
-const HIT_PATTERN: &str = r#"@ocp "0.2.0"
+const HIT_PATTERN: &str = r#"@ocp "0.1.0"
 @project "hit placement fixture"
   tempo: 120
   time_signature: 4/4

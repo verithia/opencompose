@@ -237,7 +237,7 @@ mod tests {
 
     fn project() -> oc_dsl::ast::Project {
         oc_dsl::parse(
-            r#"@ocp "0.2.0"
+            r#"@ocp "0.1.0"
 @project "gain automation test"
   tempo: 120
 @track a | instrument: piano/acoustic_grand

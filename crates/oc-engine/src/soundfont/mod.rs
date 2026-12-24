@@ -351,7 +351,7 @@ mod tests {
             format!("  params: {{{params}}}\n")
         };
         let text = format!(
-            r#"@ocp "0.2.0"
+            r#"@ocp "0.1.0"
 
 @project "SoundFont preset output"
   tempo: 120

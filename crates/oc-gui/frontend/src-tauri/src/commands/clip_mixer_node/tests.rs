@@ -193,7 +193,7 @@ fn editing_one_sidechain_stream_undoes_redoes_and_reopens() {
     let mut inner = reopened.lock_inner();
     inner.audio.set_automatic_preload(false);
     let disk = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(disk, edited);
+    assert_eq!(disk, format!("@ocp \"0.1.0\"\n{edited}"));
     crate::commands::install_clip_project(&mut inner, path, Candidate::parse(disk).unwrap(), false)
         .unwrap();
     let sends = inner.authored.as_ref().unwrap().project.buses[0]
@@ -203,7 +203,7 @@ fn editing_one_sidechain_stream_undoes_redoes_and_reopens() {
     assert_eq!(sends[0].level, Some(Level::Db(-2.0)));
     assert_eq!(sends[1].level, Some(Level::Db(-9.0)));
     inner.undo_step().unwrap();
-    assert_eq!(inner.dsl_source, source);
+    assert_eq!(inner.dsl_source, format!("@ocp \"0.1.0\"\n{source}"));
 }
 
 const SONG: &str = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
@@ -340,7 +340,7 @@ fn instrument_faders_share_one_command_through_undo_redo_and_reopen() {
     crate::commands::save_file_inner(None, &state).unwrap();
     drop(state);
     let disk = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(disk, edited);
+    assert_eq!(disk, format!("@ocp \"0.1.0\"\n{edited}"));
     let reopened = install(&disk, &path, false);
     let project = reopened
         .lock_inner()

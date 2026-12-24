@@ -10,7 +10,7 @@ use crate::commands::{
 };
 use crate::state::{AppState, UndoScope, UndoScopes};
 
-const PROJECT: &str = r#"@ocp "0.2.0"
+const PROJECT: &str = r#"@ocp "0.1.0"
 @project "program select"
   tempo: 120
 @preset fake
@@ -21,7 +21,7 @@ const PROJECT: &str = r#"@ocp "0.2.0"
     C4 q
 "#;
 
-const CLAP_PROJECT: &str = r#"@ocp "0.2.0"
+const CLAP_PROJECT: &str = r#"@ocp "0.1.0"
 @project "state injection"
   tempo: 120
 @preset synth

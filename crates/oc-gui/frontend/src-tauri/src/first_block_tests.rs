@@ -230,7 +230,7 @@ fn test_audio(soundfont: Option<std::path::PathBuf>) -> AudioState {
 
 fn small_project() -> Project {
     oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "First block small"
   tempo: 120
   time_signature: 4/4
@@ -278,7 +278,7 @@ fn record_project() -> Project {
         .join("../../../../crates/oc-engine/tests/fixtures/sampler/tone.flac");
     let mut project = small_project();
     let track = oc_dsl::parse(&format!(
-        "@ocp \"0.2.0\"\n@project \"First block take\"\n  tempo: 120\n  time_signature: 4/4\n@audio_clip bed [1:1 - 2:1] | track: tape\n  file: \"{}\"\n@track tape | instrument: audio/clip\n",
+        "@ocp \"0.1.0\"\n@project \"First block take\"\n  tempo: 120\n  time_signature: 4/4\n@audio_clip bed [1:1 - 2:1] | track: tape\n  file: \"{}\"\n@track tape | instrument: audio/clip\n",
         media.display()
     ))
     .unwrap();
@@ -290,7 +290,7 @@ fn record_project() -> Project {
 
 fn pattern_project() -> Project {
     oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "First block pattern"
   tempo: 120
   time_signature: 4/4
@@ -312,7 +312,7 @@ fn pattern_project() -> Project {
 /// can play to bar 8 without waiting through seconds of real-time playback.
 fn backward_seek_lanes(source: &str, instrument: &str) -> Project {
     let mut text = String::from(
-        "@ocp \"0.2.0\"\n@project \"First block backward seek\"\n  tempo: 400\n  time_signature: 4/4\n@preset voice\n",
+        "@ocp \"0.1.0\"\n@project \"First block backward seek\"\n  tempo: 400\n  time_signature: 4/4\n@preset voice\n",
     );
     text.push_str(source);
     for (index, name) in ["one", "two", "three", "four"].iter().enumerate() {
@@ -923,7 +923,7 @@ fn a_ten_minute_project_starts_without_computing_its_timeline() {
     // 300 bars of 4/4 at 120 bpm is ten minutes; one note at the head keeps it
     // audible while the arrangement stays empty.
     let project = oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "Ten minutes"
   tempo: 120
   time_signature: 4/4

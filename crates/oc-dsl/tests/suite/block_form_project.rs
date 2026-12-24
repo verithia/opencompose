@@ -105,7 +105,7 @@ fn project_header_and_map_point_lines_round_trip_canonically() {
 
 #[test]
 fn header_properties_and_indented_properties_are_equivalent() {
-    let header_form = r#"@project "Equiv" | swing: 25%, solo_mode: upstream, live_resample: 2, automation_normalization: 2
+    let header_form = r#"@project "Equiv" | swing: 25%, solo_mode: upstream, live_resample: 2
   tempo: 110
   time_signature: 3/4
   key: C major
@@ -117,7 +117,6 @@ fn header_properties_and_indented_properties_are_equivalent() {
   swing: 25%
   solo_mode: upstream
   live_resample: 2
-  automation_normalization: 2
 "#;
     let (from_header, header_text) = semantic_round_trip(header_form);
     let (from_indented, indented_text) = semantic_round_trip(indented_form);
@@ -125,7 +124,7 @@ fn header_properties_and_indented_properties_are_equivalent() {
     assert_eq!(indented_text, header_text);
     assert!(
         header_text.lines().any(|line| line
-            == r#"@project "Equiv" | swing: 25%, solo_mode: upstream, live_resample: 2, automation_normalization: 2"#),
+            == r#"@project "Equiv" | swing: 25%, solo_mode: upstream, live_resample: 2"#),
         "{header_text}"
     );
     assert!(

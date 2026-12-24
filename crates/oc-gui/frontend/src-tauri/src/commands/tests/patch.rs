@@ -11,7 +11,7 @@ use crate::commands::synth::{
 
 use super::support::*;
 
-const LIFECYCLE: &str = r#"@ocp "0.2.0"
+const LIFECYCLE: &str = r#"@ocp "0.1.0"
 @project "Lifecycle"
   tempo: 120
   time_signature: 4/4
@@ -610,7 +610,7 @@ fn an_unsupported_or_corrupt_file_reports_its_name_and_reason() {
     assert!(error.contains("XferJson"), "{error}");
 }
 
-const RANDOMIZED: &str = r#"@ocp "0.2.0"
+const RANDOMIZED: &str = r#"@ocp "0.1.0"
 @project "Random"
   tempo: 120
 @preset source

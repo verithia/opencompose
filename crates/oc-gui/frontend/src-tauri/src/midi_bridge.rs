@@ -154,7 +154,7 @@ mod tests {
     fn empty_project() -> Project {
         Project {
             name: Some("Test".into()),
-            ocp_version: Some("0.2.0".into()),
+            ocp_version: Some("0.1.0".into()),
             properties: Default::default(),
             presets: Vec::new(),
             tracks: Vec::new(),

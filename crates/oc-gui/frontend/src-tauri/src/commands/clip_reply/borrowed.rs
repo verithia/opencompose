@@ -114,6 +114,26 @@ impl EditReply {
         )
     }
 
+    pub(in crate::commands) fn saved_header(
+        base: DocumentBase,
+        score: &ast::Project,
+        authored: Option<&ClipDocument>,
+        source: &str,
+        inner: &crate::state::AppStateInner,
+    ) -> Self {
+        Self::project(
+            base,
+            Some(super::View {
+                authored,
+                score,
+                source,
+            }),
+            inner,
+            None,
+            None,
+        )
+    }
+
     pub(crate) fn published(
         base: DocumentBase,
         previous: Option<&crate::state::PreviousDocument>,
@@ -215,6 +235,7 @@ impl EditReply {
             content_epoch: after.content_epoch,
             workspace_epoch: after.workspace_epoch,
             workspace_scope: after.workspace_scope.clone(),
+            assumed_version: after.assumed_version.clone(),
             transaction_id: after.transaction_id,
             authored: after.authored.as_ref().map(|doc| patch.authored_view(doc)),
             clip_solo_tracks: after.clip_solo_tracks.clone(),

@@ -79,6 +79,7 @@ fn collect(input: &Path, playback: bool, diagnostics: &mut Vec<Value>) -> Result
     }
     diagnostics.extend(report.findings.iter().map(finding));
     require_valid(&report.findings)?;
+    super::report_version(doc.project.version.as_deref())?;
     if playback {
         let missing_sfz =
             oc_engine::authored_routes::missing_sfz_samples(&doc.project, Some(super::root(input)))

@@ -484,6 +484,30 @@ impl VerifiedSource {
 type Session = Result<Checked, Box<authored::Project>>;
 
 impl Candidate {
+    pub(crate) fn with_saved_header(
+        mut project: authored::Project,
+        source: String,
+        version: &'static str,
+    ) -> Result<Self, String> {
+        project.version = Some(version.to_owned());
+        history::prepare_history(project, source)
+    }
+
+    pub(crate) fn retain_saved_header(self, written: Option<&str>) -> Result<Self, String> {
+        if self.document.project.version.is_none()
+            && let Some(written) = written
+        {
+            let assumed = oc_dsl::version::resolve(None).map_err(|error| error.to_string())?;
+            if written == assumed.number() {
+                let source = oc_dsl::version::source_for_save(&self.source, None)
+                    .map_err(|error| error.to_string())?
+                    .into_owned();
+                return Self::with_saved_header(self.document.project, source, assumed.number());
+            }
+        }
+        Ok(self)
+    }
+
     pub(crate) fn into_prepared(self) -> Result<PreparedClip, &'static str> {
         let score = self
             .score
@@ -526,6 +550,7 @@ impl Candidate {
         if let Some(bytes) = predecessor
             && let Ok(saved) = decode(bytes)
             && saved.source == source
+            && oc_dsl::version::resolve(saved.document.project.version.as_deref()).is_ok()
         {
             return Ok(saved);
         }
@@ -620,6 +645,11 @@ impl Candidate {
         locate: impl FnOnce(&authored::Document<'_>) -> Result<Option<authored::IdentityAnchor>, Issue>,
     ) -> Result<Self, Issue> {
         let (snapshot, checked) = snapshot.with_document(|input| {
+            oc_dsl::version::check_edit(
+                previous.version.as_deref(),
+                input.project.version.as_deref(),
+            )
+            .map_err(|error| Issue::refusal("project.version", error.to_string()))?;
             Ok::<_, Issue>((locate(input)?, Self::validated_reader(input)?))
         });
         let (anchor, (warnings, validation)) = checked?;
@@ -877,6 +907,7 @@ impl Candidate {
                 let mut shell =
                     crate::commands::new_project_document(project.name.clone().unwrap_or_default());
                 shell.properties = project.properties();
+                shell.ocp_version.clone_from(&project.version);
                 (shell, Some(gap))
             }
         };

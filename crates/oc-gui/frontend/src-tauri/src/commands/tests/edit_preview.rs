@@ -15,7 +15,7 @@ use crate::state::AppState;
 use super::support::{TempDir, state_with_project};
 
 /// A four-note pattern in one bar and one clip that plays it twice.
-const SONG: &str = r#"@ocp "0.2.0"
+const SONG: &str = r#"@ocp "0.1.0"
 
 @project "preview song"
   tempo: 120

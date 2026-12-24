@@ -1,4 +1,7 @@
+import { readFileSync } from "node:fs";
 import { DEVICE_CATALOG } from "../src/data/deviceCatalog.gen.ts";
+
+const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 
 // Vite binds localhost (IPv6); 127.0.0.1 is refused, so probes default there.
 export const baseUrl = process.env.OCP_UI_URL ?? "http://localhost:5173";
@@ -351,7 +354,7 @@ export function createFullFeaturedSnapshot(dslSource = "") {
         { name: "chorus", time_range: { start: { bar: 17, beat: 1, subdivision: 0 }, end: { bar: 25, beat: 1, subdivision: 0 } }, label: "Chorus - all instruments, brass stab, modulation" },
       ],
     },
-    dsl_source: dslSource || '@ocp "0.2.0"\n\n@project "Midnight City"\n  tempo: 110\n  time_signature: 4/4\n',
+    dsl_source: dslSource || '@ocp "' + version + '"\n\n@project "Midnight City"\n  tempo: 110\n  time_signature: 4/4\n',
     file_path: "examples/demo_full_featured.ocp",
     revision: 0,
     duration_seconds: 96,

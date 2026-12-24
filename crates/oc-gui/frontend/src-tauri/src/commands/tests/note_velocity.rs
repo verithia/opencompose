@@ -9,7 +9,7 @@ use crate::state::AppState;
 use super::support::{TempDir, state_with_project};
 
 /// Three notes on one track, a beat apart, with written velocities at both ends.
-const RAMP: &str = r#"@ocp "0.2.0"
+const RAMP: &str = r#"@ocp "0.1.0"
 @project "velocity fixture"
   tempo: 120
   time_signature: 4/4
@@ -21,7 +21,7 @@ const RAMP: &str = r#"@ocp "0.2.0"
 "#;
 
 /// A note written with a dynamic token only, so its loudness is not an exact value.
-const WRITTEN: &str = r#"@ocp "0.2.0"
+const WRITTEN: &str = r#"@ocp "0.1.0"
 @project "written dynamic fixture"
   tempo: 120
   time_signature: 4/4
@@ -32,7 +32,7 @@ const WRITTEN: &str = r#"@ocp "0.2.0"
 "#;
 
 /// Two notes starting on the same beat: a ramp has no span to walk.
-const CHORD: &str = r#"@ocp "0.2.0"
+const CHORD: &str = r#"@ocp "0.1.0"
 @project "chord fixture"
   tempo: 120
   time_signature: 4/4
@@ -42,7 +42,7 @@ const CHORD: &str = r#"@ocp "0.2.0"
     @0 E4 q mf v=100
 "#;
 
-const PATTERN: &str = r#"@ocp "0.2.0"
+const PATTERN: &str = r#"@ocp "0.1.0"
 @project "velocity pattern fixture"
   tempo: 120
   time_signature: 4/4
@@ -242,7 +242,7 @@ fn a_pattern_gesture_reaches_pattern_notes() {
 
 #[test]
 fn a_track_gesture_covers_every_phrase_in_one_entry() {
-    const TWO_PHRASES: &str = r#"@ocp "0.2.0"
+    const TWO_PHRASES: &str = r#"@ocp "0.1.0"
 @project "velocity two phrase fixture"
   tempo: 120
   time_signature: 4/4

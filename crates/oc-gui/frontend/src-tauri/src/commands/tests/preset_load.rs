@@ -9,7 +9,7 @@ use crate::commands::synth::{set_preset_params_blocking, set_track_preset_blocki
 
 use super::support::*;
 
-const SOURCE: &str = r#"@ocp "0.2.0"
+const SOURCE: &str = r#"@ocp "0.1.0"
 
 @project "preset load"
   tempo: 120

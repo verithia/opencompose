@@ -62,7 +62,7 @@ pub(crate) mod tests {
     }
 
     /// A repeated verse holding a tempo change, then an outro at a new tempo.
-    const REPEAT_TEMPO: &str = r#"@ocp "0.2.0"
+    const REPEAT_TEMPO: &str = r#"@ocp "0.1.0"
 
 @project "repeat tempo"
   tempo: 120

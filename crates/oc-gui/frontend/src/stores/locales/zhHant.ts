@@ -2536,6 +2536,7 @@ export const zhHant = {
   "ai.sessions.detached": "無工作目錄",
   "ai.sessions.inUse": "另一個 OpenCompose 程序已開啟此對話。",
   "project.invalidClock": "專案時鐘無效。",
+  "project.assumedVersion": "正在使用專案版本 {version}。儲存時會補寫缺少的版本標頭。",
   "project.inUse": "另一個 OpenCompose 程序已開啟此專案。目前專案保持不變。",
   "project.saveChanged": "專案在儲存前已變更，請重新儲存。",
   "project.finishDraft": "請先套用或取消目前的編輯。",

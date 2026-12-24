@@ -229,9 +229,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let wav = dir.path().join("range.wav");
         let project = dir.path().join("grid.ocp");
-        let source = r#"@ocp "0.2.0"
+        let source = r#"@ocp "0.1.0"
 @project "Score clock" | tempo: 105, time_signature: 6/8
-  automation_normalization: 2
 @audio_clip hit [1:1 - 2:1] | track: drums
   file: "missing.wav"
 @track drums | instrument: audio/clip

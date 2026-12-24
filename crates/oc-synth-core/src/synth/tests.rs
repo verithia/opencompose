@@ -59,19 +59,6 @@ fn normalized_discrete_controls_reach_full_domain() {
         patch.mod_routes[0].destination,
         super::ModDestination::Filter2Wet
     );
-    // A legacy lane keeps the physical value it had under the old table:
-    // 10/25 was Step, 9/14 was Filter Drive.
-    let source = super::recalibrate_legacy_normalized_param("mod.1.source", 10.0 / 25.0)
-        .expect("source table moved");
-    patch.set_normalized_param("mod.1.source", source);
-    assert_eq!(patch.mod_routes[0].source, super::ModSource::Step);
-    let destination = super::recalibrate_legacy_normalized_param("mod.1.destination", 9.0 / 14.0)
-        .expect("destination table moved");
-    patch.set_normalized_param("mod.1.destination", destination);
-    assert_eq!(
-        patch.mod_routes[0].destination,
-        super::ModDestination::FilterDrive
-    );
     // B/C detune and unison gained normalized arms.
     patch.set_normalized_param("osc.b.detune", 0.5);
     patch.set_normalized_param("osc.c.detune", 0.25);
@@ -88,65 +75,6 @@ fn normalized_discrete_controls_reach_full_domain() {
     patch.set_normalized_param("unison.voices", 0.0);
     assert_eq!(patch.unison_voices, 1);
 }
-#[test]
-fn legacy_normalized_lanes_keep_the_physical_value_they_had() {
-    let compare = |key: &str, legacy: f64, physical: f64| {
-        let mut expected = SynthPatch::default();
-        assert!(expected.set_param(key, physical), "set_param {key}");
-        let mut actual = SynthPatch::default();
-        let current = super::recalibrate_legacy_normalized_param(key, legacy)
-            .unwrap_or_else(|| panic!("{key} table did not move"));
-        actual.set_normalized_param(key, current);
-        assert_eq!(
-            serde_json::to_value(&expected).unwrap(),
-            serde_json::to_value(&actual).unwrap(),
-            "{key}: legacy lane {legacy} no longer selects physical {physical}"
-        );
-    };
-    for key in [
-        "osc.a.waveform",
-        "osc.b.waveform",
-        "osc.c.waveform",
-        "lfo.waveform",
-    ] {
-        for id in 0..=4 {
-            compare(key, id as f64 / 4.0, id as f64);
-        }
-    }
-    for key in ["filter.model", "filter2.model"] {
-        for id in 0..=2 {
-            compare(key, id as f64 / 2.0, id as f64);
-        }
-    }
-    for id in 0..=25 {
-        compare("mod.1.source", id as f64 / 25.0, id as f64);
-    }
-    for id in 0..=14 {
-        compare("mod.1.destination", id as f64 / 14.0, id as f64);
-    }
-    for id in 0..=25 {
-        compare("fxmod.1.source", id as f64 / 25.0, id as f64);
-    }
-    // These had no normalized arm, so a lane value was the physical value.
-    let mut patch = SynthPatch::default();
-    let current = super::recalibrate_legacy_normalized_param("osc.b.detune", 0.5).expect("detune");
-    patch.set_normalized_param("osc.b.detune", current);
-    assert_eq!(patch.oscillator_b_detune_cents, 0.5);
-    let current = super::recalibrate_legacy_normalized_param("osc.c.unison", 1.0).expect("unison");
-    patch.set_normalized_param("osc.c.unison", current);
-    assert_eq!(patch.oscillator_c_unison, 1);
-    let current = super::recalibrate_legacy_normalized_param("fx.1.type", 1.0).expect("fx type");
-    patch
-        .fx
-        .push(super::SynthFx::new(super::SynthFxType::Drive));
-    patch.set_normalized_param("fx.1.type", current);
-    assert_eq!(patch.fx[0].fx_type, super::SynthFxType::Compressor);
-    assert_eq!(
-        super::recalibrate_legacy_normalized_param("filter.cutoff", 0.5),
-        None
-    );
-}
-
 #[test]
 fn nonfinite_automation_preserves_patch_and_audio() {
     let mut actual = super::OpenSynth::new(super::SynthPatch::default());
@@ -612,11 +540,6 @@ fn filter_model_params_round_trip_through_physical_and_normalized_values() {
             "filter 2 model {model}"
         );
     }
-    // A legacy 0..2 lane keeps the physical model it used to select.
-    let model =
-        super::recalibrate_legacy_normalized_param("filter.model", 1.0).expect("model table moved");
-    patch.set_normalized_param("filter.model", model);
-    assert_eq!(patch.filter_model, FilterModel::DirtyLadder);
     patch.set_param("filter.model", 99.0);
     assert_eq!(patch.filter_model, FilterModel::Svf);
     let restored: SynthPatch =

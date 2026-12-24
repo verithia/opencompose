@@ -14,7 +14,7 @@ use crate::commands::{
 use crate::state::AppState;
 use crate::workspaces;
 
-const PROJECT: &str = r#"@ocp "0.2.0"
+const PROJECT: &str = r#"@ocp "0.1.0"
 
 @project "sessions fixture"
   tempo: 128

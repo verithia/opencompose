@@ -71,6 +71,13 @@ fn validate_inner(
 ) -> Vec<ValidationError> {
     let mut errors = Vec::new();
 
+    if let Err(error) = crate::version::resolve(project.ocp_version.as_deref()) {
+        errors.push(ValidationError::InvalidValue {
+            field: "@ocp".into(),
+            value: error.to_string(),
+        });
+        return errors;
+    }
     validate_project_properties(&project.properties, &mut errors);
     if let Err(error) = crate::timing::ProjectClock::new(&project.properties) {
         errors.push(ValidationError::InvalidValue {
@@ -692,12 +699,6 @@ fn validate_groups(
 }
 
 fn validate_project_properties(properties: &ProjectProperties, errors: &mut Vec<ValidationError>) {
-    if let Err(error) = properties.checked_automation_normalization() {
-        errors.push(ValidationError::InvalidValue {
-            field: "automation_normalization".into(),
-            value: error.to_string(),
-        });
-    }
     validate_finite_range(
         "tempo",
         properties.tempo,

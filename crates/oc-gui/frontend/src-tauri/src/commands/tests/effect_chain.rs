@@ -13,7 +13,7 @@ use crate::state::AppStateInner;
 
 use super::support::{TempDir, state_with_project, test_state};
 
-const CHAIN: &str = r#"@ocp "0.2.0"
+const CHAIN: &str = r#"@ocp "0.1.0"
 
 @project "reorder"
   tempo: 120

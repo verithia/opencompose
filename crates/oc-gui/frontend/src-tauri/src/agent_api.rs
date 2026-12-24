@@ -6123,7 +6123,7 @@ providers:
         assert!(error.contains("ended without a result"), "{error}");
     }
 
-    const REFUSAL_PROJECT: &str = r#"@ocp "0.2.0"
+    const REFUSAL_PROJECT: &str = r#"@ocp "0.1.0"
 
 @project "refusal fixture"
   tempo: 120
@@ -7030,7 +7030,7 @@ providers:
     }
 
     /// A preview fixture: one pattern, one clip, and a proposal that bumps a note.
-    const PREVIEW_SONG: &str = r#"@ocp "0.2.0"
+    const PREVIEW_SONG: &str = r#"@ocp "0.1.0"
 
 @project "agent preview"
   tempo: 120
@@ -8623,7 +8623,7 @@ providers:
 
     // ---- producer tools -------------------------------------------------
 
-    pub(super) const PRODUCER_PROJECT: &str = r#"@ocp "0.2.0"
+    pub(super) const PRODUCER_PROJECT: &str = r#"@ocp "0.1.0"
 
 @project "producer fixture"
   tempo: 120

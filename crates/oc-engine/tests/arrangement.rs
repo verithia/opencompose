@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 const RATE: u32 = 22_050;
 
 /// 8 written bars of content in one section; `repeat` decides how many plays.
-const VERSE: &str = r#"@ocp "0.2.0"
+const VERSE: &str = r#"@ocp "0.1.0"
 
 @project "verse repeated"
   tempo: 120
@@ -107,7 +107,7 @@ fn removing_the_repeat_restores_the_written_length() {
 }
 
 /// The showcase's shape: a repeated section sits before a tempo and meter map.
-const REPEATED_CLOCK: &str = r#"@ocp "0.2.0"
+const REPEATED_CLOCK: &str = r#"@ocp "0.1.0"
 
 @project "repeated clock"
   tempo: 100
@@ -136,7 +136,7 @@ const REPEATED_CLOCK: &str = r#"@ocp "0.2.0"
 
 /// Two tempo points inside one repeated section, plus the tempo its play starts
 /// at, so every play is 2 bars at 60 then 2 bars at 120.
-const TWO_TEMPO_POINTS: &str = r#"@ocp "0.2.0"
+const TWO_TEMPO_POINTS: &str = r#"@ocp "0.1.0"
 
 @project "two tempo points"
   tempo: 60

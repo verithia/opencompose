@@ -16,7 +16,7 @@ use crate::state::AppState;
 
 use super::support::TempDir;
 
-const REFERENCE_OCP: &str = r#"@ocp "0.2.0"
+const REFERENCE_OCP: &str = r#"@ocp "0.1.0"
 
 @project "agent flow fixture"
   tempo: 120

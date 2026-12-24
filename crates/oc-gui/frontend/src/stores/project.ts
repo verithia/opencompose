@@ -116,6 +116,7 @@ const [projectLoading, setLoading] = createSignal(false);
 const [rendering, setRendering] = createSignal(false);
 const loading = () => projectLoading() || rendering() || playbackLoading();
 const [error, setError] = createSignal<string | null>(null);
+const [assumedVersion, setAssumedVersion] = createSignal<string>();
 const [buildFloor, setBuildFloor] = createSignal(0);
 
 /** Localize known refusals and keep the backend's explanation for other errors. */
@@ -645,6 +646,10 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
   if (snap.workspace_epoch !== undefined) admitWorkspaceView(snap.workspace_epoch);
   setFilePath(snap.file_path);
   setDirty(snap.dirty);
+  if (replacing || snap.assumed_version) setAssumedVersion(snap.assumed_version);
+  else if (snap.authored ? snap.authored.project.version : snap.project.ocp_version) {
+    setAssumedVersion(undefined);
+  }
   setError(null);
   snapshotEpoch += 1;
   // A replacement, unlike an edit, invalidates every index-based local pick.
@@ -1193,7 +1198,7 @@ async function saveFile(path?: string, owner?: DocumentDecision): Promise<boolea
     }
     // Expand against the pre-save epoch. Resolving a missed receipt can
     // await recovery, so perform all publication checks after that read.
-    const relocated = saved.snapshot && generation === documentIdentity().generation &&
+    const publication = saved.snapshot && generation === documentIdentity().generation &&
       sequence >= publishedSave && snapshotEpoch === epochAtStart
       ? await resolvePathEdit(saved.snapshot, saved.path) : undefined;
     while (documentLoadPending !== null && generation === documentIdentity().generation) {
@@ -1203,7 +1208,7 @@ async function saveFile(path?: string, owner?: DocumentDecision): Promise<boolea
     // A newer request may fail, so only another publication supersedes an
     // accepted path. A later edit owns its text and dirty flag independently.
     if (saved.revision < revision || saved.save_epoch <= expectedSaveEpoch || saved.save_epoch < appliedSaveEpoch) return false;
-    if (relocated && (relocated.revision < saved.revision || relocated.save_epoch !== saved.save_epoch)) return false;
+    if (publication && (publication.revision < saved.revision || publication.save_epoch !== saved.save_epoch)) return false;
     const currentPath = filePath();
     if (snapshotEpoch !== epochAtStart && currentPath !== previousPath && currentPath !== saved.path) return false;
     const advanceDecision = owner?.current();
@@ -1211,7 +1216,7 @@ async function saveFile(path?: string, owner?: DocumentDecision): Promise<boolea
     appliedSaveEpoch = saved.save_epoch;
     const retainedError = current() && sequence === saveSequence ? null : error();
     if (snapshotEpoch === epochAtStart) {
-      if (relocated) applySnapshot(relocated);
+      if (publication) applySnapshot(publication);
       else if (saved.revision === appliedRevision) setDirty(false);
     }
     const from = currentPath === saved.path ? previousPath : currentPath;
@@ -3037,6 +3042,7 @@ export const store = {
   abBusy,
   abError,
   error,
+  assumedVersion,
   transport,
   smoothPositionBeats,
   previewCursorBeats,

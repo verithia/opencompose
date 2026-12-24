@@ -65,9 +65,17 @@ fn project_access_diagnostics_preserve_the_reason_without_exposing_paths() {
 
 mod diagnostics;
 
+fn report_version(written: Option<&str>) -> Result<()> {
+    if let Some(message) = oc_dsl::version::resolve(written)?.notice() {
+        eprintln!("warning: {message}");
+    }
+    Ok(())
+}
+
 fn checked(data: &[u8]) -> Result<Project> {
     let document = authored::parse_bytes(data, Default::default())?;
     diagnostics::require_valid(&authored::validate(&document))?;
+    report_version(document.project.version.as_deref())?;
     Ok(document.project)
 }
 
@@ -109,6 +117,7 @@ pub fn render(
     let data = bytes(input)?;
     if data.starts_with(b"OCPC") || (!data.is_empty() && b"OCPC".starts_with(&data)) {
         let score = compressed::decode_project_with_limits(&data, CodecLimits::default())?;
+        report_version(score.ocp_version.as_deref())?;
         let bounce_tracks = match purpose {
             RenderPurpose::Bounce(name) => vec![named_row(
                 score.tracks.iter().map(|t| t.name.as_str()),
@@ -125,6 +134,7 @@ pub fn render(
         });
     }
     let document = authored::parse_bytes(&data, Default::default())?;
+    report_version(document.project.version.as_deref())?;
     let rate = sample_rate
         .or_else(|| {
             document
@@ -285,7 +295,19 @@ pub fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 pub fn write(path: &Path, project: &Project) -> Result<()> {
-    publish(path, canonical(project)?.as_bytes())
+    publish(path, saved_text(project)?.as_bytes())
+}
+
+fn saved_text(project: &Project) -> Result<String> {
+    // This writer regenerates the entire document. Include the resolved
+    // declaration in the canonical round trip, even on the first save.
+    let version = oc_dsl::version::resolve(project.version.as_deref())?;
+    if !version.assumed() {
+        return canonical(project);
+    }
+    let mut stamped = project.clone();
+    stamped.version = Some(version.number().to_owned());
+    canonical(&stamped)
 }
 
 pub fn compile(input: &Path) -> Result<()> {
@@ -564,7 +586,7 @@ pub fn randomize(
                 Ok((ParameterIdentity::SchemaPath(path), Value::Number(n)))
             })
             .collect::<Result<Vec<_>>>()?;
-        canonical(&variant)
+        saved_text(&variant)
     };
     variations::write(input, output, &slug, count, variation)?;
     for i in 0..count {
@@ -621,6 +643,35 @@ pub fn level_source(project: &Project, score: &mut ast::Project, index: usize) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_writing_a_project_adds_an_assumed_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("project.ocp");
+        let source = "// heading\n@project\n";
+        std::fs::write(&file, source).unwrap();
+        format(&file, true).unwrap();
+        let formatted = std::fs::read_to_string(&file).unwrap();
+        assert!(formatted.contains("// heading"));
+        assert!(!formatted.contains("@ocp"));
+        let mut project = read(&file).unwrap();
+        assert_eq!(project.version, None);
+        write(&file, &project).unwrap();
+        let saved = std::fs::read_to_string(&file).unwrap();
+        let explicit = read(&file).unwrap();
+        assert_eq!(explicit.version.as_deref(), Some(oc_dsl::DSL_VERSION));
+        assert!(project.version.is_none());
+        write(&file, &explicit).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+        project.version = Some("9.9.9".into());
+        assert!(write(&file, &project).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+        let invalid = "@ocp \"9.9.9\"\n@project\n";
+        std::fs::write(&file, invalid).unwrap();
+        assert!(read(&file).is_err());
+        assert!(format(&file, true).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), invalid);
+    }
 
     #[test]
     fn canonical_roundtrip_accepts_reindexed_edited_project() {

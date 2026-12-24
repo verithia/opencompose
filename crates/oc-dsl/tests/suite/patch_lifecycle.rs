@@ -1,7 +1,7 @@
 //! A project preset carries its provenance (`patch:`) and its effect chain;
 //! both must survive the `.ocp` round trip byte for byte.
 
-const FIXTURE: &str = r#"@ocp "0.2.0"
+const FIXTURE: &str = r#"@ocp "0.1.0"
 
 @project "Preset lifecycle"
   tempo: 120
@@ -40,7 +40,7 @@ fn patch_provenance_and_effects_round_trip_byte_identically() {
 
 #[test]
 fn a_project_without_patch_or_effects_keeps_its_old_shape() {
-    let source = r#"@ocp "0.2.0"
+    let source = r#"@ocp "0.1.0"
 
 @project "Old project"
   tempo: 120

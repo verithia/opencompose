@@ -1151,6 +1151,34 @@ describe("document identity", () => {
     expect(store.blockSelection()).toEqual([]);
   });
 
+  it("keeps the header assumption until a same-revision save publishes the stamped source", async () => {
+    const opened = documentAt("/draft.ocp");
+    opened.assumed_version = "0.1.0";
+    opened.dsl_source = "// draft\r\n@project \"Draft\"\r\n";
+    const stamped = documentAt("/draft.ocp");
+    stamped.project.ocp_version = opened.assumed_version;
+    stamped.dsl_source = opened.dsl_source.replace("@project", '@ocp "0.1.0"\r\n@project');
+    stamped.save_epoch = 1;
+    let ready = false;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "clip_project") return opened;
+      if (cmd === "save_file") return { ...makeSavedFile("/draft.ocp", stamped), published: ready };
+      return TRANSPORT_STOPPED();
+    });
+    await store.openFile("/draft.ocp");
+    const generation = store.documentIdentity().generation;
+    expect(store.assumedVersion()).toBe("0.1.0");
+    expect(await store.saveFile()).toBe(false);
+    expect(store.assumedVersion()).toBe("0.1.0");
+    expect(store.dslSource()).toBe(opened.dsl_source);
+    ready = true;
+    expect(await store.saveFile()).toBe(true);
+    expect(store.assumedVersion()).toBeUndefined();
+    expect(store.dslSource()).toBe(stamped.dsl_source);
+    expect(store.documentIdentity().generation).toBe(generation);
+    expect(store.dirty()).toBe(false);
+  });
+
   it("adopts the collected patch paths returned by Save As", async () => {
     const opened = documentAt("/a.ocp");
     const snapshot = {

@@ -1,12 +1,15 @@
 //! Owned automation is recorded before publication, rather than on late close.
 use super::{AppStateInner, UndoEdit, UndoGestureToken, undo_gestures};
-use oc_dsl::ast::Project;
+use oc_dsl::{
+    ast::{AutomationLane, PresetDef, Project},
+    diff::{PatchOp, ProjectPatch, TrackAutomationEdit, compressed},
+};
 
 use super::{GestureState, UndoEntry, UndoStack, diff, fresh_entry_id};
 use std::time::SystemTime;
 
 pub(super) struct StagedUndoPush {
-    before: Project,
+    before: Option<Project>,
     epoch: u64,
     next_epoch: u64,
     gesture: Option<GestureState>,
@@ -19,20 +22,23 @@ enum StagedAction {
         forward: Vec<u8>,
         inverse: Vec<u8>,
         scopes: super::UndoScopes,
+        merge_base: Option<Box<Project>>,
     },
     Append(UndoEntry),
 }
+
+struct PushAdmission {
+    epoch: u64,
+    next_epoch: u64,
+    author: crate::edit_history::Author,
+    merge: bool,
+}
+
 impl UndoStack {
     pub(super) fn advance_history_epoch(&mut self) {
         self.history_epoch = self.history_epoch.and_then(|epoch| epoch.checked_add(1));
     }
-    pub(super) fn stage_push_at(
-        &self,
-        old: Project,
-        new: &Project,
-        mut edit: UndoEdit,
-        timestamp: SystemTime,
-    ) -> Result<StagedUndoPush, String> {
+    fn admit_push(&self, edit: &mut UndoEdit) -> Result<PushAdmission, String> {
         let epoch = self
             .history_epoch
             .ok_or("Undo history identity space is exhausted")?;
@@ -48,34 +54,61 @@ impl UndoStack {
             .author
             .clone()
             .unwrap_or_else(crate::edit_history::acting);
-        let merge = !self.undo.is_empty()
-            && self.merge_base.is_some()
-            && self.undo.last().is_some_and(|entry| entry.author == author)
-            && if gesture_scopes.is_some() {
-                gesture_started
-            } else {
-                edit.merge
-                    && self
-                        .undo
-                        .last()
-                        .is_some_and(|entry| entry.scopes.intersects(edit.scopes))
-            };
-        let action = if merge {
-            if let Some(base) = self.merge_base.as_ref() {
-                if let Some(patch) = diff::diff(base, new)
-                    .map_err(|error| format!("could not compare the undo history: {error}"))?
-                {
-                    let inverse = diff::invert_patch(base, new, &patch);
-                    StagedAction::Merge {
-                        forward: self.encode(&patch)?,
-                        inverse: self.encode(&inverse)?,
-                        scopes: edit.scopes,
-                    }
+        let merge = self.undo.last().is_some_and(|entry| {
+            entry.author == author
+                && if gesture_scopes.is_some() {
+                    gesture_started
                 } else {
-                    StagedAction::Remove
+                    self.merge_base.is_some() && edit.merge && entry.scopes.intersects(edit.scopes)
+                }
+        });
+        Ok(PushAdmission {
+            epoch,
+            next_epoch,
+            author,
+            merge,
+        })
+    }
+
+    pub(super) fn stage_push_at(
+        &self,
+        old: Project,
+        new: &Project,
+        mut edit: UndoEdit,
+        timestamp: SystemTime,
+    ) -> Result<StagedUndoPush, String> {
+        let admission = self.admit_push(&mut edit)?;
+        let merge = admission.merge;
+        let action = if merge {
+            // A scoped entry does not retain a project. The first generic edit
+            // sharing its gesture can reconstruct the merge base from its inverse.
+            let rebuilt_base = if self.merge_base.is_none() {
+                let previous = self.undo.last().expect("merge admission checked the entry");
+                let inverse = compressed::decode_patch(&previous.inverse)?;
+                Some(
+                    diff::apply_owned_patches(old.clone(), [&inverse])
+                        .map_err(|error| error.to_string())?,
+                )
+            } else {
+                None
+            };
+            let base = self
+                .merge_base
+                .as_ref()
+                .or(rebuilt_base.as_ref())
+                .expect("merge base exists");
+            if let Some(patch) = diff::diff(base, new)
+                .map_err(|error| format!("could not compare the undo history: {error}"))?
+            {
+                let inverse = diff::invert_patch(base, new, &patch);
+                StagedAction::Merge {
+                    forward: self.encode(&patch)?,
+                    inverse: self.encode(&inverse)?,
+                    scopes: edit.scopes,
+                    merge_base: rebuilt_base.map(Box::new),
                 }
             } else {
-                StagedAction::Noop
+                StagedAction::Remove
             }
         } else if let Some(patch) = diff::diff(&old, new)
             .map_err(|error| format!("could not compare the undo history: {error}"))?
@@ -83,7 +116,7 @@ impl UndoStack {
             let inverse = diff::invert_patch(&old, new, &patch);
             StagedAction::Append(UndoEntry {
                 id: fresh_entry_id(),
-                author,
+                author: admission.author,
                 cause: edit.cause,
                 forward: self.encode(&patch)?,
                 inverse: self.encode(&inverse)?,
@@ -95,13 +128,67 @@ impl UndoStack {
             StagedAction::Noop
         };
         Ok(StagedUndoPush {
-            before: old,
-            epoch,
-            next_epoch,
+            before: Some(old),
+            epoch: admission.epoch,
+            next_epoch: admission.next_epoch,
             gesture: self.gesture,
             action,
         })
     }
+
+    fn stage_automation_push(
+        &self,
+        replacements: Vec<(PatchOp, PatchOp)>,
+        mut edit: UndoEdit,
+    ) -> Result<StagedUndoPush, String> {
+        let admission = self.admit_push(&mut edit)?;
+        let action = if replacements.is_empty() {
+            StagedAction::Noop
+        } else if admission.merge {
+            let previous = self.undo.last().expect("merge admission checked the entry");
+            let mut forward = compressed::decode_patch(&previous.forward)?;
+            let mut inverse = compressed::decode_patch(&previous.inverse)?;
+            for (next, before) in replacements {
+                merge_automation_replacement(&mut forward, &mut inverse, next, before);
+            }
+            if forward.changes.is_empty() {
+                StagedAction::Remove
+            } else {
+                StagedAction::Merge {
+                    forward: self.encode(&forward)?,
+                    inverse: self.encode(&inverse)?,
+                    scopes: edit.scopes,
+                    merge_base: None,
+                }
+            }
+        } else {
+            let (forward, mut inverse): (Vec<_>, Vec<_>) = replacements.into_iter().unzip();
+            inverse.reverse();
+            let forward = ProjectPatch::from_changes(forward);
+            let inverse = ProjectPatch {
+                label: format!("Undo: {}", forward.label),
+                changes: inverse,
+            };
+            StagedAction::Append(UndoEntry {
+                id: fresh_entry_id(),
+                author: admission.author,
+                cause: edit.cause,
+                forward: self.encode(&forward)?,
+                inverse: self.encode(&inverse)?,
+                tag: edit.tag,
+                scopes: edit.scopes,
+                timestamp: SystemTime::now(),
+            })
+        };
+        Ok(StagedUndoPush {
+            before: None,
+            epoch: admission.epoch,
+            next_epoch: admission.next_epoch,
+            gesture: self.gesture,
+            action,
+        })
+    }
+
     pub(super) fn commit_staged_push(&mut self, staged: StagedUndoPush) -> Result<(), String> {
         if self.history_epoch != Some(staged.epoch) || self.gesture != staged.gesture {
             return Err("Undo history changed before the prepared edit was published".into());
@@ -111,12 +198,16 @@ impl UndoStack {
             StagedAction::Remove => {
                 self.undo.pop();
                 self.merge_base = None;
+                if let Some(gesture) = &mut self.gesture {
+                    gesture.push_started = false;
+                }
                 self.dirty = true;
             }
             StagedAction::Merge {
                 forward,
                 inverse,
                 scopes,
+                merge_base,
             } => {
                 let last = self
                     .undo
@@ -127,13 +218,16 @@ impl UndoStack {
                 last.scopes.insert_all(scopes);
                 // The journal holds the entry as it was before the merge.
                 last.id = fresh_entry_id();
+                if let Some(base) = merge_base {
+                    self.merge_base = Some(*base);
+                }
                 self.dirty = true;
             }
             StagedAction::Append(entry) => {
                 self.undo.push(entry);
                 self.cap_unjournaled();
                 self.drop_redo();
-                self.merge_base = Some(staged.before);
+                self.merge_base = staged.before;
                 if let Some(gesture) = &mut self.gesture {
                     gesture.push_started = true;
                 }
@@ -144,11 +238,111 @@ impl UndoStack {
         Ok(())
     }
 }
+
+pub(crate) struct ScoreAutomationEdit {
+    pub track_index: usize,
+    pub lane_slot: Option<usize>,
+    pub lane: AutomationLane,
+    pub preset: Option<(usize, PresetDef)>,
+}
+
+fn merge_automation_replacement(
+    forward: &mut ProjectPatch,
+    inverse: &mut ProjectPatch,
+    after: PatchOp,
+    before: PatchOp,
+) {
+    let same_owner = |step: &PatchOp| match (step, &after) {
+        (PatchOp::SetTrackAutomation(a), PatchOp::SetTrackAutomation(b)) => {
+            (a.track_index, &a.track_name, &a.param) == (b.track_index, &b.track_name, &b.param)
+        }
+        (PatchOp::SetPreset(a), PatchOp::SetPreset(b)) => a.name == b.name,
+        _ => false,
+    };
+    let matching = forward
+        .changes
+        .iter()
+        .rposition(same_owner)
+        .zip(inverse.changes.iter().position(same_owner));
+    if let Some((forward_index, inverse_index)) = matching {
+        let returns_to_origin = match (&inverse.changes[inverse_index], &after) {
+            (PatchOp::SetTrackAutomation(a), PatchOp::SetTrackAutomation(b)) => a.lane == b.lane,
+            (PatchOp::SetPreset(a), PatchOp::SetPreset(b)) => a == b,
+            _ => false,
+        };
+        if returns_to_origin {
+            forward.changes.remove(forward_index);
+            inverse.changes.remove(inverse_index);
+        } else {
+            forward.changes[forward_index] = after;
+        }
+    } else {
+        forward.changes.push(after);
+        inverse.changes.insert(0, before);
+    }
+}
 impl AppStateInner {
     #[cfg(test)]
     pub(crate) fn set_history_encoding_failure_for_test(&mut self, fail: bool) {
         self.undo.fail_encode = fail;
     }
+
+    /// Checkpoint the touched lane and optional preset before changing either.
+    pub(crate) fn publish_scoped_score_automation(
+        &mut self,
+        token: &UndoGestureToken,
+        edit: ScoreAutomationEdit,
+        undo_edit: UndoEdit,
+    ) -> Result<(), String> {
+        self.require_score()?;
+        self.refuse_in_preview()?;
+        if !self.undo.is_owned_gesture_active(token) {
+            return Err("Undo gesture is no longer active for this document".into());
+        }
+        let track = &self.project.tracks[edit.track_index];
+        let old_lane = edit
+            .lane_slot
+            .and_then(|slot| track.clips[slot].as_automation());
+        let mut replacements = Vec::new();
+        if old_lane != Some(&edit.lane) {
+            let lane = TrackAutomationEdit {
+                track_index: edit.track_index,
+                track_name: track.name.clone(),
+                param: edit.lane.param.clone(),
+                lane: Some(edit.lane.clone()),
+            };
+            let before = TrackAutomationEdit {
+                lane: old_lane.cloned(),
+                ..lane.clone()
+            };
+            replacements.push((
+                PatchOp::SetTrackAutomation(lane),
+                PatchOp::SetTrackAutomation(before),
+            ));
+        }
+        if let Some((index, preset)) = &edit.preset {
+            replacements.push((
+                PatchOp::SetPreset(preset.clone()),
+                PatchOp::SetPreset(self.project.presets[*index].clone()),
+            ));
+        }
+        let staged = self.undo.stage_automation_push(replacements, undo_edit)?;
+        let publication = crate::commands::shared::stage_score_automation_reply(self, &edit)?;
+        // There are no callbacks between admission, staging and commit. Only
+        // infallible lane/preset assignments remain after the history commit.
+        self.undo.commit_staged_push(staged)?;
+        TrackAutomationEdit::install(
+            &mut self.project.tracks[edit.track_index],
+            edit.lane_slot,
+            Some(edit.lane),
+        );
+        if let Some((index, preset)) = edit.preset {
+            self.project.presets[index] = preset;
+        }
+        crate::commands::shared::finish_score_automation_reply(self, publication);
+        Ok(())
+    }
+
     /// Record a prepared point before publication using the shared gesture merge
     /// owner. Native changes, when needed, run only after successful encoding.
     pub(crate) fn publish_owned_automation_candidate(
@@ -183,7 +377,7 @@ impl AppStateInner {
         apply(self)?;
         // An injected/native callback cannot publish over a newer document or
         // history owner. Never restore an old project to conceal that change.
-        if self.project != staged.before
+        if staged.before.as_ref() != Some(&self.project)
             || self.revision != revision
             || self.content_epoch != content_epoch
             || self.undo.parameter_target_stamp() != target_stamp.as_ref()

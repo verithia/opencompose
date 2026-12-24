@@ -108,10 +108,71 @@ enum Published {
     Bytes(usize, FileFingerprint),
 }
 
+/// A missing header is a source change, with its corresponding typed document
+/// and reader prepared together before the file can be published.
+pub(crate) struct PreparedHeader {
+    pub(crate) source: oc_dsl::authored::Shared<String>,
+    pub(crate) version: &'static str,
+    pub(crate) clip: Option<crate::state::clip_document::ClipDocument>,
+    pub(crate) score_map: Option<oc_dsl::source_map::SourceMap>,
+}
+
+impl PreparedHeader {
+    pub(crate) fn new(
+        source: &str,
+        written: Option<&str>,
+        clip: Option<&oc_dsl::authored::Project>,
+    ) -> Result<Option<Self>, String> {
+        let stamped =
+            oc_dsl::version::source_for_save(source, written).map_err(|error| error.to_string())?;
+        let std::borrow::Cow::Owned(stamped) = stamped else {
+            return Ok(None);
+        };
+        let version = oc_dsl::version::resolve(written)
+            .map_err(|error| error.to_string())?
+            .number();
+        let (source, clip, score_map) = if let Some(clip) = clip {
+            let candidate = crate::state::clip_document::Candidate::with_saved_header(
+                clip.clone(),
+                stamped,
+                version,
+            )?;
+            (candidate.source, Some(candidate.document), None)
+        } else {
+            let parsed = oc_dsl::parser::parse_document(&stamped, Default::default())
+                .map_err(|error| error.to_string())?;
+            (stamped.into(), None, Some(parsed.source_map().clone()))
+        };
+        Ok(Some(Self {
+            source,
+            version,
+            clip,
+            score_map,
+        }))
+    }
+
+    /// Install only the source and its version spelling. The project was
+    /// already evaluated under these rules, so the audio graph stays current.
+    pub(crate) fn install(self, inner: &mut AppStateInner) {
+        inner.dsl_source = self.source;
+        inner.project.ocp_version = Some(self.version.to_owned());
+        if let Some(touch) = inner.mixer_touch.as_mut() {
+            touch.old_project.ocp_version = inner.project.ocp_version.clone();
+        }
+        if let Some(mut doc) = self.clip {
+            doc.project.revision = inner.revision;
+            inner.authored = Some(doc);
+        }
+        inner.content_epoch = inner.content_epoch.wrapping_add(1);
+        crate::commands::shared::ScoreAutomationSource::bind_map(inner, self.score_map);
+    }
+}
+
 /// The document one publication writes, captured under the document lock.
 struct Publication {
     project: Project,
     source: oc_dsl::authored::Shared<String>,
+    unstamped_clip: Option<oc_dsl::authored::Project>,
     path: PathBuf,
     base: Option<FileFingerprint>,
     origin: Option<crate::project_ownership::ProjectOrigin>,
@@ -123,6 +184,7 @@ struct PublishResult {
     path: PathBuf,
     sha256: Option<String>,
     fingerprint: FileFingerprint,
+    header: Option<PreparedHeader>,
 }
 
 /// Publish the open document to its project file after an agent mutation.
@@ -144,6 +206,9 @@ pub(crate) fn flush_checked(
     let Some(published) = publish_captured(publication, expected, None)? else {
         return Ok(None);
     };
+    if let Some(header) = published.header {
+        header.install(inner);
+    }
     inner.project_file = Some(published.fingerprint);
     inner.record_written(&published.path, published.sha256.clone());
     if inner.authored.is_some() {
@@ -222,7 +287,8 @@ fn flush_worker(
     };
     let permit = Arc::new(Mutex::new(true));
     inner.pending_flush.0 = Some(permit.clone());
-    let key = inner.authored.as_ref().and_then(|doc| doc.source_key());
+    let mut key = inner.authored.as_ref().and_then(|doc| doc.source_key());
+    let base = crate::commands::DocumentBase::capture(&inner);
     inner.saved_clip.start_write();
     drop(inner);
 
@@ -244,6 +310,12 @@ fn flush_worker(
             return other.map(|_| None);
         }
     };
+    if let Some(header) = file.header {
+        key = header.clip.as_ref().and_then(|doc| doc.source_key());
+        if base == crate::commands::DocumentBase::capture(&inner) {
+            header.install(&mut inner);
+        }
+    }
     inner.project_file = Some(file.fingerprint);
     inner.record_written(&file.path, file.sha256.clone());
     let saved = file
@@ -272,6 +344,11 @@ fn snapshot_for_publish(inner: &AppStateInner) -> Result<Option<Publication>, St
     Ok(Some(Publication {
         project: inner.project.clone(),
         source: inner.dsl_source.clone(),
+        unstamped_clip: inner
+            .authored
+            .as_ref()
+            .filter(|doc| doc.project.version.is_none())
+            .map(|doc| doc.project.clone()),
         path,
         base: inner.project_file.clone(),
         origin: inner.project_origin.clone(),
@@ -284,9 +361,18 @@ fn publish_captured(
     expected: Option<&str>,
     permit: Option<&Permit>,
 ) -> Result<Option<PublishResult>, String> {
-    let Some(publication) = publication else {
+    let Some(mut publication) = publication else {
         return Ok(None);
     };
+    let header = PreparedHeader::new(
+        &publication.source,
+        publication.project.ocp_version.as_deref(),
+        publication.unstamped_clip.as_ref(),
+    )?;
+    if let Some(header) = &header {
+        publication.source = header.source.clone();
+        publication.project.ocp_version = Some(header.version.to_owned());
+    }
     let _publishing = PUBLISH_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -300,6 +386,7 @@ fn publish_captured(
             path,
             sha256: Some(fingerprint.hex_digest()),
             fingerprint,
+            header,
         })),
         Ok(Published::Bytes(bytes, fingerprint)) => {
             report_write(&path, bytes);
@@ -308,6 +395,7 @@ fn publish_captured(
                 path,
                 sha256: Some(fingerprint.hex_digest()),
                 fingerprint,
+                header,
             }))
         }
         Err(reason) => {
@@ -456,6 +544,7 @@ fn publish(
         path,
         base,
         origin,
+        ..
     } = publication;
     if origin
         .as_ref()

@@ -66,6 +66,11 @@ impl Diagnostic {
         use Category::*;
         use DiagnosticKind as D;
         let (code, category, hint) = match &self.kind {
+            D::Version(_) => (
+                "authored.version",
+                Syntax,
+                "Use a single leading @ocp declaration.",
+            ),
             D::Removed { replacement, .. } => ("authored.removed", Syntax, *replacement),
             D::Limit => ("authored.limit", Capacity, "Reduce source size or nesting."),
             D::InvalidUtf8 => (
@@ -269,6 +274,8 @@ pub struct Dependency {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
 pub enum FindingKind {
+    #[error(transparent)]
+    Version(crate::version::VersionError),
     #[error("diagnostic or validation capacity exceeded")]
     Limit,
     #[error("duplicate {namespace} '{name}'")]
@@ -403,6 +410,11 @@ impl Finding {
         use Category::*;
         use FindingKind::*;
         let (code, category, hint) = match &self.kind {
+            Version(_) => (
+                "authored.version",
+                Syntax,
+                "Open the document in a build that supports its declared version.",
+            ),
             Limit => (
                 "authored.limit",
                 Capacity,
@@ -748,6 +760,10 @@ fn check_document(
 
 fn check(project: &Project, caps: &Capabilities, report: &mut Report) -> Check<bool> {
     crate::probe::record(crate::probe::Stage::Validation);
+    if let Err(error) = crate::version::resolve(project.version.as_deref()) {
+        report.issue(report.version_site(), FindingKind::Version(error))?;
+        return Ok(false);
+    }
     let mut context = Context::new(project, caps);
     context
         .check(report)

@@ -203,6 +203,7 @@ pub(crate) fn create_project_in(
             source: source.into(),
             parsed: project.clone(),
             authored: None,
+            score_map: None,
         })
     } else {
         None
@@ -241,6 +242,7 @@ pub(crate) fn create_starter_project_in(
     let raw = include_str!("starter.ocp");
     let mut project = oc_dsl::authored::parse(raw)
         .map_err(|error| ProjectError::other(format!("Invalid bundled starter: {error}")))?;
+    project.version = Some(oc_dsl::DSL_VERSION.into());
     project.name = path
         .file_stem()
         .map(|name| name.to_string_lossy().into_owned());
@@ -414,6 +416,7 @@ pub(crate) fn install_clip_project_leased(
         source: prepared.source,
         parsed: prepared.score.clone(),
         authored: Some(prepared.document),
+        score_map: None,
     };
     let result = replace_project_unchecked_with_lease(
         inner,
@@ -665,25 +668,23 @@ pub(crate) struct ProjectText {
     pub(crate) source: oc_dsl::authored::Shared<String>,
     pub(crate) parsed: Project,
     pub(crate) authored: Option<crate::state::clip_document::ClipDocument>,
+    pub(crate) score_map: Option<oc_dsl::source_map::SourceMap>,
 }
 
-/// Parse a project file's text and add the version an older file omits.
-///
-/// Returns the project the loader installs before default injection together
-/// with the text and its untouched parse, so the installer can keep the text
-/// when the two still agree.
+/// Admit the score and keep its written header and source for the editor.
 pub(crate) fn parse_project_source(source: String) -> Result<(Project, ProjectText), String> {
-    let parsed = oc_dsl::parse(&source).map_err(|e| format!("Parse error: {}", e))?;
-    let mut project = parsed.clone();
-    if project.ocp_version.is_none() {
-        project.ocp_version = Some(oc_dsl::DSL_VERSION.to_string());
-    }
+    let document = oc_dsl::parser::parse_document(&source, Default::default())
+        .map_err(|error| format!("Parse error: {error}"))?;
+    let score_map = document.source_map().clone();
+    let parsed = document.into_project();
+    oc_dsl::version::resolve(parsed.ocp_version.as_deref()).map_err(|error| error.to_string())?;
     Ok((
-        project,
+        parsed.clone(),
         ProjectText {
             source: source.into(),
             parsed,
             authored: None,
+            score_map: Some(score_map),
         },
     ))
 }
@@ -693,7 +694,8 @@ pub(crate) fn parse_project_source(source: String) -> Result<(Project, ProjectTe
 /// recorded document through the same steps, so a file that reopens unchanged
 /// never reads as an edit made outside the app.
 pub(crate) fn installed_project(source: &str) -> Result<Project, String> {
-    let (mut project, _) = parse_project_source(source.to_string())?;
+    let mut project = oc_dsl::parse(source).map_err(|error| error.to_string())?;
+    oc_dsl::version::resolve(project.ocp_version.as_deref()).map_err(|error| error.to_string())?;
     oc_dsl::instruments::apply_defaults(&mut project);
     Ok(project)
 }
@@ -726,6 +728,7 @@ fn commit_project_load<T>(
 pub(crate) async fn restore_project_on_main_thread(
     app: tauri::AppHandle,
     project: Project,
+    text: ProjectText,
     path: Option<PathBuf>,
     load_epoch: u64,
     admitted: super::shared::DocumentBase,
@@ -733,7 +736,12 @@ pub(crate) async fn restore_project_on_main_thread(
     save_before_replacement(&app);
     dispatch_replacement(app, load_epoch, false, move |inner| {
         admitted.check_open(inner)?;
-        replace_project_with(inner, project, path, false, None, false)?;
+        oc_dsl::version::check_edit(
+            inner.project.ocp_version.as_deref(),
+            project.ocp_version.as_deref(),
+        )
+        .map_err(|error| ProjectError::other(error.to_string()))?;
+        replace_project_with(inner, project, path, false, Some(text), false)?;
         inner.dirty = true;
         inner.autosave_at = None;
         inner.autosave_digest = 0;
@@ -815,6 +823,11 @@ async fn dispatch_replacement(
             let mut inner = state.lock_inner();
             apply(&mut inner)?;
             let mut result = snapshot(&inner);
+            result.assumed_version =
+                oc_dsl::version::resolve(result.project.ocp_version.as_deref())
+                    .ok()
+                    .filter(|version| version.assumed())
+                    .map(|version| version.number().to_owned());
             if restore_workspace {
                 result.workspace_scope = Some(super::workspace::scope_snapshot(&inner));
             }
@@ -1004,6 +1017,8 @@ fn replace_project_unchecked_with_lease(
     fresh_history: bool,
     mut lease: Option<ProjectLease>,
 ) -> Result<ProjectSnapshot, ProjectError> {
+    let version = oc_dsl::version::resolve(project.ocp_version.as_deref())
+        .map_err(|error| ProjectError::other(error.to_string()))?;
     oc_dsl::timing::ProjectClock::new(&project.properties).map_err(ProjectError::other)?;
     // The target's lock is taken before the outgoing document is touched and
     // kept in a local guard until the switch commits, so a refusal elsewhere
@@ -1066,12 +1081,13 @@ fn replace_project_unchecked_with_lease(
         oc_dsl::instruments::apply_defaults(&mut project);
     }
     // Keep the file's text when it still describes the installed document, so
-    // comments and hand formatting survive a save. An injected default or an
-    // added version makes the two differ: the source is then regenerated from
-    // the AST and the file stays valid.
-    let dsl_source = match text {
-        Some(text) if text.authored.is_some() || text.parsed == project => text.source,
-        _ => oc_dsl::serialize(&project).into(),
+    // comments and hand formatting survive a save. Injected defaults can
+    // change the score and must remain visible in the source.
+    let (dsl_source, score_map) = match text {
+        Some(text) if text.authored.is_some() || text.parsed == project => {
+            (text.source, text.score_map)
+        }
+        _ => (oc_dsl::serialize(&project).into(), None),
     };
     // Restoring a recovery copy supplies document text, not new evidence
     // about the file on disk. Preserve the observed base for that path.
@@ -1118,8 +1134,12 @@ fn replace_project_unchecked_with_lease(
         DocumentPreload::Deferred
     };
     install_document_with(inner, project, dsl_source, preload);
+    super::shared::ScoreAutomationSource::bind_map(inner, score_map);
     inner.document_start = inner.revision;
     inner.attach_history(lease.as_ref());
+    if let Some(notice) = version.notice() {
+        log::warn!("project: {notice}");
+    }
     Ok(snapshot(inner))
 }
 
@@ -1246,6 +1266,7 @@ pub fn save_file_inner(path: Option<String>, state: &AppState) -> Result<String,
 /// A save captured under the document lock, written without it.
 pub(crate) struct SaveRequest {
     document: SaveDocument,
+    header: Option<crate::project_persist::PreparedHeader>,
     pub(crate) dsl_source: oc_dsl::authored::Shared<String>,
     /// The path the document had when it was captured; `None` for an untitled
     /// project, whose recovery copies are keyed by absence of a path.
@@ -1257,6 +1278,7 @@ pub(crate) struct SaveRequest {
     save_epoch: u64,
     discard_epoch: u64,
     pub(crate) revision: u64,
+    content_epoch: u64,
     /// How the project's stores follow the file when the save gives it a new
     /// path. Save As copies; Move Project moves.
     relocation: crate::project_data::Relocation,
@@ -1429,6 +1451,7 @@ fn capture_save(
                 relocated: false,
             },
         },
+        header: None,
         dsl_source: inner.dsl_source.clone(),
         old_path: inner.file_path.clone(),
         origin: inner.project_origin.clone(),
@@ -1438,6 +1461,7 @@ fn capture_save(
         written_revision: inner.track_save_target(&save_path),
         save_path,
         revision: inner.revision,
+        content_epoch: inner.content_epoch,
         relocation: crate::project_data::Relocation::Copy,
         move_base: None,
         pending: None,
@@ -1482,6 +1506,18 @@ fn stage_save(
     library: &Path,
 ) -> Result<crate::project_resources::StagedFile, String> {
     let expected = ensure_expected_target(request)?;
+    let (written, clip) = match &request.document {
+        SaveDocument::Clips(project) => (project.version.as_deref(), Some(project.as_ref())),
+        SaveDocument::Score { project, .. } => (project.ocp_version.as_deref(), None),
+    };
+    let header = crate::project_persist::PreparedHeader::new(&request.dsl_source, written, clip)?;
+    if let Some(header) = &header {
+        request.dsl_source = header.source.clone();
+        if let SaveDocument::Score { project, .. } = &mut request.document {
+            project.ocp_version = Some(header.version.to_owned());
+        }
+    }
+    request.header = header;
     let file = match &mut request.document {
         SaveDocument::Clips(document) => crate::project_resources::stage_clips_with_expectation(
             document,
@@ -1538,6 +1574,7 @@ fn can_publish(inner: &AppStateInner, request: &SaveRequest) -> bool {
     inner.history_move.is_none()
         && request.move_base.is_none_or(|base| base.matches(inner))
         && inner.revision == request.revision
+        && inner.content_epoch == request.content_epoch
         && inner.file_path == request.old_path
         && inner.save_epoch == request.save_epoch
         && inner.discard_epoch == request.discard_epoch
@@ -1556,6 +1593,7 @@ fn publish_locked(
     }
     let base = DocumentBase::capture(inner);
     inner.save_epoch = inner.save_epoch.saturating_add(1);
+    let mut stamped_from = None;
     if let SaveDocument::Score {
         project,
         relocated: true,
@@ -1569,6 +1607,14 @@ fn publish_locked(
             **project = touch.old_project;
         }
         inner.bump_revision();
+    } else if let Some(header) = request.header.take() {
+        let previous = (
+            super::shared::published_score(inner, &inner.project).clone(),
+            inner.authored.clone(),
+            inner.dsl_source.clone(),
+        );
+        header.install(inner);
+        stamped_from = Some(previous);
     }
     if request.changes_path() || inner.project_origin.is_none() {
         inner.project_origin = request.destination_origin.take();
@@ -1628,6 +1674,14 @@ fn publish_locked(
             base,
             score,
             &request.dsl_source,
+            inner,
+        ))
+    } else if let Some((score, clip, source)) = &stamped_from {
+        Some(EditReply::saved_header(
+            base,
+            score,
+            clip.as_ref(),
+            source,
             inner,
         ))
     } else {
@@ -2045,7 +2099,12 @@ pub(crate) fn update_dsl_inner(
 ) -> Result<(ProjectSnapshot, Option<PathBuf>), String> {
     inner.refuse_in_preview()?;
     inner.require_score()?;
-    let mut new_project = oc_dsl::parse(&source).map_err(|e| format!("{}", e))?;
+    let mut new_project = oc_dsl::parse(&source).map_err(|e| e.to_string())?;
+    oc_dsl::version::check_edit(
+        inner.project.ocp_version.as_deref(),
+        new_project.ocp_version.as_deref(),
+    )
+    .map_err(|error| error.to_string())?;
     oc_dsl::instruments::apply_defaults(&mut new_project);
     // Keep the user's exact input (preserves
     // formatting), unless parsing injected a default instrument preset: that
@@ -3256,20 +3315,37 @@ mod save_capture_tests {
     }
 
     #[test]
-    fn clip_save_captures_authored_data_and_publishes_the_original_text() {
-        let source = "@project \"Example\"\n@clip unplaced | length: 1q\n";
+    fn clip_save_stamps_authored_data_and_preserves_history() {
+        use crate::state::clip_document::Candidate;
+
+        let source = "// Song\r\n@project \"Example\"\r\n@clip unplaced | length: 1q\r\n";
         let temporary = tempfile::tempdir().unwrap();
+        let original = temporary.path().join("Source.ocp");
+        std::fs::write(&original, source).unwrap();
         let state = AppState::new();
+        let edited = source.replace("Example", "Edited");
         {
             let mut inner = state.lock_inner();
             inner.audio.set_automatic_preload(false);
             install_clip_project(
                 &mut inner,
-                temporary.path().join("Source.ocp"),
-                crate::state::clip_document::Candidate::parse(source.into()).unwrap(),
-                true,
+                original.clone(),
+                Candidate::parse(source.into()).unwrap(),
+                false,
             )
             .unwrap();
+            let next =
+                Candidate::parse_edit(edited.clone(), &inner.authored.as_ref().unwrap().project)
+                    .unwrap();
+            let revision = inner.revision;
+            inner
+                .commit_clip(
+                    next,
+                    UndoEdit::new("Name", UndoScope::Project),
+                    revision,
+                    None,
+                )
+                .unwrap();
         }
         let target = temporary.path().join("Copy.ocp");
         let request = snapshot_for_save(Some(target.display().to_string()), &state).unwrap();
@@ -3279,8 +3355,89 @@ mod save_capture_tests {
         assert_eq!(document.clips[0].name, "unplaced");
         let published = save_captured(request, &state).unwrap();
         assert!(published.published);
-        assert!(published.snapshot.is_none());
-        assert_eq!(std::fs::read_to_string(target).unwrap(), source);
+        assert!(published.snapshot.is_some());
+        let header = format!("@ocp \"{}\"\r\n@project", oc_dsl::DSL_VERSION);
+        let stamped = edited.replacen("@project", &header, 1);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), stamped);
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), source);
+        {
+            let mut inner = state.lock_inner();
+            assert_eq!(inner.dsl_source, stamped);
+            assert_eq!(inner.undo.applied_level(), 1);
+            assert!(!inner.dirty);
+            inner.undo_step().unwrap();
+            assert_eq!(inner.dsl_source, source.replacen("@project", &header, 1));
+            inner.redo_step().unwrap();
+            assert_eq!(inner.dsl_source, stamped);
+            inner.sync_history();
+        }
+        drop(state);
+        let reopened = AppState::new();
+        let mut inner = reopened.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        install_clip_project(
+            &mut inner,
+            target,
+            Candidate::parse(stamped.clone()).unwrap(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(inner.dsl_source, stamped);
+        assert_eq!(inner.undo.applied_level(), 1);
+        inner.undo_step().unwrap();
+        assert_eq!(inner.dsl_source, source.replacen("@project", &header, 1));
+        inner.redo_step().unwrap();
+        assert_eq!(inner.dsl_source, stamped);
+    }
+
+    #[test]
+    fn a_stale_headerless_clip_save_leaves_the_newer_edit_and_file_intact() {
+        use crate::state::clip_document::Candidate;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("Song.ocp");
+        let source = "@project \"Before\"\n@clip unplaced | length: 1q\n";
+        std::fs::write(&path, source).unwrap();
+        let state = AppState::new();
+        {
+            let mut inner = state.lock_inner();
+            inner.audio.set_automatic_preload(false);
+            install_clip_project(
+                &mut inner,
+                path.clone(),
+                Candidate::parse(source.into()).unwrap(),
+                false,
+            )
+            .unwrap();
+        }
+
+        let request = snapshot_for_save(None, &state).unwrap();
+        let edited = source.replace("Before", "After");
+        {
+            let mut inner = state.lock_inner();
+            let next =
+                Candidate::parse_edit(edited.clone(), &inner.authored.as_ref().unwrap().project)
+                    .unwrap();
+            let revision = inner.revision;
+            inner
+                .commit_clip(
+                    next,
+                    UndoEdit::new("Name", UndoScope::Project),
+                    revision,
+                    None,
+                )
+                .unwrap();
+        }
+        assert!(matches!(
+            save_captured(request, &state),
+            Err(ProjectError::SaveChanged { .. })
+        ));
+        let inner = state.lock_inner();
+        assert_eq!(inner.dsl_source, edited);
+        assert!(inner.project.ocp_version.is_none());
+        assert_eq!(inner.undo.applied_level(), 1);
+        assert!(inner.dirty);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), source);
     }
 }
 
@@ -3427,7 +3584,8 @@ mod history_step_tests {
     #[test]
     fn score_source_and_history_omit_the_unchanged_score_columns() {
         let state = AppState::new();
-        let source = r#"@project "Tempo"
+        let source = r#"@ocp "0.1.0"
+@project "Tempo"
   tempo: 131
 @preset keys
   source: soundfont

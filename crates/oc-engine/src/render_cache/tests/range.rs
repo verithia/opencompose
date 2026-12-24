@@ -4,7 +4,7 @@ use super::super::*;
 
 fn range_project() -> Project {
     oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 
 @project "range"
   tempo: 120
@@ -25,7 +25,7 @@ fn range_project() -> Project {
 
 fn sustained_project() -> Project {
     oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 
 @project "sustained"
   tempo: 120
@@ -194,7 +194,7 @@ fn range_render_reuses_a_clean_cache_without_rerendering() {
 fn range_render_is_exact_with_stateful_master_effects() {
     let rate = 44_100;
     let project = oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 
 @project "fx range"
   tempo: 120
@@ -556,7 +556,7 @@ fn range_render_windows_audio_region_tracks() {
 /// pan-law class, the send return and the master latency all matter.
 fn window_project() -> Project {
     oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 
 @project "window"
   tempo: 120
@@ -1020,7 +1020,7 @@ fn subset_window_recomputes_when_no_snapshot_covers_it() {
 
 fn sidechain_project() -> Project {
     oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 
 @project "ducked"
   tempo: 120
@@ -1368,7 +1368,7 @@ fn a_solo_window_reads_automation_at_the_window_position() {
     // The gain lane steps to 1 at bar 5 (8 s). A block preview of [8.5 s, 9 s)
     // must hear the lane at 8.5 s, not at the window-relative 0 s.
     let project = oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 
 @project "solo automation"
   tempo: 120
@@ -1423,7 +1423,7 @@ fn a_solo_window_reads_automation_at_the_window_position() {
 /// A builtin-source track whose insert chain holds the 0-in/2-out fake.
 fn instrument_insert_project() -> Project {
     oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 
 @project "instrument insert"
   tempo: 120
@@ -1518,7 +1518,7 @@ fn write_tone(path: &Path, rate: u32, seconds: f32, frequency: f32) {
 /// difference between two renders.
 fn media_project() -> Project {
     oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 
 @project "media identity"
   tempo: 120
@@ -1536,7 +1536,7 @@ fn media_project() -> Project {
 /// that is not the replaced one.
 fn media_window_project() -> Project {
     oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 
 @project "media window identity"
   tempo: 120

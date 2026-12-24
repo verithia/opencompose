@@ -2,7 +2,7 @@
 
 use oc_dsl::ast::Project;
 
-const SOURCE: &str = r##"@ocp "0.2.0"
+const SOURCE: &str = r##"@ocp "0.1.0"
 
 @project "mixer routing"
   tempo: 120
@@ -99,7 +99,7 @@ fn v02_documents_without_new_keys_keep_their_defaults() {
 
 #[test]
 fn bus_return_fader_mute_and_solo_round_trip_through_dsl_and_json() {
-    let source = "@ocp \"0.2.0\"\n@project \"bus strip\"\n  tempo: 120\n@bus glue | vol: -4.5dB, routes: [master], mute\n@bus room | routes: [master]\n";
+    let source = "@ocp \"0.1.0\"\n@project \"bus strip\"\n  tempo: 120\n@bus glue | vol: -4.5dB, routes: [master], mute\n@bus room | routes: [master]\n";
     let project = oc_dsl::parse(source).unwrap();
     oc_dsl::validate(&project).unwrap();
     let glue = &project.buses[0];
@@ -138,7 +138,7 @@ fn bus_return_fader_mute_and_solo_round_trip_through_dsl_and_json() {
 
 #[test]
 fn per_send_pan_round_trips_and_validates() {
-    let source = "@ocp \"0.2.0\"\n@project \"send pan\"\n  tempo: 120\n@track keys | instrument: synth/lead_square\n  mix: | send(space: {level: 50%, pan: -0.35}), send(delay: {level: +6dB, tap: pre, pan: 0.75})\n@bus space\n  routes: [master]\n@bus delay\n  routes: [master]\n";
+    let source = "@ocp \"0.1.0\"\n@project \"send pan\"\n  tempo: 120\n@track keys | instrument: synth/lead_square\n  mix: | send(space: {level: 50%, pan: -0.35}), send(delay: {level: +6dB, tap: pre, pan: 0.75})\n@bus space\n  routes: [master]\n@bus delay\n  routes: [master]\n";
     let project = oc_dsl::parse(source).unwrap();
     oc_dsl::validate(&project).unwrap();
     let sends = &project.tracks[0].mix.sends;
@@ -199,7 +199,7 @@ fn latency_compensation_policy_round_trips_and_defaults_to_on() {
     use oc_dsl::ast::LatencyCompensation;
 
     let project = oc_dsl::parse(
-        "@ocp \"0.2.0\"\n@project \"pdc\"\n  tempo: 120\n@track keys | instrument: keys/piano\n  mix: | pdc: when_recording\n@track pad | instrument: keys/piano\n  mix: | pdc: off\n@track bass | instrument: keys/piano\n",
+        "@ocp \"0.1.0\"\n@project \"pdc\"\n  tempo: 120\n@track keys | instrument: keys/piano\n  mix: | pdc: when_recording\n@track pad | instrument: keys/piano\n  mix: | pdc: off\n@track bass | instrument: keys/piano\n",
     )
     .unwrap();
     oc_dsl::validate(&project).unwrap();
@@ -243,7 +243,7 @@ fn latency_compensation_policy_round_trips_and_defaults_to_on() {
 #[test]
 fn manual_latency_offset_round_trips_and_defaults_to_zero() {
     let project = oc_dsl::parse(
-        "@ocp \"0.2.0\"\n@project \"offset\"\n  tempo: 120\n@track early | instrument: keys/piano\n  mix: | latency: -128\n@track late | instrument: keys/piano\n  mix: | latency: +512\n@track plain | instrument: keys/piano\n",
+        "@ocp \"0.1.0\"\n@project \"offset\"\n  tempo: 120\n@track early | instrument: keys/piano\n  mix: | latency: -128\n@track late | instrument: keys/piano\n  mix: | latency: +512\n@track plain | instrument: keys/piano\n",
     )
     .unwrap();
     oc_dsl::validate(&project).unwrap();

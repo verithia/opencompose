@@ -118,6 +118,15 @@ pub fn validate_edit_in_project(
     let Ok(candidate) = oc_dsl::ai::candidate_project(&edit, &inner.project) else {
         return result;
     };
+    if let Err(error) = oc_dsl::version::check_edit(
+        inner.project.ocp_version.as_deref(),
+        candidate.ocp_version.as_deref(),
+    ) {
+        result.valid = false;
+        result.parsed_dsl = None;
+        result.errors.push(error.to_string());
+        return result;
+    }
     let introduced = introduced_engine_errors(&inner.project, &candidate, root.as_deref());
     if !introduced.is_empty() {
         result.valid = false;

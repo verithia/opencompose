@@ -76,6 +76,7 @@ AI 助手排除以下工具：
 以下是一个完整的根 `project` 替换示例，轨道会演奏两遍：
 
 ```ocp
+@ocp "0.1.0"
 @project "First pass"
   tempo: 110
 @preset keys | source: builtin, plugin: "builtin.open_synth"

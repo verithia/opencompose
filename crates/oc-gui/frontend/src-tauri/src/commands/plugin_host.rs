@@ -1316,6 +1316,15 @@ pub(crate) fn upsert_plugin_automation_point(
             .automation_lane_mut(index)
             .expect("the lane was just appended")
     };
+    upsert_plugin_lane_point(lane, position, normalized);
+    Ok(())
+}
+
+pub(super) fn upsert_plugin_lane_point(
+    lane: &mut ast::AutomationLane,
+    position: ast::BarBeat,
+    normalized: f64,
+) {
     let point = ast::AutomationPoint {
         position: position.clone(),
         value: ast::ParamValue::Number(normalized.clamp(0.0, 1.0)),
@@ -1339,7 +1348,6 @@ pub(crate) fn upsert_plugin_automation_point(
             )
         });
     }
-    Ok(())
 }
 
 /// Begin one explicit host automation transaction. Intermediate points update

@@ -18,7 +18,7 @@ use super::support::TempDir;
 
 /// Two tracks, a stateful master reverb and notes that started before the
 /// window. Export format is f32 so the WAV is the internal mix, not quantised.
-const MIXED: &str = r#"@ocp "0.2.0"
+const MIXED: &str = r#"@ocp "0.1.0"
 
 @project "preview exactness"
   tempo: 120
@@ -41,7 +41,7 @@ const MIXED: &str = r#"@ocp "0.2.0"
 "#;
 
 /// One oscillator at a known frequency and level, gated by one whole note.
-const TONE: &str = r#"@ocp "0.2.0"
+const TONE: &str = r#"@ocp "0.1.0"
 
 @project "known signal"
   tempo: 120
@@ -606,7 +606,7 @@ fn the_tracks_field_reports_the_effective_selection_in_every_branch() {
     // docs define `tracks` as the effective selection, so it must list the one
     // track even though the full mix was rendered.
     let one = app_state(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "one track"
   tempo: 120
 @preset lead
@@ -903,7 +903,7 @@ fn a_loudness_target_changes_the_export_but_not_the_preview() {
     // `ocp render` normalises to the declared target; `render_range` returns the
     // pre-normalisation mix. Pin the divergence so nobody claims they are equal.
     let rate = 8_000;
-    let source = r#"@ocp "0.2.0"
+    let source = r#"@ocp "0.1.0"
 
 @project "normalised"
   tempo: 120
@@ -977,7 +977,7 @@ fn a_pattern_preview_starts_at_the_pattern_not_at_the_project_start() {
     // audition otherwise opens with eight seconds of silence.
     let rate = 8_000;
     let project = oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "late pattern"
   tempo: 120
   time_signature: 4/4
@@ -1192,7 +1192,7 @@ fn the_sum_of_the_track_stems_is_the_master_mix() {
     // With no bus or master processing, the post-fader track taps must add up
     // to the master: this catches a stem written from the wrong buffer.
     let rate = 8_000;
-    let source = r#"@ocp "0.2.0"
+    let source = r#"@ocp "0.1.0"
 
 @project "stem sum"
   tempo: 120
@@ -1363,7 +1363,7 @@ fn a_rollback_serves_the_pre_transaction_window_again() {
 /// A bus tap renders that return, not the master mix, and keeps the graph.
 #[test]
 fn a_bus_tap_renders_the_return_and_refuses_an_unknown_bus() {
-    let source = r#"@ocp "0.4.0"
+    let source = r#"@ocp "0.1.0"
 
 @project "bus tap"
   tempo: 120
@@ -1422,7 +1422,7 @@ fn a_bus_tap_renders_the_return_and_refuses_an_unknown_bus() {
     assert!(refused.contains("no bus named 'missing'"), "{refused}");
 }
 
-const BOUNDED_BUS_EVIDENCE: &str = r#"@ocp "0.2.0"
+const BOUNDED_BUS_EVIDENCE: &str = r#"@ocp "0.1.0"
 @project "Bounded bus evidence"
   tempo: 120
   time_signature: 4/4

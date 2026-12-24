@@ -2743,7 +2743,7 @@ mod tests {
     fn base_project() -> Project {
         Project {
             name: Some("Base".into()),
-            ocp_version: Some("0.2.0".into()),
+            ocp_version: Some("0.1.0".into()),
             properties: ProjectProperties::default(),
             presets: Vec::new(),
             tracks: Vec::new(),

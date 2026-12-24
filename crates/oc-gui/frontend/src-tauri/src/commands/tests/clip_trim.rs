@@ -189,7 +189,7 @@ fn desktop_trims_change_one_placement_and_survive_undo_redo_save_and_reopen() {
 
     commands::project::save_document(None, &state, None).unwrap();
     let saved = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(saved, trimmed_source);
+    assert_eq!(saved, format!("@ocp \"0.1.0\"\n{trimmed_source}"));
     drop(state);
     let reopened = open(&path, &saved, false);
     let reopened = project(&reopened);
@@ -309,7 +309,7 @@ fn authored_split_after_desktop_trim_round_trips_through_source_history() {
 
     commands::project::save_document(None, &state, None).unwrap();
     let saved = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(saved, split_source);
+    assert_eq!(saved, format!("@ocp \"0.1.0\"\n{split_source}"));
     drop(state);
     let reopened = project(&open(&path, &saved, false));
     assert_eq!(spans(&reopened), spans(&split));

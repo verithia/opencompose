@@ -26,7 +26,7 @@ const BAR_SECONDS: f64 = 2.0;
 fn project(mark: Option<&str>, first: &str, rest: &str) -> Project {
     let mark = mark.map(|mark| format!("    {mark}\n")).unwrap_or_default();
     let source = format!(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "swell"
   tempo: 120
   time_signature: 4/4
@@ -241,7 +241,7 @@ fn sampled_swell(font: &Path, mark: Option<&str>, opt_out: Option<&str>) -> Proj
         _ => "",
     };
     let source = format!(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "sampled swell"
   tempo: 120
   time_signature: 4/4
@@ -432,7 +432,7 @@ mod streaming_parity {
             ""
         };
         let source = format!(
-            r#"@ocp "0.2.0"
+            r#"@ocp "0.1.0"
 @project "sampled seek"
   tempo: 120
   time_signature: 4/4
@@ -606,7 +606,7 @@ fn disabling_dynamic_layers_keeps_the_centroid_flat() {
 fn pattern_project(mark: Option<&str>, first: &str, rest: &str) -> Project {
     let mark = mark.map(|mark| format!("    {mark}\n")).unwrap_or_default();
     let source = format!(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "pattern swell"
   tempo: 120
   time_signature: 4/4
@@ -652,7 +652,7 @@ fn hit_project(velocity: Option<u8>, dynamic: &str) -> Project {
         .map(|value| format!(" v={value}"))
         .unwrap_or_default();
     let source = format!(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "hit velocity"
   tempo: 120
   time_signature: 4/4

@@ -10,7 +10,7 @@ use crate::state::AppStateInner;
 
 use super::support::test_state;
 
-const CHAIN: &str = r#"@ocp "0.2.0"
+const CHAIN: &str = r#"@ocp "0.1.0"
 
 @project "bypass"
   tempo: 120

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-const PROJECT: &str = r#"@ocp "0.2.0"
+const PROJECT: &str = r#"@ocp "0.1.0"
 
 @project "SIMD identity"
   tempo: 132

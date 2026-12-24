@@ -281,7 +281,7 @@ fn dither_is_refused_for_float_output() {
 
 #[test]
 fn the_project_header_selects_the_format_and_dither() {
-    let source = r#"@ocp "0.2.0"
+    let source = r#"@ocp "0.1.0"
 
 @project "export settings"
   tempo: 120

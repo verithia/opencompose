@@ -37,7 +37,7 @@ fn fixture() -> PathBuf {
 fn project(transpose: Option<i8>, pattern_preset: &str) -> oc_dsl::ast::Project {
     let transpose = transpose.map_or_else(String::new, |value| format!(", transpose: {value}st"));
     let text = format!(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "pattern transpose"
   tempo: 120
   time_signature: 4/4
@@ -260,7 +260,7 @@ fn drum_hits_ignore_the_pattern_transposition() {
         .unwrap_or_else(|error| error.into_inner());
     let source = |transpose: &str| {
         format!(
-            r#"@ocp "0.2.0"
+            r#"@ocp "0.1.0"
 @project "hits"
   tempo: 120
 @preset kit

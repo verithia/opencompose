@@ -18,6 +18,12 @@ pub(super) struct Edit(
     #[serde(skip_serializing_if = "Option::is_none")] Option<usize>,
 );
 
+impl Edit {
+    pub(super) fn at(index: usize, change: Change) -> Self {
+        Self(index, change, None)
+    }
+}
+
 const MAX_SPLICE_RANGES: usize = 4096;
 
 #[derive(Debug, Clone, Serialize)]

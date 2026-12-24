@@ -5,6 +5,13 @@ for `.ocp` files over the Language Server Protocol. The VS Code extension
 starts the server. See [Troubleshooting](../manual/troubleshooting.md) for
 executable discovery.
 
+The protocol revision orders text changes. The separate
+[project version](../versioning.md) determines which source can be used for
+language features. An open document retains its admitted declaration while
+the user types through a syntax error. Opening the same URI again starts a
+fresh admission. An unsupported declaration receives a diagnostic and no
+automatic version change.
+
 ## What it owns
 
 | Module | Responsibility |

@@ -513,7 +513,36 @@ pub(super) fn describe(bytes: &[u8]) -> Option<ChangeSet> {
 
 #[cfg(test)]
 fn apply(bytes: &[u8], project: &mut Project, source: &mut String) -> Result<()> {
-    apply_cached(bytes, project, source, &mut None).map(|_| ())
+    apply_cached(bytes, project, source, &mut None)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+#[derive(Debug)]
+pub(super) enum ReplayError {
+    BaseChanged,
+    Invalid(String),
+}
+
+impl From<String> for ReplayError {
+    fn from(message: String) -> Self {
+        Self::Invalid(message)
+    }
+}
+
+impl From<&str> for ReplayError {
+    fn from(message: &str) -> Self {
+        Self::Invalid(message.to_owned())
+    }
+}
+
+impl std::fmt::Display for ReplayError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BaseChanged => formatter.write_str("Clip history base changed"),
+            Self::Invalid(message) => formatter.write_str(message),
+        }
+    }
 }
 
 /// Reuse a receipt belonging to this exact project and source. A legacy edit
@@ -523,14 +552,14 @@ pub(super) fn apply_cached(
     project: &mut Project,
     source: &mut String,
     proof: &mut Option<Proof>,
-) -> Result<Option<ScopedHint>> {
+) -> std::result::Result<Option<ScopedHint>, ReplayError> {
     if let Some((hint, changes)) = apply_local(bytes, project, source, proof)? {
         changes.apply(source);
         return Ok(Some(hint));
     }
     let delta = decode(bytes)?;
     if delta.from != stamp(project, source) {
-        return Err("Clip history base changed".into());
+        return Err(ReplayError::BaseChanged);
     }
     apply_text(delta.text, source)?;
     delta.project.apply(project)?;
@@ -599,7 +628,7 @@ pub(super) fn apply_local(
     project: &mut Project,
     source: &str,
     cache: &mut Option<Proof>,
-) -> Result<Option<(ScopedHint, LocalSource)>> {
+) -> std::result::Result<Option<(ScopedHint, LocalSource)>, ReplayError> {
     if !bytes.starts_with(LOCAL_HEADER) {
         return Ok(None);
     }
@@ -640,10 +669,10 @@ fn check_local_delta(
     project: &Project,
     source: &str,
     proof: &Proof,
-) -> Result<CheckedLocalEdit> {
+) -> std::result::Result<CheckedLocalEdit, ReplayError> {
     let owner = delta.project.owner();
     if proof.source_len() != source.len() || proof.project_stamp(project, owner)? != delta.from {
-        return Err("Clip history base changed".into());
+        return Err(ReplayError::BaseChanged);
     }
     let spans = proof.ranges(owner).ok_or(INVALID)?;
     let count = delta.text.len();
@@ -732,14 +761,16 @@ mod scoped_tests;
 
 #[cfg(test)]
 fn verify_result(bytes: &[u8], project: &Project, source: &str) -> Result<()> {
-    verify_result_cached(bytes, project, source).map(|_| ())
+    verify_result_cached(bytes, project, source)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 pub(super) fn verify_result_cached(
     bytes: &[u8],
     project: &Project,
     source: &str,
-) -> Result<Option<Proof>> {
+) -> std::result::Result<Option<Proof>, ReplayError> {
     let (expected, actual, proof) = if bytes.starts_with(LOCAL_HEADER) {
         let delta = decode_local(bytes)?;
         let proof = cold_proof(project, source)?;
@@ -749,7 +780,7 @@ pub(super) fn verify_result_cached(
         (decode(bytes)?.to, stamp(project, source), None)
     };
     if expected != actual {
-        return Err("Clip history checkpoint disagrees with its edit".into());
+        return Err(ReplayError::BaseChanged);
     }
     Ok(proof)
 }

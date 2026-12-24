@@ -140,7 +140,8 @@ fn open(path: &Path, create: bool) -> AppState {
 #[test]
 fn panel_warning_cursor_counts_the_candidate_once() {
     let fake = Fake::clip_fixture();
-    let mut next = String::from("@preset p | source: vst3, plugin: \"instrument\"\n");
+    let mut next =
+        String::from("@ocp \"0.1.0\"\n@preset p | source: vst3, plugin: \"instrument\"\n");
     for i in 0..50 {
         next.push_str(&format!(
             "@clip c{i} | length: 257/256q\n  - i | preset: p\n    C4 q\n  - i.Snare\n"
@@ -590,7 +591,7 @@ fn discovered_sample_pitch_and_crop_distinguish_renderable_audio_from_authored_s
         .to_string();
     copy.keep();
     let source = format!(
-        "@project\n  tempo: 120\n@clip hit | sample: \"{path}\", pitch: -2st\n@track row\n  clip: hit [0 - 1]\n"
+        "@ocp \"0.1.0\"\n@project\n  tempo: 120\n@clip hit | sample: \"{path}\", pitch: -2st\n@track row\n  clip: hit [0 - 1]\n"
     );
     let cropped = source.replace("pitch: -2st", "pitch: -2st, source_range: [0.1s - 0.4s]");
     let unsupported = cropped.replace("pitch: -2st", "pitch: -2st, tempo_follow: true");

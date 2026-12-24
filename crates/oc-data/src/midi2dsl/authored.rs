@@ -68,7 +68,7 @@ pub fn authored_import_with_channels(
     let properties = &score.properties;
     let mut project = Project {
         name: score.name.clone(),
-        version: score.ocp_version.clone(),
+        version: Some(oc_dsl::DSL_VERSION.to_owned()),
         clock: ProjectClockSpec {
             tempo: Some(properties.tempo),
             time_signature: Some(properties.time_signature),

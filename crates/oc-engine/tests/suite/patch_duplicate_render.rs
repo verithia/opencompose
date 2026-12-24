@@ -9,7 +9,7 @@ use oc_dsl::ast::{ParamValue, Project};
 use oc_engine::analysis;
 use oc_engine::render_cache::RenderCache;
 
-const SOURCE: &str = r#"@ocp "0.2.0"
+const SOURCE: &str = r#"@ocp "0.1.0"
 
 @project "Duplicate isolation"
   tempo: 120

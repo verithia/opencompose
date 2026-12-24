@@ -312,12 +312,10 @@ pub(super) fn changed_owners<'a>(previous: &'a Project, next: &'a Project) -> Ha
         })
     }
     let link_edits = authored_links(old).ne(authored_links(new));
-    let normalization_changed =
-        previous.properties.automation_normalization != next.properties.automation_normalization;
     for link in authored_links(old).chain(authored_links(new)) {
         let source_changed = match &link.source {
             ControlLinkSource::Lane { track, param } => {
-                normalization_changed || source_changed(previous, next, track, param)
+                source_changed(previous, next, track, param)
             }
             ControlLinkSource::PresetMacro { .. } => {
                 previous.presets != next.presets

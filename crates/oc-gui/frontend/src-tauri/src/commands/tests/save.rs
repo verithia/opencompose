@@ -12,7 +12,7 @@ use crate::commands::project::{
     save_with_retirement, snapshot_for_save, warm_preload_if_current, write_save,
 };
 
-const SONG: &str = "@project \"Save\"\n  tempo: 120\n";
+const SONG: &str = "@ocp \"0.1.0\"\n@project \"Save\"\n  tempo: 120\n";
 
 fn saved_state(label: &str) -> (TempDir, crate::state::AppState) {
     let dir = TempDir::new(label);

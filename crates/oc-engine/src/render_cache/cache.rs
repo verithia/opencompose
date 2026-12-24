@@ -182,6 +182,7 @@ impl RenderCache {
         plugin_instances: &mut HashMap<String, ClapInstance>,
         pass: RenderPass<'_>,
     ) -> Result<RenderedMaster, ScopedRenderError> {
+        self.admit_project_version(project)?;
         // Retained live CLAP owners may have failed since the last successful
         // render. A clean master is not permission to bypass their authority.
         for instance in plugin_instances.values() {
@@ -257,6 +258,13 @@ impl RenderCache {
         }
     }
 
+    fn admit_project_version(&mut self, project: &Project) -> Result<(), String> {
+        oc_dsl::version::resolve(project.ocp_version.as_deref())
+            .map(drop)
+            .inspect_err(|_| self.discard_cached_pcm())
+            .map_err(|error| error.to_string())
+    }
+
     fn render_scoped_inner(
         &mut self,
         project: &Project,
@@ -267,10 +275,6 @@ impl RenderCache {
         inputs: &mut PreparedInputs,
     ) -> Result<RenderedMaster, ScopedRenderError> {
         let state_files = &mut inputs.state_files;
-        project
-            .properties
-            .checked_automation_normalization()
-            .map_err(|error| error.to_string())?;
         let RenderPass {
             timeline,
             mut scope,
@@ -2597,6 +2601,7 @@ impl RenderCache {
         plugin_instances: &mut HashMap<String, ClapInstance>,
         request: RangeRenderRequest,
     ) -> Result<RangeRenderOutput, String> {
+        self.admit_project_version(project)?;
         let frames = validate_range(project, &request)?;
         let pass = RangeRenderPass {
             request: &request,

@@ -5,7 +5,7 @@ use crate::commands::synth::set_pattern_preset_blocking;
 
 use super::support::*;
 
-const SOURCE: &str = r#"@ocp "0.2.0"
+const SOURCE: &str = r#"@ocp "0.1.0"
 @project "pattern preset"
   tempo: 120
   time_signature: 4/4

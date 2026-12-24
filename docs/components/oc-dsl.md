@@ -5,6 +5,12 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
 ## What it owns
 
 - **Documents.** `authored::parse_document` reads the source with diagnostics. Use `authored::parse` for the project alone and `authored::serialize` for canonical text.
+- **Project versions.** Both grammars retain the written header, including
+  its absence. `version::resolve` maps that header to an admitted target and
+  musical rules. Use `check_edit` when replacing the source of the *same*
+  document. Validate before lowering or persistence. Only a save may use
+  `source_for_save` to supply an omitted declaration. See the
+  [release policy](../versioning.md).
 - **Editing.** Keep the authored project for placements, instrument definitions, source settings, names and undo history. Reconcile source edits against session identities before publication. Use `prepare_playback` on the staged candidate when you also need the identity watermark. The same session check protects scheduling and reserves IDs even when playback cannot represent the edit. Unchanged selectors must keep their receivers when inserts or outputs move.
   `Editor::with_preview_document` gives a source editor the staged project and
   the checked syntax of its canonical text. Take identities from the staged

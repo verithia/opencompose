@@ -9,7 +9,7 @@ use crate::commands::project::{open_project, save_file_inner, update_dsl_inner};
 
 /// A project whose text parses to exactly the document the loader installs.
 const HAND_WRITTEN: &str = r#"// hand-written: this comment must survive a save
-@ocp   "0.2.0"
+@ocp   "0.1.0"
 
 @project    "text fidelity"
       tempo:  120
@@ -24,7 +24,7 @@ const HAND_WRITTEN: &str = r#"// hand-written: this comment must survive a save
 
 /// A bare instrument: the loader injects its family default, so the document
 /// it installs no longer matches the text.
-const BARE_INSTRUMENT: &str = r#"@ocp "0.2.0"
+const BARE_INSTRUMENT: &str = r#"@ocp "0.1.0"
 
 @project "bare"
   tempo: 120
@@ -32,8 +32,7 @@ const BARE_INSTRUMENT: &str = r#"@ocp "0.2.0"
 @track lead | instrument: piano/acoustic_grand
 "#;
 
-/// A file written before the version header: the loader adds one, so the
-/// installed document no longer matches the text.
+/// Opening keeps the missing header implicit until the first successful save.
 const VERSIONLESS: &str = r#"// written before the version header
 @project "old"
   tempo: 120
@@ -93,27 +92,54 @@ fn an_injected_default_regenerates_the_source() {
 }
 
 #[test]
-fn an_added_version_regenerates_the_source() {
+fn a_versionless_score_is_stamped_on_save_without_reformatting() {
     let dir = TempDir::new("text-fidelity-version");
-    let (state, path) = open_from(&dir, "old.ocp", VERSIONLESS);
+    let source = VERSIONLESS.replace('\n', "\r\n");
+    let (state, path) = open_from(&dir, "old.ocp", &source);
+    assert_eq!(state.lock_inner().dsl_source, source);
+    assert!(state.lock_inner().project.ocp_version.is_none());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
 
+    let saved = crate::commands::save_document(None, &state, None).unwrap();
+    assert!(saved.published);
+    let stamped = source.replacen(
+        "@project",
+        &format!("@ocp \"{}\"\r\n@project", oc_dsl::DSL_VERSION),
+        1,
+    );
     let inner = state.lock_inner();
-    let header = format!("@ocp \"{}\"", oc_dsl::DSL_VERSION);
-    assert!(
-        inner.dsl_source.starts_with(&header),
-        "a versionless file was stamped with another format version:\n{}",
-        inner.dsl_source
-    );
-    assert_eq!(oc_dsl::parse(&inner.dsl_source).unwrap(), inner.project);
-    drop(inner);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), stamped);
+    assert_eq!(inner.dsl_source, stamped);
+    assert_eq!(oc_dsl::parse(&stamped).unwrap(), inner.project);
+    assert!(!inner.dirty);
+}
 
-    save_file_inner(None, &state).unwrap();
-    let written = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(written, state.lock_inner().dsl_source);
-    assert!(
-        !written.contains("written before the version header"),
-        "the upgrade rewrites the text, as it did before"
+#[test]
+fn unsupported_headers_are_inspectable_but_cannot_replace_or_edit_the_score() {
+    let dir = TempDir::new("score-version-refusal");
+    let (state, path) = open_from(&dir, "valid.ocp", HAND_WRITTEN);
+    let future = HAND_WRITTEN.replace(oc_dsl::DSL_VERSION, "9.9.9");
+    assert_eq!(
+        oc_dsl::parse(&future).unwrap().ocp_version.as_deref(),
+        Some("9.9.9")
     );
+
+    let mut inner = state.lock_inner();
+    let base = crate::commands::DocumentBase::capture(&inner);
+    let head = inner.undo.applied_level();
+    assert!(crate::commands::open_project(&mut inner, &future, None).is_err());
+    assert!(update_dsl_inner(future, &mut inner).is_err());
+    let without_header = HAND_WRITTEN
+        .lines()
+        .filter(|line| !line.starts_with("@ocp"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(update_dsl_inner(without_header, &mut inner).is_err());
+    assert_eq!(crate::commands::DocumentBase::capture(&inner), base);
+    assert_eq!(inner.undo.applied_level(), head);
+    assert_eq!(inner.dsl_source, HAND_WRITTEN);
+    assert!(!inner.dirty);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), HAND_WRITTEN);
 }
 
 #[test]

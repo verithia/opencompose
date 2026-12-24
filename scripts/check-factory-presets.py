@@ -31,6 +31,7 @@ from pathlib import Path
 import numpy as np
 
 REPO = Path(__file__).resolve().parent.parent
+PROJECT_VERSION = json.loads((REPO / "crates/oc-gui/frontend/package.json").read_text())["version"]
 PRESETS_TS = REPO / "crates/oc-gui/frontend/src/data/factoryPresets.ts"
 
 CATEGORIES = ("bass", "lead", "pad", "pluck", "keys", "brass", "fx")
@@ -134,7 +135,7 @@ def note_name(midi: int) -> str:
 def project_text(preset: Preset) -> str:
     notes = BASS_NOTES if preset.category == "bass" else PHRASE_NOTES
     lines = [
-        '@ocp "0.2.0"',
+        f'@ocp "{PROJECT_VERSION}"',
         "",
         f'@project "Factory probe {preset.name}"',
         f"  tempo: {TEMPO}",

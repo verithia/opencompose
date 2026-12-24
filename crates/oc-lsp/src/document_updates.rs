@@ -11,6 +11,8 @@ pub(crate) enum Admission {
     Change(DocumentVersion),
 }
 struct Slot {
+    /// Keep the last admitted declaration across incomplete source edits.
+    project_version: Option<oc_dsl::version::ResolvedVersion>,
     incarnation: Arc<()>,
     update: Arc<()>,
     version: DocumentVersion,
@@ -32,6 +34,7 @@ pub(crate) struct Documents {
 }
 #[derive(Clone)]
 pub(crate) struct UpdateLease {
+    project_version: Option<oc_dsl::version::ResolvedVersion>,
     uri: String,
     incarnation: Arc<()>,
     update: Arc<()>,
@@ -50,6 +53,7 @@ impl Documents {
                 self.slots.insert(
                     uri.to_owned(),
                     Slot {
+                        project_version: None,
                         incarnation: Arc::new(()),
                         update: Arc::new(()),
                         version,
@@ -73,6 +77,7 @@ impl Documents {
             }
         };
         let lease = UpdateLease {
+            project_version: slot.project_version,
             uri: uri.to_owned(),
             incarnation: slot.incarnation.clone(),
             update: slot.update.clone(),
@@ -93,6 +98,13 @@ impl Documents {
         self.cache.remove(uri);
         Some(lease)
     }
+    pub(crate) fn open_notice(&self, lease: &UpdateLease) -> Option<String> {
+        if lease.is_change || !self.current(lease) {
+            return None;
+        }
+        self.slots.get(&lease.uri)?.project_version?.notice()
+    }
+
     fn current(&self, lease: &UpdateLease) -> bool {
         self.slots.get(&lease.uri).is_some_and(|slot| {
             Arc::ptr_eq(&slot.incarnation, &lease.incarnation)
@@ -144,7 +156,7 @@ impl Backend {
             errors,
             warnings,
             signatures,
-        } = diagnostics::analyze_with_limits(source, limits);
+        } = diagnostics::analyze_with_limits(source, limits, lease.project_version);
         let uri = Url::parse(&lease.uri).ok();
         let mut protocol: Vec<Diagnostic> = errors
             .iter()
@@ -183,6 +195,13 @@ impl Backend {
             return None;
         }
         if let Some(slot) = documents.slots.get_mut(&lease.uri) {
+            if let diagnostics::CacheAdmission::Admitted {
+                project: Some(project),
+                ..
+            } = &cache
+            {
+                slot.project_version = oc_dsl::version::resolve(project.version.as_deref()).ok();
+            }
             slot.pending_parse_ok = parsed;
             if parsed {
                 slot.warnings = signatures;

@@ -122,7 +122,40 @@ impl Replay {
     }
 
     fn apply(&mut self, bytes: &[u8]) -> Result<Option<ScopedHint>, String> {
-        apply_cached(bytes, &mut self.project, &mut self.source, &mut self.proof)
+        match apply_cached(bytes, &mut self.project, &mut self.source, &mut self.proof) {
+            Err(delta::ReplayError::BaseChanged) => {
+                let (project, source) = alternate_header(&self.project, &self.source)
+                    .ok_or_else(|| delta::ReplayError::BaseChanged.to_string())?;
+                let mut alternate = Self::from_snapshot((project, source));
+                apply_cached(
+                    bytes,
+                    &mut alternate.project,
+                    &mut alternate.source,
+                    &mut alternate.proof,
+                )
+                .map_err(|error| error.to_string())?;
+                *self = alternate;
+                // Prior source ranges refer to a different header layout.
+                Ok(None)
+            }
+            result => result.map_err(|error| error.to_string()),
+        }
+    }
+
+    fn retain_written_header(&mut self, written: Option<&str>) -> Result<(), String> {
+        if let Some(written) = written
+            && self.project.version.is_none()
+        {
+            let resolved = oc_dsl::version::resolve(None).map_err(|error| error.to_string())?;
+            if resolved.number() == written
+                && let Some((project, source)) = alternate_header(&self.project, &self.source)
+            {
+                self.project = project;
+                self.source = source;
+                self.proof = None;
+            }
+        }
+        Ok(())
     }
 
     fn hint_from(
@@ -221,12 +254,25 @@ fn read_entry_checkpoint(bytes: &[u8]) -> Result<Replay, String> {
     let (patch, snapshot) = entry_parts(bytes)?;
     let snapshot = snapshot.ok_or("Clip history entry has no checkpoint")?;
     let (project, source) = decode_snapshot(snapshot)?;
-    let proof = delta::verify_result_cached(patch, &project, &source)?;
-    Ok(Replay {
-        project,
-        source,
-        proof,
-    })
+    match delta::verify_result_cached(patch, &project, &source) {
+        Ok(proof) => Ok(Replay {
+            project,
+            source,
+            proof,
+        }),
+        Err(delta::ReplayError::BaseChanged) => {
+            let (project, source) = alternate_header(&project, &source)
+                .ok_or("Clip history checkpoint disagrees with its edit")?;
+            let proof = delta::verify_result_cached(patch, &project, &source)
+                .map_err(|_| "Clip history checkpoint disagrees with its edit")?;
+            Ok(Replay {
+                project,
+                source,
+                proof,
+            })
+        }
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 pub(super) fn encode_head(doc: &ClipDocument, source: &str) -> Result<String, String> {
@@ -402,6 +448,26 @@ pub(super) fn prepare_history(
     Ok(verified.prepare(project, None))
 }
 
+/// Change only the spelling introduced by a bookkeeping save. History still
+/// checks the exact base and result of the original edit in either spelling.
+fn alternate_header(
+    project: &authored::Project,
+    source: &str,
+) -> Option<(authored::Project, String)> {
+    let mut alternate = project.clone();
+    let source = if let Some(written) = project.version.as_deref() {
+        alternate.version = None;
+        oc_dsl::version::source_before_stamp(source, Some(written))?
+    } else {
+        let version = oc_dsl::version::resolve(None).ok()?;
+        alternate.version = Some(version.number().to_owned());
+        oc_dsl::version::source_for_save(source, None)
+            .ok()?
+            .into_owned()
+    };
+    Some((alternate, source))
+}
+
 /// Called after the existing history stamps verified both endpoints. Never
 /// trust a local replay until its typed owner matches the refreshed source.
 pub(super) fn prepare_step(
@@ -487,15 +553,32 @@ pub(super) fn apply_step(
     let mut project = current.project.clone();
     let mut proof = current.integrity().cloned();
     let (payload, _) = entry_parts(bytes)?;
-    if let Some((hint, parts)) = delta::apply_local(payload, &mut project, text, &mut proof)? {
-        let owner = hint.owner;
-        let next =
-            Candidate::replay_scoped(current, text, project, ReplayText::Local(parts), Some(hint))?;
-        return Ok((next, Some(owner)));
+    match delta::apply_local(payload, &mut project, text, &mut proof) {
+        Ok(Some((hint, parts))) => {
+            let owner = hint.owner;
+            let next = Candidate::replay_scoped(
+                current,
+                text,
+                project,
+                ReplayText::Local(parts),
+                Some(hint),
+            )?;
+            return Ok((next, Some(owner)));
+        }
+        Ok(None) | Err(delta::ReplayError::BaseChanged) => {}
+        Err(error) => return Err(error.to_string()),
     }
-    let mut source = replay_copy(text);
-    apply_cached(bytes, &mut project, &mut source, &mut proof)?;
-    Ok((prepare_step(current, text, project, source)?, None))
+    let mut replay = Replay {
+        project,
+        source: replay_copy(text),
+        proof,
+    };
+    replay.apply(bytes)?;
+    replay.retain_written_header(current.project.version.as_deref())?;
+    Ok((
+        prepare_step(current, text, replay.project, replay.source)?,
+        None,
+    ))
 }
 
 #[cfg(test)]
@@ -504,7 +587,9 @@ pub(super) fn apply_history(
     project: &mut authored::Project,
     source: &mut String,
 ) -> Result<(), String> {
-    apply_cached(bytes, project, source, &mut None).map(|_| ())
+    apply_cached(bytes, project, source, &mut None)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 fn apply_cached(
@@ -512,7 +597,7 @@ fn apply_cached(
     project: &mut authored::Project,
     source: &mut String,
     proof: &mut Option<delta::Proof>,
-) -> Result<Option<ScopedHint>, String> {
+) -> Result<Option<ScopedHint>, delta::ReplayError> {
     let (bytes, _) = entry_parts(bytes)?;
     if delta::is_delta(bytes) {
         delta::apply_cached(bytes, project, source, proof)
@@ -808,6 +893,7 @@ impl UndoStack {
             let journal = self.journal.as_ref().ok_or("No history journal")?;
             let (anchor, mut replay) = seek_replay_anchor(journal, applied, level, live)?;
             replay_journal(journal, anchor, level, &mut replay)?;
+            replay.retain_written_header(current.project.version.as_deref())?;
             let candidate = prepare_history(replay.project, replay.source)?;
             candidate.check_retained_score(current)?;
             self.reload_window(level).map_err(|e| e.to_string())?;
@@ -854,6 +940,7 @@ impl UndoStack {
                 apply(&entry.inverse)?;
             }
         }
+        replay.retain_written_header(current.project.version.as_deref())?;
         hint = hint.and_then(|hint| replay.hint_from(current, text, hint.owner));
         let candidate = Candidate::replay_scoped(
             current,

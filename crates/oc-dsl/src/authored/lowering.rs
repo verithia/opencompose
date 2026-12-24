@@ -19,6 +19,8 @@ pub enum ScorePurpose {
 
 #[derive(Debug, thiserror::Error)]
 pub enum LowerError {
+    #[error(transparent)]
+    Version(#[from] crate::version::VersionError),
     #[error("invalid project snapshot")]
     InvalidProject,
     #[error("unknown bus {0}")]
@@ -481,6 +483,7 @@ impl Checked {
 
 impl Project {
     fn checked_for_lowering(&self) -> Result<CheckedProject<'_>> {
+        crate::version::resolve(self.version.as_deref())?;
         let last_id = self
             .checked_last_id()
             .map_err(|_| LowerError::InvalidProject)?;

@@ -17,7 +17,7 @@ use super::support::*;
 #[test]
 fn rest_events_reach_the_gui_as_pitch_placeholders() {
     let project = oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "Rests"
   tempo: 120
   time_signature: 4/4
@@ -468,7 +468,9 @@ fn project_replacement_clears_old_edit_transactions() {
         crate::state::PluginAutomationGesture {
             history_owner,
             owner: None,
-            old_project: inner.project.clone(),
+            baseline: crate::state::AutomationGestureBaseline::Hosted(Box::new(
+                inner.project.clone(),
+            )),
             track_index: 0,
             lane_param: "cutoff".into(),
         },
@@ -2966,7 +2968,7 @@ fn test_embed_vst3_state_updates_vst3_params() {
 
 fn synth_automation_project() -> ast::Project {
     oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "Automation"
   tempo: 120
   time_signature: 4/4
@@ -3070,7 +3072,7 @@ fn removing_synth_automation_is_one_undo_entry() {
     // Start from an authored lane so this checks removal alone; the removal's
     // own single command is the only entry involved.
     inner.project = oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "Automation"
   tempo: 120
   time_signature: 4/4
@@ -3138,84 +3140,6 @@ fn synth_automation_rejects_missing_targets_and_bad_values() {
     end_synth_param_gesture_inner(&mut inner, "Lead", "filter.cutoff").unwrap();
     assert!(end_synth_param_gesture_inner(&mut inner, "Lead", "filter.cutoff").is_err());
     assert!(remove_synth_param_automation_inner(&mut inner, 0, "filter.cutoff").is_err());
-}
-
-#[test]
-fn first_synth_automation_write_migrates_legacy_lanes_and_stamps_the_table() {
-    let mut inner = test_state();
-    // A lane written by the old editor: 1.0 selected filter model 2.
-    inner.project = oc_dsl::parse(
-        r#"@ocp "0.2.0"
-@project "Automation"
-  tempo: 120
-  time_signature: 4/4
-
-@preset Lead
-  source: builtin
-  plugin: "builtin.open_synth"
-  params: {filter.model: 2}
-
-@track Lead | instrument: synth/lead_saw, preset: Lead
-  automation: pluginparam_66696c7465722e6d6f64656c { 1:1=1 }
-  automation: pluginparam_66696c7465722e6375746f6666 { 1:1=200Hz }
-"#,
-    )
-    .unwrap();
-    assert!(
-        !inner
-            .project
-            .properties
-            .uses_wide_automation_normalization()
-    );
-
-    let before_begin = inner.project.clone();
-    begin_synth_param_gesture_inner(&mut inner, "Lead", 0, "filter.model").unwrap();
-    assert_eq!(
-        inner.project, before_begin,
-        "begin alone must not migrate the document"
-    );
-    // New points use the widened positions; the migrated point keeps model 2.
-    update_synth_param_gesture_inner(
-        &mut inner,
-        "Lead",
-        "filter.model",
-        3.0 / 11.0,
-        None,
-        ast::BarBeat::new(1, 2, 0),
-    )
-    .unwrap();
-
-    assert_eq!(
-        inner.project.properties.automation_normalization,
-        Some(ast::WIDE_AUTOMATION_NORMALIZATION)
-    );
-    let migrated = inner.project.tracks[0].automation_lane(0).unwrap().points[0]
-        .value
-        .as_f64()
-        .unwrap();
-    assert!(
-        (migrated - 2.0 / 11.0).abs() < 1e-12,
-        "migrated to {migrated}"
-    );
-    // A point written in the patch's own unit is table independent.
-    assert!(
-        matches!(
-            inner.project.tracks[0].automation_lane(1).unwrap().points[0].value,
-            ast::ParamValue::Frequency(value) if value == 200.0
-        ),
-        "a physical point keeps its unit"
-    );
-
-    end_synth_param_gesture_inner(&mut inner, "Lead", "filter.model").unwrap();
-
-    let text = oc_dsl::serialize(&inner.project);
-    assert!(text.contains("automation_normalization: 2"), "{text}");
-    let reparsed = oc_dsl::parse(&text).unwrap();
-    assert_eq!(oc_dsl::serialize(&reparsed), text);
-    assert_eq!(
-        reparsed.properties.automation_normalization,
-        Some(ast::WIDE_AUTOMATION_NORMALIZATION)
-    );
 }
 
 fn decode_state_hex(hex: &str) -> Vec<u8> {

@@ -873,6 +873,8 @@ export interface ResolvedClock {
 export interface ProjectSnapshot {
   resolved_clock?: ResolvedClock | null;
   workspace_scope?: ProjectWorkspaceScope;
+  /** Reported on opening a project with no written version. */
+  assumed_version?: string;
   /** Revision at installation, stable through edits and saves. */
   document_start?: number;
   workspace_epoch?: number;
@@ -880,6 +882,7 @@ export interface ProjectSnapshot {
   save_epoch?: number;
   authored?: {
     project: {
+      version?: string | null;
       tracks: { id: number; name: string; placements: { id: number; name?: string | null }[] }[];
       buses: unknown[];
     };

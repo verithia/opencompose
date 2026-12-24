@@ -10,7 +10,7 @@ use crate::state::{AppState, TRANSACTION_BLOCKS_REPLACEMENT};
 
 use super::support::{TempDir, make_track, state_with_project};
 
-const SONG: &str = r#"@ocp "0.2.0"
+const SONG: &str = r#"@ocp "0.1.0"
 
 @project "open guard song"
   tempo: 120

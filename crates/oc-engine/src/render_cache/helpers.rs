@@ -611,7 +611,7 @@ pub(super) fn source_clock_fingerprint(project: &Project) -> u64 {
             p.swing,
             &p.swing_subdivision,
             p.mpe,
-            p.automation_normalization,
+            oc_dsl::version::resolve(project.ocp_version.as_deref()).map(|v| v.rules()),
         ),
     );
     hash

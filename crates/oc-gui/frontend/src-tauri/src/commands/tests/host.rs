@@ -1227,7 +1227,7 @@ fn review_preview_latency() {
 
     // One OpenSynth pad: a short project with an audition phrase heavy enough
     // that rendering the whole phrase up front is visible.
-    const DEFAULT_PROJECT: &str = r#"@ocp "0.2.0"
+    const DEFAULT_PROJECT: &str = r#"@ocp "0.1.0"
 @project "Preview latency"
   tempo: 120
 @preset heavy_pad

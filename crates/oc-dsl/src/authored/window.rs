@@ -33,7 +33,6 @@ impl Project {
             time_sig_map: c.time_sig_map.clone(),
             key_map: c.key_map.clone(),
             export: self.export,
-            automation_normalization: Some(crate::ast::WIDE_AUTOMATION_NORMALIZATION),
             ..defaults
         }
     }

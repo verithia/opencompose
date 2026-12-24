@@ -209,7 +209,7 @@ fn seed(device: &str) -> &'static str {
 }
 
 fn preset_document() -> String {
-    r#"@ocp "0.2.0"
+    r#"@ocp "0.1.0"
 
 @project "device preset probe"
   tempo: 120

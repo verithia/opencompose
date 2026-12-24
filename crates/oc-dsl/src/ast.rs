@@ -168,41 +168,6 @@ pub struct ProjectProperties {
     pub control_sources: Vec<ControlSource>,
     /// One-to-many control links learned from a CC, macro or lane.
     pub control_links: Vec<ControlLink>,
-    /// Normalized automation table the stored synth lanes were written
-    /// against. Missing is the original table (version 1); version 2 is the
-    /// widened table where every engine enum spans the whole 0..1 domain.
-    /// The engine itself always exposes the current table, so only the
-    /// interpreter needs this; macros and agent writes get the full domain.
-    pub automation_normalization: Option<u8>,
-}
-
-/// The table version new lanes are written against.
-pub const WIDE_AUTOMATION_NORMALIZATION: u8 = 2;
-
-impl ProjectProperties {
-    /// Version of the normalized automation table stored lanes use.
-    pub fn automation_normalization_version(&self) -> u8 {
-        self.automation_normalization.unwrap_or(1)
-    }
-
-    /// Resolve the stored table, refusing unsupported versions before evaluation.
-    pub fn checked_automation_normalization(
-        &self,
-    ) -> Result<
-        crate::automation_normalization::AutomationNormalization,
-        crate::automation_normalization::NormalizationVersionError,
-    > {
-        crate::automation_normalization::AutomationNormalization::from_optional(
-            self.automation_normalization,
-        )
-    }
-
-    /// Whether stored lanes use the supported widened table.
-    /// Unsupported versions require the checked accessor at input boundaries.
-    pub fn uses_wide_automation_normalization(&self) -> bool {
-        self.checked_automation_normalization()
-            == Ok(crate::automation_normalization::AutomationNormalization::Wide)
-    }
 }
 
 /// Exported WAV sample format.
@@ -585,7 +550,6 @@ impl Default for ProjectProperties {
             live_resample: None,
             control_sources: vec![],
             control_links: vec![],
-            automation_normalization: None,
         }
     }
 }
@@ -4116,12 +4080,6 @@ pub struct ProjectPropertiesWire {
     pub control_sources: Vec<ControlSource>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub control_links: Vec<ControlLink>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::automation_normalization::deserialize_optional"
-    )]
-    pub automation_normalization: Option<u8>,
 }
 
 impl ProjectPropertiesWire {
@@ -4147,7 +4105,6 @@ impl ProjectPropertiesWire {
             live_resample: properties.live_resample,
             control_sources: properties.control_sources.clone(),
             control_links: properties.control_links.clone(),
-            automation_normalization: properties.automation_normalization,
         }
     }
 
@@ -4173,7 +4130,6 @@ impl ProjectPropertiesWire {
             live_resample: self.live_resample,
             control_sources: self.control_sources,
             control_links: self.control_links,
-            automation_normalization: self.automation_normalization,
         };
         (properties, self.audio_clips)
     }
@@ -4212,8 +4168,8 @@ pub struct ProjectWire {
     pub groups: Vec<ClipGroup>,
 }
 
-impl ProjectWire {
-    fn from_project(project: &Project) -> Self {
+impl From<&Project> for ProjectWire {
+    fn from(project: &Project) -> Self {
         let audio_clips = project
             .audio_clips()
             .into_iter()
@@ -4237,7 +4193,7 @@ impl ProjectWire {
 
 impl Serialize for Project {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        ProjectWire::from_project(self).serialize(serializer)
+        ProjectWire::from(self).serialize(serializer)
     }
 }
 

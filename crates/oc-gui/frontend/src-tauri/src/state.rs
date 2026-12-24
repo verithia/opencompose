@@ -45,6 +45,7 @@ use crate::midi_live::MidiLive;
 mod audio_export;
 pub(crate) use audio_export::{AudioExport, ExportAdmission};
 mod automation_history;
+pub(crate) use automation_history::ScoreAutomationEdit;
 pub(crate) mod clip_document;
 mod history_journal;
 mod undo_gestures;
@@ -1564,6 +1565,7 @@ pub struct AppStateInner {
     pub dsl_source: oc_dsl::authored::Shared<String>,
     pub(crate) score_edit_reply:
         std::cell::RefCell<Option<crate::commands::shared::ScoreEditReceipt>>,
+    pub(crate) score_automation_source: Option<crate::commands::shared::ScoreAutomationSource>,
     pub(crate) snapshot_clock: std::cell::RefCell<Option<crate::commands::shared::SnapshotClock>>,
     pub file_path: Option<PathBuf>,
     /// Installation revision, stable through saves and edits.
@@ -1686,9 +1688,19 @@ pub struct PluginAutomationGesture {
     pub history_owner: UndoGestureToken,
     /// None selects the tokenless legacy endpoint protocol.
     pub owner: Option<UndoGestureToken>,
-    pub old_project: Project,
+    pub(crate) baseline: AutomationGestureBaseline,
     pub track_index: usize,
     pub lane_param: String,
+}
+
+pub(crate) enum AutomationGestureBaseline {
+    Hosted(Box<Project>),
+    Synth {
+        track_name: String,
+        preset_index: usize,
+        content_epoch: u64,
+        inherited_audition: Option<Box<crate::audio::InheritedSynthAudition>>,
+    },
 }
 
 /// One open mixer fader drag: its target (`track:N` or `master`) and the
@@ -1898,6 +1910,7 @@ impl AppState {
                 project,
                 dsl_source: dsl_source.into(),
                 score_edit_reply: Default::default(),
+                score_automation_source: None,
                 snapshot_clock: Default::default(),
                 file_path: None,
                 document_start: 0,
@@ -2082,6 +2095,7 @@ impl AppStateInner {
         if self.authored.is_none() {
             oc_dsl::instruments::apply_defaults(&mut self.project);
             self.dsl_source = oc_dsl::serialize(&self.project).into();
+            crate::commands::shared::ScoreAutomationSource::bind(self);
         }
         self.dirty = true;
         let duration = self.refresh_document_audio(edit);

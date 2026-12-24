@@ -1,7 +1,10 @@
 //! Owner-scoped synth mutations and automation, admitted under the document lock.
 
 use super::*;
-use crate::state::{AppStateInner, UndoGestureToken};
+use crate::state::{
+    AppStateInner, AutomationGestureBaseline, ScoreAutomationEdit, UndoGestureToken,
+};
+use oc_dsl::diff::TrackAutomationEdit;
 
 pub(super) struct PresetParameterBatch {
     pub(super) name: String,
@@ -326,8 +329,19 @@ fn begin_owned_synth_param_gesture_inner(
     track_index: usize,
     param_key: &str,
 ) -> Result<UndoGestureToken, String> {
+    begin_synth_recording(inner, preset_name, track_index, param_key, true)
+}
+
+pub(super) fn begin_synth_recording(
+    inner: &mut AppStateInner,
+    preset_name: &str,
+    track_index: usize,
+    param_key: &str,
+    expose_owner: bool,
+) -> Result<UndoGestureToken, String> {
+    inner.require_score()?;
     inner.refuse_in_preview()?;
-    validate_synth_automation_track(inner, preset_name, track_index)?;
+    let preset_index = validate_synth_automation_track(inner, preset_name, track_index)?;
     let param_key = param_key.trim();
     if param_key.is_empty() {
         return Err("Synth parameter name cannot be empty".into());
@@ -351,8 +365,16 @@ fn begin_owned_synth_param_gesture_inner(
         .map_err(|error| error.to_string())?;
     let gesture = crate::state::PluginAutomationGesture {
         history_owner: token.clone(),
-        owner: Some(token.clone()),
-        old_project: inner.project.clone(),
+        owner: expose_owner.then(|| token.clone()),
+        baseline: AutomationGestureBaseline::Synth {
+            track_name: inner.project.tracks[track_index].name.clone(),
+            preset_index,
+            content_epoch: inner.content_epoch,
+            inherited_audition: (!expose_owner)
+                .then(|| inner.audio.capture_inherited_synth(&inner.project))
+                .flatten()
+                .map(Box::new),
+        },
         track_index,
         lane_param: plugin_automation_lane_name(param_key),
     };
@@ -393,7 +415,7 @@ pub fn update_owned_synth_param_gesture(
     position: ast::BarBeat,
     token: UndoGestureToken,
     state: State<AppState>,
-) -> Result<ProjectSnapshot, String> {
+) -> Result<crate::commands::clip_reply::EditReply, String> {
     let mut inner = state.lock_inner();
     update_owned_synth_param_gesture_inner(
         &mut inner,
@@ -406,7 +428,7 @@ pub fn update_owned_synth_param_gesture(
             token: &token,
         },
     )?;
-    Ok(snapshot(&inner))
+    Ok(crate::commands::shared::score_automation_reply(&inner))
 }
 }
 
@@ -451,57 +473,75 @@ pub(super) fn publish_synth_recording_point(
     let gesture = synth_recording_session(inner, preset_name, param_key, point.owner)?;
     let history_owner = gesture.history_owner.clone();
     let track_index = gesture.track_index;
-    let lane_param = gesture.lane_param.clone();
-    let original_track = gesture
-        .old_project
-        .tracks
-        .get(track_index)
-        .map(|track| &track.name);
-    if inner
+    let AutomationGestureBaseline::Synth {
+        track_name,
+        preset_index,
+        ..
+    } = &gesture.baseline
+    else {
+        return Err("Automation gesture target changed".into());
+    };
+    let track = inner
         .project
         .tracks
         .get(track_index)
-        .map(|track| &track.name)
-        != original_track
-    {
-        return Err("Automation gesture target changed".into());
-    }
-    validate_synth_automation_track(inner, preset_name, track_index)?;
+        .filter(|track| track.name == *track_name && track.preset.as_deref() == Some(preset_name))
+        .ok_or("Automation gesture target changed")?;
+    let preset = inner
+        .project
+        .presets
+        .get(*preset_index)
+        .filter(|preset| {
+            preset.name == preset_name && preset.plugin.as_deref() == Some("builtin.open_synth")
+        })
+        .ok_or("Automation gesture target changed")?;
     if !point.normalized.is_finite() {
         return Err("Automation value is not finite".into());
     }
     if point.physical.is_some_and(|physical| !physical.is_finite()) {
         return Err("Parameter value is not finite".into());
     }
-    // The normalization upgrade, physical patch and lane point publish as one
-    // candidate; a refused first point cannot leave a migration-only mutation.
-    let mut candidate = inner.project.clone();
-    oc_dsl::timing::ProjectClock::new(&candidate.properties)?.quarter_notes_at(&point.position)?;
-    upgrade_synth_automation_normalization(&mut candidate);
-    if let Some(physical) = point.physical {
-        apply_preset_params(
-            &mut candidate,
-            preset_name,
-            vec![(param_key.trim().to_owned(), Some(physical.to_string()))],
-        )?;
-    }
-    upsert_plugin_automation_point(
-        &mut candidate,
+    oc_dsl::timing::ProjectClock::new(&inner.project.properties)?
+        .quarter_notes_at(&point.position)?;
+    let param_key = param_key.trim();
+    let updated_preset = if let Some(physical) = point.physical {
+        if !oc_dsl::parser::is_parameter_key(param_key) {
+            return Err(format!("Invalid preset parameter key {param_key:?}"));
+        }
+        let value = parse_param_value(&physical.to_string())?;
+        crate::device_catalog::validate_synth_value(param_key, &value)?;
+        let mut updated = preset.clone();
+        apply_preset_param(&mut updated, param_key.to_owned(), Some(value));
+        (updated != *preset).then_some((*preset_index, updated))
+    } else {
+        None
+    };
+    let lane_param = &gesture.lane_param;
+    let slot = TrackAutomationEdit::lane_slot(track, lane_param);
+    let previous_lane = slot.and_then(|slot| track.clips[slot].as_automation());
+    let mut lane = previous_lane
+        .cloned()
+        .unwrap_or_else(|| ast::AutomationLane {
+            param: lane_param.clone(),
+            ..Default::default()
+        });
+    upsert_plugin_lane_point(&mut lane, point.position, point.normalized);
+    let edit = ScoreAutomationEdit {
         track_index,
-        &lane_param,
-        point.position,
-        point.normalized,
-    )?;
-    inner.publish_owned_automation_candidate(
+        lane_slot: slot,
+        lane,
+        preset: updated_preset,
+    };
+    inner.publish_scoped_score_automation(
         &history_owner,
-        candidate,
+        edit,
         UndoEdit::new("synth parameter automation", UndoScope::Automation)
             .with_scope(UndoScope::Preset),
     )?;
     if let Some(physical) = point.physical {
         inner
             .audio
-            .update_live_synth(preset_name, param_key.trim(), physical);
+            .update_live_synth(preset_name, param_key, physical);
     }
 
     Ok(())
@@ -527,7 +567,7 @@ fn end_owned_synth_param_gesture_inner(
     let closed = finish_synth_recording(inner, preset_name, param_key, Some(token))?;
     Ok(OwnedSynthGestureEnd {
         closed,
-        snapshot: crate::commands::score_ipc::parameter_gesture_close(inner),
+        snapshot: crate::commands::shared::score_automation_close(inner),
     })
 }
 pub(super) fn finish_synth_recording(
@@ -558,10 +598,20 @@ pub(super) fn finish_synth_recording(
         .plugin_automation_gestures
         .remove(&key)
         .expect("the exact session was checked under this lock");
-    if owner.is_none() && session.old_project != inner.project {
-        inner
-            .audio
-            .invalidate_inherited_live_synth(&session.old_project, &inner.project);
+    let AutomationGestureBaseline::Synth {
+        content_epoch,
+        inherited_audition,
+        ..
+    } = session.baseline
+    else {
+        unreachable!("the gesture key selects a synth session");
+    };
+    if owner.is_none() && content_epoch != inner.content_epoch {
+        if let Some(before) = inherited_audition {
+            inner
+                .audio
+                .invalidate_changed_synth_inheritance(*before, &inner.project);
+        }
         inner.audio.mark_dirty();
         inner.audio.preload_project(&inner.project);
     }

@@ -16,7 +16,7 @@ use crate::commands::sections::parse_position;
 use crate::commands::shared::resync_with_undo;
 use crate::state::{UndoEdit, UndoScope};
 
-const REPEATED: &str = r#"@ocp "0.2.0"
+const REPEATED: &str = r#"@ocp "0.1.0"
 
 @project "repeat"
   tempo: 120
@@ -34,7 +34,7 @@ const REPEATED: &str = r#"@ocp "0.2.0"
   repeat: 3
 "#;
 
-const SONG: &str = r#"@ocp "0.2.0"
+const SONG: &str = r#"@ocp "0.1.0"
 
 @project "markers"
   tempo: 120
