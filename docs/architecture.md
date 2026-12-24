@@ -146,9 +146,15 @@ and hosted inserts keep their ordered processing and teardown.
 The mix stays 32-bit float until the WAV writer. If the project declares
 `loudness:`, `oc_engine::render` measures the finished mix and applies the gain
 in up to two deterministic passes, each starting from the unmodified mix and
-each followed by the master limiter at a −1 dBFS true-peak ceiling. The report
-per pass is available to the caller, so a shortfall is visible instead of
-silent.
+each followed by the master limiter at a −1 dBTP ceiling. The correction
+passes reuse one scratch buffer. `normalise_loudness` reports achieved LUFS,
+residual and gain reduction per pass. A peak between samples can engage
+the limiter even if the largest individual sample is below the ceiling.
+
+Integrated loudness uses the stricter of the absolute −70 LUFS gate and
+the relative gate on the final pass. At end of input the peak interpolator
+alone receives 31 zero frames to finish its filter history. Duration,
+sample peaks, RMS and loudness count only original frames.
 
 Sample rate is a property of the render, not of the project: `ocp render`
 defaults to 44.1 kHz and accepts 8 kHz to 192 kHz, the range the sampler runs.
