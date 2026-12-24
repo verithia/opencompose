@@ -161,6 +161,12 @@ loads, and duplicate names keep the first file with a warning.
 OpenSynth has three oscillators (A, B and C), a sub oscillator, a noise source
 and a ring modulator.
 
+Waveform automation can switch between sine, saw, square, triangle and
+wavetable. Granular and spectral oscillators need a source sample in the
+patch. To switch to or from either engine, load a prepared preset at the
+change. If the sample cannot be loaded, the error identifies oscillator A,
+B or C so you can check that oscillator's source.
+
 | Key | Meaning |
 |---|---|
 | `osc.<x>.waveform` | `0` sine, `1` saw, `2` square, `3` triangle, `4` wavetable, `5` granular, `6` spectral |
