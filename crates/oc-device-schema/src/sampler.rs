@@ -1,4 +1,12 @@
-//! Shared controls for sample-region envelopes.
+//! Shared sampler preset keys and sample-region controls.
+
+pub const SAMPLER_PLUGIN_ID: &str = "builtin.sampler";
+
+/// Source keys in the precedence order used by the sampler.
+pub const SOURCE_KEYS: [&str; 3] = [SFZ_TEXT, SFZ_FILE, SAMPLE_FILE];
+pub const SFZ_TEXT: &str = "sampler.sfz_text";
+pub const SFZ_FILE: &str = "sampler.sfz_file";
+pub const SAMPLE_FILE: &str = "sampler.sample_file";
 
 use crate::{ParamCurve, ParamKind, ParamSchema, ParamUnit};
 

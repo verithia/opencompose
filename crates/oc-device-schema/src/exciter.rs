@@ -10,7 +10,7 @@ use crate::{
 pub const AMOUNT: ParamSchema = with_description(
     param("amount", "Amount", Percent, 0.0, 100.0, 50.0, Linear)
         .bind(DspBinding::PercentToFraction),
-    "Level of the synthesised air band; zero is exact silence.",
+    "Level of the wet-only air band. Use a parallel return to keep the dry signal. Zero gives silence.",
 );
 pub const DRIVE: ParamSchema = with_description(
     param("drive", "Drive", Db, 0.0, 24.0, 6.0, Linear),
