@@ -7,10 +7,11 @@ use crate::render_memory::{BLOCK_FRAMES, PcmBudget};
 use crate::render_parallel::RenderWorkerOptions;
 use oc_dsl::ast::{Effect, EffectType};
 use std::ops::Range;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub(super) mod batches;
 mod program;
+mod repeats;
 pub(super) use program::{Inputs, Program};
 #[cfg(test)]
 mod hosted_tests;
@@ -23,7 +24,30 @@ pub(crate) fn disk_pool() -> &'static ScratchDisk {
     DISK.get_or_init(|| ScratchDisk::for_pool(DISK_BYTES, "render"))
 }
 
+pub(super) struct PreparedMix {
+    graph: AudioGraph,
+    repeats: repeats::Repeats,
+}
+
+impl PreparedMix {
+    pub(super) fn new(
+        program: &Program<'_>,
+        project: &Project,
+        graph: AudioGraph,
+        frames: usize,
+        cancel: Option<&render_cancel::CancelToken>,
+    ) -> Result<Self, String> {
+        let repeats = repeats::plan(program, project, &graph, frames, cancel)?;
+        Ok(Self { graph, repeats })
+    }
+
+    pub(super) fn borrows_pcm(&self, track: usize) -> bool {
+        self.repeats.borrowed[track]
+    }
+}
+
 pub(super) struct Plan<'a> {
+    pub(super) mix: Option<PreparedMix>,
     pub(super) program: Program<'a>,
     pub(super) frames: u64,
     pub(super) batches: Vec<Vec<usize>>,
@@ -136,11 +160,15 @@ fn independent_tracks(project: &Project) -> bool {
 }
 
 struct TrackPcm {
-    spans: Vec<StoredSpan>,
+    /// Spans and file offsets stay in the source clock. A repeated placement
+    /// owns only a time shift and a clipped timeline.
+    spans: Arc<[StoredSpan]>,
+    offset: usize,
     timeline: Range<usize>,
     width: SourceWidth,
 }
 
+#[derive(Clone)]
 struct StoredSpan {
     file_frame: usize,
     timeline: Range<usize>,
@@ -199,7 +227,8 @@ impl<'a> MixInputs<'a> {
             .map(|samples| TrackPcm {
                 timeline: 0..samples.len() / 2,
                 width: SourceWidth::of_buffer(samples),
-                spans: Vec::new(),
+                spans: Arc::default(),
+                offset: 0,
             })
             .collect();
         Some(Self {
@@ -243,7 +272,25 @@ fn source_feed_ranges(
     capture: Option<&crate::graph::StemCapture>,
 ) -> Vec<Range<usize>> {
     let spans = tracks.iter().map(|track| track.timeline.clone()).collect();
-    graph.plan_source_feeds(spans, eligible(project), capture.is_some())
+    // Master automation cannot wake an unrelated upstream insert. For
+    // native origin mixes retain every non-static bus and its downstream
+    // routes. Only permanently unfed, zero-preserving branches may sleep.
+    let static_mix = eligible(project);
+    let required = (!static_mix && capture.is_none() && exact_prefix(project)).then(|| {
+        project
+            .buses
+            .iter()
+            .filter(|bus| {
+                !bus.automation.is_empty()
+                    || bus
+                        .effects
+                        .iter()
+                        .any(|fx| fx.effect_type == EffectType::Multiband)
+            })
+            .map(|bus| bus.name.as_str())
+            .collect()
+    });
+    graph.plan_source_feeds(spans, static_mix, capture.is_some(), required.as_ref())
 }
 
 fn apply_track_gain(
@@ -277,7 +324,8 @@ fn apply_track_gain(
 impl TrackPcm {
     fn empty() -> Self {
         Self {
-            spans: Vec::new(),
+            spans: Arc::default(),
+            offset: 0,
             timeline: 0..0,
             width: SourceWidth::Mono,
         }
@@ -291,7 +339,8 @@ impl TrackPcm {
                 first.timeline.start..last.timeline.end
             });
         Self {
-            spans,
+            spans: spans.into(),
+            offset: 0,
             timeline,
             width,
         }
@@ -362,17 +411,7 @@ impl TrackPcm {
         if let Some(timeline) = current {
             store(timeline)?;
         }
-        let timeline = spans
-            .first()
-            .zip(spans.last())
-            .map_or(0..0, |(first, last)| {
-                first.timeline.start..last.timeline.end
-            });
-        Ok(Self {
-            spans,
-            timeline,
-            width,
-        })
+        Ok(Self::from_parts(spans, width))
     }
 
     fn read(
@@ -383,6 +422,12 @@ impl TrackPcm {
     ) -> Result<(), String> {
         buffer.resize(frames.len() * 2, 0.0);
         buffer.fill(0.0);
+        let output_start = frames.start;
+        let frames = frames.start.saturating_sub(self.offset)
+            ..frames
+                .end
+                .min(self.timeline.end)
+                .saturating_sub(self.offset);
         if frames.is_empty() {
             return Ok(());
         }
@@ -399,7 +444,7 @@ impl TrackPcm {
                 span.file_frame + (start - span.timeline.start),
                 end - start,
                 |at, pcm| {
-                    let write = (start - frames.start + at) * 2;
+                    let write = (start + self.offset - output_start + at) * 2;
                     buffer[write..write + pcm.len()].copy_from_slice(pcm);
                 },
             )?;
@@ -571,7 +616,16 @@ impl RenderCache {
         let mut file_frame = 0usize;
         // Source batches discover latency as they run. Track gain operates
         // before routing and does not need those latency results.
-        let mut graph = self.graph_for(expanded, self.sample_rate, None)?;
+        let PreparedMix { mut graph, repeats } = match plan.mix.take() {
+            Some(prepared) => prepared,
+            None => PreparedMix::new(
+                &plan.program,
+                expanded,
+                self.graph_for(expanded, self.sample_rate, None)?,
+                frames,
+                cancel,
+            )?,
+        };
         self.report_progress(RenderStage::Rendering, 0, count);
         // Spool pure audio-clip tracks over their exact overlapping clip span
         // without allocating whole-timeline zero buffers or splitting batches.
@@ -691,7 +745,7 @@ impl RenderCache {
                             if width == SourceWidth::Mono {
                                 width = piece.width;
                             }
-                            spans.extend(piece.spans);
+                            spans.extend_from_slice(&piece.spans);
                             Ok(())
                         },
                     )
@@ -714,7 +768,7 @@ impl RenderCache {
         for batch in std::mem::take(&mut plan.batches) {
             let batch: Vec<usize> = batch
                 .into_iter()
-                .filter(|&index| tracks[index].is_none())
+                .filter(|&index| tracks[index].is_none() && !repeats.borrowed[index])
                 .collect();
             if batch.is_empty() {
                 continue;
@@ -726,12 +780,31 @@ impl RenderCache {
                     .ok_or("Missing render source PCM")?;
                 apply_track_gain(&mut graph, expanded, index, &mut samples, cancel)?;
                 let track = TrackPcm::append(&mut spool, &mut file_frame, &samples, cancel)?;
+                let symmetry = scratch
+                    .track_channel_symmetry
+                    .get(index)
+                    .copied()
+                    .unwrap_or(oc_audio::ChannelSymmetry::Unknown);
+                let latency = scratch.track_source_latencies[index];
+                let copies = &repeats.copies[index];
+                let stereo_at = if copies.is_empty() || track.width == SourceWidth::Mono {
+                    None
+                } else {
+                    SourceWidth::first_difference(&samples)
+                };
+                for &(destination, offset) in copies {
+                    if render_cancel::stopped(cancel) {
+                        return Err(render_cancel::cancelled());
+                    }
+                    tracks[destination] = Some(track.shifted(samples.len() / 2, offset, stereo_at));
+                    self.track_source_latencies[destination] = latency;
+                    self.track_channel_symmetry[destination] = symmetry;
+                    completed += 1;
+                }
                 tracks[index] = Some(track);
                 completed += 1;
-                self.track_source_latencies[index] = scratch.track_source_latencies[index];
-                if let Some(&symmetry) = scratch.track_channel_symmetry.get(index) {
-                    self.track_channel_symmetry[index] = symmetry;
-                }
+                self.track_source_latencies[index] = latency;
+                self.track_channel_symmetry[index] = symmetry;
             }
             self.report_progress(RenderStage::Rendering, completed, count);
         }
@@ -1106,6 +1179,15 @@ mod tests {
             source_feed_ranges(&score, &mut graph, &tracks, Some(&Default::default())),
             vec![0..usize::MAX; 4]
         );
+        let automated = oc_dsl::parse(&format!(
+            "{SCORE}@master\n  effects:\n    - multiband: phase_mode=linear\n"
+        ))
+        .unwrap();
+        assert!(!eligible(&automated) && exact_prefix(&automated));
+        assert_eq!(
+            source_feed_ranges(&automated, &mut build(&automated), &tracks, None),
+            [0..0, 0..0, 0..usize::MAX, 0..usize::MAX]
+        );
         let keyed = oc_dsl::parse(&format!(
             "{SCORE}@master\n  effects:\n    - compression: sidechain=pulse\n"
         ))
@@ -1386,6 +1468,7 @@ mod tests {
                 &project,
                 &font,
                 Plan {
+                    mix: None,
                     program: program.program().with_prefix_end(Some(frames)),
                     frames,
                     batches: vec![vec![0], vec![1]],
@@ -1427,6 +1510,7 @@ mod tests {
                 &score,
                 font,
                 Plan {
+                    mix: None,
                     program: program::Fixture::new(&score, 8000).program(),
                     frames: 40000,
                     batches: vec![vec![0], vec![1]],
@@ -1467,6 +1551,7 @@ mod tests {
                 &score,
                 unused,
                 Plan {
+                    mix: None,
                     program: program::Fixture::new(&score, 8000).program(),
                     frames: 40000,
                     batches: fixture_batches(&score, &costs),
@@ -1722,6 +1807,7 @@ mod tests {
                     &score,
                     soundfont,
                     Plan {
+                        mix: None,
                         program: program::Fixture::new(&score, 8000).program(),
                         frames: frames as u64,
                         batches: fixture_batches(&score, &costs),
@@ -1755,6 +1841,7 @@ mod tests {
                     &score,
                     Path::new("unused.sf2"),
                     Plan {
+                        mix: None,
                         program: program::Fixture::new(&score, 8000).program(),
                         frames: frames as u64,
                         batches: fixture_batches(&score, &vec![frames; score.tracks.len()]),
@@ -1889,6 +1976,7 @@ mod tests {
                 &score,
                 unused,
                 Plan {
+                    mix: None,
                     program: program::Fixture::new(&score, 8000).program(),
                     frames: frames as u64,
                     batches: fixture_batches(&score, &costs),
@@ -1923,6 +2011,7 @@ mod tests {
             &score,
             Path::new("unused.sf2"),
             Plan {
+                mix: None,
                 program: program::Fixture::new(&score, 8000).program(),
                 frames: 40000,
                 batches: fixture_batches(&score, &costs),

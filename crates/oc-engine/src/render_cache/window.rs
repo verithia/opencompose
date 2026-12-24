@@ -416,8 +416,8 @@ impl RenderCache {
         self.remember_bounded_prefix(
             project,
             soundfont_path,
-            0,
-            request.end_sample,
+            0..request.end_sample,
+            false,
             Some(selected.to_vec()),
             scratch,
         );
@@ -446,13 +446,7 @@ impl RenderCache {
         let plugin_free = plugin_instances.is_empty();
         let direct = plugin_free && direct_clips(project);
         // A complete render from zero still builds the reusable master.
-        // A terminal sampler request can prove its exact horizon; a direct
-        // clip graph can bound its tail by the last clip.
-        if terminal
-            && (pass.request.start_sample == 0
-                || !plugin_free
-                || (!direct && pass.request.end_sample > sampler::MAX_FRAMES as u64))
-        {
+        if terminal && (pass.request.start_sample == 0 || !plugin_free) {
             return Ok(None);
         }
         let (start, end) = if direct {
@@ -479,8 +473,20 @@ impl RenderCache {
             // A failed width or residency proof cannot improve on replay.
             candidate = false;
         }
-        let sampler = candidate && !direct && sampler::eligible(project, sample_rate);
-        let sampler_only = terminal && !direct;
+        let sampler = candidate
+            && (!terminal || pass.request.end_sample <= sampler::MAX_FRAMES as u64)
+            && sampler::eligible(project, sample_rate);
+        // At the authored boundary a native origin mix can prove that its
+        // requested frames and master lookahead fit within the source horizon.
+        // A request into the tail still needs the complete mix or a sampler
+        // continuation that can prove the exact endpoint.
+        let terminal_prefix = terminal
+            && candidate
+            && !sampler
+            && end == content_end
+            && spill::exact_prefix(project)
+            && master::native_master(project, true);
+        let sampler_only = terminal && !direct && !terminal_prefix;
         if sampler_only && !sampler {
             return Ok(None);
         }
@@ -494,6 +500,7 @@ impl RenderCache {
         // spilled pass can finish the tails once and serve adjacent slices.
         if !direct
             && !sampler
+            && !terminal_prefix
             && window_end >= content_end
             && self.can_spool_mix(project)
             && usize::try_from(content_end).ok().is_some_and(|frames| {
@@ -529,6 +536,7 @@ impl RenderCache {
                     ScratchPurpose::Prefix {
                         start: pass.request.start_sample,
                         end,
+                        terminal: terminal_prefix,
                     }
                 },
                 selected: &selected,
@@ -607,12 +615,13 @@ impl RenderCache {
         // master slice (origin > 0) so repeated and overlapping requests reuse
         // the rendered audio without repeating the prefix mix.
         if !direct {
+            scratch.prefix_width_inputs = None;
             scratch.master_buffer = Some(master);
             self.remember_bounded_prefix(
                 project,
                 soundfont_path,
-                origin,
-                pass.request.end_sample,
+                origin..pass.request.end_sample,
+                terminal_prefix,
                 None,
                 scratch,
             );
@@ -628,6 +637,7 @@ impl RenderCache {
     ) -> Result<Option<T>, String> {
         match result {
             Ok(rendered) => Ok(Some(rendered)),
+            Err(ScopedRenderError::UnprovenPrefix) => Ok(None),
             // The full pass can spill eligible sources and graph blocks.
             Err(ScopedRenderError::PcmBudget(_))
                 if plugin_free && (spill::eligible(project) || self.can_spool_mix(project)) =>
@@ -675,7 +685,9 @@ impl RenderCache {
         scratch.set_pre_roll_seconds(self.pre_roll_seconds)?;
         if matches!(
             purpose,
-            ScratchPurpose::Sampler { .. } | ScratchPurpose::TrackTaps(_)
+            ScratchPurpose::Sampler { .. }
+                | ScratchPurpose::TrackTaps(_)
+                | ScratchPurpose::Prefix { terminal: true, .. }
         ) {
             scratch.set_minimum_duration(self.minimum_duration_seconds)?;
         }
@@ -707,14 +719,11 @@ impl RenderCache {
         });
         let scope = match purpose {
             ScratchPurpose::TrackTaps(taps) => RenderScope::TrackTaps(taps),
-            ScratchPurpose::TrackWidths { reference } => {
+            ScratchPurpose::TrackWidths { reference, inputs } => {
                 if window.is_some() {
                     return Err("track-width pass cannot be a truncated window".into());
                 }
-                scratch.width_reference = Some(WidthReference {
-                    source_latencies: reference.track_source_latencies.clone(),
-                    source_tails: reference.track_source_tails.clone(),
-                });
+                scratch.width_reference = Some(WidthReference::new(reference, inputs, selected));
                 RenderScope::TrackWidths(selected)
             }
             ScratchPurpose::Sampler { end } => RenderScope::SamplerWindow(window.as_ref(), end),
@@ -722,11 +731,15 @@ impl RenderCache {
                 window.as_ref().expect("direct clips require a window"),
                 &self.direct_widths,
             ),
-            ScratchPurpose::Prefix { start, end } => {
+            ScratchPurpose::Prefix {
+                start,
+                end,
+                terminal,
+            } => {
                 // Retain the full 0..end stereo prefix whenever it fits in the
                 // bounded master cache so earlier, repeated, and overlapping
-                // requests are instant hits; crop to start..end only when the
-                // full prefix itself exceeds the bounded master budget.
+                // requests are instant hits. A terminal audition is still
+                // a partial render even if it includes the last authored note.
                 let retain_start = if usize::try_from(end).ok().is_some_and(|frames| {
                     let mut check = self.mix_pcm_budget;
                     frames
@@ -746,12 +759,13 @@ impl RenderCache {
                 {
                     scratch.spill_retain_window = Some(win_start..win_end);
                 }
-                RenderScope::Prefix(
-                    window
+                RenderScope::Prefix {
+                    window: window
                         .as_ref()
                         .expect("a full mix prefix has a bounded window"),
                     end,
-                )
+                    terminal,
+                }
             }
             ScratchPurpose::Audio => match &window {
                 Some(request) => RenderScope::Window(request),
@@ -1055,6 +1069,7 @@ mod worker_snapshot_tests {
                     purpose: ScratchPurpose::Prefix {
                         start: 0,
                         end: 8_000,
+                        terminal: false,
                     },
                     selected: &selected,
                     stems: false,

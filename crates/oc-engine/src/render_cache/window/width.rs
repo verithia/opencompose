@@ -4,6 +4,45 @@ use super::*;
 pub(in crate::render_cache) struct WidthReference {
     pub(in crate::render_cache) source_latencies: Vec<u32>,
     pub(in crate::render_cache) source_tails: Vec<u32>,
+    pub(in crate::render_cache) preserves_mono: bool,
+}
+
+/// Admission facts from the exact graph that processes this prefix. A
+/// witness needs its control dependencies and channel law, not another
+/// instance of every bus and master processor.
+pub(in crate::render_cache) struct WidthInputs {
+    feeds: Vec<usize>,
+    preserves_mono: Vec<bool>,
+}
+
+impl WidthInputs {
+    pub(in crate::render_cache) fn new(graph: &AudioGraph) -> Self {
+        let mut feeds = graph.control_source_tracks();
+        feeds.extend(graph.sidechain_source_tracks());
+        let preserves_mono = graph
+            .track_chains
+            .iter()
+            .zip(graph.track_widths())
+            .map(|(chain, width)| *width == SourceWidth::Mono && chain.preserves_channel_equality())
+            .collect();
+        Self {
+            feeds,
+            preserves_mono,
+        }
+    }
+}
+
+impl WidthReference {
+    pub(super) fn new(reference: &RenderCache, inputs: &WidthInputs, selected: &[usize]) -> Self {
+        let preserves_mono = selected
+            .iter()
+            .all(|&index| inputs.preserves_mono.get(index) == Some(&true));
+        Self {
+            source_latencies: reference.track_source_latencies.clone(),
+            source_tails: reference.track_source_tails.clone(),
+            preserves_mono,
+        }
+    }
 }
 
 impl RenderCache {
@@ -11,8 +50,6 @@ impl RenderCache {
     /// history. This is a whole-program correctness pass, not a playback DAG
     /// node: it runs only for ambiguous tracks, omits buses and master, and
     /// proves a property of the full program that the requested slice cannot.
-    /// history. Routing and master processing do not participate in a track's
-    /// width and are omitted from this witness pass.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve_mono_widths(
         &mut self,
@@ -54,12 +91,18 @@ impl RenderCache {
         {
             return Ok(false);
         }
-        let graph = prefix.graph_for(project, sample_rate, None)?;
+        let fallback;
+        let inputs = match &prefix.prefix_width_inputs {
+            Some(inputs) => inputs,
+            None => {
+                fallback = WidthInputs::new(&prefix.graph_for(project, sample_rate, None)?);
+                &fallback
+            }
+        };
         let mut selected = ambiguous.to_vec();
         // Including every declared feed is a conservative transitive closure:
         // key processing follows the graph's existing topological order.
-        selected.extend(graph.control_source_tracks());
-        selected.extend(graph.sidechain_source_tracks());
+        selected.extend_from_slice(&inputs.feeds);
         expand_shared_output_groups(project, &mut selected);
         selected.sort_unstable();
         selected.dedup();
@@ -83,7 +126,10 @@ impl RenderCache {
             sample_rate,
             plugin_instances,
             ScratchRenderPass {
-                purpose: ScratchPurpose::TrackWidths { reference: prefix },
+                purpose: ScratchPurpose::TrackWidths {
+                    reference: prefix,
+                    inputs,
+                },
                 selected: &selected,
                 stems: false,
                 window_end: None,
@@ -451,6 +497,23 @@ mod tests {
     }
 
     #[test]
+    fn width_witness_uses_the_prepared_balance_and_insert_policy() {
+        let reference = RenderCache::new();
+        let mut project = oc_dsl::parse(
+            "@project\n@track keys | instrument: keys/piano\n  gain_automation: linear [1:1 - 3:1] {1:1=0.2, 1:3=0.8, 2:3=0.4}\n",
+        ).unwrap();
+        let admits = |project: &Project| {
+            let graph = reference.graph_for(project, 8_000, None).unwrap();
+            WidthReference::new(&reference, &WidthInputs::new(&graph), &[0]).preserves_mono
+        };
+        // A gain envelope preserves dual mono but could suppress stereo
+        // discrepancies. Only the mono implication is safe to use.
+        assert!(admits(&project));
+        project.tracks[0].mix.stereo_balance = true;
+        assert!(!admits(&project));
+    }
+
+    #[test]
     fn width_scope_matches_full_width_and_never_publishes_an_audio_cache() {
         let project = oc_dsl::parse("@project\n@preset tone\n  source: builtin\n  plugin: \"builtin.test_tone\"\n@track a | preset: tone, instrument: synth/lead_square\n  @phrase p [1:1 - 2:1]\n    C4 w\n@track b | preset: tone, instrument: synth/lead_square\n  @phrase p [1:1 - 2:1]\n    G4 w\n").unwrap();
         let mut reference = RenderCache::new();
@@ -462,6 +525,7 @@ mod tests {
                 &mut HashMap::new(),
             )
             .unwrap();
+        let inputs = WidthInputs::new(&reference.graph_for(&project, 8_000, None).unwrap());
         let mut cache = RenderCache::new();
         let (witness, audio) = cache
             .render_selection_scratch(
@@ -472,6 +536,7 @@ mod tests {
                 ScratchRenderPass {
                     purpose: ScratchPurpose::TrackWidths {
                         reference: &reference,
+                        inputs: &inputs,
                     },
                     selected: &[0],
                     stems: false,
@@ -507,6 +572,7 @@ mod tests {
             ScratchRenderPass {
                 purpose: ScratchPurpose::TrackWidths {
                     reference: &reference,
+                    inputs: &inputs,
                 },
                 selected: &[0],
                 stems: false,

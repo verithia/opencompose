@@ -128,8 +128,24 @@ directly. Both paths release the source buffers and retain the stereo result.
 
 Each batch inherits the guarded end of a prefix render. SoundFont lanes can
 check the remaining events for stereo width without retaining their later
-audio. A width that cannot be established still requires a complete pass.
-Tap capture keeps its own scope.
+audio. A width check can finish on complete dual-mono player buffers
+before padding them with silence when the prepared source and track chains
+both preserve channel equality. Stereo balance, controls or unresolved
+sources keep the post-insert check. Tap capture keeps its own scope.
+
+Before assigning source batches, the engine can identify repeated runs of
+an independent OpenSynth program. The instrument must certify that shifting
+the first note preserves its state. The engine also checks the effective
+patch, trim identity, MIDI setup and relative note schedule through the
+requested end. Another run can then read the same immutable dry spans at
+its own frame offset. A truncated copy uses its own first stereo frame for
+panning. Each track still owns its mix, sends and effects. This sharing ends
+with the request.
+
+For independent native presets the first calibration jobs share the same
+bounded worker pool as the instruments. At most half the workers can start
+a probe ahead of its voice. The synth can defer applying that calibration
+until the final gain stage. Both paths use the same preset cache.
 
 Track gain runs before the engine measures pan width over the complete signal.
 The same graph then replays the staged sources in order, including silent
@@ -144,9 +160,12 @@ The spool omits runs of digital silence at least one block long and restores
 their positions on read. A cold full-mix audition can use the same pass
 through the requested end and the latency guard. The elapsed fraction of
 the song alone never forces a full export. A history-dependent bus still
-needs its earlier input from frame zero. When the guard already reaches
-the end and a complete spill fits, the pass can finish the master once.
-An unproved width, external state or a tail can also require a longer pass.
+needs its earlier input from frame zero. An audition ending at the final
+authored event can stop after the latency guard if the engine proves that
+the complete render would contain those frames. The cache can retain that
+prefix for earlier requests. It cannot serve as a finished master with
+tails. Unproved widths, external state or a request into the tail can
+still require the complete render.
 CLI stem exports can spool the grouped
 taps from that block pass.
 The publisher reads one stem at a time and stages the complete set before
@@ -156,7 +175,9 @@ For a static full mix without stem capture, the prepared graph follows sends
 from every track with PCM anywhere in the complete spool. It skips only
 unreachable buses whose inserts preserve silence. A quiet block never removes
 a reachable return, so delays and releases can ring out through downstream
-buses. Master processing and delay compensation stay in place.
+buses. Master processing and delay compensation stay in place. In an
+eligible automated prefix, automated and multiband buses also seed this
+traversal. Automation on the master alone leaves unrelated branches asleep.
 
 Temporary PCM shares a 16 GiB process budget and is removed when the render
 ends, including on error or cancellation. Renders that require a whole-span

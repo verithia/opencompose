@@ -21,6 +21,7 @@ pub(in crate::render_cache) struct BoundedPrefix {
     rate: u32,
     start: u64,
     end: u64,
+    terminal: bool,
     soundfont: PathBuf,
     soundfont_stamp: Option<(u64, std::time::SystemTime)>,
     resource_root: Option<PathBuf>,
@@ -287,11 +288,12 @@ impl RenderCache {
         &mut self,
         project: &Project,
         soundfont: &Path,
-        start: u64,
-        end: u64,
+        range: std::ops::Range<u64>,
+        terminal: bool,
         selected: Option<Vec<usize>>,
         mut source: RenderCache,
     ) {
+        let std::ops::Range { start, end } = range;
         if source.stem_capture.is_some() || source.master_buffer.is_none() || end < start {
             return;
         }
@@ -347,6 +349,7 @@ impl RenderCache {
             rate,
             start,
             end,
+            terminal,
             soundfont: soundfont.to_path_buf(),
             soundfont_stamp: native_state_stamp(soundfont).ok(),
             resource_root: self.resource_root.clone(),
@@ -400,6 +403,8 @@ impl RenderCache {
             || entry.minimum_duration != self.minimum_duration_seconds
             || pass.request.start_sample < entry.start
             || pass.request.end_sample > entry.end
+            // A complete request must still publish a master with its tails.
+            || (entry.terminal && selected.is_none() && pass.request.start_sample == 0 && pass.request.end_sample == entry.end)
             || pass.request.stems
             || self.stem_capture.is_some()
             || !same_project(&entry.project, project)
@@ -822,7 +827,14 @@ mod tests {
         oversized.push(0.0);
         source.master_buffer = Some(oversized);
         assert!(!source.fits_selection_cache());
-        owner.remember_bounded_prefix(&project, Path::new("unused.sf2"), 0, 3000, None, source);
+        owner.remember_bounded_prefix(
+            &project,
+            Path::new("unused.sf2"),
+            0..3000,
+            false,
+            None,
+            source,
+        );
         assert!(!owner.has_bounded_range());
         let mut source = RenderCache::new();
         source.mix_dirty = false;
@@ -833,7 +845,14 @@ mod tests {
             .track_buffers
             .push(Some(Vec::with_capacity(AUDIO_BUDGET / size_of::<f32>())));
         assert!(!source.fits_selection_cache());
-        owner.remember_bounded_prefix(&project, Path::new("unused.sf2"), 0, 3000, None, source);
+        owner.remember_bounded_prefix(
+            &project,
+            Path::new("unused.sf2"),
+            0..3000,
+            false,
+            None,
+            source,
+        );
         assert!(
             matches!(owner.bounded_range.take(), Some(BoundedRange::Rendered(entry))
             if matches!(entry.audio, PrefixAudio::Master { tracks: None, .. }))
@@ -844,7 +863,7 @@ mod tests {
         source.master_buffer = Some(vec![0.0; 2]);
         let mut huge = project.clone();
         huge.name = Some("x".repeat(MASTER_TEXT_BUDGET + 1));
-        owner.remember_bounded_prefix(&huge, Path::new("unused.sf2"), 0, 3000, None, source);
+        owner.remember_bounded_prefix(&huge, Path::new("unused.sf2"), 0..3000, false, None, source);
         assert!(!owner.has_bounded_range());
     }
 
@@ -960,7 +979,14 @@ mod tests {
             master.push(-v);
         }
         source.master_buffer = Some(master.clone());
-        owner.remember_bounded_prefix(&song, Path::new("unused.sf2"), 4000, 5000, None, source);
+        owner.remember_bounded_prefix(
+            &song,
+            Path::new("unused.sf2"),
+            4000..5000,
+            false,
+            None,
+            source,
+        );
         assert!(owner.has_bounded_range());
 
         let hit = range(

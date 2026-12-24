@@ -643,21 +643,30 @@ impl AudioGraph {
     }
 
     /// Turn observed post-insert spans into source reads for a fresh graph.
-    /// Only an admitted static mix can prune permanently unfed buses or
-    /// start a delayed input late. Keep interior gaps so line state advances.
+    /// Keep interior gaps so line state advances. A changing mix keeps its
+    /// full delay history. A bus that needs its own clock remains a root
+    /// even when no source reaches it.
     #[cfg(feature = "plugin-host")]
     pub(crate) fn plan_source_feeds(
         &mut self,
         mut spans: Vec<std::ops::Range<usize>>,
         static_mix: bool,
         capture: bool,
+        required: Option<&HashSet<&str>>,
     ) -> Vec<std::ops::Range<usize>> {
-        if static_mix && !capture {
-            self.skip_unfed_spill_buses(|index| !spans[index].is_empty());
+        if !capture && (static_mix || required.is_some()) {
+            self.skip_unfed_spill_buses(
+                |index| !spans[index].is_empty(),
+                |name| required.is_some_and(|buses| buses.contains(name)),
+            );
         }
         for (index, span) in spans.iter_mut().enumerate() {
             let delay = self.track_route_delay_frames(index) as usize;
-            if capture || self.is_key_source(index) || (!static_mix && delay != 0) {
+            // In a fresh, independently routed mix, an empty source never
+            // writes anything into its delay. An active source still needs
+            // its entire delay history under automation, including gaps.
+            let empty_feed = span.start >= span.end && required.is_some();
+            if capture || self.is_key_source(index) || (!static_mix && delay != 0 && !empty_feed) {
                 *span = 0..usize::MAX;
             } else if span.start < span.end {
                 span.end = span.end.saturating_add(delay);
@@ -670,7 +679,11 @@ impl AudioGraph {
     /// The caller admits only zero-preserving inserts with no key/control
     /// inputs, and supplies full source spans rather than block activity.
     #[cfg(feature = "plugin-host")]
-    pub(crate) fn skip_unfed_spill_buses(&mut self, has_pcm: impl Fn(usize) -> bool) {
+    pub(crate) fn skip_unfed_spill_buses(
+        &mut self,
+        has_pcm: impl Fn(usize) -> bool,
+        must_run: impl Fn(&str) -> bool,
+    ) {
         let Some(prepared) = self.prepared.as_mut() else {
             return;
         };
@@ -694,6 +707,11 @@ impl AudioGraph {
                 for bus in &track.send_names {
                     visit(bus, &mut silent, &mut pending);
                 }
+            }
+        }
+        for bus in &prepared.buses {
+            if must_run(&bus.name) {
+                visit(&bus.name, &mut silent, &mut pending);
             }
         }
         // Follow prepared routes transitively, including a retained bus

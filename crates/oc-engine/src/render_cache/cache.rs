@@ -43,6 +43,8 @@ pub(super) enum ScopedRenderError {
     Cancelled,
     #[error("No events to render")]
     Empty,
+    #[error("Requested prefix exceeds the proven source lookahead")]
+    UnprovenPrefix,
     #[error("{0}")]
     PcmBudget(String),
     #[error("{0}")]
@@ -192,7 +194,7 @@ impl RenderCache {
                 return Err(error.to_string().into());
             }
         }
-        let prefix = matches!(pass.scope, RenderScope::Prefix(..));
+        let prefix = matches!(pass.scope, RenderScope::Prefix { .. });
         let mut inputs = PreparedInputs::default();
         let result = self.render_scoped_inner(
             project,
@@ -337,7 +339,7 @@ impl RenderCache {
             && self.stem_capture.is_none()
             && self.stem_block_sink.is_none()
             && plugin_instances.is_empty();
-        let cache_prefix = matches!(scope, RenderScope::Prefix(..))
+        let cache_prefix = matches!(scope, RenderScope::Prefix { .. })
             && plugin_instances.is_empty()
             && master::native_master(project, true);
         // The outer spill pass validated the same lanes and owns their
@@ -554,18 +556,63 @@ impl RenderCache {
         let tap_request;
         let mut requested_taps = None;
         let prefix_request;
-        let scope = if let RenderScope::Prefix(request, end) = scope
-            && request.start_sample == 0
+        let scope = if let RenderScope::Prefix {
+            window,
+            end,
+            terminal,
+        } = scope
+            && window.start_sample == 0
+            && (!terminal || cache_prefix)
             && spill::exact_prefix(project)
         {
             let graph = self.graph_for(project, sample_rate, None)?;
             let latency = u64::from(graph.master_chain.latency_samples());
+            let needed = end.saturating_add(latency);
+            if terminal {
+                // The content boundary can include muted clips or authored
+                // rests. Check the played program's minimum horizon before
+                // truncating events or spending work on any source PCM.
+                let last_event = all_events
+                    .iter()
+                    .filter(|event| performance[event.track_index].is_none())
+                    .map(|event| event.time_samples)
+                    .chain(
+                        performance
+                            .iter()
+                            .flatten()
+                            .filter_map(|commands| commands.last().map(|event| event.sample)),
+                    )
+                    .max();
+                let audio_end = crate::audio_clip::project_end_frame(project, sample_rate)?;
+                let arrangement_end =
+                    oc_dsl::arrangement::playback_floor_sample(project, sample_rate)?;
+                let horizon = source_horizon::render_horizon(source_horizon::SourceHorizon {
+                    ends: &[last_event.unwrap_or(0)],
+                    tails: &[0],
+                    audio_end,
+                    fallback_tail: u64::from(sample_rate) * u64::from(DEFAULT_RENDER_TAIL_SECONDS),
+                    minimum_end: ((self.minimum_duration_seconds * f64::from(sample_rate)).ceil()
+                        as u64)
+                        .max(arrangement_end),
+                })?;
+                // The full scope can be empty even when a minimum duration
+                // is set. Do not let the prefix synthesize its own horizon.
+                if needed > horizon
+                    || needed > window.end_sample
+                    || (last_event.is_none() && audio_end == 0 && arrangement_end == 0)
+                {
+                    return Err(ScopedRenderError::UnprovenPrefix);
+                }
+            }
             prefix_request = RangeRenderRequest {
-                end_sample: end.saturating_add(latency).min(request.end_sample),
-                ..request.clone()
+                end_sample: needed.min(window.end_sample),
+                ..window.clone()
             };
+            self.prefix_width_inputs = Some(WidthInputs::new(&graph));
             prefix_graph = Some(graph);
             RenderScope::Window(&prefix_request)
+        } else if matches!(scope, RenderScope::Prefix { terminal: true, .. }) {
+            return Err(ScopedRenderError::UnprovenPrefix);
         } else if let RenderScope::TrackTaps(taps) = scope {
             let graph = self.graph_for(project, sample_rate, None)?;
             tap_sources = taps.tracks.to_vec();
@@ -869,6 +916,20 @@ impl RenderCache {
                 if scope.is_full() && self.master_only() {
                     return Ok(RenderedMaster::Reused);
                 }
+                let program = spill::Program::new(
+                    lane_project,
+                    targets,
+                    spill::Inputs {
+                        events: all_events,
+                        performance,
+                        chains: source_chains,
+                    },
+                    source_proof_plan,
+                    num_tracks,
+                )
+                .with_synth_assets(&inputs.synth_assets)
+                .with_prefix_end(prefix_end.filter(|_| requested_taps.is_none()));
+                let mut mix = None;
                 let batches = if requested_taps.is_some() {
                     let mut batches = spill::batches::plan_with_budget(
                         lane_project,
@@ -883,12 +944,26 @@ impl RenderCache {
                     batches.retain(|batch| !batch.is_empty());
                     batches
                 } else {
+                    // Account for repeated sources before batching. They read
+                    // the owner's spool spans and hold no additional lane PCM.
+                    let graph = match prefix_graph.take() {
+                        Some(graph) => graph,
+                        None => self.graph_for(project, sample_rate, None)?,
+                    };
+                    let prepared = spill::PreparedMix::new(
+                        &program,
+                        project,
+                        graph,
+                        total_samples,
+                        cancel.as_ref(),
+                    )?;
                     let costs: Vec<_> = track_frames
                         .iter()
                         .enumerate()
                         .map(|(track, &frames)| {
                             let def = &project.tracks[track];
-                            if spill::is_direct_audio_clip_track(def)
+                            if prepared.borrows_pcm(track)
+                                || spill::is_direct_audio_clip_track(def)
                                 || spill::is_direct_drumkit_track(project, def)
                             {
                                 0
@@ -897,23 +972,13 @@ impl RenderCache {
                             }
                         })
                         .collect();
+                    mix = Some(prepared);
                     spill::batches::plan(lane_project, targets, &costs)
                         .map_err(ScopedRenderError::PcmBudget)?
                 };
                 let plan = spill::Plan {
-                    program: spill::Program::new(
-                        lane_project,
-                        targets,
-                        spill::Inputs {
-                            events: all_events,
-                            performance,
-                            chains: source_chains,
-                        },
-                        source_proof_plan,
-                        num_tracks,
-                    )
-                    .with_synth_assets(&inputs.synth_assets)
-                    .with_prefix_end(prefix_end.filter(|_| requested_taps.is_none())),
+                    program,
+                    mix,
                     frames: total_frames,
                     batches,
                     plugins: plugin_instances,
@@ -1153,6 +1218,31 @@ impl RenderCache {
             }
         }
 
+        // Width witnesses never mix a master. Preserve the reference timeline
+        // even when source symmetry proves the width before mixing.
+        let prove_mono = if scope.widths_only() {
+            let reference = self
+                .width_reference
+                .as_ref()
+                .ok_or("missing width timeline reference")?;
+            let selected = selected.unwrap_or_default();
+            for index in 0..num_tracks {
+                if !selected.contains(&index) {
+                    self.track_source_latencies[index] =
+                        reference.source_latencies.get(index).copied().unwrap_or(0);
+                    self.track_source_tails[index] =
+                        reference.source_tails.get(index).copied().unwrap_or(0);
+                }
+            }
+            reference.preserves_mono
+                && selected.iter().all(|&index| {
+                    !audio.contains_key(project.tracks[index].name.as_str())
+                        && self.aux_pairs[index].is_empty()
+                })
+        } else {
+            false
+        };
+
         // Build parallel render jobs for SoundFont tracks
         let mut font_groups = std::collections::BTreeMap::<PathBuf, Vec<usize>>::new();
         for i in soundfont_tracks {
@@ -1291,13 +1381,10 @@ impl RenderCache {
 
             for ((&lane, mut buf), complete) in soundfont_tracks.iter().zip(rendered).zip(complete)
             {
-                if complete && SourceWidth::of_buffer(&buf) == SourceWidth::Mono {
+                if (complete || prove_mono) && SourceWidth::of_buffer(&buf) == SourceWidth::Mono {
                     lane_symmetry[lane] = oc_audio::ChannelSymmetry::DualMono;
                 }
-                // Growing geometrically can exceed the admitted lane span.
-                buf.try_reserve_exact((total_samples * 2).saturating_sub(buf.len()))
-                    .map_err(|_| "Cannot allocate SoundFont lane padding")?;
-                buf.resize(total_samples * 2, 0.0);
+                buf.truncate(total_samples * 2);
                 lane_buffers[lane] = Some(buf);
                 lane_latencies[lane] = 0;
             }
@@ -1307,6 +1394,43 @@ impl RenderCache {
                 progress_done,
                 progress_total,
             );
+        }
+        // A zero-padded sum of complete dual-mono players remains dual
+        // mono through inserts that certify equality. A stereo player can
+        // become mono later, so it still takes the full post-insert path.
+        // Other source types have no certificate at this point.
+        if prove_mono {
+            let proof = super::window::mono_proof::fold_sources(
+                project,
+                targets,
+                &lane_symmetry,
+                &source_chains,
+            );
+            if selected.is_some_and(|tracks| {
+                tracks
+                    .iter()
+                    .all(|&track| proof[track] == oc_audio::ChannelSymmetry::DualMono)
+            }) {
+                if crate::render_cancel::stopped(cancel.as_ref()) {
+                    return Err(ScopedRenderError::Cancelled);
+                }
+                for (lane, chain) in source_chains.iter().enumerate() {
+                    let track = targets[lane];
+                    if self.track_dirty[track] {
+                        self.track_source_latencies[track] =
+                            self.track_source_latencies[track].max(chain.latency_samples());
+                    }
+                }
+                self.full_mix_widths = vec![SourceWidth::Mono; num_tracks];
+                return Ok(RenderedMaster::Owned(Vec::new()));
+            }
+        }
+        // Only SoundFont jobs have completed. Delay their padding until a
+        // width pass has had the opportunity to finish on the short buffers.
+        for buf in lane_buffers.iter_mut().flatten() {
+            buf.try_reserve_exact(total_samples * 2 - buf.len())
+                .map_err(|_| "Cannot allocate SoundFont lane padding")?;
+            buf.resize(total_samples * 2, 0.0);
         }
 
         // Render each shared CLAP instrument once and fan its requested output
@@ -2055,21 +2179,7 @@ impl RenderCache {
             if crate::render_cancel::stopped(cancel.as_ref()) {
                 return Err(ScopedRenderError::Cancelled);
             }
-            if scope.widths_only() {
-                let reference = self
-                    .width_reference
-                    .as_ref()
-                    .ok_or("missing width timeline reference")?;
-                let selected = scope.tracks().unwrap_or_default();
-                for index in 0..num_tracks {
-                    if !selected.contains(&index) {
-                        self.track_source_latencies[index] =
-                            reference.source_latencies.get(index).copied().unwrap_or(0);
-                        self.track_source_tails[index] =
-                            reference.source_tails.get(index).copied().unwrap_or(0);
-                    }
-                }
-            }
+
             let mut capture = self.stem_capture.take();
             let mixed = self.mix_cached(
                 project,
@@ -2827,7 +2937,14 @@ impl RenderCache {
             holder.sample_rate = sample_rate;
             holder.native_state_stamps = self.native_state_stamps.clone();
             holder.master_buffer = Some(master);
-            self.remember_bounded_prefix(project, soundfont_path, 0, full_frames, None, holder);
+            self.remember_bounded_prefix(
+                project,
+                soundfont_path,
+                0..full_frames,
+                false,
+                None,
+                holder,
+            );
         }
         Ok(RangeRenderOutput {
             audio,

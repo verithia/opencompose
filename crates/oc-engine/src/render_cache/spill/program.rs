@@ -74,6 +74,10 @@ impl<'a> Program<'a> {
         self.direct[track]
     }
 
+    pub(super) fn is_unprocessed(&self, lane: usize) -> bool {
+        self.chains[lane].effects.is_empty() && self.performance[lane].is_none()
+    }
+
     pub(super) fn lane(&self, lane: usize) -> &[MidiEvent] {
         &self.by_lane[lane]
     }

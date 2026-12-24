@@ -89,7 +89,7 @@ mod vst3_translated;
 #[cfg(target_os = "macos")]
 pub(crate) use vst3_translated::queue_translated_vst3_score;
 mod window;
-use self::window::width::WidthReference;
+use self::window::width::{WidthInputs, WidthReference};
 
 #[cfg(test)]
 mod tests;
@@ -253,7 +253,11 @@ enum RenderScope<'a> {
     /// A time window of the timeline from silence; previews only.
     Window(&'a RangeRenderRequest),
     /// Complete origin mix with a conservative window and exact requested end.
-    Prefix(&'a RangeRenderRequest, u64),
+    Prefix {
+        window: &'a RangeRenderRequest,
+        end: u64,
+        terminal: bool,
+    },
     /// A cold full-mix prefix eligible for a sampler continuation. The request
     /// includes fallback guard frames, the extra end is the exact user bound.
     SamplerWindow(Option<&'a RangeRenderRequest>, u64),
@@ -271,18 +275,16 @@ impl<'a> RenderScope<'a> {
             Self::Tracks(tracks) | Self::TrackWidths(tracks) | Self::SourceBatch { tracks, .. } => {
                 Some(tracks)
             }
-            Self::Window(request) | Self::Prefix(request, _) | Self::DirectClips(request, _) => {
-                request.tracks.as_deref()
-            }
+            Self::Window(request) | Self::DirectClips(request, _) => request.tracks.as_deref(),
+            Self::Prefix { window, .. } => window.tracks.as_deref(),
             Self::SamplerWindow(fallback, _) => fallback.and_then(|r| r.tracks.as_deref()),
         }
     }
 
     fn window(&self) -> Option<&'a RangeRenderRequest> {
         match self {
-            Self::Window(request) | Self::Prefix(request, _) | Self::DirectClips(request, _) => {
-                Some(request)
-            }
+            Self::Window(request) | Self::DirectClips(request, _) => Some(request),
+            Self::Prefix { window, .. } => Some(window),
             Self::SamplerWindow(fallback, _) => *fallback,
             _ => None,
         }
@@ -386,10 +388,21 @@ struct RangeRenderPass<'a> {
 enum ScratchPurpose<'a> {
     TrackTaps(TrackTaps<'a>),
     Audio,
-    Prefix { start: u64, end: u64 },
-    Sampler { end: u64 },
-    DirectClips { start: u64 },
-    TrackWidths { reference: &'a RenderCache },
+    Prefix {
+        start: u64,
+        end: u64,
+        terminal: bool,
+    },
+    Sampler {
+        end: u64,
+    },
+    DirectClips {
+        start: u64,
+    },
+    TrackWidths {
+        reference: &'a RenderCache,
+        inputs: &'a WidthInputs,
+    },
 }
 
 struct ScratchRenderPass<'a> {
@@ -470,6 +483,7 @@ pub struct RenderCache {
     spilled_window_start: Option<u64>,
     direct_widths: Vec<Option<direct_audio::Evidence>>,
     track_channel_symmetry: Vec<oc_audio::ChannelSymmetry>,
+    prefix_width_inputs: Option<WidthInputs>,
     width_reference: Option<WidthReference>,
     bounded_range: Option<window::bounded::BoundedRange>,
     /// Master chain latency of the last mix, in frames.
@@ -575,6 +589,7 @@ impl RenderCache {
             spilled_window_start: None,
             direct_widths: Vec::new(),
             track_channel_symmetry: Vec::new(),
+            prefix_width_inputs: None,
             width_reference: None,
             bounded_range: None,
             master_latency_samples: 0,

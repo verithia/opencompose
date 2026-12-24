@@ -1296,9 +1296,15 @@ pub enum SourceWidth {
 }
 
 impl SourceWidth {
+    pub(crate) fn first_difference(buffer: &[f32]) -> Option<usize> {
+        buffer
+            .chunks_exact(2)
+            .position(|frame| frame[0] != frame[1])
+    }
+
     /// A buffer is stereo when any interleaved frame has different channels.
     pub fn of_buffer(buffer: &[f32]) -> Self {
-        if buffer.chunks_exact(2).any(|frame| frame[0] != frame[1]) {
+        if Self::first_difference(buffer).is_some() {
             Self::Stereo
         } else {
             Self::Mono

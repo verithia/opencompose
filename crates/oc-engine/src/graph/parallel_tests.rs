@@ -775,7 +775,7 @@ fn scratch_spill_workers_skip_unfed_buses_but_keep_routed_descendants() {
     )
     .unwrap();
     let mut workers = BlockWorkers::offline(4, "spill-reachability-test").unwrap();
-    for parallel in [false, true] {
+    for (parallel, autonomous) in [(false, false), (true, false), (true, true)] {
         let mut graph = AudioGraph::from_project(&project, RATE);
         let unused = Arc::new(AtomicUsize::new(0));
         let tail = Arc::new(AtomicUsize::new(0));
@@ -789,7 +789,9 @@ fn scratch_spill_workers_skip_unfed_buses_but_keep_routed_descendants() {
                 .push(Box::new(Count(Arc::clone(count))));
         }
         graph.prepare(MAX_FRAMES).unwrap();
-        graph.skip_unfed_spill_buses(|index| index == 0);
+        // A bus with its own moving state stays scheduled even when
+        // none of the prepared source spans feeds it.
+        graph.skip_unfed_spill_buses(|index| index == 0, |name| autonomous && name == "unused");
         let mut reference = AudioGraph::from_project(&project, RATE);
         reference.prepare(MAX_FRAMES).unwrap();
         for amplitude in [0.0, 0.25, 0.0] {
@@ -821,7 +823,7 @@ fn scratch_spill_workers_skip_unfed_buses_but_keep_routed_descendants() {
             );
             assert_eq!(output.iter().any(|&sample| sample != 0.0), amplitude != 0.0);
         }
-        assert_eq!(unused.load(Ordering::Relaxed), 0);
+        assert_eq!(unused.load(Ordering::Relaxed) > 0, autonomous);
         assert!(tail.load(Ordering::Relaxed) >= 3);
     }
 }
@@ -846,7 +848,7 @@ fn post_insert_jobs_follow_each_blocks_active_inputs_without_allocating() {
     let mut workers = BlockWorkers::offline(4, "sparse-mix").unwrap();
     graph.set_block_sources(Some(&[]));
     graph.prepare(SAMPLES / 2).unwrap();
-    graph.skip_unfed_spill_buses(|_| true);
+    graph.skip_unfed_spill_buses(|_| true, |_| false);
     let mut output = Vec::with_capacity(SAMPLES);
     for (index, count) in [TRACKS, 1, 0, 65, 2, TRACKS].into_iter().enumerate() {
         let mut tracks = vec![Vec::new(); TRACKS];

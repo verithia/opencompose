@@ -2107,6 +2107,108 @@ fn cold_full_window_falls_back_when_future_stereo_changes_earlier_pan_gains() {
 }
 
 #[test]
+fn a_terminal_mixed_window_covers_master_lookahead_without_finishing_the_mix() {
+    let dir = tempfile::tempdir().unwrap();
+    window_sample(dir.path(), 32_000, 0.25, 18_000);
+    let project = oc_dsl::authored::parse(
+        r#"@project
+  tempo: 120
+@preset tone | source: builtin, plugin: "builtin.test_tone"
+@track instrument
+  @clip part [0 - 8]
+    - v | preset: tone
+      C4 w
+      C4 w
+@track media
+  @clip bed [0 - 8] | sample: "voice.wav"
+@master
+  effects:
+    - reverb: decay=0.8s, mix=30%
+    - limiter: ceiling=-9dB, lookahead=8ms
+"#,
+    )
+    .unwrap()
+    .lower()
+    .unwrap();
+    let mut reference = RenderCache::new();
+    reference.set_resource_root(Some(dir.path().into()));
+    let full = reference
+        .render_full(
+            &project,
+            Path::new("unused.sf2"),
+            8_000,
+            &mut HashMap::new(),
+        )
+        .unwrap();
+    assert!(reference.master_latency_samples > 0);
+    let end = 32_000;
+    let start = 27_123;
+    assert!(full[end as usize * 2..].iter().any(|&sample| sample != 0.0));
+
+    let mut cache = RenderCache::new();
+    cache.set_resource_root(Some(dir.path().into()));
+    let terminal = sample_window(&mut cache, &project, start, end).unwrap();
+    assert!(!terminal.cache_hit);
+    let expected = &full[start as usize * 2..end as usize * 2];
+    assert_eq!(terminal.audio.len(), expected.len());
+    assert!(
+        terminal
+            .audio
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+    );
+    assert_eq!(cache.render_counters().full_render_calls, 0);
+    assert!(cache.has_bounded_range());
+    assert!(cache.master_buffer().is_none());
+
+    let contained = sample_window(&mut cache, &project, start + 512, end).unwrap();
+    assert!(contained.cache_hit);
+    assert_eq!(contained.audio, terminal.audio[1024..]);
+    // Priming a late request already paid for the prefix. Scrubbing back
+    // must not restart its voices and graph when that prefix fits.
+    let earlier = sample_window(&mut cache, &project, 512, start + 256).unwrap();
+    assert!(earlier.cache_hit);
+    assert_eq!(earlier.audio, full[1024..(start as usize + 256) * 2]);
+
+    let complete = sample_window(&mut cache, &project, 0, end).unwrap();
+    assert!(!complete.cache_hit);
+    assert_eq!(complete.audio, full[..end as usize * 2]);
+    assert_eq!(cache.render_counters().full_render_calls, 1);
+    assert_eq!(cache.master_buffer().unwrap(), full);
+}
+
+#[test]
+fn a_terminal_window_does_not_treat_muted_clip_length_as_source_history() {
+    let mut project = oc_dsl::authored::parse(
+        r#"@project
+  tempo: 120
+@preset tone | source: builtin, plugin: "builtin.test_tone"
+@track instrument
+  @clip part [0 - 4]
+    - v | preset: tone
+      C4 w
+@track muted
+  @clip bed [0 - 20] | sample: "absent.wav"
+@master
+  effects:
+    - reverb: decay=0.8s, mix=30%
+    - limiter: ceiling=-1dB, lookahead=8ms
+"#,
+    )
+    .unwrap()
+    .lower()
+    .unwrap();
+    project.tracks[1].clips[0].as_audio_mut().unwrap().muted = true;
+    let full = render_full(&project, 8_000);
+    let mut cache = RenderCache::new();
+    let output = sample_window(&mut cache, &project, 72_000, 80_000).unwrap();
+    assert_eq!(output.audio, slice_stereo_range(&full, 72_000, 8_000));
+    assert_eq!(cache.render_counters().full_render_calls, 1);
+    assert!(cache.master_buffer().is_some());
+}
+
+#[test]
 fn a_cold_far_past_end_window_does_not_allocate_its_offset_as_a_prefix() {
     let project = window_project();
     let mut cache = RenderCache::new();

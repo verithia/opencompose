@@ -350,7 +350,16 @@ what counts, and the load average is printed beside every run.
 
 Compare the same selection against a fresh render before interpreting the
 timings. For the stock project the harness checks sample bits and requires
-the repeat to hit the cache. A numbered selection identifies rendered
+the repeat to hit the cache. For full-mix seeks also time a new cache at
+the start, middle and last ten seconds. Record the requested duration,
+start time, wall time, whether preset calibration was cached, and whether
+the range was reused. For a late request, divide the requested seconds by
+wall time when reporting audition speed. History-dependent processing may
+run from the origin even when the caller asks for a short slice. Compare
+that slice with a complete render including delay compensation. Check an
+earlier slice, a repeat and an export with tails after the seek.
+
+A numbered selection identifies rendered
 sources. Several placements on one visible track can occupy separate
 source slots.
 
