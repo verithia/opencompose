@@ -71,23 +71,22 @@ rises late (concave). Because the local position `u` is still monotonic
 The retired whole-cycle phase skew (`lfo.bend`, -1..1) is still applied before
 the shape lookup, so old documents keep their phase asymmetry.
 
-### Legacy waveform aliases
+### Numeric waveform controls
 
-Old documents name one of the retired waveforms and, for the drawn variants, a
-shared 256-point curve. Both are folded into LFO 1's shape on load:
+The `lfo.waveform` and `lfoN.waveform` controls select shapes by numeric ID.
+LFO 1 can also build its shape from the 256 points in `lfo.curve.N`.
 
-| Legacy name | Folds into |
+| ID | Shape |
 | --- | --- |
-| `Sine` | `Curve`, 480-point sampled sine |
-| `Triangle` | `Curve`, the default triangle (bit-identical source) |
-| `Saw` | `Curve`, a rising ramp |
-| `Square` | `Curve`, two flat halves |
-| `SampleAndHold` | `RandomHold` |
-| `Curve` / `Smooth` / `Stepped` | `Curve`, the legacy 256-point curve |
+| 0 | `Curve`, 480-point sampled sine |
+| 1 | `Curve`, the default triangle |
+| 2 | `Curve`, a rising ramp |
+| 3 | `Curve`, two flat halves |
+| 4 | `RandomHold` |
+| 5, 6 | `Curve`, using `lfo.curve.N` for LFO 1 and the default triangle for LFO 2 through 10 |
 
-`Smooth` and `Stepped` have no special shape law of their own (the `Smooth`
-parameter covers smoothing); the data is kept so those patches still load and
-move.
+The physical setter also accepts 7 with the same behavior as 5 and 6. The
+`lfo.smooth` and `lfoN.smooth` parameters control output smoothing.
 
 ## 2. LFO parameters
 
@@ -190,36 +189,31 @@ The table-driven attack for `A >= 1 ms` remains the same curve as before and is
 monotonic by construction. The filter, Env 3 and Env 4 envelopes keep immediate
 zero attacks because they are modulation sources, not the amplitude stage.
 
-## 6. Parameter table (routes and legacy ids)
+## 6. Parameter table (routes and curve controls)
 
 The LFO parameters are listed in section 2. These round-trip through
 `SynthPatch::set_param` as well:
 
 | Parameter | Range | Unit | Default | Patch field |
 | --- | --- | --- | --- | --- |
-| `lfo.curve.N` | -1..1 | legacy point | triangle | `lfo_curve[N]` |
-| `lfo.waveform` | 0..7 | retired enum | (unset) | `legacy_lfo_waveform` |
-| `lfoN.waveform` | 0..7 | retired enum | (unset) | `extra_lfos[N-2].legacy_waveform` |
+| `lfo.curve.N` | -1..1 | curve point | triangle | `lfo_curve[N]` |
 | `mod.N.curve` | -1..1 | exponent | 0 | `mod_routes[N-1].curve` |
 | `mod.N.slew_up` | 0..0.5 | s | 0 | `mod_routes[N-1].slew_up` |
 | `mod.N.slew_down` | 0..0.5 | s | 0 | `mod_routes[N-1].slew_down` |
 
 Notes:
 
-- Host automation is normalised 0..1. `lfo.waveform` keeps its retired
-  normalised map (0..1 -> 0..4); `lfo.shape` and `lfoN.shape` use `4u`.
+- Host automation is normalised 0..1. The current mapping uses `6u` for
+  `lfo.waveform` and `lfoN.waveform` and `4u` for `lfo.shape` and `lfoN.shape`.
   `lfo.sync_div` uses `u * 42`, `lfo.phase` uses `u * 360`, `lfo.rate` uses
   `0.01 * 10000^u` (0.01..100 Hz).
-- `lfo.curve.N` writes the retired 256-point curve, which rebuilds LFO 1's
-  shape; `lfo.waveform` selects a built-in shape and LFO 1's curve when the
-  legacy drawn variant is named.
+- Editing a point with `lfo.curve.N` rebuilds LFO 1's shape.
 - `mod.N.curve`, `lfo.bend`, `lfoN.bend` and `lfo.curve.N` normalise from
   -1..1 as `2u - 1`. `lfo.rise`, `lfoN.rise`, `lfo.delay`, `lfoN.delay`
   normalise as `u^2 * 5`; `mod.N.slew_up`/`slew_down` as `u^2 * 0.5`.
 - Route `curve`/`slew_up`/`slew_down` are omitted from JSON when zero, so
   default routes keep their original three-key shape.
-- The retired fields are skipped when writing JSON; a document that carries
-  them is folded into the shape on load.
+- Patch JSON stores the resolved LFO shapes and may omit the default triangle.
 
 ## 7. Measured values
 
@@ -229,10 +223,10 @@ the engine built from this tree (48 kHz).
 ### Default triangle and bend
 
 The default shape is `x = [0, 0.5, 1]`, `y = [0, 1, 0]`, every bend 0.5. Its
-value at phase 0.25 is exactly 0.5; the retired triangle source
+value at phase 0.25 is exactly 0.5. The analytic triangle
 (`1 - 2*|p - 0.5|`) matches it sample for sample after the f32 cast over 48,000
-phases, and a legacy triangle patch renders bit-identically to the default
-shape (checked over 2,048 samples with vibrato routed). An imported preset
+phases. Selecting `lfo.waveform: 1` renders the same audio as the default
+shape over 2,048 samples with vibrato routed. An imported preset
 whose default curve stores its straight bends as 0.49999997 is recognised and
 canonicalised to this exact triangle.
 
@@ -330,8 +324,7 @@ the first sample.
   pinned by tests.
 - The 43-step ladder keeps `lfo.division` as a separate retired selector, so old
   synced patches keep their exact rates.
-- `lfo.curve.N` and the retired waveform names are compatibility inputs; new
-  documents write the `lfo.shape.*` arrays.
+- The editor and preset importer write `lfo.shape.*` arrays.
 - Only the amplitude envelope gets the attack floor; Env 2/3/4 keep immediate
   attacks so existing modulation timings are unchanged.
 - Route curve and slew are not filled by the external preset importer; that

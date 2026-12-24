@@ -141,7 +141,7 @@ function rememberPresetDir(path: string) {
 
 const FACTORY_PATCHES: Record<string, [string, string | null][]> = {
   Init: [
-    ["synth_version", "2"], ["osc.a.waveform", "1"], ["osc.a.level", "0.78"], ["osc.a.semitones", "0"],
+    ["osc.a.waveform", "1"], ["osc.a.level", "0.78"], ["osc.a.semitones", "0"],
     ["osc.a.pulse_width", "0.5"], ["osc.a.wavetable_position", "0"], ["osc.a.warp_mode", "0"], ["osc.a.warp_amount", "0"],
     ["osc.a.warp_var", "0"], ["osc.a.warp2_mode", "0"], ["osc.a.warp2_amount", "0"], ["osc.a.warp2_var", "0"],
     ["osc.a.pan", "0"],
@@ -190,7 +190,7 @@ const FACTORY_PATCHES: Record<string, [string, string | null][]> = {
     ["step.rate", "4"], ["step.sync", "1"], ["step.division", "0"], ["step.smoothing", "0"],
   ],
   "Neon Bass": [
-    ["synth_version", "2"], ["osc.a.waveform", "1"], ["osc.a.level", "0.74"], ["osc.b.waveform", "2"],
+    ["osc.a.waveform", "1"], ["osc.a.level", "0.74"], ["osc.b.waveform", "2"],
     ["osc.b.level", "0.22"], ["osc.b.semitones", "-12"], ["sub.level", "0.42"], ["noise.level", "0.01"],
     ["filter.cutoff", "740"], ["filter.resonance", "0.32"], ["filter.env.amount", "3.8"], ["filter.keytrack", "0.18"],
     ["filter_env.attack", "0.004"], ["filter_env.decay", "0.24"], ["filter_env.sustain", "0.08"], ["filter_env.release", "0.18"],
@@ -198,14 +198,14 @@ const FACTORY_PATCHES: Record<string, [string, string | null][]> = {
     ["voice.mono", "1"], ["voice.legato", "1"], ["voice.glide", "0.07"], ["output.gain", "0.26"],
   ],
   "Glass Pad": [
-    ["synth_version", "2"], ["osc.a.waveform", "4"], ["osc.a.wavetable_position", "0.58"], ["osc.a.level", "0.58"], ["osc.b.waveform", "0"],
+    ["osc.a.waveform", "4"], ["osc.a.wavetable_position", "0.58"], ["osc.a.level", "0.58"], ["osc.b.waveform", "0"],
     ["osc.b.level", "0.32"], ["osc.b.semitones", "12"], ["noise.level", "0.035"], ["unison.detune", "14"],
     ["filter.cutoff", "4200"], ["filter.resonance", "0.2"], ["filter.env.amount", "1.4"],
     ["amp.attack", "0.72"], ["amp.decay", "1.4"], ["amp.sustain", "0.78"], ["amp.release", "3.2"],
     ["voice.mono", "0"], ["lfo.sync", "1"], ["lfo.sync_div", "16"], ["mod.1.source", "0"], ["mod.1.destination", "4"], ["mod.1.amount", "0.2"],
   ],
   "Pulse Pluck": [
-    ["synth_version", "2"], ["osc.a.waveform", "2"], ["osc.a.level", "0.68"], ["osc.b.waveform", "1"], ["osc.b.level", "0.17"],
+    ["osc.a.waveform", "2"], ["osc.a.level", "0.68"], ["osc.b.waveform", "1"], ["osc.b.level", "0.17"],
     ["filter.cutoff", "1800"], ["filter.resonance", "0.44"], ["filter.env.amount", "4.6"],
     ["filter_env.attack", "0"], ["filter_env.decay", "0.16"], ["filter_env.sustain", "0"], ["filter_env.release", "0.12"],
     ["amp.attack", "0"], ["amp.decay", "0.22"], ["amp.sustain", "0.12"], ["amp.release", "0.18"], ["voice.mono", "0"],

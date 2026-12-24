@@ -2889,7 +2889,7 @@ mod tests {
 
     #[test]
     fn test_round_trip_preset_extends() {
-        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@preset bright_pad\n  source: soundfont\n  program: 89\n  extends: warm_pad\n  effects:\n    - eq: high_shelf=+3dB@10kHz\n";
+        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@preset bright_pad\n  source: soundfont\n  program: 89\n  extends: warm_pad\n  effects:\n    - dynamic_eq: band4_freq=10kHz, band4_gain=+3dB, band4_q=0.707, band4_type=high_shelf, band4_enabled=true\n";
         let ast = parser::parse(source).expect("Failed to parse");
         assert_eq!(ast.presets[0].extends, Some("warm_pad".to_string()));
         let output = serialize(&ast);

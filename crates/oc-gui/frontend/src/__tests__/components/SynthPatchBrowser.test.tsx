@@ -105,6 +105,25 @@ function rowButton(name: string): HTMLButtonElement {
   throw new Error(`no factory row for ${name}`);
 }
 
+function expectNeonBassResets(params: [string, string | null][]) {
+  const values = new Map(params);
+  expect(values.size).toBe(params.length);
+  for (const [prefix, slots, controls] of [
+    ["macro", 8, [""]],
+    ["step", 16, [""]],
+    ["mod", 64, [".source", ".destination", ".amount"]],
+  ] as const) {
+    for (let slot = 1; slot <= slots; slot += 1) {
+      for (const control of controls) {
+        expect(values.get(`${prefix}.${slot}${control}`)).toBe("0");
+      }
+    }
+  }
+  expect(values.get("fx.count")).toBe("0");
+  expect(values.get("open_synth_state_file")).toBeNull();
+  expect(values.has("synth_version")).toBe(false);
+}
+
 afterEach(cleanup);
 
 beforeEach(async () => {
@@ -176,8 +195,7 @@ describe("OpenSynth factory patch browser", () => {
       ["macro.8", "0"], ["step.16", "0"], ["mod.64.amount", "0"],
       ["wavetable.file", null], ["open_synth_state_file", null],
     ]));
-    expect(new Set(args.params.map(([key]) => key)).size).toBe(args.params.length);
-    expect(args.params).toHaveLength(448);
+    expectNeonBassResets(args.params);
   });
 
   it("closes on Escape without loading anything", async () => {
@@ -305,7 +323,7 @@ describe("factory patch audition", () => {
       { params: [string, string | null][]; label: string },
     ];
     expect(args.label).toBe("Neon Bass");
-    expect(args.params).toHaveLength(448);
+    expectNeonBassResets(args.params);
     expect(args.params).toEqual(expect.arrayContaining([
       ["filter.cutoff", "740"], ["voice.mono", "1"], ["output.gain", "0.26"],
       ["wavetable.file", null], ["mod.64.amount", "0"],

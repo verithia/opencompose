@@ -230,10 +230,9 @@ impl LfoShapeType {
     }
 }
 
-/// Retired five-waveform selector, still parsed from old documents. It now
-/// only seeds the shape, so the engine has a single curve evaluator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LegacyLfoWaveform {
+/// Numeric waveform controls resolve to shapes for the shared LFO evaluator.
+#[derive(Clone, Copy)]
+enum LfoWaveform {
     Sine,
     Triangle,
     Saw,
@@ -244,7 +243,7 @@ pub enum LegacyLfoWaveform {
     Stepped,
 }
 
-impl LegacyLfoWaveform {
+impl LfoWaveform {
     fn from_value(value: f64) -> Self {
         match value.round() as i32 {
             1 => Self::Triangle,
@@ -334,7 +333,7 @@ impl LfoShape {
         shape
     }
 
-    /// Built-in sine shape for old documents that name the retired waveform.
+    /// Built-in sine shape for the LFO waveform control.
     pub fn sine() -> Self {
         let x: Vec<f64> = (0..LFO_SHAPE_POINTS)
             .map(|index| index as f64 / LFO_SHAPE_POINTS as f64)
@@ -1129,15 +1128,11 @@ impl Default for FxModRoute {
     }
 }
 
-/// Per-LFO settings for LFO 2..LFO 10. LFO 1 keeps the original flat
-/// `lfo_rate`/`lfo_shape`/... fields so old patches and automation keep working.
+/// Per-LFO settings for LFO 2..LFO 10. LFO 1 uses the flat fields in [`SynthPatch`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LfoSettings {
     pub rate: f64,
-    /// Retired selector; parsed from old documents and folded into the shape.
-    #[serde(rename = "waveform", default, skip_serializing_if = "Option::is_none")]
-    pub legacy_waveform: Option<LegacyLfoWaveform>,
     #[serde(default)]
     pub shape_type: LfoShapeType,
     #[serde(default, skip_serializing_if = "is_default_shape")]
@@ -1173,7 +1168,6 @@ impl Default for LfoSettings {
     fn default() -> Self {
         Self {
             rate: LFO_RATE_HZ.default,
-            legacy_waveform: None,
             shape_type: LfoShapeType::from_value(schema_discrete_default("lfo2.shape")),
             shape: Arc::new(LfoShape::triangle()),
             sync: schema_discrete_default("lfo2.sync") >= 0.5,
@@ -1190,8 +1184,7 @@ impl Default for LfoSettings {
     }
 }
 
-/// Legacy documents always stored 16 matrix slots. Keep that default so old
-/// JSON loads with the same shape; writing `mod.17..64` extends the vector.
+/// The matrix starts with 16 slots. Writing `mod.17..64` extends the vector.
 fn default_mod_routes() -> Vec<ModRoute> {
     vec![ModRoute::default(); 16]
 }
@@ -1570,14 +1563,7 @@ pub struct SynthPatch {
     pub source_filter_routes: Option<[SourceFilterRoute; 5]>,
     pub lfo_rate: f64,
     pub lfo_pitch_cents: f64,
-    /// Retired selector; parsed from old documents and folded into the shape.
-    #[serde(
-        rename = "lfo_waveform",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub legacy_lfo_waveform: Option<LegacyLfoWaveform>,
-    /// Retired shared curve, kept so `lfo.curve.N` and old JSON still load.
+    /// Curve points edited by `lfo.curve.N` and used by LFO 1's curve selector.
     #[serde(default = "default_lfo_curve", with = "lfo_curve_points")]
     pub lfo_curve: [f32; LFO_CURVE_POINTS],
     #[serde(default)]
@@ -1630,7 +1616,6 @@ pub struct SynthPatch {
     pub macros: [f64; 4],
     #[serde(default)]
     pub extra_macros: [f64; 4],
-    // Older documents stored 16 routes; the default keeps them loadable.
     #[serde(default = "default_mod_routes")]
     pub mod_routes: Vec<ModRoute>,
     /// Synth-level FX rack. Missing in older documents, so it defaults empty.
@@ -1768,7 +1753,6 @@ impl Default for SynthPatch {
             source_filter_routes: None,
             lfo_rate: LFO_RATE_HZ.default,
             lfo_pitch_cents: 0.0,
-            legacy_lfo_waveform: None,
             lfo_retrigger: schema_discrete_default("lfo.retrigger") >= 0.5,
             lfo_sync: schema_discrete_default("lfo.sync") >= 0.5,
             lfo_division: schema_discrete_default("lfo.division") as usize,
@@ -1895,21 +1879,20 @@ impl SynthPatch {
         }
     }
 
-    /// Fold a retired waveform selector into the shape. Old documents keep
-    /// their intent while the engine only reads shapes.
-    fn apply_legacy_waveform(&mut self, index: usize, waveform: LegacyLfoWaveform) {
+    /// Resolve the numeric waveform selection to the shape the engine reads.
+    fn apply_lfo_waveform(&mut self, index: usize, waveform: LfoWaveform) {
         let rebuild_curve = index == 0
             && matches!(
                 waveform,
-                LegacyLfoWaveform::Curve | LegacyLfoWaveform::Smooth | LegacyLfoWaveform::Stepped
+                LfoWaveform::Curve | LfoWaveform::Smooth | LfoWaveform::Stepped
             );
         let (new_shape, new_type) = match waveform {
-            LegacyLfoWaveform::Sine => (LfoShape::sine(), LfoShapeType::Curve),
-            LegacyLfoWaveform::Triangle => (LfoShape::triangle(), LfoShapeType::Curve),
-            LegacyLfoWaveform::Saw => (LfoShape::saw(), LfoShapeType::Curve),
-            LegacyLfoWaveform::Square => (LfoShape::square(), LfoShapeType::Curve),
-            LegacyLfoWaveform::SampleAndHold => (LfoShape::triangle(), LfoShapeType::RandomHold),
-            LegacyLfoWaveform::Curve | LegacyLfoWaveform::Smooth | LegacyLfoWaveform::Stepped => {
+            LfoWaveform::Sine => (LfoShape::sine(), LfoShapeType::Curve),
+            LfoWaveform::Triangle => (LfoShape::triangle(), LfoShapeType::Curve),
+            LfoWaveform::Saw => (LfoShape::saw(), LfoShapeType::Curve),
+            LfoWaveform::Square => (LfoShape::square(), LfoShapeType::Curve),
+            LfoWaveform::SampleAndHold => (LfoShape::triangle(), LfoShapeType::RandomHold),
+            LfoWaveform::Curve | LfoWaveform::Smooth | LfoWaveform::Stepped => {
                 (LfoShape::triangle(), LfoShapeType::Curve)
             }
         };
@@ -1921,12 +1904,12 @@ impl SynthPatch {
             self.extra_lfos[index - 1].shape_type = new_type;
         }
         if rebuild_curve {
-            self.rebuild_legacy_curve();
+            self.rebuild_lfo_curve_shape();
         }
     }
 
-    /// Build LFO 1's shape from the retired 256-point shared curve.
-    fn rebuild_legacy_curve(&mut self) {
+    /// Build LFO 1's shape from the 256-point curve controls.
+    fn rebuild_lfo_curve_shape(&mut self) {
         let x: Vec<f64> = (0..LFO_CURVE_POINTS)
             .map(|index| index as f64 / LFO_CURVE_POINTS as f64)
             .collect();
@@ -1937,19 +1920,6 @@ impl SynthPatch {
             .collect();
         self.lfo_shape = Arc::new(LfoShape::from_points(&x, &y, &[0.5; LFO_CURVE_POINTS]));
         self.lfo_shape_type = LfoShapeType::Curve;
-    }
-
-    /// Old JSON stored an LFO waveform enum and a shared curve; fold both in.
-    pub fn normalize_legacy_lfo(&mut self) {
-        if let Some(waveform) = self.legacy_lfo_waveform.take() {
-            self.apply_legacy_waveform(0, waveform);
-        }
-        for index in 0..9 {
-            if let Some(waveform) = self.extra_lfos[index].legacy_waveform.take() {
-                self.apply_legacy_waveform(index + 1, waveform);
-            }
-        }
-        self.normalize_shapes();
     }
 
     /// Keep every active shape sorted; array params may arrive in any order.
@@ -2074,7 +2044,7 @@ impl SynthPatch {
         }
         if let Some(index) = lfo_curve_index(name) {
             self.lfo_curve[index] = value.clamp(-1.0, 1.0) as f32;
-            self.rebuild_legacy_curve();
+            self.rebuild_lfo_curve_shape();
             return true;
         }
         if name == "fx.count" {
@@ -2090,7 +2060,6 @@ impl SynthPatch {
             return true;
         }
         match name {
-            "synth_version" => {}
             "osc.a.level" => self.oscillator_a_level = schema_dsp_clamp(name, value),
             "osc.a.pulse_width" => self.oscillator_a_pulse_width = schema_dsp_clamp(name, value),
             "osc.a.wavetable_position" => {
@@ -2190,7 +2159,7 @@ impl SynthPatch {
             }
             "lfo.rate" => self.lfo_rate = schema_dsp_clamp(name, value),
             "lfo.pitch" => self.lfo_pitch_cents = value.clamp(0.0, 200.0),
-            "lfo.waveform" => self.apply_legacy_waveform(0, LegacyLfoWaveform::from_value(value)),
+            "lfo.waveform" => self.apply_lfo_waveform(0, LfoWaveform::from_value(value)),
             "lfo.shape" => self.lfo_shape_type = LfoShapeType::from_value(value),
             "lfo.shape.points" => {
                 Arc::make_mut(&mut self.lfo_shape).points = schema_discrete_index(name, value)
@@ -2279,7 +2248,7 @@ impl SynthPatch {
                     self.step_values[index] = schema_dsp_clamp(name, value);
                 } else if let Some((index, field)) = extra_lfo_param(name) {
                     if field == "waveform" {
-                        self.apply_legacy_waveform(index + 1, LegacyLfoWaveform::from_value(value));
+                        self.apply_lfo_waveform(index + 1, LfoWaveform::from_value(value));
                         return true;
                     }
                     let settings = &mut self.extra_lfos[index];
@@ -4881,7 +4850,7 @@ impl OpenSynth {
     /// the rack's buffers instead of allocating them per render.
     fn new_with_fx_chain(patch: SynthPatch, tempo: f64, fx_chain: fx::SynthFxChain) -> Self {
         let mut patch = patch;
-        patch.normalize_legacy_lfo();
+        patch.normalize_shapes();
         // Prewarm immutable tables before audio processing so switching to the
         // wavetable oscillator through automation never initializes on the sample path.
         let _ = default_shapes_table();
@@ -9167,8 +9136,8 @@ fn supports_live_voice_parameter(waveforms: [Waveform; 3], name: &str, value: f6
             |waveform| matches!(waveform, Waveform::Granular | Waveform::Spectral);
         return current == next || (!uses_source_engine(current) && !uses_source_engine(next));
     }
-    // Legacy edits replace the shape. Construction unshares the existing shapes,
-    // so a point-count edit can update its shape in place.
+    // Waveform and curve controls replace the shape. Construction unshares the
+    // existing shapes, so a point-count edit can update its shape in place.
     name != "lfo.waveform"
         && lfo_curve_index(name).is_none()
         && extra_lfo_param(name).is_none_or(|(_, field)| field != "waveform")

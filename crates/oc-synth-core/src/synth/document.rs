@@ -368,13 +368,13 @@ impl PatchDocument {
         Ok(self.patch)
     }
 
-    /// Parse a document within the size limit and normalize legacy LFO data.
+    /// Parse a document within the size limit and sort LFO breakpoints.
     pub fn from_json(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() > MAX_BYTES {
             return Err("preset exceeds 32 MiB".into());
         }
         let mut document: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        document.patch.normalize_legacy_lfo();
+        document.patch.normalize_shapes();
         document.validate()?;
         Ok(document)
     }
@@ -821,10 +821,49 @@ mod tests {
         v["unexpected"] = serde_json::json!(true);
         assert!(PatchDocument::from_json(&serde_json::to_vec(&v).unwrap()).is_err());
         v.as_object_mut().unwrap().remove("unexpected");
+        for (path, field) in [
+            ("/patch", "lfo_waveform"),
+            ("/patch/extra_lfos/0", "waveform"),
+        ] {
+            let settings = v.pointer_mut(path).unwrap().as_object_mut().unwrap();
+            settings.insert(field.into(), serde_json::json!("Sine"));
+            let error = PatchDocument::from_json(&serde_json::to_vec(&v).unwrap()).unwrap_err();
+            assert!(
+                error.contains(&format!("unknown field `{field}`")),
+                "{error}"
+            );
+            v.pointer_mut(path)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+        }
         v["patch"]["custom_wavetable"] = serde_json::json!({
             "frame_size":64,"frame_count":2,"samples":vec![0.5; 64]
         });
         assert!(PatchDocument::from_json(&serde_json::to_vec(&v).unwrap()).is_err());
+    }
+
+    #[test]
+    fn json_load_sorts_lfo_breakpoints_with_their_values() {
+        use super::super::LfoShape;
+        use std::sync::Arc;
+
+        let mut d = document();
+        d.version = PatchDocument::PORTABLE_VERSION;
+        let expected =
+            LfoShape::from_points(&[0.0, 0.25, 1.0], &[0.0, 1.0, 0.5], &[0.5, 0.75, 0.25]);
+        let mut unsorted = expected;
+        unsorted.x.swap(1, 2);
+        unsorted.y.swap(1, 2);
+        unsorted.curve.swap(1, 2);
+        d.patch.lfo_shape = Arc::new(unsorted);
+        d.patch.extra_lfos[0].shape = Arc::new(unsorted);
+
+        let restored = PatchDocument::from_json(&d.to_json().unwrap()).unwrap();
+        assert_eq!(*restored.patch.lfo_shape, expected);
+        assert_eq!(*restored.patch.extra_lfos[0].shape, expected);
+        assert_eq!(*restored.patch.extra_lfos[1].shape, LfoShape::triangle());
     }
 
     #[test]
@@ -935,97 +974,6 @@ mod tests {
             restored.filter2_model,
             super::super::FilterModel::DirtyLadder
         );
-    }
-
-    #[test]
-    fn legacy_patch_json_without_oscillator_c_and_filter2_fields_loads() {
-        let mut value = serde_json::to_value(document()).unwrap();
-        let patch = value["patch"].as_object_mut().unwrap();
-        for key in [
-            "oscillator_c_waveform",
-            "oscillator_c_level",
-            "oscillator_c_semitones",
-            "oscillator_c_pulse_width",
-            "oscillator_c_wavetable_position",
-            "oscillator_c_warp_mode",
-            "oscillator_c_warp_amount",
-            "oscillator_a_warp_mode",
-            "oscillator_a_warp_amount",
-            "oscillator_b_warp_mode",
-            "oscillator_b_warp_amount",
-            "oscillator_a_pan",
-            "oscillator_b_pan",
-            "oscillator_c_pan",
-            "oscillator_b_wavetable",
-            "oscillator_c_wavetable",
-            "filter2_enabled",
-            "filter2_cutoff",
-            "filter2_resonance",
-            "filter2_drive",
-            "filter2_mode",
-            "filter2_model",
-            "filter_model",
-            "filter_routing",
-            "env3_attack",
-            "env3_decay",
-            "env3_sustain",
-            "env3_release",
-            "env3_curve",
-            "env4_attack",
-            "env4_decay",
-            "env4_sustain",
-            "env4_release",
-            "env4_curve",
-            "extra_lfos",
-            "fx",
-        ] {
-            patch.remove(key);
-        }
-        let restored = PatchDocument::from_json(&serde_json::to_vec(&value).unwrap()).unwrap();
-        let default = SynthPatch::default();
-        assert_eq!(
-            restored.patch.oscillator_c_waveform,
-            default.oscillator_c_waveform
-        );
-        assert_eq!(restored.patch.oscillator_c_level, 0.0);
-        assert_eq!(restored.patch.oscillator_c_semitones, 0.0);
-        assert_eq!(restored.patch.oscillator_c_pulse_width, 0.5);
-        assert_eq!(restored.patch.oscillator_c_wavetable_position, 0.0);
-        assert_eq!(
-            restored.patch.oscillator_a_warp_mode,
-            super::super::WarpMode::Off
-        );
-        assert_eq!(
-            restored.patch.oscillator_b_warp_mode,
-            super::super::WarpMode::Off
-        );
-        assert_eq!(
-            restored.patch.oscillator_c_warp_mode,
-            super::super::WarpMode::Off
-        );
-        assert_eq!(restored.patch.oscillator_a_warp_amount, 0.0);
-        assert_eq!(restored.patch.oscillator_b_warp_amount, 0.0);
-        assert_eq!(restored.patch.oscillator_c_warp_amount, 0.0);
-        assert_eq!(restored.patch.oscillator_a_pan, 0.0);
-        assert_eq!(restored.patch.oscillator_b_pan, 0.0);
-        assert_eq!(restored.patch.oscillator_c_pan, 0.0);
-        assert!(restored.patch.oscillator_b_wavetable.is_none());
-        assert!(restored.patch.oscillator_c_wavetable.is_none());
-        assert!(!restored.patch.filter2_enabled);
-        assert_eq!(restored.patch.filter2_cutoff, 12_000.0);
-        assert_eq!(restored.patch.filter2_resonance, 0.15);
-        assert_eq!(restored.patch.filter2_drive, 0.0);
-        assert_eq!(restored.patch.filter2_mode, default.filter2_mode);
-        assert_eq!(restored.patch.filter_model, default.filter_model);
-        assert_eq!(restored.patch.filter2_model, default.filter2_model);
-        assert_eq!(restored.patch.filter_routing, default.filter_routing);
-        assert_eq!(restored.patch.env3_attack, default.env3_attack);
-        assert_eq!(restored.patch.env3_sustain, default.env3_sustain);
-        assert_eq!(restored.patch.env4_release, default.env4_release);
-        assert_eq!(restored.patch.extra_lfos, default.extra_lfos);
-        assert_eq!(restored.patch.mod_routes.len(), 16);
-        assert!(restored.patch.fx.is_empty());
-        assert!(restored.validate().is_ok());
     }
 
     #[test]

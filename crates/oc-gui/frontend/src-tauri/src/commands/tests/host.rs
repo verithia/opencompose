@@ -1233,7 +1233,7 @@ fn review_preview_latency() {
 @preset heavy_pad
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 4, osc.a.wavetable_position: 0.58, osc.a.level: 0.58, osc.b.waveform: 0, osc.b.level: 0.32, osc.b.semitones: 12, noise.level: 0.035, unison.detune: 14ct, unison.width: 0.78, filter.cutoff: 4200Hz, filter.resonance: 0.2, amp.attack: 0.72s, amp.decay: 1.4s, amp.sustain: 0.78, amp.release: 3.2s, lfo.sync: true, lfo.division: 4, mod.1.source: 0, mod.1.destination: 4, mod.1.amount: 0.2, quality.oversampling: 2, output.gain: 0.18}
+  params: {osc.a.waveform: 4, osc.a.wavetable_position: 0.58, osc.a.level: 0.58, osc.b.waveform: 0, osc.b.level: 0.32, osc.b.semitones: 12, noise.level: 0.035, unison.detune: 14ct, unison.width: 0.78, filter.cutoff: 4200Hz, filter.resonance: 0.2, amp.attack: 0.72s, amp.decay: 1.4s, amp.sustain: 0.78, amp.release: 3.2s, lfo.sync: true, lfo.division: 4, mod.1.source: 0, mod.1.destination: 4, mod.1.amount: 0.2, quality.oversampling: 2, output.gain: 0.18}
 @track lead | instrument: synth/virtual_analog, preset: heavy_pad
   @phrase note [1:1 - 2:1]
     C4 h mf

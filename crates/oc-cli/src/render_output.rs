@@ -7,7 +7,7 @@ pub(super) fn print_warnings() {
     }
 }
 
-pub(super) fn print_warning(warning: &str) {
+fn print_warning(warning: &str) {
     eprintln!("warning: {}", single_line(warning));
 }
 

@@ -242,7 +242,6 @@ fn factory_patch_editor_keys_are_all_known() {
     keys.insert("fx.count".to_string());
     assert!(keys.len() > 300, "only found {} factory keys", keys.len());
     for required in [
-        "synth_version",
         "filter.cutoff",
         "mod.64.amount",
         "step.16",
@@ -340,15 +339,18 @@ fn factory_bank_preset_keys_and_fx_labels_are_known() {
 fn factory_load_marks_dirty_and_pushes_one_undo_entry() {
     let mut inner = test_state();
     // The score editor replaces a named patch and drops unmentioned keys.
-    inner.project = oc_dsl::parse(r#"@project
+    inner.project = oc_dsl::parse(
+        r#"@project
 @preset neon_bass
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 1, osc.a.level: 0.74, filter.cutoff: 740Hz, voice.mono: true}
+  params: {osc.a.waveform: 1, osc.a.level: 0.74, filter.cutoff: 740Hz, voice.mono: true}
 @track bass | preset: neon_bass, instrument: synth/virtual_analog
   @phrase bassline [1:1 - 2:1]
     C2 q f
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     let old_project = inner.project.clone();
     replace_synth_patch(
         &mut inner.project,

@@ -132,7 +132,7 @@
 - [MPE](mpe.md)
 - [Automation](automation.md)
 - [Comping](comping.md)
-- [DSL compatibility](dsl-compat.md)
+- [Project versioning and compatibility](versioning.md)
 - [Playback latency](playback-latency.md)
 
 ## Platform and product

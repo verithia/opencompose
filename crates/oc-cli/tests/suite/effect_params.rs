@@ -10,10 +10,8 @@ fn run(args: &[&str]) -> std::process::Output {
     crate::ocp().args(args).output().unwrap()
 }
 
-/// The value a capability run wrote (`eq: high_gain=+2dB@8kHz`) is a retired
-/// shorthand's shape on a current control. Validation and render must both
-/// refuse it, and the message must name the value and one spelling the device
-/// accepts.
+/// Validation and render refuse a combined gain and frequency on the EQ gain
+/// control. The diagnostic names the value and one spelling the device accepts.
 #[test]
 fn validate_and_render_both_refuse_a_typed_effect_value_and_name_it() {
     let dir = temp_dir("typed-value");
@@ -95,4 +93,25 @@ fn validate_and_render_both_refuse_a_typed_effect_value_and_name_it() {
         String::from_utf8_lossy(&valid.stderr)
     );
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn builtin_preflight_refuses_unsupported_effect_parameters() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project.ocp");
+    for (effect, parameter) in [
+        ("eq: low_cut=120Hz", "low_cut"),
+        ("reverb: type=hall", "type"),
+        ("reverb: size=large, bypass=true", "size"),
+    ] {
+        let source = format!("@project\n@master\n  effects:\n    - {effect}\n");
+        std::fs::write(&project, source).unwrap();
+        let output = run(&["validate-builtin-effects", project.to_str().unwrap()]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{effect}: {stderr}");
+        assert!(
+            stderr.contains(&format!("unsupported effect parameter: {parameter}")),
+            "{effect}: {stderr}"
+        );
+    }
 }

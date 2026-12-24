@@ -1373,7 +1373,7 @@ fn a_bus_tap_renders_the_return_and_refuses_an_unknown_bus() {
 @preset tone
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 0, osc.a.level: 0.6, output.gain: 0.5}
+  params: {osc.a.waveform: 0, osc.a.level: 0.6, output.gain: 0.5}
 
 @bus space
   routes: [master]

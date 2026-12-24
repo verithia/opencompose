@@ -159,17 +159,14 @@ fn create_from_and_state_are_independent_authored_keys() {
 
 #[test]
 fn labelled_effects_stay_distinct_from_unlabelled_effects() {
-    let source = "@project\n@track lead | instrument: synth/lead\n  effects:\n    - eq: low_shelf=-3dB\n    - duck | eq: low_shelf=-3dB\n";
+    let source = "@project\n@track lead | instrument: synth/lead\n  effects:\n    - dynamic_eq\n    - duck | dynamic_eq\n";
     let (project, text) = semantic_round_trip(source);
     assert_eq!(project.tracks[0].effects[0].label, None);
     assert_eq!(project.tracks[0].effects[1].label.as_deref(), Some("duck"));
+    assert!(text.lines().any(|line| line.trim() == "- dynamic_eq"));
     assert!(
         text.lines()
-            .any(|line| line.trim() == "- eq: low_shelf=-3dB")
-    );
-    assert!(
-        text.lines()
-            .any(|line| line.trim() == "- duck | eq: low_shelf=-3dB")
+            .any(|line| line.trim() == "- duck | dynamic_eq")
     );
 }
 

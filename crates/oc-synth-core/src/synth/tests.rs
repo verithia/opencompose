@@ -25,7 +25,7 @@ fn normalized_discrete_controls_reach_full_domain() {
     ] {
         patch.set_normalized_param(key, 1.0);
     }
-    // The retired LFO waveform selectors reach Smooth (6) at 1.0, which
+    // The LFO waveform selectors reach Smooth (6) at 1.0, which
     // folds into the same Curve shape; RandomHold is slot 4.
     patch.set_normalized_param("lfo.waveform", 4.0 / 6.0);
     patch.set_normalized_param("lfo2.waveform", 4.0 / 6.0);
@@ -564,20 +564,20 @@ fn drive_stage_matches_the_measured_law() {
 }
 
 #[test]
-fn filter_model_defaults_to_svf_and_legacy_json_is_bit_identical() {
+fn omitted_filter_models_render_exactly_like_explicit_svf() {
     let patch = SynthPatch {
         filter2_enabled: true,
         filter2_cutoff: 2_400.0,
         filter2_resonance: 0.4,
         ..Default::default()
     };
-    let mut legacy = serde_json::to_value(&patch).unwrap();
-    let fields = legacy.as_object_mut().unwrap();
+    let mut sparse = serde_json::to_value(&patch).unwrap();
+    let fields = sparse.as_object_mut().unwrap();
     fields.remove("filter_model");
     fields.remove("filter2_model");
-    let legacy: SynthPatch = serde_json::from_value(legacy).unwrap();
-    assert_eq!(legacy.filter_model, FilterModel::Svf);
-    assert_eq!(legacy.filter2_model, FilterModel::Svf);
+    let sparse: SynthPatch = serde_json::from_value(sparse).unwrap();
+    assert_eq!(sparse.filter_model, FilterModel::Svf);
+    assert_eq!(sparse.filter2_model, FilterModel::Svf);
     let render = |patch: SynthPatch| {
         let mut synth = OpenSynth::new(patch);
         for note in [48, 55, 60] {
@@ -587,7 +587,7 @@ fn filter_model_defaults_to_svf_and_legacy_json_is_bit_identical() {
             .flat_map(|_| synth.next_stereo(48_000))
             .collect::<Vec<f32>>()
     };
-    assert_eq!(render(patch), render(legacy));
+    assert_eq!(render(patch), render(sparse));
 }
 
 #[test]
@@ -817,10 +817,11 @@ fn track_render_applies_midi_all_sound_off_at_event_offset() {
 }
 
 #[test]
-fn v1_aliases_and_v2_routes_are_backward_compatible() {
+fn oscillator_waveform_aliases_and_macro_routing_apply_to_patch() {
     let mut patch = SynthPatch::default();
-    patch.set_param("osc.waveform", 2.0);
-    patch.set_param("waveform", 3.0);
+    assert!(patch.set_param("osc.waveform", 2.0));
+    assert_eq!(patch.oscillator_a_waveform, Waveform::Square);
+    assert!(patch.set_param("waveform", 3.0));
     patch.set_param("mod.1.source", 3.0);
     patch.set_param("mod.1.destination", 0.0);
     patch.set_param("mod.1.amount", 0.75);
@@ -3434,48 +3435,6 @@ fn appended_modulation_destinations_change_oscillator_b_and_filter_drive() {
 }
 
 #[test]
-fn legacy_patch_json_with_sixteen_routes_and_no_env3_env4_extra_lfos_loads() {
-    let mut expected = SynthPatch::default();
-    expected.mod_routes[0] = ModRoute {
-        source: ModSource::Lfo,
-        destination: ModDestination::FilterCutoff,
-        amount: 0.8,
-        ..ModRoute::default()
-    };
-    let mut value = serde_json::to_value(&expected).unwrap();
-    let patch = value.as_object_mut().unwrap();
-    for key in [
-        "env3_attack",
-        "env3_decay",
-        "env3_sustain",
-        "env3_release",
-        "env3_curve",
-        "env4_attack",
-        "env4_decay",
-        "env4_sustain",
-        "env4_release",
-        "env4_curve",
-        "extra_lfos",
-    ] {
-        patch.remove(key);
-    }
-    let legacy: SynthPatch = serde_json::from_value(value).unwrap();
-    assert_eq!(legacy.mod_routes.len(), 16);
-    assert_eq!(legacy.extra_lfos, expected.extra_lfos);
-    assert_eq!(legacy.env3_attack, expected.env3_attack);
-    assert_eq!(legacy.env4_release, expected.env4_release);
-
-    let render = |patch: SynthPatch| {
-        let mut synth = OpenSynth::new(patch);
-        synth.note_on(0, 60, 100);
-        (0..2_048)
-            .flat_map(|_| synth.next_stereo(48_000))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(render(expected), render(legacy));
-}
-
-#[test]
 fn slot_64_params_extend_the_matrix_and_survive_json_round_trip() {
     let mut patch = SynthPatch::default();
     assert_eq!(patch.mod_routes.len(), 16);
@@ -4102,7 +4061,7 @@ fn modulation_route_cache_tracks_patch_and_automation_updates() {
 }
 
 #[test]
-fn inactive_mod_route_fields_keep_the_legacy_json_shape() {
+fn inactive_mod_route_fields_are_omitted_from_json() {
     let value = serde_json::to_value(ModRoute::default()).unwrap();
     assert_eq!(value.as_object().unwrap().len(), 3);
     let route = ModRoute {
@@ -5073,11 +5032,11 @@ fn fx_modulation_routes_roundtrip_through_params_and_json() {
     assert_eq!(route.parameter, FxParam::Wet);
     assert!(route.bipolar);
 
-    // Old documents omit the field entirely and must keep loading.
-    let mut legacy = serde_json::to_value(SynthPatch::default()).unwrap();
-    legacy.as_object_mut().unwrap().remove("fx_mod_routes");
-    let legacy: SynthPatch = serde_json::from_value(legacy).unwrap();
-    assert!(legacy.fx_mod_routes.is_empty());
+    // An omitted route list means no effects modulation.
+    let mut sparse = serde_json::to_value(SynthPatch::default()).unwrap();
+    sparse.as_object_mut().unwrap().remove("fx_mod_routes");
+    let sparse: SynthPatch = serde_json::from_value(sparse).unwrap();
+    assert!(sparse.fx_mod_routes.is_empty());
 
     let params = vec![
         ("fx.1.type".to_string(), ParamValue::Number(6.0)),
@@ -5185,7 +5144,7 @@ fn both_balance_splits_energy_between_the_two_filters() {
 }
 
 #[test]
-fn explicit_filter_one_routing_matches_the_legacy_mix() {
+fn explicit_filter_one_routing_matches_the_default_mix() {
     let render = |routes: Option<[SourceFilterRoute; 5]>| {
         let patch = SynthPatch {
             oscillator_a_waveform: Waveform::Saw,
@@ -5201,21 +5160,21 @@ fn explicit_filter_one_routing_matches_the_legacy_mix() {
         synth.note_on(0, 55, 110);
         render_frames(&mut synth, 4_096)
     };
-    let legacy = render(None);
+    let implicit = render(None);
     let explicit = render(Some([SourceFilterRoute::default(); 5]));
-    let difference = legacy
+    let difference = implicit
         .iter()
         .zip(&explicit)
         .map(|(left, right)| f64::from((left - right).abs()))
         .fold(0.0, f64::max);
     assert!(
         difference < 1e-6,
-        "legacy and filter-1 routes differ: {difference}"
+        "implicit and filter-1 routes differ: {difference}"
     );
 }
 
 #[test]
-fn source_routing_is_absent_from_the_legacy_patch_json() {
+fn default_patch_omits_source_routing() {
     let value = serde_json::to_value(SynthPatch::default()).unwrap();
     assert!(value.get("source_filter_routes").is_none());
     let patch: SynthPatch = serde_json::from_value(value).unwrap();
@@ -6941,7 +6900,7 @@ fn new_modulation_parameters_round_trip_through_set_param_and_json() {
 }
 
 #[test]
-fn legacy_waveform_and_curve_params_fold_into_the_shape() {
+fn lfo_waveform_and_curve_params_resolve_to_shapes() {
     let mut patch = SynthPatch::default();
     patch.set_normalized_param("lfo.waveform", 4.0 / 6.0);
     assert_eq!(patch.lfo_shape_type, LfoShapeType::RandomHold);
@@ -6953,20 +6912,7 @@ fn legacy_waveform_and_curve_params_fold_into_the_shape() {
     assert_eq!(curved.lfo_shape.points, LFO_CURVE_POINTS);
     curved.set_param("lfo.curve.32", 1.0);
     assert!((curved.lfo_shape.y[32] - 1.0).abs() < 1e-6);
-    // Old JSON names still parse, then fold in on load.
-    let settings: LfoSettings = serde_json::from_str(
-        r#"{"rate":1.0,"waveform":"Sine","sync":false,"retrigger":false,"division":2}"#,
-    )
-    .unwrap();
-    assert_eq!(settings.legacy_waveform, Some(LegacyLfoWaveform::Sine));
-    let mut legacy = SynthPatch {
-        lfo_shape: std::sync::Arc::new(LfoShape::saw()),
-        legacy_lfo_waveform: Some(LegacyLfoWaveform::Triangle),
-        ..Default::default()
-    };
-    legacy.normalize_legacy_lfo();
-    assert_eq!(*legacy.lfo_shape, LfoShape::triangle());
-    // A retired triangle patch renders exactly like the new default shape.
+
     let render = |patch: SynthPatch| {
         let mut synth = OpenSynth::new(patch);
         synth.note_on(0, 60, 100);
@@ -6974,21 +6920,20 @@ fn legacy_waveform_and_curve_params_fold_into_the_shape() {
             .flat_map(|_| synth.next_stereo(48_000))
             .collect::<Vec<_>>()
     };
-    let mut triangle = SynthPatch::default();
-    triangle.set_param("lfo.waveform", 1.0);
-    triangle.lfo_rate = 4.0;
-    triangle.mod_routes[0] = ModRoute {
+    let mut shaped = SynthPatch {
+        lfo_rate: 4.0,
+        ..SynthPatch::default()
+    };
+    shaped.mod_routes[0] = ModRoute {
         source: ModSource::Lfo,
         destination: ModDestination::Pitch,
         amount: 0.5,
         ..ModRoute::default()
     };
-    let mut shaped = triangle.clone();
-    shaped.lfo_shape = std::sync::Arc::new(LfoShape::triangle());
-    shaped.lfo_shape_type = LfoShapeType::Curve;
-    triangle.legacy_lfo_waveform = Some(LegacyLfoWaveform::Triangle);
-    triangle.normalize_legacy_lfo();
-    assert_eq!(render(triangle), render(shaped));
+    let mut selected = shaped.clone();
+    assert!(selected.set_param("lfo.waveform", 4.0));
+    assert!(selected.set_param("lfo.waveform", 1.0));
+    assert_eq!(render(selected), render(shaped));
 }
 
 #[test]
@@ -7089,7 +7034,7 @@ fn mpe_bend_range_scales_channel_bend() {
 }
 
 #[test]
-fn legacy_bend_keeps_the_two_semitone_law() {
+fn non_mpe_bend_defaults_to_two_semitones() {
     let patch = SynthPatch {
         filter_wet: 0.0,
         ..Default::default()
@@ -7293,7 +7238,7 @@ fn discrete_schema_controls_match_physical_writes_for_every_recognized_key() {
 }
 
 #[test]
-fn discrete_schema_defaults_keep_factory_patch_and_optional_legacy_state() {
+fn discrete_schema_defaults_keep_factory_patch_and_optional_sync_divisions() {
     let patch = SynthPatch::default();
     assert_eq!(patch.oscillator_a_waveform, Waveform::Saw);
     assert_eq!(patch.oscillator_b_waveform, Waveform::Square);
@@ -7303,13 +7248,8 @@ fn discrete_schema_defaults_keep_factory_patch_and_optional_legacy_state() {
     assert_eq!(patch.unison_voices, 2);
     assert_eq!(patch.polyphony, 16);
     assert!(patch.legato && patch.step_sync);
-    assert!(patch.legacy_lfo_waveform.is_none() && patch.lfo_sync_div.is_none());
-    assert!(
-        patch
-            .extra_lfos
-            .iter()
-            .all(|lfo| lfo.legacy_waveform.is_none() && lfo.sync_div.is_none())
-    );
+    assert!(patch.lfo_sync_div.is_none());
+    assert!(patch.extra_lfos.iter().all(|lfo| lfo.sync_div.is_none()));
     for (key, physical) in [
         ("unison.voices", -3.0),
         ("voice.polyphony", 99.0),
@@ -7471,7 +7411,7 @@ fn power_time_schema_owns_actual_defaults_clamps_and_both_mapping_directions() {
 }
 
 #[test]
-fn power_time_schema_preserves_exact_audio_for_historical_cubic_and_square_laws() {
+fn power_time_schema_matches_cubic_envelopes_and_quadratic_lfo_times() {
     for position in [0.0_f64, 0.125, 0.5, 1.0] {
         let expected = SynthPatch {
             attack: position.powi(3) * 10.0,

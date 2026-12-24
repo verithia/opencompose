@@ -29,7 +29,9 @@ a release if a dependency changed.
 
 ## 1. Version
 
-One version, **0.1.0**, lives in these files and nowhere else:
+Use one release number across the manifests below. New projects use that
+number in `@ocp`. The [project versioning policy](versioning.md) defines how
+to read existing projects and when to upgrade them.
 
 - `crates/oc-gui/frontend/package.json` — source of truth
 - `crates/oc-gui/frontend/package-lock.json` — root `version` and `packages[""].version`
@@ -42,6 +44,9 @@ One version, **0.1.0**, lives in these files and nowhere else:
 
 Checklist:
 
+- [ ] Establish the compatibility baseline at the first official release.
+      For later releases, verify changes to released defaults, parameter
+      mappings and device behavior against that policy.
 - [ ] Bump `package.json` with
       `npm version <x.y.z> --no-git-tag-version`; it updates `package.json`
       and `package-lock.json`. It does **not** touch the Rust side.

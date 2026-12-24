@@ -6,7 +6,7 @@ An instrument receives one event stream and can expose several audio ports. Sele
 @preset drums | source: clap, plugin: "example.drum"
   effects:
     out(main):
-      - eq: high_cut=8kHz
+      - dynamic_eq: high_cut_freq=8kHz, high_cut_enabled=true
     out(2):
       - compression: ratio=2:1
 @clip beat

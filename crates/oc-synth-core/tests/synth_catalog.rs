@@ -68,7 +68,7 @@ fn every_catalog_key_is_accepted_by_set_param() {
                 assert!(patch.set_param(&key, spec.0), "set_param rejected {key}");
                 assert!(patch.set_param(&key, spec.1), "set_param rejected {key}");
             }
-            SynthValueKind::Continuous | SynthValueKind::Metadata => {
+            SynthValueKind::Continuous => {
                 let (min, max) = synth::find_param(&key)
                     .map(|param| (param.min, param.max))
                     .or_else(|| {

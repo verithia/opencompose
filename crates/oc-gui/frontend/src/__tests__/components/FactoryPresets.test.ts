@@ -122,7 +122,7 @@ describe("OpenSynth extra factory presets", () => {
     const keys = editorFactoryKeys();
     // The editor generates a few families, so the table alone is smaller.
     expect(keys.size).toBeGreaterThan(300);
-    for (const required of ["synth_version", "filter.cutoff", "mod.64.amount", "step.16", "macro.8", "fx.count"]) {
+    for (const required of ["filter.cutoff", "mod.64.amount", "step.16", "macro.8", "fx.count"]) {
       expect(keys, required).toContain(required);
     }
     for (const preset of EXTRA_PRESETS) {

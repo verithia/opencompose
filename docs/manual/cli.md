@@ -344,8 +344,8 @@ name from the shared catalog. Use `--json` for stable machine-readable output.
 
 `validate-builtin-effects` builds the audio graph as a DSP preflight without
 rendering. It keeps external plugins in their original slots without loading them.
-Automation and detector routes still address the same built-in effects. Legacy effect shorthand is expanded and reported as a warning
-(see [DSL compatibility](../dsl-compat.md)).
+Automation and detector routes keep their effect slots. Author insert settings
+with the declared parameters and units for each built-in effect.
 
 `resolve-plugin` expects exactly one match across VST3, VST2, CLAP, LV2 and the
 built-in devices, and prints the match's metadata as JSON. On macOS, an

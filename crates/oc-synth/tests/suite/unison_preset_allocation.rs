@@ -7,7 +7,7 @@ const PRESET: &str = "@project
 @preset ours_unison
   source: builtin
   plugin: \"builtin.open_synth\"
-  params: {synth_version: 2, osc.a.waveform: 1, osc.a.level: 0.65, unison.voices: 7, unison.detune: 14ct, unison.width: 0.7, filter.mode: 0, filter.cutoff: 9000Hz, filter.resonance: 0.1, amp.attack: 0.02s, amp.decay: 0.5s, amp.sustain: 1, amp.release: 0.3s, quality.oversampling: 2, output.gain: 0.22}
+  params: {osc.a.waveform: 1, osc.a.level: 0.65, unison.voices: 7, unison.detune: 14ct, unison.width: 0.7, filter.mode: 0, filter.cutoff: 9000Hz, filter.resonance: 0.1, amp.attack: 0.02s, amp.decay: 0.5s, amp.sustain: 1, amp.release: 0.3s, quality.oversampling: 2, output.gain: 0.22}
 ";
 
 const SR: f64 = 48_000.0;

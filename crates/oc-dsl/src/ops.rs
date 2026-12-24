@@ -1018,7 +1018,7 @@ mod tests {
             ("track:lead.mix", "mix: | vol: -6dB\n@bus extra\n"),
             (
                 "track:lead.effects",
-                "effects:\n - reverb: room=20%\nmix: | vol: -6dB\n",
+                "effects:\n - reverb: mix=20%\nmix: | vol: -6dB\n",
             ),
             (
                 "track:lead.automation",

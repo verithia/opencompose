@@ -1,4 +1,4 @@
-//! Control-link record: formulas, legacy one-target compatibility, round-trip.
+//! Control-link record: formulas, target fan-out and round trips.
 
 use oc_dsl::ast::{
     ControlLink, ControlLinkCcArgument, ControlLinkSource, ControlLinkTarget, LinkFormula,
@@ -358,24 +358,30 @@ fn legacy_single_target_spelling_is_refused() {
 }
 
 #[test]
-fn legacy_json_target_loads_as_one_entry_fan_out() {
-    let json = r#"{
-        "name": "drive",
-        "source": {"kind": "midi_cc", "channel": 2, "controller": 74},
-        "target": {"track": "Lead", "param": "cutoff", "formula": "linear"}
-    }"#;
-    let link: ControlLink = serde_json::from_str(json).expect("legacy JSON loads");
-    assert_eq!(
-        link.source,
-        ControlLinkSource::MidiCc {
+fn control_link_json_preserves_fan_out_and_rejects_ambiguous_rows() {
+    let mut link = ControlLink {
+        name: "drive".into(),
+        source: ControlLinkSource::MidiCc {
             channel: 2,
-            controller: 74
-        }
-    );
-    assert_eq!(
-        link.targets,
-        vec![target("Lead", "cutoff", LinkFormula::Linear, 0)]
-    );
+            controller: 74,
+        },
+        targets: Vec::new(),
+    };
+    for row in [
+        target("Lead", "cutoff", LinkFormula::Linear, 0),
+        target("Pad", "resonance", LinkFormula::Inverted, 12),
+    ] {
+        link.targets.push(row);
+        let mut json = serde_json::to_value(&link).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ControlLink>(json.clone()).unwrap(),
+            link
+        );
+        json["target"] = json["targets"][0].clone();
+        assert!(serde_json::from_value::<ControlLink>(json.clone()).is_err());
+        json.as_object_mut().unwrap().remove("targets");
+        assert!(serde_json::from_value::<ControlLink>(json).is_err());
+    }
 }
 
 #[test]

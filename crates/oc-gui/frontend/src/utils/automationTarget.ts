@@ -346,10 +346,7 @@ export function automationTarget(key: string): AutomationTarget {
   const trimmed = key.trim();
   if (trimmed === "") return unavailable(trimmed, "Parameter name is empty.");
   const spec = specForConcreteKey(trimmed);
-  if (
-    spec &&
-    (spec.kind === "string" || spec.kind === "metadata" || spec.kind === "array")
-  ) {
+  if (spec?.kind === "string" || spec?.kind === "array") {
     return unavailable(trimmed, "This parameter is not a numeric value, so it has no automation lane.");
   }
   const curve = curveFor(trimmed);

@@ -7842,11 +7842,11 @@ mod tests {
 
     #[test]
     fn test_parse_plugin_effect() {
-        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - eq: high_shelf=-2dB@10kHz\n    - plugin(\"org.chowdsp.ChowMultiTool\")\n    - compression: ratio=2:1\n";
+        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - dynamic_eq: band4_freq=10kHz, band4_gain=-2dB, band4_q=0.707, band4_type=high_shelf, band4_enabled=true\n    - plugin(\"org.chowdsp.ChowMultiTool\")\n    - compression: ratio=2:1\n";
         let project = parse(source).expect("Failed to parse");
         let effects = &project.tracks[0].effects;
         assert_eq!(effects.len(), 3);
-        assert_eq!(effects[0].effect_type, EffectType::Eq);
+        assert_eq!(effects[0].effect_type, EffectType::DynamicEq);
         assert_eq!(
             effects[1].effect_type,
             EffectType::Plugin("org.chowdsp.ChowMultiTool".into())

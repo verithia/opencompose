@@ -366,7 +366,7 @@ mod tests {
 @preset root_voice
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 4, osc.b.waveform: 0, osc.b.level: 0.3, sub.level: 0.15, noise.level: 0, unison.voices: 1, unison.detune: 4ct, output.gain: 0.2}
+  params: {osc.a.waveform: 4, osc.b.waveform: 0, osc.b.level: 0.3, sub.level: 0.15, noise.level: 0, unison.voices: 1, unison.detune: 4ct, output.gain: 0.2}
   effects:
     - eq: low_gain=-1dB
 @preset voice

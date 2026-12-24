@@ -94,7 +94,7 @@
 - [Time-stretch](../audio-clip-stretch.html)
 - [MPE](../mpe.html)
 - [Comping](../comping.html)
-- [DSL compatibility](../dsl-compat.html)
+- [Project versioning and compatibility](../versioning.html)
 - [Playback latency](../playback-latency.html)
 
 ## 平台与产品

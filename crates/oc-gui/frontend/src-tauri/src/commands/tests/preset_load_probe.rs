@@ -30,7 +30,6 @@ fn factory_batch() -> Vec<(String, Option<String>)> {
         batch.push((format!("mod.{route}.amount"), Some("0".into())));
     }
     for (key, value) in [
-        ("synth_version", "2"),
         ("osc.a.waveform", "4"),
         ("osc.a.wavetable_position", "0.58"),
         ("osc.a.level", "0.58"),

@@ -2143,7 +2143,6 @@ export const zhHant = {
   "synth.param.mpe_upper_first": "高區首通道",
   "synth.param.mpe_upper_last": "高區末通道",
   "synth.param.fx_count": "效果槽數量",
-  "synth.param.version": "音色版本",
   "synth.param.file": "檔案",
   "synth.param.macro": "巨集",
   "synth.param.step_value": "步進值",

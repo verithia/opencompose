@@ -5986,7 +5986,7 @@ fn streaming_chunks_match_the_offline_render_for_a_long_note() {
 @preset p
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 1, osc.a.level: 0.72,
+  params: {osc.a.waveform: 1, osc.a.level: 0.72,
     unison.voices: 7, unison.detune: 24ct, unison.width: 0.85,
     amp.attack: 0.02s, amp.decay: 0.4s, amp.sustain: 0.95,
     amp.release: 0.4s, output.gain: 0.5}
@@ -6044,7 +6044,7 @@ fn a_seek_into_a_long_note_resumes_it_exactly() {
 @preset p
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 1, osc.a.level: 0.72,
+  params: {osc.a.waveform: 1, osc.a.level: 0.72,
     unison.voices: 7, unison.detune: 24ct, unison.width: 0.85,
     amp.attack: 0.02s, amp.decay: 0.4s, amp.sustain: 0.95,
     amp.release: 0.4s, output.gain: 0.5}
@@ -6100,7 +6100,7 @@ fn an_expired_preroll_releases_a_note_that_started_before_the_cursor() {
 @preset p
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 1, osc.a.level: 0.72,
+  params: {osc.a.waveform: 1, osc.a.level: 0.72,
     amp.attack: 0.01s, amp.decay: 0.05s, amp.sustain: 0.95,
     amp.release: 0.2s, output.gain: 0.5}
 @track pad | preset: p, instrument: synth/lead
@@ -6524,7 +6524,7 @@ fn disabling_loop_discards_wrapped_pass(pause: bool) {
 @preset tone
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 1, osc.a.level: 0.7,
+  params: {osc.a.waveform: 1, osc.a.level: 0.7,
     amp.attack: 0.01s, amp.decay: 0.05s, amp.sustain: 0.9,
     amp.release: 0.05s, filter.cutoff: 3000Hz, filter.env.amount: 0,
     output.gain: 0.5}
@@ -7531,11 +7531,11 @@ fn block_workers_stream_the_same_audio_as_one_thread() {
 @preset thump
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 0, amp.attack: 0s, amp.decay: 0.12s, amp.sustain: 0, amp.release: 0.05s, output.gain: 0.5}
+  params: {osc.a.waveform: 0, amp.attack: 0s, amp.decay: 0.12s, amp.sustain: 0, amp.release: 0.05s, output.gain: 0.5}
 @preset saw
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 1, filter.cutoff: 2400Hz, amp.release: 0.2s, output.gain: 0.3}
+  params: {osc.a.waveform: 1, filter.cutoff: 2400Hz, amp.release: 0.2s, output.gain: 0.3}
 @track kick | instrument: synth/virtual_analog, preset: thump
   mix: | output: drums
   @phrase beat [1:1 - 4:1]
@@ -7661,11 +7661,11 @@ fn lanes_scheduled_with_the_graph_stream_the_same_audio_as_one_thread() {
 @preset thump
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 0, amp.attack: 0s, amp.decay: 0.12s, amp.sustain: 0, amp.release: 0.05s, output.gain: 0.5}
+  params: {osc.a.waveform: 0, amp.attack: 0s, amp.decay: 0.12s, amp.sustain: 0, amp.release: 0.05s, output.gain: 0.5}
 @preset saw
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 1, filter.cutoff: 2400Hz, amp.release: 0.2s, output.gain: 0.3}
+  params: {osc.a.waveform: 1, filter.cutoff: 2400Hz, amp.release: 0.2s, output.gain: 0.3}
 @audio_clip hit [1:3 - 3:1] | track: tape
   file: "clip.wav"
   gain: -6dB

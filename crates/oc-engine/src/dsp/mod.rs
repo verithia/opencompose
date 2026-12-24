@@ -22,8 +22,7 @@ pub mod schema_bridge;
 mod transfer_curve;
 
 pub use schema_bridge::{
-    ResolvedEffect, device_for_effect, legacy_warnings, resolve_effect, validate_param,
-    validate_static_param, validate_static_value,
+    device_for_effect, validate_param, validate_static_param, validate_static_value,
 };
 
 use std::collections::HashMap;
@@ -1908,9 +1907,7 @@ pub(crate) fn try_create_effect_with_resources(
             .filter(|(name, _)| name != crate::idle_gate::SMART_DISABLE_PARAM)
             .cloned()
             .collect();
-        let resolved = schema_bridge::resolve_effect(effect_type, &params);
-        let effect_type = &resolved.effect_type;
-        let params = resolved.params.as_slice();
+        let params = params.as_slice();
         if matches!(effect_type, EffectType::TransferShaper) {
             return transfer_curve::create(params, resources.root);
         }
@@ -2019,9 +2016,6 @@ pub(crate) fn try_create_effect_with_resources(
                 if !seen.insert(name) {
                     return Err(format!("duplicate effect parameter: {name}"));
                 }
-                let expected = typed_builtin_value(effect_type, name, value)
-                    .filter(|v| v.is_finite())
-                    .ok_or_else(|| invalid_typed_parameter(effect_type, name, value))?;
                 let effective_name = match (effect_type, name.as_str(), value) {
                     (E::Reverb, "decay", P::Time(_)) => "decay_seconds",
                     (E::Delay, "time", _) => "time_l",
@@ -2030,6 +2024,9 @@ pub(crate) fn try_create_effect_with_resources(
                 let actual = fx
                     .get_param(effective_name)
                     .ok_or_else(|| format!("unsupported effect parameter: {name}"))?;
+                let expected = typed_builtin_value(effect_type, name, value)
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| invalid_typed_parameter(effect_type, name, value))?;
                 let tolerance = if matches!(
                     (effect_type, name.as_str()),
                     (E::Delay, "time" | "time_l" | "time_r") | (E::Reverb, "predelay")
@@ -2068,9 +2065,6 @@ pub(crate) fn create_effect_with_resources(
 ) -> Box<dyn AudioEffect> {
     use oc_dsl::ast::EffectType;
 
-    let resolved = schema_bridge::resolve_effect(effect_type, params);
-    let effect_type = &resolved.effect_type;
-    let params = resolved.params.as_slice();
     let param_map: HashMap<&str, f64> = params
         .iter()
         .filter_map(|(k, v)| {

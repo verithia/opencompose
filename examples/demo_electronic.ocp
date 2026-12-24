@@ -11,7 +11,7 @@
   key: F minor
 
 @preset lead | source: builtin, plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 1, filter.cutoff: 2400Hz, amp.release: 0.2s}
+  params: {osc.a.waveform: 1, filter.cutoff: 2400Hz, amp.release: 0.2s}
 
 @preset bass | source: soundfont, program: 38
 
@@ -96,7 +96,7 @@
 @bus plate_reverb
   routes: [master]
   effects:
-    - reverb: type=plate, decay=1.8s, predelay=10ms, damping=0.6, mix=100%
+    - reverb: decay=1.8s, predelay=10ms, damping=0.6, mix=100%, modulation=35%, early_late=5%
 
 @bus stereo_delay
   routes: [master]

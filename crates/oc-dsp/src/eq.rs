@@ -137,9 +137,8 @@ impl AudioEffect for ParametricEq {
 }
 
 #[test]
-fn legacy_eq_impulse_response_is_unchanged() {
-    // Captured from the pre-DynamicEq implementation; this guards the legacy
-    // three-band device while the shared biquad helper evolves.
+fn three_band_eq_matches_its_reference_impulse_response() {
+    // The three-band device shares its biquad helper with other filters.
     let expected: [u32; 16] = [
         0x3f95_4d73,
         0,

@@ -2274,7 +2274,6 @@ export const en = {
  "synth.param.mpe_upper_first": "MPE upper first channel",
  "synth.param.mpe_upper_last": "MPE upper last channel",
  "synth.param.fx_count": "FX slots",
- "synth.param.version": "Patch version",
  "synth.param.file": "File",
  "synth.param.macro": "Macro",
  "synth.param.step_value": "Step value",

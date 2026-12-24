@@ -11,7 +11,7 @@ const CANONICAL: &str = r#"@project "Effects"
 
 @track lead | instrument: synth/lead
   effects:
-    - eq: low_shelf=-3dB
+    - dynamic_eq
     - duck | compression: ratio=2:1, threshold=-10dB
     - plugin("clap.com.example.tape"): drive=0.3
     - tape2 | plugin("clap.com.example.tape"): drive=0.1

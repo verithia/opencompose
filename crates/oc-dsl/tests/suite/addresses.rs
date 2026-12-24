@@ -555,7 +555,7 @@ fn link_formula_wire_names_match_the_gui_catalog_fixture() {
 }
 
 #[test]
-fn link_formula_serializes_inverse_and_loads_the_legacy_alias_in_project_json() {
+fn link_formula_round_trips_as_inverse_in_project_json() {
     assert_eq!(
         serde_json::to_value(LinkFormula::Inverted).unwrap(),
         serde_json::json!("inverse")
@@ -564,15 +564,11 @@ fn link_formula_serializes_inverse_and_loads_the_legacy_alias_in_project_json() 
         serde_json::from_value::<LinkFormula>(serde_json::json!("inverse")).unwrap(),
         LinkFormula::Inverted
     );
-    assert_eq!(
-        serde_json::from_value::<LinkFormula>(serde_json::json!("inverted")).unwrap(),
-        LinkFormula::Inverted
-    );
+    assert!(serde_json::from_value::<LinkFormula>(serde_json::json!("inverted")).is_err());
 
     let source = "@project\n@bus hall\n@control_link l | from: cc(1)\n  -> target: bus(hall).vol, formula: inverse\n";
     let project = parse(source).unwrap();
-    let mut json = serde_json::to_value(&project).unwrap();
-    json["properties"]["control_links"][0]["targets"][0]["formula"] = serde_json::json!("inverted");
+    let json = serde_json::to_value(&project).unwrap();
     let restored: Project = serde_json::from_value(json).unwrap();
     assert_eq!(
         restored.properties.control_links[0].targets[0].formula,
