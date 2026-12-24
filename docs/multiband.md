@@ -293,7 +293,14 @@ how far ahead that band's detector reads inside the line: 0 reads the sample
 that is about to leave the line (no anticipation), the full value reads the live
 input. A per-band value above the shared line is clamped to it, so a project
 that sets only `bandN_lookahead` without `lookahead` gets no anticipation and no
-latency.
+extra delay beyond the crossover.
+
+A lane or link on the shared lookahead reserves 20 ms before delay
+compensation. The shared value limits each detector's anticipation, while
+the audio delay stays fixed. The external detector follows the same
+crossover and delay timing. If its input ends inside a block, the remaining
+key samples are zero. Choose `phase_mode` on the insert because a change
+replaces the crossover and its latency.
 
 The detector reads the band after the crossover and before the line's output,
 so the gain is already moving when the delayed audio arrives. Measured at

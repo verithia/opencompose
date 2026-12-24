@@ -26,17 +26,25 @@ OpenCompose 内置 34 款混音器效果设备。音频引擎、桌面应用的�
 
 ### 小数与百分比
 
-取值为小数的参数使用纯物理数值：`compression: mix=0.4` 和 `multiband: mix=0.4` 都表示 40% 湿声，界面显示为 `40%`。本身采用百分比单位的参数（例如混响的 `mix`）则写作 `mix=40%`。OpenSynth 的小数参数遵循同样的显示规则（包括双极性调制量和大于 1 的值）。
+压缩器和多段压缩器的 `mix=0.4` 与 `mix=40%` 都表示 40% 湿声，自动化控制点也遵循同一规则。`0.4%` 换算成小数是 `0.004`。混响干湿比等取值为 0 到 100 的参数建议写成 `40%`。界面都显示为百分比。
 
-静态混音效果器也接受在小数参数上直接写百分比：对压缩器和多段压缩器来说，`mix=40%` 表示 `0.4`，因此 `mix=0.4%` 表示 `0.004`（0.4% 湿声），不会被当作 40%。编写新工程时建议直接使用纯小数，与参数目录保持一致。
+OpenSynth 预设和乐器自动化有各自的单位约定。对于取值为小数的合成器参数，建议直接填写小数。
 
-少数上下文对百分比字面量的解读不同：
+### 哪些参数可以自动化？
 
-- 上述小数参数上的效果器自动化会把 `0.4%` 读作物理值 `0.4`。
-- OpenSynth 的静态预设参数会保留百分比的原始数值。
-- 乐器自动化有独立的归一化百分比换算规则。
+以下设置会改变信号的处理方式。请在设备上直接修改，混音器会重新准备处理路径并对齐其他声部。自动化乐段和控制链接均不能指向这些设置。
 
-因此在这些场景中，建议始终为小数参数填写纯物理数值，并参考对应设备的参数目录。
+| 设备 | 仅限静态设置的参数 |
+|---|---|
+| 动态均衡器 | `oversample_fir` |
+| 齿音消除器 | `band_processing` |
+| 限幅器 | `true_peak` |
+| 多段压缩器 | `phase_mode` |
+| 调音器 | `mode` |
+
+预读时间仍可自动化。启用预读自动化后，混音器会为压缩器、限幅器或多段压缩器预留 20 毫秒，为齿音消除器预留 15 毫秒。调节预读时间会改变检测器在这段缓存中的读取位置，保持并行信号对齐。压缩器的 `max_lookahead` 有自动化时也会预留 20 毫秒。
+
+部分设置会使 Breath Split、Resonance 或 Tuner 进入旁通。如果自动化或控制链接可能改变旁通状态，混音器会保持处理历史，并让干声经过相同的延迟。
 
 ## 选择设备
 
@@ -77,7 +85,7 @@ OpenCompose 内置 34 款混音器效果设备。音频引擎、桌面应用的�
 | Breath Split | `breath_split` | 带周期性检测器的线性相位分频。 | 减弱或提升呼吸声，避免硬门限切断语气。 |
 | Plosive | `plosive` | 低频爆破检测器驱动的动态低架滤波。 | 去除 `p`、`b`、`t`、`k` 喷麦声而不削薄元音。 |
 
-`ocp devices list --json` 输出每个设备的完整参数列表。
+`ocp devices list --json` 输出每个设备的完整参数列表。带有 `"static_only": true` 的参数只允许在效果器上直接设置，不能作为自动化或控制链接的目标。
 
 把声码器放在载波所在的轨道或总线上。指定侧链即可用另一条轨道作为调制信号；没有侧链时，输入同时提供两路信号。可以选择 12 到 48 个频段，用 Attack 和 Release 控制包络跟随调制信号的紧密程度。Mix 混入干的载波信号，Output Gain 调整湿声电平。
 
@@ -85,13 +93,15 @@ Stereo Matrix 让每个输出都取自两个输入。两个直通增益默认为
 
 ## 动态
 
-Compression 是通用压缩器，参数包括 `threshold`、`ratio`、`attack`、`release`、`knee`、`range`、`makeup`、`lookahead`、`max_lookahead`、`detector`（保留兼容，当前固定使用峰值检测）、`detector_hpf`、`stereo_link`、`hold`、`auto_release`、`auto_makeup` 和 `mix`；`ratio` 写作 `3:1`。
+Compression 是通用压缩器，参数包括 `threshold`、`ratio`、`attack`、`release`、`knee`、`range`、`makeup`、`lookahead`、`max_lookahead`、`detector`、`detector_hpf`、`stereo_link`、`hold`、`auto_release`、`auto_makeup` 和 `mix`；`ratio` 写作 `3:1`。
+
+默认的峰值检测（`detector=peak`）适合捕捉瞬态。均方根检测（`detector=rms`）更关注持续的能量，先对滤波后的左右声道分别以 10 毫秒时间常数跟踪均方值并开方，再进行立体声联动。两种检测方式切换时会用 10 毫秒平滑过渡。
 
 六个可选的检测器频段（`sidechain_eq1_on` 到 `sidechain_eq6_q`）只过滤检测器读取的信号，不影响音频本身。例如将 `sidechain_eq1_type` 设为 `high_shelf`、频率 6 kHz、`sidechain_eq1_gain` 设为 12 dB，压缩器就能像齿音消除器一样工作；`low_cut` 频段则可以让低频不触发检测器。这些频段默认关闭。
 
 Multiband 将信号分成 `band_count` 个频段（`two_bands`、`three_bands`、`four_bands`），分频点为 `crossover_1..3`，另有 `slope`（`6db` 到 `48db`）和 `phase_mode`（`minimum`、`dynamic`、`linear`）。每个频段提供 `enabled`、`threshold`、`range`、`ratio`、`attack`、`release`、`knee`、`makeup`、`lookahead`、`solo` 和 `mute`；`mix` 控制整体干湿比。
 
-- 设备的 `lookahead` 为零时，信号路径不增加延迟，也不上报延迟；非零时，所有频段经过同一条延迟线并上报该延迟。单个频段自己的 `lookahead` 仅改变该频段检测器的读取位置。
+- 静态 `lookahead` 设为零时，除分频器本身的延迟外不增加额外延迟。所有频段共用一条延迟线，各频段的 `lookahead` 仅改变各自检测器的读取位置。
 - `solo` 通过静音其他频段来单独试听某一段；`mute` 始终优先于 `solo`。
 
 频段检测器和外部键控详见[多段压扩器（英文）](../../multiband.html)。
@@ -110,7 +120,7 @@ Limiter 提供以下参数：
 
 - `ceiling`：−12 到 0 dB。
 - `release` 与 `release_mode`（`fast`、`auto`、`punch` 或 `sustain`）。
-- `lookahead`：0 到 20 ms。
+- `lookahead` 为 0 到 20 毫秒。真峰值模式最少需要 94 帧延迟（48 kHz 下约 1.96 毫秒）。需要零延迟时，请关闭真峰值模式并将预读固定为零。
 - `true_peak`：默认开启。
 - `oversampling`：`4x`、`8x` 或 `16x`（默认 `4x`）。
 - `link`：0 到 100%。默认 100% 时由同一个检测器联动控制左右声道；0% 时各声道独立限制。
@@ -158,6 +168,8 @@ Saturator 提供 `drive` 和 `mix` 两个参数；Iron 加入了变压器饱和�
 Reverb 提供 `decay`、`predelay`、`damping`、`mix`、`modulation`、`early_late`、`stereo_width`、`low_cut` 和 `high_cut`；`predelay` 范围 0–300 ms，可让湿声最多延后 0.3 秒进入。
 使用 `damping`、`modulation` 和 `early_late` 调整混响特性。
 
+用 `decay=2s` 指定衰减时间，自动化控制点也可以写时间单位。静态设置中的纯数值（如 `decay=0.7`）控制反馈量。
+
 FDN Reverb（`reverb_fdn`）包含六个衰减频段和六段输出均衡器：
 
 - `space` 控制空间大小，`decay` 以毫秒回读（200 ms 到 10 s）。
@@ -169,6 +181,8 @@ FDN Reverb（`reverb_fdn`）包含六个衰减频段和六段输出均衡器：
 设计说明见[FDN 混响（英文）](../../reverb-fdn.html)。
 
 Delay 提供 `time_l`、`time_r`、`feedback` 和 `mix`。Chorus、Flanger 和 Phaser 均支持 `rate`、`depth` 和 `mix`，其中 Flanger 和 Phaser 另有 `feedback`。
+
+Phaser 会在应用扫频和级间频率偏移后，逐级限制频率。采样率较低时，各级最高频率为采样率的 45%，以保持反馈稳定。
 
 Flanger 最多可叠加 8 个调制声部：`delay` 设定扫频下限，`spread` 分散各声部的延迟、深度和速率，`stereo_cross` 将部分湿声交叉送到另一声道（负值反相），`dry_gain` 和 `wet_gain` 在 `mix` 之后对干湿两路进行带符号微调。
 

@@ -1,0 +1,172 @@
+mod control_units_tests {
+    use super::*;
+
+    const RATE: u32 = 48_000;
+    const BLOCK: usize = 128;
+
+    // Exercise the authored path, including unit validation and lowering.
+    fn source(device: &str, setting: &str, curve: Option<(&str, &str, &str)>) -> String {
+        let lane = curve.map(|(parameter, start, end)| {
+            format!("@track Controls\n  @clip Sweep [0 - 4] | automation: master.fx1.{parameter}\n    @0 {start}\n    @4 {end}\n")
+        }).unwrap_or_default();
+        format!(
+            "@project \"Controls\"\n  tempo: 120\n{lane}@master\n  effects:\n    - {device}: {setting}\n"
+        )
+    }
+
+    fn graph(text: &str) -> AudioGraph {
+        let project = oc_dsl::authored::parse(text).unwrap().lower().unwrap();
+        let mut graph = AudioGraph::try_from_project_with_source_latencies(
+            &project,
+            RATE,
+            &vec![0; project.tracks.len()],
+        )
+        .unwrap();
+        graph.prepare(BLOCK).unwrap();
+        graph
+    }
+
+    #[test]
+    fn constant_lane_and_static_setting_have_the_same_signal_including_the_tail() {
+        for (device, param, value, readback, expected) in [
+            ("delay", "mix", "43.75%", "mix", 0.4375),
+            ("compression", "mix", "40%", "mix", 0.4),
+            ("gain", "mix", "0.4%", "mix", 0.004),
+            ("reverb", "decay", "1.3s", "decay_seconds", 1.3),
+            ("reverb_fdn", "mix", "43.75%", "mix", 43.75),
+            ("exciter", "amount", "43.75%", "amount", 0.4375),
+            (
+                "compression",
+                "stereo_link",
+                "43.75%",
+                "stereo_link",
+                0.4375,
+            ),
+        ] {
+            let mut fixed = graph(&source(device, &format!("{param}={value}"), None));
+            let mut moving = graph(&source(device, "", Some((param, value, value))));
+            let mut tail = false;
+            for block in 0..192 {
+                let mut a = [0.0; BLOCK * 2];
+                if block == 0 {
+                    a[0] = 0.5;
+                    a[1] = -0.125;
+                }
+                let mut b = a;
+                fixed.master_chain.process(&mut a, RATE);
+                moving.master_chain.process(&mut b, RATE);
+                assert!(
+                    a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6),
+                    "{device}.{param}, block {block}"
+                );
+                tail |= block > 1 && a.iter().any(|v| v.abs() > 1e-7);
+            }
+            if matches!(device, "delay" | "reverb" | "reverb_fdn") {
+                assert!(tail, "empty {device} tail");
+            }
+            for chain in [&fixed.master_chain, &moving.master_chain] {
+                let actual = chain.effects[0].get_param(readback).unwrap();
+                assert!(
+                    (actual - expected).abs() < 1e-6,
+                    "{device}.{param} read back {actual}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn seek_and_rewind_keep_the_dsp_unit_and_the_static_reverb_mode() {
+        for (device, setting, parameter, start, end, active, middle, restored, initial) in [
+            (
+                "delay", "mix=30%", "mix", "20%", "60%", "mix", 0.4, "mix", 0.3,
+            ),
+            (
+                "reverb",
+                "decay=1.5s",
+                "decay",
+                "1s",
+                "3s",
+                "decay_seconds",
+                2.0,
+                "decay_seconds",
+                1.5,
+            ),
+            (
+                "reverb",
+                "decay=0.7",
+                "decay",
+                "1s",
+                "3s",
+                "decay_seconds",
+                2.0,
+                "decay",
+                0.7,
+            ),
+        ] {
+            let mut graph = graph(&source(device, setting, Some((parameter, start, end))));
+            let chain = &mut graph.master_chain;
+            let calls = crate::test_alloc::operations(|| {
+                chain.process_with_transport(
+                    &mut [0.0; 2],
+                    RATE,
+                    Some(PluginTransport::new(48_000, RATE, 120.0)),
+                );
+            });
+            assert_eq!(calls, 0);
+            let value = chain.effects[0].get_param(active).unwrap();
+            assert!(
+                (value - middle).abs() < 1e-6,
+                "{device}.{parameter} at midpoint was {value}"
+            );
+            assert_eq!(crate::test_alloc::operations(|| chain.reset()), 0);
+            let original = chain.effects[0].get_param(restored).unwrap();
+            assert!(
+                (original - initial).abs() < 1e-6,
+                "failed to restore {setting}, got {original}"
+            );
+            if restored == "decay" {
+                assert_eq!(chain.effects[0].get_param("decay_seconds"), None);
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_taps_preserve_a_quiet_impulse_through_a_ramp_and_reset() {
+        for (device, parameter, delay) in [
+            ("compression", "lookahead", 960),
+            ("compression", "max_lookahead", 960),
+            ("de_esser", "lookahead", 720),
+        ] {
+            let mut graph = graph(&source(device, "", Some((parameter, "0ms", "10ms"))));
+            let chain = &mut graph.master_chain;
+            assert_eq!(chain.latency_samples(), delay);
+            for pass in 0..2 {
+                let mut signal = [0.0; 2048];
+                signal[0] = 0.0001;
+                let allocations = crate::test_alloc::operations(|| {
+                    if pass == 1 {
+                        chain.reset();
+                    }
+                    for block in signal.chunks_mut(BLOCK * 2) {
+                        chain.process(block, RATE);
+                    }
+                });
+                assert_eq!(allocations, 0, "{device}.{parameter}, pass {pass}");
+                assert_eq!(chain.latency_samples(), delay);
+                let location = signal.iter().position(|&x| x.abs() > 1e-6);
+                assert_eq!(location, Some(delay as usize * 2), "{device}.{parameter}");
+            }
+        }
+    }
+
+    #[test]
+    fn multiband_detector_labels_select_the_key_on_each_band() {
+        for band in 1..=4 {
+            let key = format!("band{band}_detector");
+            for (mode, value) in [("in_band", 0.0), ("key", 1.0)] {
+                let graph = graph(&source("multiband", &format!("{key}={mode}"), None));
+                assert_eq!(graph.master_chain.effects[0].get_param(&key), Some(value));
+            }
+        }
+    }
+}

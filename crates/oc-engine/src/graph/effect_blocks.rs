@@ -1,6 +1,6 @@
 //! Every effect call respects the device's prepared frame capacity.
 
-use super::{AudioEffect, AudioProcessContext, AudioProcessInput, PluginTransport};
+use super::{AudioEffect, AudioProcessContext, AudioProcessInput, PluginTransport, key_span};
 
 pub(super) fn process_effect_context(
     effect: &mut dyn AudioEffect,
@@ -28,7 +28,7 @@ pub(super) fn process_effect_context(
         let input = match input {
             AudioProcessInput::Main => AudioProcessInput::Main,
             AudioProcessInput::Sidechain(key) => {
-                AudioProcessInput::Sidechain(key.get(offset * 2..end * 2).unwrap_or(&[]))
+                AudioProcessInput::Sidechain(key_span(key, offset, end))
             }
             AudioProcessInput::Control(control) => {
                 AudioProcessInput::Control(control.get(offset..end).unwrap_or(&[]))
