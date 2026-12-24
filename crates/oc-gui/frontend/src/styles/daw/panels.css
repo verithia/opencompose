@@ -934,7 +934,7 @@
   border: none;
   border-radius: 3px;
   background: var(--accent);
-  color: white;
+  color: var(--accent-contrast);
   font-size: 14px;
   cursor: pointer;
   display: flex;
@@ -2837,8 +2837,8 @@ button:disabled {
   margin: 4px 0;
   padding: 6px 8px;
   border-left: 2px solid var(--border-light);
-  background: var(--bg-input);
-  color: var(--text-primary);
+  background: var(--code-bg);
+  color: var(--code-text);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   font: 11px/1.5 var(--font-mono);

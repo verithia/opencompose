@@ -80,10 +80,7 @@
   justify-content: center;
   overflow: auto;
   padding: 36px 20px;
-  background:
-    radial-gradient(circle at 12% 0%, var(--accent-dim), transparent 32%),
-    radial-gradient(circle at 88% 100%, var(--accent-cool-dim), transparent 36%),
-    var(--bg-primary);
+  background: var(--bg-primary);
   animation: onboarding-fade-in 260ms ease-out both;
 }
 
@@ -104,9 +101,9 @@
   overflow-wrap: anywhere;
   padding: 22px 26px 20px;
   border: 1px solid var(--border);
-  border-radius: var(--radius-lg, 14px);
-  background: color-mix(in srgb, var(--bg-surface) 94%, transparent);
-  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.35);
+  border-radius: 9px;
+  background: var(--bg-secondary);
+  box-shadow: var(--shadow-elevated);
 }
 
 .onboarding-head {
@@ -114,16 +111,6 @@
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-}
-
-:root:is([data-theme="graphite"], [data-theme="ivory"]) .onboarding-backdrop {
-  background: var(--bg-primary);
-}
-
-:root:is([data-theme="graphite"], [data-theme="ivory"]) .onboarding-card {
-  background: var(--bg-secondary);
-  box-shadow: var(--shadow-elevated);
-  border-radius: 9px;
 }
 
 .onboarding-brand {

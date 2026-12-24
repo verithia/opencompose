@@ -201,6 +201,15 @@ explicit user override. Test long translated labels, narrow panels and
 supported UI scales; a layout that fits one screenshot is insufficient.
 Use source-derived visualizations and display units from the domain owner.
 
+For themes, define palette values in the DAW tokens or Catppuccin stylesheet.
+Keep shared control states in the component styles and use the same code and
+syntax tokens in the source editor and assistant. The editor draws text under
+a transparent input, so syntax colours must preserve glyph metrics. Check the
+picker swatches and contrast in the theme store tests before visual review.
+For Prism, keep one continuous gradient across the brand and toolbar and
+check text against every colour stop. Keep the note grid and source editor
+on solid backgrounds.
+
 When native UI testing is authorized, use one test instance, preserve real
 before/after screenshots and build identity, then close that instance and
 verify it exited. Follow the user's audio and desktop-use constraints.

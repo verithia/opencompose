@@ -698,7 +698,7 @@
 
 /* A single row of controls leaves the position display as the recessed
    surface. Keep active, hover and keyboard focus feedback distinct. */
-:root:is([data-theme="graphite"], [data-theme="ivory"]) .daw-toolbar {
+:root:not([data-theme="signal"]) .daw-toolbar {
   .toolbar-group,
   .toolbar-btn:not(.active):not(:hover),
   .transport-btn:not(.active):not(:hover) {

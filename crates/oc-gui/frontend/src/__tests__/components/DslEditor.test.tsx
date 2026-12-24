@@ -43,6 +43,18 @@ describe("DslEditor", () => {
     expect(textarea.value).toBe("new text content");
   });
 
+  it("distinguishes clip and preset declarations from references and quoted names", () => {
+    const { container } = render(() => <DslEditor />);
+    const input = container.querySelector("textarea")!;
+    const source = '@preset pad | source: builtin, plugin: "@clip"\n@clip intro\n  - pad | preset: pad // @preset';
+    fireEvent.input(input, { target: { value: source } });
+    const pre = container.querySelector("pre")!;
+    const tokens = (selector: string) => Array.from(pre.querySelectorAll(selector), el => el.textContent);
+    expect(tokens(".syn-keyword")).toEqual(["@preset", "@clip"]);
+    expect(tokens(".syn-property")).toEqual(["source:", "plugin:", "preset:"]);
+    expect(pre.textContent).toBe(input.value + "\n");
+  });
+
   it("retains highlighted lines around an edit and isolates incomplete quotes", () => {
     const { container } = render(() => <DslEditor />);
     const textarea = container.querySelector("textarea")!;

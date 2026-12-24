@@ -135,10 +135,8 @@
   min-height: 23px;
   background: var(--bg-primary);
 }
-.ce-list button[aria-pressed=true] { box-shadow: inset 0 -2px var(--accent); }
-:root:is([data-theme="graphite"], [data-theme="ivory"]) .ce-list button[aria-pressed=true] {
-  box-shadow: none;
-  background: var(--accent-dim);
+.clip-editor .ce-list button[aria-pressed=true] {
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-primary));
 }
 .ce-clips button span, .ce-list button > * { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ce-parts button { flex-direction: column; gap: 2px; }

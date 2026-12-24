@@ -69,10 +69,6 @@
   max-width: 100%;
 }
 
-.export-dialog .midi-btn-primary {
-  color: var(--bg-primary);
-}
-
 .export-audio-body {
   padding: 0;
   gap: 0;

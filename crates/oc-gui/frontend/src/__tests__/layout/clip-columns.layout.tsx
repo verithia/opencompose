@@ -4,6 +4,7 @@ import { chromium, webkit } from "@playwright/test";
 import { fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
 import { ClipEditor } from "../../components/ClipEditor";
 import { store } from "../../stores/project";
+import { THEME_CATALOG } from "../../stores/theme";
 import { i18n, LOCALES } from "../../stores/i18n";
 import { invokeMock, makeSnapshot } from "../setup";
 
@@ -52,7 +53,7 @@ for (const engine of [chromium, webkit]) {
         const markup = mounted.container.innerHTML;
         mounted.unmount();
         await page.setContent(`<!doctype html><html lang="${locale}"><style>${styles}</style><body>${markup}</body></html>`);
-        const issues = await page.evaluate(() => {
+        const issues = await page.evaluate((themes) => {
           const editor = document.querySelector<HTMLElement>(".clip-editor")!;
           const get = (selector: string) => editor.querySelector<HTMLElement>(selector)!;
           const problems: string[] = [];
@@ -69,7 +70,7 @@ for (const engine of [chromium, webkit]) {
             return 0.2126 * r + 0.7152 * g + 0.0722 * b;
           };
           const selected = get(".ce-parts .ce-list button[aria-pressed=true]");
-          for (const theme of ["catppuccin-latte", "midnight", "ivory", "graphite"]) {
+          for (const theme of themes) {
             document.documentElement.dataset.theme = theme;
             const bg = luminance(getComputedStyle(selected).backgroundColor);
             const fg = luminance(getComputedStyle(selected.querySelector("span")!).color);
@@ -197,7 +198,7 @@ for (const engine of [chromium, webkit]) {
             }
           }
           return problems;
-        });
+        }, THEME_CATALOG.flatMap(family => family.variants.map(variant => variant.css)));
         expect(issues, locale).toEqual([]);
       }
     } finally {

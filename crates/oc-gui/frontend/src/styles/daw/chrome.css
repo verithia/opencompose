@@ -91,8 +91,8 @@
 }
 
 .dsl-highlight-layer {
-  background: var(--bg-input);
-  color: var(--text-primary);
+  background: var(--code-bg);
+  color: var(--code-text);
   pointer-events: none;
   z-index: 0;
 }
@@ -100,7 +100,7 @@
 .dsl-input-layer {
   background: transparent;
   color: transparent;
-  caret-color: var(--text-primary);
+  caret-color: var(--code-text);
   z-index: 1;
   resize: none;
   outline: none;
@@ -110,44 +110,26 @@
   color: var(--text-muted);
 }
 
-/* The DSL editor and assistant code blocks share the light syntax palette. */
-:root:is([data-theme="ivory"], [data-theme="linen"], [data-theme="draft"], [data-theme="quartz"], [data-theme="prism"], [data-theme="catppuccin-latte"]) :is(.dsl-editor-panel, .ai-tool-code) {
-  --syn-comment: #53565a;
-  --syn-keyword: #8b246a;
-  --syn-property: #006272;
-  --syn-string: #705200;
-  --syn-pitch: #14632c;
-  --syn-duration: #67449c;
-  --syn-dynamics: #8b430b;
-  --syn-articulation: #a52d35;
-}
-:is(.dsl-editor-panel, .ai-tool-code) .syn-comment { color: var(--syn-comment, #a6adb5); }
-:is(.dsl-editor-panel, .ai-tool-code) .syn-keyword { color: var(--syn-keyword, #ff79c6); }
-:is(.dsl-editor-panel, .ai-tool-code) :is(.syn-property, .syn-drum, .syn-modifier) { color: var(--syn-property, #8be9fd); }
-:is(.dsl-editor-panel, .ai-tool-code) .syn-string { color: var(--syn-string, #f1fa8c); }
-:is(.dsl-editor-panel, .ai-tool-code) .syn-pitch { color: var(--syn-pitch, #50fa7b); }
-:is(.dsl-editor-panel, .ai-tool-code) :is(.syn-duration, .syn-number-unit) { color: var(--syn-duration, #bd93f9); }
-:is(.dsl-editor-panel, .ai-tool-code) .syn-dynamics { color: var(--syn-dynamics, #ffb86c); }
-:is(.dsl-editor-panel, .ai-tool-code) .syn-articulation { color: var(--syn-articulation, #ff8b8b); }
-:is(.dsl-editor-panel, .ai-tool-code) :is(.syn-barline, .syn-rest) { color: var(--syn-comment, #a6adb5); }
+/* Source and assistant code use the same palette, independent of form fields. */
+:is(.dsl-editor-panel, .ai-tool-code) .syn-comment { color: var(--syn-comment); }
+:is(.dsl-editor-panel, .ai-tool-code) .syn-keyword { color: var(--syn-keyword); }
+:is(.dsl-editor-panel, .ai-tool-code) :is(.syn-property, .syn-drum, .syn-modifier) { color: var(--syn-property); }
+:is(.dsl-editor-panel, .ai-tool-code) .syn-string { color: var(--syn-string); }
+:is(.dsl-editor-panel, .ai-tool-code) .syn-pitch { color: var(--syn-pitch); }
+:is(.dsl-editor-panel, .ai-tool-code) :is(.syn-duration, .syn-number-unit) { color: var(--syn-duration); }
+:is(.dsl-editor-panel, .ai-tool-code) .syn-dynamics { color: var(--syn-dynamics); }
+:is(.dsl-editor-panel, .ai-tool-code) .syn-articulation { color: var(--syn-articulation); }
+:is(.dsl-editor-panel, .ai-tool-code) :is(.syn-barline, .syn-rest) { color: var(--syn-comment); }
 /* Keep glyph metrics identical across overlay layers: weight/italics otherwise
    shift the visible tokens away from the textarea caret and selection. */
 .dsl-editor-panel [class^="syn-"] { font-weight: inherit; font-style: normal; }
-.dsl-input-layer::selection { background: color-mix(in srgb, var(--accent) 28%, transparent); }
-/* Legacy selectors retained below; scoped palette above takes precedence. */
-.syn-comment { color: #6a737d; font-style: italic; }
-.syn-keyword { color: #ff79c6; font-weight: 600; }
-.syn-property { color: #8be9fd; }
-.syn-string { color: #f1fa8c; }
-.syn-pitch { color: #50fa7b; font-weight: 600; }
-.syn-duration { color: #bd93f9; }
-.syn-dynamics { color: #ffb86c; font-weight: 600; }
-.syn-articulation { color: #ff6e6e; }
-.syn-drum { color: #8be9fd; font-weight: 600; }
-.syn-number-unit { color: #bd93f9; }
-.syn-modifier { color: #8be9fd; }
-.syn-barline { color: #6272a4; }
-.syn-rest { color: #6272a4; font-style: italic; }
+.dsl-input-layer::selection {
+  /* A translucent selection sits on top of the highlighted glyphs. */
+  color: transparent;
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+}
+.ai-tool-code :is(.syn-comment, .syn-rest) { font-style: italic; }
+.ai-tool-code :is(.syn-keyword, .syn-pitch, .syn-dynamics, .syn-drum) { font-weight: 600; }
 
 /* ============================================================================
    Status bar
@@ -253,7 +235,7 @@
   border-color: var(--border-light);
 }
 
-:root:is([data-theme="graphite"], [data-theme="ivory"]) .status-chip:not(.loading) {
+:root:not([data-theme="signal"]) .status-chip:not(.loading) {
   border-color: transparent;
   background: transparent;
 }
