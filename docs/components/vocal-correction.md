@@ -263,7 +263,10 @@ few cents the window cannot see remain as residual depth.
 
 The bake runs the time pass (`oc_dsp::vocal_shift::time_warp`) first, only when
 a note carries a timing edit, and then one call to
-`oc_dsp::vocal_shift::shift` per clip on the resulting window:
+`oc_dsp::vocal_shift::shift` per clip on the resulting window. Both passes
+track voiced periods over the analyzer's default 65–1200 Hz range. Pitch
+correction needs a complete analysis window and voiced support, so a short
+selection or frames close to a clip boundary can stay dry.
 
 1. **One segment per shifting note, over its detected span.** Each resolved
    note — stored decision or automatic proposal — that lands on a non-zero shift
@@ -417,14 +420,10 @@ vowel the source's own sidebands sit at −4…−15 dBc and the formant pass do
 not raise them. Pitch measured on every output above stays within 0.001 cents
 of 140/200 Hz; the pitch shift is unchanged by the formant pass.
 
-Bit identity: with `formant = 0` the shifter takes the pitch-only path
-untouched. A fixed 24,000-frame buffer hashes to `55de4f5b93edc088`
-(mono, −300 ct), `8beb264a2cf930bd` (mono, 0 ct), `bef4abadecedac75`
-(mono, +100 ct) and `35fc28c2c953b894` (mono, +700 ct), the same values the
-1.3 shifter produced; the stereo counterparts are
-`c82b625bdefe4711`, `efb2460379ceb6a6`, `f872722eb2fa4b43` and
-`d80e0a1e8314a63e`. The bake-level guard renders a block with `formant: 0ct`
-byte-identically to the same block without the field.
+With `formant = 0` the shifter takes the pitch-only path. The test compares
+mono and stereo renders with an explicit zero formant against the pitch-only
+curve sample for sample. The bake-level guard compares a block with
+`formant: 0ct` against the same block without the field.
 
 CPU (release, 48 kHz stereo, one second of audio, best of three): pitch only
 0.0127 s, formant only 0.0186 s, both 0.0194 s. The pass is offline only.
@@ -726,7 +725,7 @@ one extra decode per render; the reference's own analysis is still cached.
 same version field rather than added as a parallel key, so a change to the
 shifter alone renames both the directory and the file; `BAKE_VERSION` is bumped
 when the bake itself changes. The note-resolution bake uses version 6 and
-the shifter uses version 4.
+the shifter uses version 5.
 
 The decision stamp covers every field that can move samples: the block amount,
 retune, formant, vibrato policy, scale, `snap`, `reference`, `cap`, `window`,

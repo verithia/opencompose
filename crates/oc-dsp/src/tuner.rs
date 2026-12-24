@@ -128,6 +128,7 @@ pub struct YinDetector {
     window: usize,
     tau_min: usize,
     tau_max: usize,
+    interpolation_floor: usize,
     ring: Vec<f64>,
     mask: usize,
     write: usize,
@@ -143,15 +144,26 @@ pub struct YinDetector {
 impl YinDetector {
     /// Prepare YIN analysis for `rate`, window length and lowest f0.
     pub fn new(rate: f64, window_s: f64, min_f0: f64) -> Self {
+        Self::prepare(rate, window_s, min_f0, MAX_F0)
+    }
+
+    /// Offline pitch tracking also fits minima at the first searched lag.
+    pub(crate) fn with_pitch_range(rate: f64, window_s: f64, min_f0: f64, max_f0: f64) -> Self {
+        let mut detector = Self::prepare(rate, window_s, min_f0, max_f0);
+        detector.interpolation_floor = 0;
+        detector
+    }
+
+    fn prepare(rate: f64, window_s: f64, min_f0: f64, max_f0: f64) -> Self {
         let window = ((rate * window_s).round() as usize).max(16);
-        let tau_min = ((rate / MAX_F0).floor() as usize).max(2);
-        let tau_max = ((rate / min_f0).ceil() as usize) + 1;
+        let (tau_min, tau_max) = yin_lag_bounds(rate, min_f0, max_f0);
         let span = window + tau_max + 1;
         let ring_len = span.next_power_of_two();
         Self {
             window,
             tau_min,
             tau_max,
+            interpolation_floor: tau_min,
             ring: vec![0.0; ring_len],
             mask: ring_len - 1,
             write: 0,
@@ -254,7 +266,12 @@ impl YinDetector {
 
         // The raw difference is locally quadratic at the dip; cmnd's 1/tau
         // weighting biases the interpolation at high f0.
-        let period = parabolic_dip(&self.difference, dip, self.tau_min, self.tau_max);
+        let period = parabolic_dip(
+            &self.difference,
+            dip,
+            self.interpolation_floor,
+            self.tau_max,
+        );
         if !period.is_finite() || period <= 0.0 {
             self.confidence = 0.0;
             return None;
@@ -275,7 +292,13 @@ impl YinDetector {
     }
 }
 
-fn parabolic_dip(values: &[f64], dip: usize, low: usize, high: usize) -> f64 {
+pub(crate) fn yin_lag_bounds(rate: f64, min_f0: f64, max_f0: f64) -> (usize, usize) {
+    let tau_min = ((rate / max_f0).floor() as usize).max(2);
+    let tau_max = ((rate / min_f0).ceil() as usize) + 1;
+    (tau_min, tau_max)
+}
+
+pub(crate) fn parabolic_dip(values: &[f64], dip: usize, low: usize, high: usize) -> f64 {
     if dip <= low || dip >= high {
         return dip as f64;
     }

@@ -27,14 +27,18 @@ use rustfft::FftPlanner;
 use rustfft::num_complex::Complex;
 
 use super::psola;
-use super::tuner::{Decimator, FULL_WINDOW_S, MAX_F0, MIN_F0, PeriodTracker, YinDetector};
+use super::tuner::{Decimator, PeriodTracker, YinDetector};
+use super::vocal_analysis::{
+    OFFLINE_HOP_SECONDS, OFFLINE_MAX_F0, OFFLINE_MIN_F0, offline_window_seconds,
+    supported_frequency,
+};
 
 /// Largest shift the grain policy is designed for (±12 semitones).
 pub const MAX_SHIFT_CENTS: f32 = 1_200.0;
 
 /// Bump when a change to this module can move an output sample; bakes and
 /// caches outside it key on this value and must miss after a bump.
-pub const ALGO_VERSION: u32 = 4;
+pub const ALGO_VERSION: u32 = 5;
 
 /// Largest formant shift the envelope pass is designed for (±12 semitones).
 /// Beyond this the request is clamped; the reshape stays finite but the
@@ -66,8 +70,6 @@ const FORMANT_ENVELOPE_FLOOR_DB: f64 = -80.0;
 /// Frame peak below which the envelope is left alone.
 const FORMANT_SILENCE_PEAK: f64 = 1e-4;
 
-/// Detector hop, matching the realtime tracker.
-const ANALYSIS_HOP_S: f64 = 0.005;
 /// Peak search half-width as a fraction of the predicted period.
 const MARK_WINDOW: f64 = 0.35;
 /// Shortest period the epoch grid will use, in samples.
@@ -997,13 +999,18 @@ pub fn time_warp(
             seams.push((mark, edit.source()));
         }
         let mut marks = Vec::new();
-        pick_marks(
-            &mono,
-            &track,
-            edit.source_start,
-            edit.source_end,
-            &mut marks,
-        );
+        if !track
+            .voiced_in(edit.source_start, edit.source_end)
+            .is_empty()
+        {
+            pick_marks(
+                &mono,
+                &track,
+                edit.source_start,
+                edit.source_end,
+                &mut marks,
+            );
+        }
         if marks.is_empty() {
             // Unvoiced content has no pitch marks: resample it instead, so a
             // moved breath still moves (its pitch is not a thing to preserve).
@@ -1379,7 +1386,7 @@ impl Track {
     }
 }
 
-/// Decimate, run YIN every hop and smooth with the realtime period tracker.
+/// Decimate, measure offline pitch every hop and smooth the period track.
 fn analyse(mono: &[f32], sample_rate: u32) -> Track {
     analyse_while(mono.iter().copied(), sample_rate, || true).expect("uninterrupted analysis")
 }
@@ -1392,10 +1399,18 @@ fn analyse_while(
     let mut decimator = Decimator::new(sample_rate);
     let factor = decimator.factor() as f64;
     let rate = decimator.rate();
-    let mut detector = YinDetector::new(rate, FULL_WINDOW_S, MIN_F0);
+    let mut detector = YinDetector::with_pitch_range(
+        rate,
+        offline_window_seconds(),
+        OFFLINE_MIN_F0,
+        OFFLINE_MAX_F0,
+    );
     let mut tracker = PeriodTracker::default();
-    let hop = (rate * ANALYSIS_HOP_S).round().max(1.0) as usize;
+    let hop = (rate * OFFLINE_HOP_SECONDS).round().max(1.0) as usize;
     let span = detector.window() + detector.tau_max() + 1;
+    // The first full window starts at the beginning of the take. Advancing
+    // by a hop keeps the same analysis grid as the note detector.
+    let phase = span % hop;
     let half_hop = hop as f64 * factor * 0.5;
     let mut track = Track {
         sample_rate,
@@ -1409,15 +1424,19 @@ fn analyse_while(
         };
         detector.push(value);
         pushed += 1;
-        if !pushed.is_multiple_of(hop) {
+        if pushed % hop != phase {
             continue;
         }
         if !keep_going() {
             return None;
         }
-        tracker.update(detector.detect(), rate);
+        let estimate = detector.detect().filter(|&(period, _)| {
+            supported_frequency(rate / period, OFFLINE_MIN_F0, OFFLINE_MAX_F0).is_some()
+        });
+        tracker.update(estimate, rate);
         let centre = (pushed as f64 - span as f64 + detector.window() as f64 * 0.5) * factor;
-        let voiced = tracker.valid && (MIN_F0..=MAX_F0).contains(&tracker.f0);
+        let voiced = tracker.valid
+            && supported_frequency(tracker.f0, OFFLINE_MIN_F0, OFFLINE_MAX_F0).is_some();
         if voiced {
             track.frames.push((centre, tracker.period * factor));
         }
@@ -2805,17 +2824,6 @@ mod tests {
             .collect()
     }
 
-    fn buffer_hash(samples: &[f32]) -> u64 {
-        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-        for sample in samples {
-            for byte in sample.to_bits().to_le_bytes() {
-                hash ^= u64::from(byte);
-                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-        }
-        hash
-    }
-
     #[test]
     fn clip_formant_processing_stops_between_regions() {
         let mut samples = vec![0.1; 48_000 * 2];
@@ -3229,8 +3237,6 @@ mod tests {
 
     #[test]
     fn zero_formant_is_bit_identical_to_the_pitch_only_shifter() {
-        // Hashes of the 1.3 shifter's output on this fixed buffer, captured
-        // before the formant pass existed. They must not move.
         let frames = 24_000;
         let left = pulse_train(218, frames, 0.4);
         let right: Vec<f32> = left
@@ -3239,26 +3245,157 @@ mod tests {
             .map(|(a, b)| a + b)
             .collect();
         let stereo_input = stereo(&left, &right);
-        for (cents, mono_hash, stereo_hash) in [
-            (
-                -300.0_f32,
-                0x55de_4f5b_93ed_c088_u64,
-                0xc82b_625b_defe_4711_u64,
-            ),
-            (0.0, 0x8beb_264a_2cf9_30bd, 0xefb2_4603_79ce_b6a6),
-            (100.0, 0xbef4_abad_eced_ac75, 0xf872_722e_b2fa_4b43),
-            (700.0, 0x35fc_28c2_c953_b894, 0xd80e_0a1e_8314_a63e),
-        ] {
-            let plain = ShiftCurve::constant(frames, cents);
-            let explicit = ShiftCurve::constant_with_formant(frames, cents, 0.0);
+        for shift_cents in [-300.0, 0.0, 100.0, 300.0, 700.0] {
+            let plain = ShiftCurve::constant(frames, shift_cents);
+            let explicit = ShiftCurve::constant_with_formant(frames, shift_cents, 0.0);
             assert_eq!(plain.segments(), explicit.segments());
-            let mono = shift(&left, 1, RATE, &explicit, &ShiftConfig::new(RATE)).unwrap();
-            let pair = shift(&stereo_input, 2, RATE, &explicit, &ShiftConfig::new(RATE)).unwrap();
-            assert_eq!(buffer_hash(&mono.samples), mono_hash, "{cents} ct mono");
-            assert_eq!(buffer_hash(&pair.samples), stereo_hash, "{cents} ct stereo");
-            let reference = shift(&left, 1, RATE, &plain, &ShiftConfig::new(RATE)).unwrap();
-            assert_eq!(reference.samples, mono.samples);
+            for (input, channels) in [(&left, 1), (&stereo_input, 2)] {
+                let config = ShiftConfig::new(RATE);
+                let reference = shift(input, channels, RATE, &plain, &config).unwrap();
+                let zero = shift(input, channels, RATE, &explicit, &config).unwrap();
+                assert_eq!(reference, zero, "{shift_cents} cents, {channels} channels");
+                if shift_cents == 0.0 {
+                    assert_eq!(&zero.samples, input);
+                } else {
+                    assert!(reference.report.wet_frames > frames / 2);
+                    let expected =
+                        f64::from(RATE) / 218.0 * 2.0_f64.powf(f64::from(shift_cents) / 1200.0);
+                    for side in 0..channels {
+                        let samples = channel(&zero.samples, channels, side);
+                        let measured =
+                            measured_f0(&samples, f64::from(RATE), 7_200, expected, 4_800);
+                        let error = cents(measured, expected);
+                        assert!(
+                            error.abs() < 12.0,
+                            "{shift_cents} ct, channel {side}/{channels}: {error:+.2} ct"
+                        );
+                    }
+                }
+            }
         }
+    }
+
+    #[test]
+    fn offline_detection_fits_both_ends_of_the_analysis_range() {
+        use crate::vocal_analysis::{DetectorParams, analyze};
+
+        for rate in [44_100, 48_000, 96_000] {
+            for f0 in [OFFLINE_MIN_F0, 80.0, 1_000.0, OFFLINE_MAX_F0] {
+                let input = sine(f0, 0.3, 0.24, rate);
+                let track = analyse(&input, rate);
+                assert!(
+                    track.frames.len() >= 30,
+                    "{rate} Hz, {f0} Hz: {:?}",
+                    track.frames
+                );
+                for &(_, period) in &track.frames[10..] {
+                    let f0_error = cents(f64::from(rate) / period, f0);
+                    assert!(
+                        f0_error.abs() < 3.0,
+                        "{rate} Hz, {f0} Hz: {f0_error:+.2} ct"
+                    );
+                }
+
+                let analysis = analyze(&input, rate, &DetectorParams::default()).unwrap();
+                assert_eq!(
+                    analysis.notes.len(),
+                    1,
+                    "{rate} Hz, {f0} Hz: {:?}",
+                    analysis.notes
+                );
+                let measured = analysis.notes[0].f0_median_hz;
+                assert!((OFFLINE_MIN_F0..=OFFLINE_MAX_F0).contains(&measured));
+                assert!(
+                    cents(measured, f0).abs() < 3.0,
+                    "{rate} Hz, {f0} Hz: {measured}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn offline_pitch_and_note_timing_resynthesise_low_and_high_voices() {
+        for rate in [44_100, 96_000] {
+            let at = |seconds: f64| (seconds * f64::from(rate)).round() as usize;
+            for (f0, formant) in [(70.0, 0.0), (1_100.0, 150.0)] {
+                let note = harmonic_tone(f0, 0.4, rate);
+                let curve = ShiftCurve::constant_with_formant(note.len(), 200.0, formant);
+                let shifted = shift(&note, 1, rate, &curve, &ShiftConfig::new(rate)).unwrap();
+                assert!(
+                    shifted.report.wet_frames > at(0.30),
+                    "{rate} Hz, {f0} Hz: {:?}",
+                    shifted.report
+                );
+                let expected = f0 * 2.0_f64.powf(200.0 / 1200.0);
+                let measured = measured_f0(
+                    &shifted.samples,
+                    f64::from(rate),
+                    at(0.15),
+                    expected,
+                    at(0.055),
+                );
+                assert!(
+                    cents(measured, expected).abs() < 9.0,
+                    "{rate} Hz, {f0} Hz shifted to {measured}"
+                );
+
+                let source = (at(0.12), at(0.12) + note.len());
+                let target = (at(0.15), at(0.65));
+                let mut take = vec![0.0; at(0.8)];
+                take[source.0..source.1].copy_from_slice(&note);
+                let edit = TimeEdit::new(source, target);
+                let moved = time_warp(&take, 1, rate, &[edit], &TimeConfig::new(rate)).unwrap();
+                assert_eq!(moved.samples.len(), take.len());
+                assert_eq!(moved.report.edited_frames, target.1 - target.0);
+                assert!(rms(&moved.samples[at(0.3)..at(0.4)]) > 0.04);
+                let measured = measured_f0(&moved.samples, f64::from(rate), at(0.3), f0, at(0.055));
+                assert!(
+                    cents(measured, f0).abs() < 9.0,
+                    "{rate} Hz, {f0} Hz retimed to {measured}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn offline_shift_preserves_samples_without_voiced_window_support() {
+        let short = sine(1_100.0, 0.3, 0.035, RATE);
+        let config = ShiftConfig::new(RATE);
+        let shifted = shift(
+            &short,
+            1,
+            RATE,
+            &ShiftCurve::constant(short.len(), 200.0),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(shifted.report.wet_frames, 0);
+        assert_eq!(short, shifted.samples);
+
+        let input = sine(1_100.0, 0.3, 0.24, RATE);
+        let track = analyse(&input, RATE);
+        let end = track.voiced.last().unwrap().1;
+        assert!(end < input.len());
+        let output = shift(
+            &input,
+            1,
+            RATE,
+            &ShiftCurve::constant(input.len(), 200.0),
+            &config,
+        )
+        .unwrap();
+        assert!(output.report.wet_frames > input.len() / 2);
+        assert_eq!(&output.samples[end..], &input[end..]);
+
+        let mut checkpoints = 0;
+        assert!(
+            analyse_while(input.iter().copied(), RATE, || {
+                checkpoints += 1;
+                checkpoints < 3
+            })
+            .is_none()
+        );
+        assert_eq!(checkpoints, 3);
     }
 
     #[test]

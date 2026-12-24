@@ -11,7 +11,7 @@ mod rate;
 pub use rate::{check_transposition_changes, check_transposition_changes_for_tracks};
 
 /// Bumped whenever the stretch DSP changes, so old derived entries are ignored.
-pub const ALGO_VERSION: u32 = 10;
+pub const ALGO_VERSION: u32 = 11;
 /// Accepted ratios. Outside this range the render refuses instead of allocating.
 pub const MIN_RATIO: f64 = *AUDIO_CLIP_STRETCH_RATIO.start();
 /// Largest accepted stretch ratio.
