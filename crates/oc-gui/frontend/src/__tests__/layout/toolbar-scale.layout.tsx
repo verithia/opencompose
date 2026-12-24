@@ -618,9 +618,13 @@ describe("custom buttons follow live theme changes without replacing their DOM",
         Reflect.set(window, "themeCycleButtons", selectors.map(selector => document.querySelector(selector)));
       });
       for (const theme of ["ivory", "graphite", "ivory"]) {
-        await page.evaluate(next => { document.documentElement.dataset.theme = next; }, theme);
-        // Existing color transitions are part of the production styles.
-        await page.waitForTimeout(180);
+        await page.evaluate(async next => {
+          document.documentElement.dataset.theme = next;
+          // Reading the active transitions flushes the style change. Their
+          // start time can lag the theme switch on a busy browser worker.
+          const transitions = document.getAnimations().filter(animation => animation instanceof CSSTransition);
+          await Promise.all(transitions.map(transition => transition.finished));
+        }, theme);
         const metrics = await page.evaluate(() => {
           const selectors = [".preferences-btn", ".track-headers .toolbar-btn", ".ai-quick-btn"];
           // The flat toolbar shares its surface with Preferences. The other
