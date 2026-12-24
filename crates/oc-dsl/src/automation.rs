@@ -430,13 +430,23 @@ pub(crate) fn supports_bezier_effect(effect: &crate::ast::EffectType, param: &st
     }
 }
 
+/// Check the timing contract at both document admission and low-level graph
+/// construction. The latter also accepts programmatically constructed projects.
+pub fn validate_effect_timing(effect: &crate::ast::EffectType, param: &str) -> Result<(), String> {
+    if effect.parameter_changes_latency(param) {
+        return Err(format!(
+            "{}.{param} can change latency. Set it on the effect so the mixer can prepare compensation.",
+            effect.lane_name()
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_effect_parameter(
     effect: &crate::ast::EffectType,
     param: &str,
 ) -> Result<(), String> {
-    if effect.parameter_changes_latency(param) {
-        return Err("FIR oversampling changes latency. Set it on the effect so the mixer can prepare compensation.".into());
-    }
+    validate_effect_timing(effect, param)?;
     if oc_device_schema::effect_slot::SlotControl::from_id(param).is_some() {
         return Ok(());
     }

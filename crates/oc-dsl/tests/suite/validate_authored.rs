@@ -330,6 +330,23 @@ fn duplicate_output() {
 }
 
 #[test]
+fn graph_configuration_has_a_specific_diagnostic_and_requires_a_static_value() {
+    for (device, control) in [
+        ("de_esser", "band_processing"),
+        ("multiband", "phase_mode"),
+        ("tuner", "mode"),
+        ("limiter", "true_peak"),
+        ("dynamic_eq", "oversample_fir"),
+    ] {
+        let target = format!("master.fx1.{control}");
+        let s = format!(
+            "@master\n  effects:\n    - {device}:\n@clip lane | automation: {target}\n  @1 1"
+        );
+        one(&s, "authored.static_effect_parameter", "lane", &target);
+    }
+}
+
+#[test]
 fn unknown_target() {
     for target in [
         "bus(no).vol",

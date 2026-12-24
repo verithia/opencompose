@@ -4158,7 +4158,14 @@ mod tests {
                     assert_eq!(kind, Some("enum"), "options require an enum kind");
                     assert!(options.as_array().is_some_and(|all| !all.is_empty()));
                 }
-                // `description` is optional; the rest of the shape is fixed.
+                let static_only = oc_device_schema::automation::requires_rebuild(
+                    device["id"].as_str().unwrap(),
+                    param["id"].as_str().unwrap(),
+                );
+                assert_eq!(
+                    object.get("static_only").map(serde_json::Value::as_bool),
+                    static_only.then_some(Some(true))
+                );
                 let description = object.get("description");
                 if let Some(text) = description {
                     assert!(text.as_str().is_some_and(|text| !text.is_empty()));
@@ -4170,7 +4177,7 @@ mod tests {
                 };
                 assert_eq!(
                     object.len(),
-                    expected + description.is_some() as usize,
+                    expected + description.is_some() as usize + static_only as usize,
                     "unexpected parameter fields"
                 );
                 assert!(

@@ -30,6 +30,15 @@ describe("device parameter schema helpers", () => {
     expect(toParamString(percentDef, 40)).toBe("40%");
   });
 
+  it("keeps both delay taps writable at the minimum beat division", () => {
+    const delay = FALLBACK_DEVICES.find((device) => device.id === "delay")!;
+    for (const id of ["quarters_l", "quarters_r"]) {
+      const tap = delay.params.find((param) => param.id === id)!;
+      expect(toParamString(tap, 0)).toBe("0.03125");
+      expect(Number(toParamString(tap, tap.min + 0.0001))).toBeGreaterThanOrEqual(tap.min);
+    }
+  });
+
   it("clamps values to the schema range and snaps discrete steps", () => {
     expect(clampParam(lowFreq, -100)).toBe(lowFreq.min);
     expect(clampParam(lowFreq, 999999)).toBe(lowFreq.max);

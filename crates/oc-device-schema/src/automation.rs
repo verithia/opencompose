@@ -21,14 +21,9 @@ pub fn reserves_latency(device: &str, parameter: &str) -> bool {
 /// These settings select a different delay line or processing topology.
 /// Unlike a movable tap they need graph preparation and a new compensation plan.
 pub fn requires_rebuild(device: &str, parameter: &str) -> bool {
-    matches!(
-        (device, parameter),
-        ("dynamic-eq", "oversample_fir")
-            | ("de-esser", "band_processing")
-            | ("limiter", "true_peak")
-            | ("multiband", "phase_mode")
-            | ("tuner", "mode")
-    )
+    crate::find_device(device)
+        .and_then(|schema| schema.param(parameter))
+        .is_some_and(|control| control.static_only)
 }
 
 /// DSP threshold below which Tuner's static amount bypasses resynthesis.

@@ -15,4 +15,6 @@ pub const COEFFICIENT: ParamSchema = ParamSchema {
     options: &[],
     description: "Normalized digital coefficient. Changes phase and group delay while preserving magnitude; zero delays the signal by one sample.",
     aliases: &[],
+    binding: crate::DspBinding::Direct,
+    static_only: false,
 };

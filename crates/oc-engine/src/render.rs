@@ -2950,7 +2950,7 @@ mod tests {
 
 @track tone | preset: tone, instrument: synth/lead_square
   effects:
-    - compression: threshold=-40dB, ratio=20:1, attack=0.1ms, release=10ms, makeup=12dB, lookahead=5ms, detector_hpf=120Hz, auto_makeup=true, mode=1
+    - compression: threshold=-40dB, ratio=20:1, attack=0.1ms, release=10ms, makeup=12dB, lookahead=5ms, detector_hpf=120Hz, auto_makeup=true
   @phrase held [1:1 - 5:1]
     C2 w ff
     C2 w ff
@@ -2959,7 +2959,7 @@ mod tests {
 
 @master
   effects:
-    - compression: threshold=-30dB, ratio=10:1, attack=1ms, release=50ms, makeup=6dB, mode=1
+    - compression: threshold=-30dB, ratio=10:1, attack=1ms, release=50ms, makeup=6dB
     - limiter: ceiling=-1dB, true_peak=true, lookahead=5ms, release=100ms
 "#;
         let project = oc_dsl::parse(source).expect("heavy project should parse");

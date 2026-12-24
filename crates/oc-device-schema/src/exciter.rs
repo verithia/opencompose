@@ -1,6 +1,6 @@
 //! Air Exciter controls in project units.
 use crate::{
-    AUDIO_IN, DeviceCategory, DeviceSchema,
+    AUDIO_IN, DeviceCategory, DeviceSchema, DspBinding,
     ParamCurve::{Linear, Log},
     ParamSchema,
     ParamUnit::{Db, Hz, Percent},
@@ -8,7 +8,8 @@ use crate::{
 };
 
 pub const AMOUNT: ParamSchema = with_description(
-    param("amount", "Amount", Percent, 0.0, 100.0, 50.0, Linear),
+    param("amount", "Amount", Percent, 0.0, 100.0, 50.0, Linear)
+        .bind(DspBinding::PercentToFraction),
     "Level of the synthesised air band; zero is exact silence.",
 );
 pub const DRIVE: ParamSchema = with_description(
@@ -16,7 +17,8 @@ pub const DRIVE: ParamSchema = with_description(
     "Drive into the harmonic law; zero is exact silence.",
 );
 pub const CHARACTER: ParamSchema = with_description(
-    param("character", "Character", Percent, 0.0, 100.0, 0.0, Linear),
+    param("character", "Character", Percent, 0.0, 100.0, 0.0, Linear)
+        .bind(DspBinding::PercentToFraction),
     "Even-to-odd blend: 0 is the alias-safe square law, 100 the oversampled cubic law.",
 );
 pub const LOW_FREQ: ParamSchema = with_description(

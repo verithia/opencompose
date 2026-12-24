@@ -22,13 +22,12 @@ the range column.
 | `lookahead` | Lookahead | ms | 0 … 20 | 0 | linear |
 | `max_lookahead` | Maximum Lookahead | ms | 0 … 20 | 20 | linear |
 | `detector_hpf` | Detector HPF (20 = off) | Hz | 20 … 500 | 20 | log |
-| `detector` | Detector (accepted; always peak) | — | 0 … 1 | 0 | linear |
+| `detector` | Detector | — | Peak / RMS | Peak | linear |
 | `stereo_link` | Stereo Link | % | 0 … 100 | 100 | linear |
 | `hold` | Hold | ms | 0 … 500 | 0 | linear |
-| `auto_release` | Auto Release (0/1) | — | 0 … 1 | 0 | linear |
+| `auto_release` | Auto Release | — | off / on | off | linear |
 | `mix` | Mix | fraction | 0 … 1 | 1 | linear |
-| `auto_makeup` | Auto Makeup (0/1) | — | 0 … 1 | 0 | linear |
-| `mode` | Mode (0 = legacy, 1 = modern) | — | 0 … 1 | 1 | linear |
+| `auto_makeup` | Auto Makeup | — | off / on | off | linear |
 | `sidechain_eq1_on` | Side Chain EQ 1 On | — | off / on | off | linear |
 | `sidechain_eq1_type` | Side Chain EQ 1 Type | — | Bell / Low Shelf / High Shelf / Low Cut / High Cut | Bell | linear |
 | `sidechain_eq1_frequency` | Side Chain EQ 1 Frequency | Hz | 20 … 20000 | 1000 | log |

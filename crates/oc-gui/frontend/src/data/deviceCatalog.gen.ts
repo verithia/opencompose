@@ -2520,7 +2520,8 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "default": 0.0,
           "curve": "linear",
           "steps": 2,
-          "kind": "bool"
+          "kind": "bool",
+          "static_only": true
         },
         {
           "id": "output_gain",
@@ -2781,13 +2782,18 @@ export const DEVICE_CATALOG: DevicesCatalog = {
         },
         {
           "id": "detector",
-          "name": "Detector (accepted; always peak)",
+          "name": "Detector",
           "unit": "none",
           "min": 0.0,
           "max": 1.0,
           "default": 0.0,
           "curve": "linear",
-          "steps": null
+          "steps": 2,
+          "kind": "enum",
+          "options": [
+            "Peak",
+            "RMS"
+          ]
         },
         {
           "id": "stereo_link",
@@ -2811,13 +2817,14 @@ export const DEVICE_CATALOG: DevicesCatalog = {
         },
         {
           "id": "auto_release",
-          "name": "Auto Release (0/1)",
+          "name": "Auto Release",
           "unit": "none",
           "min": 0.0,
           "max": 1.0,
           "default": 0.0,
           "curve": "linear",
-          "steps": null
+          "steps": 2,
+          "kind": "bool"
         },
         {
           "id": "mix",
@@ -2831,23 +2838,14 @@ export const DEVICE_CATALOG: DevicesCatalog = {
         },
         {
           "id": "auto_makeup",
-          "name": "Auto Makeup (0/1)",
+          "name": "Auto Makeup",
           "unit": "none",
           "min": 0.0,
           "max": 1.0,
           "default": 0.0,
           "curve": "linear",
-          "steps": null
-        },
-        {
-          "id": "mode",
-          "name": "Mode (0 = legacy, 1 = modern)",
-          "unit": "none",
-          "min": 0.0,
-          "max": 1.0,
-          "default": 1.0,
-          "curve": "linear",
-          "steps": null
+          "steps": 2,
+          "kind": "bool"
         },
         {
           "id": "sidechain_eq1_on",
@@ -3626,7 +3624,8 @@ export const DEVICE_CATALOG: DevicesCatalog = {
             "Wide Band",
             "Split Band"
           ],
-          "description": "Wide scales the full band; Split scales only the zero-phase x^2/(1+x^2) high band."
+          "description": "Wide scales the full band; Split scales only the zero-phase x^2/(1+x^2) high band.",
+          "static_only": true
         },
         {
           "id": "detector",
@@ -3885,7 +3884,8 @@ export const DEVICE_CATALOG: DevicesCatalog = {
             "Dynamic",
             "Linear"
           ],
-          "description": "Minimum: IIR split, zero latency. Dynamic: IIR plus a program-dependent alignment allpass. Linear: FFT split, linear phase, 1024 frames of latency at 48 kHz."
+          "description": "Minimum: IIR split, zero latency. Dynamic: IIR plus a program-dependent alignment allpass. Linear: FFT split, linear phase, 1024 frames of latency at 48 kHz.",
+          "static_only": true
         },
         {
           "id": "crossover_1",
@@ -4568,7 +4568,8 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "default": 1.0,
           "curve": "linear",
           "steps": 2,
-          "kind": "bool"
+          "kind": "bool",
+          "static_only": true
         },
         {
           "id": "oversampling",
@@ -6191,7 +6192,8 @@ export const DEVICE_CATALOG: DevicesCatalog = {
             "Full Range",
             "Low Latency"
           ],
-          "description": "Full Range detects 80 Hz and reports 40 ms; Low Latency starts at 120 Hz and reports 20 ms."
+          "description": "Full Range detects 80 Hz and reports 40 ms; Low Latency starts at 120 Hz and reports 20 ms.",
+          "static_only": true
         },
         {
           "id": "enabled",

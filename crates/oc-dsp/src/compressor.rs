@@ -1,10 +1,9 @@
-//! Feed-forward, stereo-linked compressor with a peak detector and two-stage release.
+//! Feed-forward, stereo-linked compressor with Peak or RMS detection and two-stage release.
 //!
 //! Engineering controls and normalized controls resolve to the same detector,
 //! transfer curve and timing coefficients. Lookahead delays the signal while
 //! the sidechain filters affect detection only. The device schema owns the
-//! parameter ranges, defaults and units. Compatibility controls `detector` and
-//! `mode` are accepted without selecting a different processing algorithm.
+//! parameter ranges, defaults and units.
 
 use super::AudioEffect;
 use super::biquad::{BiquadFilter, FilterType};
@@ -25,6 +24,10 @@ const FAST_SHARE: f64 = 0.34;
 /// The detector holds a sample peak for this long, bridging the ripple of a
 /// steady tone so the static curve is reached at the crest.
 const PEAK_HOLD_S: f64 = 0.0012;
+/// RMS detector time constant for the mean of each channel's squared samples.
+const RMS_TIME_S: f64 = 0.010;
+/// Detector edits fade between two warm detector histories.
+const DETECTOR_FADE_S: f64 = 0.010;
 /// Auto Release slows the fast release stage by this factor after a transient.
 const AUTO_RELEASE_FAST_SCALE: f64 = 1.3;
 const INV_E: f64 = 0.367_879_441_171_442_33;
@@ -119,6 +122,7 @@ pub struct Compressor {
     range_db: f64,
     makeup_db: f64,
     lookahead_ms: f64,
+    reserve_lookahead: bool,
     max_lookahead_ms: f64,
     detector_hpf_hz: f64,
     detector_rms: bool,
@@ -127,7 +131,6 @@ pub struct Compressor {
     stereo_link: f64,
     hold_ms: f64,
     auto_release: bool,
-    mode: f64,
     // Internal state
     attack_coeff: f64,
     fast_coeffs: [f64; HOLD_TABLE_LEN],
@@ -138,6 +141,10 @@ pub struct Compressor {
     hold_remaining: [f64; 2],
     held_level: [f64; 2],
     peak_hold: [f64; 2],
+    rms_power: [f64; 2],
+    rms_step: f64,
+    rms_blend: f64,
+    detector_started: bool,
     hpf: [BiquadFilter; 2],
     hpf_active: bool,
     sidechain_eq: [BiquadFilter; SIDECHAIN_EQ_BANDS],
@@ -176,6 +183,7 @@ impl Compressor {
             range_db: 60.0,
             makeup_db: 0.0,
             lookahead_ms: 0.0,
+            reserve_lookahead: false,
             max_lookahead_ms: MAX_LOOKAHEAD_MS,
             detector_hpf_hz: HPF_BYPASS_HZ,
             detector_rms: false,
@@ -184,7 +192,6 @@ impl Compressor {
             stereo_link: 1.0,
             hold_ms: 0.0,
             auto_release: false,
-            mode: 0.0,
             attack_coeff: 0.0,
             fast_coeffs: [0.0; HOLD_TABLE_LEN],
             slow_coeffs: [0.0; HOLD_TABLE_LEN],
@@ -194,6 +201,10 @@ impl Compressor {
             hold_remaining: [0.0; 2],
             held_level: [0.0; 2],
             peak_hold: [0.0; 2],
+            rms_power: [0.0; 2],
+            rms_step: -(-1.0 / (RMS_TIME_S * f64::from(sample_rate))).exp_m1(),
+            rms_blend: 0.0,
+            detector_started: false,
             hpf: [hpf(), hpf()],
             hpf_active: false,
             sidechain_eq: std::array::from_fn(|_| {
@@ -322,11 +333,18 @@ impl Compressor {
     }
 
     fn latency_frames(&self) -> usize {
-        if self.lookahead_ms <= 0.0 || self.max_lookahead_ms <= 0.0 {
+        if self.reserve_lookahead {
+            return self.delay_l.len() - 1;
+        }
+        if self.lookahead_ms <= 0.0 {
             return 0;
         }
-        let max_frames = self.delay_l.len() - 1;
-        ((self.sample_rate as f64 * self.max_lookahead_ms * 0.001) as usize).min(max_frames)
+        ((self.sample_rate as f64 * self.max_lookahead_ms * 0.001) as usize)
+            .min(self.delay_l.len() - 1)
+    }
+
+    fn rms_target_blend(&self) -> f64 {
+        if self.detector_rms { 1.0 } else { 0.0 }
     }
 }
 
@@ -343,25 +361,20 @@ impl Compressor {
                 },
         );
         let ring_len = self.delay_l.len();
-        let engaged = self.lookahead_ms > 0.0 && self.max_lookahead_ms > 0.0;
-        let max_frames = if engaged {
-            ((sr * self.max_lookahead_ms * 0.001) as usize).min(ring_len - 1)
-        } else {
-            0
-        };
-        let knob_frames = if engaged {
-            ((sr * self.lookahead_ms * 0.001) as usize).min(max_frames)
-        } else {
-            0
-        };
+        let max_frames = self.latency_frames();
+        let tap_ms = self.lookahead_ms.min(self.max_lookahead_ms);
+        let knob_frames = ((sr * tap_ms * 0.001) as usize).min(max_frames);
         // Audio is delayed by the whole line; the knob moves the detector tap
         // from the output-aligned sample towards the live input.
         let audio_delay = max_frames;
         let detector_delay = max_frames - knob_frames;
         let link = self.stereo_link;
         let hold_seconds = self.hold_ms * 0.001;
+        let rms_target = self.rms_target_blend();
+        let detector_fade_step = dt / DETECTOR_FADE_S;
         let len = buffer.len();
         let mut i = 0;
+        self.detector_started |= len != 0;
 
         while i + 1 < len {
             let in_l = buffer[i] as f64;
@@ -413,9 +426,31 @@ impl Compressor {
                 } else {
                     self.held_level[channel] = raw;
                 }
+                // EQ can exceed the stored key's f32 range. Keep the RMS history
+                // finite even if the tap contains a saturated sample.
+                let raw = raw.min(f64::from(f32::MAX));
+                let power = &mut self.rms_power[channel];
+                *power += (raw * raw - *power) * self.rms_step;
+                // Flush energy below the detector floor before it can go denormal.
+                if *power < 1.0e-30 {
+                    *power = 0.0;
+                }
             }
-            let level_l = self.held_level[0];
-            let level_r = self.held_level[1];
+            let blend = self.rms_blend;
+            let [level_l, level_r] = match blend {
+                0.0 => self.held_level,
+                1.0 => self.rms_power.map(f64::sqrt),
+                _ => std::array::from_fn(|channel| {
+                    self.held_level[channel] * (1.0 - blend)
+                        + self.rms_power[channel].sqrt() * blend
+                }),
+            };
+            // The first frame after an edit follows the previous blend, and
+            // the attack and release stages retain their current gain.
+            if blend != rms_target {
+                self.rms_blend +=
+                    (rms_target - blend).clamp(-detector_fade_step, detector_fade_step);
+            }
             let peak = level_l.max(level_r);
             let key_l = level_l + link * (peak - level_l);
             let key_r = level_r + link * (peak - level_r);
@@ -547,6 +582,13 @@ impl Compressor {
 }
 
 impl AudioEffect for Compressor {
+    fn prepare_parameter(&mut self, name: &str) -> Option<oc_audio::PreparedParameterHandle> {
+        if oc_device_schema::automation::reserves_latency("compression", name) {
+            self.reserve_lookahead = true;
+        }
+        None
+    }
+
     fn prepare_block(&mut self, max_frames: usize) -> Result<(), oc_audio::BlockPreparationError> {
         max_frames
             .checked_mul(2)
@@ -658,7 +700,9 @@ impl AudioEffect for Compressor {
                 let next = value.clamp(0.0, MAX_LOOKAHEAD_MS);
                 if (next - self.max_lookahead_ms).abs() > f64::EPSILON {
                     self.max_lookahead_ms = next;
-                    self.reset_delay();
+                    if !self.reserve_lookahead {
+                        self.reset_delay();
+                    }
                 }
             }
             "detector_hpf" => {
@@ -674,10 +718,14 @@ impl AudioEffect for Compressor {
                     self.rebuild_release();
                 }
             }
-            "detector" => self.detector_rms = value >= 0.5,
+            "detector" => {
+                self.detector_rms = value >= 0.5;
+                if !self.detector_started {
+                    self.rms_blend = self.rms_target_blend();
+                }
+            }
             "mix" => self.mix = value.clamp(0.0, 1.0),
             "auto_makeup" => self.auto_makeup = value >= 0.5,
-            "mode" => self.mode = value,
             _ => {
                 let Some((band, field)) = sidechain_eq_param(name) else {
                     return;
@@ -736,10 +784,9 @@ impl AudioEffect for Compressor {
             "stereo_link" => Some(self.stereo_link),
             "hold" => Some(self.hold_ms),
             "auto_release" => Some(if self.auto_release { 1.0 } else { 0.0 }),
-            "detector" => Some(if self.detector_rms { 1.0 } else { 0.0 }),
+            "detector" => Some(self.rms_target_blend()),
             "mix" => Some(self.mix),
             "auto_makeup" => Some(if self.auto_makeup { 1.0 } else { 0.0 }),
-            "mode" => Some(self.mode),
             _ => {
                 let (band, field) = sidechain_eq_param(name)?;
                 match field {
@@ -762,6 +809,9 @@ impl AudioEffect for Compressor {
         self.hold_remaining = [0.0; 2];
         self.held_level = [0.0; 2];
         self.peak_hold = [0.0; 2];
+        self.rms_power = [0.0; 2];
+        self.rms_blend = self.rms_target_blend();
+        self.detector_started = false;
         self.last_gr_db = 0.0;
         self.reset_delay();
         for filter in &mut self.hpf {
@@ -1480,15 +1530,178 @@ mod tests {
     }
 
     #[test]
-    fn detector_rms_is_accepted_but_always_sample_peak() {
-        let input: Vec<f32> = (0..4800).map(|i| (i as f32 * 0.017).sin() * 0.5).collect();
-        let mut peak = input.clone();
-        compressor(-24.0, 0.6).process(&mut peak, SR);
-        let mut rms = input.clone();
-        let mut c = compressor(-24.0, 0.6);
+    fn detector_rms_uses_independent_channel_power_and_device_rate() {
+        for rate in [8_000, 44_100, 48_000, 96_000] {
+            let mut c = Compressor::new(rate);
+            c.set_param("detector", 1.0);
+            c.set_param("threshold", -24.0);
+            c.set_param("knee", 0.0);
+            c.set_param("attack_plain", 0.0);
+            c.set_param("stereo_link", 0.0);
+            let mut step: Vec<_> = (0..rate / 100).flat_map(|_| [0.5, -0.25]).collect();
+            c.try_process(&mut step, rate).unwrap();
+            let expected = [0.25, 0.0625].map(|square| square * (1.0 - (-1.0_f64).exp()));
+            for (actual, expected) in c.rms_power.into_iter().zip(expected) {
+                assert!((actual - expected).abs() < 1.0e-12, "rate={rate}");
+            }
+
+            let steady_input = || {
+                (0..=rate / 2)
+                    .flat_map(|frame| {
+                        if frame % 2 == 0 {
+                            [0.5, 0.25]
+                        } else {
+                            [0.0, -0.25]
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let left_rms = 0.5 * std::f64::consts::FRAC_1_SQRT_2;
+            let mut settled = steady_input();
+            c.try_process(&mut settled, rate).unwrap();
+            for ((sample, amplitude), expected) in settled[settled.len() - 2..]
+                .iter()
+                .zip([0.5, 0.25])
+                .zip([left_rms, 0.25])
+            {
+                let actual_gr = -linear_to_db(f64::from(*sample) / amplitude);
+                let expected_gr = c.static_gr_db(linear_to_db(expected));
+                assert!((actual_gr - expected_gr).abs() < 0.04, "rate={rate}");
+            }
+            c.set_param("stereo_link", 1.0);
+            let mut linked = steady_input();
+            c.try_process(&mut linked, rate).unwrap();
+            let expected_gr = c.static_gr_db(linear_to_db(left_rms));
+            for (sample, amplitude) in linked[linked.len() - 2..].iter().zip([0.5, 0.25]) {
+                let actual_gr = -linear_to_db(f64::from(*sample) / amplitude);
+                assert!(
+                    (actual_gr - expected_gr).abs() < 0.04,
+                    "rate={rate}, linked"
+                );
+            }
+            assert_eq!(c.latency_samples(), 0);
+        }
+    }
+
+    #[test]
+    fn detector_rms_ignores_an_isolated_peak_below_its_power_threshold() {
+        let mut key = [0.0; 256];
+        key[..2].fill(1.0);
+        let mut peak = [0.2; 256];
+        let mut rms = peak;
+        compressor(-18.0, 0.6)
+            .try_process_with_sidechain(&mut peak, &key, SR)
+            .unwrap();
+        let mut c = compressor(-18.0, 0.6);
         c.set_param("detector", 1.0);
-        c.process(&mut rms, SR);
-        assert_eq!(peak, rms);
+        c.try_process_with_sidechain(&mut rms, &key, SR).unwrap();
+        assert!(peak[64] < 0.13);
+        assert_eq!(rms, [0.2; 256]);
+    }
+
+    #[test]
+    fn detector_rms_tap_control_sidechain_chunks_and_reset_are_heap_free() {
+        let make = || {
+            let mut c = prepared_device(SR);
+            c.set_param("detector", 1.0);
+            c
+        };
+        let control: Vec<_> = (0..4096)
+            .map(|frame| if frame % 96 < 48 { 1.0 } else { 0.0 })
+            .collect();
+        let key: Vec<_> = control.iter().flat_map(|&value| [value, value]).collect();
+        let input = vec![0.5; key.len()];
+        let mut expected = input.clone();
+        let mut external = make();
+        external
+            .try_process_with_sidechain(&mut expected, &key, SR)
+            .unwrap();
+
+        let mut c = make();
+        let mut split = input.clone();
+        // A 20 ms line with 5 ms lookahead reaches the RMS follower after 720 frames.
+        let tap_frames = 720;
+        let (prefix, suffix) = split.split_at_mut(2 * tap_frames);
+        assert_eq!(
+            oc_test_support::operations(|| c
+                .try_process_with_control(prefix, &control[..tap_frames], SR)
+                .unwrap()),
+            0
+        );
+        assert_eq!(c.rms_power, [0.0; 2]);
+
+        let (first, rest) = suffix.split_at_mut(2);
+        c.try_process_with_control(first, &control[tap_frames..tap_frames + 1], SR)
+            .unwrap();
+        let mut hpf = BiquadFilter::new(FilterType::HighPass, 80.0, 0.707, 0.0, SR);
+        let mut eq = BiquadFilter::new(FilterType::Peak, 800.0, 0.707, 2.0, SR);
+        let filtered = eq.process_sample(0, hpf.process_sample(0, 1.0)) as f32;
+        let expected_power = f64::from(filtered).powi(2) * (1.0 - (-100.0 / f64::from(SR)).exp());
+        assert!(
+            c.rms_power
+                .iter()
+                .all(|power| (power - expected_power).abs() < 1.0e-14)
+        );
+        assert_eq!(
+            oc_test_support::operations(|| {
+                for (audio, control) in rest
+                    .chunks_mut(126)
+                    .zip(control[tap_frames + 1..].chunks(63))
+                {
+                    c.try_process_with_control(audio, control, SR).unwrap();
+                }
+            }),
+            0
+        );
+        assert_eq!(split, expected);
+        assert_eq!(c.gain_reduction_db(), external.gain_reduction_db());
+        assert!(expected.iter().any(|&sample| sample > 0.0 && sample < 0.49));
+
+        split.copy_from_slice(&input);
+        assert_eq!(
+            oc_test_support::operations(|| {
+                c.reset();
+                c.try_process_with_control(&mut split, &control, SR)
+                    .unwrap();
+            }),
+            0
+        );
+        assert_eq!(split, expected);
+        assert_eq!(c.gain_reduction_db(), external.gain_reduction_db());
+    }
+
+    #[test]
+    fn detector_rms_switch_keeps_both_histories_and_the_current_gain() {
+        let input = [0.5, 0.25, 0.0, 0.0].repeat(960);
+        for (before, after) in [(0.0, 1.0), (1.0, 0.0)] {
+            let make = |mode| {
+                let mut c = compressor(-24.0, 0.6);
+                c.set_param("detector", mode);
+                c.try_process(&mut input.clone(), SR).unwrap();
+                c
+            };
+            let mut switched = make(before);
+            let mut unchanged = make(before);
+            let other_mode = make(after);
+            assert_eq!(switched.rms_power, other_mode.rms_power);
+            assert_eq!(switched.held_level, other_mode.held_level);
+            assert!(switched.rms_power[0] > 0.0);
+            let mut actual = [0.5, 0.25];
+            let mut expected = actual;
+            assert_eq!(
+                oc_test_support::operations(|| {
+                    switched.set_param("detector", after);
+                    switched.try_process(&mut actual, SR).unwrap();
+                }),
+                0
+            );
+            unchanged.try_process(&mut expected, SR).unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(switched.gain_reduction_db(), unchanged.gain_reduction_db());
+            assert!(switched.rms_blend > 0.0 && switched.rms_blend < 1.0);
+            switched.try_process(&mut input.clone(), SR).unwrap();
+            assert_eq!(switched.rms_blend, after);
+        }
     }
 
     /// Output RMS of a steady tone after the detector has settled.

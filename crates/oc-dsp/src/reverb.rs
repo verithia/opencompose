@@ -325,6 +325,7 @@ impl AudioEffect for Reverb {
 
     fn set_param(&mut self, name: &str, value: f64) {
         match name {
+            "decay_seconds" => self.set_decay_seconds(value),
             "decay" => {
                 self.decay_seconds = None;
                 self.decay = value.clamp(0.1, 0.99);

@@ -323,6 +323,8 @@ pub enum FindingKind {
     },
     #[error("unresolved control or automation target '{target}'")]
     UnknownTarget { target: Address },
+    #[error("'{target}' can change processing latency and cannot be automated")]
+    StaticEffectParameter { target: Address },
     #[error("automation for '{target}' is inactive because its plug-in receiver changed")]
     HostedReceiverChanged { target: Address },
     #[error("output {} needs the loaded device's port names", selector.canonical_text())]
@@ -489,6 +491,11 @@ impl Finding {
                 "authored.unknown_target",
                 Automation,
                 "Select one existing parameter, output or send.",
+            ),
+            StaticEffectParameter { .. } => (
+                "authored.static_effect_parameter",
+                Automation,
+                "Set this parameter on the effect so the mixer can prepare delay compensation.",
             ),
             HostedReceiverChanged { .. } => (
                 "authored.hosted_receiver_changed",
