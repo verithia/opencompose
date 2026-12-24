@@ -213,7 +213,7 @@ mod tests {
         let numeric = |key: &str, value| (key.to_owned(), ParamValue::Number(value));
         let root = temp_dir("mpe-merge");
         let document = PatchDocument {
-            version: 1,
+            version: PatchDocument::PORTABLE_VERSION,
             name: "MPE fixture".into(),
             author: "Test".into(),
             category: "Test".into(),
