@@ -39,7 +39,7 @@ OpenSynth 预设和乐器自动化有各自的单位约定。对于取值为小�
 | 动态均衡器 | `oversample_fir` |
 | 齿音消除器 | `band_processing` |
 | 限幅器 | `true_peak` |
-| 多段压缩器 | `phase_mode`、`band_count`、`slope`、`crossover_1` 至 `crossover_3` |
+| 多段压缩器 | `phase_mode`、`band_count`、`slope` |
 | 调音器 | `mode` |
 
 预读时间仍可自动化。启用预读自动化后，混音器会为压缩器、限幅器或多段压缩器预留 20 毫秒，为齿音消除器预留 15 毫秒。调节预读时间会改变检测器在这段缓存中的读取位置，保持并行信号对齐。压缩器的 `max_lookahead` 有自动化时也会预留 20 毫秒。
@@ -99,7 +99,11 @@ Compression 是通用压缩器，参数包括 `threshold`、`ratio`、`attack`�
 
 六个可选的检测器频段（`sidechain_eq1_on` 到 `sidechain_eq6_q`）只过滤检测器读取的信号，不影响音频本身。例如将 `sidechain_eq1_type` 设为 `high_shelf`、频率 6 kHz、`sidechain_eq1_gain` 设为 12 dB，压缩器就能像齿音消除器一样工作；`low_cut` 频段则可以让低频不触发检测器。这些频段默认关闭。
 
-Multiband 将信号分成 `band_count` 个频段（`two_bands`、`three_bands`、`four_bands`），分频点为 `crossover_1..3`，另有 `slope`（`6db` 到 `48db`）和 `phase_mode`（`minimum`、`dynamic`、`linear`）。每个频段提供 `enabled`、`threshold`、`range`、`ratio`、`attack`、`release`、`knee`、`makeup`、`lookahead`、`solo` 和 `mute`；`mix` 控制整体干湿比。
+Multiband 将信号分成 `band_count` 个频段（`two_bands`、`three_bands`、`four_bands`），分频点为 `crossover_1..3`，另有 `slope`（`6db` 到 `48db`）和 `phase_mode`（`minimum`、`dynamic`、`linear`）。
+
+用自动化乐段可以调整已启用的分频点，频率单位为 Hz。两段用第一个分频点，三段用前两个，四段用全部三个。最小相位和动态相位会平滑跟随频率变化。线性相位每 512 帧读取一次目标频率，再用 512 帧完成过渡（48 kHz 下约 11 毫秒）。如果一次短促的变化完全落在两次读取之间，可能听不到这次变化。移动分频点会保留正在通过滤波器的声音，设备延迟不变。
+
+每个频段提供 `enabled`、`threshold`、`range`、`ratio`、`attack`、`release`、`knee`、`makeup`、`lookahead`、`solo` 和 `mute`。`mix` 控制整体干湿比。
 
 要抬高弱音，将该频段的 `range` 设为正值，再设置下限阈值 `threshold_below` 和向上压缩比 `ratio_below`。例如，`band1_threshold_below=-40dB, band1_ratio_below=2, band1_range=6dB` 可将第一频段的提升量限制在 6 dB 以内。混合干湿信号时，两路经过相同的分频相位处理。干湿比为零时，输出仅做延迟对齐的原始信号。
 

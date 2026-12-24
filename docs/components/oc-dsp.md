@@ -65,6 +65,23 @@ ranges), `serde` and `rustfft`. No engine, host or plugin crate.
 - A new device family gets its own module, its schema entry and a test that
   fails if the device is absent.
 
+## Crossover updates
+
+`MultibandCrossover::configure` owns topology changes. The compressor and
+Compander send frequency edits to `set_frequencies`. It stores the clamped,
+ordered targets and leaves the filter histories intact. The Minimum and
+Dynamic paths share the same frequency motion and section state conversion.
+The Linear path owns its clock, preallocated responses and overlap buffers
+in `crossover/linear.rs`. The compressor uses `linear_frames_until_update` to
+consume sparse control events before splitting and preserves offsets into
+the original block for the sidechain and all other lanes.
+
+The [crossover timing contract](../multiband.md#moving-a-crossover) applies
+to one-frame processing, normal host buffers and offline renders. Tests check
+the IIR state conversion against an independent integrator, the moving FIR
+against two static responses, and authored sweeps against actual band energy.
+Retuning must preserve latency, flush no audible history and allocate nothing.
+
 ## Exact references and portable laws
 
 The DeEsser defaults, multiband pre-lookahead defaults and FDN brightness tests

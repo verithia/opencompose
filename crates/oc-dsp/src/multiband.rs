@@ -19,7 +19,7 @@
 
 use super::AudioEffect;
 use super::crossover::{
-    LINEAR_DELAY, LINEAR_MAX_BLOCK, MAX_BANDS, MultibandCrossover, PhaseMode, Slope,
+    LINEAR_DELAY, LINEAR_MAX_BLOCK, MAX_BANDS, MIN_FREQ_HZ, MultibandCrossover, PhaseMode, Slope,
 };
 use super::detector::{db_to_linear, knee_excess};
 
@@ -40,6 +40,7 @@ const MIN_KNEE_DB: f64 = 0.0;
 const MAX_KNEE_DB: f64 = 24.0;
 const MIN_MAKEUP_DB: f64 = -12.0;
 const MAX_MAKEUP_DB: f64 = 24.0;
+const MAX_CROSSOVER_HZ: f64 = 20_000.0;
 /// Longest shared lookahead line the device allocates, and its control range.
 const MAX_LOOKAHEAD_MS: f64 = 20.0;
 const KEY_SILENCE_DB: f64 = -600.0;
@@ -59,7 +60,16 @@ const PROGRAMME_FAST_RELEASE_MS: f64 = 40.0;
 
 /// Whether a parameter id names a crossover frequency.
 pub fn frequency_param(name: &str) -> bool {
-    name.starts_with("crossover_")
+    crossover_frequency_index(name).is_some()
+}
+
+fn crossover_frequency_index(name: &str) -> Option<usize> {
+    match name {
+        "crossover_1" => Some(0),
+        "crossover_2" => Some(1),
+        "crossover_3" => Some(2),
+        _ => None,
+    }
 }
 
 /// Whether a parameter id names a per-band dB value.
@@ -474,6 +484,7 @@ struct DetectorFrame {
 /// owns one bounded row. At most one value wins per frame, in writer order.
 struct LinearLane {
     parameter: &'static str,
+    frequency_index: Option<usize>,
     values: Box<[f64]>,
     end: usize,
 }
@@ -817,14 +828,49 @@ impl MultibandCompressor {
         output
     }
 
+    fn set_crossover_frequencies(&mut self, frequencies: [f64; MAX_BANDS - 1]) {
+        if frequencies != self.crossover_freqs {
+            self.crossover_freqs = frequencies;
+            self.crossover.set_frequencies(frequencies);
+        }
+    }
+
+    fn consume_linear_frequencies(&mut self, lanes: &mut [LinearLane], start: usize, end: usize) {
+        let mut frequencies = self.crossover_freqs;
+        for lane in lanes {
+            if let Some(index) = lane.frequency_index
+                && start < lane.end
+            {
+                let values = &mut lane.values[start..end.min(lane.end)];
+                if let Some(&value) = values.iter().rev().find(|value| value.is_finite()) {
+                    frequencies[index] = value.clamp(MIN_FREQ_HZ, MAX_CROSSOVER_HZ);
+                }
+                values.fill(f64::NAN);
+            }
+        }
+        self.set_crossover_frequencies(frequencies);
+    }
+
     fn process_linear(&mut self, buffer: &mut [f32], sidechain: Option<&[[f32; 2]]>) {
-        // The FIR kernels depend only on static parameters. Split once per
-        // block, then apply the queued controls at the original frame offsets.
         let mut lanes = std::mem::take(&mut self.linear_lanes);
         let frames = buffer.len() / 2;
         let mut offset = 0;
+        let mut max_gr: f64 = 0.0;
         while offset < frames {
-            let block = (frames - offset).min(LINEAR_MAX_BLOCK);
+            let block_offset = offset % LINEAR_MAX_BLOCK;
+            if block_offset == 0 {
+                max_gr = 0.0;
+            }
+            let mut block = (frames - offset).min(LINEAR_MAX_BLOCK - block_offset);
+            let has_frequencies = lanes
+                .iter()
+                .any(|lane| lane.frequency_index.is_some() && offset < lane.end);
+            if has_frequencies {
+                // A point at the first frame participates in a clock update there.
+                // Points inside the span can only affect the next update.
+                block = block.min(self.crossover.linear_frames_until_update());
+                self.consume_linear_frequencies(&mut lanes, offset, offset + 1);
+            }
             for frame in 0..block {
                 self.in_left[frame] = buffer[(offset + frame) * 2] as f64;
                 self.in_right[frame] = buffer[(offset + frame) * 2 + 1] as f64;
@@ -835,18 +881,20 @@ impl MultibandCompressor {
                 &mut self.linear_bands,
                 block,
             );
-            let mut max_gr: f64 = 0.0;
             for frame in 0..block {
+                let absolute_frame = offset + frame;
                 for lane in &mut lanes {
-                    let value = std::mem::replace(&mut lane.values[frame], f64::NAN);
-                    if value.is_finite() {
-                        self.set_param(lane.parameter, value);
+                    if lane.frequency_index.is_none() && absolute_frame < lane.end {
+                        let value = std::mem::replace(&mut lane.values[absolute_frame], f64::NAN);
+                        if value.is_finite() {
+                            self.set_param(lane.parameter, value);
+                        }
                     }
                 }
                 let any_solo = self.any_solo();
                 let dry_in_left = self.in_left[frame];
                 let dry_in_right = self.in_right[frame];
-                self.write_detectors(dry_in_left, dry_in_right, sidechain, offset + frame);
+                self.write_detectors(dry_in_left, dry_in_right, sidechain, absolute_frame);
                 let mut wet_left = 0.0;
                 let mut wet_right = 0.0;
                 for index in 0..self.band_count {
@@ -887,10 +935,13 @@ impl MultibandCompressor {
                 } else {
                     dry_right + (wet_right - dry_right) * mix
                 };
-                let position = (offset + frame) * 2;
+                let position = absolute_frame * 2;
                 buffer[position] = output_left as f32;
                 buffer[position + 1] = output_right as f32;
                 self.advance_delays();
+            }
+            if has_frequencies && block > 1 {
+                self.consume_linear_frequencies(&mut lanes, offset + 1, offset + block);
             }
             self.last_gr_db = max_gr;
             offset += block;
@@ -956,6 +1007,12 @@ impl AudioEffect for MultibandCompressor {
         if !value.is_finite() {
             return;
         }
+        if let Some(index) = crossover_frequency_index(name) {
+            let mut frequencies = self.crossover_freqs;
+            frequencies[index] = value.clamp(MIN_FREQ_HZ, MAX_CROSSOVER_HZ);
+            self.set_crossover_frequencies(frequencies);
+            return;
+        }
         match name {
             "band_count" => {
                 let bands = 2 + value.round().clamp(0.0, 2.0) as usize;
@@ -977,18 +1034,6 @@ impl AudioEffect for MultibandCompressor {
                     && phase != self.phase
                 {
                     self.phase = phase;
-                    self.configure_crossover();
-                }
-            }
-            "crossover_1" | "crossover_2" | "crossover_3" => {
-                let index = match name {
-                    "crossover_1" => 0,
-                    "crossover_2" => 1,
-                    _ => 2,
-                };
-                let freq = value.clamp(20.0, 20_000.0);
-                if freq != self.crossover_freqs[index] {
-                    self.crossover_freqs[index] = freq;
                     self.configure_crossover();
                 }
             }
@@ -1034,6 +1079,7 @@ impl AudioEffect for MultibandCompressor {
         {
             self.linear_lanes.push(LinearLane {
                 parameter: param.id,
+                frequency_index: crossover_frequency_index(param.id),
                 values: vec![f64::NAN; LINEAR_MAX_BLOCK].into_boxed_slice(),
                 end: 0,
             });
@@ -2705,14 +2751,20 @@ mod tests {
     }
 
     #[test]
-    fn linear_automation_lands_after_one_split_with_no_stale_offsets_or_allocations() {
+    fn linear_controls_keep_exact_offsets_across_splits_without_stale_events_or_allocations() {
         let mut fx = compressor(4, Slope::Oct24, PhaseMode::Linear);
-        for name in ["band1_makeup", "band1_makeup", "band1_mute", "crossover_1"] {
+        for name in [
+            "band1_makeup",
+            "band1_makeup",
+            "band1_mute",
+            "crossover_1",
+            "phase_mode",
+        ] {
             fx.prepare_parameter(name);
         }
         assert!(fx.supports_param_offsets());
-        assert_eq!(fx.linear_lanes.len(), 2);
-        assert!(!fx.queue_param_at("crossover_1", 200.0, 0));
+        assert_eq!(fx.linear_lanes.len(), 3);
+        assert!(!fx.queue_param_at("phase_mode", 0.0, 0));
         assert!(!fx.queue_param_at("band1_makeup", 1.0, LINEAR_MAX_BLOCK as u32));
         assert!(!fx.queue_param_at("band1_makeup", f64::NAN, 0));
         fx.set_param("band1_solo", 1.0);
@@ -2728,6 +2780,10 @@ mod tests {
                 assert!(fx.queue_param_at("band1_makeup", -12.0, i as u32));
                 assert!(fx.queue_param_at("band1_makeup", makeup(i), i as u32));
             }
+            // The excursion returns to the held cutoff before its next clock update.
+            assert!(fx.queue_param_at("crossover_1", 200.0, 257));
+            assert!(fx.queue_param_at("crossover_1", 1_000.0, 511));
+            assert!(fx.queue_param_at("crossover_1", 1_000.0, 1537));
             assert!(fx.queue_param_at("band1_mute", 1.0, 1601));
             assert!(fx.queue_param_at("band1_mute", 0.0, 1717));
             fx.process(&mut actual, SR);
@@ -2756,9 +2812,117 @@ mod tests {
                 .all(|lane| lane.values.iter().all(|v| v.is_nan()))
         );
         assert!(fx.queue_param_at("band1_mute", 1.0, 17));
+        assert!(fx.queue_param_at("crossover_1", 900.0, 17));
         fx.process(&mut actual[..16], SR);
         fx.process(&mut actual[..64], SR);
         assert_eq!(fx.get_param("band1_mute"), Some(0.0));
+        assert_eq!(fx.get_param("crossover_1"), Some(1_000.0));
+    }
+
+    #[test]
+    fn queued_linear_frequencies_match_the_absolute_update_clock_with_sidechain() {
+        let frequency_events = [
+            (71, "crossover_2", 3_500.0),
+            (511, "crossover_1", 600.0),
+            (512, "crossover_1", 450.0),
+            (512, "crossover_1", 500.0),
+            (513, "crossover_3", 7_000.0),
+            (1023, "crossover_1", 2_000.0),
+            (1219, "crossover_2", 4_500.0),
+            (1536, "crossover_2", 6_000.0),
+            (1955, "crossover_3", 13_000.0),
+        ];
+        let update_frames = [
+            (512, "crossover_1", 500.0),
+            (512, "crossover_2", 3_500.0),
+            (1024, "crossover_1", 2_000.0),
+            (1024, "crossover_3", 7_000.0),
+            (1536, "crossover_2", 6_000.0),
+            (2048, "crossover_3", 13_000.0),
+        ];
+        let frames = 4608;
+        let mut input = sine(1_200.0, 0.2, frames);
+        for freq in [3_100.0, 8_300.0] {
+            for (sample, tone) in input.iter_mut().zip(sine(freq, 0.15, frames)) {
+                *sample += tone;
+            }
+        }
+        let key = sine(98.0, 0.9, 1_379);
+        let new_effect = || {
+            let mut fx = compressor(4, Slope::Oct24, PhaseMode::Linear);
+            configured_band(&mut fx, 1, -18.0, -35.0, 8.0);
+            fx.set_param("band1_detector", 1.0);
+            fx.set_param("band2_makeup", 4.0);
+            fx.set_param("band3_makeup", -5.0);
+            fx
+        };
+        let process =
+            |fx: &mut MultibandCompressor, output: &mut [f32], start: usize, end: usize| {
+                let key_start = key.len().min(start * 2);
+                let key_end = key.len().min(end * 2);
+                fx.process_with_sidechain(
+                    &mut output[start * 2..end * 2],
+                    &key[key_start..key_end],
+                    SR,
+                    None,
+                );
+            };
+        let render_queued = |sizes: &[usize]| {
+            let mut fx = new_effect();
+            for name in ["crossover_1", "crossover_2", "crossover_3"] {
+                fx.prepare_parameter(name);
+            }
+            let mut output = input.clone();
+            let ops = oc_test_support::operations(|| {
+                let mut start = 0;
+                for size in sizes.iter().cycle() {
+                    let end = (start + size).min(frames);
+                    for (frame, name, value) in frequency_events {
+                        if (start..end).contains(&frame) {
+                            assert!(fx.queue_param_at(name, value, (frame - start) as u32));
+                        }
+                    }
+                    process(&mut fx, &mut output, start, end);
+                    start = end;
+                    if start == frames {
+                        break;
+                    }
+                }
+            });
+            assert_eq!(ops, 0);
+            assert_eq!(fx.get_param("crossover_1"), Some(2_000.0));
+            assert_eq!(fx.get_param("crossover_2"), Some(6_000.0));
+            assert_eq!(fx.get_param("crossover_3"), Some(13_000.0));
+            output
+        };
+        let mut fx = new_effect();
+        let mut expected = input.clone();
+        let mut start = 0;
+        for (frame, name, value) in update_frames {
+            if frame > start {
+                process(&mut fx, &mut expected, start, frame);
+                start = frame;
+            }
+            fx.set_param(name, value);
+        }
+        process(&mut fx, &mut expected, start, frames);
+
+        for output in [
+            render_queued(&[LINEAR_MAX_BLOCK]),
+            render_queued(&[193, 683, 247, 514]),
+        ] {
+            for (sample, (&actual, &reference)) in output.iter().zip(&expected).enumerate() {
+                assert!((actual - reference).abs() < 3e-6, "sample {sample}");
+            }
+        }
+        let mut unchanged = input;
+        process(&mut new_effect(), &mut unchanged, 0, frames);
+        assert!(
+            expected
+                .iter()
+                .zip(unchanged)
+                .any(|(a, b)| (a - b).abs() > 0.02)
+        );
     }
 
     #[test]

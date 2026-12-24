@@ -336,9 +336,6 @@ fn graph_configuration_has_a_specific_diagnostic_and_requires_a_static_value() {
         ("multiband", "phase_mode"),
         ("multiband", "band_count"),
         ("multiband", "slope"),
-        ("multiband", "crossover_1"),
-        ("multiband", "crossover_2"),
-        ("multiband", "crossover_3"),
         ("tuner", "mode"),
         ("limiter", "true_peak"),
         ("dynamic_eq", "oversample_fir"),
@@ -348,6 +345,37 @@ fn graph_configuration_has_a_specific_diagnostic_and_requires_a_static_value() {
             "@master\n  effects:\n    - {device}:\n@clip lane | automation: {target}\n  @1 1"
         );
         one(&s, "authored.static_effect_parameter", "lane", &target);
+    }
+}
+
+#[test]
+fn multiband_crossover_frequencies_accept_authored_automation() {
+    for control in ["crossover_1", "crossover_2", "crossover_3"] {
+        for (mapping, points) in [
+            ("", "  @0 200Hz\n  @1 2kHz"),
+            (
+                ", mapping(linear, offset=200, scale=1800)",
+                "  @0 0\n  @1 1",
+            ),
+        ] {
+            let source = format!(
+                "@master\n  effects:\n    - multiband: band_count=four_bands\n@clip sweep | automation: master.fx1.{control}{mapping}\n{points}\n@track controls\n  clip: sweep [0 - 1]"
+            );
+            let document = parse_document(&source).unwrap();
+            assert!(validate(&document).is_empty(), "{source}");
+            oc_dsl::validate(&document.project.lower().unwrap()).unwrap();
+        }
+        // Control links are authored and saved, but the score adapter does
+        // not yet lower them for audio. Exercise their document contract.
+        let source = format!(
+            "@bus routed\n  effects:\n    - multiband: band_count=four_bands\n@control_link sweep | from: cc(74, 1)\n  -> target: bus(routed).fx1.{control}, formula: linear"
+        );
+        let document = parse_document(&source).unwrap();
+        assert!(validate(&document).is_empty(), "{source}");
+        assert_eq!(
+            parse(&serialize(&document.project)).unwrap(),
+            document.project
+        );
     }
 }
 

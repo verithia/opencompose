@@ -254,14 +254,14 @@ impl Compander {
                 let frequency = value.clamp(20.0, self.sample_rate as f64 * 0.45);
                 if (frequency - self.crossover_freqs[0]).abs() > 1e-9 {
                     self.crossover_freqs[0] = frequency;
-                    self.configure_crossover();
+                    self.crossover.set_frequencies(self.crossover_freqs);
                 }
             }
             "crossover_high" => {
                 let frequency = value.clamp(20.0, self.sample_rate as f64 * 0.45);
                 if (frequency - self.crossover_freqs[1]).abs() > 1e-9 {
                     self.crossover_freqs[1] = frequency;
-                    self.configure_crossover();
+                    self.crossover.set_frequencies(self.crossover_freqs);
                 }
             }
             "threshold" => {
@@ -444,6 +444,42 @@ mod tests {
             );
             compander.reset();
         }
+    }
+
+    #[test]
+    fn changing_crossovers_preserves_the_iir_tail_and_changes_the_steady_band_balance() {
+        let mut retuned = quiet_compander();
+        let mut original = quiet_compander();
+        for compander in [&mut retuned, &mut original] {
+            compander.set_param("band1_gain", 6.0);
+            compander.set_param("band3_gain", -6.0);
+            compander.process_frame(0.5, -0.5);
+        }
+        let frames = 4800;
+        let input = sine(600.0, 0.2, frames);
+        let mut edited_output = vec![0.0; frames];
+        let mut held_output = vec![0.0; frames];
+        let mut tail_peak = 0.0_f64;
+        let ops = oc_test_support::operations(|| {
+            retuned.set_param("crossover_low", 1_400.0);
+            retuned.set_param("crossover_high", 4_800.0);
+            for _ in 0..16 {
+                tail_peak = tail_peak.max(retuned.process_frame(0.0, 0.0).0.abs());
+                original.process_frame(0.0, 0.0);
+            }
+            for (index, &sample) in input.iter().enumerate() {
+                edited_output[index] = retuned.process_frame(sample, sample).0;
+                held_output[index] = original.process_frame(sample, sample).0;
+            }
+        });
+        assert_eq!(ops, 0);
+        assert!(tail_peak > 1e-4, "retuned impulse tail {tail_peak}");
+        let level_change =
+            level_db(&edited_output, frames / 2) - level_db(&held_output, frames / 2);
+        assert!(
+            level_change > 3.0,
+            "retuned level change {level_change:+.3} dB"
+        );
     }
 
     #[test]

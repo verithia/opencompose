@@ -3898,8 +3898,7 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "default": 1000.0,
           "curve": "log",
           "steps": null,
-          "description": "Lowest split frequency.",
-          "static_only": true
+          "description": "Lowest split frequency."
         },
         {
           "id": "crossover_2",
@@ -3910,8 +3909,7 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "default": 4000.0,
           "curve": "log",
           "steps": null,
-          "description": "Second split frequency; used by three and four bands.",
-          "static_only": true
+          "description": "Second split frequency; used by three and four bands."
         },
         {
           "id": "crossover_3",
@@ -3922,8 +3920,7 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "default": 10000.0,
           "curve": "log",
           "steps": null,
-          "description": "Third split frequency; used by four bands.",
-          "static_only": true
+          "description": "Third split frequency; used by four bands."
         },
         {
           "id": "mix",

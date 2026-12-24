@@ -20,7 +20,6 @@ it.each([
   ["multiband", "phase_mode", "lookahead"],
   ["multiband", "band_count", "band1_ratio_below"],
   ["multiband", "slope", "band1_threshold_below"],
-  ["multiband", "crossover_1", "band1_threshold"],
   ["tuner", "mode", "amount"],
   ["dynamic-eq", "oversample_fir", "oversample"],
 ])("keeps %s %s static and %s available for automation", (deviceId, fixed, live) => {
@@ -32,6 +31,15 @@ it.each([
   expect(effectAutomationTarget("track:0", device, 0, findParam(device, live)!)).toMatchObject({
     available: true,
     lane: `fx1.${live}`,
+  });
+});
+
+it.each(["crossover_1", "crossover_2", "crossover_3"])("offers %s as a multiband automation target", (id) => {
+  const device = findDevice(FALLBACK_DEVICES, "multiband")!;
+  expect(effectAutomationTarget("track:0", device, 0, findParam(device, id)!)).toEqual({
+    available: true,
+    lane: `fx1.${id}`,
+    label: `multiband.${id}`,
   });
 });
 

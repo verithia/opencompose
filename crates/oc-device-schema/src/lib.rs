@@ -1260,8 +1260,7 @@ pub static DEVICES: &[DeviceSchema] = &[
                     20_000.0,
                     1_000.0,
                     Log,
-                )
-                .static_only(),
+                ),
                 "Lowest split frequency.",
             ),
             with_description(
@@ -1273,8 +1272,7 @@ pub static DEVICES: &[DeviceSchema] = &[
                     20_000.0,
                     4_000.0,
                     Log,
-                )
-                .static_only(),
+                ),
                 "Second split frequency; used by three and four bands.",
             ),
             with_description(
@@ -1286,8 +1284,7 @@ pub static DEVICES: &[DeviceSchema] = &[
                     20_000.0,
                     10_000.0,
                     Log,
-                )
-                .static_only(),
+                ),
                 "Third split frequency; used by four bands.",
             ),
             with_description(
@@ -2808,9 +2805,6 @@ mod tests {
                 ("dynamic-eq", "oversample_fir"),
                 ("limiter", "true_peak"),
                 ("multiband", "band_count"),
-                ("multiband", "crossover_1"),
-                ("multiband", "crossover_2"),
-                ("multiband", "crossover_3"),
                 ("multiband", "phase_mode"),
                 ("multiband", "slope"),
                 ("tuner", "mode"),
@@ -3401,7 +3395,9 @@ mod tests {
             "the detector description must name what the mode changes"
         );
         for crossover in ["crossover_1", "crossover_2", "crossover_3"] {
-            assert!(device.param(crossover).is_some(), "missing {crossover}");
+            let setting = device.param(crossover).unwrap();
+            assert_eq!(setting.kind, ParamKind::Continuous);
+            assert!(!setting.static_only, "{crossover} accepts automation");
         }
         for band in 1..=4 {
             let range = device

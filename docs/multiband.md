@@ -86,6 +86,35 @@ independent of the caller's block size. Because the FIR sum is a delta, the
 band sum is the input delayed by exactly 1024 frames after latency compensation.
 The cost is 21.33 ms of latency and ±21.33 ms of pre-ringing at 48 kHz.
 
+### Moving a crossover
+
+`band_count`, `slope` and `phase_mode` configure the filter bank at setup.
+All three frequency parameters accept automation. Only the first
+`band_count - 1` values participate in the split. The crossover sorts those
+values after clamping them to its usable frequency range. Writing an
+inactive frequency changes the stored value without retuning a filter.
+
+Minimum and Dynamic smooth targets in log frequency. At 48 kHz each split
+can retune every eight frames, with a 10 ms smoothing time constant and a
+limit of 72 natural-log units per second for wide jumps. Low, high and
+compensating allpass sections change together. The transposed direct-form
+delay registers are rescaled to preserve the equivalent integrator states.
+The transient detector, per-band gain envelopes and delay lines keep running.
+
+Linear uses a clock tied to the input stream. At frames 0, 512, 1024 and so on,
+it reads the most recent target for each split, including writes on that frame.
+A shorter pulse entirely between reads can be skipped. A new response is
+needed only for the bands affected by a change. Each input sample contributes
+to the old and new responses with complementary weights over 512 frames.
+The complete tail of that sample uses the same weights. Pending short blocks
+finish their overlap-add contribution before a response can be replaced.
+Both responses sum to the same delayed impulse, so this transition adds no
+latency. Gain, mute and detector controls keep their original frame offsets.
+
+After reset, all modes start directly at the first target. The first frame
+never fades from the previous playback position. See the
+[DSP implementation notes](components/oc-dsp.md#crossover-updates).
+
 ### Flatness and slope measurements
 
 Measured at 48 kHz with three bands, steady tones from 60 Hz to 16 kHz, after

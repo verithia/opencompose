@@ -189,6 +189,59 @@ mod control_units_tests {
     }
 
     #[test]
+    fn multiband_crossover_automation_moves_every_split_without_changing_latency() {
+        for phase in ["minimum", "dynamic", "linear"] {
+            for (band, splits, destination, probe) in [
+                (1, [140, 1_500, 6_500], 600, 320.0),
+                (2, [180, 600, 6_500], 2_600, 1_300.0),
+                (3, [180, 650, 2_400], 10_500, 5_400.0),
+            ] {
+                let [first, second, third] = splits;
+                let parameter = format!("crossover_{band}");
+                let initial = splits[band - 1];
+                let text = format!(
+                    "@project\n  tempo: 120\n@track Controls\n  @clip Sweep [0 - 2] | automation: master.fx1.{parameter}\n    @0 {initial}Hz curve=stairs\n    @1 {destination}Hz\n    @2 {destination}Hz\n@master\n  effects:\n    - multiband: phase_mode={phase}, band_count=four_bands, crossover_1={first}Hz, crossover_2={second}Hz, crossover_3={third}Hz, band{band}_solo=true\n"
+                );
+                let mut prepared = graph(&text);
+                let chain = &mut prepared.master_chain;
+                let latency = chain.latency_samples();
+                let mut samples: Vec<_> = (0..RATE as usize)
+                    .flat_map(|frame| {
+                        let radians =
+                            std::f64::consts::TAU * probe * frame as f64 / f64::from(RATE);
+                        [(radians.sin() * 0.1) as f32; 2]
+                    })
+                    .collect();
+                let allocations = crate::test_alloc::operations(|| {
+                    for block in samples.chunks_mut(BLOCK * 2) {
+                        chain.process(block, RATE);
+                    }
+                });
+                assert_eq!(allocations, 0, "{phase}, {parameter}");
+                assert_eq!(chain.latency_samples(), latency, "{phase}, {parameter}");
+                assert_eq!(
+                    chain.effects[0].get_param(&parameter),
+                    Some(f64::from(destination))
+                );
+                let rms = |start: usize, end: usize| {
+                    let energy = samples[start * 2..end * 2]
+                        .iter()
+                        .step_by(2)
+                        .map(|sample| f64::from(*sample).powi(2))
+                        .sum::<f64>();
+                    (energy / (end - start) as f64).sqrt()
+                };
+                let before = rms(4_000, 8_000);
+                let after = rms(34_000, 38_000);
+                assert!(
+                    before < 0.016 && after > 0.045,
+                    "{phase}, {parameter}: probe {probe} Hz measured {before:.4} before and {after:.4} after"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn multiband_detector_labels_select_the_key_on_each_band() {
         for band in 1..=4 {
             let key = format!("band{band}_detector");
