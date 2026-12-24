@@ -55,6 +55,19 @@ read path.
 - A patch never silently substitutes a factory wavetable for a missing custom
   one; the packaging step must say so.
 
+A mono legato voice preserves its envelope while its gate is open, including
+under the sustain pedal. A note arriving during release starts a new attack.
+If you release the top note while holding another, the voice returns to the
+held note's expression and gate timing.
+
+Changing either filter model clears that filter's topology state and uses its
+new coefficients on the next frame. Continuous cutoff and resonance
+modulation refreshes both filters every 32 frames.
+
+MPE member pitch combines the configured member bend with the zone master's
+two-semitone bend. Both bends track during release. Channels outside the zones
+use the standard two-semitone range.
+
 ## API
 
 [`api/oc_synth_core/`](../api/oc_synth_core/index.html).

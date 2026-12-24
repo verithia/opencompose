@@ -692,9 +692,9 @@ impl BlockSource {
             }
             Some(oc_synth::synth::PLUGIN_ID) => {
                 let patch = oc_synth::synth::load_project_patch(params, root)?;
-                Ok(Self::Synth(Box::new(OpenSynth::new_with_tempo(
-                    patch, tempo,
-                ))))
+                let synth = OpenSynth::try_new_with_tempo(patch, tempo)
+                    .map_err(|error| error.to_string())?;
+                Ok(Self::Synth(Box::new(synth)))
             }
             _ if crate::soundfont::is_streaming_source(preset) => {
                 let path = preset

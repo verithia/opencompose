@@ -485,13 +485,19 @@ fn try_render_track_via_builtin(
         return Ok(buffer);
     }
     if plugin_id == oc_synth::synth::PLUGIN_ID {
-        return Ok(oc_synth::synth::render_track_with_tempo(
+        let patch = oc_synth::synth::load_project_patch(
+            preset_params.map(Vec::as_slice).unwrap_or(&[]),
+            None,
+        )?;
+        return oc_synth::synth::try_render_track_with_patch_and_clock_cancellable(
             events,
             total_samples,
             sample_rate,
-            preset_params,
+            patch,
             tempo,
-        ));
+            None,
+            cancel.map(crate::render_cancel::CancelToken::atomic),
+        );
     }
     use oc_host::builtin::create_builtin;
 

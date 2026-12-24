@@ -7,6 +7,7 @@
 //! renderer, not in the audio callback.
 
 use crate::midi_event::{MidiEvent, MidiMessage};
+use oc_device_schema::midi::DEFAULT_BEND_RANGE_SEMITONES;
 use oc_device_schema::synth::{
     AMPLITUDE_FRACTION, BIPOLAR_MODULATION, FILTER_CUTOFF_HZ, FILTER_RUNTIME_BOUNDS, LFO_RATE_HZ,
     STEP_RATE_HZ, TUNING_FINE, TUNING_REFERENCE_HZ, TUNING_TRANSPOSE, UNIT_FRACTION,
@@ -3445,6 +3446,30 @@ fn is_envelope_duration_param(name: &str) -> bool {
     )
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct NoteExpression {
+    pressure: f64,
+    tuning: f64,
+    brightness: Option<f64>,
+    timbre: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+struct HeldNote {
+    channel: u8,
+    note: u8,
+    velocity: u8,
+    start_frame: u64,
+    expression: NoteExpression,
+}
+
+#[derive(Clone, Copy)]
+struct ChannelExpression {
+    pitch_bend: f64,
+    pressure: f64,
+    timbre: f64,
+}
+
 #[derive(Debug, Clone)]
 struct Voice {
     channel: u8,
@@ -3492,7 +3517,7 @@ struct Voice {
     filter: [StateVariableFilter; 2],
     /// Filter 2 stereo state (left/right).
     filter2: [StateVariableFilter; 2],
-    /// Ladder states stay allocated so switching models never resets the SVF.
+    /// Each filter topology owns its own processing state.
     filter_ladder: [LadderFilter; 2],
     filter2_ladder: [LadderFilter; 2],
     filter_moog: [MoogLadder; 2],
@@ -3506,15 +3531,12 @@ struct Voice {
     filter_coefficient_age: u8,
     filter_coefficients_valid: bool,
     filter_sample_rate: u32,
-    pressure: f64,
-    /// Channel pressure snapshot; poly pressure stays in `pressure`.
+    note_expression: NoteExpression,
     channel_pressure: f64,
     /// Normalized channel pitch bend in [-1, 1].
     pitch_bend: f64,
     /// CC74 timbre/slide in [0, 1].
     timbre: f64,
-    expression_tuning: f64,
-    expression_brightness: f64,
     frequency_hz: f64,
     frequency_valid: bool,
     /// One-pole state per compiled modulation route, in route order.
@@ -3614,12 +3636,10 @@ impl Voice {
             filter_coefficient_age: 0,
             filter_coefficients_valid: false,
             filter_sample_rate: 0,
-            pressure: 0.0,
+            note_expression: NoteExpression::default(),
             channel_pressure: 0.0,
             pitch_bend: 0.0,
             timbre: 0.5,
-            expression_tuning: 0.0,
-            expression_brightness: 0.5,
             frequency_hz: 0.0,
             frequency_valid: false,
             route_slew: [0.0; MAX_MOD_ROUTES],
@@ -3629,6 +3649,25 @@ impl Voice {
         // Unison layout depends on the patch, so `OpenSynth` fills the phases
         // after construction.
         voice
+    }
+
+    fn select_held_note(&mut self, held: HeldNote, channel: ChannelExpression, damping: f64) {
+        self.channel = held.channel;
+        self.note = held.note;
+        self.velocity = f64::from(held.velocity) / 127.0;
+        self.key_down = true;
+        self.note_on_frame = held.start_frame;
+        self.note_expression = held.expression;
+        self.pitch_bend = channel.pitch_bend;
+        self.channel_pressure = channel.pressure;
+        self.timbre = channel.timbre;
+        self.frequency_valid = false;
+        self.filter_coefficients_valid = false;
+        self.apply_damping(damping);
+    }
+
+    fn expressive_timbre(&self) -> f64 {
+        self.note_expression.timbre.unwrap_or(self.timbre)
     }
 
     /// Build the source engine a slot needs. Called outside the render loop.
@@ -4290,8 +4329,10 @@ pub struct OpenSynth {
     last_event_token: Option<u64>,
     age: u64,
     pitch_bend: [f64; 16],
-    /// Current pitch-bend range in semitones (2 for legacy, 48 for MPE).
+    /// Member bend sensitivity in semitones.
     mpe_bend_range: f64,
+    /// Zone master for each physical member channel.
+    mpe_master: [Option<u8>; 16],
     /// Note-on channel assigned per zone and key; 255 means unassigned.
     mpe_zone_notes: [[u8; 128]; 2],
     /// Round-robin cursor per zone.
@@ -4306,7 +4347,7 @@ pub struct OpenSynth {
     step_phase: f64,
     step_phase_accumulator: u64,
     tempo: f64,
-    held_notes: Vec<(u8, u8, u8)>,
+    held_notes: Vec<HeldNote>,
     channel_pressure: [f64; 16],
     timbre: [f64; 16],
     mod_wheel: [f64; 16],
@@ -4390,10 +4431,7 @@ pub struct OpenSynth {
     sample_scratch: Vec<crate::sampler::OwnedSample>,
     /// Decoded source samples for the three granular oscillator slots.
     granular_sources: [Option<Arc<granular::SourceSample>>; 3],
-    /// Load-time spectral analyses for the three spectral oscillator slots.
-    spectral_sources: [Option<Arc<spectral::SpectralSource>>; 3],
-    /// One inverse plan shared by every spectral voice.
-    spectral_ifft: Option<Arc<dyn rustfft::Fft<f64>>>,
+    spectral: spectral::PreparedSpectral,
     /// Offline preview only: per-unison contributions for one oscillator slot.
     preview_capture: Option<UnisonCapture>,
 }
@@ -4540,6 +4578,7 @@ impl StateVariableFilter {
 /// Coefficients shared by one voice's filter, refreshed at control rate.
 #[derive(Debug, Clone, Copy)]
 struct FilterCoefficients {
+    model: FilterModel,
     /// State-variable prewarp; the SVF uses a sine, the ladders a tangent.
     g: f64,
     damping: f64,
@@ -4558,6 +4597,7 @@ struct FilterCoefficients {
 impl Default for FilterCoefficients {
     fn default() -> Self {
         Self {
+            model: FilterModel::Svf,
             g: 0.0,
             damping: 1.0,
             recip: 1.0,
@@ -4595,6 +4635,7 @@ impl FilterCoefficients {
             1.0
         };
         Self {
+            model,
             g,
             damping,
             recip: 1.0 / (1.0 + g * (g + damping)),
@@ -4738,6 +4779,31 @@ fn svf_damping(resonance: f64, g: f64) -> f64 {
         .clamp(0.0, 2.0)
 }
 
+/// A patch with validated, shared spectral assets for instrument creation.
+#[derive(Clone)]
+pub struct PreparedSynthPatch {
+    patch: SynthPatch,
+    spectral: spectral::PreparedSpectral,
+}
+
+impl PreparedSynthPatch {
+    /// Resolve and analyze the patch's spectral assets off the render path.
+    pub fn try_new(patch: SynthPatch) -> Result<Self, spectral::SpectralPreparationError> {
+        let spectral = spectral::PreparedSpectral::prepare(&patch, Err)?;
+        Ok(Self { patch, spectral })
+    }
+
+    /// Authored patch for read-only inspection.
+    pub fn patch(&self) -> &SynthPatch {
+        &self.patch
+    }
+
+    /// Build a fresh instrument, sharing the prepared spectral data.
+    pub fn into_instrument(self, tempo: f64) -> OpenSynth {
+        OpenSynth::with_prepared_spectral(self.patch, tempo, fx::SynthFxChain::new(), self.spectral)
+    }
+}
+
 impl OpenSynth {
     pub fn new(patch: SynthPatch) -> Self {
         Self::new_with_tempo(patch, 120.0)
@@ -4747,9 +4813,31 @@ impl OpenSynth {
         Self::new_with_fx_chain(patch, tempo, fx::SynthFxChain::new())
     }
 
+    /// Prepare an instrument for playback, reporting any unusable spectral slot.
+    pub fn try_new_with_tempo(
+        patch: SynthPatch,
+        tempo: f64,
+    ) -> Result<Self, spectral::SpectralPreparationError> {
+        Ok(PreparedSynthPatch::try_new(patch)?.into_instrument(tempo))
+    }
+
     /// Build with a caller-supplied FX chain so an offline preview can reuse
     /// the rack's buffers instead of allocating them per render.
     fn new_with_fx_chain(patch: SynthPatch, tempo: f64, fx_chain: fx::SynthFxChain) -> Self {
+        let spectral = spectral::PreparedSpectral::prepare(&patch, |error| {
+            log::warn!("{error}");
+            Ok(())
+        })
+        .expect("permissive preparation logs rejected sources");
+        Self::with_prepared_spectral(patch, tempo, fx_chain, spectral)
+    }
+
+    fn with_prepared_spectral(
+        patch: SynthPatch,
+        tempo: f64,
+        fx_chain: fx::SynthFxChain,
+        spectral: spectral::PreparedSpectral,
+    ) -> Self {
         let mut patch = patch;
         // File and project loaders reject invalid layouts. The infallible
         // typed constructor keeps the instrument playable when called directly.
@@ -4804,36 +4892,6 @@ impl OpenSynth {
                 }
             }
         }
-        let mut spectral_sources: [Option<Arc<spectral::SpectralSource>>; 3] = [None, None, None];
-        for (slot, slot_source) in spectral_sources.iter_mut().enumerate() {
-            if patch.waveforms()[slot] != Waveform::Spectral {
-                continue;
-            }
-            let Some(settings) = patch.spectral[slot].as_ref() else {
-                continue;
-            };
-            if settings.sample.as_os_str().is_empty() {
-                continue;
-            }
-            match spectral::SpectralSource::load(&settings.sample) {
-                Ok(source) => *slot_source = Some(Arc::new(source)),
-                Err(error) => {
-                    log::warn!("OpenSynth spectral source disabled: {error}");
-                }
-            }
-        }
-        let spectral_ifft = if spectral_sources.iter().any(Option::is_some) {
-            let mut planner = rustfft::FftPlanner::<f64>::new();
-            let plan = planner.plan_fft_inverse(spectral::FFT_SIZE);
-            if plan.get_inplace_scratch_len() > spectral::SpectralVoice::scratch_capacity() {
-                log::warn!("OpenSynth spectral source disabled: inverse FFT scratch too large");
-                None
-            } else {
-                Some(plan)
-            }
-        } else {
-            None
-        };
         let tempo = tempo.clamp(*PROJECT_TEMPO_BPM.start(), *PROJECT_TEMPO_BPM.end());
         let mut synth = Self {
             arpeggiators: patch.arpeggiator.map(|settings| {
@@ -4850,7 +4908,8 @@ impl OpenSynth {
             last_event_token: None,
             age: 0,
             pitch_bend: [0.0; 16],
-            mpe_bend_range: 2.0,
+            mpe_bend_range: DEFAULT_BEND_RANGE_SEMITONES,
+            mpe_master: [None; 16],
             mpe_zone_notes: [[MPE_UNASSIGNED; 128]; 2],
             mpe_next: [0; 2],
             sustain: [false; 16],
@@ -4945,8 +5004,7 @@ impl OpenSynth {
             sample_player,
             sample_scratch: Vec::with_capacity(crate::sampler::MAX_VOICES),
             granular_sources,
-            spectral_sources,
-            spectral_ifft,
+            spectral,
             preview_capture: None,
         };
         synth.refresh_active_mod_routes();
@@ -5210,7 +5268,7 @@ impl OpenSynth {
             .any(|v| v.channel == channel && v.note == note && v.key_down)
         {
             self.held_notes
-                .retain(|&(ch, key, _)| ch != channel || key != note);
+                .retain(|held| held.channel != channel || held.note != note);
         }
         true
     }
@@ -5223,7 +5281,7 @@ impl OpenSynth {
         let Some(voice) = self.voices.iter_mut().find(|v| v.age == id) else {
             return Ok(false);
         };
-        voice.expression_tuning = semitones;
+        voice.note_expression.tuning = semitones;
         voice.frequency_valid = false;
         Ok(true)
     }
@@ -5278,28 +5336,23 @@ impl OpenSynth {
                 self.reset_lfo_runtime(index + 1);
             }
         }
+        let held = HeldNote {
+            channel,
+            note,
+            velocity,
+            start_frame: self.rendered_frames,
+            expression: NoteExpression::default(),
+        };
         self.held_notes
-            .retain(|&(held_channel, held_note, _)| held_channel != channel || held_note != note);
-        self.held_notes.push((channel, note, velocity));
+            .retain(|held| held.channel != channel || held.note != note);
+        self.held_notes.push(held);
+        let expression = self.channel_expression(channel);
         if self.patch.monophonic {
             self.age = self.age.wrapping_add(1);
-            let channel_index = channel.min(15) as usize;
-            let expression = (
-                self.pitch_bend[channel_index],
-                self.channel_pressure[channel_index],
-                self.timbre[channel_index],
-            );
             if let Some(voice) = self.voices.first_mut() {
                 let previous_pitch = voice.pitch_note;
-                if self.patch.legato {
-                    voice.channel = channel;
-                    voice.note = note;
-                    voice.velocity = velocity as f64 / 127.0;
-                    voice.key_down = true;
+                if self.patch.legato && voice.amplitude_stage != EnvStage::Release {
                     voice.age = self.age;
-                    voice.frequency_valid = false;
-                    voice.filter_coefficients_valid = false;
-                    voice.apply_damping(self.patch.amp_damping);
                 } else {
                     // Keep the prebuilt engines; `Voice::new` resets every
                     // scalar field, and the engines are re-seeded for this note.
@@ -5322,12 +5375,8 @@ impl OpenSynth {
                         c_count,
                     );
                     voice.reset_sources(&self.patch);
-                    voice.apply_damping(self.patch.amp_damping);
-                    voice.note_on_frame = self.rendered_frames;
                 }
-                voice.pitch_bend = expression.0;
-                voice.channel_pressure = expression.1;
-                voice.timbre = expression.2;
+                voice.select_held_note(held, expression, self.patch.amp_damping);
                 voice.pitch_note = if self.patch.glide_time > 0.0 {
                     previous_pitch
                 } else {
@@ -5346,11 +5395,7 @@ impl OpenSynth {
                     b_count,
                     c_count,
                 );
-                voice.apply_damping(self.patch.amp_damping);
-                voice.note_on_frame = self.rendered_frames;
-                voice.pitch_bend = expression.0;
-                voice.channel_pressure = expression.1;
-                voice.timbre = expression.2;
+                voice.select_held_note(held, expression, self.patch.amp_damping);
                 self.voices.push(voice);
             }
             while self.voices.len() > 1 {
@@ -5387,12 +5432,7 @@ impl OpenSynth {
             b_count,
             c_count,
         );
-        voice.apply_damping(self.patch.amp_damping);
-        voice.note_on_frame = self.rendered_frames;
-        let channel_index = channel.min(15) as usize;
-        voice.pitch_bend = self.pitch_bend[channel_index];
-        voice.channel_pressure = self.channel_pressure[channel_index];
-        voice.timbre = self.timbre[channel_index];
+        voice.select_held_note(held, expression, self.patch.amp_damping);
         self.voices.push(voice);
     }
 
@@ -5510,7 +5550,17 @@ impl OpenSynth {
         self.mpe_bend_range = self
             .patch
             .mpe
-            .map_or(2.0, |config| config.bend_range_semitones());
+            .map_or(DEFAULT_BEND_RANGE_SEMITONES, |config| {
+                config.bend_range_semitones()
+            });
+        self.mpe_master.fill(None);
+        for master in [0, 15] {
+            if let Some(members) = self.mpe_member_channels(master) {
+                for member in members {
+                    self.mpe_master[usize::from(member)] = Some(master);
+                }
+            }
+        }
     }
 
     fn voice_note_off(&mut self, channel: u8, note: u8) {
@@ -5518,23 +5568,20 @@ impl OpenSynth {
             player.note_off(channel, note);
         }
         self.held_notes
-            .retain(|&(held_channel, held_note, _)| held_channel != channel || held_note != note);
+            .retain(|held| held.channel != channel || held.note != note);
         let damping = self.patch.amp_damping;
         let (now_frame, sample_rate) = (self.rendered_frames, self.envelope_steps_sample_rate);
         if self.patch.monophonic {
-            let replacement = self.held_notes.last().copied();
+            let replacement = self
+                .held_notes
+                .last()
+                .map(|held| (*held, self.channel_expression(held.channel)));
             if let Some(voice) = self.voices.first_mut()
                 && voice.channel == channel
                 && voice.note == note
             {
-                if let Some((next_channel, next_note, next_velocity)) = replacement {
-                    voice.channel = next_channel;
-                    voice.note = next_note;
-                    voice.velocity = next_velocity as f64 / 127.0;
-                    voice.key_down = true;
-                    voice.frequency_valid = false;
-                    voice.filter_coefficients_valid = false;
-                    voice.apply_damping(damping);
+                if let Some((held, expression)) = replacement {
+                    voice.select_held_note(held, expression, damping);
                 } else {
                     voice.key_down = false;
                     if !self.sustain[channel.min(15) as usize] {
@@ -5557,6 +5604,15 @@ impl OpenSynth {
         }
     }
 
+    fn channel_expression(&self, channel: u8) -> ChannelExpression {
+        let index = usize::from(channel.min(15));
+        ChannelExpression {
+            pitch_bend: self.pitch_bend[index],
+            pressure: self.channel_pressure[index],
+            timbre: self.timbre[index],
+        }
+    }
+
     pub fn set_pitch_bend(&mut self, channel: u8, value: i16) {
         if let Some(player) = &mut self.sample_player {
             player.set_pitch_bend(channel, value);
@@ -5564,13 +5620,13 @@ impl OpenSynth {
         let channel = channel.min(15);
         let normalized = (value as f64 / 8192.0).clamp(-1.0, 1.0);
         self.pitch_bend[channel as usize] = normalized;
-        for voice in self
-            .voices
-            .iter_mut()
-            .filter(|voice| voice.channel == channel)
-        {
-            voice.pitch_bend = normalized;
-            voice.frequency_valid = false;
+        for voice in &mut self.voices {
+            if voice.channel == channel {
+                voice.pitch_bend = normalized;
+                voice.frequency_valid = false;
+            } else if self.mpe_master[usize::from(voice.channel.min(15))] == Some(channel) {
+                voice.frequency_valid = false;
+            }
         }
     }
 
@@ -5578,12 +5634,20 @@ impl OpenSynth {
         let channel = channel.min(15);
         let timbre = value.min(127) as f64 / 127.0;
         self.timbre[channel as usize] = timbre;
+        for held in self
+            .held_notes
+            .iter_mut()
+            .filter(|held| held.channel == channel)
+        {
+            held.expression.timbre = None;
+        }
         for voice in self
             .voices
             .iter_mut()
             .filter(|voice| voice.channel == channel)
         {
             voice.timbre = timbre;
+            voice.note_expression.timbre = None;
         }
     }
 
@@ -5705,8 +5769,7 @@ impl OpenSynth {
         if let Some(player) = &mut self.sample_player {
             player.all_notes_off(channel);
         }
-        self.held_notes
-            .retain(|&(held_channel, _, _)| held_channel != channel);
+        self.held_notes.retain(|held| held.channel != channel);
         let sustain = self.sustain[channel as usize];
         let damping = self.patch.amp_damping;
         let (now_frame, sample_rate) =
@@ -5736,8 +5799,7 @@ impl OpenSynth {
         if let Some(player) = &mut self.sample_player {
             player.all_sound_off(channel);
         }
-        self.held_notes
-            .retain(|&(held_channel, _, _)| held_channel != channel);
+        self.held_notes.retain(|held| held.channel != channel);
         self.retain_voices(|voice| voice.channel != channel);
         self.sustain[channel as usize] = false;
         for zone in 0..2 {
@@ -5757,6 +5819,11 @@ impl OpenSynth {
     }
 
     pub fn reset_controllers(&mut self, channel: u8) {
+        let channel = channel.min(15);
+        if self.mpe_member_channels(channel).is_some() {
+            // A master bend belongs to the zone and resets with its members.
+            self.set_pitch_bend(channel, 0);
+        }
         for channel in self.controller_channels(channel) {
             self.reset_channel_controllers(channel);
         }
@@ -5768,17 +5835,22 @@ impl OpenSynth {
         self.timbre[channel as usize] = 0.5;
         self.mod_wheel[channel as usize] = 0.0;
         self.set_channel_sustain(channel, false);
+        for held in self
+            .held_notes
+            .iter_mut()
+            .filter(|held| held.channel == channel)
+        {
+            held.expression = NoteExpression::default();
+        }
         for voice in self
             .voices
             .iter_mut()
             .filter(|voice| voice.channel == channel)
         {
-            voice.pressure = 0.0;
+            voice.note_expression = NoteExpression::default();
             voice.channel_pressure = 0.0;
             voice.pitch_bend = 0.0;
             voice.timbre = 0.5;
-            voice.expression_tuning = 0.0;
-            voice.expression_brightness = 0.5;
             voice.frequency_valid = false;
             voice.filter_coefficients_valid = false;
         }
@@ -5803,43 +5875,57 @@ impl OpenSynth {
     }
 
     pub fn set_poly_pressure(&mut self, channel: u8, note: u8, pressure: u8) {
-        for voice in self
-            .voices
-            .iter_mut()
-            .filter(|voice| voice.channel == channel && voice.note == note)
-        {
-            voice.pressure = pressure as f64 / 127.0;
-            voice.filter_coefficients_valid = false;
-        }
+        self.update_note_expression(channel, note, false, |expression| {
+            expression.pressure = f64::from(pressure) / 127.0;
+        });
     }
 
     pub fn set_note_expression(&mut self, channel: u8, note: u8, expression: &str, value: f64) {
-        for voice in self.voices.iter_mut().filter(|voice| {
-            voice.channel == channel
-                && voice.note == note
-                && (expression != "pitch_curve" || voice.key_down)
-        }) {
+        self.update_note_expression(channel, note, expression == "pitch_curve", |state| {
             match expression {
                 "pitch_curve"
-                    // Parser validates this range; direct callers must not inject
-                    // nonfinite values or silently clamp a different melody.
-                    if value.is_finite() && value.abs() <= crate::note_pitch_curve::MAX_SEMITONES => {
-                        voice.expression_tuning = value;
-                        voice.frequency_valid = false;
-                    }
-                "tuning" | "pitch" => {
-                    voice.expression_tuning = value.clamp(-4.0, 4.0);
-                    voice.frequency_valid = false;
+                    // The parser validates authored pitch curves; direct events
+                    // must satisfy the same domain.
+                    if value.is_finite() && value.abs() <= crate::note_pitch_curve::MAX_SEMITONES =>
+                {
+                    state.tuning = value;
                 }
+                "tuning" | "pitch" => state.tuning = value.clamp(-4.0, 4.0),
                 "brightness" | "timbre" => {
-                    let value = value.clamp(0.0, 1.0);
-                    voice.expression_brightness = value;
-                    voice.timbre = value;
-                    voice.filter_coefficients_valid = false;
+                    let value = Some(value.clamp(0.0, 1.0));
+                    state.brightness = value;
+                    state.timbre = value;
                 }
-                "pressure" | "expression" => voice.pressure = value.clamp(0.0, 1.0),
+                "pressure" | "expression" => state.pressure = value.clamp(0.0, 1.0),
                 _ => {}
             }
+        });
+    }
+
+    fn update_note_expression(
+        &mut self,
+        channel: u8,
+        note: u8,
+        held_only: bool,
+        apply: impl Fn(&mut NoteExpression),
+    ) {
+        if self.patch.monophonic {
+            for held in self
+                .held_notes
+                .iter_mut()
+                .filter(|held| held.channel == channel && held.note == note)
+            {
+                apply(&mut held.expression);
+            }
+        }
+        for voice in self.voices.iter_mut().filter(|voice| {
+            voice.channel == channel && voice.note == note && (!held_only || voice.key_down)
+        }) {
+            let previous = voice.note_expression;
+            apply(&mut voice.note_expression);
+            voice.frequency_valid &= previous.tuning == voice.note_expression.tuning;
+            voice.filter_coefficients_valid &= previous.pressure == voice.note_expression.pressure
+                && previous.brightness == voice.note_expression.brightness;
         }
     }
 
@@ -5979,6 +6065,12 @@ impl OpenSynth {
     }
 
     pub fn set_normalized_param(&mut self, name: &str, value: f64) {
+        if MpeConfig::is_parameter(name) {
+            if value.is_finite() {
+                self.set_param(name, normalized_param_to_physical(name, value));
+            }
+            return;
+        }
         self.patch.set_normalized_param(name, value);
         if name.starts_with("mod.") {
             self.refresh_active_mod_routes();
@@ -6320,7 +6412,7 @@ impl OpenSynth {
                 values[ModSource::Env3 as usize].max(voice.env3_level);
             values[ModSource::Env4 as usize] =
                 values[ModSource::Env4 as usize].max(voice.env4_level);
-            aftertouch = aftertouch.max(voice.pressure.max(voice.channel_pressure));
+            aftertouch = aftertouch.max(voice.note_expression.pressure.max(voice.channel_pressure));
             if newest.is_none_or(|current| voice.age > current.age) {
                 newest = Some(voice);
             }
@@ -6329,7 +6421,7 @@ impl OpenSynth {
             values[ModSource::Velocity as usize] = voice.velocity;
             values[ModSource::Keytrack as usize] = (voice.note as f64 - 60.0) / 60.0;
             values[ModSource::PitchBend as usize] = voice.pitch_bend;
-            values[ModSource::Timbre as usize] = voice.timbre * 2.0 - 1.0;
+            values[ModSource::Timbre as usize] = voice.expressive_timbre() * 2.0 - 1.0;
         }
         values[ModSource::Aftertouch as usize] = aftertouch;
         values
@@ -6860,12 +6952,18 @@ impl OpenSynth {
                 voice.env3_level,
                 voice.env4_level,
             ];
-            let bend = voice.pitch_bend * self.mpe_bend_range;
-            let expressive_pressure = voice.pressure.max(voice.channel_pressure);
+            let bend = match self.mpe_master[usize::from(voice.channel.min(15))] {
+                Some(master) => {
+                    voice.pitch_bend * self.mpe_bend_range
+                        + self.pitch_bend[usize::from(master)] * DEFAULT_BEND_RANGE_SEMITONES
+                }
+                None => voice.pitch_bend * DEFAULT_BEND_RANGE_SEMITONES,
+            };
+            let expressive_pressure = voice.note_expression.pressure.max(voice.channel_pressure);
             let mut cutoff_octaves = self.patch.filter_envelope_amount * voice.filter_level
-                + (voice.expression_brightness - 0.5) * 4.0
+                + (voice.note_expression.brightness.unwrap_or(0.5) - 0.5) * 4.0
                 + expressive_pressure * 1.5;
-            let mut pitch_semitones = bend + lfo_pitch + voice.expression_tuning;
+            let mut pitch_semitones = bend + lfo_pitch + voice.note_expression.tuning;
             // Level slots are gains, so a level route adds in the amplitude
             // domain: L^2 restores the gain the patch stores.
             let mut oscillator_mix = self
@@ -7079,7 +7177,10 @@ impl OpenSynth {
                 if !voice.frequency_valid {
                     voice.frequency_hz = self.patch.tuning_reference_hz
                         * 2f64.powf(
-                            (target_note - 69.0 + bend + voice.expression_tuning + global_tuning)
+                            (target_note - 69.0
+                                + bend
+                                + voice.note_expression.tuning
+                                + global_tuning)
                                 / 12.0,
                         );
                     voice.frequency_valid = true;
@@ -7152,7 +7253,7 @@ impl OpenSynth {
                         source_active[slot] = true;
                     }
                     Waveform::Spectral => {
-                        let Some(source) = self.spectral_sources[slot].as_ref() else {
+                        let Some(source) = self.spectral.sources[slot].as_ref() else {
                             continue;
                         };
                         let Some(settings) = self.patch.spectral[slot].as_ref() else {
@@ -7163,7 +7264,7 @@ impl OpenSynth {
                         else {
                             continue;
                         };
-                        let Some(ifft) = self.spectral_ifft.as_deref() else {
+                        let Some(ifft) = self.spectral.inverse.as_deref() else {
                             continue;
                         };
                         let pitch_ratio = if settings.pitch_track {
@@ -7488,21 +7589,27 @@ impl OpenSynth {
             };
             let keytrack_octaves = (voice.note as f64 - self.patch.filter_keytrack_origin) / 12.0
                 * self.patch.filter_keytrack;
-            // Both filters share the coefficient refresh cadence: envelope and
-            // mod-route updates drive both cutoffs at the same rate.
-            let recompute_coefficients = if self.filter_modulated {
-                if voice.filter_coefficient_age == 0 {
-                    // Cutoff is control-rate; 32 samples avoids per-sample tan/pow.
-                    voice.filter_coefficient_age = 31;
-                    true
-                } else {
-                    voice.filter_coefficient_age -= 1;
-                    false
-                }
-            } else {
-                !voice.filter_coefficients_valid || voice.filter_sample_rate != sample_rate
-            };
-            if recompute_coefficients {
+            let filter_model_changed = voice.filter_coefficients.model != self.patch.filter_model;
+            let filter2_model_changed =
+                voice.filter2_coefficients.model != self.patch.filter2_model;
+            if filter_model_changed {
+                voice.filter = Default::default();
+                voice.filter_ladder = Default::default();
+                voice.filter_moog = Default::default();
+            }
+            if filter2_model_changed {
+                voice.filter2 = Default::default();
+                voice.filter2_ladder = Default::default();
+                voice.filter2_moog = Default::default();
+            }
+            // Explicit changes take effect on the next frame. Continuous
+            // modulation shares a 32-frame refresh cadence across the filters.
+            if filter_model_changed
+                || filter2_model_changed
+                || !voice.filter_coefficients_valid
+                || voice.filter_sample_rate != sample_rate
+                || (self.filter_modulated && voice.filter_coefficient_age == 0)
+            {
                 let octaves = cutoff_octaves + keytrack_octaves;
                 let cutoff =
                     FILTER_RUNTIME_BOUNDS.clamp(self.patch.filter_cutoff * 2f64.powf(octaves), sr);
@@ -7523,6 +7630,9 @@ impl OpenSynth {
                 );
                 voice.filter_coefficients_valid = true;
                 voice.filter_sample_rate = sample_rate;
+                voice.filter_coefficient_age = 31;
+            } else if self.filter_modulated {
+                voice.filter_coefficient_age -= 1;
             }
             let a_gain = oscillator_a_level * oscillator_a_level;
             let source_a = [
@@ -7586,7 +7696,6 @@ impl OpenSynth {
                 }
                 let filter1_input = filter1;
                 let filter1_left = process_voice_filter(
-                    self.patch.filter_model,
                     &mut voice.filter[0],
                     &mut voice.filter_ladder[0],
                     &mut voice.filter_moog[0],
@@ -7596,7 +7705,6 @@ impl OpenSynth {
                     self.patch.filter_mode,
                 );
                 let filter1_right = process_voice_filter(
-                    self.patch.filter_model,
                     &mut voice.filter[1],
                     &mut voice.filter_ladder[1],
                     &mut voice.filter_moog[1],
@@ -7617,7 +7725,6 @@ impl OpenSynth {
                         filter2
                     };
                     let filter2_left = process_voice_filter(
-                        self.patch.filter2_model,
                         &mut voice.filter2[0],
                         &mut voice.filter2_ladder[0],
                         &mut voice.filter2_moog[0],
@@ -7627,7 +7734,6 @@ impl OpenSynth {
                         self.patch.filter2_mode,
                     );
                     let filter2_right = process_voice_filter(
-                        self.patch.filter2_model,
                         &mut voice.filter2[1],
                         &mut voice.filter2_ladder[1],
                         &mut voice.filter2_moog[1],
@@ -7664,7 +7770,6 @@ impl OpenSynth {
                 }
                 let filter1_input = [voice_left, voice_right];
                 let mut filtered_left = process_voice_filter(
-                    self.patch.filter_model,
                     &mut voice.filter[0],
                     &mut voice.filter_ladder[0],
                     &mut voice.filter_moog[0],
@@ -7674,7 +7779,6 @@ impl OpenSynth {
                     self.patch.filter_mode,
                 );
                 let mut filtered_right = process_voice_filter(
-                    self.patch.filter_model,
                     &mut voice.filter[1],
                     &mut voice.filter_ladder[1],
                     &mut voice.filter_moog[1],
@@ -7695,7 +7799,6 @@ impl OpenSynth {
                         FilterRouting::Parallel => (voice_left, voice_right),
                     };
                     let filter2_left = process_voice_filter(
-                        self.patch.filter2_model,
                         &mut voice.filter2[0],
                         &mut voice.filter2_ladder[0],
                         &mut voice.filter2_moog[0],
@@ -7705,7 +7808,6 @@ impl OpenSynth {
                         self.patch.filter2_mode,
                     );
                     let filter2_right = process_voice_filter(
-                        self.patch.filter2_model,
                         &mut voice.filter2[1],
                         &mut voice.filter2_ladder[1],
                         &mut voice.filter2_moog[1],
@@ -8076,7 +8178,7 @@ fn modulation_source(
         ModSource::Env4 => envelopes[3],
         ModSource::AmpEnvelope => envelopes[0],
         ModSource::PitchBend => voice.pitch_bend,
-        ModSource::Timbre => voice.timbre * 2.0 - 1.0,
+        ModSource::Timbre => voice.expressive_timbre() * 2.0 - 1.0,
     }
 }
 
@@ -8156,8 +8258,17 @@ pub fn render_track_with_patch_and_clock(
     tempo: f64,
     clock: Option<&oc_dsl::timing::ProjectClock>,
 ) -> Vec<f32> {
-    try_render_track_with_patch_and_clock(events, total_samples, sample_rate, patch, tempo, clock)
-        .expect("native render requires validated events")
+    render_track_with_constructor(
+        events,
+        total_samples,
+        sample_rate,
+        patch,
+        tempo,
+        clock,
+        None,
+        |patch, tempo| Ok(OpenSynth::new_with_tempo(patch, tempo)),
+    )
+    .expect("native render requires validated events")
 }
 
 pub fn try_render_track_with_patch_and_clock(
@@ -8192,6 +8303,31 @@ pub fn try_render_track_with_patch_and_clock_cancellable(
     clock: Option<&oc_dsl::timing::ProjectClock>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Vec<f32>, String> {
+    render_track_with_constructor(
+        events,
+        total_samples,
+        sample_rate,
+        patch,
+        tempo,
+        clock,
+        cancel,
+        |patch, tempo| {
+            OpenSynth::try_new_with_tempo(patch, tempo).map_err(|error| error.to_string())
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_track_with_constructor(
+    events: &[&MidiEvent],
+    total_samples: usize,
+    sample_rate: u32,
+    patch: SynthPatch,
+    tempo: f64,
+    clock: Option<&oc_dsl::timing::ProjectClock>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    prepare: impl FnOnce(SynthPatch, f64) -> Result<OpenSynth, String>,
+) -> Result<Vec<f32>, String> {
     if sample_rate == 0 || !valid_tempo(tempo) {
         return Err("invalid native render clock".into());
     }
@@ -8204,7 +8340,10 @@ pub fn try_render_track_with_patch_and_clock_cancellable(
     {
         return Err("native events must be in timestamp order".into());
     }
-    let mut synth = OpenSynth::new_with_tempo(patch, tempo);
+    if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Err("render cancelled".into());
+    }
+    let mut synth = prepare(patch, tempo)?;
     let mut output = vec![0.0; total_samples * 2];
     let mut event_index = 0;
     let mut frame = 0;
@@ -8968,10 +9107,7 @@ fn add_routed_source(
 /// Run one channel through the selected voice filter model with cached
 /// coefficients; shared by the legacy mix and the per-source path.
 #[inline]
-// DSP hot path; a parameter struct would be rebuilt per call.
-#[allow(clippy::too_many_arguments)]
 fn process_voice_filter(
-    model: FilterModel,
     svf: &mut StateVariableFilter,
     ladder: &mut LadderFilter,
     moog: &mut MoogLadder,
@@ -8980,6 +9116,7 @@ fn process_voice_filter(
     coefficients: FilterCoefficients,
     mode: FilterMode,
 ) -> f64 {
+    let model = coefficients.model;
     // The drive stage precedes every model. The Moog saturator is always on;
     // the other families keep drive 0 transparent.
     let input = if model.is_moog() {

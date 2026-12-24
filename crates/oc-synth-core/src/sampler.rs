@@ -349,11 +349,35 @@ pub(crate) fn decode_sample_with_policy(
     decode_limited(path, policy, &mut DecodeBudget::new(usize::MAX, &|| false))
 }
 
+pub(crate) enum FrameLimitedDecodeError {
+    FrameLimit,
+    Decode(String),
+}
+
+/// Let a source engine apply its expansion limit before decoding PCM.
+pub(crate) fn decode_sample_with_frame_limit(
+    path: &Path,
+    frames: usize,
+    samples: usize,
+) -> Result<DecodedSample, FrameLimitedDecodeError> {
+    let mut budget = DecodeBudget::new(usize::MAX, &|| false);
+    budget.samples = samples;
+    budget.frame_limit = Some(frames);
+    decode_limited(path, DecodeChannelPolicy::LegacyStereo, &mut budget).map_err(|error| {
+        if budget.interrupted {
+            FrameLimitedDecodeError::FrameLimit
+        } else {
+            FrameLimitedDecodeError::Decode(error)
+        }
+    })
+}
+
 // Check capacity before growing any one decoded asset, not after a whole
 // multi-region patch has been read. Distinguish an interrupted load from a
 // malformed file, which the ordinary sampler is allowed to skip.
 struct DecodeBudget<'a> {
     samples: usize,
+    frame_limit: Option<usize>,
     stopped: &'a dyn Fn() -> bool,
     interrupted: bool,
 }
@@ -362,8 +386,15 @@ impl<'a> DecodeBudget<'a> {
     fn new(bytes: usize, stopped: &'a dyn Fn() -> bool) -> Self {
         Self {
             samples: bytes / size_of::<f32>(),
+            frame_limit: None,
             stopped,
             interrupted: false,
+        }
+    }
+
+    fn apply_frame_limit(&mut self, channels: usize) {
+        if let Some(frames) = self.frame_limit {
+            self.samples = self.samples.min(frames.saturating_mul(channels));
         }
     }
 
@@ -467,6 +498,7 @@ fn decode_wav(
     }
     let channels = spec.channels as usize;
     validate_decode_channels(channels, policy)?;
+    budget.apply_frame_limit(channels);
     let mut frames = Vec::new();
     let declared = reader.len() as usize;
     budget.check(declared)?;
@@ -523,6 +555,7 @@ fn decode_flac(
     }
     let channels = info.channels as usize;
     validate_decode_channels(channels, policy)?;
+    budget.apply_frame_limit(channels);
     let scale = 1.0 / (1i64 << (info.bits_per_sample - 1)) as f32;
     let mut frames = Vec::new();
     let declared = (info.samples.unwrap_or(0) as usize).saturating_mul(channels);

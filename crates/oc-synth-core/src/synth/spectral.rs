@@ -7,10 +7,13 @@
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 use serde::{Deserialize, Serialize};
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use super::granular::{Playhead, SourceSample};
+use super::granular::Playhead;
+use super::{SynthPatch, Waveform};
+use crate::sampler::{FrameLimitedDecodeError, decode_sample_with_frame_limit};
 
 /// Analysis and synthesis FFT size.
 pub const FFT_SIZE: usize = 1024;
@@ -20,6 +23,135 @@ pub const HOP: usize = 256;
 pub const BINS: usize = FFT_SIZE / 2 + 1;
 /// Window-centre latency in samples (about 10.7 ms at 48 kHz).
 pub const LATENCY_SAMPLES: usize = FFT_SIZE / 2;
+/// Maximum analysis hops retained for one source.
+const MAX_SOURCE_FRAMES: usize = 4096;
+/// Maximum analysis hops retained for one patch across its three slots.
+const MAX_PATCH_FRAMES: usize = 8192;
+/// Bound the interleaved PCM allocation for multichannel inputs as well.
+const MAX_DECODED_CHANNEL_EQUIVALENTS: usize = 8;
+
+/// Spectral preparation failures, reported before the render path starts.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SpectralSourceError {
+    /// No source asset is assigned to the slot.
+    MissingSource,
+    /// The PCM or analysis would exceed the allotted budget.
+    BudgetExceeded,
+    /// The source file cannot be decoded.
+    Decode(String),
+    /// The source has a sample or magnitude outside the finite analysis range.
+    InvalidPcm,
+    /// A working buffer could not be reserved.
+    Allocation,
+    /// The inverse transform requires more scratch than a voice reserves.
+    InverseScratch,
+}
+
+impl std::fmt::Display for SpectralSourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingSource => f.write_str("spectral oscillator has no source asset"),
+            Self::BudgetExceeded => f.write_str("spectral source exceeds its preparation budget"),
+            Self::Decode(error) => f.write_str(error),
+            Self::InvalidPcm => f.write_str("spectral source contains out-of-range PCM"),
+            Self::Allocation => f.write_str("could not allocate spectral analysis"),
+            Self::InverseScratch => {
+                f.write_str("spectral inverse FFT exceeds voice scratch capacity")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SpectralSourceError {}
+
+/// A spectral source that prevents an instrument from being prepared.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SpectralPreparationError {
+    /// Oscillator index, in A/B/C order.
+    pub slot: usize,
+    /// Cause of the failed preparation.
+    pub cause: SpectralSourceError,
+}
+
+impl std::fmt::Display for SpectralPreparationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "OpenSynth oscillator {}: {}",
+            ['A', 'B', 'C'][self.slot.min(2)],
+            self.cause
+        )
+    }
+}
+
+impl std::error::Error for SpectralPreparationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct PreparedSpectral {
+    pub(super) sources: [Option<Arc<SpectralSource>>; 3],
+    pub(super) inverse: Option<Arc<dyn Fft<f64>>>,
+}
+
+impl PreparedSpectral {
+    pub(super) fn prepare(
+        patch: &SynthPatch,
+        on_error: impl Fn(SpectralPreparationError) -> Result<(), SpectralPreparationError>,
+    ) -> Result<Self, SpectralPreparationError> {
+        Self::prepare_with_budget(patch, MAX_PATCH_FRAMES, on_error)
+    }
+
+    fn prepare_with_budget(
+        patch: &SynthPatch,
+        mut remaining: usize,
+        on_error: impl Fn(SpectralPreparationError) -> Result<(), SpectralPreparationError>,
+    ) -> Result<Self, SpectralPreparationError> {
+        let mut prepared = Self::default();
+        for (slot, waveform) in patch.waveforms().into_iter().enumerate() {
+            if waveform != Waveform::Spectral {
+                continue;
+            }
+            let asset = patch.spectral[slot]
+                .as_ref()
+                .map(|settings| &settings.sample);
+            let Some(asset) = asset.filter(|path| !path.as_os_str().is_empty()) else {
+                on_error(SpectralPreparationError {
+                    slot,
+                    cause: SpectralSourceError::MissingSource,
+                })?;
+                continue;
+            };
+            let matching = (0..slot).find_map(|earlier| {
+                let source = prepared.sources[earlier].as_ref()?;
+                let settings = patch.spectral[earlier].as_ref()?;
+                (settings.sample == *asset).then(|| Arc::clone(source))
+            });
+            if let Some(source) = matching {
+                prepared.sources[slot] = Some(source);
+                continue;
+            }
+            match SpectralSource::load_with_budget(asset, &mut remaining) {
+                Ok(source) => prepared.sources[slot] = Some(Arc::new(source)),
+                Err(cause) => on_error(SpectralPreparationError { slot, cause })?,
+            }
+        }
+        if let Some(slot) = prepared.sources.iter().position(Option::is_some) {
+            let inverse = FftPlanner::<f64>::new().plan_fft_inverse(FFT_SIZE);
+            if inverse.get_inplace_scratch_len() > SpectralVoice::scratch_capacity() {
+                on_error(SpectralPreparationError {
+                    slot,
+                    cause: SpectralSourceError::InverseScratch,
+                })?;
+            } else {
+                prepared.inverse = Some(inverse);
+            }
+        }
+        Ok(prepared)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 /// Warp applied to the spectral source.
@@ -99,36 +231,84 @@ pub struct SpectralSource {
 
 impl SpectralSource {
     /// Analyze a sample file into a spectral source.
-    pub fn load(path: &Path) -> Result<Self, String> {
-        let sample = SourceSample::load(path)?;
-        Self::analyze(&sample)
+    pub fn load(path: &Path) -> Result<Self, SpectralSourceError> {
+        let mut remaining = MAX_SOURCE_FRAMES;
+        Self::load_with_budget(path, &mut remaining)
     }
 
-    fn analyze(sample: &SourceSample) -> Result<Self, String> {
-        let frames = if sample.frames.len() <= FFT_SIZE {
-            1
-        } else {
-            (sample.frames.len() - FFT_SIZE) / HOP + 1
-        };
+    fn load_with_budget(path: &Path, remaining: &mut usize) -> Result<Self, SpectralSourceError> {
+        let limit = (*remaining).min(MAX_SOURCE_FRAMES);
+        if limit == 0 {
+            return Err(SpectralSourceError::BudgetExceeded);
+        }
+        // The final window may leave a trailing partial hop. Pass the inverse
+        // of the frame-count formula to the decoder, before it grows PCM.
+        let max_pcm_frames = FFT_SIZE + HOP * limit - 1;
+        let sample = decode_sample_with_frame_limit(
+            path,
+            max_pcm_frames,
+            max_pcm_frames * MAX_DECODED_CHANNEL_EQUIVALENTS,
+        )
+        .map_err(|error| match error {
+            FrameLimitedDecodeError::FrameLimit => SpectralSourceError::BudgetExceeded,
+            FrameLimitedDecodeError::Decode(error) => SpectralSourceError::Decode(error),
+        })?;
+        let channels = sample.channels();
+        let source = Self::analyze(
+            sample.frame_count(),
+            f64::from(sample.rate()),
+            |frame| {
+                let sum: f64 = (0..channels)
+                    .map(|ch| f64::from(sample.at(frame, ch)))
+                    .sum();
+                sum / channels as f64
+            },
+            limit,
+        )?;
+        *remaining -= source.frames;
+        Ok(source)
+    }
+
+    fn analyze(
+        pcm_frames: usize,
+        sample_rate: f64,
+        pcm_at: impl Fn(usize) -> f64,
+        max_frames: usize,
+    ) -> Result<Self, SpectralSourceError> {
+        if pcm_frames == 0 {
+            return Err(SpectralSourceError::Decode("sample has no frames".into()));
+        }
+        let frames = pcm_frames.saturating_sub(FFT_SIZE) / HOP + 1;
+        if frames > max_frames {
+            return Err(SpectralSourceError::BudgetExceeded);
+        }
+        let bins = frames
+            .checked_mul(BINS)
+            .ok_or(SpectralSourceError::BudgetExceeded)?;
+        let mut magnitudes = allocate(bins, 0.0f32)?;
+        let mut phases = allocate(bins, 0.0f32)?;
+        let mut advances = allocate(bins, 0.0f32)?;
+        let mut transients = allocate(frames, false)?;
         let mut planner = FftPlanner::<f64>::new();
         let fft = planner.plan_fft_forward(FFT_SIZE);
-        let window: Vec<f64> = (0..FFT_SIZE)
-            .map(|index| {
-                let phase = TAU * index as f64 / FFT_SIZE as f64;
-                (0.5 - 0.5 * phase.cos()).sqrt()
-            })
-            .collect();
-        let mut buffer = vec![Complex::new(0.0, 0.0); FFT_SIZE];
-        let mut scratch = vec![Complex::new(0.0, 0.0); fft.get_inplace_scratch_len()];
-        let mut magnitudes = vec![0.0f32; frames * BINS];
-        let mut phases = vec![0.0f32; frames * BINS];
-        let mut advances = vec![0.0f32; frames * BINS];
-        let mut transients = vec![false; frames];
-        let mut previous = vec![Complex::new(0.0, 0.0); BINS];
-        for frame in 0..frames {
+        let window = synthesis_windows();
+        let mut buffer = [Complex::new(0.0, 0.0); FFT_SIZE];
+        let mut scratch = allocate(fft.get_inplace_scratch_len(), Complex::new(0.0, 0.0))?;
+        let mut previous = [Complex::new(0.0, 0.0); BINS];
+        // Even a single stored frame can estimate its initial frequency from
+        // the next analysis hop, padded with zeros past the end of the source.
+        for frame in 0..frames.max(2) {
             let start = frame * HOP;
             for index in 0..FFT_SIZE {
-                let value = sample.frames.get(start + index).copied().unwrap_or(0.0) as f64;
+                let position = start + index;
+                let value = if position < pcm_frames {
+                    pcm_at(position)
+                } else {
+                    0.0
+                };
+                if !value.is_finite() {
+                    return Err(SpectralSourceError::InvalidPcm);
+                }
                 buffer[index] = Complex::new(value * window[index], 0.0);
             }
             fft.process_with_scratch(&mut buffer, &mut scratch);
@@ -136,31 +316,42 @@ impl SpectralSource {
             let mut total = 0.0;
             for bin in 0..BINS {
                 let value = buffer[bin];
-                let magnitude = value.norm();
-                let phase = value.arg();
                 let index = frame * BINS + bin;
-                magnitudes[index] = magnitude as f32;
-                phases[index] = phase as f32;
-                let expected = TAU * bin as f64 * HOP as f64 / FFT_SIZE as f64;
-                advances[index] = if frame == 0 {
-                    expected as f32
-                } else {
-                    let delta = (value * previous[bin].conj()).arg();
-                    let wrapped = wrap_pi(delta - expected);
-                    (expected + wrapped) as f32
-                };
+                let magnitude = value.norm();
+                if magnitude > f64::from(f32::MAX) {
+                    return Err(SpectralSourceError::InvalidPcm);
+                }
+                if frame < frames {
+                    magnitudes[index] = magnitude as f32;
+                    phases[index] = value.arg() as f32;
+                }
                 if frame > 0 {
+                    let expected = TAU * bin as f64 * HOP as f64 / FFT_SIZE as f64;
+                    let delta = value * previous[bin].conj();
+                    let advance = if delta == Complex::new(0.0, 0.0) {
+                        expected
+                    } else {
+                        expected + wrap_pi(delta.arg() - expected)
+                    } as f32;
+                    if frame == 1 {
+                        advances[bin] = advance;
+                    }
+                    if frame < frames {
+                        advances[index] = advance;
+                    }
                     let previous_magnitude = magnitudes[(frame - 1) * BINS + bin] as f64;
                     flux += (magnitude - previous_magnitude).max(0.0);
                     total += magnitude;
                 }
                 previous[bin] = value;
             }
-            transients[frame] = frame > 0 && flux > total * 0.35;
+            if frame < frames {
+                transients[frame] = frame > 0 && flux > total * 0.35;
+            }
         }
         Ok(Self {
-            sample_rate: sample.sample_rate,
-            duration: sample.duration,
+            sample_rate,
+            duration: pcm_frames as f64 / sample_rate,
             frames,
             magnitudes,
             phases,
@@ -168,6 +359,32 @@ impl SpectralSource {
             transients,
         })
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct CompressedBin {
+    magnitude: f64,
+    strongest: f64,
+    source_bin: usize,
+}
+
+impl CompressedBin {
+    fn add(&mut self, source_bin: usize, contribution: f64) {
+        self.magnitude += contribution;
+        if contribution > self.strongest {
+            self.strongest = contribution;
+            self.source_bin = source_bin;
+        }
+    }
+}
+
+fn allocate<T: Clone>(len: usize, value: T) -> Result<Vec<T>, SpectralSourceError> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(len)
+        .map_err(|_| SpectralSourceError::Allocation)?;
+    buffer.resize(len, value);
+    Ok(buffer)
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -209,6 +426,23 @@ impl SpectralSource {
             .round()
             .clamp(0.0, (self.frames - 1) as f64) as usize;
         self.transients[frame]
+    }
+
+    fn phase_at(&self, position: f64, bin: f64) -> (f64, f64) {
+        let index = bin.floor() as usize;
+        let next = index + 1;
+        let a = self.frame_at(position, index);
+        let b = self.frame_at(position, next);
+        let fraction = bin - index as f64;
+        // Shift phase to the analysis window centre before interpolation.
+        // Otherwise a partial's adjacent bins alternate by pi simply because
+        // the DFT basis starts at sample zero.
+        let centre = lerp_angle(
+            a.phase + bin_centre_offset(index),
+            b.phase + bin_centre_offset(next),
+            fraction,
+        );
+        (centre, lerp(a.advance, b.advance, fraction))
     }
 }
 
@@ -353,7 +587,10 @@ impl SpectralVoice {
             &mut self.warp_scratch,
             morph2,
         );
-        let ratio = pitch_ratio * 2f64.powf(bend / 12.0);
+        // Measured advances are radians per source hop. Bin remapping and
+        // phase progression use the same source-to-output frequency ratio.
+        let ratio = pitch_ratio * 2f64.powf(bend / 12.0) * source.sample_rate / sample_rate;
+        let warp_ratio = frequency_scale(patch.warp, morph) * frequency_scale(patch.warp2, morph2);
         let twist = if patch.warp == SpectralWarp::PhaseTwist {
             morph * 4.0
         } else if patch.warp2 == SpectralWarp::PhaseTwist {
@@ -362,6 +599,19 @@ impl SpectralVoice {
             0.0
         };
         let transient = patch.transients && source.transient_at(position);
+        let mut compressed = [CompressedBin::default(); BINS];
+        if ratio < 1.0 {
+            // A narrow partial can fall entirely between output-bin centres
+            // when the spectrum contracts. Distribute it between the two
+            // neighbouring bins and use the strongest contributor's phase.
+            for (source_bin, &magnitude) in self.magnitudes.iter().enumerate().take(BINS - 1) {
+                let destination = source_bin as f64 * ratio;
+                let index = destination.floor() as usize;
+                let fraction = destination - index as f64;
+                compressed[index].add(source_bin, (1.0 - fraction) * magnitude);
+                compressed[index + 1].add(source_bin, fraction * magnitude);
+            }
+        }
         self.spectrum.fill(Complex::new(0.0, 0.0));
         for bin in 0..BINS {
             let frequency = bin as f64 * sample_rate / FFT_SIZE as f64;
@@ -369,29 +619,38 @@ impl SpectralVoice {
             if band <= 0.0 {
                 continue;
             }
-            let source_bin = bin as f64 / ratio;
-            if source_bin >= (BINS - 1) as f64 {
+            let (source_bin, magnitude) = if ratio < 1.0 {
+                let compressed = compressed[bin];
+                (compressed.source_bin as f64, compressed.magnitude)
+            } else {
+                let source_bin = bin as f64 / ratio;
+                if !(0.0..(BINS - 1) as f64).contains(&source_bin) {
+                    continue;
+                }
+                let index = source_bin.floor() as usize;
+                let fraction = source_bin - index as f64;
+                (
+                    source_bin,
+                    lerp(self.magnitudes[index], self.magnitudes[index + 1], fraction),
+                )
+            };
+            if magnitude == 0.0 {
                 continue;
             }
-            let index = source_bin.floor() as usize;
-            let fraction = source_bin - index as f64;
-            let magnitude = lerp(
-                self.magnitudes[index],
-                self.magnitudes[(index + 1).min(BINS - 1)],
-                fraction,
-            ) * band;
-            let frame = source.frame_at(position, index);
+            let magnitude = magnitude * band;
+            let (centre_phase, advance) = source.phase_at(position, source_bin / warp_ratio);
+            let origin = bin_centre_offset(bin);
             // The accumulator carries the partial phase between hops; snapping
             // it back to the absolute analysis phase every block cancels the
             // advance when the playhead is frozen. Lock only on the first block
             // (or on a transient), then track the instantaneous frequency.
             if self.first_block {
-                self.phase[bin] = patch.phase_lock.clamp(0.0, 1.0) * frame.phase;
+                self.phase[bin] = patch.phase_lock.clamp(0.0, 1.0) * wrap_pi(centre_phase) - origin;
             } else {
-                self.phase[bin] += frame.advance * ratio;
+                self.phase[bin] += advance * ratio * warp_ratio;
             }
             if transient {
-                self.phase[bin] = frame.phase;
+                self.phase[bin] = centre_phase - origin;
             }
             let twist_phase = twist * (bin as f64 / BINS as f64).powi(2) * TAU;
             let phase = self.phase[bin] + twist_phase;
@@ -417,6 +676,19 @@ impl SpectralVoice {
             self.ring[slot] = 0.0;
         }
         self.write = (write + HOP) % FFT_SIZE;
+    }
+}
+
+#[inline]
+fn bin_centre_offset(bin: usize) -> f64 {
+    (bin & 1) as f64 * PI
+}
+
+fn frequency_scale(warp: SpectralWarp, morph: f64) -> f64 {
+    match warp {
+        SpectralWarp::PitchShift => 2f64.powf(morph),
+        SpectralWarp::PeakShift => 2f64.powf(2.0 * morph),
+        _ => 1.0,
     }
 }
 
@@ -501,8 +773,8 @@ fn apply_warp(
                 *magnitude = 0.5 * (low + high);
             }
         }
-        SpectralWarp::PitchShift => {
-            let ratio = 2f64.powf(morph);
+        SpectralWarp::PitchShift | SpectralWarp::PeakShift => {
+            let ratio = frequency_scale(warp, morph);
             for (bin, magnitude) in magnitudes.iter_mut().enumerate() {
                 *magnitude = sample_bins(scratch, bin as f64 / ratio);
             }
@@ -524,12 +796,6 @@ fn apply_warp(
                 let frequency = (bin as f64 + 1.0).max(1.0);
                 let gain = 0.5 + 0.5 * (TAU * frequency.log2() * morph * 4.0).cos();
                 *magnitude *= gain;
-            }
-        }
-        SpectralWarp::PeakShift => {
-            let ratio = 2f64.powf(morph * 2.0);
-            for (bin, magnitude) in magnitudes.iter_mut().enumerate() {
-                *magnitude = sample_bins(scratch, bin as f64 / ratio);
             }
         }
         SpectralWarp::Mirror => {
@@ -590,26 +856,18 @@ fn lerp_angle(first: f64, second: f64, mix: f64) -> f64 {
 mod tests {
     use super::*;
 
-    fn source(frequency: f64) -> SourceSample {
-        let rate = 44_100.0;
-        let len = 44_100;
-        let frames = (0..len)
-            .map(|index| {
-                let phase = TAU * frequency * index as f64 / rate;
-                (phase.sin() * 0.5) as f32
-            })
-            .collect();
-        SourceSample {
-            decimated: Default::default(),
-            channels: 1,
-            frames,
-            sample_rate: rate,
-            duration: len as f64 / rate,
-        }
+    fn tone_at(index: usize, frequency: f64, sample_rate: f64) -> f64 {
+        (TAU * frequency * index as f64 / sample_rate).sin() * 0.5
     }
 
-    fn analysis(sample: &SourceSample) -> SpectralSource {
-        SpectralSource::analyze(sample).unwrap()
+    fn tone_analysis(frequency: f64, rate: f64) -> SpectralSource {
+        SpectralSource::analyze(
+            rate as usize / 2,
+            rate,
+            |index| tone_at(index, frequency, rate),
+            MAX_SOURCE_FRAMES,
+        )
+        .unwrap()
     }
 
     fn patch() -> SpectralPatch {
@@ -636,12 +894,18 @@ mod tests {
         }
     }
 
-    fn render(source: &SpectralSource, patch: &SpectralPatch, frames: usize) -> Vec<f64> {
+    fn render(
+        source: &SpectralSource,
+        patch: &SpectralPatch,
+        frames: usize,
+        rate: f64,
+        pitch_ratio: f64,
+    ) -> Vec<f64> {
         let ifft = FftPlanner::<f64>::new().plan_fft_inverse(FFT_SIZE);
         let mut voice = SpectralVoice::new();
         let mut out = Vec::with_capacity(frames);
         for _ in 0..frames {
-            out.push(voice.render(source, patch, 1.0, 0.0, 0.0, 48_000.0, &*ifft));
+            out.push(voice.render(source, patch, pitch_ratio, 0.0, 0.0, rate, &*ifft));
         }
         out
     }
@@ -652,10 +916,10 @@ mod tests {
 
     #[test]
     fn render_is_deterministic() {
-        let source = analysis(&source(441.0));
+        let source = tone_analysis(441.0, 44_100.0);
         let patch = patch();
-        let first = render(&source, &patch, 8_192);
-        let second = render(&source, &patch, 8_192);
+        let first = render(&source, &patch, 8_192, 48_000.0, 1.0);
+        let second = render(&source, &patch, 8_192, 48_000.0, 1.0);
         assert_eq!(first, second);
         assert!(rms(&first) > 1.0e-4);
     }
@@ -663,7 +927,7 @@ mod tests {
     /// Note-on resets an existing engine; that must equal building a new one.
     #[test]
     fn reset_restores_a_fresh_voice() {
-        let source = analysis(&source(441.0));
+        let source = tone_analysis(441.0, 44_100.0);
         let patch = patch();
         let ifft = FftPlanner::<f64>::new().plan_fft_inverse(FFT_SIZE);
         let mut reused = SpectralVoice::new();
@@ -683,14 +947,10 @@ mod tests {
 
     #[test]
     fn zero_morph_preserves_source_level() {
-        let sample = source(441.0);
-        let source = analysis(&sample);
+        let source = tone_analysis(441.0, 44_100.0);
         let patch = patch();
-        let output = render(&source, &patch, 24_000);
-        let input = rms(&sample.frames[4_096..20_096]
-            .iter()
-            .map(|value| *value as f64)
-            .collect::<Vec<_>>());
+        let output = render(&source, &patch, 24_000, 48_000.0, 1.0);
+        let input = 0.5 / 2f64.sqrt();
         let ratio = rms(&output[4_096..20_096]) / input;
         assert!(
             (ratio - 1.0).abs() < 0.25,
@@ -699,31 +959,263 @@ mod tests {
     }
 
     #[test]
-    fn morph_moves_the_spectral_centroid() {
-        let source = analysis(&source(441.0));
-        let mut shifted = patch();
-        shifted.warp = SpectralWarp::PitchShift;
-        shifted.morph = 1.0;
-        let base = render(&source, &patch(), 24_000);
-        let moved = render(&source, &shifted, 24_000);
-        assert!(centroid(&moved) > centroid(&base) * 1.5);
+    fn frequency_shifting_warps_move_the_dominant_partial_in_either_slot() {
+        let source = tone_analysis(441.0, 44_100.0);
+        for shifted in [
+            SpectralPatch {
+                warp: SpectralWarp::PitchShift,
+                morph: 1.0,
+                ..patch()
+            },
+            SpectralPatch {
+                warp2: SpectralWarp::PeakShift,
+                morph2: 0.5,
+                ..patch()
+            },
+        ] {
+            let moved = render(&source, &shifted, 24_000, 48_000.0, 1.0);
+            let peak = peak_frequency(&moved[4096..], 48_000.0);
+            assert!((peak - 882.0).abs() < 5.0, "shifted peak at {peak} Hz");
+        }
     }
 
-    fn centroid(values: &[f64]) -> f64 {
-        let frames = 2_048;
-        let mut planner = FftPlanner::<f64>::new();
-        let fft = planner.plan_fft_forward(frames);
-        let mut buffer: Vec<Complex<f64>> = (0..frames)
-            .map(|index| Complex::new(values[values.len() - frames + index], 0.0))
-            .collect();
-        fft.process(&mut buffer);
-        let mut weighted = 0.0;
-        let mut total = 0.0;
-        for (bin, value) in buffer.iter().enumerate().take(frames / 2) {
-            let magnitude = value.norm();
-            weighted += magnitude * bin as f64 * 48_000.0 / frames as f64;
-            total += magnitude;
+    #[test]
+    fn spectral_transposition_preserves_off_bin_pitch_at_source_and_output_rates() {
+        let frequency = 437.23;
+        for source_rate in [44_100.0, 48_000.0, 96_000.0] {
+            let source = tone_analysis(frequency, source_rate);
+            for output_rate in [44_100.0, 48_000.0, 96_000.0] {
+                for (scan_rate, semitones, phase_lock) in
+                    [(0.0, 0.0, 1.0), (1.3, 7.0, 1.0), (0.0, 12.0, 0.0)]
+                {
+                    let settings = SpectralPatch {
+                        scan_rate,
+                        phase_lock,
+                        ..patch()
+                    };
+                    let pitch_ratio = 2f64.powf(semitones / 12.0);
+                    let audio = render(&source, &settings, 21_000, output_rate, pitch_ratio);
+                    let measured = peak_frequency(&audio[4_096..], output_rate);
+                    let cents = 1_200.0 * (measured / (frequency * pitch_ratio)).log2();
+                    assert!(
+                        cents.abs() < 12.0,
+                        "source {source_rate}, output {output_rate}, scan {scan_rate}, transpose {semitones}: {measured} Hz ({cents} cents)"
+                    );
+                }
+            }
         }
-        weighted / total.max(1.0e-12)
+    }
+
+    #[test]
+    fn spectral_scan_keeps_the_same_timing_in_seconds_at_each_output_rate() {
+        let source_rate = 44_100.0;
+        let source = SpectralSource::analyze(
+            source_rate as usize,
+            source_rate,
+            |index| {
+                let frequency = if index < 22_050 { 437.23 } else { 901.76 };
+                tone_at(index, frequency, source_rate)
+            },
+            MAX_SOURCE_FRAMES,
+        )
+        .unwrap();
+        let settings = SpectralPatch {
+            scan_rate: 1.0,
+            ..patch()
+        };
+        for rate in [44_100.0, 48_000.0, 96_000.0] {
+            let audio = render(&source, &settings, rate as usize, rate, 1.0);
+            for (start, end, expected) in [(0.2, 0.44, 437.23), (0.58, 0.9, 901.76)] {
+                let peak =
+                    peak_frequency(&audio[(start * rate) as usize..(end * rate) as usize], rate);
+                assert!(
+                    (peak - expected).abs() < 3.0,
+                    "rate {rate} at {start} s delivered {peak} Hz"
+                );
+            }
+        }
+    }
+
+    fn peak_frequency(values: &[f64], rate: f64) -> f64 {
+        let len = values.len().next_power_of_two();
+        let fft = FftPlanner::<f64>::new().plan_fft_forward(len);
+        let mut buffer = vec![Complex::default(); len];
+        for (index, (bin, value)) in buffer.iter_mut().zip(values).enumerate() {
+            let window = 0.5 - 0.5 * (TAU * index as f64 / values.len() as f64).cos();
+            *bin = Complex::new(value * window, 0.0);
+        }
+        fft.process(&mut buffer);
+        let peak = (1..len / 2 - 1)
+            .max_by(|&a, &b| buffer[a].norm_sqr().total_cmp(&buffer[b].norm_sqr()))
+            .unwrap();
+        let [left, center, right] = [peak - 1, peak, peak + 1].map(|bin| buffer[bin].norm().ln());
+        let offset = 0.5 * (left - right) / (left - 2.0 * center + right);
+        (peak as f64 + offset) * rate / len as f64
+    }
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn wav(frames: usize) -> Self {
+            let path = oc_test_support::temp_path("opencompose-spectral", "source.wav");
+            let mut writer = hound::WavWriter::create(
+                &path,
+                hound::WavSpec {
+                    channels: 1,
+                    sample_rate: 44_100,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .unwrap();
+            for frame in 0..frames {
+                writer
+                    .write_sample((tone_at(frame, 437.23, 44_100.0) * f64::from(i16::MAX)) as i16)
+                    .unwrap();
+            }
+            writer.finalize().unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn spectral_preparation_limits_decode_and_shares_repeated_patch_sources() {
+        assert!(matches!(
+            SpectralSource::analyze(
+                usize::MAX,
+                48_000.0,
+                |_| panic!("analysis exceeds budget"),
+                1
+            ),
+            Err(SpectralSourceError::BudgetExceeded)
+        ));
+        assert!(matches!(
+            SpectralSource::analyze(1024, 48_000.0, |_| f64::NAN, 1),
+            Err(SpectralSourceError::InvalidPcm)
+        ));
+        let first = Fixture::wav(FFT_SIZE + HOP);
+        let second = Fixture::wav(FFT_SIZE);
+        let mut remaining = 1;
+        assert_eq!(
+            SpectralSource::load_with_budget(&first.0, &mut remaining).err(),
+            Some(SpectralSourceError::BudgetExceeded)
+        );
+        assert_eq!(remaining, 1);
+        assert_eq!(
+            SpectralSource::load_with_budget(&second.0, &mut remaining)
+                .unwrap()
+                .frames,
+            1
+        );
+        assert_eq!(remaining, 0);
+
+        let mut synth_patch = SynthPatch {
+            oscillator_a_waveform: Waveform::Spectral,
+            oscillator_b_waveform: Waveform::Spectral,
+            oscillator_c_waveform: Waveform::Spectral,
+            spectral: [
+                Some(SpectralPatch {
+                    sample: first.0.clone(),
+                    ..patch()
+                }),
+                Some(SpectralPatch {
+                    sample: first.0.clone(),
+                    ..patch()
+                }),
+                Some(SpectralPatch {
+                    sample: second.0.clone(),
+                    ..patch()
+                }),
+            ],
+            ..SynthPatch::default()
+        };
+        let prepared = PreparedSpectral::prepare_with_budget(&synth_patch, 3, Err).unwrap();
+        assert!(Arc::ptr_eq(
+            prepared.sources[0].as_ref().unwrap(),
+            prepared.sources[1].as_ref().unwrap()
+        ));
+        let error = PreparedSpectral::prepare_with_budget(&synth_patch, 2, Err)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error,
+            SpectralPreparationError {
+                slot: 2,
+                cause: SpectralSourceError::BudgetExceeded
+            }
+        );
+        synth_patch.spectral[2] = None;
+        let error = super::super::OpenSynth::try_new_with_tempo(synth_patch, 120.0)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error,
+            SpectralPreparationError {
+                slot: 2,
+                cause: SpectralSourceError::MissingSource
+            }
+        );
+    }
+
+    #[test]
+    fn spectral_instrument_renders_the_requested_intervals_in_a_four_voice_chord() {
+        let fixture = Fixture::wav(22_050);
+        let settings = SpectralPatch {
+            sample: fixture.0.clone(),
+            ..patch()
+        };
+        let prepared = super::super::PreparedSynthPatch::try_new(SynthPatch {
+            oscillator_a_waveform: Waveform::Spectral,
+            oscillator_a_level: 0.3,
+            oscillator_b_level: 0.0,
+            oscillator_c_level: 0.0,
+            sub_level: 0.0,
+            noise_level: 0.0,
+            filter_wet: 0.0,
+            sustain: 1.0,
+            spectral: [Some(settings), None, None],
+            ..Default::default()
+        })
+        .unwrap();
+        // Reopening reuses the prepared analysis even after the source file is gone.
+        drop(fixture);
+        for rate in [44_100, 48_000, 96_000] {
+            let mut synth = prepared.clone().into_instrument(120.0);
+            let notes = [48, 60, 67, 72];
+            let mut audio = vec![0.0f32; rate as usize];
+            let operations = crate::test_alloc::operations(|| {
+                for note in notes {
+                    synth.note_on(0, note, 100);
+                }
+                synth.render_interleaved(&mut audio, rate);
+            });
+            assert_eq!(operations, 0);
+            let partial_power = |frequency: f64| {
+                audio
+                    .chunks_exact(2)
+                    .skip(4096)
+                    .enumerate()
+                    .map(|(index, frame)| {
+                        let phase = TAU * frequency * index as f64 / f64::from(rate);
+                        Complex::from_polar(f64::from(frame[0]), phase)
+                    })
+                    .sum::<Complex<f64>>()
+                    .norm_sqr()
+            };
+            for note in notes {
+                let expected = 437.23 * 2f64.powf((f64::from(note) - 60.0) / 12.0);
+                let target = partial_power(expected);
+                assert!(
+                    target > 1.0 && target > 16.0 * partial_power(expected + 25.0),
+                    "rate {rate}, note {note}: power {target} at {expected} Hz"
+                );
+            }
+        }
     }
 }

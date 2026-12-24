@@ -64,7 +64,8 @@ pub fn run(project: &Project, root: Option<&Path>, options: PlayOptions) -> Resu
         .context("render project for playback")?;
 
     let patch = live_patch(project, root).context("prepare live instrument")?;
-    let synth = OpenSynth::new_with_tempo(patch, project.properties.tempo);
+    let synth = OpenSynth::try_new_with_tempo(patch, project.properties.tempo)
+        .context("prepare live instrument")?;
     let (producer, consumer) = event_queue(1024);
     let position = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));

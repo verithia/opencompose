@@ -383,7 +383,6 @@ fn no_filter_model_self_oscillates_at_full_resonance() {
             let mut moog = MoogLadder::default();
             for _ in 0..(rate as usize) {
                 let output = process_voice_filter(
-                    model,
                     &mut svf,
                     &mut ladder,
                     &mut moog,
@@ -398,7 +397,6 @@ fn no_filter_model_self_oscillates_at_full_resonance() {
             for index in 0..(2.0 * rate) as usize {
                 let input = if index == 0 { 1e-3 } else { 0.0 };
                 let output = process_voice_filter(
-                    model,
                     &mut svf,
                     &mut ladder,
                     &mut moog,
@@ -603,11 +601,11 @@ fn pitch_curve_does_not_retune_neighbor_or_released_voice() {
     synth.note_on(0, 60, 100);
     synth.note_on(0, 67, 100);
     synth.set_note_expression(0, 60, "pitch_curve", 14.0);
-    assert_eq!(synth.voices[0].expression_tuning, 14.0);
-    assert_eq!(synth.voices[1].expression_tuning, 0.0);
+    assert_eq!(synth.voices[0].note_expression.tuning, 14.0);
+    assert_eq!(synth.voices[1].note_expression.tuning, 0.0);
     synth.note_off(0, 60);
     synth.set_note_expression(0, 60, "pitch_curve", 2.0);
-    assert_eq!(synth.voices[0].expression_tuning, 14.0);
+    assert_eq!(synth.voices[0].note_expression.tuning, 14.0);
 }
 
 #[test]
@@ -617,10 +615,10 @@ fn pitch_curve_rejects_invalid_direct_values_without_clamping() {
     synth.set_note_expression(0, 60, "pitch_curve", -12.0);
     for value in [96.01, -96.01, f64::NAN, f64::INFINITY] {
         synth.set_note_expression(0, 60, "pitch_curve", value);
-        assert_eq!(synth.voices[0].expression_tuning, -12.0);
+        assert_eq!(synth.voices[0].note_expression.tuning, -12.0);
     }
     synth.set_note_expression(0, 60, "tuning", 14.0);
-    assert_eq!(synth.voices[0].expression_tuning, 4.0);
+    assert_eq!(synth.voices[0].note_expression.tuning, 4.0);
 }
 
 #[test]
@@ -635,9 +633,9 @@ fn identified_curve_follows_release_not_same_pitch_retrigger() {
     assert_ne!(first, second);
     assert_eq!(synth.voices.len(), 2);
     assert!(synth.set_identified_pitch(first, -0.5).unwrap());
-    assert_eq!(synth.voices[0].expression_tuning, -0.5);
+    assert_eq!(synth.voices[0].note_expression.tuning, -0.5);
     assert_eq!(synth.voices[0].amplitude_stage, EnvStage::Release);
-    assert_eq!(synth.voices[1].expression_tuning, 0.0);
+    assert_eq!(synth.voices[1].note_expression.tuning, 0.0);
     assert!(synth.voices[1].key_down);
     assert!(!synth.note_off_identified(u64::MAX));
 }
@@ -653,7 +651,7 @@ fn stolen_identified_voice_cannot_retune_replacement() {
     let second = synth.note_on_identified(0, 64, 100).unwrap();
     assert!(!synth.set_identified_pitch(first, 12.0).unwrap());
     assert!(synth.set_identified_pitch(second, 1.0).unwrap());
-    assert_eq!(synth.voices[0].expression_tuning, 1.0);
+    assert_eq!(synth.voices[0].note_expression.tuning, 1.0);
 }
 
 #[test]
@@ -682,7 +680,7 @@ fn native_event_token_storage_is_bounded_and_stolen_tokens_do_not_rebind() {
             })
             .unwrap()
     );
-    assert!(synth.voices.iter().all(|v| v.expression_tuning == 0.0));
+    assert!(synth.voices.iter().all(|v| v.note_expression.tuning == 0.0));
 }
 
 #[test]
@@ -1084,6 +1082,168 @@ fn mono_legato_reuses_voice_and_returns_to_last_held_note() {
 }
 
 #[test]
+fn mono_legato_restarts_detached_and_repeated_notes_without_allocating() {
+    let patch = SynthPatch {
+        monophonic: true,
+        legato: true,
+        attack: 0.005,
+        decay: 0.005,
+        sustain: 0.8,
+        release: 0.05,
+        ..Default::default()
+    };
+    for next_note in [60, 72] {
+        let mut synth = OpenSynth::new(patch.clone());
+        synth.note_on(0, 60, 100);
+        for _ in 0..1024 {
+            synth.next_stereo(48_000);
+        }
+        synth.note_off(0, 60);
+        for _ in 0..601 {
+            synth.next_stereo(48_000);
+        }
+        assert_eq!(synth.voices[0].amplitude_stage, EnvStage::Release);
+        let operations = crate::test_alloc::operations(|| {
+            synth.note_on(0, next_note, 100);
+            let voice = &synth.voices[0];
+            assert_eq!(voice.note_on_frame, 1625);
+            for stage in [
+                voice.amplitude_stage,
+                voice.filter_stage,
+                voice.env3_stage,
+                voice.env4_stage,
+            ] {
+                assert_eq!(stage, EnvStage::Attack);
+            }
+            let mut energy = 0.0;
+            for frame in 0..4096 {
+                let [left, right] = synth.next_stereo(48_000);
+                if frame >= 3000 {
+                    energy += left * left + right * right;
+                }
+            }
+            assert!(energy > 0.01, "held note disappeared with the old release");
+        });
+        assert_eq!(operations, 0);
+        assert_eq!(synth.voices[0].amplitude_stage, EnvStage::Sustain);
+        assert_eq!(synth.voices[0].amplitude_level, 0.8);
+    }
+}
+
+#[test]
+fn mono_legato_returns_to_the_original_gate_and_held_channel_expression() {
+    let mut synth = OpenSynth::new(SynthPatch {
+        monophonic: true,
+        legato: true,
+        glide_time: 0.0,
+        attack: 0.001,
+        decay: 0.005,
+        sustain: 0.8,
+        release: 0.05,
+        amp_damping: 1.0,
+        ..Default::default()
+    });
+    synth.note_on(0, 60, 90);
+    synth.set_note_expression(0, 60, "brightness", 0.2);
+    for _ in 0..1024 {
+        synth.next_stereo(48_000);
+    }
+    synth.set_pitch_bend(1, -4096);
+    synth.set_timbre(1, 110);
+    synth.note_on(1, 72, 110);
+    assert_eq!(synth.voices[0].amplitude_level, 0.8);
+    assert_eq!(synth.voices[0].note_on_frame, 1024);
+    assert_eq!(synth.voices[0].note_expression.brightness, None);
+    synth.set_note_expression(1, 72, "tuning", 2.0);
+    synth.set_poly_pressure(1, 72, 127);
+    // Controllers keep following the first key while it waits under the top note.
+    synth.set_pitch_bend(0, 4096);
+    synth.set_channel_pressure(0, 80);
+    synth.set_timbre(0, 21);
+    synth.set_note_expression(0, 60, "tuning", -0.75);
+    synth.set_poly_pressure(0, 60, 40);
+    for _ in 0..2048 {
+        synth.next_stereo(48_000);
+    }
+    synth.note_off(1, 72);
+    let voice = &synth.voices[0];
+    assert_eq!(voice.channel, 0);
+    assert_eq!(voice.note, 60);
+    assert_eq!(voice.note_on_frame, 0);
+    assert_eq!(voice.pitch_bend, 0.5);
+    assert_eq!(voice.channel_pressure, 80.0 / 127.0);
+    assert_eq!(voice.expressive_timbre(), 21.0 / 127.0);
+    assert_eq!(voice.note_expression.tuning, -0.75);
+    assert_eq!(voice.note_expression.pressure, 40.0 / 127.0);
+    assert_eq!(voice.note_expression.brightness, Some(0.2));
+    assert_eq!(voice.amplitude_level, 0.8);
+    synth.next_stereo(48_000);
+    let expected_pitch = 440.0 * 2f64.powf((60.0 - 69.0 + 1.0 - 0.75) / 12.0);
+    assert!((voice_frequency(&synth, 0) - expected_pitch).abs() < 1e-6);
+
+    synth.note_off(0, 60);
+    let hold_seconds = 3073.0 / 48_000.0;
+    let release_scale = 1.0 - RELEASE_SHORT_DEPTH * (1.0 - hold_seconds / SHORT_NOTE_SECONDS);
+    let mut release_frames = 0;
+    for _ in 0..2400 {
+        if synth.is_idle() {
+            break;
+        }
+        synth.next_stereo(48_000);
+        release_frames += 1;
+    }
+    assert!(synth.is_idle());
+    assert!((f64::from(release_frames) - release_scale * 2400.0).abs() <= 1.0);
+}
+
+#[test]
+fn mono_legato_shares_pedalled_gates_and_restarts_full_gate_arp_steps() {
+    let patch = SynthPatch {
+        monophonic: true,
+        legato: true,
+        attack: 0.005,
+        decay: 0.005,
+        sustain: 0.8,
+        release: 0.1,
+        ..Default::default()
+    };
+    let mut synth = OpenSynth::new(patch.clone());
+    synth.set_sustain(0, true);
+    synth.note_on(0, 60, 100);
+    for _ in 0..751 {
+        synth.next_stereo(48_000);
+    }
+    synth.note_off(0, 60);
+    synth.note_on(0, 67, 100);
+    synth.set_sustain(0, false);
+    assert_eq!(synth.voices[0].amplitude_stage, EnvStage::Sustain);
+    assert_eq!(synth.voices[0].amplitude_level, 0.8);
+
+    let mut arp = OpenSynth::new(SynthPatch {
+        arpeggiator: Some(arpeggiator::ArpSettings {
+            beats_per_step: 0.03125,
+            gate: 1.0,
+            descending: false,
+        }),
+        ..patch
+    });
+    arp.note_on(0, 60, 100);
+    arp.note_on(0, 67, 100);
+    for _ in 0..750 {
+        arp.next_stereo(48_000);
+    }
+    assert_eq!(arp.voices[0].note, 60);
+    assert_eq!(arp.voices[0].amplitude_stage, EnvStage::Sustain);
+    arp.next_stereo(48_000);
+    assert_eq!(arp.voices[0].note, 67);
+    assert_eq!(arp.voices[0].amplitude_stage, EnvStage::Attack);
+    for _ in 0..600 {
+        arp.next_stereo(48_000);
+    }
+    assert_eq!(arp.voices[0].amplitude_level, 0.8);
+}
+
+#[test]
 fn a_switch_parameter_accepts_a_boolean() {
     // Switch parameters accept boolean values in addition to numeric 0/1.
     let mut patch = SynthPatch::default();
@@ -1290,9 +1450,9 @@ fn pressure_brightness_and_per_note_tuning_reach_the_native_voice() {
     synth.set_note_expression(3, 60, "tuning", 0.25);
     synth.set_note_expression(3, 60, "brightness", 0.8);
     assert!((synth.channel_pressure[3] - 64.0 / 127.0).abs() < 1e-9);
-    assert!((synth.voices[0].pressure - 96.0 / 127.0).abs() < 1e-9);
-    assert_eq!(synth.voices[0].expression_tuning, 0.25);
-    assert_eq!(synth.voices[0].expression_brightness, 0.8);
+    assert!((synth.voices[0].note_expression.pressure - 96.0 / 127.0).abs() < 1e-9);
+    assert_eq!(synth.voices[0].note_expression.tuning, 0.25);
+    assert_eq!(synth.voices[0].note_expression.brightness, Some(0.8));
     for _ in 0..4_096 {
         assert!(
             synth
@@ -4201,6 +4361,82 @@ fn static_filter_coefficients_cache_and_dynamic_controls_refresh() {
 }
 
 #[test]
+fn held_filter_model_edits_use_new_coefficients_on_the_next_sample() {
+    let patch = SynthPatch {
+        oscillator_a_waveform: Waveform::Sine,
+        oscillator_a_level: 0.25,
+        oscillator_random_phase: 0.0,
+        filter_resonance: 0.6,
+        filter2_resonance: 0.6,
+        filter_cutoff: 900.0,
+        filter2_cutoff: 900.0,
+        ..Default::default()
+    };
+    for (key, second_filter, normalized) in [
+        ("filter.model", false, false),
+        ("filter2.model", true, true),
+    ] {
+        let held = SynthPatch {
+            filter_wet: if second_filter { 0.0 } else { 1.0 },
+            filter2_wet: 1.0,
+            filter2_enabled: second_filter,
+            filter_envelope_amount: if second_filter { 1.0 } else { 0.0 },
+            filter_attack: 0.0,
+            filter_decay: 0.0,
+            filter_sustain: 0.7,
+            ..patch.clone()
+        };
+        let model = FilterModel::Moog24;
+        let mut reference_patch = held.clone();
+        let physical = f64::from(model as u8);
+        reference_patch.set_param(key, physical);
+        let mut reference = OpenSynth::new(reference_patch);
+        let mut edited = OpenSynth::new(held.clone());
+        let mut original = OpenSynth::new(held);
+        for synth in [&mut edited, &mut reference, &mut original] {
+            synth.note_on(0, 69, 100);
+            for _ in 0..2049 {
+                synth.next_stereo(48_000);
+            }
+        }
+        assert!(edited.voices[0].filter_coefficient_age > 0);
+        let model_edit = MidiMessage::PluginParam {
+            name: key.into(),
+            value: physical_param_to_normalized(key, physical).unwrap(),
+        };
+        let operations = crate::test_alloc::operations(|| {
+            if normalized {
+                edited.send_midi(&model_edit).unwrap();
+            } else {
+                edited.set_live_parameter(key, physical);
+            }
+            edited.next_stereo(48_000);
+        });
+        assert_eq!(operations, 0);
+        reference.next_stereo(48_000);
+        original.next_stereo(48_000);
+        let coeffs = if second_filter {
+            edited.voices[0].filter2_coefficients
+        } else {
+            edited.voices[0].filter_coefficients
+        };
+        assert_eq!(coeffs.model, model);
+        assert_eq!(coeffs.input_gain, 1.0 + moog_feedback(0.6));
+        let mut old_model_difference = 0.0f32;
+        for frame in 0..3000 {
+            let actual = edited.next_stereo(48_000)[0];
+            let expected = reference.next_stereo(48_000)[0];
+            let old = original.next_stereo(48_000)[0];
+            if frame >= 2048 {
+                assert!((actual - expected).abs() < 1e-5);
+                old_model_difference = old_model_difference.max((actual - old).abs());
+            }
+        }
+        assert!(old_model_difference > 1e-4);
+    }
+}
+
+#[test]
 fn triangle_readout_matches_breakpoints_through_wrap_bend_and_peak() {
     let triangle = LfoShape::triangle();
     let phases = (-2048..=4096)
@@ -6997,6 +7233,75 @@ fn mpe_member_bends_do_not_cross_voices() {
     assert!((second - second_before).abs() < 1e-9);
 }
 
+#[test]
+fn mpe_master_bend_composes_with_member_bends_and_zone_changes() {
+    let mut config = MpeConfig {
+        lower: Some(MpeMemberRange::new(2, 5)),
+        upper: Some(MpeMemberRange::new(12, 15)),
+        ..Default::default()
+    };
+    let mut synth = OpenSynth::new(SynthPatch {
+        mpe: Some(config),
+        release: 0.5,
+        ..Default::default()
+    });
+    let bend = |synth: &mut OpenSynth, channel, value| {
+        synth
+            .send_midi(&MidiMessage::PitchBend { channel, value })
+            .unwrap();
+    };
+    let expect = |synth: &OpenSynth, channel, note, semitones| {
+        let expected = 440.0 * 2f64.powf((f64::from(note) - 69.0 + semitones) / 12.0);
+        let actual = voice_frequency(synth, channel);
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "channel {channel}: {actual} vs {expected}"
+        );
+    };
+    for (channel, note) in [(1, 60), (2, 64), (11, 67), (8, 69)] {
+        synth
+            .send_midi(&MidiMessage::NoteOn {
+                channel,
+                note,
+                velocity: 100,
+            })
+            .unwrap();
+    }
+    synth.next_stereo(48_000);
+    assert_eq!(
+        crate::test_alloc::operations(|| {
+            bend(&mut synth, 1, 2048);
+            bend(&mut synth, 2, -4096);
+            bend(&mut synth, 11, 1024);
+            bend(&mut synth, 8, 4096);
+            bend(&mut synth, 0, 4096);
+            bend(&mut synth, 15, -4096);
+            synth.next_stereo(48_000);
+        }),
+        0
+    );
+    for (channel, note, semitones) in [(1, 60, 13.0), (2, 64, -23.0), (11, 67, 5.0), (8, 69, 1.0)] {
+        expect(&synth, channel, note, semitones);
+    }
+    config.bend_range = Some(24.0);
+    synth.set_mpe_config(Some(config)).unwrap();
+    synth.next_stereo(48_000);
+    expect(&synth, 1, 60, 7.0);
+    expect(&synth, 2, 64, -11.0);
+    expect(&synth, 11, 67, 2.0);
+    expect(&synth, 8, 69, 1.0);
+    synth.note_off(1, 60);
+    bend(&mut synth, 0, -4096);
+    synth.next_stereo(48_000);
+    expect(&synth, 1, 60, 5.0);
+    expect(&synth, 2, 64, -13.0);
+    mpe_cc(&mut synth, 0, 121, 0);
+    synth.next_stereo(48_000);
+    expect(&synth, 1, 60, 0.0);
+    expect(&synth, 2, 64, 0.0);
+    expect(&synth, 11, 67, 2.0);
+}
+
 fn mpe_cc(synth: &mut OpenSynth, channel: u8, controller: u8, value: u8) {
     synth
         .send_midi(&MidiMessage::ControlChange {
@@ -7071,7 +7376,8 @@ fn mpe_master_controllers_apply_to_physical_members_without_heap_operations() {
         assert!(!synth.sustain[member as usize]);
         assert_eq!(synth.pitch_bend[member as usize], 0.0);
         assert!(synth.sustain[other as usize]);
-        assert_eq!(synth.pitch_bend[other as usize], 0.25);
+        let expected_bend = if other == master { 0.0 } else { 0.25 };
+        assert_eq!(synth.pitch_bend[other as usize], expected_bend);
 
         assert_eq!(
             crate::test_alloc::operations(|| {
@@ -8502,7 +8808,7 @@ fn wide_identified_pitch_preserves_note_identity_and_tracks_frequency() {
     assert!((crossings as f64 - expected).abs() < 2.0);
     assert_eq!(synth.voices[0].note, 72);
     assert!(synth.set_identified_pitch(id, 96.01).is_err());
-    assert_eq!(synth.voices[0].expression_tuning, -37.0);
+    assert_eq!(synth.voices[0].note_expression.tuning, -37.0);
 }
 
 #[test]

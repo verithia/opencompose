@@ -3,6 +3,39 @@
 use super::super::*;
 
 #[test]
+fn missing_spectral_source_reports_the_same_error_in_streaming_and_offline() {
+    let project = oc_dsl::parse(
+        "@project\n@preset partial\n  source: builtin\n  plugin: \"builtin.open_synth\"\n  params: {osc.b.waveform: 6}\n",
+    ).unwrap();
+    let preset = &project.presets[0];
+    let streaming = crate::block_source::BlockSource::new(
+        Some(preset),
+        &preset.params,
+        std::path::Path::new("unused.sf2"),
+        48_000,
+        120.0,
+        None,
+    )
+    .err()
+    .unwrap();
+    let offline = builtin::render_track_via_builtin(
+        oc_synth::synth::PLUGIN_ID,
+        Some(&preset.params),
+        &[],
+        256,
+        48_000,
+        120.0,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(
+        streaming,
+        "OpenSynth oscillator B: spectral oscillator has no source asset"
+    );
+    assert_eq!(streaming, offline);
+}
+
+#[test]
 fn source_midi_defaults_do_not_bake_in_graph_fader_or_pan() {
     let project = oc_dsl::parse("@project\n@track t | instrument: synth/lead_square\n  mix: | vol: -9dB, pan: -0.5\n  @phrase p [1:1 - 2:1]\n    @0 C4 q v=90\n").unwrap();
     let source = super::note_source_project(&project);

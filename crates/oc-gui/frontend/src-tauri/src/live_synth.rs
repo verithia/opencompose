@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use oc_audio::audio_io::{RenderSink, RenderSource, StreamSpec};
 use oc_dsl::ast::PresetDef;
 use oc_engine::midi_io::{LiveEvent, LiveEventTarget};
-use oc_synth::synth::{LiveParameterLayout, MpeConfig, OpenSynth, SynthPatch};
+use oc_synth::synth::{LiveParameterLayout, MpeConfig, OpenSynth, PreparedSynthPatch, SynthPatch};
 
 pub(crate) use oc_synth::synth::load_project_patch as patch;
 
@@ -43,18 +43,32 @@ pub(crate) async fn warm_keyboard_trim(preset: PresetDef) {
     .await;
 }
 
-#[derive(Default)]
 pub(crate) struct KeyboardPatch {
-    pub patch: SynthPatch,
+    prepared: PreparedSynthPatch,
     calibration: Option<Arc<AtomicU64>>,
 }
 
+impl KeyboardPatch {
+    fn prepare(patch: SynthPatch) -> Result<Self, String> {
+        let prepared = PreparedSynthPatch::try_new(patch).map_err(|error| error.to_string())?;
+        Ok(Self {
+            prepared,
+            calibration: None,
+        })
+    }
+}
+
+#[cfg(test)]
 impl From<SynthPatch> for KeyboardPatch {
     fn from(patch: SynthPatch) -> Self {
-        Self {
-            patch,
-            calibration: None,
-        }
+        Self::prepare(patch).expect("test patch has usable spectral assets")
+    }
+}
+
+#[cfg(test)]
+impl Default for KeyboardPatch {
+    fn default() -> Self {
+        SynthPatch::default().into()
     }
 }
 
@@ -64,14 +78,15 @@ pub(crate) fn prepare_keyboard_patch(
 ) -> Result<KeyboardPatch, String> {
     use oc_engine::loudness::{can_prepare_in_parallel, ready_native_trim, trim_db};
 
-    let mut prepared = KeyboardPatch::from(patch(&preset.params, root)?);
+    let mut patch = patch(&preset.params, root)?;
     if !can_prepare_in_parallel(preset) {
-        return Ok(prepared);
+        return KeyboardPatch::prepare(patch);
     }
     if let Some(db) = ready_native_trim(preset) {
-        prepared.patch.loudness_gain = 10.0_f64.powf(db / 20.0);
-        return Ok(prepared);
+        patch.loudness_gain = 10.0_f64.powf(db / 20.0);
+        return KeyboardPatch::prepare(patch);
     }
+    let mut prepared = KeyboardPatch::prepare(patch)?;
     let target = Arc::new(AtomicU64::new(CALIBRATION_PENDING));
     prepared.calibration = Some(Arc::clone(&target));
     let target = Arc::downgrade(&target);
@@ -310,13 +325,13 @@ impl CommandProducer {
 
 impl Runtime {
     fn new(
-        patch: SynthPatch,
+        patch: PreparedSynthPatch,
         tempo: f64,
         preference: Option<MpeConfig>,
         commands: rtrb::Consumer<Command>,
     ) -> Self {
-        let authored_mpe = patch.mpe.filter(|config| config.validate().is_ok());
-        let mut synth = OpenSynth::new_with_tempo(patch, tempo);
+        let authored_mpe = patch.patch().mpe.filter(|config| config.validate().is_ok());
+        let mut synth = patch.into_instrument(tempo);
         let applied_mpe = preference
             .filter(|&config| synth.set_mpe_config(Some(config)).is_ok())
             .or(authored_mpe);
@@ -459,8 +474,9 @@ impl RenderSource for LiveSource {
     fn create(&self, spec: &StreamSpec) -> std::sync::Arc<dyn RenderSink> {
         let (producer, commands) = rtrb::RingBuffer::new(256);
         let activity = Arc::new(Activity::default());
-        let producer = CommandProducer::new(producer, Arc::clone(&activity), &self.patch.patch);
-        let mut runtime = Runtime::new(self.patch.patch.clone(), self.tempo, self.mpe, commands);
+        let producer =
+            CommandProducer::new(producer, Arc::clone(&activity), self.patch.prepared.patch());
+        let mut runtime = Runtime::new(self.patch.prepared.clone(), self.tempo, self.mpe, commands);
         runtime.synth.prepare_live_parameters(spec.sample_rate);
         runtime.calibration = self.patch.calibration.clone();
         std::sync::Arc::new(CommandSink {
@@ -619,6 +635,20 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn keyboard_preparation_reports_a_missing_spectral_asset_before_stream_creation() {
+        let project = oc_dsl::parse(
+            "@project\n@preset partial\n  source: builtin\n  plugin: \"builtin.open_synth\"\n  params: {osc.c.waveform: 6}\n",
+        ).unwrap();
+        let error = prepare_keyboard_patch(&project.presets[0], None)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error,
+            "OpenSynth oscillator C: spectral oscillator has no source asset"
+        );
     }
 
     #[test]
@@ -804,7 +834,12 @@ mod tests {
         };
         let (producer, consumer) = rtrb::RingBuffer::new(16);
         let mut producer = CommandProducer::test_producer(producer);
-        let mut runtime = Runtime::new(patch, 120.0, Some(invalid), consumer);
+        let mut runtime = Runtime::new(
+            PreparedSynthPatch::try_new(patch).unwrap(),
+            120.0,
+            Some(invalid),
+            consumer,
+        );
         assert_eq!(runtime.applied_mpe, Some(authored));
         producer.push(Command::On(60, 100)).unwrap();
         producer.push(Command::Mpe(Some(valid))).unwrap();
@@ -842,7 +877,12 @@ mod tests {
             patch.mpe = authored_mpe;
             let (producer, commands) = rtrb::RingBuffer::new(256);
             let mut producer = CommandProducer::test_producer(producer);
-            let mut runtime = Runtime::new(patch, 120.0, Some(override_mpe), commands);
+            let mut runtime = Runtime::new(
+                PreparedSynthPatch::try_new(patch).unwrap(),
+                120.0,
+                Some(override_mpe),
+                commands,
+            );
             let mut samples = [0.0; 1024];
 
             producer.push(Command::On(60, 100)).unwrap();
@@ -894,7 +934,12 @@ mod tests {
         let mut reference = OpenSynth::new_with_tempo(patch.clone(), 130.0);
         let (producer, commands) = rtrb::RingBuffer::new(256);
         let mut producer = CommandProducer::test_producer(producer);
-        let mut runtime = Runtime::new(patch, 130.0, None, commands);
+        let mut runtime = Runtime::new(
+            PreparedSynthPatch::try_new(patch).unwrap(),
+            130.0,
+            None,
+            commands,
+        );
         assert!(!producer.sounding_or_pending());
         producer.push(Command::On(60, 100)).ok().unwrap();
         assert!(producer.sounding_or_pending());
@@ -942,7 +987,7 @@ mod tests {
         ).unwrap();
         let preset = &project.presets[0];
         let prepared = prepare_keyboard_patch(preset, None).unwrap();
-        assert_eq!(prepared.patch.loudness_gain, 1.0);
+        assert_eq!(prepared.prepared.patch().loudness_gain, 1.0);
         let pending = prepared.calibration.as_ref().unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let db = loop {
@@ -956,7 +1001,10 @@ mod tests {
         assert_ne!(db, 0.0);
         assert_eq!(db, oc_engine::loudness::trim_db(preset));
         let prepared = prepare_keyboard_patch(preset, None).unwrap();
-        assert_eq!(prepared.patch.loudness_gain, 10.0_f64.powf(db / 20.0));
+        assert_eq!(
+            prepared.prepared.patch().loudness_gain,
+            10.0_f64.powf(db / 20.0)
+        );
         assert!(prepared.calibration.is_none());
     }
 
@@ -993,7 +1041,10 @@ mod tests {
         let trim = ready_native_trim(&latest).expect("current selection is calibrated");
         let keyboard = prepare_keyboard_patch(&latest, None).unwrap();
         assert!(keyboard.calibration.is_none());
-        assert_eq!(keyboard.patch.loudness_gain, 10.0_f64.powf(trim / 20.0));
+        assert_eq!(
+            keyboard.prepared.patch().loudness_gain,
+            10.0_f64.powf(trim / 20.0)
+        );
     }
 
     #[test]
@@ -1004,7 +1055,12 @@ mod tests {
         let mut reference = OpenSynth::new_with_tempo(patch.clone(), 120.0);
         let (producer, commands) = rtrb::RingBuffer::new(16);
         let mut producer = CommandProducer::test_producer(producer);
-        let mut runtime = Runtime::new(patch, 120.0, None, commands);
+        let mut runtime = Runtime::new(
+            PreparedSynthPatch::try_new(patch).unwrap(),
+            120.0,
+            None,
+            commands,
+        );
         let calibration = Arc::new(AtomicU64::new(CALIBRATION_PENDING));
         runtime.calibration = Some(Arc::clone(&calibration));
         let mut actual = [0.0; 1024];
