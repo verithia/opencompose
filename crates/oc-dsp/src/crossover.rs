@@ -1263,7 +1263,7 @@ mod tests {
         let mut chunk = expected.clone();
         split.linear_split(&left, &right, &mut expected, LINEAR_MAX_BLOCK);
         let visits = oc_test_support::operations(|| {
-            for step in [1, 47, 127] {
+            for step in [1, 47, 65, 96, 127] {
                 split.reset();
                 let mut pos = 0;
                 while pos < LINEAR_MAX_BLOCK {
@@ -1271,8 +1271,8 @@ mod tests {
                     let size = if pos < 1_400 { step } else { 320 };
                     let frames = size.min(LINEAR_MAX_BLOCK - pos);
                     split.linear_split(&left[pos..], &right[pos..], &mut chunk, frames);
-                    if step == 1 && pos < 1_400 {
-                        assert_eq!(split.linear.pending, pos % DIRECT_FRAMES + 1);
+                    if pos < 1_400 {
+                        assert_eq!(split.linear.pending, (pos + frames - 1) % DIRECT_FRAMES + 1);
                     }
                     for lane in 0..MAX_BANDS * 2 {
                         let offset = lane * LINEAR_MAX_BLOCK;

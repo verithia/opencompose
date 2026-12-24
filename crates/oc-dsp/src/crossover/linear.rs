@@ -273,9 +273,18 @@ impl LinearSplitter {
                 }
             }
             let mut span = frames - offset;
-            if self.fading || self.design.is_some() || self.target[..active] != self.freqs[..active]
-            {
+            let updating = self.fading
+                || self.design.is_some()
+                || self.target[..active] != self.freqs[..active];
+            if updating {
                 span = span.min(self.frames_until_update());
+            }
+            // Fill the direct head across host callbacks. Flushing early on
+            // every 65-frame callback would almost double the tail FFT count.
+            if span < DIRECT_FRAMES && self.pending < DIRECT_FRAMES {
+                span = span.min(DIRECT_FRAMES - self.pending);
+            }
+            if updating {
                 self.design_until(self.clock + span);
             }
             self.split_span(&left[offset..], &right[offset..], &mut out[offset..], span);
