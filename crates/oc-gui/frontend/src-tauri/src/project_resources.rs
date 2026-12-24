@@ -552,13 +552,27 @@ impl Collection {
         Ok(())
     }
 
+    /// Apply the same project budget to direct files, their credits and staged groups.
+    fn check_capacity(
+        &self,
+        additional_files: usize,
+        additional_bytes: usize,
+    ) -> Result<(), String> {
+        if self.files.len() + additional_files > MAX_FILES
+            || self.bytes() + additional_bytes > MAX_TOTAL_BYTES
+        {
+            return Err(format!(
+                "Save As collection exceeds {MAX_FILES} files or the 256MiB/project bound"
+            ));
+        }
+        Ok(())
+    }
+
     fn insert_credit(&mut self, path: PathBuf, credit: Vec<u8>) -> Result<(), String> {
         if self.files.contains_key(&path) {
             return Ok(());
         }
-        if self.files.len() >= MAX_FILES || self.bytes() + credit.len() > MAX_TOTAL_BYTES {
-            return Err("Save As collection exceeds its file count or 256 MiB total limit".into());
-        }
+        self.check_capacity(1, credit.len())?;
         self.files.insert(path, credit);
         Ok(())
     }
@@ -621,14 +635,15 @@ impl Collection {
             return Err(format!("{owner}: '{}' is not a file", path.display()));
         }
         let size = source.metadata().map_err(|e| e.to_string())?.len();
-        if size > resource_size_limit(path)
-            || self.files.len() >= MAX_FILES
-            || self.bytes() + size as usize > MAX_TOTAL_BYTES
-        {
-            return Err(
-                "Save As collection exceeds its file size, count, or 256 MiB total limit".into(),
-            );
+        let file_limit = resource_size_limit(path);
+        if size > file_limit {
+            return Err(format!(
+                "{owner}: '{}' exceeds the {} MiB file limit for Save As",
+                path.display(),
+                file_limit / (1024 * 1024)
+            ));
         }
+        self.check_capacity(1, size as usize)?;
         let large_credit = if size > MAX_FILE_BYTES {
             use crate::samples::credit;
             use oc_sample::store::{sample_sidecar_path, sidecar_describes_audio_size};
@@ -831,11 +846,7 @@ impl Collection {
     /// Merge a staged group, re-checking the project bounds against everything
     /// collected so far.
     fn merge(&mut self, group: Collection) -> Result<(), String> {
-        if self.files.len() + group.files.len() > MAX_FILES
-            || self.bytes() + group.bytes() > MAX_TOTAL_BYTES
-        {
-            return Err("Save As collection exceeds 64MiB/file or 256MiB/project bound".into());
-        }
+        self.check_capacity(group.files.len(), group.bytes())?;
         self.files.extend(group.files);
         self.warnings.extend(group.warnings);
         Ok(())
@@ -2139,11 +2150,25 @@ mod tests {
             .insert(Path::new("voice.bin"), "preset 'x'")
             .unwrap_err();
         assert!(error.contains("256MiB/project bound"));
+        assert_eq!(
+            collection
+                .insert_credit(PathBuf::from("voice.json"), vec![1])
+                .unwrap_err(),
+            error
+        );
+        assert!(!collection.files.contains_key(Path::new("voice.json")));
         assert!(!f.new_dir().join("voice.bin").exists());
         let mut group = Collection::new(&root);
         group
             .files
             .insert(PathBuf::from("kit.sfz"), b"sfz".to_vec());
-        assert!(collection.merge(group).is_err());
+        assert_eq!(collection.merge(group).unwrap_err(), error);
+
+        let empty = Collection::new(&root);
+        assert!(empty.check_capacity(MAX_FILES, MAX_TOTAL_BYTES).is_ok());
+        assert_eq!(
+            empty.check_capacity(1, MAX_TOTAL_BYTES + 1).unwrap_err(),
+            error
+        );
     }
 }
