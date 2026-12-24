@@ -2444,6 +2444,22 @@ fn a_failed_save_during_shutdown_keeps_the_captured_edit_eligible() {
 }
 
 #[test]
+fn desktop_dispatch_admits_clip_export_commands_without_legacy_score_writes() {
+    for name in [
+        "clip_set_export_settings",
+        "render_audio",
+        "midi_export_report",
+        "midi_export_write",
+        "export_playthrough",
+    ] {
+        assert!(clip_command(name), "desktop blocked {name}");
+    }
+    for name in ["set_export_settings", "midi_import_apply"] {
+        assert!(!clip_command(name), "desktop admitted {name}");
+    }
+}
+
+#[test]
 fn desktop_dispatch_admits_status_reads_for_clip_projects() {
     for name in ["get_audio_io", "get_midi_activity", "get_undo_state"] {
         assert!(clip_command(name), "desktop blocked {name}");

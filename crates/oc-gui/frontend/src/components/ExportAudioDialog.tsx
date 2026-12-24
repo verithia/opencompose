@@ -379,11 +379,12 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
 
   /** Write the choices where they survive a reload: the project and this device. */
   const persist = async (chosen: ExportDefaults) => {
-    saveLastUsedExport(chosen);
     try {
       await store.setExportSettings(exportSettingsFor(chosen));
+      saveLastUsedExport(chosen);
     } catch (cause) {
-      throw i18n.t("export.audio.settingsFailed", { error: String(cause) });
+      const message = typeof cause === "object" && cause && "message" in cause ? cause.message : cause;
+      throw i18n.t("export.audio.settingsFailed", { error: String(message) });
     }
   };
 
@@ -400,8 +401,8 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
     stem_name: scope() === "stems" ? stemName() || undefined : undefined,
     options: {
       container: chosen.container,
-      depth: chosen.depth,
-      dither: chosen.dither,
+      depth: chosen.container === "mp3" ? undefined : chosen.depth,
+      dither: chosen.container === "mp3" ? undefined : chosen.dither,
       flac_level: chosen.container === "flac" ? chosen.flacLevel : undefined,
       mp3_bitrate: chosen.container === "mp3" && chosen.mp3Vbr == null ? chosen.mp3Bitrate : undefined,
       mp3_vbr: chosen.container === "mp3" ? (chosen.mp3Vbr ?? undefined) : undefined,
@@ -890,7 +891,11 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
                     </div>
                     <div class="export-audio-finished-row">
                       <span>{i18n.t("export.audio.finishedSample")}</span>
-                      <strong>{formatSampleDescription(value().depth, value().sample_rate)}</strong>
+                      <strong>
+                        {value().container === "mp3"
+                          ? formatMp3Description(mp3Bitrate(), value().sample_rate, mp3Vbr())
+                          : formatSampleDescription(value().depth, value().sample_rate)}
+                      </strong>
                     </div>
                     <Show when={value().stems > 0}>
                       <div class="export-audio-finished-row">

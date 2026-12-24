@@ -326,6 +326,9 @@ export const duplicatePlacement = (placement: number, expectedRevision: number, 
       expected_revision: expectedRevision,
     },
   });
+export const clipSetExportSettings = (base: ClipBase, settings: import("../types/project").ExportSettings) =>
+  invoke<EditReply>("clip_set_export_settings", { base, settings });
+
 export const clipSetClockMap = (
   base: ClipBase,
   change: { kind: "tempo_map"; points: import("../types/project").TempoPoint[] }

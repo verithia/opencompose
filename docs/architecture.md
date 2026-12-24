@@ -167,6 +167,12 @@ writes it. The container (`wav`, `flac`, `mp3`) and its options — depth (`i16`
 bitrate or VBR quality for MP3 — come from the project's `export:` block or from
 the command line, and the same seed and length always produce the same bytes.
 
+The desktop audio dialog records the format in a clip project through a
+revision-checked edit of the project header. The edit uses the source index and
+preserves comments and unrelated fields. MP3 requests omit PCM depth and dither.
+The MIDI report and writer both read the committed playback projection and
+refuse an export if the current clip document has no playable score.
+
 ### Playthrough capture
 
 [Recording a playthrough](manual/gui.md) uses one offline mix. Its sample count
