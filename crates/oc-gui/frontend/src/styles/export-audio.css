@@ -1,34 +1,204 @@
-/* ============================================================================
-   Audio export dialog — options, progress and finished pages
-   ============================================================================ */
-
-.export-audio-dialog {
-  width: min(820px, 100%);
+/* A single column for format, processing and destination across the three exports. */
+.export-dialog {
+  --export-label: 108px;
+  width: min(584px, 100%);
+  font-size: var(--font-size-md);
+  font-variant-numeric: tabular-nums;
 }
 
-.export-audio-body {
+.export-dialog.midi-export-dialog {
+  width: min(712px, 100%);
+}
+
+.export-dialog > :is(.midi-dialog-header, .midi-dialog-footer) {
+  flex: none;
+}
+
+.export-dialog input[type="checkbox"] {
+  accent-color: var(--accent);
+}
+
+.export-dialog .midi-dialog-header {
+  align-items: center;
+  padding-block: 12px;
+}
+
+.export-heading,
+.export-choice-line,
+.export-processing,
+.export-audio-path-row {
   display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 12px 20px 16px;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  min-width: 0;
+}
+
+.export-heading .midi-dialog-subtitle {
+  margin: 0;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--font-size-sm);
+  white-space: normal;
+}
+
+.export-dialog .midi-dialog-footer {
+  flex-wrap: wrap;
+  gap: 8px;
+  max-height: 40vh;
   overflow: auto;
 }
 
-.export-audio-section {
-  display: flex;
+.export-dialog .midi-footer-status {
+  flex: 1 1 180px;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: color-mix(in srgb, var(--bg-surface) 55%, transparent);
+  align-items: flex-start;
+  gap: 3px;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
 }
 
-.export-audio-section .midi-panel-head,
-.export-audio-summary .midi-panel-head,
-.export-audio-finished .midi-panel-head {
+.export-dialog .midi-footer-status:empty {
+  display: none;
+}
+
+.export-dialog .midi-footer-actions {
+  margin-left: auto;
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.export-dialog .midi-btn-primary {
+  color: var(--bg-primary);
+}
+
+.export-audio-body {
   padding: 0;
-  border-bottom: none;
+  gap: 0;
+}
+
+.export-audio-section,
+.midi-export-options {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 20px;
+}
+
+.export-audio-section + .export-audio-section {
+  border-top: 1px solid var(--border);
+}
+
+.export-field {
+  display: grid;
+  grid-template-columns: var(--export-label) minmax(0, 1fr);
+  align-items: center;
+  gap: 8px 12px;
+  min-width: 0;
+}
+
+.export-field > .midi-field-label,
+.export-dialog .midi-inline-field {
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: inherit;
+  overflow-wrap: anywhere;
+}
+
+.export-dialog .midi-inline-field {
+  flex-wrap: wrap;
+  max-width: 100%;
+  gap: 6px 12px;
+}
+
+.export-dialog .midi-options-row {
+  gap: 8px 14px;
+}
+
+.export-audio-section .midi-options-row > :first-child > span:first-child,
+.export-audio-stem-name > span,
+.export-audio-flac-level > span:first-child {
+  width: var(--export-label);
+}
+
+.export-dialog :is(.midi-inline-field select, .export-choice-line input, .export-audio-stem-name input) {
+  font: inherit;
+  height: 29px;
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  padding: 2px 6px;
+}
+
+.export-dialog .midi-inline-field select {
+  max-width: min(190px, 100%);
+}
+
+.export-choice-line input {
+  width: 6.5em;
+}
+
+.export-choice-line .export-video-rate {
+  width: 9em;
+}
+
+.export-dialog .export-choice-line input[aria-invalid="true"] {
+  border-color: var(--meter-red);
+}
+
+.export-dialog .midi-hint,
+.export-dialog .export-audio-reason,
+.export-note,
+.export-choice-line,
+.export-audio-stem-preview {
+  font-size: var(--font-size-sm);
+  color: var(--text-secondary);
+}
+
+.export-choice-line .midi-segmented { font-size: var(--font-size-md); }
+
+.export-dialog .midi-hint,
+.export-dialog .export-audio-reason,
+.export-note {
+  margin: -3px 0 0 calc(var(--export-label) + 12px);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.export-audio-path-row {
+  flex-wrap: nowrap;
+  gap: 8px;
+}
+
+.export-audio-stem-name input {
+  flex: 1;
+}
+
+.export-audio-stem-preview {
+  margin-left: calc(var(--export-label) + 12px);
+}
+
+.export-audio-stem-preview .midi-chip {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.export-audio-body > :is(.export-audio-progress, .export-audio-finished, .export-audio-overwrite) {
+  margin: 12px 20px;
+}
+
+@media (max-width: 540px) {
+  .export-field { grid-template-columns: minmax(0, 1fr); gap: 5px; }
+  .export-track-range { grid-column: 1; }
+  .export-dialog :is(.midi-hint, .export-audio-reason, .export-note, .export-audio-stem-preview) {
+    margin-left: 0;
+  }
+  .export-audio-section, .midi-export-options { padding-inline: 12px; }
 }
 
 .export-audio-path {
@@ -39,21 +209,14 @@
   border-radius: 4px;
   background: var(--bg-primary);
   color: var(--text-secondary);
-  font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: var(--font-size-sm);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.export-audio-reason {
-  margin: 0;
+.export-audio-section .export-audio-reason[data-format] {
   color: var(--meter-yellow);
-  font-size: 10px;
-}
-
-.export-audio-format-hint {
-  margin: 0;
 }
 
 .export-audio-stem-preview {
@@ -62,36 +225,19 @@
   gap: 4px;
 }
 
-.export-audio-dither {
+.export-processing label {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   color: var(--text-secondary);
 }
 
-.export-audio-dither input:disabled + span {
+.export-processing label input:disabled + span {
   color: var(--text-muted);
 }
 
-.export-audio-summary {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: color-mix(in srgb, var(--bg-primary) 60%, transparent);
-}
-
 .export-audio-summary-line {
-  color: var(--text-secondary);
-  font-family: var(--font-mono);
-  font-size: 11px;
   overflow-wrap: anywhere;
-}
-
-.export-audio-summary-empty {
-  font-size: 11px;
 }
 
 .export-audio-overwrite {
@@ -168,7 +314,7 @@
 
 .export-audio-cancel-note {
   margin: 0;
-  font-size: 10px;
+  font-size: var(--font-size-sm);
 }
 
 .export-audio-finished {

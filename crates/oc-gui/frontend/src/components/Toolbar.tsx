@@ -43,6 +43,52 @@ const METER_DENOMINATORS = [1, 2, 4, 8, 16, 32, 64];
 export { EXPORT_DIAGNOSTICS_EVENT } from "../stores/appEvents";
 export { newProjectDialog, openFileDialog, saveAsFileDialog, saveFileDialog } from "../stores/fileDialogs";
 
+/** File and transport popovers live outside the horizontally scrolling strip. */
+function createToolbarPopover() {
+  const [open, setOpen] = createSignal(false);
+  let button: HTMLButtonElement;
+  const close = () => setOpen(false);
+  const panel = (element: HTMLDivElement) => {
+    onMount(() => {
+      const strip = button.closest(".toolbar-scroll");
+      const position = () => {
+        const anchor = button.getBoundingClientRect();
+        const rightLimit = window.innerWidth - element.offsetWidth - 8;
+        element.style.left = `${Math.max(8, Math.min(anchor.left, rightLimit))}px`;
+        element.style.top = `${anchor.bottom + 6}px`;
+        element.style.setProperty("--toolbar-room", `${Math.max(0, window.innerHeight - anchor.bottom - 14)}px`);
+      };
+      const outside = (event: PointerEvent) => {
+        const target = event.target as Node;
+        if (!button.contains(target) && !element.contains(target)) close();
+      };
+      const escape = (event: KeyboardEvent) => {
+        if (event.key !== "Escape") return;
+        event.preventDefault();
+        close();
+        button.focus();
+      };
+      position();
+      element.querySelector<HTMLButtonElement>('[role="menuitem"]:enabled')?.focus({ preventScroll: true });
+      strip?.addEventListener("scroll", position);
+      window.addEventListener("resize", position);
+      window.addEventListener("pointerdown", outside, true);
+      window.addEventListener("keydown", escape, true);
+      onCleanup(() => {
+        strip?.removeEventListener("scroll", position);
+        window.removeEventListener("resize", position);
+        window.removeEventListener("pointerdown", outside, true);
+        window.removeEventListener("keydown", escape, true);
+      });
+    });
+  };
+  return {
+    open, close, panel,
+    trigger: (element: HTMLButtonElement) => { button = element; },
+    toggle: () => setOpen((value) => !value),
+  };
+}
+
 /** Uses inline SVG icons for crisp rendering at all DPIs. */
 export function Toolbar() {
   function positionBeats() {
@@ -56,74 +102,15 @@ export function Toolbar() {
     return store.previewCursorBeats() ?? cursorBeat(state.playing, store.smoothPositionBeats(), state.position_beats);
   }
 
-  const [transportOptionsOpen, setTransportOptionsOpen] = createSignal(false);
-  const [transportOptionsPos, setTransportOptionsPos] = createSignal({ left: 0, top: 0 });
-  let transportOptionsRef: HTMLDivElement | undefined;
-  let transportOptionsButton: HTMLButtonElement | undefined;
-
-  /**
-   * The transport strip scrolls horizontally, so a popover anchored inside it
-   * would be clipped. Place it in the body at the button's rect instead.
-   */
-  function openTransportOptions() {
-    if (transportOptionsOpen()) {
-      setTransportOptionsOpen(false);
-      return;
-    }
-    const rect = transportOptionsButton?.getBoundingClientRect();
-    if (rect) {
-      const width = 280;
-      setTransportOptionsPos({
-        left: Math.max(8, Math.min(rect.left, window.innerWidth - width - 8)),
-        top: rect.bottom + 6,
-      });
-    }
-    setTransportOptionsOpen(true);
-  }
+  const transportOptions = createToolbarPopover();
+  const fileMenu = createToolbarPopover();
   const [browseOpen, setBrowseOpen] = createSignal(false);
   const [timeSigOpen, setTimeSigOpen] = createSignal(false);
   const [numeratorDraft, setNumeratorDraft] = createSignal(4);
   const [denominatorDraft, setDenominatorDraft] = createSignal(4);
-  const [fileMenuOpen, setFileMenuOpen] = createSignal(false);
   let timeSigMenuRef: HTMLDivElement | undefined;
-  let fileMenuRef: HTMLDivElement | undefined;
   let preferencesButtonRef: HTMLButtonElement | undefined;
   let browseButtonRef: HTMLButtonElement | undefined;
-
-  createEffect(() => {
-    if (!transportOptionsOpen()) return;
-    const outside = (event: PointerEvent) => {
-      if (!transportOptionsRef?.contains(event.target as Node)) setTransportOptionsOpen(false);
-    };
-    const escape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      setTransportOptionsOpen(false);
-      transportOptionsButton?.focus();
-    };
-    window.addEventListener("pointerdown", outside);
-    window.addEventListener("keydown", escape);
-    onCleanup(() => {
-      window.removeEventListener("pointerdown", outside);
-      window.removeEventListener("keydown", escape);
-    });
-  });
-
-  // Dismiss the file menu on outside pointerdown or Escape.
-  createEffect(() => {
-    if (!fileMenuOpen()) return;
-    const dismiss = (event: Event) => {
-      if (event instanceof PointerEvent && fileMenuRef?.contains(event.target as Node)) return;
-      if (event instanceof KeyboardEvent && event.key !== "Escape") return;
-      setFileMenuOpen(false);
-    };
-    window.addEventListener("pointerdown", dismiss, true);
-    window.addEventListener("keydown", dismiss, true);
-    onCleanup(() => {
-      window.removeEventListener("pointerdown", dismiss, true);
-      window.removeEventListener("keydown", dismiss, true);
-    });
-  });
 
   // Dismiss the meter popover when clicking elsewhere in the DAW.
   createEffect(() => {
@@ -295,66 +282,69 @@ export function Toolbar() {
             <rect x="4" y="9" width="7" height="4" rx="0.5" stroke="currentColor" stroke-width="1.2" fill="none"/>
           </svg>
         </button>
-        <div class="toolbar-menu" ref={fileMenuRef}>
+        <div class="toolbar-menu">
           <button
+            ref={fileMenu.trigger}
             class="toolbar-btn text-btn"
-            classList={{ active: fileMenuOpen() }}
+            classList={{ active: fileMenu.open() }}
             aria-label={i18n.t("toolbar.fileMenu")}
             aria-haspopup="menu"
-            aria-expanded={fileMenuOpen()}
-            onClick={() => setFileMenuOpen((open) => !open)}
+            aria-expanded={fileMenu.open()}
+            onClick={fileMenu.toggle}
             {...useTooltip(() => i18n.t("toolbar.fileMenu"))}
           >
             <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
               <path d="M2.5 4.5L6 8l3.5-3.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
             </svg>
           </button>
-          <Show when={fileMenuOpen()}>
-            <div class="preferences-popover toolbar-menu-popover" role="menu">
-              <button class="toolbar-menu-item" role="menuitem" onClick={() => { setFileMenuOpen(false); workspaceStore.openChooser(); }}>
-                {i18n.t("workspace.switch")}
-              </button>
-              <div class="preferences-divider" />
-              <button class="toolbar-menu-item" role="menuitem" onClick={() => { setFileMenuOpen(false); void saveAsFileDialog(); }}>
-                {i18n.t("toolbar.saveAs")}
-                <kbd>{commandBindingLabel("file.saveAs")}</kbd>
-              </button>
-              <button
-                class="toolbar-menu-item"
-                role="menuitem"
-                disabled={!store.filePath()}
-                onClick={() => { setFileMenuOpen(false); void moveProjectDialog(); }}
-              >
-                {i18n.t("command.file.moveProject")}
-              </button>
-              <div class="preferences-divider" />
-              <button
-                class="toolbar-menu-item"
-                role="menuitem"
-                disabled={!recoveryStore.available()}
-                title={recoveryStore.available() ? undefined : i18n.t("recovery.menuDisabled")}
-                onClick={() => { setFileMenuOpen(false); void recoveryStore.openDialog(); }}
-              >
-                {i18n.t("recovery.menu")}
-              </button>
-              <div class="preferences-divider" />
-              <button class="toolbar-menu-item" role="menuitem" onClick={() => { setFileMenuOpen(false); void openMidiImportDialog(); }}>
-                {i18n.t("toolbar.midiImport")}
-              </button>
-              <button class="toolbar-menu-item" role="menuitem" onClick={() => { setFileMenuOpen(false); void openAlignedStemsDialog(); }}>
-                {i18n.t("command.file.importAlignedStems")}
-              </button>
-              <button class="toolbar-menu-item" role="menuitem" onClick={() => { setFileMenuOpen(false); openMidiExportDialog(); }}>
-                {i18n.t("toolbar.midiExport")}
-              </button>
-              <button class="toolbar-menu-item export-audio-menu-item" role="menuitem" onClick={() => { setFileMenuOpen(false); openExportAudioDialog("mix"); }}>
-                {i18n.t("toolbar.exportAudio")}
-                <kbd>{commandBindingLabel("file.exportAudio")}</kbd>
-              </button>
-              <button class="toolbar-menu-item record-playthrough-menu-item" role="menuitem" onClick={() => { setFileMenuOpen(false); openPlaythroughDialog(); }}>
-                {i18n.t("toolbar.recordPlaythroughMenu")}
-              </button>
-            </div>
+          <Show when={fileMenu.open()}>
+            <Portal>
+              <div ref={fileMenu.panel} class="preferences-popover toolbar-menu-popover portalled" role="menu">
+                <button class="toolbar-menu-item" role="menuitem" onClick={() => { fileMenu.close(); workspaceStore.openChooser(); }}>
+                  {i18n.t("workspace.switch")}
+                </button>
+                <div class="preferences-divider" />
+                <button class="toolbar-menu-item" role="menuitem" onClick={() => { fileMenu.close(); void saveAsFileDialog(); }}>
+                  {i18n.t("toolbar.saveAs")}
+                  <kbd>{commandBindingLabel("file.saveAs")}</kbd>
+                </button>
+                <button
+                  class="toolbar-menu-item"
+                  role="menuitem"
+                  disabled={!store.filePath()}
+                  onClick={() => { fileMenu.close(); void moveProjectDialog(); }}
+                >
+                  {i18n.t("command.file.moveProject")}
+                </button>
+                <div class="preferences-divider" />
+                <button
+                  class="toolbar-menu-item"
+                  role="menuitem"
+                  disabled={!recoveryStore.available()}
+                  title={recoveryStore.available() ? undefined : i18n.t("recovery.menuDisabled")}
+                  onClick={() => { fileMenu.close(); void recoveryStore.openDialog(); }}
+                >
+                  {i18n.t("recovery.menu")}
+                </button>
+                <div class="preferences-divider" />
+                <button class="toolbar-menu-item" role="menuitem" onClick={() => { fileMenu.close(); void openMidiImportDialog(); }}>
+                  {i18n.t("toolbar.midiImport")}
+                </button>
+                <button class="toolbar-menu-item" role="menuitem" onClick={() => { fileMenu.close(); void openAlignedStemsDialog(); }}>
+                  {i18n.t("command.file.importAlignedStems")}
+                </button>
+                <button class="toolbar-menu-item" role="menuitem" onClick={() => { fileMenu.close(); openMidiExportDialog(); }}>
+                  {i18n.t("toolbar.midiExport")}
+                </button>
+                <button class="toolbar-menu-item export-audio-menu-item" role="menuitem" onClick={() => { fileMenu.close(); openExportAudioDialog("mix"); }}>
+                  {i18n.t("toolbar.exportAudio")}
+                  <kbd>{commandBindingLabel("file.exportAudio")}</kbd>
+                </button>
+                <button class="toolbar-menu-item record-playthrough-menu-item" role="menuitem" onClick={() => { fileMenu.close(); openPlaythroughDialog(); }}>
+                  {i18n.t("toolbar.recordPlaythroughMenu")}
+                </button>
+              </div>
+            </Portal>
           </Show>
         </div>
         <Show when={store.authored() && !workspaceStore.startSurface()}><ResourcesToggle /></Show>
@@ -459,24 +449,20 @@ export function Toolbar() {
             <path d="M6 0l1.2 4.2L11 5.4 7.4 7.2 8 12 6 9.4 4 12l.6-4.8L1 5.4l3.8-1.2L6 0z"/>
           </svg>
         </button>
-        <div class="transport-options" ref={transportOptionsRef}>
-          <button ref={transportOptionsButton} class="toolbar-btn transport-btn transport-options-toggle"
-            aria-label={i18n.t("toolbar.transportSettings")} aria-expanded={transportOptionsOpen()}
-            aria-haspopup="dialog" onClick={openTransportOptions}
+        <div class="transport-options">
+          <button ref={transportOptions.trigger} class="toolbar-btn transport-btn transport-options-toggle"
+            aria-label={i18n.t("toolbar.transportSettings")} aria-expanded={transportOptions.open()}
+            aria-haspopup="dialog" onClick={transportOptions.toggle}
             {...useTooltip(() => i18n.t("toolbar.transportSettings"))}>
             <svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor" aria-hidden="true"><circle cx="3" cy="7" r="1"/><circle cx="7" cy="7" r="1"/><circle cx="11" cy="7" r="1"/></svg>
           </button>
-          <Show when={transportOptionsOpen()}>
+          <Show when={transportOptions.open()}>
             <Portal>
             <div
-              ref={transportOptionsRef}
+              ref={transportOptions.panel}
               class="transport-options-popover portalled"
               role="dialog"
               aria-label={i18n.t("toolbar.transportSettings")}
-              style={{
-                left: `${transportOptionsPos().left}px`,
-                top: `${transportOptionsPos().top}px`,
-              }}
             >
               <strong>{i18n.t("toolbar.transportSettings")}</strong>
               <label class="transport-option-field">

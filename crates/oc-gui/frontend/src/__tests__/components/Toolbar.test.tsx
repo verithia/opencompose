@@ -100,7 +100,7 @@ describe("Toolbar", () => {
     invokeMock.mockImplementation(async (cmd: string) => cmd === "save_file" ? makeSavedFile("/new/project.ocp") : makeSnapshot());
     const view = render(() => <Toolbar />);
     fireEvent.click(view.container.querySelector('[aria-label="More file actions"]')!);
-    fireEvent.click(view.getByText("Save As…"));
+    fireEvent.click(within(document.body).getByRole("menuitem", { name: /Save As/ }));
     await vi.waitFor(() => expectInvoked("save_file", { path: "/new/project.ocp" }));
     await vi.waitFor(() => expect(store.filePath()).toBe("/new/project.ocp"));
     expect(saveDialogMock).toHaveBeenLastCalledWith(expect.objectContaining({ defaultPath: "/old/project.ocp" }));
@@ -309,12 +309,6 @@ describe("Toolbar", () => {
     expect(text).toContain("AI");
   });
 
-  it("keeps Save As in the file menu", () => {
-    const { container } = render(() => <Toolbar />);
-    fireEvent.click(container.querySelector('[aria-label="More file actions"]')!);
-    expect(container.textContent).toContain("Save As");
-  });
-
   it("switches toolbar labels to Simplified Chinese", () => {
     const { baseElement: container } = render(() => <Toolbar />);
     const preferencesBtn = container.querySelector(".preferences-btn") as HTMLButtonElement;
@@ -328,7 +322,7 @@ describe("Toolbar", () => {
     expect(container.textContent).toContain("主题");
     expect(container.textContent).toContain("变体");
     expect(container.textContent).toContain("语言");
-    expect(container.querySelector('[aria-label="导出 WAV"]')).toBeTruthy();
+    expect(container.querySelector('[aria-label="导出混音"]')).toBeTruthy();
   });
 
   it("keeps theme family, variant, and language controls in preferences", () => {
@@ -477,7 +471,15 @@ describe("Toolbar", () => {
 
   it("keeps the workspace switch, Save As, recovery and the MIDI import/export in the file menu", () => {
     const { baseElement: container } = render(() => <Toolbar />);
-    fireEvent.click(container.querySelector('[aria-label="More file actions"]')!);
+    const trigger = container.querySelector<HTMLButtonElement>('[aria-label="More file actions"]')!;
+    fireEvent.click(trigger);
+    const menu = within(container).getByRole("menu");
+    expect(menu.closest(".toolbar-scroll")).toBeNull();
+    expect(document.activeElement).toBe(menu.querySelector('[role="menuitem"]'));
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(document.activeElement).toBe(trigger);
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(trigger);
     const items = [...container.querySelectorAll(".toolbar-menu-item")].map((item) => item.textContent?.trim());
     expect(items).toEqual([
       "Switch workspace…",

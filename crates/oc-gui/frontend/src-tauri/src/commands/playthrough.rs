@@ -1,6 +1,7 @@
 //! Record Project Playthrough — deterministic timeline preview video + audio
 //! exported as MP4 from project start to end.
 
+mod encoding;
 mod recording;
 #[cfg(test)]
 mod tests;
@@ -9,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
+use encoding::{Encoding, EncodingChoices, VideoEncoder};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
@@ -25,20 +27,32 @@ use super::render::{
 const DEFAULT_WIDTH: u32 = 1280;
 const DEFAULT_HEIGHT: u32 = 720;
 const DEFAULT_FPS: u32 = 30;
-const MIN_WIDTH: u32 = 640;
-const MAX_WIDTH: u32 = 1920;
-const MIN_HEIGHT: u32 = 360;
-const MAX_HEIGHT: u32 = 1080;
+const SIZES: VideoSizes = VideoSizes {
+    min_width: 640,
+    max_width: 1920,
+    min_height: 360,
+    max_height: 1080,
+};
 const MIN_FPS: u32 = 15;
 const MAX_FPS: u32 = 60;
 const MAX_PLAYTHROUGH_SECONDS: f64 = 3600.0;
 const MAX_FFMPEG_STDERR_BYTES: usize = 8 * 1024;
 
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct VideoSizes {
+    pub min_width: u32,
+    pub max_width: u32,
+    pub min_height: u32,
+    pub max_height: u32,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub struct PlaythroughCapabilities {
     pub available: bool,
+    pub sizes: VideoSizes,
     pub encoder: Option<String>,
+    pub encoding: Option<EncodingChoices>,
     pub reason: Option<String>,
 }
 
@@ -54,6 +68,8 @@ pub struct PlaythroughRequest {
     pub height: Option<u32>,
     #[serde(default)]
     pub fps: Option<u32>,
+    #[serde(default)]
+    pub encoding: Option<Encoding>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -68,6 +84,7 @@ pub struct PlaythroughResult {
     pub frames: u64,
     pub sample_rate: u32,
     pub track_count: usize,
+    pub encoding: Encoding,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,14 +99,16 @@ impl VideoSpec {
         let width = request.width.unwrap_or(DEFAULT_WIDTH);
         let height = request.height.unwrap_or(DEFAULT_HEIGHT);
         let fps = request.fps.unwrap_or(DEFAULT_FPS);
-        if !(MIN_WIDTH..=MAX_WIDTH).contains(&width) || !width.is_multiple_of(2) {
+        if !(SIZES.min_width..=SIZES.max_width).contains(&width) || !width.is_multiple_of(2) {
             return Err(format!(
-                "video width {width} must be an even integer in {MIN_WIDTH}..={MAX_WIDTH}"
+                "video width {width} must be an even integer in {}..={}",
+                SIZES.min_width, SIZES.max_width
             ));
         }
-        if !(MIN_HEIGHT..=MAX_HEIGHT).contains(&height) || !height.is_multiple_of(2) {
+        if !(SIZES.min_height..=SIZES.max_height).contains(&height) || !height.is_multiple_of(2) {
             return Err(format!(
-                "video height {height} must be an even integer in {MIN_HEIGHT}..={MAX_HEIGHT}"
+                "video height {height} must be an even integer in {}..={}",
+                SIZES.min_height, SIZES.max_height
             ));
         }
         if !(MIN_FPS..=MAX_FPS).contains(&fps) {
@@ -118,7 +137,12 @@ fn ensure_mp4_extension(path: &Path) -> Result<(), String> {
 #[derive(Debug, Clone)]
 struct FfmpegBinary {
     path: PathBuf,
-    video_encoder: &'static str,
+    video_encoder: VideoEncoder,
+}
+
+struct Mp4Encoder {
+    binary: FfmpegBinary,
+    settings: Encoding,
 }
 
 fn candidate_ffmpeg_paths() -> &'static [&'static str] {
@@ -155,13 +179,7 @@ fn probe_ffmpeg() -> Result<FfmpegBinary, String> {
             continue;
         }
         let listing = String::from_utf8_lossy(&output.stdout);
-        let video_encoder = if listing.contains("libx264") {
-            "libx264"
-        } else if listing.contains("h264_videotoolbox") {
-            "h264_videotoolbox"
-        } else if listing.contains("mpeg4") {
-            "mpeg4"
-        } else {
+        let Some(video_encoder) = VideoEncoder::detect(&listing) else {
             continue;
         };
         return Ok(FfmpegBinary {
@@ -170,7 +188,7 @@ fn probe_ffmpeg() -> Result<FfmpegBinary, String> {
         });
     }
     Err(
-        "FFmpeg with an MP4 video encoder (such as libx264) was not found on PATH. Install FFmpeg to record a project playthrough MP4."
+        "FFmpeg with AAC and an MP4 video encoder (such as libx264) was not found on PATH. Install FFmpeg to record a project playthrough MP4."
             .to_string(),
     )
 }
@@ -181,12 +199,16 @@ pub fn playthrough_capabilities() -> PlaythroughCapabilities {
     match probe_ffmpeg() {
         Ok(bin) => PlaythroughCapabilities {
             available: true,
-            encoder: Some(bin.video_encoder.to_string()),
+            sizes: SIZES,
+            encoder: Some(bin.video_encoder.name().to_owned()),
+            encoding: Some(bin.video_encoder.choices()),
             reason: None,
         },
         Err(reason) => PlaythroughCapabilities {
             available: false,
+            sizes: SIZES,
             encoder: None,
+            encoding: None,
             reason: Some(reason),
         },
     }
@@ -238,6 +260,11 @@ async fn export_playthrough_with_ffmpeg<C: FrameSource>(
     open: impl FnOnce(CapturePlan, &CancelToken) -> Result<C, ExportError> + Send + 'static,
 ) -> Result<PlaythroughResult, ExportError> {
     let spec = VideoSpec::from_request(&request)?;
+    let encoding = ffmpeg.video_encoder.configure(request.encoding)?;
+    let encoder = Mp4Encoder {
+        binary: ffmpeg,
+        settings: encoding,
+    };
     let output_path = PathBuf::from(request.output_path.trim());
     if output_path.as_os_str().is_empty() {
         return Err("choose an output .mp4 file path".to_string().into());
@@ -284,7 +311,7 @@ async fn export_playthrough_with_ffmpeg<C: FrameSource>(
                 open,
                 &target,
                 spec,
-                &ffmpeg,
+                &encoder,
                 &*progress,
                 &checkpoint,
                 &cancel_worker,
@@ -331,6 +358,7 @@ async fn export_playthrough_with_ffmpeg<C: FrameSource>(
         frames: staged.video_frames,
         sample_rate,
         track_count,
+        encoding,
     })
 }
 
@@ -347,7 +375,7 @@ fn stage_playthrough<C: FrameSource>(
     open: impl FnOnce(CapturePlan, &CancelToken) -> Result<C, ExportError>,
     output: &Path,
     spec: VideoSpec,
-    ffmpeg: &FfmpegBinary,
+    encoder: &Mp4Encoder,
     progress: &dyn Fn(ExportPhase, f32),
     checkpoint: &dyn Fn(&str) -> Result<(), ExportError>,
     cancel: &CancelToken,
@@ -402,7 +430,7 @@ fn stage_playthrough<C: FrameSource>(
         duration_seconds,
         video_frames,
         spec,
-        ffmpeg,
+        encoder,
         &wav_path,
         &pending.path,
         progress,
@@ -445,13 +473,13 @@ fn encode_playthrough_mp4(
     duration_seconds: f64,
     video_frames: u64,
     spec: VideoSpec,
-    ffmpeg: &FfmpegBinary,
+    encoder: &Mp4Encoder,
     wav_path: &Path,
     staged_mp4: &Path,
     progress: &dyn Fn(ExportPhase, f32),
     cancel: &CancelToken,
 ) -> Result<(), ExportError> {
-    let mut command = Command::new(&ffmpeg.path);
+    let mut command = Command::new(&encoder.binary.path);
     command.args(["-y", "-hide_banner", "-loglevel", "error"]);
     if view.png_frames() {
         command.args(["-f", "image2pipe", "-vcodec", "png"]);
@@ -467,8 +495,11 @@ fn encode_playthrough_mp4(
     }
     command
         .args(["-framerate", &spec.fps.to_string(), "-i", "pipe:0", "-i"])
-        .arg(wav_path)
-        .args(["-c:v", ffmpeg.video_encoder]);
+        .arg(wav_path);
+    encoder
+        .binary
+        .video_encoder
+        .apply(&mut command, encoder.settings);
     if view.png_frames() {
         command.args([
             "-vf",
@@ -478,17 +509,10 @@ fn encode_playthrough_mp4(
             ),
         ]);
     }
-    if ffmpeg.video_encoder == "libx264" {
-        command.args(["-preset", "fast", "-crf", "20"]);
-    }
     command
         .args([
             "-pix_fmt",
             "yuv420p",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
             "-movflags",
             "+faststart",
             "-f",

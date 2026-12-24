@@ -436,6 +436,7 @@
 }
 
 .transport-options { position: relative; }
+.toolbar-menu-popover.portalled,
 .transport-options-popover.portalled {
   position: fixed;
   z-index: 10000;
@@ -445,7 +446,7 @@
   position: absolute; top: calc(100% + 8px); left: 0; z-index: 60;
   /* Rendered in the body: the transport strip scrolls, so an anchored popover
      would be clipped by its overflow. */
-  max-height: min(70vh, 520px); overflow-y: auto;
+  max-height: min(var(--toolbar-room, 70vh), 520px); overflow-y: auto;
   width: min(280px, calc(100vw - 32px)); padding: 12px;
   background: var(--bg-elevated); color: var(--text-primary);
   border: 1px solid var(--border-light); border-radius: var(--radius-md);

@@ -3,7 +3,7 @@
  * keymap, including a rebinding made while the app runs.
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { cleanup, fireEvent, render, waitFor } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render, waitFor, within } from "@solidjs/testing-library";
 import { Toolbar } from "../components/Toolbar";
 import { parseBinding } from "../stores/commands";
 import { resetAllBindings, setBinding } from "../stores/keymap";
@@ -95,7 +95,7 @@ it("requires confirmation for an aligned import and publishes the committed resu
   const view = render(() => <Toolbar />);
   const choose = () => {
     fireEvent.click(view.getByRole("button", { name: "More file actions" }));
-    fireEvent.click(view.getByRole("menuitem", { name: "Import Aligned Stems…" }));
+    fireEvent.click(within(document.body).getByRole("menuitem", { name: "Import Aligned Stems…" }));
   };
 
   choose();

@@ -101,7 +101,7 @@ ordinary edit and creates no automation lane. A parameter with no automation
 gets one on its first recorded point.
 
 The toolbar also has the file actions (new, open, save, save as, move
-project), MIDI import and export, offline render to WAV, stems export,
+project), MIDI import and export, mix and stem export (WAV, FLAC or MP3),
 **Record project playthrough** (renders a timeline preview as `.mp4` with a
 moving playhead, the tempo and meter at that position, and rendered stereo
 audio), the **AI** button and the **Preferences** button. **Preferences** opens a window
@@ -109,6 +109,31 @@ with the pages **Display** (theme family and variant), **Audio** (output device
 and live MIDI input), **Keymap** (the shortcut list), **Performance**,
 **Storage**, **Network**, **External Sources**, **AI** and **Help & About**
 (diagnostics export).
+
+The five buttons in the export group are, from left to right, **Export audio
+mix**, **Export stems**, **Record project playthrough**, **Import MIDI** and
+**Export MIDI**. The file actions menu also opens the audio, MIDI and video
+dialogs. Use the arrow keys to change a focused option, or Home and End to
+jump to the first or last available option.
+
+- In [audio export](../export-format.md), select the mix or the mix with stems,
+  choose a format and adjust its settings. Choose a destination file for a mix
+  or a folder for stems. The footer summarizes the export before you write it.
+- In [MIDI export](../midi-import-export.md), choose the tracks, file format
+  and timing resolution (PPQ). Check the channel assignments and the list of
+  data the MIDI file will omit. Choose the file when you export.
+- In **Record project playthrough**, choose 720p (default), 1080p or **Custom**.
+  For a custom frame, enter an even width of 640–1920 pixels and an even height
+  of 360–1080 pixels. For example, use 1600 × 900 or 1080 × 1080. Choose 30
+  (default) or 60 fps.
+
+With the x264 encoder, constant quality uses CRF 20 by default. Choose 23 for
+smaller files or 17 for higher quality. Other encoders offer automatic rate
+control. To set a video target, choose **Target bitrate** and enter 250–50,000
+kbps. Set the AAC target independently to 128, 192 (default), 256 or 320 kbps.
+The size estimate uses both targets and the arrangement duration. A mostly
+static picture can use far fewer bits. The finished summary shows the actual
+file size and duration alongside the settings you requested.
 
 Recording uses the editor’s timeline, track names, clip previews and toolbar.
 The app fits the track rows into the video and moves a separate playhead.

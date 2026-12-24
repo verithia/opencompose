@@ -174,6 +174,15 @@ sets the frame clock, including the release tail. A private instance of the
 editor advances to each timestamp and waits for fonts and waveform peaks.
 The encoder takes a frame before the clock advances again.
 
+The playthrough command reports the available encoder, pixel bounds, rate
+options and defaults to the dialog. It checks the requested size and rates
+again before opening a capture surface or rendering the mix. The video
+setting selects one rate policy per export. Only x264 accepts the quality
+presets. A target video bitrate excludes a quality setting, and the AAC target
+is independent. The result reports those settings alongside the byte count
+of the published file. Neither the settings nor the size estimate change the
+project or its audio export preferences.
+
 For an unscaled clip timeline on macOS, the webview reports the visible bounds,
 scroll position and playhead location. The recorder keeps one native frame.
 It shifts the scrolling rows by whole pixels and requests fresh WebKit pixels

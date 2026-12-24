@@ -351,6 +351,18 @@ describe("MidiExportDialog", () => {
     expect(await view.findByText("Written: song.mid")).toBeInTheDocument();
   });
 
+  it("refreshes the loss report after keyboard changes to the format and PPQ", async () => {
+    midiMock.report.mockResolvedValue(exportReport());
+    const view = render(() => <MidiExportDialog onClose={() => {}} />);
+    await waitFor(() => expect(midiMock.report).toHaveBeenCalled());
+    fireEvent.keyDown(view.getByRole("radio", { name: "1 · Multitrack" }), { key: "ArrowRight" });
+    fireEvent.keyDown(view.getByRole("radio", { name: "480" }), { key: "End" });
+    expect(view.getByRole("radio", { name: "960" })).toHaveFocus();
+    await waitFor(() => expect(midiMock.report).toHaveBeenLastCalledWith(
+      expect.objectContaining({ format: 0, ppq: 960 }),
+    ));
+  });
+
   it("switches to a track range and rebuilds the channel map for that selection", async () => {
     midiMock.report.mockResolvedValue(exportReport());
     const view = render(() => <MidiExportDialog onClose={() => {}} />);

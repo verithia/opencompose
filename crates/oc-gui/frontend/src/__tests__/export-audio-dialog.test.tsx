@@ -248,6 +248,12 @@ describe("audio export dialog", () => {
     await settle();
     expect(formatButton(view.container, "wav").getAttribute("aria-checked")).toBe("true");
     expect(view.container.querySelector(".export-audio-mp3-bitrate")).toBeNull();
+    expect(view.container.querySelector(".export-audio-format-hint")).toBeNull();
+    fireEvent.keyDown(formatButton(view.container, "wav"), { key: "ArrowLeft" });
+    await settle();
+    const flac = formatButton(view.container, "flac");
+    expect(flac).toHaveFocus();
+    expect(flac).toHaveAttribute("aria-checked", "true");
   });
 
   it("shows the FLAC depth, compression and dither rules and hides bitrate", async () => {

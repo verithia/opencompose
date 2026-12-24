@@ -316,9 +316,10 @@ children.
 
 ## The export dialog
 
-The GUI has one export dialog. Three actions open it: the toolbar's render
-button, **Export audio…** in the File menu, and `Cmd/Ctrl+E`. The stems button
-opens the same dialog with the scope set to **Mix + stems**.
+Open the audio export dialog with the waveform button in the toolbar,
+**Export audio…** in the file menu or `Cmd/Ctrl+E`. The stems button opens the
+same dialog with **Mix + stems** selected. [MIDI and playthrough
+export](manual/gui.md) have their own settings.
 
 In the dialog you choose the container, depth, dither, bitrate or VBR quality,
 sample rate, resampling step, loudness normalisation and stem folder. The

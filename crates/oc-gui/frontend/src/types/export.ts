@@ -151,10 +151,37 @@ export interface ExportProgress {
   elapsed_ms: number;
 }
 
+/** Rate targets describe the encoder request. The muxed file can average less. */
+export type PlaythroughVideoRate =
+  | { mode: "quality"; crf: number }
+  | { mode: "automatic" }
+  | { mode: "target"; kbps: number };
+
+export interface PlaythroughEncoding {
+  video: PlaythroughVideoRate;
+  audio_kbps: number;
+}
+
+export interface PlaythroughEncodingChoices {
+  defaults: PlaythroughEncoding;
+  quality_levels: readonly number[];
+  audio_kbps: readonly number[];
+  min_video_kbps: number;
+  max_video_kbps: number;
+  initial_video_kbps: number;
+}
+
 /** Whether this system can encode MP4 project playthrough videos. */
 export interface PlaythroughCapabilities {
   available: boolean;
   encoder?: string | null;
+  encoding: PlaythroughEncodingChoices | null;
+  sizes: {
+    min_width: number;
+    max_width: number;
+    min_height: number;
+    max_height: number;
+  };
   reason?: string | null;
 }
 
@@ -164,6 +191,7 @@ export interface PlaythroughRequest {
   width?: number;
   height?: number;
   fps?: number;
+  encoding?: PlaythroughEncoding;
 }
 
 export interface PlaythroughResult {
@@ -176,6 +204,7 @@ export interface PlaythroughResult {
   frames: number;
   sample_rate: number;
   track_count?: number;
+  encoding: PlaythroughEncoding;
 }
 
 export const PLAYTHROUGH_RESOLUTIONS = [

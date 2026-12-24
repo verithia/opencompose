@@ -501,7 +501,7 @@ export const ja = {
   "toolbar.timeSignatureInvalid": "1 小節の拍数は 1〜32 の整数、拍子の分母は 1・2・4・8・16・32・64 のいずれかです。",
   "toolbar.exportBusy": "レンダリング中…別の書き出しが実行中です。",
   "toolbar.fileMenu": "その他のファイル操作",
-  "toolbar.renderWav": "WAV 書き出し",
+  "toolbar.renderWav": "ミックスを書き出す",
   "toolbar.renderStems": "ステム書き出し…",
   "toolbar.dslEditor": "DSL エディタ (D)",
   "toolbar.aiAssistant": "AI アシスタント",
