@@ -145,34 +145,33 @@ fn fx_rack_latency_matches_the_chain() {
 }
 
 #[test]
-fn delay_time_control_follows_the_curve_map() {
-    // The stored control is not seconds: t = 2^(20x - 2).
-    for (control, seconds) in [
-        (0.0, 0.25),
-        (0.05, 0.5),
-        (0.1, 1.0),
-        (0.15, 2.0),
-        (0.2, 4.0),
-        (0.25, 8.0),
-        (0.3, 16.0),
-        (0.35, 32.0),
-    ] {
-        let measured = delay_time_seconds(control);
-        assert!(
-            (measured - seconds).abs() < 1e-12,
-            "control {control}: {measured} vs {seconds}"
-        );
+fn delay_time_matches_seconds_from_the_editor_through_the_wet_tap() {
+    let mut fx = SynthFx::new(SynthFxType::Delay);
+    assert_eq!(fx.param("time"), Some(0.25));
+    fx.set_param("mix", 1.0);
+    fx.set_param("feedback", 0.0);
+    for rate in [44_100.0, 48_000.0, 96_000.0, 192_000.0] {
+        for seconds in [0.25, MIN_DELAY_SECONDS, MAX_DELAY_SECONDS] {
+            fx.set_param("time", seconds);
+            let module = FxModule::from_patch(&fx, 0);
+            let mut state = DelayState::new();
+            state.prepare(rate);
+            let latency = (0.0625 * rate).round() as usize;
+            assert_eq!(state.latency, latency);
+            let arrival = latency + (seconds * rate).round() as usize;
+            for frame in 0..=arrival {
+                let input = if frame == 0 { 1.0 } else { 0.0 };
+                let (left, right) = state.process(input, -input, &module.values, rate);
+                let expected = if frame == arrival { 1.0 } else { 0.0 };
+                assert!(
+                    (left - expected).abs() < 1e-9 && (right + expected).abs() < 1e-9,
+                    "{rate} Hz, {seconds} s at frame {frame}"
+                );
+            }
+        }
     }
-    let mut previous = 0.0;
-    for step in 0..=100 {
-        let seconds = delay_time_seconds(step as f64 / 100.0);
-        assert!(seconds > previous);
-        previous = seconds;
-    }
-    // The line and the latency clamp the top of the curve.
-    let maximum = (DELAY_LINE_SAMPLES - DELAY_INTERP_TAPS) as f64 - 3_000.0;
-    assert!((delay_time_samples(1.0, 48_000.0) - maximum).abs() < 1e-9);
-    assert!((delay_time_samples(0.0, 48_000.0) - 12_000.0).abs() < 1e-9);
+    assert_eq!(delay_time_seconds(0.0), MIN_DELAY_SECONDS);
+    assert_eq!(delay_time_seconds(2.0), MAX_DELAY_SECONDS);
 }
 
 #[test]
@@ -239,7 +238,7 @@ fn delay_feedback_is_linear_in_the_control() {
     let steady = |feedback: f64| {
         let mut chain = SynthFxChain::new();
         let mut fx = SynthFx::new(SynthFxType::Delay);
-        fx.set_param("time", 0.0); // 0.25 s
+        fx.set_param("time", 0.25);
         fx.set_param("feedback", feedback);
         fx.set_param("tone", 1.0);
         fx.set_param("mix", 1.0);
@@ -268,7 +267,7 @@ fn delay_reports_its_latency_and_delays_the_dry_path() {
     let run = |mix: f64| {
         let mut chain = SynthFxChain::new();
         let mut fx = SynthFx::new(SynthFxType::Delay);
-        fx.set_param("time", 0.05); // 0.5 s
+        fx.set_param("time", 0.5);
         fx.set_param("feedback", 0.0);
         fx.set_param("mix", mix);
         chain.sync_from_patch(&[fx]);
@@ -296,11 +295,11 @@ fn delay_staging_keeps_the_dry_until_the_wet_arrives() {
     // The dry trim compensates a wet power that is not there yet, so an
     // impulse keeps all but the wet control's committed share.
     let latency = delay_latency_samples(48_000.0);
-    let echo = (delay_time_seconds(0.05) * 48_000.0) as usize;
+    let echo = (delay_time_seconds(0.5) * 48_000.0) as usize;
     for mix in [0.184, 0.403, 0.75, 1.0] {
         let mut chain = SynthFxChain::new();
         let mut fx = SynthFx::new(SynthFxType::Delay);
-        fx.set_param("time", 0.05);
+        fx.set_param("time", 0.5);
         fx.set_param("feedback", 0.0);
         fx.set_param("mix", mix);
         chain.sync_from_patch(&[fx]);
@@ -375,7 +374,7 @@ fn power_split_kills_the_dry_at_full_wet() {
 fn delay_tail_decays_to_silence() {
     let mut chain = SynthFxChain::new();
     let mut fx = SynthFx::new(SynthFxType::Delay);
-    fx.set_param("time", 0.05); // 0.5 s
+    fx.set_param("time", 0.5);
     fx.set_param("feedback", 0.2);
     fx.set_param("mix", 1.0);
     chain.sync_from_patch(&[fx]);
@@ -1035,7 +1034,7 @@ fn delay_full_wet_is_level_neutral() {
     fn probe(mix: f64) -> f64 {
         let mut chain = SynthFxChain::new();
         let mut fx = SynthFx::new(SynthFxType::Delay);
-        fx.set_param("time", 0.0); // 0.25 s
+        fx.set_param("time", 0.25);
         fx.set_param("feedback", 0.0);
         fx.set_param("tone", 1.0);
         fx.set_param("mix", mix);
@@ -1147,7 +1146,7 @@ fn chorus_live_feedback_changes_stay_bounded_and_recover() {
 
     let peak = 0.01 * SQRT_2 / (1.0 - 0.9) + 1e-9;
     for block in 0..96 {
-        let feedback = [0.299, 0.3, 0.301, 0.7071, 0.9, 1.0][block % 6];
+        let feedback = [0.299, 0.3, 0.301, std::f64::consts::FRAC_1_SQRT_2, 0.9, 1.0][block % 6];
         chain.set_module_param(0, "feedback", feedback);
         for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             chain.set_module_param(0, "feedback", invalid);

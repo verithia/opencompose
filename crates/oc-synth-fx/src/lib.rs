@@ -27,16 +27,21 @@ pub const MAX_SYNTH_FX: usize = 16;
 pub(crate) const MAX_FX_VALUE_SLOTS: usize = 40;
 /// Largest sample rate the preallocated time-effect buffers are sized for.
 pub const MAX_FX_SAMPLE_RATE: f64 = 96_000.0;
-/// Longest delay time the preallocated lines can represent.
+/// Shortest rack Delay time exposed in seconds.
+pub const MIN_DELAY_SECONDS: f64 = 0.01;
+/// Longest rack Delay time exposed in seconds.
 pub const MAX_DELAY_SECONDS: f64 = 1.2;
 const INITIAL_TIME_INSTANCES: usize = 2;
 const MAX_DELAY_SAMPLES: usize = 115_204; // 1.2 s at 96 kHz
-/// Delay line length per channel: 2^21 samples, 43.7 s at 48 kHz.
-const DELAY_LINE_SAMPLES: usize = 1 << 21;
-/// Reported delay latency: 62.5 ms, rounded to whole samples.
+/// Cover the highest export rate without allocating when the rate changes.
+const DELAY_MAX_RATE: usize = 192_000;
+/// Reported delay latency in seconds, rounded to whole samples.
 const DELAY_LATENCY_SECONDS: f64 = 0.0625;
-const DELAY_LATENCY_MAX_SAMPLES: usize = 6_000; // 62.5 ms at 96 kHz
+const DELAY_LATENCY_MAX_SAMPLES: usize = (DELAY_LATENCY_SECONDS * DELAY_MAX_RATE as f64) as usize;
 const DELAY_INTERP_TAPS: usize = 8;
+const DELAY_LINE_SAMPLES: usize = (MAX_DELAY_SECONDS * DELAY_MAX_RATE as f64) as usize
+    + DELAY_LATENCY_MAX_SAMPLES
+    + DELAY_INTERP_TAPS;
 const DELAY_INTERP_PHASES: usize = 256;
 const MAX_PREDELAY_SAMPLES: usize = 19_204; // 0.2 s at 96 kHz
 const MAX_CHORUS_SAMPLES: usize = 5_764; // 60 ms at 96 kHz
@@ -1745,10 +1750,9 @@ fn mix_stereo(left: f64, right: f64, wet_left: f64, wet_right: f64, mix: f64) ->
     )
 }
 
-/// Time control maps to seconds through `t = 2^(20x - 2)`, so 0.05/0.1/0.2
-/// give 0.5/1/4 s. See docs/fx-delay-distortion.md.
-fn delay_time_seconds(control: f64) -> f64 {
-    2f64.powf(20.0 * control.clamp(0.0, 1.0) - 2.0)
+/// Native patches, live controls and the editor all store seconds.
+fn delay_time_seconds(seconds: f64) -> f64 {
+    seconds.clamp(MIN_DELAY_SECONDS, MAX_DELAY_SECONDS)
 }
 
 /// Time control in samples, clamped to the preallocated line and the latency.
