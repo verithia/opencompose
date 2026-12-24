@@ -797,6 +797,13 @@ impl MultibandCrossover {
         self.linear.frames_until_update()
     }
 
+    pub(crate) fn linear_parameter_clock(&self) -> (u32, u32) {
+        (
+            self.linear.frames_until_update() as u32,
+            linear::CONTROL_FRAMES as u32,
+        )
+    }
+
     /// Split one block for `Linear` mode. `out` uses a
     /// `[band][channel][LINEAR_MAX_BLOCK]` layout.
     pub fn linear_split(&mut self, left: &[f64], right: &[f64], out: &mut [f64], frames: usize) {

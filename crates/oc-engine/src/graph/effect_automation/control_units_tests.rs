@@ -189,6 +189,60 @@ mod control_units_tests {
     }
 
     #[test]
+    fn clocked_crossover_matches_dense_writes_through_a_clipped_sweep() {
+        use oc_dsp::multiband::MultibandCompressor;
+        let clock =
+            Arc::new(ProjectClock::new(&project("@project\n  tempo: 120\n").properties).unwrap());
+        let name = "crossover_1";
+        let mut sweep = lane(
+            name,
+            960,
+            &[
+                (BarBeat::new(1, 1, 2), ParamValue::Number(100.0)),
+                (BarBeat::new(1, 1, 170), ParamValue::Number(430.0)),
+            ],
+        );
+        sweep.time_range = Some(TimeRange {
+            start: BarBeat::new(1, 1, 2),
+            end: BarBeat::new(1, 1, 141),
+        });
+        let compile = || compile_lane(name, &sweep, None, &clock, RATE, "master", 0).unwrap();
+        let mut oracle = compile();
+        let device = || {
+            let mut fx = MultibandCompressor::new(RATE);
+            fx.set_param("phase_mode", 2.0);
+            fx.set_param("band1_solo", 1.0);
+            fx
+        };
+        let mut dense = device();
+        dense.prepare_parameter(name);
+        let mut sparse =
+            AutomatedEffect::new(Box::new(device()), vec![compile()], RATE, None, clock).unwrap();
+        assert_eq!(sparse.parameter_clock("band1_makeup"), None);
+        let mut writes = 0;
+        let mut position = 0;
+        for frames in [137, 512, 1181, 100, 1137, 991, 2011] {
+            let mut a: Vec<f32> = (0..frames * 2)
+                .map(|i| (i as f32 * 0.03).sin() * 0.4)
+                .collect();
+            let mut b = a.clone();
+            for offset in 0..frames {
+                if let Some(value) = oracle.next_value(None, None) {
+                    assert!(dense.queue_param_at(name, value, offset));
+                }
+            }
+            dense.process(&mut a, RATE);
+            let count = crate::test_alloc::operations(|| sparse.process(&mut b, RATE));
+            assert_eq!(count, 0);
+            assert_eq!(a, b, "clock drift after {position} frames");
+            assert_eq!(dense.get_param(name), sparse.get_param(name));
+            position += frames;
+            writes += sparse.events.len();
+        }
+        assert!((5..30).contains(&writes), "wrote {writes} points");
+    }
+
+    #[test]
     fn multiband_crossover_automation_moves_every_split_without_changing_latency() {
         for phase in ["minimum", "dynamic", "linear"] {
             for (band, splits, destination, probe) in [

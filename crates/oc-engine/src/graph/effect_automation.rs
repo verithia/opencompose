@@ -543,6 +543,8 @@ impl AutomatedEffect {
                     .push(lane.touch.plan(status, span as u32, sample_rate));
             }
 
+            // Multiple writers to one parameter require their original order.
+            let independent = self.static_parameters.len() == self.lanes.len();
             for (index, lane) in self.lanes.iter_mut().enumerate() {
                 let plan = self.plans[index];
                 if let TouchPlan::Hand(hand) = plan {
@@ -568,6 +570,26 @@ impl AutomatedEffect {
                         continue;
                     }
                 }
+                // A sample-and-hold control only observes its own clock edges.
+                // Preserve the first and last active writes for initial state,
+                // clipped lanes, and readback across arbitrary block boundaries.
+                // Stateful sources and hand-back must still advance every frame.
+                let clock = if independent
+                    && matches!(plan, TouchPlan::Lane)
+                    && lane.link.is_none()
+                    && lane.smoothing.is_none()
+                    && let Some(curve) = lane.input.timeline()
+                    && !curve.is_lfo()
+                    && let Some((first, period)) = self.inner.parameter_clock(lane.setter())
+                    && period > 1
+                {
+                    let end = curve
+                        .end_sample_exclusive()
+                        .map_or(span, |end| end.saturating_sub(at).min(span));
+                    Some((u64::from(first), u64::from(period), end))
+                } else {
+                    None
+                };
                 let mut next_step = 0;
                 while next_step < span {
                     let step = next_step;
@@ -596,6 +618,19 @@ impl AutomatedEffect {
                             lane.applied = Some(value);
                         }
                         continue;
+                    }
+                    if let Some((first, period, end)) = clock {
+                        let here = offset + step;
+                        let next = if here < first {
+                            first
+                        } else {
+                            here + period - (here - first) % period
+                        };
+                        let until = (next - offset).min(end.saturating_sub(1));
+                        if until > next_step {
+                            lane.hold(until - next_step);
+                            next_step = until;
+                        }
                     }
                     if lane.applied != Some(lane_value) {
                         events.push((offset + step, index, lane_value));
@@ -997,6 +1032,10 @@ impl AudioEffect for AutomatedEffect {
 
     fn queue_param_at(&mut self, name: &str, value: f64, sample_offset: u32) -> bool {
         self.inner.queue_param_at(name, value, sample_offset)
+    }
+
+    fn parameter_clock(&self, name: &str) -> Option<(u32, u32)> {
+        self.inner.parameter_clock(name)
     }
 
     fn supports_param_offsets(&self) -> bool {

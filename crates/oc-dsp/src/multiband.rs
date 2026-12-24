@@ -1092,6 +1092,11 @@ impl AudioEffect for MultibandCompressor {
         None
     }
 
+    fn parameter_clock(&self, name: &str) -> Option<(u32, u32)> {
+        (self.supports_param_offsets() && crossover_frequency_index(name).is_some())
+            .then(|| self.crossover.linear_parameter_clock())
+    }
+
     fn supports_param_offsets(&self) -> bool {
         self.phase.is_linear() && !self.linear_lanes.is_empty()
     }

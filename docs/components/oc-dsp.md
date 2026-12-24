@@ -85,6 +85,14 @@ a 4,096-point complex transform and recovers just the taps the window uses.
 It shares the convolution plan and scratch. The grid and FIR length stay
 fixed. Reset cancels unfinished work and invalidates any live response.
 
+The processor reports its block-relative observation clock through
+`AudioEffect::parameter_clock` for linear crossover frequencies. A single
+unsmoothed envelope writes at clock edges and at the boundaries of its
+active span. Other parameters, layered writers, control links, LFOs and
+hand-back fades keep their regular evaluation. A new device has no clock
+by default. Clocked devices must give identical output and final parameter
+values to dense writes even when a block splits a sweep.
+
 At the next boundary the splitter flushes pending input with the previous
 response pair and installs the complete bank. Short blocks pack left and
 right into the real and imaginary parts of one transform. A blend uses one
@@ -93,6 +101,12 @@ returns only the outputs the caller has yet to receive. Earlier outputs
 have already been evaluated directly. A caller without a preparation pass
 or with a different first automation point pays for the initial design on
 the first input block.
+
+The initial design keeps the reference transform. Moving banks prepare
+all but the highest band and recover that band from the delayed input
+minus the others. They reuse the prepared SIMD transform scratch for
+convolution. The output consumes only the prefix and overlap needed by
+the current block.
 
 The [crossover timing contract](../multiband.md#moving-a-crossover) applies
 to one-frame processing, normal host buffers and offline renders. Tests check

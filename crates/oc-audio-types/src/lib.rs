@@ -529,6 +529,15 @@ pub trait AudioEffect: Send {
         false
     }
 
+    /// Optional sample-and-hold clock for an offset-capable control. Returns
+    /// the block-relative first positive observation and its period in frames.
+    /// Keep the first value and the last write of every active span as well.
+    /// Only stateless writers may skip intervening points. By default every
+    /// input frame matters.
+    fn parameter_clock(&self, _name: &str) -> Option<(u32, u32)> {
+        None
+    }
+
     /// Largest block this device accepts in one processing call; `u32::MAX`
     /// when it has no fixed limit.
     fn max_block_frames(&self) -> u32 {

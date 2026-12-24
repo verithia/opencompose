@@ -5235,6 +5235,10 @@ impl AudioEffect for ControlEffect {
     fn queue_param_at(&mut self, name: &str, value: f64, sample_offset: u32) -> bool {
         self.inner.queue_param_at(name, value, sample_offset)
     }
+    fn parameter_clock(&self, name: &str) -> Option<(u32, u32)> {
+        self.inner.parameter_clock(name)
+    }
+
     fn supports_param_offsets(&self) -> bool {
         self.inner.supports_param_offsets()
     }
