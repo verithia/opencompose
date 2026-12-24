@@ -6,7 +6,7 @@ use crate::commands::notes::rename_pattern_blocking;
 
 use super::support::*;
 
-const SOURCE: &str = r#"@ocp "0.2.0"
+const SOURCE: &str = r#"@ocp "0.1.0"
 @project "pattern rename"
   tempo: 120
   time_signature: 4/4

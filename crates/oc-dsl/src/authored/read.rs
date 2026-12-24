@@ -134,7 +134,10 @@ impl Reader {
             let keyword = s.split_whitespace().next().unwrap();
             match keyword {
                 "@ocp" if index == 0 => {
-                    p.version = Some(quoted(leaf(line)?[4..].trim())?);
+                    let raw = leaf(line)?[4..].trim();
+                    p.version = Some(quoted(raw).map_err(|_| {
+                        Issue(s, D::Version(crate::version::VersionError::Declaration))
+                    })?);
                     self.record(line, Owner::Version);
                 }
                 "@project" if !project => {
@@ -166,7 +169,13 @@ impl Reader {
                         .push(mixer::link(&mut self.lengths, &mut self.budget, line)?);
                     self.record(line, Owner::Link(p.controls.links.len() - 1));
                 }
-                "@project" | "@master" | "@ocp" => return Err(duplicate(keyword)),
+                "@ocp" => {
+                    return Err(Issue(
+                        s,
+                        D::Version(crate::version::VersionError::Declaration),
+                    ));
+                }
+                "@project" | "@master" => return Err(duplicate(keyword)),
                 _ => return Err(reject(s)),
             }
         }

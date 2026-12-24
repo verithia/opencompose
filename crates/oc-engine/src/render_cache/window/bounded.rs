@@ -1,5 +1,6 @@
 //! Qualified partial timelines, separate from the complete render cache.
 use super::*;
+use oc_dsl::ast::ProjectWire;
 use std::fmt::Write;
 
 const AUDIO_BUDGET: usize = 128 * 1024 * 1024;
@@ -82,11 +83,45 @@ impl std::fmt::Write for MetadataBudget {
 /// Position equality allows a canonical round trip in *default* meter.
 /// The wire shape also retains the actual expressions and subdivisions,
 /// which can resolve differently under another meter or lane PPQ. Keep the
-/// typed check for fields omitted from the wire representation.
+/// typed check for fields omitted from the wire representation. Admitted
+/// projects compare their resolved rules independently of the header spelling.
 pub(in crate::render_cache) fn same_project(saved: &Project, requested: &Project) -> bool {
-    saved == requested
-        && serde_json::to_vec(saved)
-            .is_ok_and(|wire| serde_json::to_vec(requested).is_ok_and(|other| wire == other))
+    let Project {
+        name,
+        ocp_version: _,
+        properties,
+        presets,
+        tracks,
+        patterns,
+        buses,
+        master,
+        sections,
+        markers,
+        groups,
+    } = saved;
+    if !oc_dsl::version::same_rules(
+        saved.ocp_version.as_deref(),
+        requested.ocp_version.as_deref(),
+    ) || name != &requested.name
+        || properties != &requested.properties
+        || presets != &requested.presets
+        || tracks != &requested.tracks
+        || patterns != &requested.patterns
+        || buses != &requested.buses
+        || master != &requested.master
+        || sections != &requested.sections
+        || markers != &requested.markers
+        || groups != &requested.groups
+    {
+        return false;
+    }
+
+    fn witness(project: &Project) -> serde_json::Result<Vec<u8>> {
+        let mut wire = ProjectWire::from(project);
+        wire.ocp_version = None;
+        serde_json::to_vec(&wire)
+    }
+    witness(saved).is_ok_and(|wire| witness(requested).is_ok_and(|other| wire == other))
 }
 
 fn eligible(project: &Project, selected: Option<&[usize]>) -> bool {
@@ -416,7 +451,7 @@ mod tests {
     use super::*;
     fn project() -> Project {
         oc_dsl::parse(
-            r#"@ocp "0.2.0"
+            r#"@ocp "0.1.0"
 @project "Bounded cache"
   tempo: 120
 @preset a
@@ -463,6 +498,41 @@ mod tests {
                 request,
             )
             .unwrap()
+    }
+
+    #[test]
+    fn bounded_cache_reuses_resolved_rules_and_refuses_unsupported_headers() {
+        let mut project = project();
+        let assumed = oc_dsl::version::resolve(None).unwrap().number();
+        project.ocp_version = Some(assumed.into());
+        let mut cache = RenderCache::new();
+        let first = range(&mut cache, &project, request(None));
+        assert!(!first.cache_hit);
+        assert!(cache.has_bounded_range());
+        let before = cache.render_counters();
+        for header in [Some(assumed), None] {
+            project.ocp_version = header.map(str::to_owned);
+            let next = range(&mut cache, &project, request(None));
+            assert!(next.cache_hit, "version declaration {header:?}");
+            assert_eq!(next.audio, first.audio);
+        }
+        assert_eq!(
+            cache.render_counters().source_renders,
+            before.source_renders
+        );
+
+        project.ocp_version = Some("999.0.0".into());
+        let error = cache
+            .render_range(
+                &project,
+                Path::new("unused.sf2"),
+                8000,
+                &mut HashMap::new(),
+                request(None),
+            )
+            .unwrap_err();
+        assert!(error.contains("@ocp"), "{error}");
+        assert!(!cache.retains_range_audio());
     }
 
     #[test]

@@ -4,7 +4,7 @@ use super::super::*;
 use std::collections::HashMap;
 use std::path::Path;
 
-const MASTER: &str = r#"@ocp "0.2.0"
+const MASTER: &str = r#"@ocp "0.1.0"
 
 @project "solo"
   tempo: 120
@@ -29,7 +29,7 @@ const MASTER: &str = r#"@ocp "0.2.0"
     E4 w mf
 "#;
 
-const BUS: &str = r#"@ocp "0.2.0"
+const BUS: &str = r#"@ocp "0.1.0"
 
 @project "solo bus"
   tempo: 120
@@ -193,7 +193,7 @@ fn a_soloed_track_with_no_peers_still_plays() {
 
 /// Two sources into `bus_a`, which fans out to `main` (then `side`) and to the
 /// `reverb` return; `src_c` feeds only the reverb and `src_d` feeds no bus.
-const MODES: &str = r#"@ocp "0.2.0"
+const MODES: &str = r#"@ocp "0.1.0"
 
 @project "solo modes"
   tempo: 120

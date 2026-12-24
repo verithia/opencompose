@@ -20,7 +20,7 @@ use oc_audio::audio_io::{
 use crate::input::{InputPort, InputSlot, MonitorOnlyOutput, MonitorSource};
 use serde::Serialize;
 
-use oc_dsl::ast::{BarBeat, MixState, Project};
+use oc_dsl::ast::{BarBeat, MixState, PresetDef, Project};
 use oc_dsl::authored::lowering::ScoreDelta;
 use oc_engine::render_cache::RenderCache;
 
@@ -110,6 +110,11 @@ pub enum PlaybackState {
     Paused,
     /// Stopped / not enabled — cursor at 0, needs render to start
     Stopped,
+}
+
+pub(crate) struct InheritedSynthAudition {
+    preset: PresetDef,
+    resolved: Result<PresetDef, String>,
 }
 
 pub struct AudioState {
@@ -4160,15 +4165,34 @@ impl AudioState {
 
     /// Retire a loaded child when only its inherited patch changed.
     pub(crate) fn invalidate_inherited_live_synth(&mut self, before: &Project, after: &Project) {
-        let Some(name) = self.live_synth.as_deref() else {
-            return;
-        };
-        let previous = before.presets.iter().find(|preset| preset.name == name);
-        let current = after.presets.iter().find(|preset| preset.name == name);
-        if current.is_some_and(|preset| preset.extends.is_some())
-            && previous == current
-            && oc_dsl::preset::resolve_preset(&before.presets, name)
-                != oc_dsl::preset::resolve_preset(&after.presets, name)
+        if let Some(before) = self.capture_inherited_synth(before) {
+            self.invalidate_changed_synth_inheritance(before, after);
+        }
+    }
+
+    pub(crate) fn capture_inherited_synth(
+        &self,
+        project: &Project,
+    ) -> Option<InheritedSynthAudition> {
+        let name = self.live_synth.as_deref()?;
+        let preset = project
+            .presets
+            .iter()
+            .find(|preset| preset.name == name && preset.extends.is_some())?;
+        Some(InheritedSynthAudition {
+            preset: preset.clone(),
+            resolved: oc_dsl::preset::resolve_preset(&project.presets, name),
+        })
+    }
+
+    pub(crate) fn invalidate_changed_synth_inheritance(
+        &mut self,
+        before: InheritedSynthAudition,
+        project: &Project,
+    ) {
+        if let Some(after) = self.capture_inherited_synth(project)
+            && before.preset == after.preset
+            && before.resolved != after.resolved
         {
             self.end_live_synth();
         }

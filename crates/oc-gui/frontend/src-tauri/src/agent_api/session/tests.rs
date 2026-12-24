@@ -21,7 +21,7 @@ use tauri::test::{MockRuntime, mock_builder, mock_context, noop_assets};
 mod desktop_permit;
 
 const CLIPS: &str = include_str!("../../../../src/ai/clip-example.ocp");
-const SCORE: &str = "@project \"Score\"\n  tempo: 120\n";
+const SCORE: &str = "@ocp \"0.1.0\"\n@project \"Score\"\n  tempo: 120\n";
 struct Rig {
     host: Host,
     app: tauri::AppHandle<MockRuntime>,
@@ -233,6 +233,43 @@ fn publication_retries_at_the_exact_destination_without_another_undo() {
     assert_eq!(settled["outcome"]["persisted"]["state"], "done");
     assert_eq!(fs::read_to_string(original).unwrap(), CLIPS);
     assert_eq!(rig.revision(), revision + 1);
+}
+
+#[test]
+fn standalone_publishes_the_missing_header_in_the_receipt_and_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = CLIPS.split_once('\n').unwrap().1;
+    fs::write(dir.path().join("headerless.ocp"), source).unwrap();
+    let rig = Rig::with_project(dir.path(), true, None, "headerless.ocp");
+    assert_eq!(rig.source(), source);
+    let revision = rig.revision();
+    let next = source.replace("First pass", "Saved");
+    let request =
+        json!({"action":"invoke","id":"first-save","calls":[edit(source,&next,revision)]});
+    receipt::FAIL_ACK.set(true);
+    let first = rig.send(request.clone());
+    assert_eq!(first["outcome"]["persisted"]["state"], "done", "{first}");
+    assert_eq!(
+        first["outcome"]["acknowledged"]["state"], "failed",
+        "{first}"
+    );
+    let stamped = format!("@ocp \"{}\"\n{next}", oc_dsl::DSL_VERSION);
+    assert_eq!(rig.source(), stamped);
+    assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), stamped);
+    assert_eq!(
+        first["content_epoch"],
+        rig.state().lock_inner().content_epoch
+    );
+    assert_eq!(rig.revision(), revision + 1);
+
+    let session = rig.binding.session.clone();
+    drop(rig);
+    let reopened = Rig::with_project(dir.path(), true, Some(session), "headerless.ocp");
+    let settled = reopened.send(request);
+    assert_eq!(settled["ok"], true, "{settled}");
+    assert_eq!(settled["outcome"]["persisted"]["state"], "done");
+    assert_eq!(reopened.source(), stamped);
+    assert_eq!(reopened.state().lock_inner().undo.applied_level(), 1);
 }
 
 #[test]
@@ -558,7 +595,10 @@ fn clip_base_accepts_small_edit_and_refuses_mixed_stale_or_oversized_requests() 
 #[test]
 fn a_small_agent_edit_does_not_republish_unrelated_project_diagnostics() {
     let dir = tempfile::tempdir().unwrap();
-    let mut source = String::from("@preset p | source: vst3, plugin: \"instrument\"\n");
+    let mut source = format!(
+        "@ocp \"{}\"\n@preset p | source: vst3, plugin: \"instrument\"\n",
+        oc_dsl::DSL_VERSION
+    );
     for i in 0..50 {
         source.push_str(&format!(
             "@clip c{i} | length: 257/256q\n  - i | preset: p\n    C4 q\n"

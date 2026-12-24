@@ -16,7 +16,7 @@ use crate::ast::{
     Bus, ClipGroup, Marker, Master, PatternDef, PresetDef, ProjectProperties, Section, Track,
 };
 
-use super::{OrderedAudioClip, PatchOp, ProjectHeader, ProjectPatch};
+use super::{OrderedAudioClip, PatchOp, ProjectHeader, ProjectPatch, TrackAutomationEdit};
 
 /// One side of a subtree edit: an addition, a removal, or both old and new
 /// values of the same key.
@@ -86,6 +86,7 @@ subtree_kinds! {
     Preset(PresetDef),
     Pattern(PatternDef),
     Track(Track),
+    TrackAutomation(TrackAutomationEdit),
     Bus(Bus),
     Master(Option<Master>),
     Sections([Section]),
@@ -135,6 +136,7 @@ enum Key<'a> {
     Preset(&'a str),
     Pattern(&'a str),
     Track(&'a str),
+    TrackAutomation(&'a str, &'a str),
     Bus(&'a str),
     Master,
     Sections,
@@ -152,6 +154,9 @@ fn key<'a>(op: &'a PatchOp) -> Option<Key<'a>> {
         PatchOp::SetPattern(pattern) => Some(Key::Pattern(&pattern.name)),
         PatchOp::RemovePattern(name) => Some(Key::Pattern(name)),
         PatchOp::SetTrack { track, .. } => Some(Key::Track(&track.name)),
+        PatchOp::SetTrackAutomation(edit) => {
+            Some(Key::TrackAutomation(&edit.track_name, &edit.param))
+        }
         PatchOp::RemoveTrack(_) => None,
         PatchOp::SetBus(bus) => Some(Key::Bus(&bus.name)),
         PatchOp::RemoveBus(name) => Some(Key::Bus(name)),
@@ -174,6 +179,7 @@ fn node<'a>(op: &'a PatchOp) -> Option<Node<'a>> {
         PatchOp::SetPreset(preset) => Some(Node::Preset(preset)),
         PatchOp::SetPattern(pattern) => Some(Node::Pattern(pattern)),
         PatchOp::SetTrack { track, .. } => Some(Node::Track(track)),
+        PatchOp::SetTrackAutomation(edit) => Some(Node::TrackAutomation(edit)),
         PatchOp::SetBus(bus) => Some(Node::Bus(bus)),
         PatchOp::SetMaster(master) => Some(Node::Master(master)),
         PatchOp::SetSections(sections) => Some(Node::Sections(sections)),

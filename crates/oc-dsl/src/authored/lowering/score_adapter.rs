@@ -267,6 +267,7 @@ impl CheckedProject<'_> {
     ) -> Result<score::Project> {
         crate::probe::record(crate::probe::Stage::Lowering);
         let project = self.document;
+        crate::version::resolve(project.version.as_deref())?;
         let properties = project.properties();
         let clock = Clock::new(&properties)?;
         let swing = swing::Grid::from_properties(&properties);

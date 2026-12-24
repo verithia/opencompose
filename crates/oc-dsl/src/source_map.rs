@@ -32,7 +32,6 @@ pub enum ProjectField {
     Mpe,
     Export,
     LiveResample,
-    AutomationNormalization,
     PictureClock,
     TempoMap,
     TimeSignatureMap,
@@ -94,6 +93,7 @@ pub enum SourcePart {
         lane: usize,
         point: usize,
     },
+    AutomationLane(usize),
     Controller {
         container: EventContainer,
         index: usize,

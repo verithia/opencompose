@@ -11,7 +11,7 @@ use crate::state::AppState;
 use super::support::{TempDir, state_with_project};
 
 /// Three notes a 1/4 grid moves, inside a four-bar phrase.
-const PHRASE: &str = r#"@ocp "0.2.0"
+const PHRASE: &str = r#"@ocp "0.1.0"
 @project "batch tools fixture"
   tempo: 120
   time_signature: 4/4
@@ -23,7 +23,7 @@ const PHRASE: &str = r#"@ocp "0.2.0"
 "#;
 
 /// Short notes with room between them, so legato has somewhere to reach.
-const SHORT: &str = r#"@ocp "0.2.0"
+const SHORT: &str = r#"@ocp "0.1.0"
 @project "legato fixture"
   tempo: 120
   time_signature: 4/4
@@ -35,7 +35,7 @@ const SHORT: &str = r#"@ocp "0.2.0"
 "#;
 
 /// One note near the phrase end, where an amount has to stop.
-const LAST: &str = r#"@ocp "0.2.0"
+const LAST: &str = r#"@ocp "0.1.0"
 @project "legato end fixture"
   tempo: 120
   time_signature: 4/4
@@ -45,7 +45,7 @@ const LAST: &str = r#"@ocp "0.2.0"
 "#;
 
 /// A phrase half a quarter long, shorter than a 1/4 grid step.
-const SHORT_PHRASE: &str = r#"@ocp "0.2.0"
+const SHORT_PHRASE: &str = r#"@ocp "0.1.0"
 @project "short phrase fixture"
   tempo: 120
   time_signature: 4/4
@@ -55,7 +55,7 @@ const SHORT_PHRASE: &str = r#"@ocp "0.2.0"
 "#;
 
 /// Two phrases on one track, so one gesture has to cover both.
-const TWO_PHRASES: &str = r#"@ocp "0.2.0"
+const TWO_PHRASES: &str = r#"@ocp "0.1.0"
 @project "two phrase fixture"
   tempo: 120
   time_signature: 4/4
@@ -67,7 +67,7 @@ const TWO_PHRASES: &str = r#"@ocp "0.2.0"
 "#;
 
 /// A phrase two bars long, with a note that reaches its end.
-const AT_END: &str = r#"@ocp "0.2.0"
+const AT_END: &str = r#"@ocp "0.1.0"
 @project "phrase end fixture"
   tempo: 120
   time_signature: 4/4
@@ -76,7 +76,7 @@ const AT_END: &str = r#"@ocp "0.2.0"
     @3.9 C4 q mf
 "#;
 
-const PATTERN: &str = r#"@ocp "0.2.0"
+const PATTERN: &str = r#"@ocp "0.1.0"
 @project "batch pattern fixture"
   tempo: 120
   time_signature: 4/4

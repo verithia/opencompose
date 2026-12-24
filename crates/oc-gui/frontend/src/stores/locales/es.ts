@@ -1352,6 +1352,7 @@ export const es = {
   "ai.sessions.detached": "Sin carpeta de trabajo",
   "ai.sessions.inUse": "Otro proceso de OpenCompose tiene abierta esta conversación.",
   "project.invalidClock": "El reloj del proyecto no es válido.",
+  "project.assumedVersion": "Se usa la versión de proyecto {version}. Al guardar se escribirá el encabezado que falta.",
   "project.inUse": "Otro proceso de OpenCompose tiene abierto este proyecto. El proyecto actual permanece abierto.",
   "project.saveChanged": "El proyecto cambió antes de que se pudiera guardar. Vuelve a guardarlo.",
   "project.finishDraft": "Primero, aplica o cancela la edición actual.",

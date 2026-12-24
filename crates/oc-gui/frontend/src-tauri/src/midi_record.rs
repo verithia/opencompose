@@ -1771,7 +1771,7 @@ mod tests {
         let clock = clock();
         let mut project = ast::Project {
             name: Some("Test".into()),
-            ocp_version: Some("0.2.0".into()),
+            ocp_version: Some("0.1.0".into()),
             properties: ast::ProjectProperties::default(),
             presets: vec![],
             tracks: vec![],

@@ -27,7 +27,7 @@ fn project(events: &str, filter_env: bool, moving_filter: bool) -> Project {
         ""
     };
     let text = format!(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "Chords"
   tempo: 120
   time_signature: 4/4

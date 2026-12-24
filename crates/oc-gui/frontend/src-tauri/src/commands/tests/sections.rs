@@ -11,7 +11,7 @@ use crate::commands::sections::{
 use crate::commands::shared::resync_with_undo;
 use crate::state::{UndoEdit, UndoScope};
 
-const ARRANGE: &str = r#"@ocp "0.2.0"
+const ARRANGE: &str = r#"@ocp "0.1.0"
 
 @project "arrangement"
   tempo: 100
@@ -396,7 +396,7 @@ fn a_repeat_plan_sets_the_rendered_end() {
 #[test]
 fn a_repeat_holding_a_tempo_change_reports_the_played_seconds() {
     let project = project(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 
 @project "repeat tempo"
   tempo: 120

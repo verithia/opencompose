@@ -15,7 +15,7 @@ use crate::commands::mixer::{
 use crate::commands::shared::{resync_mixer_with_undo, resync_with_undo};
 use crate::state::{UndoEdit, UndoScope};
 
-const BASE: &str = r#"@ocp "0.2.0"
+const BASE: &str = r#"@ocp "0.1.0"
 
 @project "routing edits"
   tempo: 120
@@ -77,7 +77,7 @@ fn assert_same_render(label: &str, actual: &[f32], expected: &[f32]) {
 #[test]
 fn bus_usage_lists_track_outputs_sends_and_bus_routes() {
     let project = project(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "usage"
   tempo: 120
   time_signature: 4/4
@@ -143,7 +143,7 @@ fn add_bus_is_one_undo_entry_and_round_trips_through_ocp() {
 #[test]
 fn deleting_a_referenced_bus_is_rejected_without_mutation() {
     let mut project = project(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "delete in use"
   tempo: 120
   time_signature: 4/4
@@ -174,7 +174,7 @@ fn deleting_a_referenced_bus_is_rejected_without_mutation() {
 #[test]
 fn rerouted_delete_returns_outputs_to_master_and_drops_edges_into_the_bus() {
     let mut project = project(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "reroute"
   tempo: 120
   time_signature: 4/4
@@ -217,7 +217,7 @@ fn rerouted_delete_returns_outputs_to_master_and_drops_edges_into_the_bus() {
 #[test]
 fn set_send_target_moves_one_send_and_keeps_its_level_tap_and_pan() {
     let mut project = project(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "re-point"
   tempo: 120
   time_signature: 4/4
@@ -261,7 +261,7 @@ fn set_send_target_moves_one_send_and_keeps_its_level_tap_and_pan() {
 fn set_send_target_is_one_undo_entry_and_round_trips() {
     let mut inner = test_state();
     inner.project = project(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "re-point"
   tempo: 120
   time_signature: 4/4
@@ -381,7 +381,7 @@ fn a_bus_addition_and_send_repoint_render_like_the_hand_written_project() {
     );
 
     let hand_written = project(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 
 @project "hand written"
   tempo: 120
@@ -417,7 +417,7 @@ fn a_bus_addition_and_send_repoint_render_like_the_hand_written_project() {
 fn a_rerouted_delete_renders_like_the_hand_written_project() {
     let mut inner = test_state();
     inner.project = project(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 
 @project "delete reroute"
   tempo: 120
@@ -460,7 +460,7 @@ fn a_rerouted_delete_renders_like_the_hand_written_project() {
     );
 
     let hand_written = project(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 
 @project "hand written"
   tempo: 120

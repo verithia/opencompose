@@ -537,5 +537,5 @@ fn sample_and_automation_clips_on_new_tracks_reopen_identically_and_undo_whole()
     inner.undo_step().unwrap();
     let doc = &inner.authored.as_ref().unwrap().project;
     assert!(doc.tracks.is_empty() && doc.clips.is_empty());
-    assert_eq!(inner.dsl_source, source);
+    assert_eq!(inner.dsl_source, format!("@ocp \"0.1.0\"\n{source}"));
 }

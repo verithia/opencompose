@@ -505,3 +505,39 @@ async fn changing_only_the_semantic_count_never_reintroduces_hints() {
         "5 additional authoring warnings omitted."
     );
 }
+
+#[tokio::test]
+async fn version_admission_survives_incomplete_edits_and_resets_on_reopen() {
+    let (service, _socket) = LspService::new(Backend::new);
+    let backend = service.inner();
+    let text = format!("@ocp \"{}\"\n@project\n", oc_dsl::DSL_VERSION);
+    let explicit = open(backend, 1);
+    assert!(analyze(backend, &explicit, &text).is_empty());
+    assert!(!analyze(backend, &change(backend, 2), "@ocp").is_empty());
+    for (n, bad) in [(3, "@project\n"), (4, "@ocp \"9.9.9\"\n@project\n")] {
+        let result = analyze(backend, &change(backend, n), bad);
+        assert_eq!(result.len(), 1);
+        assert_eq!(
+            result[0].code,
+            Some(NumberOrString::String("authored.version".into()))
+        );
+        assert!(
+            lock_documents(&backend.documents).cache[URI]
+                .project
+                .is_none()
+        );
+    }
+    assert!(analyze(backend, &change(backend, 5), &text).is_empty());
+    let implicit = open(backend, 6);
+    assert!(analyze(backend, &implicit, "@project\n").is_empty());
+    assert!(
+        lock_documents(&backend.documents)
+            .open_notice(&implicit)
+            .is_some()
+    );
+    let edited = change(backend, 7);
+    assert!(analyze(backend, &edited, "@project\n").is_empty());
+    let docs = lock_documents(&backend.documents);
+    assert!(docs.open_notice(&implicit).is_none());
+    assert!(docs.open_notice(&edited).is_none());
+}

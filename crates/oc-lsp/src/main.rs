@@ -154,8 +154,12 @@ impl LanguageServer for Backend {
             &uri,
             Admission::Open(DocumentVersion(params.text_document.version)),
         ) {
-            self.run_update(lease, &source, Default::default(), &self.client)
+            self.run_update(lease.clone(), &source, Default::default(), &self.client)
                 .await;
+            let notice = lock_documents(&self.documents).open_notice(&lease);
+            if let Some(message) = notice {
+                self.client.log_message(MessageType::INFO, message).await;
+            }
         }
     }
 

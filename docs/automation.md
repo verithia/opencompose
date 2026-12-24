@@ -19,6 +19,11 @@ Use an automation clip to change one parameter over time. Put the target on the 
   clip: brighten [1:1 - 2:1]
 ```
 
+Normalized OpenSynth lanes span each control's full range, including every
+choice on a selector. In an automation clip, write a percentage for a
+normalized position or use the control's native units, as in `1200Hz` above.
+In a score lane, a bare value from 0 to 1 is a normalized position.
+
 ## Map numeric inputs to effect parameters
 
 Use a `mapping(...)` on an envelope to convert a raw control signal into the unit of a continuous effect parameter. The following example writes a gain multiplier. The point curve changes the timing of the fade. The mapping changes the response of the gain control.

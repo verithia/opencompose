@@ -1358,6 +1358,7 @@ export const ja = {
   "ai.sessions.detached": "ワークスペースなし",
   "ai.sessions.inUse": "別の OpenCompose プロセスがこの会話を開いています。",
   "project.invalidClock": "プロジェクトのクロックが無効です。",
+  "project.assumedVersion": "プロジェクトのバージョン {version} を使用しています。保存するとヘッダーが追加されます。",
   "project.inUse": "別の OpenCompose プロセスがこのプロジェクトを開いています。現在のプロジェクトは開いたままです。",
   "project.saveChanged": "保存前にプロジェクトが変更されました。もう一度保存してください。",
   "project.finishDraft": "現在の編集を適用するか、キャンセルしてください。",

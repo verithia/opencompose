@@ -17,7 +17,7 @@ use crate::state::{UndoEdit, UndoScope};
 mod owned_gestures;
 pub use owned_gestures::*;
 
-use super::plugin_host::{plugin_automation_lane_name, upsert_plugin_automation_point};
+use super::plugin_host::{plugin_automation_lane_name, upsert_plugin_lane_point};
 use super::shared::{ProjectSnapshot, parse_param_value, resync_with_undo, run_blocking, snapshot};
 
 /// Preview renders share one FX rack so a slider drag does not rebuild it.
@@ -653,18 +653,22 @@ pub(crate) fn apply_preset_params(
         .ok_or_else(|| format!("Preset '{}' not found", name))?;
 
     for (key, parsed) in parsed_params {
-        match parsed {
-            Some(parsed) => {
-                if let Some(idx) = preset.params.iter().position(|(k, _)| k == &key) {
-                    preset.params[idx] = (key, parsed);
-                } else {
-                    preset.params.push((key, parsed));
-                }
-            }
-            None => preset.params.retain(|(k, _)| k != &key),
-        }
+        apply_preset_param(preset, key, parsed);
     }
     Ok(())
+}
+
+fn apply_preset_param(preset: &mut ast::PresetDef, key: String, parsed: Option<ast::ParamValue>) {
+    match parsed {
+        Some(parsed) => {
+            if let Some(idx) = preset.params.iter().position(|(k, _)| k == &key) {
+                preset.params[idx] = (key, parsed);
+            } else {
+                preset.params.push((key, parsed));
+            }
+        }
+        None => preset.params.retain(|(k, _)| k != &key),
+    }
 }
 
 /// Resolve a preset for live audition, checking authored definitions first so
@@ -1101,7 +1105,7 @@ fn validate_synth_automation_track(
     inner: &crate::state::AppStateInner,
     preset_name: &str,
     track_index: usize,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let track = inner
         .project
         .tracks
@@ -1112,16 +1116,17 @@ fn validate_synth_automation_track(
             "Track {track_index} does not use preset '{preset_name}'"
         ));
     }
-    let preset = inner
+    let (preset_index, preset) = inner
         .project
         .presets
         .iter()
-        .find(|preset| preset.name == preset_name)
+        .enumerate()
+        .find(|(_, preset)| preset.name == preset_name)
         .ok_or_else(|| format!("Preset '{preset_name}' not found"))?;
     if preset.plugin.as_deref() != Some("builtin.open_synth") {
         return Err(format!("Preset '{preset_name}' is not an OpenSynth preset"));
     }
-    Ok(())
+    Ok(preset_index)
 }
 
 /// Begin one built-in synth automation transaction. Intermediate points update
@@ -1137,91 +1142,14 @@ pub fn begin_synth_param_gesture(
     begin_synth_param_gesture_inner(&mut inner, &preset_name, track_index, &param_key)
 }
 
-/// The editor's lane values use the widened normalized table. Before the
-/// first synth lane write on an older document, re-express every existing
-/// built-in-synth lane point in the new table and stamp the version. Hosted
-/// plugin lanes and non-synth tracks are untouched.
-fn upgrade_synth_automation_normalization(project: &mut ast::Project) {
-    if project.properties.uses_wide_automation_normalization() {
-        return;
-    }
-    let synth_presets: std::collections::HashSet<String> = project
-        .presets
-        .iter()
-        .filter(|preset| preset.plugin.as_deref() == Some("builtin.open_synth"))
-        .map(|preset| preset.name.clone())
-        .collect();
-    for track in &mut project.tracks {
-        let Some(preset) = track.preset.as_deref() else {
-            continue;
-        };
-        if !synth_presets.contains(preset) {
-            continue;
-        }
-        for lane in track.automation_mut() {
-            let Some(key) = oc_engine::interpret::decode_plugin_automation_param(&lane.param)
-            else {
-                continue;
-            };
-            for point in &mut lane.points {
-                // A physical point is read in the patch's own unit and is
-                // already table independent.
-                if oc_engine::interpret::lane_param_value_is_physical(&point.value) {
-                    continue;
-                }
-                let Some(normalized) =
-                    oc_engine::interpret::param_value_to_normalized(&point.value)
-                else {
-                    continue;
-                };
-                let Some(recalibrated) =
-                    oc_synth::synth::recalibrate_legacy_normalized_param(&key, normalized)
-                else {
-                    continue;
-                };
-                point.value = ast::ParamValue::Number(recalibrated);
-            }
-        }
-    }
-    project.properties.automation_normalization = Some(ast::WIDE_AUTOMATION_NORMALIZATION);
-}
-
 pub(crate) fn begin_synth_param_gesture_inner(
     inner: &mut crate::state::AppStateInner,
     preset_name: &str,
     track_index: usize,
     param_key: &str,
 ) -> Result<(), String> {
-    inner.refuse_in_preview()?;
-    validate_synth_automation_track(inner, preset_name, track_index)?;
-    let param_key = param_key.trim();
-    if param_key.is_empty() {
-        return Err("Synth parameter name cannot be empty".into());
-    }
-    let key = synth_gesture_key(preset_name, param_key);
-    if inner
-        .plugin_automation_gestures
-        .get(&key)
-        .is_some_and(|session| inner.undo.is_owned_gesture_active(&session.history_owner))
-    {
-        return Err(format!(
-            "Automation gesture already active for '{param_key}'"
-        ));
-    }
-    let old_project = inner.project.clone();
-    let history_owner = inner
-        .undo
-        .begin_owned_gesture(UndoScope::Automation)
-        .map_err(|error| error.to_string())?;
-    let gesture = crate::state::PluginAutomationGesture {
-        history_owner,
-        old_project,
-        track_index,
-        lane_param: plugin_automation_lane_name(param_key),
-        owner: None,
-    };
-    inner.plugin_automation_gestures.insert(key, gesture);
-    Ok(())
+    owned_gestures::begin_synth_recording(inner, preset_name, track_index, param_key, false)
+        .map(|_| ())
 }
 
 crate::commands::score_ipc::score_command! {[]
@@ -1235,7 +1163,7 @@ pub fn update_synth_param_gesture(
     physical: Option<f64>,
     position: ast::BarBeat,
     state: State<AppState>,
-) -> Result<ProjectSnapshot, String> {
+) -> Result<crate::commands::clip_reply::EditReply, String> {
     let mut inner = state.lock_inner();
     update_synth_param_gesture_inner(
         &mut inner,
@@ -1245,7 +1173,7 @@ pub fn update_synth_param_gesture(
         physical,
         position,
     )?;
-    Ok(snapshot(&inner))
+    Ok(super::shared::score_automation_reply(&inner))
 }
 }
 
@@ -1278,7 +1206,7 @@ pub fn end_synth_param_gesture(
 ) -> Result<crate::commands::clip_reply::EditReply, String> {
     let mut inner = state.lock_inner();
     end_synth_param_gesture_inner(&mut inner, &preset_name, &param_key)?;
-    Ok(super::score_ipc::parameter_gesture_close(&inner))
+    Ok(super::shared::score_automation_close(&inner))
 }
 
 pub(crate) fn end_synth_param_gesture_inner(

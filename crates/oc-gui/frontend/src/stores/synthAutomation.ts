@@ -2,10 +2,9 @@ import { scoreEdit, scoreEditEnvelope } from "./scoreEditApi";
 /**
  * Built-in synth automation transactions.
  *
- * The backend owns the undo entry: `begin` snapshots the project, `update`
- * writes lane points and the live parameter without touching undo, and `end`
- * commits the whole gesture as one entry — the same transaction shape the
- * hosted-plugin parameter path uses.
+ * The backend binds a target at `begin`. Each `update` checkpoints its lane
+ * point and preset parameter in a shared undo entry. `end` releases the
+ * gesture owner.
  */
 import { invoke } from "@tauri-apps/api/core";
 import type { ParameterTargetStamp, ProjectSnapshot } from "../types/project";

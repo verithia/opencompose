@@ -1462,7 +1462,7 @@ pub(crate) fn remove_bus_references(project: &mut ast::Project, name: &str) -> R
 mod tests {
     use super::*;
 
-    const SONG: &str = r#"@ocp "0.2.0"
+    const SONG: &str = r#"@ocp "0.1.0"
 
 @project "mixer"
   tempo: 120

@@ -19,7 +19,7 @@ use serde_json::json;
 
 use super::support::{TempDir, make_track, state_with_project};
 
-const SONG: &str = r#"@ocp "0.2.0"
+const SONG: &str = r#"@ocp "0.1.0"
 
 @project "agent song"
   tempo: 120

@@ -182,6 +182,11 @@ impl AppStateInner {
                 "Another editor owns the active transaction".into(),
             ));
         }
+        oc_dsl::version::check_edit(
+            current.project.version.as_deref(),
+            next.document.project.version.as_deref(),
+        )
+        .map_err(|error| Issue::refusal("project.version", error.to_string()))?;
         let retains_score = next
             .check_retained_score(current)
             .map_err(|message| publication(message.into()))?;

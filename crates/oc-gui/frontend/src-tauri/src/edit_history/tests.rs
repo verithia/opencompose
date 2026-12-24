@@ -529,17 +529,8 @@ fn a_file_without_a_version_header_reopens_without_a_bridge() {
     let path = project_file(dir.path());
     {
         let mut inner = state.lock_inner();
+        set_tempo(&mut inner, 125.0);
         set_tempo(&mut inner, 132.0);
-        // A restored snapshot can omit the version; the history records the
-        // document exactly as it is installed.
-        let old = inner.project.clone();
-        inner.project.ocp_version = None;
-        crate::commands::shared::resync_with_undo(
-            &mut inner,
-            old,
-            UndoEdit::new("revert conversation", UndoScope::Project),
-        )
-        .unwrap();
         assert!(!inner.dsl_source.contains("@ocp"));
         std::fs::write(&path, &inner.dsl_source).unwrap();
         inner.sync_history();

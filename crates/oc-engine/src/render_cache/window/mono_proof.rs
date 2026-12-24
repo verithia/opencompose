@@ -360,7 +360,7 @@ mod tests {
 
     fn source_project() -> Project {
         let mut text = String::from(
-            r#"@ocp "0.2.0"
+            r#"@ocp "0.1.0"
 @project "Source equality"
   tempo: 120
 @preset root_voice

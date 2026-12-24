@@ -4,7 +4,7 @@ use super::*;
 
 fn au_project(plugin: &str) -> Project {
     oc_dsl::parse(&format!(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "au render"
   tempo: 120
 @preset au_keys
@@ -24,7 +24,7 @@ fn au_project(plugin: &str) -> Project {
 #[test]
 fn output_port_beyond_the_single_au_pair_is_a_readable_refusal() {
     let project = oc_dsl::parse(
-        "@ocp \"0.2.0\"\n@project \"au port\"\n  tempo: 120\n@preset au_keys\n  source: au\n  plugin: \"Apple: DLSMusicDevice\"\n@track keys | preset: au_keys, instrument: keys/piano, port: 1\n  @phrase body [1:1 - 2:1]\n    C4 q mf\n",
+        "@ocp \"0.1.0\"\n@project \"au port\"\n  tempo: 120\n@preset au_keys\n  source: au\n  plugin: \"Apple: DLSMusicDevice\"\n@track keys | preset: au_keys, instrument: keys/piano, port: 1\n  @phrase body [1:1 - 2:1]\n    C4 q mf\n",
     )
     .expect("AU port project parses");
     let error = RenderCache::new()

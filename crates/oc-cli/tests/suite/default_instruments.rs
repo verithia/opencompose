@@ -23,7 +23,7 @@ fn bare_project(dir: &Path) -> PathBuf {
     std::fs::write(
         &source,
         crate::snapshot(
-            "@ocp \"0.2.0\"\n@project \"keys\"\n  tempo: 120\n  time_signature: 4/4\n\
+            "@ocp \"0.1.0\"\n@project \"keys\"\n  tempo: 120\n  time_signature: 4/4\n\
 @track keys | instrument: piano/acoustic_grand\n\
   @phrase line [1:1 - 3:1]\n\
     C4 q mf\n    E4 q mf\n    G4 q mf\n    C5 q mf\n\
@@ -140,7 +140,7 @@ fn an_explicit_soundfont_wins_over_the_injected_default() {
     std::fs::write(
         &explicit,
         crate::snapshot(&format!(
-            "@ocp \"0.2.0\"\n@project \"keys\"\n  tempo: 120\n  time_signature: 4/4\n\
+            "@ocp \"0.1.0\"\n@project \"keys\"\n  tempo: 120\n  time_signature: 4/4\n\
 @preset grand\n  file: \"{}\"\n\
 @track keys | preset: grand, instrument: piano/acoustic_grand\n\
   @phrase line [1:1 - 3:1]\n\

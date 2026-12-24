@@ -181,8 +181,8 @@ mod tests {
             ),
             ("@project | swing: 7%", "@project | swing: 7%, tempo: 110"),
             (
-                "@ocp \"0.2.0\" // v\r\n@track x\r\n",
-                "@ocp \"0.2.0\" // v\r\n@project | tempo: 110\r\n@track x\r\n",
+                "@ocp \"0.1.0\" // v\r\n@track x\r\n",
+                "@ocp \"0.1.0\" // v\r\n@project | tempo: 110\r\n@track x\r\n",
             ),
             ("@track x\n", "@project | tempo: 110\n@track x\n"),
         ] {

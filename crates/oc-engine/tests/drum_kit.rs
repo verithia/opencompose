@@ -8,7 +8,7 @@ fn soundfont() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal-test.sf2")
 }
 
-const KIT: &str = r#"@ocp "0.2.0"
+const KIT: &str = r#"@ocp "0.1.0"
 
 @project "kit pads"
   tempo: 120
@@ -92,7 +92,7 @@ fn a_pad_without_a_layer_or_voice_warns_that_its_hits_are_silent() {
 /// A kit with no `crash` pad, so every crash hit falls back to General MIDI
 /// note 49 and is silent.
 #[cfg(feature = "plugin-host")]
-const SILENT_CRASHES: &str = r#"@ocp "0.2.0"
+const SILENT_CRASHES: &str = r#"@ocp "0.1.0"
 
 @project "silent hits"
   tempo: 120

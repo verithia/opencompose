@@ -4,7 +4,7 @@ use super::super::*;
 use std::collections::HashMap;
 use std::path::Path;
 
-const BODY: &str = r#"@ocp "0.2.0"
+const BODY: &str = r#"@ocp "0.1.0"
 
 @project "section render"
   tempo: 120
@@ -121,7 +121,7 @@ fn warm_ranges_reuse_the_rendered_clock_of_a_repeated_section() {
 #[test]
 fn swing_moves_the_off_beat_onset_and_leaves_the_written_prefix_silent() {
     let project = oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 
 @project "swing render"
   tempo: 120
@@ -155,7 +155,7 @@ fn swing_moves_the_off_beat_onset_and_leaves_the_written_prefix_silent() {
     );
 }
 
-const RINGING_TAIL: &str = r#"@ocp "0.2.0"
+const RINGING_TAIL: &str = r#"@ocp "0.1.0"
 
 @project "seam tail"
   tempo: 120

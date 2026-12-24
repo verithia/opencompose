@@ -1316,7 +1316,7 @@ mod tests {
     fn plugin_preset_warnings_only_include_referenced_presets() {
         let mut project = Project {
             name: Some("Test".to_string()),
-            ocp_version: Some("0.2.0".to_string()),
+            ocp_version: Some("0.1.0".to_string()),
             properties: ProjectProperties::default(),
             tracks: vec![],
             patterns: vec![],
@@ -1388,7 +1388,7 @@ mod tests {
     fn project_with_au_preset(plugin: &str) -> Project {
         let mut project = Project {
             name: Some("AU".to_string()),
-            ocp_version: Some("0.2.0".to_string()),
+            ocp_version: Some("0.1.0".to_string()),
             properties: ProjectProperties::default(),
             tracks: vec![],
             patterns: vec![],
@@ -1466,7 +1466,7 @@ mod tests {
     fn referenced_sample_preset_fails_closed_instead_of_using_the_soundfont_fallback() {
         let mut project = Project {
             name: Some("Sampler".to_string()),
-            ocp_version: Some("0.2.0".to_string()),
+            ocp_version: Some("0.1.0".to_string()),
             properties: ProjectProperties::default(),
             tracks: vec![],
             patterns: vec![],

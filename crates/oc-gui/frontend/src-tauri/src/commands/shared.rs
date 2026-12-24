@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use oc_dsl::ast::{self, *};
 
+mod score_automation;
+pub(crate) use score_automation::ScoreAutomationSource;
+
 /// One complete edit base for scoped edits and project replacement.
 /// An inverse edit can restore the revision without restoring the content
 /// epoch. A save can change the file base without changing the revision.
@@ -174,6 +177,8 @@ pub struct ProjectSnapshot {
     pub workspace_epoch: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_scope: Option<super::workspace::WorkspaceScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumed_version: Option<String>,
     #[serde(default)]
     pub transaction_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -369,8 +374,17 @@ impl SnapshotMetadata {
             settled_transport: inner.audio.settled_transport(project),
             build_generation: inner.audio.build_floor(),
             // A legacy mixer gesture can publish its original score.
-            installed_duration: installed_duration
-                .filter(|_| std::ptr::eq(project, &inner.project)),
+            installed_duration: std::ptr::eq(project, &inner.project)
+                .then(|| {
+                    installed_duration.or_else(|| {
+                        inner
+                            .score_automation_source
+                            .as_ref()
+                            .filter(|index| index.matches(&inner.dsl_source))
+                            .map(|index| index.duration)
+                    })
+                })
+                .flatten(),
             authored_revision: authored.map(|doc| doc.project.revision),
             resolved_clock: SnapshotClock::capture(inner, &project.properties),
         }
@@ -390,6 +404,7 @@ impl SnapshotMetadata {
             content_epoch: self.stamp.content_epoch,
             workspace_epoch: self.stamp.workspace_epoch.expect("captured workspace"),
             workspace_scope: None,
+            assumed_version: None,
             transaction_id: self.transaction_id,
             authored: authored.map(|doc| {
                 let mut view = patch.map_or_else(|| doc.clone(), |p| p.authored_view(doc));
@@ -480,6 +495,144 @@ pub(crate) fn finish_score_edit_reply(
             publication: DocumentBase::capture(inner),
             patch,
         }));
+}
+
+pub(crate) struct StagedScoreAutomation {
+    base: DocumentBase,
+    track: usize,
+    lane: usize,
+    previous_lanes: usize,
+    value: serde_json::Value,
+    preset: Option<usize>,
+    source: StagedAutomationSource,
+}
+
+enum StagedAutomationSource {
+    Indexed(score_automation::SourcePublication),
+    Canonical(String),
+}
+
+pub(crate) fn stage_score_automation_reply(
+    inner: &mut crate::state::AppStateInner,
+    edit: &crate::state::ScoreAutomationEdit,
+) -> Result<StagedScoreAutomation, String> {
+    let clips = &inner.project.tracks[edit.track_index].clips;
+    let first_lane = clips
+        .iter()
+        .as_slice()
+        .partition_point(|clip| clip.as_automation().is_none());
+    let previous_lanes = clips.len() - first_lane;
+    let lane = edit
+        .lane_slot
+        .map_or(previous_lanes, |slot| slot - first_lane);
+    let value = serde_json::to_value(&edit.lane).map_err(|error| error.to_string())?;
+    let source = if let Some(source) = ScoreAutomationSource::stage(inner, edit, lane)? {
+        StagedAutomationSource::Indexed(source)
+    } else {
+        use oc_dsl::serializer::{AutomationSourceEdit, serialize_automation_edit};
+        let source = serialize_automation_edit(
+            &inner.project,
+            AutomationSourceEdit {
+                track_index: edit.track_index,
+                lane_index: lane,
+                lane: &edit.lane,
+                preset: edit.preset.as_ref().map(|(index, preset)| (*index, preset)),
+            },
+        );
+        if source.len() > oc_dsl::source_map::SourceLimits::default().max_source_bytes() {
+            return Err("Source exceeds the document byte limit".into());
+        }
+        StagedAutomationSource::Canonical(source)
+    };
+    Ok(StagedScoreAutomation {
+        base: DocumentBase::capture(inner),
+        track: edit.track_index,
+        lane,
+        previous_lanes,
+        value,
+        preset: edit.preset.as_ref().map(|(index, _)| *index),
+        source,
+    })
+}
+
+pub(crate) fn finish_score_automation_reply(
+    inner: &mut crate::state::AppStateInner,
+    staged: StagedScoreAutomation,
+) {
+    use super::clip_reply::{Patch, ScoreAutomationPatch, source::TextPatch};
+    let (text, audio_count) = match staged.source {
+        StagedAutomationSource::Indexed(mut source) => {
+            inner.dsl_source = std::mem::take(&mut source.source).into();
+            let text = TextPatch::score_fragments(std::mem::take(&mut source.edits));
+            let index = inner
+                .score_automation_source
+                .as_mut()
+                .expect("staged indexed source");
+            index.commit(source, inner.dsl_source.clone());
+            (text, index.audio_count)
+        }
+        StagedAutomationSource::Canonical(source) => {
+            // A replaced or externally assigned score may have no bound source index.
+            let text = TextPatch::score(&inner.project, &inner.dsl_source, &source);
+            inner.dsl_source = source.into();
+            inner.score_automation_source = None;
+            (text, inner.project.audio_clip_count())
+        }
+    };
+    let patch = Patch::score_automation(
+        staged.base,
+        &inner.project,
+        ScoreAutomationPatch {
+            track: staged.track,
+            lane: staged.lane,
+            previous_lanes: staged.previous_lanes,
+            value: staged.value,
+            preset: staged.preset,
+            audio_count,
+            text,
+        },
+    );
+    inner.dirty = true;
+    inner.bump_revision();
+    finish_score_edit_reply(inner, StagedScoreEdit(Some(patch)));
+}
+
+pub(super) fn score_automation_reply(
+    inner: &crate::state::AppStateInner,
+) -> super::clip_reply::EditReply {
+    let Some(receipt) = inner
+        .score_edit_reply
+        .take()
+        .filter(|receipt| receipt.publication.matches(inner))
+    else {
+        return score_automation_close(inner);
+    };
+    let duration = inner
+        .score_automation_source
+        .as_ref()
+        .filter(|index| index.matches(&inner.dsl_source))
+        .map(|index| index.duration);
+    super::clip_reply::EditReply::projected_score(inner, receipt.patch, duration)
+}
+
+pub(super) fn score_automation_close(
+    inner: &crate::state::AppStateInner,
+) -> super::clip_reply::EditReply {
+    let base = DocumentBase::capture(inner);
+    if let Some(index) = inner
+        .score_automation_source
+        .as_ref()
+        .filter(|index| index.matches(&inner.dsl_source))
+    {
+        let patch = super::clip_reply::Patch::unchanged_score(
+            base,
+            &inner.project,
+            index.audio_count,
+            index.current_units,
+        );
+        return super::clip_reply::EditReply::projected_score(inner, patch, Some(index.duration));
+    }
+    super::clip_reply::EditReply::published(base, None, inner)
 }
 
 /// Which audio state the edit invalidates.
@@ -658,6 +811,13 @@ fn resync(
         inner.project = project;
         inner.dsl_source = dsl_source.into();
         return Err(crate::preview::READ_ONLY.to_string());
+    }
+    if let Err(error) = oc_dsl::version::check_edit(
+        old_project.ocp_version.as_deref(),
+        inner.project.ocp_version.as_deref(),
+    ) {
+        inner.project = old_project;
+        return Err(error.to_string());
     }
     if matches!(options.presets, PresetValidation::Changed)
         && let Err(error) =

@@ -8,7 +8,7 @@ use oc_engine::render::render_to_buffer_per_track;
 
 fn project(fx: &str, note: &str) -> String {
     format!(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 
 @project "Split rack render"
   tempo: 120

@@ -310,7 +310,7 @@ use oc_dsl::ast::{
 fn project() -> Project {
     Project {
         name: Some("Test".to_string()),
-        ocp_version: Some("0.2.0".to_string()),
+        ocp_version: Some("0.1.0".to_string()),
         properties: ProjectProperties::default(),
         presets: vec![],
         tracks: vec![],
@@ -975,7 +975,7 @@ fn drum_pad_preview_streams_privately_and_keeps_arrangement_cursor() {
 
 fn native_test_project() -> Project {
     oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "Native GUI regression"
   tempo: 120
   time_signature: 4/4
@@ -992,7 +992,7 @@ fn native_test_project() -> Project {
 
 fn pattern_test_project() -> Project {
     oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "Pattern GUI regression"
   tempo: 120
   time_signature: 4/4
@@ -1012,7 +1012,7 @@ fn pattern_test_project() -> Project {
 
 fn late_clip_project() -> Project {
     oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "Late clip GUI regression"
   tempo: 120
   time_signature: 4/4
@@ -1031,7 +1031,7 @@ fn late_clip_project() -> Project {
 
 fn late_phrase_project() -> Project {
     oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "Late phrase GUI regression"
   tempo: 120
   time_signature: 4/4
@@ -1065,7 +1065,7 @@ fn track_preview_range_covers_the_first_and_last_content() {
 #[test]
 fn track_preview_range_follows_section_repeats() {
     let project = oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "Repeated preview"
   tempo: 120
   time_signature: 4/4
@@ -1494,7 +1494,7 @@ fn track_preview_dispatches_its_position_only_to_the_new_mix() {
 fn track_preview_stops_at_the_last_content_plus_the_tail() {
     // One clip at the start; the section leaves ~60 s of empty bars after it.
     let project = oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "Empty tail preview"
   tempo: 120
   time_signature: 4/4
@@ -1761,7 +1761,7 @@ fn opening_project_discards_previous_playback_and_render_cache() {
 
 fn long_native_project() -> Project {
     oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "Second native project"
   tempo: 90
 @preset native
@@ -2556,7 +2556,7 @@ fn mute_while_playing_patches_graph_without_reloading() {
 /// chain under test spliced into one track or the master.
 fn monitoring_project(track_effects: &str, master_effects: &str) -> Project {
     let source = format!(
-        "@ocp \"0.2.0\"\n@project \"monitor latency\"\n  tempo: 120\n@preset click\n  source: builtin\n  plugin: \"builtin.test_tone\"\n  params: {{frequency: 220, amplitude: 0.4}}\n@track click | preset: click, instrument: synth/lead\n{track_effects}  @phrase p [1:1 - 3:1]\n    rest h\n    C4 16th fff\n{master_effects}"
+        "@ocp \"0.1.0\"\n@project \"monitor latency\"\n  tempo: 120\n@preset click\n  source: builtin\n  plugin: \"builtin.test_tone\"\n  params: {{frequency: 220, amplitude: 0.4}}\n@track click | preset: click, instrument: synth/lead\n{track_effects}  @phrase p [1:1 - 3:1]\n    rest h\n    C4 16th fff\n{master_effects}"
     );
     oc_dsl::parse(&source).unwrap()
 }

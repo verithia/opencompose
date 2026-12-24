@@ -24,7 +24,7 @@ pub(crate) fn test_state() -> AppStateInner {
 pub(crate) fn default_project() -> ast::Project {
     ast::Project {
         name: Some("Test".to_string()),
-        ocp_version: Some("0.2.0".to_string()),
+        ocp_version: Some("0.1.0".to_string()),
         properties: ast::ProjectProperties::default(),
         tracks: vec![],
         patterns: vec![],

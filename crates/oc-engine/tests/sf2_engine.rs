@@ -40,7 +40,7 @@ fn copy_fixture(dir: &Path, name: &str) -> PathBuf {
     path
 }
 
-const ONE_TRACK: &str = r#"@ocp "0.2.0"
+const ONE_TRACK: &str = r#"@ocp "0.1.0"
 
 @project "SoundFont one track"
   tempo: 120
@@ -59,7 +59,7 @@ const ONE_TRACK: &str = r#"@ocp "0.2.0"
 /// makes it visible which groups produced audio.
 fn two_font_project(left_font: &Path, right_font: &Path) -> String {
     format!(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 
 @project "SoundFont two fonts"
   tempo: 120
@@ -330,7 +330,7 @@ fn the_drum_channel_plays_the_bank_128_kit_while_streaming() {
     let path = font.write_temp();
 
     let project = oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "Drum"
   tempo: 120
 @preset kit
@@ -412,7 +412,7 @@ fn authored_drum_channel_plays_the_melodic_program_while_streaming() {
     );
     let path = font.write_temp();
     let project = oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "Authored drum channel"
   tempo: 120
 @preset kit
@@ -485,7 +485,7 @@ fn pattern_preview_hit_uses_the_authored_public_channel() {
     );
     let path = font.write_temp();
     let project = oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "Preview channels"
   tempo: 120
 @preset keys
@@ -603,7 +603,7 @@ fn the_same_project_renders_byte_identical_twice() {
 #[test]
 fn pattern_previews_reach_the_engine() {
     let project = oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "Preview"
   tempo: 120
 @preset keys

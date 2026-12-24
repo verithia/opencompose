@@ -329,10 +329,7 @@ pub(crate) fn validate_gain_project(project: &Project) -> Result<(), String> {
 /// per-block clock: source lanes split their blocks, and the effect graph splits
 /// at the same boundaries. Only a malformed map still rejects the render.
 pub(crate) fn validate_render_timing(project: &Project) -> Result<(), String> {
-    project
-        .properties
-        .checked_automation_normalization()
-        .map_err(|error| error.to_string())?;
+    oc_dsl::version::resolve(project.ocp_version.as_deref()).map_err(|error| error.to_string())?;
     oc_dsl::timing::ProjectClock::new(&project.properties)?;
     Ok(())
 }
@@ -1983,6 +1980,30 @@ mod tests {
         assert!(!prepared_cache.is_dirty());
     }
 
+    #[test]
+    fn unsupported_project_header_is_refused_by_render_entrypoints() {
+        let mut project = builtin_project(330);
+        let mut cache = RenderCache::new();
+        let path = Path::new("unused-version-check.sf2");
+        let mut plugins = HashMap::new();
+        cache
+            .render_incremental(&project, path, 8000, &mut plugins)
+            .unwrap();
+        assert!(cache.master_buffer().is_some());
+
+        project.ocp_version = Some("999.0.0".into());
+        for error in [
+            super::render_to_buffer(&project, path, 8000).unwrap_err(),
+            render_to_buffer_with_plugins(&project, path, 8000, &mut plugins).unwrap_err(),
+            cache
+                .render_incremental(&project, path, 8000, &mut plugins)
+                .unwrap_err(),
+        ] {
+            assert!(error.contains("@ocp"), "{error}");
+        }
+        assert!(!cache.retains_range_audio());
+    }
+
     fn default_spec(sample_rate: u32) -> EncodeSpec {
         EncodeSpec {
             container: oc_dsl::ast::ExportContainer::Wav,
@@ -1996,7 +2017,7 @@ mod tests {
 
     fn builtin_project(frequency: u32) -> oc_dsl::ast::Project {
         let source = format!(
-            r#"@ocp "0.2.0"
+            r#"@ocp "0.1.0"
 
 @project "builtin parameter test"
   tempo: 120
@@ -2021,7 +2042,7 @@ mod tests {
             notes.push_str("    C4 w mf\n");
         }
         let source = format!(
-            r#"@ocp "0.2.0"
+            r#"@ocp "0.1.0"
 
 @project "cancellation test"
   tempo: 120
@@ -2615,7 +2636,7 @@ mod tests {
     fn reverb_project(character: f64, track_name: &str) -> oc_dsl::ast::Project {
         let source = format!(
             r#"
-@ocp "0.2.0"
+@ocp "0.1.0"
 @project "fdn repeat"
   tempo: 96
   time_signature: 4/4
@@ -2707,7 +2728,7 @@ mod tests {
         master_gain: f64,
     ) -> oc_dsl::ast::Project {
         let source = format!(
-            r#"@ocp "0.2.0"
+            r#"@ocp "0.1.0"
 
 @project "legacy fallback mix"
   tempo: 120
@@ -2930,7 +2951,7 @@ mod tests {
 
     #[test]
     fn four_bars_of_heavy_compression_are_finite_and_do_not_clip() {
-        let source = r#"@ocp "0.2.0"
+        let source = r#"@ocp "0.1.0"
 
 @project "heavy compression"
   tempo: 120
@@ -3337,7 +3358,7 @@ mod tests {
     /// One builtin-source track with a hosted plugin in its insert chain.
     fn project_with_effect(plugin_id: &str) -> oc_dsl::ast::Project {
         let source = format!(
-            r#"@ocp "0.2.0"
+            r#"@ocp "0.1.0"
 
 @project "fake insert"
   tempo: 120
@@ -3375,7 +3396,7 @@ mod tests {
             format!("  effects:\n    {effect_line}\n")
         };
         let source = format!(
-            r#"@ocp "0.2.0"
+            r#"@ocp "0.1.0"
 
 @project "fake insert"
   tempo: 120
@@ -3541,7 +3562,7 @@ mod tests {
     /// Two tone tracks; the first carries a lookahead limiter and a send, the
     /// second is dry. Both play four bars from bar 1.
     fn bounce_project() -> oc_dsl::ast::Project {
-        let source = r#"@ocp "0.2.0"
+        let source = r#"@ocp "0.1.0"
 
 @project "bounce"
   tempo: 120
@@ -3599,7 +3620,7 @@ mod tests {
     /// 40 ms of insert delay in two lookahead limiters, at 60 bpm so one
     /// quarter is one second.
     fn release_project() -> oc_dsl::ast::Project {
-        let source = r#"@ocp "0.2.0"
+        let source = r#"@ocp "0.1.0"
 
 @project "release"
   tempo: 60
@@ -3634,7 +3655,7 @@ mod tests {
     /// The release project plus a 2 s reverb insert, optionally bypassed.
     fn reverb_release_project(bypass: bool) -> oc_dsl::ast::Project {
         let source = format!(
-            r#"@ocp "0.2.0"
+            r#"@ocp "0.1.0"
 
 @project "reverb release"
   tempo: 60
@@ -3928,7 +3949,7 @@ mod tests {
     #[test]
     fn a_random_lfo_renders_the_same_samples_twice() {
         let project = oc_dsl::parse(
-            r#"@ocp "0.4.0"
+            r#"@ocp "0.1.0"
 
 @project "Random print"
   tempo: 120

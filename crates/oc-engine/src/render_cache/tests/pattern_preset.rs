@@ -26,7 +26,7 @@ fn project(second_pattern_preset: Option<&str>) -> Project {
         None => "@pattern lo | instrument: synth/lead_square\n".to_string(),
     };
     let source = format!(
-        "@ocp \"0.2.0\"\n@project \"pattern preset\"\n  tempo: 120\n  time_signature: 4/4\n{}{}{}{}@pattern hi | preset: bright, instrument: synth/lead_square\n  events:\n    @0 C4 w mf\n{lo}  events:\n    @0 C4 w mf\n@pattern bed | instrument: synth/pad\n  events:\n    @0 E3 w mp\n@track shared | preset: bright, instrument: synth/lead_square\n  clip: hi [1:1 - 3:1]\n  clip: lo [3:1 - 5:1]\n@track bed | preset: keys, instrument: synth/pad\n  clip: bed [5:1 - 7:1]\n",
+        "@ocp \"0.1.0\"\n@project \"pattern preset\"\n  tempo: 120\n  time_signature: 4/4\n{}{}{}{}@pattern hi | preset: bright, instrument: synth/lead_square\n  events:\n    @0 C4 w mf\n{lo}  events:\n    @0 C4 w mf\n@pattern bed | instrument: synth/pad\n  events:\n    @0 E3 w mp\n@track shared | preset: bright, instrument: synth/lead_square\n  clip: hi [1:1 - 3:1]\n  clip: lo [3:1 - 5:1]\n@track bed | preset: keys, instrument: synth/pad\n  clip: bed [5:1 - 7:1]\n",
         preset("bright", 880),
         preset("dark", 220),
         preset("mid", 440),

@@ -4,7 +4,7 @@ use super::super::*;
 use std::collections::HashMap;
 use std::path::Path;
 
-const BASE: &str = r#"@ocp "0.2.0"
+const BASE: &str = r#"@ocp "0.1.0"
 
 @project "mixer routing"
   tempo: 120
@@ -31,7 +31,7 @@ const BASE: &str = r#"@ocp "0.2.0"
     C4 w mf
 "#;
 
-const SOLO: &str = r#"@ocp "0.2.0"
+const SOLO: &str = r#"@ocp "0.1.0"
 
 @project "solo safe"
   tempo: 120
@@ -133,7 +133,7 @@ fn pre_fader_send_ignores_fader_and_post_fader_send_tracks_it() {
 
 #[test]
 fn pre_fader_send_includes_insert_effects() {
-    let with_insert = r#"@ocp "0.2.0"
+    let with_insert = r#"@ocp "0.1.0"
 @project "insert tap"
   tempo: 120
   time_signature: 4/4
@@ -193,7 +193,7 @@ fn send_changes_the_render_by_the_expected_amount() {
     let level_db = -6.0;
     let amount = 10.0_f64.powf(level_db / 20.0);
     let wet_source = format!(
-        "@ocp \"0.2.0\"\n\n@project \"mixer routing\"\n  tempo: 120\n  time_signature: 4/4\n\n@preset tone\n  source: builtin\n  plugin: \"builtin.test_tone\"\n  params: {{frequency: 220, amplitude: 0.2, waveform: 0}}\n\n@bus space\n  effects:\n    - gain: factor=0.5\n  routes: [master]\n\n@track a | preset: tone, instrument: synth/lead_square\n  mix: | send(space: {level_db}dB)\n  @phrase a [1:1 - 2:1]\n    C4 w mf\n"
+        "@ocp \"0.1.0\"\n\n@project \"mixer routing\"\n  tempo: 120\n  time_signature: 4/4\n\n@preset tone\n  source: builtin\n  plugin: \"builtin.test_tone\"\n  params: {{frequency: 220, amplitude: 0.2, waveform: 0}}\n\n@bus space\n  effects:\n    - gain: factor=0.5\n  routes: [master]\n\n@track a | preset: tone, instrument: synth/lead_square\n  mix: | send(space: {level_db}dB)\n  @phrase a [1:1 - 2:1]\n    C4 w mf\n"
     );
     let wet = render(&wet_source);
     // Dry direct path plus a 0.5-gain bus return at the send level.
@@ -214,7 +214,7 @@ fn polarity_inversion_negates_the_channel() {
 
 #[test]
 fn bus_routing_cycle_is_rejected_instead_of_hanging() {
-    let source = r#"@ocp "0.2.0"
+    let source = r#"@ocp "0.1.0"
 @project "cycle"
   tempo: 120
 @bus a
@@ -263,7 +263,7 @@ fn solo_safe_channel_stays_audible_under_another_solo() {
 
 #[test]
 fn pre_and_post_sends_to_one_bus_sum_both_taps() {
-    let one_bus = r#"@ocp "0.2.0"
+    let one_bus = r#"@ocp "0.1.0"
 @project "double send"
   tempo: 120
   time_signature: 4/4
@@ -278,7 +278,7 @@ fn pre_and_post_sends_to_one_bus_sum_both_taps() {
   @phrase a [1:1 - 2:1]
     C4 w mf
 "#;
-    let split = r#"@ocp "0.2.0"
+    let split = r#"@ocp "0.1.0"
 @project "double send"
   tempo: 120
   time_signature: 4/4
@@ -305,7 +305,7 @@ fn pre_and_post_sends_to_one_bus_sum_both_taps() {
 /// One track sending 100 % into `space`, with the direct path muted by `sink`.
 fn bus_strip_source(bus_mix: &str) -> String {
     format!(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "bus strip"
   tempo: 120
   time_signature: 4/4
@@ -352,7 +352,7 @@ fn bus_mute_silences_only_its_own_return() {
     );
 }
 
-const BUS_SOLO: &str = r#"@ocp "0.2.0"
+const BUS_SOLO: &str = r#"@ocp "0.1.0"
 @project "bus solo"
   tempo: 120
   time_signature: 4/4
@@ -475,7 +475,7 @@ fn send_pan_source(pan: Option<f64>) -> String {
         Some(pan) => format!("send(space: {{level: 100%, pan: {pan}}})"),
     };
     format!(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "send pan"
   tempo: 120
   time_signature: 4/4
@@ -542,7 +542,7 @@ fn send_level_above_zero_db_scales_the_return_and_stays_below_the_ceiling() {
 
 #[test]
 fn bus_routing_cycle_is_rejected_with_an_auxiliary_source() {
-    let source = r#"@ocp "0.2.0"
+    let source = r#"@ocp "0.1.0"
 @project "aux cycle"
   tempo: 120
 @preset fake

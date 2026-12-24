@@ -12,7 +12,7 @@ use oc_engine::render_cache::RenderCache;
 const RATE: u32 = 48_000;
 
 /// Fader, pan, polarity, pre/post sends, bus gains and the master fader.
-const PROJECT: &str = r#"@ocp "0.2.0"
+const PROJECT: &str = r#"@ocp "0.1.0"
 
 @project "SIMD identity"
   tempo: 132

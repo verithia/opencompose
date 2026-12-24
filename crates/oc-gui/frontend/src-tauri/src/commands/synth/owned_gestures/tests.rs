@@ -1,6 +1,140 @@
 use super::*;
 
 #[test]
+fn scoped_synth_recording_keeps_unrelated_owners_and_source() {
+    use oc_dsl::diff::{PatchOp, compressed};
+
+    let state = AppState::new();
+    let mut inner = state.lock_inner();
+    let mut text = concat!(
+        "// Source 🎚\r\n",
+        "@ocp \"0.1.0\"\r\n",
+        "@project \"Scope\"\r\n",
+        "@preset Lead | source: builtin, plugin: \"builtin.open_synth\"\r\n",
+        "  params: {output.gain: 0.5}\r\n",
+        "@track Lead | preset: Lead, instrument: synth/lead_saw // Target 🎛\r\n",
+    )
+    .to_owned();
+    for index in 0..32 {
+        text.push_str(&format!(
+            "@track Other{index} | preset: Lead, instrument: synth/lead_saw\r\n  @phrase Notes{index} [1:1 - 2:1]\r\n    C4 q D4 q E4 q F4 q // Keep 🎵\r\n  automation: pluginparam_66696c7465722e6375746f6666 {{1:1=200Hz, 1:2=400Hz}}\r\n"
+        ));
+    }
+    crate::commands::open_project(&mut inner, &text, None).unwrap();
+    let original = inner.project.clone();
+    assert!(inner.score_automation_source.is_some());
+    let before = inner.dsl_source.to_string();
+    let first = begin(&mut inner);
+    let second =
+        begin_owned_synth_param_gesture_inner(&mut inner, "Lead", 0, "filter.cutoff").unwrap();
+    crate::project_extent::take_extent_calls();
+
+    point(&mut inner, &first, 0.625).unwrap();
+    let reply = crate::commands::shared::score_automation_reply(&inner);
+    let reply = serde_json::to_vec(&reply).unwrap();
+    assert!(reply.len() < 4096);
+    let wire: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+    let edits: Vec<(usize, usize, String)> =
+        serde_json::from_value(wire["edit_patch"]["text_edits"].clone()).unwrap();
+    let original_units: Vec<_> = before.encode_utf16().collect();
+    let mut patched_units = Vec::new();
+    let mut offset = 0;
+    for (keep, remove, insert) in edits {
+        patched_units.extend_from_slice(&original_units[offset..offset + keep]);
+        patched_units.extend(insert.encode_utf16());
+        offset += keep + remove;
+    }
+    patched_units.extend_from_slice(&original_units[offset..]);
+    assert_eq!(
+        String::from_utf16(&patched_units).unwrap(),
+        inner.dsl_source.as_str()
+    );
+    update_owned_synth_param_gesture_inner(
+        &mut inner,
+        "Lead",
+        "filter.cutoff",
+        OwnedSynthPoint {
+            normalized: 0.8,
+            physical: Some(2400.0),
+            position: ast::BarBeat::new(1, 2, 0),
+            token: &second,
+        },
+    )
+    .unwrap();
+    // Both lanes insert at the same original text offset. Replacing the first
+    // again must preserve the second lane and the untouched UTF-16 suffix.
+    point(&mut inner, &first, 0.75).unwrap();
+    assert_eq!(crate::project_extent::take_extent_calls(), 0);
+    assert_eq!(inner.project.tracks[1..], original.tracks[1..]);
+    let after = inner.dsl_source.to_string();
+    assert!(after.starts_with("// Source 🎚\r\n@ocp \"0.1.0\"\r\n"));
+    let untouched = before.split_once("@track Other0").unwrap().1;
+    assert!(after.ends_with(untouched));
+    assert!(after.contains("// Target 🎛\r\n"));
+    let reparsed = oc_dsl::parse(&after).unwrap();
+    assert_eq!(reparsed.tracks[0], inner.project.tracks[0]);
+    assert_eq!(reparsed.presets, inner.project.presets);
+
+    assert!(end(&mut inner, &first).unwrap().closed);
+    assert!(
+        end_owned_synth_param_gesture_inner(&mut inner, "Lead", "filter.cutoff", &second)
+            .unwrap()
+            .closed
+    );
+    let recorded = inner.project.clone();
+    let entries = inner.undo.undo_entries();
+    assert_eq!(entries.len(), 1);
+    let patch = compressed::decode_patch(&entries[0].forward).unwrap();
+    assert_eq!(
+        patch
+            .changes
+            .iter()
+            .filter(|op| matches!(op, PatchOp::SetTrackAutomation(_)))
+            .count(),
+        2
+    );
+    assert_eq!(
+        patch
+            .changes
+            .iter()
+            .filter(|op| matches!(op, PatchOp::SetPreset(_)))
+            .count(),
+        1
+    );
+    inner.undo_step().unwrap();
+    assert_eq!(inner.project, original);
+    assert_eq!(inner.project.ocp_version.as_deref(), Some("0.1.0"));
+    redo_recorded_history(&mut inner);
+    assert_eq!(inner.project, recorded);
+}
+
+#[test]
+fn scoped_synth_recording_inserts_a_lane_before_the_following_preset() {
+    let state = AppState::new();
+    let mut inner = state.lock_inner();
+    crate::commands::open_project(
+        &mut inner,
+        concat!(
+            "@project \"Forward preset reference\"\r\n",
+            "@track Lead | preset: Lead, instrument: synth/lead_saw\r\n",
+            "@preset Lead | source: builtin, plugin: \"builtin.open_synth\"\r\n",
+            "  params: {output.gain: 0.5}\r\n",
+        ),
+        None,
+    )
+    .unwrap();
+    let token = begin(&mut inner);
+    point(&mut inner, &token, 0.625).unwrap();
+    point(&mut inner, &token, 0.75).unwrap();
+    let text = inner.dsl_source.as_str();
+    assert!(text.find("automation:").unwrap() < text.find("@preset").unwrap());
+    let reparsed = oc_dsl::parse(text).unwrap();
+    assert_eq!(reparsed.tracks[0], inner.project.tracks[0]);
+    assert_eq!(reparsed.presets, inner.project.presets);
+    assert!(end(&mut inner, &token).unwrap().closed);
+}
+
+#[test]
 fn saving_a_rack_macro_uses_the_playing_graph_and_one_undo_entry() {
     use std::{collections::HashMap, sync::atomic::Ordering, time::Duration};
 
@@ -250,7 +384,7 @@ fn owned_synth_undo_redo_expire_updates_even_when_the_session_map_still_matches(
 }
 
 #[test]
-fn owned_synth_failed_first_point_has_no_migration_or_parameter_side_effect() {
+fn owned_synth_failed_first_point_preserves_document_and_other_owner() {
     let state = loaded();
     let mut inner = state.lock_inner();
     let other = inner.undo.begin_owned_gesture(UndoScope::Project).unwrap();
@@ -261,7 +395,6 @@ fn owned_synth_failed_first_point_has_no_migration_or_parameter_side_effect() {
     let mut expected = before;
     expected.gestures = 1;
     assert_eq!(observe(&inner), expected);
-    assert!(inner.project.properties.automation_normalization.is_none());
     assert!(end(&mut inner, &token).unwrap().closed);
     assert!(inner.undo.is_owned_gesture_active(&other));
     assert!(inner.undo.is_in_gesture());
@@ -617,6 +750,16 @@ fn owned_synth_history_encoding_failure_does_not_publish_physical_or_lane_values
     inner.set_history_encoding_failure_for_test(false);
     assert_eq!(observe(&inner), before);
     assert!(inner.undo.is_owned_gesture_active(&token));
+    point(&mut inner, &token, 0.625).unwrap();
+    let before = observe(&inner);
+    let history = inner.undo.undo_entries()[0].clone();
+    inner.set_history_encoding_failure_for_test(true);
+    assert!(point(&mut inner, &token, 0.75).is_err());
+    inner.set_history_encoding_failure_for_test(false);
+    assert_eq!(observe(&inner), before);
+    assert_eq!(inner.undo.undo_entries()[0].forward, history.forward);
+    assert_eq!(inner.undo.undo_entries()[0].inverse, history.inverse);
+    assert!(inner.undo.is_owned_gesture_active(&token));
 }
 
 fn redo_recorded_history(inner: &mut AppStateInner) {
@@ -687,10 +830,9 @@ fn mixed_legacy_synth_then_owned_recording_survives_structural_and_late_close() 
     assert_eq!(inner.project, changed);
 }
 #[test]
-fn legacy_synth_begin_and_failed_first_point_do_not_migrate_or_change_patch() {
+fn tokenless_synth_begin_and_failed_first_point_leave_document_unchanged() {
     let state = loaded();
     let mut inner = state.lock_inner();
-    inner.project.properties.automation_normalization = None;
     inner.dsl_source = oc_dsl::serialize(&inner.project).into();
     inner.undo.begin_gesture(UndoScope::Project);
     let original = inner.project.clone();

@@ -83,15 +83,6 @@ pub(crate) fn effective_lane_points<T: Copy + PartialOrd>(
     Ok(points)
 }
 
-/// How the interpreter reads one track's patch-parameter lanes.
-#[derive(Clone, Copy, Default)]
-pub(super) struct SynthLanes {
-    /// The track plays `builtin.open_synth`, so a unit is the patch unit.
-    pub(super) builtin: bool,
-    /// The document predates the widened normalized table.
-    pub(super) recalibrate_legacy: bool,
-}
-
 mod patch_lanes;
 pub(in crate::interpret) mod pitch_lanes;
 
@@ -101,7 +92,7 @@ pub(super) struct AutomationContext<'a> {
     pub clock: &'a oc_dsl::timing::ProjectClock,
     pub settings: &'a InterpretSettings,
     pub profile: &'a InstrumentProfile,
-    pub synth_lanes: SynthLanes,
+    pub normalization: crate::automation::PatchNormalization,
     pub routed_bends: bool,
 }
 
@@ -117,13 +108,9 @@ pub(super) fn interpret_automation(
         clock,
         settings,
         profile,
-        synth_lanes,
+        normalization,
         routed_bends,
     } = context;
-    let normalization = crate::automation::PatchNormalization {
-        builtin: synth_lanes.builtin,
-        recalibrate_legacy: synth_lanes.recalibrate_legacy,
-    };
     for lane in track.automation() {
         if lane.muted || lane.effect_lane().is_some() {
             continue;
@@ -133,8 +120,8 @@ pub(super) fn interpret_automation(
             .clone()
             .or_else(|| profile.control_param(&lane.param).map(str::to_string));
         if let Some(param_name) = &patch_param
-            && ((synth_lanes.builtin && oc_synth::synth::patch_param_is_continuous(param_name))
-                || (!synth_lanes.builtin && encoded_param.is_some()))
+            && ((normalization.builtin && oc_synth::synth::patch_param_is_continuous(param_name))
+                || (!normalization.builtin && encoded_param.is_some()))
         {
             patch_lanes::push(
                 param_name,

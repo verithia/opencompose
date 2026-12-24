@@ -4844,7 +4844,7 @@ const MEASURE_BLOCK: usize = 256;
 /// known project sample and the chain's shift is the only unknown.
 fn click_project(track_effects: &str, master_effects: &str) -> Project {
     let source = format!(
-        "@ocp \"0.2.0\"\n@project \"playhead click\"\n  tempo: 120\n@preset click\n  source: builtin\n  plugin: \"builtin.test_tone\"\n  params: {{frequency: 220, amplitude: 0.4, waveform: 0}}\n@track click | preset: click, instrument: synth/lead\n{track_effects}  @phrase p [1:1 - 3:1]\n    rest h\n    C4 16th fff\n{master_effects}"
+        "@ocp \"0.1.0\"\n@project \"playhead click\"\n  tempo: 120\n@preset click\n  source: builtin\n  plugin: \"builtin.test_tone\"\n  params: {{frequency: 220, amplitude: 0.4, waveform: 0}}\n@track click | preset: click, instrument: synth/lead\n{track_effects}  @phrase p [1:1 - 3:1]\n    rest h\n    C4 16th fff\n{master_effects}"
     );
     oc_dsl::parse(&source).unwrap()
 }

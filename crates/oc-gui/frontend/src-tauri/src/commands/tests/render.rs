@@ -76,7 +76,7 @@ fn an_agent_audition_keeps_its_source_when_the_explicit_output_is_reused() {
     assert_eq!(wav.spec().sample_rate, rate);
 }
 
-const PROJECT: &str = r#"@ocp "0.2.0"
+const PROJECT: &str = r#"@ocp "0.1.0"
 
 @project "offline render test"
   tempo: 120
@@ -1668,7 +1668,7 @@ fn range_stem_loop_handoff_preserves_leading_silence_and_the_seam() {
     const LOOP_FRAMES: usize = 384_000;
     const REST_FRAMES: usize = 96_000;
     let dir = tempfile::tempdir().unwrap();
-    let header = "@ocp \"0.2.0\"\n@project \"Loop handoff\"\n  tempo: 120\n  time_signature: 4/4\n";
+    let header = "@ocp \"0.1.0\"\n@project \"Loop handoff\"\n  tempo: 120\n  time_signature: 4/4\n";
     let mut source = header.to_owned();
     for (name, hz) in [("pulse", 440), ("sustain", 220), ("delayed", 660)] {
         writeln!(
@@ -1790,7 +1790,7 @@ fn range_stem_loop_handoff_preserves_leading_silence_and_the_seam() {
 }
 
 /// A track whose preset is neither built-in nor a loaded plugin.
-const SOUNDFONT_PROJECT: &str = r#"@ocp "0.2.0"
+const SOUNDFONT_PROJECT: &str = r#"@ocp "0.1.0"
 
 @project "soundfont refusal"
   tempo: 120

@@ -358,12 +358,12 @@ fn label_publication_rechecks_the_owner_and_commits_one_undo() {
     let path = dir.path().join("Song.ocp");
     let reopened = Candidate::parse(std::fs::read_to_string(&path).unwrap()).unwrap();
     commands::install_clip_project(&mut inner, path, reopened, false).unwrap();
-    assert_eq!(inner.dsl_source, changed);
+    assert_eq!(inner.dsl_source, format!("@ocp \"0.1.0\"\n{changed}"));
     let item = &inner.authored.as_ref().unwrap().project.tracks[0].placements[0];
     assert_eq!(item.name.as_deref(), Some("Intro"));
     assert_eq!(item.id, id);
     inner.undo_step().unwrap();
-    assert_eq!(inner.dsl_source, SONG);
+    assert_eq!(inner.dsl_source, format!("@ocp \"0.1.0\"\n{SONG}"));
 }
 
 #[test]

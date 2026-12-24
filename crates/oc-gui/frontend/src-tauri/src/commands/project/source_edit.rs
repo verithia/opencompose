@@ -343,7 +343,7 @@ mod tests {
         let state = AppState::new();
         let mut inner = state.lock_inner();
         inner.audio.set_automatic_preload(false);
-        let opening = "// 🎹 Open\r\n@project \"Demo\"\n  tempo: 120\n";
+        let opening = "// 🎹 Open\r\n@ocp \"0.1.0\"\n@project \"Demo\"\n  tempo: 120\n";
         let finished = opening.replace("Open", "Review").replace("120", "132");
         super::super::update_dsl_inner(opening.into(), &mut inner).unwrap();
         let base = DocumentBase::capture(&inner);
@@ -352,7 +352,11 @@ mod tests {
             source_units: opening.encode_utf16().count(),
             edits: vec![
                 ("// 🎹 ".encode_utf16().count(), 4, "Review".into()),
-                ("\r\n@project \"Demo\"\n  tempo: ".len(), 3, "132".into()),
+                (
+                    "\r\n@ocp \"0.1.0\"\n@project \"Demo\"\n  tempo: ".len(),
+                    3,
+                    "132".into(),
+                ),
             ],
         };
         inner.content_epoch += 1;

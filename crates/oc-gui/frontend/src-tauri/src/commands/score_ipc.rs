@@ -32,6 +32,14 @@ impl DesktopScoreReply for ProjectSnapshot {
     }
 }
 
+impl DesktopScoreReply for EditReply {
+    type Wire = Self;
+
+    fn desktop_reply(self) -> Self::Wire {
+        self
+    }
+}
+
 impl<T: serde::Serialize> DesktopScoreReply for (ProjectSnapshot, T) {
     type Wire = (EditReply, T);
 

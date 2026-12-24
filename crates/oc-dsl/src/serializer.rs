@@ -17,7 +17,7 @@ pub(crate) fn serialize_track_to_with(
     properties: Option<&ProjectProperties>,
     out: &mut String,
 ) {
-    serialize_track(track, properties, out);
+    serialize_track(track, properties, None, out);
 }
 /// Append a phrase to DSL text.
 pub fn serialize_phrase_to(phrase: &Phrase, out: &mut String) {
@@ -109,7 +109,8 @@ fn serialize_marker_with(
 pub fn serialize_automation_to(lane: &AutomationLane, out: &mut String) {
     serialize_automation_to_with(lane, None, out);
 }
-pub(crate) fn serialize_automation_to_with(
+/// Append a score automation lane using the containing project's clock.
+pub fn serialize_automation_to_with(
     lane: &AutomationLane,
     properties: Option<&ProjectProperties>,
     out: &mut String,
@@ -232,6 +233,23 @@ fn appended_quarter_offset(position: &str, offset: f64) -> String {
 
 /// Serialize a Project AST to OpenCompose DSL text
 pub fn serialize(project: &Project) -> String {
+    serialize_project(project, None)
+}
+
+/// A lane and optional preset replacement to write without changing the score.
+pub struct AutomationSourceEdit<'a> {
+    pub track_index: usize,
+    pub lane_index: usize,
+    pub lane: &'a AutomationLane,
+    pub preset: Option<(usize, &'a PresetDef)>,
+}
+
+/// Write a score with a staged automation edit when source locations are unavailable.
+pub fn serialize_automation_edit(project: &Project, edit: AutomationSourceEdit<'_>) -> String {
+    serialize_project(project, Some(edit))
+}
+
+fn serialize_project(project: &Project, automation: Option<AutomationSourceEdit<'_>>) -> String {
     let mut out = String::new();
 
     // Version header
@@ -256,9 +274,6 @@ pub fn serialize(project: &Project) -> String {
     }
     if let Some(step) = project.properties.live_resample {
         header_properties.push(format!("live_resample: {step}"));
-    }
-    if let Some(version) = project.properties.automation_normalization {
-        header_properties.push(format!("automation_normalization: {version}"));
     }
     if !header_properties.is_empty() {
         out.push_str(&format!(" | {}", header_properties.join(", ")));
@@ -308,7 +323,11 @@ pub fn serialize(project: &Project) -> String {
     }
 
     // Presets; drum kits are authored as @kit blocks, not raw preset params.
-    for preset in &project.presets {
+    let edited_preset = automation.as_ref().and_then(|edit| edit.preset);
+    for (index, preset) in project.presets.iter().enumerate() {
+        let preset = edited_preset
+            .filter(|(edited, _)| *edited == index)
+            .map_or(preset, |(_, edited)| edited);
         out.push('\n');
         if is_kit_preset(preset) {
             serialize_kit(preset, &mut out);
@@ -366,9 +385,13 @@ pub fn serialize(project: &Project) -> String {
     }
 
     // Tracks
-    for track in &project.tracks {
+    for (index, track) in project.tracks.iter().enumerate() {
         out.push('\n');
-        serialize_track(track, Some(&project.properties), &mut out);
+        let lane = automation
+            .as_ref()
+            .filter(|edit| edit.track_index == index)
+            .map(|edit| (edit.lane_index, edit.lane));
+        serialize_track(track, Some(&project.properties), lane, &mut out);
     }
 
     // Buses
@@ -963,7 +986,12 @@ fn serialize_kit(preset: &PresetDef, out: &mut String) {
     }
 }
 
-fn serialize_track(track: &Track, properties: Option<&ProjectProperties>, out: &mut String) {
+fn serialize_track(
+    track: &Track,
+    properties: Option<&ProjectProperties>,
+    mut lane_edit: Option<(usize, &AutomationLane)>,
+    out: &mut String,
+) {
     // Header — include both instrument and preset if set
     let mut inline_props = Vec::new();
     if let Some(preset) = &track.preset {
@@ -1183,7 +1211,15 @@ fn serialize_track(track: &Track, properties: Option<&ProjectProperties>, out: &
     }
 
     // Automation
-    for lane in track.automation() {
+    for (index, lane) in track.automation().enumerate() {
+        let lane = if lane_edit.is_some_and(|(edited, _)| edited == index) {
+            lane_edit.take().expect("matched the edited lane").1
+        } else {
+            lane
+        };
+        serialize_automation(lane, properties, out);
+    }
+    if let Some((_, lane)) = lane_edit {
         serialize_automation(lane, properties, out);
     }
 
@@ -2362,7 +2398,7 @@ mod tests {
     use super::*;
     use crate::parser;
 
-    const PITCHED_CLIP: &str = "@ocp \"0.2.0\"\n@project \"Pitch\"\n  tempo: 120\n@audio_clip hit [1:1 - 3:1] | track: tape\n  file: \"hit.wav\"\n  pitch: -7.5st\n@track tape | instrument: audio/clip\n";
+    const PITCHED_CLIP: &str = "@ocp \"0.1.0\"\n@project \"Pitch\"\n  tempo: 120\n@audio_clip hit [1:1 - 3:1] | track: tape\n  file: \"hit.wav\"\n  pitch: -7.5st\n@track tape | instrument: audio/clip\n";
 
     #[test]
     fn audio_clip_pitch_roundtrips_and_zero_is_omitted() {
@@ -2810,17 +2846,17 @@ mod tests {
     #[test]
     fn test_round_trip_version_header() {
         // Version header should survive round-trip
-        let source = "@ocp \"0.2.0\"\n\n@project \"Test\"\n  tempo: 120\n  time_signature: 4/4\n";
+        let source = "@ocp \"0.1.0\"\n\n@project \"Test\"\n  tempo: 120\n  time_signature: 4/4\n";
         let ast = parser::parse(source).expect("Failed to parse");
-        assert_eq!(ast.ocp_version, Some("0.2.0".to_string()));
+        assert_eq!(ast.ocp_version, Some("0.1.0".to_string()));
         let output = serialize(&ast);
         assert!(
-            output.starts_with("@ocp \"0.2.0\""),
+            output.starts_with("@ocp \"0.1.0\""),
             "output should start with version header:\n{}",
             output
         );
         let ast2 = parser::parse(&output).expect("Failed to re-parse");
-        assert_eq!(ast2.ocp_version, Some("0.2.0".to_string()));
+        assert_eq!(ast2.ocp_version, Some("0.1.0".to_string()));
     }
 
     #[test]
@@ -3730,23 +3766,6 @@ mod tests {
         let plain = parser::parse("@project\n").unwrap();
         assert!(plain.properties.live_resample.is_none());
         assert!(!serialize(&plain).contains("live_resample"));
-    }
-
-    #[test]
-    fn automation_normalization_version_roundtrips_and_defaults_to_legacy() {
-        let source = "@project \"Wide\"\n  automation_normalization: 2\n";
-        let project = parser::parse(source).unwrap();
-        assert_eq!(project.properties.automation_normalization, Some(2));
-        assert!(project.properties.uses_wide_automation_normalization());
-        let text = serialize(&project);
-        assert!(text.contains("automation_normalization: 2"));
-        assert_eq!(parser::parse(&text).unwrap(), project);
-
-        let plain = parser::parse("@project\n").unwrap();
-        assert_eq!(plain.properties.automation_normalization, None);
-        assert_eq!(plain.properties.automation_normalization_version(), 1);
-        assert!(!plain.properties.uses_wide_automation_normalization());
-        assert!(!serialize(&plain).contains("automation_normalization"));
     }
 
     // ---- Chord tokens ([G4 A4] q mf) and comma lists ----

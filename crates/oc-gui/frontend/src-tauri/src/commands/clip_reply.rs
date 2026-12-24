@@ -11,7 +11,7 @@ mod borrowed;
 mod children;
 mod coordinates;
 mod headers;
-mod source;
+pub(super) mod source;
 mod transport;
 pub(crate) use baseline::{PublicationBase, ScopedClipEdit};
 pub(super) use transport::decode_source_edits;
@@ -189,6 +189,77 @@ impl<'a> From<&'a ProjectSnapshot> for View<'a> {
 }
 
 impl Patch {
+    pub(super) fn unchanged_score(
+        base: DocumentBase,
+        project: &oc_dsl::ast::Project,
+        audio_count: usize,
+        source_units: usize,
+    ) -> Box<Self> {
+        Box::new(Self {
+            base,
+            authored: None,
+            reuse_dormant: false,
+            placements: Vec::new(),
+            score: Columns {
+                headers: headers::Headers::score(project, project),
+                tracks: Slots::unchanged(project.tracks.len()),
+                presets: Slots::unchanged(project.presets.len()),
+                buses: Slots::unchanged(project.buses.len()),
+                definitions: Slots::unchanged(project.patterns.len()),
+            },
+            audio: Slots::unchanged(audio_count),
+            audio_clips: Vec::new(),
+            prefix: source_units,
+            suffix: 0,
+            source: 0..0,
+            text_edits: Vec::new(),
+        })
+    }
+
+    pub(super) fn score_automation(
+        base: DocumentBase,
+        project: &oc_dsl::ast::Project,
+        edit: ScoreAutomationPatch,
+    ) -> Box<Self> {
+        let ScoreAutomationPatch {
+            track,
+            lane,
+            previous_lanes,
+            value,
+            preset,
+            audio_count,
+            text,
+        } = edit;
+        let mut patch = Self::unchanged_score(base, project, audio_count, text.prefix);
+        if let Some(index) = preset {
+            patch.score.presets.changed.push(index);
+        }
+        let lane_edit = if lane == previous_lanes {
+            children::Change::Splice {
+                len: previous_lanes,
+                start: lane,
+                remove: 0,
+                insert: vec![value],
+            }
+        } else {
+            children::Change::Items {
+                len: previous_lanes,
+                put: vec![(lane, children::Change::Set(value))],
+            }
+        };
+        patch.score.tracks.edits.push(children::Edit::at(
+            track,
+            children::Change::Fields {
+                remove: Vec::new(),
+                put: vec![("automation".into(), lane_edit)],
+            },
+        ));
+        patch.suffix = text.suffix;
+        patch.source = text.source;
+        patch.text_edits = text.edits;
+        patch
+    }
+
     pub(super) fn score(
         base: DocumentBase,
         old: &oc_dsl::ast::Project,
@@ -383,6 +454,16 @@ impl Patch {
     }
 }
 
+pub(super) struct ScoreAutomationPatch {
+    pub track: usize,
+    pub lane: usize,
+    pub previous_lanes: usize,
+    pub value: serde_json::Value,
+    pub preset: Option<usize>,
+    pub audio_count: usize,
+    pub text: source::TextPatch,
+}
+
 #[derive(Debug, Clone)]
 pub struct EditReply {
     snapshot: ProjectSnapshot,
@@ -409,6 +490,27 @@ impl Serialize for EditReply {
             edit_patch: self.edit_patch.as_deref(),
         }
         .serialize(serializer)
+    }
+}
+
+impl EditReply {
+    pub(super) fn projected_score(
+        inner: &crate::state::AppStateInner,
+        patch: Box<Patch>,
+        duration: Option<f64>,
+    ) -> Self {
+        let snapshot = super::shared::snapshot_projection(
+            inner,
+            &inner.project,
+            None,
+            &inner.dsl_source,
+            Some(&patch),
+            duration,
+        );
+        Self {
+            snapshot,
+            edit_patch: Some(patch),
+        }
     }
 }
 

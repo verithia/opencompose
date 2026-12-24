@@ -44,7 +44,7 @@ fn fixture(label: &str) -> Fixture {
     }
 }
 
-const PROJECT: &str = "@ocp \"0.2.0\"\n\n@project \"fixture\"\n  tempo: 128\n";
+const PROJECT: &str = "@ocp \"0.1.0\"\n\n@project \"fixture\"\n  tempo: 128\n";
 
 fn folder(root: &Path, name: &str) -> PathBuf {
     let dir = root.join(name);

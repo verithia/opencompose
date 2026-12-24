@@ -14,7 +14,7 @@ use crate::state::AppState;
 
 use super::support::{TempDir, state_with_project};
 
-const PATTERN: &str = r#"@ocp "0.2.0"
+const PATTERN: &str = r#"@ocp "0.1.0"
 @project "note clipboard pattern fixture"
   tempo: 120
   time_signature: 4/4
@@ -23,7 +23,7 @@ const PATTERN: &str = r#"@ocp "0.2.0"
     @0 C4 q mf
 "#;
 
-const TRACK: &str = r#"@ocp "0.2.0"
+const TRACK: &str = r#"@ocp "0.1.0"
 @project "note clipboard track fixture"
   tempo: 120
   time_signature: 4/4

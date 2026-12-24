@@ -2188,6 +2188,8 @@ impl AudioGraph {
         // Authoritative render entry points reject resolution errors. Preserve
         // this legacy infallible graph API for already-validated callers.
         let resolved = if checked {
+            oc_dsl::version::resolve(view.project.ocp_version.as_deref())
+                .map_err(|error| error.to_string())?;
             oc_dsl::preset::resolve_cow(view.project)?
         } else {
             oc_dsl::preset::resolve_cow(view.project).unwrap_or(Cow::Borrowed(view.project))

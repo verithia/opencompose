@@ -46,9 +46,12 @@ impl Stage {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub(super) struct DocumentEvidence {
-    /// Hash the authored source that the in-place writer publishes verbatim.
+    /// Hash the bytes the in-place writer publishes, including any supplied header.
     pub source_sha256: String,
     pub history: Option<HistoryCursor>,
+    /// Source epoch after an omitted header becomes explicit on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_content_epoch: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -79,6 +82,17 @@ enum Retry {
 }
 
 impl Commit {
+    fn acknowledge_saved_header(&mut self) {
+        if let Some(epoch) = self
+            .document
+            .as_ref()
+            .and_then(|doc| doc.saved_content_epoch)
+        {
+            self.version = self.version.with_content_epoch(epoch);
+            self.reply["content_epoch"] = json!(epoch);
+        }
+    }
+
     pub fn unfinished(&self) -> bool {
         [self.journaled, self.persisted, self.archived]
             .into_iter()
@@ -188,13 +202,33 @@ impl Client<'_> {
                     Stage::Unconfirmed
                 };
             }
+            if bytes {
+                commit.acknowledge_saved_header();
+            }
             return;
         }
-        let same = inner.file_path.as_ref() == Some(&commit.destination)
-            && Version::of(&inner) == commit.version
+        let same_document = inner.file_path.as_ref() == Some(&commit.destination)
             && Binding::installed(&self.host.id, &inner)
                 .is_ok_and(|live| live.host == binding.host);
-        if !same {
+        let version = Version::of(&inner);
+        if same_document
+            && version.follows_header_save(commit.version)
+            && commit.document.as_ref().is_some_and(|document| {
+                document.saved_content_epoch == Some(version.content_epoch())
+                    && inner.project_file.as_ref().is_some_and(|file| {
+                        file.hex_digest() == document.source_sha256
+                            && crate::project_data::content_sha256_bytes(
+                                inner.dsl_source.as_bytes(),
+                            )
+                            .as_ref()
+                                == Some(&document.source_sha256)
+                    })
+            })
+        {
+            commit.acknowledge_saved_header();
+            commit.persisted = Stage::Done;
+        }
+        if !same_document || version != commit.version {
             if commit.journaled.unfinished() {
                 commit.journaled = Stage::Superseded;
             }
@@ -227,7 +261,13 @@ impl Client<'_> {
         drop(inner);
         if commit.persisted.unfinished() {
             commit.persisted = match self.flush_standalone(binding) {
-                Ok(()) => Stage::Done,
+                Ok(()) => {
+                    let version = Version::of(&self.state.lock_inner());
+                    if version.follows_header_save(commit.version) {
+                        commit.acknowledge_saved_header();
+                    }
+                    Stage::Done
+                }
                 Err(error) => Stage::Failed(error),
             };
         }

@@ -171,7 +171,7 @@ fn kit_lowering_shares_the_actual_preset_index_without_name_search() {
 
 #[test]
 fn effective_property_spans_follow_single_assignment_and_keep_version() {
-    let source = "@ocp \"0.2.0\"\n@project\n  tempo: 130\n@master\n  effects:\n    - reverb: mix=20%\n@master\n";
+    let source = "@ocp \"0.1.0\"\n@project\n  tempo: 130\n@master\n  effects:\n    - reverb: mix=20%\n@master\n";
     let document = parse_document(source, SourceLimits::default()).unwrap();
     assert_eq!(document.project().properties.tempo, 130.0);
     assert_eq!(
@@ -184,9 +184,9 @@ fn effective_property_spans_follow_single_assignment_and_keep_version() {
     );
     assert_eq!(
         text(&document, SourceOwner::Project, SourcePart::Version),
-        "\"0.2.0\""
+        "\"0.1.0\""
     );
-    assert_eq!(document.project().ocp_version.as_deref(), Some("0.2.0"));
+    assert_eq!(document.project().ocp_version.as_deref(), Some("0.1.0"));
     let master = document
         .span(subject(SourceOwner::Master, SourcePart::Whole))
         .unwrap();

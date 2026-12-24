@@ -1259,7 +1259,13 @@ impl AppStateInner {
                 self.undo.clear();
                 return;
             }
-            match saved.map_or_else(|| self.undo.clip_head(), |result| result.map(Some)) {
+            let saved = saved
+                .map_or_else(|| self.undo.clip_head(), |result| result.map(Some))
+                .and_then(|head| {
+                    head.map(|head| head.retain_saved_header(self.project.ocp_version.as_deref()))
+                        .transpose()
+                });
+            match saved {
                 Ok(Some(head)) if head.source == self.dsl_source => {
                     let head = match head.into_prepared() {
                         Ok(head) => head,
@@ -1318,12 +1324,21 @@ impl AppStateInner {
             self.undo.clear();
             return;
         }
-        if let Some(head) = head
-            && head != self.project
-        {
-            let bridge = UndoEdit::new("external change", UndoScope::Project).by(Author::Outside);
-            if let Err(error) = self.undo.push(head, &self.project, bridge) {
-                log::warn!("[history] {error}");
+        if let Some(mut head) = head {
+            if head.ocp_version.is_none()
+                && oc_dsl::version::resolve(None)
+                    .ok()
+                    .map(|version| version.number())
+                    == self.project.ocp_version.as_deref()
+            {
+                head.ocp_version.clone_from(&self.project.ocp_version);
+            }
+            if head != self.project {
+                let bridge =
+                    UndoEdit::new("external change", UndoScope::Project).by(Author::Outside);
+                if let Err(error) = self.undo.push(head, &self.project, bridge) {
+                    log::warn!("[history] {error}");
+                }
             }
         }
         self.sync_history();

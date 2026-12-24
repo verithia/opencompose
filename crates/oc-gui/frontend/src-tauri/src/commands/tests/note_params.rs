@@ -8,7 +8,7 @@ use crate::state::AppState;
 
 use super::support::{TempDir, state_with_project};
 
-const PHRASE: &str = r#"@ocp "0.2.0"
+const PHRASE: &str = r#"@ocp "0.1.0"
 @project "velocity fixture"
   tempo: 120
   time_signature: 4/4
@@ -18,7 +18,7 @@ const PHRASE: &str = r#"@ocp "0.2.0"
     D4 q mp
 "#;
 
-const PATTERN: &str = r#"@ocp "0.2.0"
+const PATTERN: &str = r#"@ocp "0.1.0"
 @project "pattern velocity fixture"
   tempo: 120
   time_signature: 4/4

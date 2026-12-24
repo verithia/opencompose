@@ -2,7 +2,7 @@
 
 use crate::commands::mixer::plan_track_latency;
 
-const SOURCE: &str = r#"@ocp "0.2.0"
+const SOURCE: &str = r#"@ocp "0.1.0"
 
 @project "latency readout"
   tempo: 120

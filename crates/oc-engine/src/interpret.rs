@@ -36,8 +36,8 @@ pub(crate) use self::pattern::{
 
 pub use self::mapping::{drum_to_gm_note, instrument_to_gm_program};
 pub use self::params::{
-    beats_to_samples, decode_plugin_automation_param, lane_param_value_is_physical,
-    lane_param_value_to_normalized, param_value_to_normalized,
+    beats_to_samples, decode_plugin_automation_param, lane_param_value_to_normalized,
+    param_value_to_normalized,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -144,6 +144,7 @@ fn try_interpret_with_setup(
     resource_root: Option<&std::path::Path>,
     setup: TrackSetup,
 ) -> Result<Vec<MidiEvent>, String> {
+    oc_dsl::version::resolve(project.ocp_version.as_deref()).map_err(|error| error.to_string())?;
     for track in &project.tracks {
         for lane in track.automation() {
             let compact_curve = lane
@@ -175,10 +176,6 @@ fn try_interpret_with_setup(
             }
         }
     }
-    project
-        .properties
-        .checked_automation_normalization()
-        .map_err(|error| error.to_string())?;
     if settings.sample_rate == 0 {
         return Err("sample rate must be positive".into());
     }
@@ -383,10 +380,6 @@ fn try_interpret_with_setup(
         // CC/parameter state at coincident note boundaries. Keep per-note
         // expression/articulation ordering intact; do not globally sort by type.
         let normalization = crate::automation::patch_normalization(project, track);
-        let synth_lanes = SynthLanes {
-            builtin: normalization.builtin,
-            recalibrate_legacy: normalization.recalibrate_legacy,
-        };
         let routed_bends = member_bends.is_some();
         interpret_automation(
             track,
@@ -396,14 +389,14 @@ fn try_interpret_with_setup(
                 clock: &clock,
                 settings,
                 profile: &profile,
-                synth_lanes,
+                normalization,
                 routed_bends,
             },
             &mut pitch_budget,
             &mut events,
         )?;
         if let Some(bends) = member_bends {
-            let zones = if synth_lanes.builtin {
+            let zones = if normalization.builtin {
                 receiver_zones
             } else {
                 None

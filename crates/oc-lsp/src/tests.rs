@@ -148,7 +148,7 @@ async fn document_update_never_caches_byte_rejected_text_or_keeps_its_old_ast() 
             .is_some()
     );
     let too_large = format!("@project \"{}\"\n", "x".repeat(40));
-    let analysis = diagnostics::analyze_with_limits(&too_large, limits);
+    let analysis = diagnostics::analyze_with_limits(&too_large, limits, None);
     assert!(matches!(
         analysis.cache,
         diagnostics::CacheAdmission::Rejected

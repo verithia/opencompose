@@ -186,12 +186,27 @@ A score automation drag publishes its changes with the point updates. Closing
 the gesture confirms the latest revision with an empty edit. A client missing
 a point cannot apply that confirmation to an older revision.
 
+For OpenSynth recording, the gesture owns one track and parameter. Prepare
+the changed lane and optional preset, encode their inverse, and stage the
+editor reply before committing either owner. The score reader supplies the
+source map. A sparse UTF-16 index and the sizes of already replaced fragments
+locate each subsequent edit. The source buffer remains contiguous, so a
+publication still copies its bytes. It does not reparse unrelated tracks or
+send their contents to the editor. A replaced source invalidates the index.
+
 A move publishes a path and save epoch using the same edit protocol. Save As
 usually needs only a save acknowledgement. When it collects a library patch
 and rewrites its path, the editor expands the changed fields and source text
 against the previous save epoch before adopting the new one. The backend
 captures that reply before unlocking for history relocation. Concurrent edits
 retain their own source and dirty state.
+
+The first explicit save of a headerless project stages the
+[resolved header](../versioning.md) with its typed document. The receipt
+updates the editor's source, saved identity and history position together
+without a musical edit. The same rule applies to a session server write.
+When replay crosses that save, the generated spelling may be removed only
+to verify an exact pre-save endpoint. The live result retains the header.
 
 Deleting several groups of events in one gesture can leave long stretches
 untouched. For a pure deletion or insertion, the desktop can describe up to

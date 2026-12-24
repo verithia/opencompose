@@ -668,7 +668,7 @@ fn one_bar_fixture() -> Vec<u8> {
 #[test]
 fn an_existing_track_target_appends_after_its_last_content() {
     let base = parsed_project(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "Append"
   tempo: 120
   time_signature: 4/4
@@ -742,7 +742,7 @@ fn an_existing_track_target_appends_after_its_last_content() {
 #[test]
 fn an_existing_track_mapping_must_name_a_track_that_exists() {
     let base = parsed_project(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "Refuse"
 @track Piano | instrument: piano/acoustic_grand
 "#,
@@ -1141,7 +1141,7 @@ fn exported_velocities(project: &Project) -> Vec<u8> {
 fn exported_drum_hits_carry_their_exact_velocity() {
     let text = |velocity: &str| {
         format!(
-            r#"@ocp "0.2.0"
+            r#"@ocp "0.1.0"
 @project "Hit velocity"
   tempo: 120
 @preset kit
@@ -1168,7 +1168,7 @@ fn exported_drum_hits_carry_their_exact_velocity() {
 fn exported_pattern_notes_carry_the_pattern_transposition() {
     let text = |transpose: &str| {
         format!(
-            r#"@ocp "0.2.0"
+            r#"@ocp "0.1.0"
 @project "Transpose"
   tempo: 120
 @preset keys
@@ -1195,7 +1195,7 @@ fn exported_pattern_notes_carry_the_pattern_transposition() {
 fn exported_drum_hits_ignore_the_pattern_transposition() {
     let text = |transpose: &str| {
         format!(
-            r#"@ocp "0.2.0"
+            r#"@ocp "0.1.0"
 @project "Hits"
   tempo: 120
 @preset kit
@@ -1287,7 +1287,7 @@ fn clip_window_loss(report: &ExportReport) -> usize {
 
 fn riff_project(clip: &str) -> Project {
     parsed_project(&format!(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "Clip window"
   tempo: 120
   time_signature: 4/4
@@ -1308,7 +1308,7 @@ fn riff_project(clip: &str) -> Project {
 #[test]
 fn a_repeated_section_exports_every_play() {
     let project = parsed_project(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "Repeated arrangement"
   tempo: 120
   time_signature: 4/4
@@ -1681,7 +1681,7 @@ fn drum_grid_edge_hits_sound_and_export_before_the_exclusive_clip_end() {
 #[test]
 fn a_trimmed_clip_exports_only_the_first_bar() {
     let project = parsed_project(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "Trimmed"
   tempo: 120
   time_signature: 4/4
@@ -1713,7 +1713,7 @@ fn a_trimmed_clip_exports_only_the_first_bar() {
 #[test]
 fn a_note_outside_every_clip_is_reported() {
     let project = parsed_project(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "Outside"
   tempo: 120
   time_signature: 4/4
@@ -1735,7 +1735,7 @@ fn a_note_outside_every_clip_is_reported() {
 #[test]
 fn an_unplaced_pattern_reports_its_content_as_a_clip_window_loss() {
     let project = parsed_project(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "Unplaced"
   tempo: 120
   time_signature: 4/4

@@ -1366,7 +1366,8 @@ fn a_take_after_a_trim_starts_at_the_written_end() {
     use crate::commands::transport::{seek_inner, start_recording_inner, stop_inner};
     let dir = TempDir::new("take-at-trim");
     let (state, _backend) = state(&dir);
-    let song = r#"@project "Take"
+    let song = r#"@ocp "0.1.0"
+@project "Take"
   tempo: 120
 @track vox | instrument: audio/input
 @preset tone

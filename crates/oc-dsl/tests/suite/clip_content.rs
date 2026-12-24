@@ -8,7 +8,7 @@
 use oc_dsl::ast::{BarBeat, Clip, TimeRange};
 use oc_dsl::{parse, serialize};
 
-const PLAIN: &str = r#"@ocp "0.2.0"
+const PLAIN: &str = r#"@ocp "0.1.0"
 
 @project "Plain"
   tempo: 120
@@ -25,7 +25,7 @@ const PLAIN: &str = r#"@ocp "0.2.0"
   clip: riff [2:1 - 6:1]
 "#;
 
-const SLIPPED: &str = r#"@ocp "0.2.0"
+const SLIPPED: &str = r#"@ocp "0.1.0"
 
 @project "Slipped"
   tempo: 120
@@ -156,7 +156,7 @@ fn a_pattern_length_of_zero_is_refused() {
 
 #[test]
 fn a_audio_clip_loop_round_trips() {
-    let source = r#"@ocp "0.2.0"
+    let source = r#"@ocp "0.1.0"
 
 @project "Looped"
   tempo: 120
@@ -186,7 +186,7 @@ fn a_audio_clip_loop_round_trips() {
 
 #[test]
 fn a_pattern_clip_loop_round_trips() {
-    let source = r#"@ocp "0.2.0"
+    let source = r#"@ocp "0.1.0"
 
 @project "Looped pattern"
   tempo: 120
@@ -215,7 +215,7 @@ fn a_pattern_clip_loop_round_trips() {
 
 #[test]
 fn a_loop_that_spans_the_whole_clip_is_refused() {
-    let source = r#"@ocp "0.2.0"
+    let source = r#"@ocp "0.1.0"
 
 @project "Too long"
   tempo: 120

@@ -13,7 +13,7 @@ use oc_dsl::ast::BarBeat;
 
 /// One held quarter note ending on the range end: a 200 ms release and 40 ms of
 /// insert delay in two lookahead limiters, at 60 bpm so one quarter is a second.
-const TAIL_PROJECT: &str = r#"@ocp "0.2.0"
+const TAIL_PROJECT: &str = r#"@ocp "0.1.0"
 
 @project "bounce tail"
   tempo: 60
@@ -32,7 +32,7 @@ const TAIL_PROJECT: &str = r#"@ocp "0.2.0"
     C4 q mf
 "#;
 
-const PROJECT: &str = r#"@ocp "0.2.0"
+const PROJECT: &str = r#"@ocp "0.1.0"
 
 @project "bounce test"
   tempo: 120
@@ -59,7 +59,7 @@ const PROJECT: &str = r#"@ocp "0.2.0"
     C4 w mf
 "#;
 
-const CLIP_PROJECT: &str = r#"@ocp "0.2.0"
+const CLIP_PROJECT: &str = r#"@ocp "0.1.0"
 
 @project "consolidate test"
   tempo: 120
@@ -522,7 +522,7 @@ fn a_consolidate_refuses_an_empty_or_cross_track_selection() {
 fn a_consolidate_refuses_pattern_content_inside_the_span() {
     let dir = TempDir::new("consolidate-pattern");
     write_media(dir.path(), "one.wav", 220);
-    let source = r#"@ocp "0.2.0"
+    let source = r#"@ocp "0.1.0"
 
 @project "consolidate pattern"
   tempo: 120
@@ -551,7 +551,7 @@ fn a_consolidate_refuses_an_unselected_clip_inside_the_span() {
     let dir = TempDir::new("consolidate-stray");
     write_media(dir.path(), "one.wav", 220);
     write_media(dir.path(), "two.wav", 440);
-    let source = r#"@ocp "0.2.0"
+    let source = r#"@ocp "0.1.0"
 
 @project "consolidate stray"
   tempo: 120
@@ -625,7 +625,7 @@ fn peak_after(samples: &[f32], rate: u32, seconds: f64) -> f32 {
 }
 
 /// A project whose last note holds well past the range the test bounces.
-const CUT_PROJECT: &str = r#"@ocp "0.2.0"
+const CUT_PROJECT: &str = r#"@ocp "0.1.0"
 
 @project "bounce cut"
   tempo: 60
@@ -784,7 +784,7 @@ fn an_exact_cut_keeps_the_old_length_and_reports_the_truncation() {
 /// takes the room out of the signal.
 fn reverb_tail_project(bypass: bool) -> String {
     format!(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 
 @project "bounce reverb tail"
   tempo: 60
@@ -1099,7 +1099,7 @@ fn an_in_place_bounce_without_inserts_keeps_a_partially_overlapping_audio_clip_o
 #[test]
 fn an_in_place_bounce_without_inserts_keeps_a_partially_overlapping_pattern_clip_on_refusal() {
     let dir = TempDir::new("bounce-partial-pattern");
-    let source = r#"@ocp "0.2.0"
+    let source = r#"@ocp "0.1.0"
 
 @project "partial pattern bounce"
   tempo: 120

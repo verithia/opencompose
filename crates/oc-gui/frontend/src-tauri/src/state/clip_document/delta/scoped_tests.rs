@@ -244,7 +244,9 @@ fn scoped_history_rejects_typed_owner_corruption_even_when_source_and_ids_match(
     let mut text = initial.text().to_owned();
     let mut cache = Some(first);
     assert_eq!(
-        apply_cached(&forward, &mut typed, &mut text, &mut cache).unwrap_err(),
+        apply_cached(&forward, &mut typed, &mut text, &mut cache)
+            .unwrap_err()
+            .to_string(),
         "Clip history base changed"
     );
 
@@ -519,7 +521,9 @@ fn scoped_distant_edits_materialize_only_the_replacement_owner() {
     let mut stale = typed.clone();
     stale.clips[0].make_mut().color = Some("blue".into());
     assert_eq!(
-        apply_cached(&forward, &mut stale, &mut text, &mut cached).unwrap_err(),
+        apply_cached(&forward, &mut stale, &mut text, &mut cached)
+            .unwrap_err()
+            .to_string(),
         "Clip history base changed"
     );
     assert_eq!(text, before.1);

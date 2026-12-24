@@ -752,6 +752,18 @@ fn refuse(source: &str, error: &pest::error::Error<Rule>) -> ParseError {
         pest::error::LineColLocation::Pos((line, col)) => (line, col),
         pest::error::LineColLocation::Span((line, col), _) => (line, col),
     };
+    if source
+        .lines()
+        .nth(line.saturating_sub(1))
+        .and_then(|s| s.split_whitespace().next())
+        == Some("@ocp")
+    {
+        return ParseError::Syntax {
+            line,
+            col,
+            message: crate::version::VersionError::Declaration.to_string(),
+        };
+    }
     if let Some((space_col, message)) = point_position_space_diagnostic(source, line) {
         return ParseError::Syntax {
             line,
@@ -1247,7 +1259,6 @@ fn parse_project_with_map(
                         Rule::mpe_prop => Some("mpe"),
                         Rule::export_prop => Some("export"),
                         Rule::live_resample_prop => Some("live_resample"),
-                        Rule::automation_normalization_prop => Some("automation_normalization"),
                         Rule::picture_clock_prop => Some("picture_clock"),
                         Rule::playlist_rows_prop => Some("playlist_rows"),
                         Rule::project_point_line => None,
@@ -1735,19 +1746,6 @@ fn parse_project_property(
         Rule::live_resample_prop => {
             let value = inner.into_inner().next().unwrap();
             props.live_resample = value.as_str().parse().ok();
-        }
-        Rule::automation_normalization_prop => {
-            let value = inner.into_inner().next().unwrap();
-            let (line, col) = value.line_col();
-            let version = value
-                .as_str()
-                .parse::<crate::automation_normalization::AutomationNormalization>()
-                .map_err(|error| ParseError::Syntax {
-                    line,
-                    col,
-                    message: error.to_string(),
-                })?;
-            props.automation_normalization = Some(version.number());
         }
         Rule::playlist_rows_prop => {
             for row in inner.into_inner() {
@@ -8160,9 +8158,9 @@ mod tests {
 
     #[test]
     fn test_parse_version_header() {
-        let source = "@ocp \"0.2.0\"\n\n@project\n  tempo: 120\n  time_signature: 4/4\n";
+        let source = "@ocp \"0.1.0\"\n\n@project\n  tempo: 120\n  time_signature: 4/4\n";
         let project = parse(source).expect("Failed to parse");
-        assert_eq!(project.ocp_version, Some("0.2.0".to_string()));
+        assert_eq!(project.ocp_version, Some("0.1.0".to_string()));
     }
 
     #[test]

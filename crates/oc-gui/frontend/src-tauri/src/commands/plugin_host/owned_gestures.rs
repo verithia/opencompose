@@ -1,7 +1,9 @@
 //! Exact close ownership and locked admission for hosted automation.
 
 use super::*;
-use crate::state::{AppStateInner, PluginAutomationGesture, UndoGestureToken};
+use crate::state::{
+    AppStateInner, AutomationGestureBaseline, PluginAutomationGesture, UndoGestureToken,
+};
 
 use crate::commands::score_ipc::ParameterGestureEnd as OwnedPluginGestureEnd;
 
@@ -104,7 +106,7 @@ fn begin_recording_session(
         PluginAutomationGesture {
             history_owner: token.clone(),
             owner: expose_owner.then(|| token.clone()),
-            old_project: inner.project.clone(),
+            baseline: AutomationGestureBaseline::Hosted(Box::new(inner.project.clone())),
             track_index,
             lane_param: plugin_automation_lane_name(param_name),
         },
@@ -257,10 +259,13 @@ pub(super) fn finish_plugin_recording(
         .plugin_automation_gestures
         .remove(&key)
         .expect("the exact session was checked under this lock");
-    if inner.project != session.old_project {
+    let AutomationGestureBaseline::Hosted(old_project) = session.baseline else {
+        unreachable!("the gesture key selects a hosted session");
+    };
+    if inner.project != *old_project {
         inner
             .audio
-            .invalidate_inherited_live_synth(&session.old_project, &inner.project);
+            .invalidate_inherited_live_synth(&old_project, &inner.project);
         inner.audio.mark_dirty();
         inner.audio.preload_project(&inner.project);
     }

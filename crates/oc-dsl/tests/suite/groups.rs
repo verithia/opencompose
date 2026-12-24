@@ -8,7 +8,7 @@ use oc_dsl::ast::{BarBeat, Clip, ClipGroup, TimeRange};
 use oc_dsl::groups::{self, reconcile};
 use oc_dsl::{parse, serialize};
 
-const PLAIN: &str = r#"@ocp "0.2.0"
+const PLAIN: &str = r#"@ocp "0.1.0"
 
 @project "Plain"
   tempo: 120
@@ -26,7 +26,7 @@ const PLAIN: &str = r#"@ocp "0.2.0"
   clip: riff [6:1 - 10:1]
 "#;
 
-const GROUPED: &str = r#"@ocp "0.2.0"
+const GROUPED: &str = r#"@ocp "0.1.0"
 
 @project "Grouped"
   tempo: 120

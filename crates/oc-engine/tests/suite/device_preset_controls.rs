@@ -13,7 +13,7 @@ const RATE: u32 = 48_000;
 /// One track, one built-in tone, one effect line; a bar is two seconds.
 fn project_with(effect: &str) -> Project {
     let source = format!(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 
 @project "device preset controls"
   tempo: 120

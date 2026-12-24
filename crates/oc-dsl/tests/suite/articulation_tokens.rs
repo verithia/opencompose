@@ -43,7 +43,7 @@ fn an_unknown_token_names_no_articulation() {
 /// so it must survive parse -> serialize -> parse like any other modifier.
 #[test]
 fn a_hit_keeps_an_unknown_articulation_modifier() {
-    let source = "@ocp \"0.2.0\"\n@project \"hit tokens\"\n  tempo: 120\n@pattern beat | instrument: drums/acoustic_kit\n  hits:\n    snare 4:0 f articulation=accent\n";
+    let source = "@ocp \"0.1.0\"\n@project \"hit tokens\"\n  tempo: 120\n@pattern beat | instrument: drums/acoustic_kit\n  hits:\n    snare 4:0 f articulation=accent\n";
     let project = oc_dsl::parse(source).unwrap();
     let hit = &project.patterns[0].hits[0];
     assert_eq!(hit.articulation, None);

@@ -1065,6 +1065,26 @@ fn describe_mutation(
         SubtreeChange::Track(side) => {
             describe_track(context, side.before().copied(), side.after().copied(), out)
         }
+        SubtreeChange::TrackAutomation(side) => {
+            let track = side
+                .after()
+                .or_else(|| side.before())
+                .expect("automation edit");
+            let before = side.before().and_then(|edit| edit.lane.as_ref());
+            let after = side.after().and_then(|edit| edit.lane.as_ref());
+            out.push(Change::AutomationEdited {
+                owner: Owner::Track {
+                    name: track.track_name.clone(),
+                },
+                span: automation_span(
+                    before.as_slice(),
+                    after.as_slice(),
+                    &[],
+                    &[],
+                    &context.clock,
+                ),
+            });
+        }
         SubtreeChange::Bus(side) => {
             describe_bus(context, side.before().copied(), side.after().copied(), out)
         }
@@ -1168,8 +1188,7 @@ fn describe_properties(
         || before.vocal_harmonies != after.vocal_harmonies
         || before.mpe != after.mpe
         || before.live_resample != after.live_resample
-        || before.control_sources != after.control_sources
-        || before.automation_normalization != after.automation_normalization;
+        || before.control_sources != after.control_sources;
     if other_changed {
         out.push(Change::ProjectSettings);
     }

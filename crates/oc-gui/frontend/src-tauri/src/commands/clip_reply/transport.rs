@@ -145,6 +145,7 @@ impl Serialize for PackedReply<'_> {
             content_epoch,
             workspace_epoch,
             workspace_scope,
+            assumed_version,
             transaction_id,
             authored: _,
             clip_solo_tracks: _,
@@ -168,6 +169,9 @@ impl Serialize for PackedReply<'_> {
         map.serialize_entry("workspace_epoch", workspace_epoch)?;
         if let Some(scope) = workspace_scope {
             map.serialize_entry("workspace_scope", scope)?;
+        }
+        if let Some(version) = assumed_version {
+            map.serialize_entry("assumed_version", version)?;
         }
         map.serialize_entry("transaction_id", transaction_id)?;
         map.serialize_entry("file_path", file_path)?;

@@ -58,7 +58,7 @@ fn render_without_cache_bounds(project: &Project) -> Vec<f32> {
 
 #[test]
 fn master_chain_latency_is_compensated_without_losing_the_program_end() {
-    let source = r#"@ocp "0.2.0"
+    let source = r#"@ocp "0.1.0"
 @project "master pdc"
   tempo: 120
   time_signature: 4/4
@@ -129,7 +129,7 @@ struct TestSink(Vec<QueuedEvent>);
 fn empty_project() -> Project {
     Project {
         name: Some("Test".to_string()),
-        ocp_version: Some("0.2.0".to_string()),
+        ocp_version: Some("0.1.0".to_string()),
         properties: ProjectProperties::default(),
         tracks: vec![],
         patterns: vec![],
@@ -144,7 +144,7 @@ fn empty_project() -> Project {
 
 fn shared_plugin_project() -> Project {
     oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 
 @project "shared outputs"
   tempo: 120

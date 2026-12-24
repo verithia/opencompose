@@ -69,6 +69,16 @@ impl<'a> Report<'a> {
         }
         r
     }
+    pub fn version_site(&self) -> Site<'static> {
+        Site {
+            owner: "@ocp",
+            entry: None,
+            span: self
+                .doc
+                .and_then(|doc| doc.source.blocks.first())
+                .map(|line| line.span),
+        }
+    }
     pub fn line(&self, id: u64) -> Option<&'a Line<'a>> {
         let at = self
             .doc?

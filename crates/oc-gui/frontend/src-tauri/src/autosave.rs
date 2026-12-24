@@ -826,6 +826,7 @@ struct RestoreRequest {
     session: String,
     /// The document the safety copy keeps before a previous version replaces it.
     dsl_source: oc_dsl::authored::Shared<String>,
+    written_version: Option<String>,
     base: crate::commands::DocumentBase,
     /// The copy to load.
     path: PathBuf,
@@ -858,6 +859,7 @@ fn restore_request(
         project_name: inner.project.name.clone(),
         session: inner.session_id.clone(),
         dsl_source: inner.dsl_source.clone(),
+        written_version: inner.project.ocp_version.clone(),
         base: crate::commands::DocumentBase::capture(inner),
         path: path.to_path_buf(),
         previous,
@@ -900,13 +902,35 @@ fn restore_source(request: &RestoreRequest) -> Result<String, String> {
         .map_err(|error| format!("Could not restore {name}: {error}. The backup is kept."))
 }
 
-fn load_restore(request: &RestoreRequest) -> Result<oc_dsl::ast::Project, String> {
-    oc_dsl::parse(&restore_source(request)?).map_err(|error| {
+fn load_restore(
+    request: &RestoreRequest,
+) -> Result<(oc_dsl::ast::Project, crate::commands::ProjectText), String> {
+    let (mut project, mut text) = crate::commands::parse_project_source(restore_source(request)?)
+        .map_err(|error| {
         format!(
             "Could not restore {}: {error}. The backup is kept.",
             request.path.display()
         )
-    })
+    })?;
+    if project.ocp_version.is_none()
+        && let Some(written) = request.written_version.as_deref()
+        && oc_dsl::version::resolve(None)
+            .ok()
+            .map(|version| version.number())
+            == Some(written)
+        && let Some(header) = crate::project_persist::PreparedHeader::new(&text.source, None, None)?
+    {
+        project.ocp_version = Some(header.version.to_owned());
+        text.parsed.ocp_version.clone_from(&project.ocp_version);
+        text.source = header.source;
+        text.score_map = header.score_map;
+    }
+    oc_dsl::version::check_edit(
+        request.written_version.as_deref(),
+        project.ocp_version.as_deref(),
+    )
+    .map_err(|error| error.to_string())?;
+    Ok((project, text))
 }
 
 /// Delete one copy; the caller confirms with the user first.
@@ -1164,7 +1188,8 @@ pub async fn restore_recovery(
                 restore_source(&request)?,
                 predecessor.as_deref(),
             )
-            .map_err(|e| e.message)?;
+            .map_err(|e| e.message)?
+            .retain_saved_header(request.written_version.as_deref())?;
             Ok((request, next))
         })
         .await?;
@@ -1172,9 +1197,9 @@ pub async fn restore_recovery(
     }
     // The safety copy and the parse run on the blocking pool without the
     // document lock; only the capture above and the check below take it.
-    let (project, request) = crate::commands::shared::run_blocking(move || {
-        let project = load_restore(&request)?;
-        Ok::<_, String>((project, request))
+    let (project, text, request) = crate::commands::shared::run_blocking(move || {
+        let (project, text) = load_restore(&request)?;
+        Ok::<_, String>((project, text, request))
     })
     .await?;
     // An edit that landed while the copy loaded belongs to the current
@@ -1194,6 +1219,7 @@ pub async fn restore_recovery(
     let mut snapshot = crate::commands::restore_project_on_main_thread(
         app.clone(),
         project,
+        text,
         project_path,
         load_epoch,
         request.base,
@@ -1267,7 +1293,7 @@ mod tests {
         path: &Path,
     ) -> Result<(Project, String), String> {
         let request = restore_request(inner, root, path)?;
-        let project = load_restore(&request)?;
+        let (project, _) = load_restore(&request)?;
         if request.previous {
             inner.autosave_digest = digest(&request.dsl_source);
         }

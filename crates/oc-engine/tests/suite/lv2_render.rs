@@ -114,7 +114,7 @@ fn gain_manifest() -> &'static str {
 
 fn tone_project(effects: &str) -> oc_dsl::ast::Project {
     let source = format!(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "lv2 tone"
   tempo: 120
   time_signature: 4/4
@@ -131,7 +131,7 @@ fn tone_project(effects: &str) -> oc_dsl::ast::Project {
 
 fn builtin_project(effects: &str) -> oc_dsl::ast::Project {
     let source = format!(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "lv2 effect"
   tempo: 120
   time_signature: 4/4

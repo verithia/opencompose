@@ -176,10 +176,7 @@ mod tests {
             RampContext {
                 clock: &clock,
                 settings: &settings,
-                normalization: crate::automation::PatchNormalization {
-                    builtin: false,
-                    recalibrate_legacy: false,
-                },
+                normalization: crate::automation::PatchNormalization { builtin: false },
                 track_index: 0,
             },
             events,

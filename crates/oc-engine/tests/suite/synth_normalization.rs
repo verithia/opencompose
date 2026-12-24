@@ -29,12 +29,7 @@ fn lane_name(key: &str) -> String {
 
 /// One 2-bar phrase with an optional lane point at bar 1, so the parameter is
 /// installed before the note starts.
-fn project(lane: Option<(&str, f64)>, model: u8, waveform: u8, wide: bool) -> oc_dsl::ast::Project {
-    let version = if wide {
-        "  automation_normalization: 2\n"
-    } else {
-        ""
-    };
+fn project(lane: Option<(&str, f64)>, model: u8, waveform: u8) -> oc_dsl::ast::Project {
     let automation = lane
         .map(|(key, value)| format!("  automation: {} {{ 1:1={value} }}\n", lane_name(key)))
         .unwrap_or_default();
@@ -42,9 +37,9 @@ fn project(lane: Option<(&str, f64)>, model: u8, waveform: u8, wide: bool) -> oc
         .replace("MODEL", &model.to_string())
         .replace("WAVEFORM", &waveform.to_string());
     let text = format!(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "Normalization"
-{version}  tempo: 120
+  tempo: 120
   time_signature: 4/4
 
 {preset}
@@ -88,13 +83,8 @@ fn rms_difference(left: &[f32], right: &[f32]) -> f64 {
 #[cfg(feature = "plugin-host")]
 fn waveform_lane_reaches_every_engine_value() {
     for waveform in 0..=6u8 {
-        let physical = project(None, 0, waveform, false);
-        let lane = project(
-            Some(("osc.a.waveform", f64::from(waveform) / 6.0)),
-            0,
-            0,
-            true,
-        );
+        let physical = project(None, 0, waveform);
+        let lane = project(Some(("osc.a.waveform", f64::from(waveform) / 6.0)), 0, 0);
         let expected = render(&physical);
         let actual = render(&lane);
         assert!(
@@ -107,10 +97,10 @@ fn waveform_lane_reaches_every_engine_value() {
 #[test]
 #[cfg(feature = "plugin-host")]
 fn filter_models_3_and_11_are_reachable_and_render_differently() {
-    let control_3 = render(&project(None, 3, 1, false));
-    let control_11 = render(&project(None, 11, 1, false));
-    let lane_3 = render(&project(Some(("filter.model", 3.0 / 11.0)), 0, 1, true));
-    let lane_11 = render(&project(Some(("filter.model", 11.0 / 11.0)), 0, 1, true));
+    let control_3 = render(&project(None, 3, 1));
+    let control_11 = render(&project(None, 11, 1));
+    let lane_3 = render(&project(Some(("filter.model", 3.0 / 11.0)), 0, 1));
+    let lane_11 = render(&project(Some(("filter.model", 1.0)), 0, 1));
 
     assert!(
         max_difference(&control_3, &lane_3) < 1e-7,
@@ -129,16 +119,16 @@ fn filter_models_3_and_11_are_reachable_and_render_differently() {
 }
 
 #[test]
-fn lanes_emit_every_widened_enum_position() {
+fn lanes_emit_every_normalized_enum_position() {
     for (key, max) in [
         ("osc.a.waveform", 6usize),
         ("filter.model", 11),
         ("mod.1.source", 28),
-        ("mod.1.destination", 34),
+        ("mod.1.destination", 39),
     ] {
         for value in 0..=max {
             let normalized = value as f64 / max as f64;
-            let project = project(Some((key, normalized)), 0, 1, true);
+            let project = project(Some((key, normalized)), 0, 1);
             let events = oc_engine::interpret::try_interpret(
                 &project,
                 &oc_engine::interpret::InterpretSettings::default(),
@@ -161,25 +151,6 @@ fn lanes_emit_every_widened_enum_position() {
             );
         }
     }
-}
-
-#[test]
-#[cfg(feature = "plugin-host")]
-fn legacy_lane_keeps_the_old_table_meaning() {
-    // No `automation_normalization` marker: 1.0 is the old maximum, model 2.
-    let legacy = project(Some(("filter.model", 1.0)), 0, 1, false);
-    let control_2 = render(&project(None, 2, 1, false));
-    let wide_11 = render(&project(Some(("filter.model", 1.0)), 0, 1, true));
-    let legacy_audio = render(&legacy);
-
-    assert!(
-        max_difference(&control_2, &legacy_audio) < 1e-7,
-        "a pre-widening lane must still select model 2"
-    );
-    assert!(
-        rms_difference(&legacy_audio, &wide_11) > 1e-4,
-        "the same normalized value under the wide table must select model 11"
-    );
 }
 
 /// Per-bar share of power above 2 kHz, in dB, from an interleaved stereo buffer.
@@ -234,7 +205,7 @@ fn sweep_project(lane: bool) -> oc_dsl::ast::Project {
         ""
     };
     let text = format!(
-        r#"@ocp "0.4.0"
+        r#"@ocp "0.1.0"
 @project "Sweep"
   tempo: 120
   time_signature: 4/4

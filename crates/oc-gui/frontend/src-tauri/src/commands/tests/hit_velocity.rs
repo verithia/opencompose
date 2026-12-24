@@ -9,7 +9,7 @@ use crate::state::AppState;
 use super::support::{TempDir, state_with_project};
 
 /// Two hits: one with an exact velocity, one that follows its dynamic token.
-const HITS: &str = r#"@ocp "0.2.0"
+const HITS: &str = r#"@ocp "0.1.0"
 @project "hit velocity fixture"
   tempo: 120
   time_signature: 4/4

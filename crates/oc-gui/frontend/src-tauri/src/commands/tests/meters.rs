@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use crate::state::AppState;
 
-const PROJECT: &str = r#"@ocp "0.2.0"
+const PROJECT: &str = r#"@ocp "0.1.0"
 
 @project "monitor test"
   tempo: 120

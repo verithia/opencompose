@@ -2571,48 +2571,6 @@ pub fn physical_param_to_normalized(name: &str, physical: f64) -> Option<f64> {
     normalized.is_finite().then(|| normalized.clamp(0.0, 1.0))
 }
 
-/// Re-express a lane value written against the original normalized table in
-/// the current (widened) table.
-///
-/// The old table mapped `v` onto `v * old_max` and the current one onto
-/// `v * new_max`, so `v * old_max / new_max` preserves the physical value the
-/// old patch used, including the rounding to a discrete id. A few keys had no
-/// normalized arm and were applied as physical values; those map to the
-/// physical value the old patch actually produced. `None` means this key's
-/// table did not move, so the value is already current.
-///
-/// Documents without `automation_normalization: 2` run through this once per
-/// lane point, in the interpreter. The engine API itself only knows the
-/// current table, so macros and normalized agent writes always get the full
-/// domain.
-pub fn recalibrate_legacy_normalized_param(name: &str, normalized: f64) -> Option<f64> {
-    if !normalized.is_finite() {
-        return None;
-    }
-    let value = normalized.clamp(0.0, 1.0);
-    let recalibrated = match name {
-        "osc.waveform" | "waveform" | "osc.a.waveform" | "osc.b.waveform" | "osc.c.waveform"
-        | "lfo.waveform" => value * 4.0 / 6.0,
-        "filter.model" | "filter2.model" => value * 2.0 / 11.0,
-        name if name.starts_with("mod.") && name.ends_with(".source") => value * 25.0 / 28.0,
-        name if name.starts_with("mod.") && name.ends_with(".destination") => value * 14.0 / 39.0,
-        name if name.starts_with("fxmod.") && name.ends_with(".source") => value * 25.0 / 28.0,
-        // These four families had no normalized arm: the old path passed the
-        // lane value straight to `set_param`. Reproduce that physical value.
-        "sub.waveform" | "sub.shape" => value / 5.0,
-        "osc.a.detune" | "osc.b.detune" | "osc.c.detune" => value / 100.0,
-        "osc.b.unison" | "osc.c.unison" => 0.0,
-        name if extra_lfo_param(name).is_some_and(|(_, field)| field == "waveform") => {
-            value * 4.0 / 6.0
-        }
-        name if parse_fx_param_name(name).is_some_and(|(_, field)| field == "type") => {
-            value / (SynthFxType::ALL.len() - 1) as f64
-        }
-        _ => return None,
-    };
-    Some(recalibrated)
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CustomWavetable {

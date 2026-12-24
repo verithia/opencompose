@@ -579,7 +579,7 @@ fn offline_failure_boundary_vst2_source_refuses_warm_cache_stems_and_wav_publica
 #[test]
 fn full_offline_mix_uses_the_graph_dag_schedule() {
     let project = oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "dag schedule"
   tempo: 120
 @preset tone

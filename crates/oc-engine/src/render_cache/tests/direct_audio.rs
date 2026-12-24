@@ -150,7 +150,7 @@ fn direct_clip_terminal_master_tail_stays_on_the_full_graph() {
     window_sample(root.path(), 32_000, 0.25, 18_000);
     let mut project = direct_clip_project(true);
     project.master.as_mut().unwrap().effects = oc_dsl::parse(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 @project "window"
   tempo: 120
 @master

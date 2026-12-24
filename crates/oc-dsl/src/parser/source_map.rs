@@ -94,7 +94,6 @@ impl<'a> Recorder<'a> {
                 Rule::mpe_prop => Some(ProjectField::Mpe),
                 Rule::export_prop => Some(ProjectField::Export),
                 Rule::live_resample_prop => Some(ProjectField::LiveResample),
-                Rule::automation_normalization_prop => Some(ProjectField::AutomationNormalization),
                 Rule::picture_clock_prop => Some(ProjectField::PictureClock),
                 Rule::project_point_line => {
                     let value = property.clone().into_inner().find(|child| {
@@ -296,6 +295,7 @@ impl<'a> Recorder<'a> {
             };
             match inner.as_rule() {
                 Rule::automation_line => {
+                    self.insert(owner, SourcePart::AutomationLane(lane), &inner);
                     let mut parts = inner.into_inner();
                     if parts.next().is_some_and(|target| {
                         crate::automation::is_pitch_bend_lane(target.as_str())

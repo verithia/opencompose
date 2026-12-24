@@ -64,6 +64,8 @@ pub struct Diagnostic {
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error, serde::Serialize)]
 pub enum DiagnosticKind {
+    #[error(transparent)]
+    Version(crate::version::VersionError),
     #[error("use {replacement} instead of {spelling}")]
     Removed {
         spelling: String,

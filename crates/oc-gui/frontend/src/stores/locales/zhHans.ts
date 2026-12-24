@@ -2536,6 +2536,7 @@ export const zhHans = {
   "ai.sessions.detached": "无工作区",
   "ai.sessions.inUse": "另一个 OpenCompose 进程已打开此对话。",
   "project.invalidClock": "工程时钟无效。",
+  "project.assumedVersion": "正在使用项目版本 {version}。保存时会补写缺失的版本头。",
   "project.inUse": "另一个 OpenCompose 进程已打开此工程。当前工程保持不变。",
   "project.saveChanged": "工程在保存前已更改，请重新保存。",
   "project.finishDraft": "请先应用或取消当前编辑。",

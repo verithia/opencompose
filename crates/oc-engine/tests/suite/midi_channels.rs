@@ -6,7 +6,7 @@ use oc_engine::midi::{ExportOptions, export_smf};
 
 fn project_with(melodic: usize) -> String {
     let mut source = String::from(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 
 @project "channels"
   tempo: 120

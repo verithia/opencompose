@@ -10,6 +10,14 @@ use std::fs;
 
 const SONG: &str = "// étude\n@project \"Duet\"\n@preset keys | source: builtin, plugin: \"builtin.open_synth\"\n@clip line\n  - voice | preset: keys\n    C4 q\n@track row\n  clip: line [0 - 1], name: first\n  clip: line [1 - 2], name: second\n";
 
+fn saved_song() -> String {
+    SONG.replacen(
+        "@project",
+        &format!("@ocp \"{}\"\n@project", oc_dsl::DSL_VERSION),
+        1,
+    )
+}
+
 fn opened() -> (tempfile::TempDir, AppState) {
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::new();
@@ -1147,14 +1155,16 @@ fn clip_history_compares_saved_text_including_comments_and_branch_edits() {
     inner.redo_step().unwrap();
     assert!(!inner.dirty);
     inner.undo_step().unwrap();
+    let saved = saved_song();
+    let first = saved.replace("C4 q", "D4 q");
     edit_source(&mut inner, first.replace("étude", "Étude"));
     assert_eq!(inner.undo.applied_level(), 1);
-    edit_source(&mut inner, SONG.replace("C4 q", "F4 q"));
+    edit_source(&mut inner, saved.replace("C4 q", "F4 q"));
     inner.restore_level(1).unwrap();
     assert!(inner.dirty, "Same level and same notes, different comment");
     assert_eq!(fs::read_to_string(&target).unwrap(), first);
     edit_source(&mut inner, first);
-    edit_source(&mut inner, SONG.to_owned());
+    edit_source(&mut inner, saved);
     inner.undo_step().unwrap();
     assert_eq!(inner.undo.applied_level(), 2);
     assert!(!inner.dirty, "Same saved text on a different branch");
@@ -1191,7 +1201,10 @@ fn clip_history_tracks_the_actual_agent_publication_and_the_renamed_file() {
     }
     let target = dir.path().join("renamed.ocp");
     commands::move_project_inner(&state, target.clone()).unwrap();
-    assert_eq!(fs::read_to_string(&target).unwrap(), changed);
+    assert_eq!(
+        fs::read_to_string(&target).unwrap(),
+        saved_song().replace("C4 q", "D4 q")
+    );
     let mut inner = state.lock_inner();
     assert!(inner.dirty);
     inner.redo_step().unwrap();
@@ -1347,10 +1360,11 @@ fn clip_workspace_keeps_source_and_journal_across_save_reopen_and_rewind() {
     let next = Candidate::parse(fs::read_to_string(&path).unwrap()).unwrap();
     commands::install_clip_project(&mut inner, path, next, false).unwrap();
     assert!(super::EditSource::capture_indexed(&inner).is_some());
+    let source = saved_song().replace("C4 q", "D4 q");
     assert_eq!(inner.dsl_source, source);
     assert_eq!(inner.undo.applied_level(), 1);
     inner.restore_level(0).unwrap();
-    assert_eq!(inner.dsl_source, SONG);
+    assert_eq!(inner.dsl_source, saved_song());
     assert!(inner.dirty);
     inner.redo_step().unwrap();
     assert_eq!(inner.dsl_source, source);
@@ -1631,7 +1645,10 @@ fn clip_workspace_save_as_walks_unplaced_definitions_and_rolls_back_assets() {
     );
     fs::remove_dir(&file).unwrap();
     commands::write_save_with_library(&mut save, dir.path()).unwrap();
-    assert_eq!(fs::read_to_string(file).unwrap(), source);
+    assert_eq!(
+        fs::read_to_string(file).unwrap(),
+        format!("@ocp \"{}\"\n{source}", oc_dsl::DSL_VERSION)
+    );
     assert_eq!(fs::read(target.join("take.wav")).unwrap(), b"original");
 }
 
@@ -2202,7 +2219,10 @@ fn clip_workspace_save_as_reopens_with_only_the_copied_assets() {
     inner.audio.set_automatic_preload(false);
     let candidate = Candidate::parse(fs::read_to_string(&file).unwrap()).unwrap();
     commands::install_clip_project(&mut inner, file, candidate, false).unwrap();
-    assert_eq!(inner.dsl_source, source);
+    assert_eq!(
+        inner.dsl_source.as_str(),
+        format!("@ocp \"{}\"\n{source}", oc_dsl::DSL_VERSION)
+    );
     let root = inner.audio.resource_root.as_deref().unwrap();
     assert_eq!(root, copy.path());
     for path in assets {
@@ -2368,7 +2388,7 @@ fn a_staged_exit_flush_cannot_overwrite_a_newer_authored_save() {
             assert!(saved.unwrap().published);
         });
 
-        let current = SONG.replace("C4 q", "E4 q");
+        let current = saved_song().replace("C4 q", "E4 q");
         assert_eq!(fs::read_to_string(&path).unwrap(), current);
         assert_eq!(fs::read_to_string(&backup).unwrap(), "previous recovery");
         let inner = state.lock_inner();
@@ -2428,7 +2448,10 @@ fn a_failed_save_during_shutdown_keeps_the_captured_edit_eligible() {
         worker.join().unwrap();
     });
     assert!(blocked.is_dir());
-    assert_eq!(fs::read_to_string(&path).unwrap(), old);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        saved_song().replace("C4 q", "D4 q")
+    );
     assert_eq!(
         fs::read_to_string(crate::project_persist::backup_path(&path)).unwrap(),
         SONG

@@ -105,11 +105,6 @@ fn oscillator_fraction_schema_preserves_20_key_identity_bits_defaults_and_extrem
                     "inverse refusal {key}"
                 );
             }
-            assert_eq!(
-                recalibrate_legacy_normalized_param(key, value),
-                None,
-                "legacy normalized domain {key}"
-            );
         }
         patch.set_param(key, 0.37);
         for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {

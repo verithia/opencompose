@@ -154,7 +154,7 @@ pub fn param_value_to_normalized(value: &ParamValue) -> Option<f64> {
 
 /// True when a lane point carries a physical unit instead of a normalized
 /// position (an explicit Hz, s or ct value, or a bare number outside 0..1).
-pub fn lane_param_value_is_physical(value: &ParamValue) -> bool {
+fn lane_param_value_is_physical(value: &ParamValue) -> bool {
     matches!(
         value,
         ParamValue::Frequency(_) | ParamValue::Time(_) | ParamValue::Cents(_)

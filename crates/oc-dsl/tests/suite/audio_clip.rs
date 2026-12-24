@@ -3,7 +3,7 @@
 use oc_dsl::ast::{Project, StretchMode};
 use oc_dsl::{parse, serialize};
 
-const SOURCE: &str = r#"@ocp "0.2.0"
+const SOURCE: &str = r#"@ocp "0.1.0"
 @project "Audio"
   tempo: 120
 
@@ -52,7 +52,7 @@ fn audio_clip_round_trips_through_parse_and_format() {
 
 #[test]
 fn projects_without_audio_clips_format_unchanged() {
-    let source = "@ocp \"0.2.0\"\n@project \"Plain\"\n  tempo: 90\n\n@track keys | instrument: piano/acoustic_grand\n";
+    let source = "@ocp \"0.1.0\"\n@project \"Plain\"\n  tempo: 90\n\n@track keys | instrument: piano/acoustic_grand\n";
     let project = parse(source).unwrap();
     let formatted = serialize(&project);
     assert!(!formatted.contains("audio_clip"));
@@ -86,7 +86,7 @@ fn stretch_defaults_to_bypass_and_is_omitted() {
 
 #[test]
 fn stretch_parameters_round_trip() {
-    let source = r#"@ocp "0.2.0"
+    let source = r#"@ocp "0.1.0"
 @project "Stretch"
   tempo: 120
 
@@ -135,7 +135,7 @@ fn take_fields_round_trip_and_are_omitted_when_unset() {
     assert!(!formatted.contains("take:"), "{formatted}");
     assert!(!formatted.contains("muted:"), "{formatted}");
 
-    let source = r#"@ocp "0.2.0"
+    let source = r#"@ocp "0.1.0"
 @project "Takes"
   tempo: 120
 

@@ -657,7 +657,7 @@ fn every_example_json_round_trips_through_the_dsl() {
 
 /// The internal score has three clip stores: project-level `@audio_clip`
 /// blocks, a track's pattern clips and its automation.
-const THREE_STORES: &str = r#"@ocp "0.2.0"
+const THREE_STORES: &str = r#"@ocp "0.1.0"
 @project "Three stores"
   tempo: 120
 

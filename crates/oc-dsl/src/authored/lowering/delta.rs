@@ -49,7 +49,7 @@ impl ScoreDelta {
             buses: *buses != new.buses,
             master: *master != new.master,
             global: *name != new.name
-                || *ocp_version != new.ocp_version
+                || !crate::version::same_rules(ocp_version.as_deref(), new.ocp_version.as_deref())
                 || *properties != new.properties
                 || *patterns != new.patterns
                 || *sections != new.sections
