@@ -27,20 +27,20 @@
 | `lovel`、`hivel` | 力度区域。 |
 | `pitch_keycenter` | 根音。既没有它也没有 `key` 时，根音为 60。 |
 | `tune` | 调音，单位为音分。 |
-| `volume` | 增益，单位为 dB。 |
+| `volume` | 增益，单位为 dB，最大线性增益为 256。 |
 | `pan` | −100 到 100。 |
 | `amp_veltrack` | 力度对音量的影响程度，0 到 100%，默认 100。 |
 | `offset` | 开始播放的帧。 |
-| `end` | 停止播放的帧。 |
-| `loop_start`、`loop_end` | 以帧为单位的循环点。不写时循环整个采样。 |
+| `end` | SFZ 区域播放的最后一帧，使用非负帧编号。 |
+| `loop_start`、`loop_end` | SFZ 循环包含这两个端点对应的帧。不写时循环整个采样。 |
 | `loop_mode` | `no_loop`（默认）、`one_shot`、`loop_continuous`、`loop_sustain` 或 `loop_pingpong`（也接受 `pingpong`）。 |
 | `seq_position`、`seq_length` | 轮换位置和循环长度；整个采样器所有区域共用一个序列。 |
 | `group`、`off_by` | 止音组。 |
 | `ampeg_attack`、`ampeg_decay`、`ampeg_release` | 振幅包络时间，单位为秒。释放默认 0.05 秒。 |
-| `ampeg_sustain` | 延音电平，取值为 0 到 1 的比例。大于 1 的值按 1 处理，所以像 `50` 这样的 SFZ 百分比会得到完全延音。 |
+| `ampeg_sustain` | 延音电平，取值为 0 到 100%。`50` 表示一半电平，`100` 表示完整电平。原生音色补丁以 0 到 1 的比例保存此电平。 |
 | `ampeg_release_shape` | 释放曲线的弯曲程度，−20 到 20；默认 0，即直线淡出。 |
 
-解析器会把所有不支持的头部和操作码，以及所有无法使用的区域（没有 `sample`、找不到文件、区域上下颠倒）收集到 `SamplerPatch::diagnostics` 中，并在构建采样器时记入日志。它绝不会把不支持的操作码当作别的功能来解读。
+解析器会把所有不支持的头部和操作码，以及所有无法使用的区域（没有 `sample`、找不到文件、区域上下颠倒）收集到 `SamplerPatch::diagnostics` 中，并在构建采样器时记入日志。无效的数值会使 SFZ 加载失败，错误中会列出行号和操作码。采样器在解码采样之前验证增益、调音和包络设置。用于静音触发的 SFZ 值 `end=-1` 不受支持，也会触发此诊断。
 
 ## 力度、调音与弯音 {#velocity-tuning-and-pitch-bend}
 
@@ -50,17 +50,17 @@
 
 弯音范围为 ±2 个半音，作用于整个通道：一次弯音会移动该通道上所有按住的声部，包括叠加的区域。单个音符的微调请写在 `tune` 中，不要在同一通道上再加一次弯音。
 
-采样器还响应延音踏板（CC 64）、全部声音关闭（CC 120）和全部音符关闭（CC 123）。
+采样器响应延音踏板（CC 64）、全部声音关闭（CC 120）、重置所有控制器（CC 121）和全部音符关闭（CC 123）。全部音符关闭会松开当前按住的琴键，并遵循延音踏板状态。重置所有控制器会松开虚拟踏板并将弯音轮归中。用全部声音关闭可立即停止所有声部。
 
 ## 循环、释放与轮换 {#loops-release-and-round-robin}
 
 - `no_loop` 播放到 `end`，收到音符关闭时进入释放。
 - `one_shot` 忽略音符关闭，播放到 `end` 或采样末尾。
 - `loop_continuous` 在循环点之间循环，直到释放结束。
-- `loop_sustain` 在按住琴键期间循环。音符关闭后循环停止，释放开始，采样从当前位置继续往后播放。
+- `loop_sustain` 在琴键或延音踏板保持音符时循环。音符进入释放阶段后，采样从当前位置继续往后播放。
 - `loop_pingpong` 先正向播放到循环终点，再反向播放到循环起点，然后再正向播放。它和 `loop_continuous` 一样，音符关闭后仍继续循环，直到释放结束。
 
-循环可以结束在采样的最后一帧；省略 `loop_end` 时，循环结束在区域末尾。正在运行的循环在那里回绕或掉头，而不会结束声部；已释放的延音循环可以播放到末尾。
+循环可以包含采样的最后一帧。省略 `loop_end` 时，循环范围延伸到区域末尾。回绕接缝处的分数帧在循环的最后一帧和第一帧之间插值。往返循环在包含的两个端点处反射，即使单次播放步进跨过循环多次也是如此。
 
 除 `one_shot` 外，所有模式都在音符关闭或松开延音踏板时开始释放（`ampeg_release`）。
 
@@ -70,7 +70,7 @@
 
 ## 止音与复音 {#choke-and-polyphony}
 
-`off_by` 用于止音：当某个音符的区域带有 `off_by = N` 时，所有区域为 `group = N` 的声部都会停止。停止是立即的，没有淡出，所以可能产生咔嗒声。同一个音符触发的区域按顺序启动，所以当两个区域共用一个止音组时，一个区域可能止住同一音符较早的层。在区域止住自己所在的组之前，请检查分层映射。鼓组的 `choke` 字段则会淡出，参见[鼓组](drum-kit.md)。
+带有 `group = N` 的区域会停止此前启动的声部中带有 `off_by = N` 的区域。把 `off_by` 设置在需要被该组停止的区域上。声部会立即停止，可能产生咔嗒声。同一次音符开启触发的各层会一起播放。
 
 采样器有 64 个声部。全部占满时，新音符会替换最早的声部。
 
@@ -93,7 +93,7 @@
 | `sampler.sfz_file` | 一个 SFZ 文件。 | SFZ 文件所在的文件夹，然后是 `sampler.root`。 |
 | `sampler.sample_file` | 覆盖整个键盘的单个采样。 | 无，直接使用该路径。 |
 
-使用 `sampler.sample_file` 时，以下参数也会生效：`sampler.root_note`（默认 60）、`sampler.loop_start`、`sampler.loop_end` 和 `sampler.loop_mode`。无论哪种来源，`sampler.gain`（线性，默认 1.0）和 `sampler.pan`（−1 到 1）都作用于整个音色补丁。
+使用 `sampler.sample_file` 时，以下参数也会生效：`sampler.root_note`（默认 60）、`sampler.loop_start`、`sampler.loop_end` 和 `sampler.loop_mode`。工程参数和原生音色补丁使用半开帧范围。`loop_end` 是循环范围之外的第一帧，`end` 是区域之外的第一帧。无论哪种来源，`sampler.gain`（线性，0 到 256，默认 1.0）和 `sampler.pan`（−1 到 1）都作用于整个音色补丁。
 
 相对路径形式的 `sampler.sample_file`、`sampler.sfz_file` 或 `sampler.root` 都相对于工程文件夹解析。这条规则及其拒绝情况见 [.ocp 文件](manual/dsl.md)中的“预设”部分。不存在的 `sampler.sample_file` 会报错；启用中的 SFZ 内缺失的 `sample=` 文件会在 `ocp validate`、`ocp render`（除非传入 `--allow-partial`）和 GUI 导出预检中报错，报告预设名、SFZ 路径、行号和缺失采样。轮询采样（`seq_length` / `seq_position`）在触发声部前会遍历全部匹配的键位与力度区域，不受声部池上限截断。采样器把最长的释放时间报告为尾音长度，最多 30 秒。
 
@@ -107,7 +107,7 @@
 ocp sample slices media/loop.wav --first-key 60 > media/loop.sfz
 ```
 
-命令按帧顺序为每个提示点分配一个琴键。每个切片结束于下一个提示点或文件末尾。用 `--gated` 让切片在音符关闭时释放，用 `--json` 查看琴键与帧的映射。编辑 SFZ 中每个 `offset` 和 `end` 即可微调切点，无需修改音频。
+命令按帧顺序为每个提示点分配一个琴键。每个切片播放到下一个提示点之前的一帧，或播放到文件的最后一帧。用 `--gated` 让切片在音符关闭时释放，用 `--json` 查看琴键与帧的映射。编辑 SFZ 中每个 `offset` 和 `end` 即可微调切点，无需修改音频。
 
 ## 已知的导入缺口 {#known-import-gaps}
 

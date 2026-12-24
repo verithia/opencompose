@@ -37,23 +37,25 @@ Headers:
 | `lovel`, `hivel` | Velocity zone. |
 | `pitch_keycenter` | Root note. Without it and without `key`, the root is 60. |
 | `tune` | Tuning in cents. |
-| `volume` | Gain in dB. |
+| `volume` | Gain in dB, with a maximum linear gain of 256. |
 | `pan` | −100 to 100. |
 | `amp_veltrack` | How much velocity changes the level, 0 to 100 percent; default 100. |
 | `offset` | First frame to play. |
-| `end` | Last frame to play. |
-| `loop_start`, `loop_end` | Loop points in frames. Without them, a loop covers the whole sample. |
+| `end` | Last frame played in an SFZ region. Use a nonnegative frame number. |
+| `loop_start`, `loop_end` | First and last frames in an SFZ loop. Without them, a loop covers the whole sample. |
 | `loop_mode` | `no_loop` (default), `one_shot`, `loop_continuous`, `loop_sustain` or `loop_pingpong` (`pingpong` is also accepted). |
 | `seq_position`, `seq_length` | Round-robin position and cycle length; the sampler has one sequence for all regions. |
 | `group`, `off_by` | Choke groups. |
 | `ampeg_attack`, `ampeg_decay`, `ampeg_release` | Amplitude envelope times in seconds. Release defaults to 0.05 s. |
-| `ampeg_sustain` | Sustain level as a fraction from 0 to 1. Larger values count as 1, so an SFZ percentage such as `50` gives full sustain. |
+| `ampeg_sustain` | Sustain level from 0 to 100 percent. Use `50` for half level and `100` for full level. Native patch state stores this level as a fraction from 0 to 1. |
 | `ampeg_release_shape` | Bend of the release curve, −20 to 20; default 0, a straight fade. |
 
 The parser collects every header and opcode it does not support, and every
 region it cannot use (no `sample`, a file that is not found, an inverted zone),
-in `SamplerPatch::diagnostics`, and logs them when the sampler is built. It
-never reads an unsupported opcode as a different feature.
+in `SamplerPatch::diagnostics`, and logs them when the sampler is built.
+Invalid numeric controls reject the SFZ with its line and opcode. The
+sampler validates gain, tuning and envelope settings before decoding samples.
+The SFZ silent-trigger value `end=-1` is unsupported and produces that diagnostic.
 
 ## Velocity, tuning and pitch bend
 
@@ -69,23 +71,26 @@ Pitch bend covers ±2 semitones and applies to the whole channel: a bend moves
 every voice held on that channel, including layered regions. Put a per-note
 detune in `tune`, not in a second bend on the same channel.
 
-The sampler also responds to the sustain pedal (CC 64), All Sound Off (CC 120)
-and All Notes Off (CC 123).
+The sampler responds to sustain (CC 64), All Sound Off (CC 120), Reset All
+Controllers (CC 121) and All Notes Off (CC 123). All Notes Off releases held
+keys and respects the pedal. Reset All Controllers lifts the virtual pedal and
+centres the pitch wheel. Use All Sound Off to stop every voice immediately.
 
 ## Loops, release and round-robin
 
 - `no_loop` plays to `end` and releases on note-off.
 - `one_shot` ignores note-off and plays to `end`, or to the end of the sample.
 - `loop_continuous` loops between the loop points until the release ends.
-- `loop_sustain` loops while the key is held. After note-off the loop stops,
-  the release starts and the sample plays on from its position.
+- `loop_sustain` loops while the key or sustain pedal holds the note. When
+  the note enters release, the sample plays on from its current position.
 - `loop_pingpong` plays forward to the loop end, backward to the loop start,
   and forward again. Like `loop_continuous`, it keeps looping after note-off
   until the release ends.
 
-A loop can end on the sample's last frame, and leaving out `loop_end` ends it
-at the region's end. A running loop wraps or turns around there instead of
-ending the voice; a released sustain loop can play to its end.
+A loop can include the sample's last frame. Omitting `loop_end` loops up to
+the region's end. Fractional reads across a wrapping seam interpolate between
+the loop's last and first frames. Ping-pong loops reflect at both included
+edges, even when one playback step crosses the loop multiple times.
 
 All modes except `one_shot` start the release (`ampeg_release`) on note-off,
 or when the sustain pedal is lifted.
@@ -104,11 +109,9 @@ has no `seq_position`.
 
 ## Choke and polyphony
 
-`off_by` chokes: a note whose region has `off_by = N` stops every voice whose
-region has `group = N`. The stop is immediate, with no fade, so it can click. Regions triggered by one
-note start in order, so a region can choke an earlier layer of the same note
-when both share a choke group; check layered maps before a region chokes its
-own group. The drum kit's `choke` field does fade; see [Drum Kit](drum-kit.md).
+A region with `group = N` stops earlier voices whose regions have
+`off_by = N`. Set `off_by` on the region you want the group to stop. The stop
+is immediate and can click. Layers started by the same note-on play together.
 
 The sampler has 64 voices. When all are in use, a new note replaces the oldest
 voice.
@@ -137,8 +140,10 @@ the first in this list wins:
 
 With `sampler.sample_file`, these parameters also apply: `sampler.root_note`
 (default 60), `sampler.loop_start`, `sampler.loop_end` and `sampler.loop_mode`.
-With any source, `sampler.gain` (linear, default 1.0) and `sampler.pan`
-(−1 to 1) apply to the whole patch.
+Project parameters and native patch state use exclusive endpoints. The stored
+`loop_end` is the first frame outside the loop, and the stored `end` is the
+first frame outside the region. With any source, `sampler.gain` (linear, 0 to
+256, default 1.0) and `sampler.pan` (−1 to 1) apply to the whole patch.
 
 A relative `sampler.sample_file`, `sampler.sfz_file` or `sampler.root` is
 resolved against the project folder. The rule and its refusals are under
@@ -163,8 +168,8 @@ Generate an editable SFZ beside the WAVE file, then use it as the preset's
 ocp sample slices media/loop.wav --first-key 60 > media/loop.sfz
 ```
 
-The command assigns a key to each cue in frame order. Each slice ends at
-the next cue or the end of the file. Use `--gated` to release slices on
+The command assigns a key to each cue in frame order. Each slice plays through
+the frame before the next cue, or through the file's final frame. Use `--gated` to release slices on
 note-off or `--json` to inspect the key and frame map. Edit each SFZ
 `offset` and `end` to refine the cut without modifying the audio.
 
