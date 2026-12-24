@@ -537,6 +537,17 @@ pub fn sample_sidecar_path(audio: &Path) -> PathBuf {
     audio.with_extension("json")
 }
 
+/// Whether the file name has an extension used by managed sample audio.
+pub fn is_sample_audio_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|suffix| suffix.to_str())
+        .is_some_and(|suffix| {
+            AUDIO_EXTENSIONS
+                .iter()
+                .any(|ext| suffix.eq_ignore_ascii_case(ext))
+        })
+}
+
 fn sidecar_path(dir: &Path, file: &str) -> PathBuf {
     sample_sidecar_path(&dir.join(file))
 }
@@ -552,8 +563,7 @@ fn decode_sidecar(bytes: &[u8]) -> Option<SampleReceipt> {
         && file
             .file_name()
             .is_some_and(|name| name == file.as_os_str())
-        && extension(&sample.file)
-            .is_some_and(|suffix| AUDIO_EXTENSIONS.contains(&suffix.as_str()))
+        && is_sample_audio_path(file)
         && sample.bytes > 0
         && sample.bytes <= MAX_SAMPLE_BYTES as u64
         && sample.sha256.len() == 64
@@ -564,13 +574,23 @@ fn decode_sidecar(bytes: &[u8]) -> Option<SampleReceipt> {
 /// A receipt qualifies for relocation only when it describes these audio bytes.
 pub fn sidecar_matches_audio(bytes: &[u8], file: &Path, audio: &[u8]) -> bool {
     decode_sidecar(bytes).is_some_and(|sample| {
-        file.file_name()
-            .is_some_and(|name| name == sample.file.as_str())
-            && sample.bytes == audio.len() as u64
+        describes_audio(&sample, file, audio.len() as u64)
             && sample
                 .sha256
                 .eq_ignore_ascii_case(&hex(&Sha256::digest(audio)))
     })
+}
+
+/// Preflight the bounded audio read. The checksum must still be verified after reading.
+pub fn sidecar_describes_audio_size(bytes: &[u8], file: &Path, size: u64) -> bool {
+    decode_sidecar(bytes).is_some_and(|sample| describes_audio(&sample, file, size))
+}
+
+fn describes_audio(sample: &SampleReceipt, file: &Path, size: u64) -> bool {
+    sample.bytes == size
+        && file
+            .file_name()
+            .is_some_and(|name| name == sample.file.as_str())
 }
 
 /// Staging is private to this pull. Hard links publish complete files while

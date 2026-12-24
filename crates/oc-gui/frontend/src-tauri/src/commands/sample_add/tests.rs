@@ -328,6 +328,65 @@ fn save_as_preserves_verified_market_sidecar_and_rejects_mismatched_provenance()
 }
 
 #[test]
+fn sampler_root_save_as_copies_market_audio_receipt_and_non_audio_neighbors() {
+    use oc_sample::store::{
+        INDEX_FILE, SampleStore, sample_sidecar_path, sidecar_describes_audio_size,
+    };
+
+    let original = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let samples = crate::samples::SAMPLES_SUBDIR;
+    let store = SampleStore::new(original.path().join(samples));
+    let fetch = Audio(wave());
+    let mut item = market_item("commons");
+    item.download_url = "https://example.org/snare.wave".into();
+    let receipt = store.pull(&item, &fetch, true).unwrap();
+    let audio = Path::new(&receipt.file);
+    assert_eq!(audio.extension().unwrap(), "wave");
+    let sidecar = sample_sidecar_path(audio);
+    let neighbor = audio.with_extension("sfz");
+    std::fs::write(store.dir().join(&neighbor), "<group>").unwrap();
+    std::fs::write(store.dir().join("notes.json"), "{}").unwrap();
+    let credit = std::fs::read(store.dir().join(&sidecar)).unwrap();
+    assert!(sidecar_describes_audio_size(&credit, audio, receipt.bytes));
+    assert!(!sidecar_describes_audio_size(
+        &credit,
+        audio,
+        receipt.bytes + 1
+    ));
+    assert!(!sidecar_describes_audio_size(
+        &credit,
+        &neighbor,
+        receipt.bytes
+    ));
+
+    let source = format!(
+        "@project\n  tempo: 120\n@preset kit\n  source: builtin\n  plugin: \"builtin.sampler\"\n  params: {{sampler.root: \"{samples}\"}}\n@track kit | preset: kit\n"
+    );
+    let project = oc_dsl::parse(&source).unwrap();
+    crate::project_resources::save(
+        &project,
+        &source,
+        Some(&original.path().join("song.ocp")),
+        &destination.path().join("song.ocp"),
+    )
+    .unwrap();
+    for path in [
+        audio,
+        &sidecar,
+        &neighbor,
+        Path::new(INDEX_FILE),
+        Path::new("notes.json"),
+    ] {
+        assert_eq!(
+            std::fs::read(destination.path().join(samples).join(path)).unwrap(),
+            std::fs::read(store.dir().join(path)).unwrap(),
+            "{path:?}",
+        );
+    }
+}
+
+#[test]
 fn save_as_ignores_stale_and_unrelated_sample_credit() {
     let original = tempfile::tempdir().unwrap();
     let state = authored_state(

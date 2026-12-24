@@ -581,8 +581,15 @@ beyond the scan bound. The portable companions still work when the original
 index or provider is unavailable.
 
 `sample_pull` takes `id`, an optional `provider` (taken from the id prefix when
-left out), an optional `dest` and `accept_licence`. It writes into
-`<project>/media/samples` by default and returns `path`, the portable
+left out) and `accept_licence`. The in-app agent can also specify `dest`.
+Terminal sessions reject `dest` and always use the project store.
+The default destination is `<project>/media/samples`. Save As checks the
+file name, size and checksum in the portable receipt before copying managed
+audio above the ordinary 64 MiB file limit. Verified store audio may be up
+to 96 MiB. The whole project collection is limited to 256 MiB. A sampler
+root can include the store index and receipts alongside audio.
+
+The tool returns `path`, the portable
 `media/samples/...` path, the licence, the credit line, the SHA-256, the
 `quality` and, for a preview, a warning. A Freesound pull uses the stored
 OAuth2 token when there is one and returns `quality: "original"`; without a

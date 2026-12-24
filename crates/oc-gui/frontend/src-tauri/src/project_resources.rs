@@ -23,6 +23,18 @@ const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 const MAX_FILES: usize = 1024;
 
+fn market_audio(path: &Path) -> bool {
+    path.parent() == Some(Path::new(crate::samples::SAMPLES_SUBDIR))
+        && oc_sample::store::is_sample_audio_path(path)
+}
+
+fn resource_size_limit(path: &Path) -> u64 {
+    if market_audio(path) {
+        oc_sample::store::MAX_SAMPLE_BYTES as u64
+    } else {
+        MAX_FILE_BYTES
+    }
+}
 /// Files a Save As copied, and what it left in the source directory.
 #[derive(Debug, Default)]
 pub struct Collected {
@@ -495,15 +507,19 @@ impl Collection {
     }
 
     fn add_sample_credit(&mut self, audio: &Path, owner: &str) -> Result<(), String> {
-        use crate::samples::{SAMPLES_SUBDIR, credit, local::PROJECT_DIR};
-        let pulled = audio.parent() == Some(Path::new(SAMPLES_SUBDIR));
-        if self.in_place || (!pulled && !audio.starts_with(PROJECT_DIR)) {
+        use crate::samples::{credit, local::PROJECT_DIR};
+        use oc_sample::store::{is_sample_audio_path, sample_sidecar_path};
+
+        if self.in_place || !is_sample_audio_path(audio) {
             return Ok(());
         }
+        let pulled = market_audio(audio);
         let path = if pulled {
-            oc_sample::store::sample_sidecar_path(audio)
-        } else {
+            sample_sidecar_path(audio)
+        } else if audio.starts_with(PROJECT_DIR) {
             credit::companion_path(audio)
+        } else {
+            return Ok(());
         };
         let (Some(bytes), Some(parent), Some(name)) =
             (self.files.get(audio), path.parent(), path.file_name())
@@ -531,11 +547,19 @@ impl Collection {
         if let Some(credit) = credit::read_for_audio(&parent.join(name), audio, bytes, pulled)
             .map_err(|e| format!("{owner}: {e}"))?
         {
-            if self.files.len() >= MAX_FILES || self.bytes() + credit.len() > MAX_TOTAL_BYTES {
-                return Err("Save As collection exceeds 64MiB/file or 256MiB/project bound".into());
-            }
-            self.files.insert(path, credit);
+            self.insert_credit(path, credit)?;
         }
+        Ok(())
+    }
+
+    fn insert_credit(&mut self, path: PathBuf, credit: Vec<u8>) -> Result<(), String> {
+        if self.files.contains_key(&path) {
+            return Ok(());
+        }
+        if self.files.len() >= MAX_FILES || self.bytes() + credit.len() > MAX_TOTAL_BYTES {
+            return Err("Save As collection exceeds its file count or 256 MiB total limit".into());
+        }
+        self.files.insert(path, credit);
         Ok(())
     }
 
@@ -597,12 +621,38 @@ impl Collection {
             return Err(format!("{owner}: '{}' is not a file", path.display()));
         }
         let size = source.metadata().map_err(|e| e.to_string())?.len();
-        if size > MAX_FILE_BYTES
+        if size > resource_size_limit(path)
             || self.files.len() >= MAX_FILES
             || self.bytes() + size as usize > MAX_TOTAL_BYTES
         {
-            return Err("Save As collection exceeds 64MiB/file or 256MiB/project bound".into());
+            return Err(
+                "Save As collection exceeds its file size, count, or 256 MiB total limit".into(),
+            );
         }
+        let large_credit = if size > MAX_FILE_BYTES {
+            use crate::samples::credit;
+            use oc_sample::store::{sample_sidecar_path, sidecar_describes_audio_size};
+
+            let credit_path = sample_sidecar_path(path);
+            let bytes = if let Some(bytes) = self.files.get(&credit_path) {
+                (bytes.len() <= oc_sample::store::MAX_SIDECAR_BYTES).then(|| bytes.clone())
+            } else if source == self.root.join(path) {
+                credit::read_credit(&self.root.join(&credit_path), true)
+                    .map_err(|error| format!("{owner}: {error}"))?
+            } else {
+                None
+            };
+            let bytes = bytes
+                .filter(|bytes| sidecar_describes_audio_size(bytes, path, size))
+                .ok_or_else(|| {
+                    format!(
+                        "{owner}: a file over 64 MiB requires its matching market sample receipt"
+                    )
+                })?;
+            Some((credit_path, bytes))
+        } else {
+            None
+        };
         let mut bytes = Vec::new();
         std::fs::File::open(&source)
             .map_err(|e| e.to_string())?
@@ -611,6 +661,12 @@ impl Collection {
             .map_err(|e| e.to_string())?;
         if bytes.len() as u64 != size {
             return Err("Resource changed during collection".into());
+        }
+        if let Some((credit_path, credit_bytes)) = large_credit {
+            crate::samples::credit::verify_market_credit(&credit_bytes, path, &bytes)
+                .map_err(|error| format!("{owner}: {error}"))?;
+            self.files.insert(path.into(), bytes);
+            return self.insert_credit(credit_path, credit_bytes);
         }
         self.files.insert(path.into(), bytes);
         drop(_reading);
@@ -666,6 +722,12 @@ impl Collection {
                         .strip_prefix(&self.root)
                         .map_err(|_| format!("{owner}: '{}' escapes", entry.display()))?
                         .to_path_buf();
+                    // The audio insertion verifies and collects its local credit.
+                    if relative.starts_with(crate::samples::local::PROJECT_DIR)
+                        && crate::samples::credit::is_companion_path(&relative)
+                    {
+                        continue;
+                    }
                     self.insert(&relative, owner)?;
                 }
             }
@@ -1335,6 +1397,26 @@ mod tests {
         assert!(oc_dsl::media::missing(&reopened, &f.new_dir()).is_empty());
         std::fs::remove_file(f.old().join("tone.wav")).unwrap();
         assert_eq!(before, render(&reopened, f.new_dir()));
+    }
+
+    #[test]
+    fn managed_market_audio_has_its_own_collection_size_ceiling() {
+        let market_limit = oc_sample::store::MAX_SAMPLE_BYTES as u64;
+        for extension in [
+            "wav", "wave", "FLAC", "aiff", "aif", "mp3", "ogg", "oga", "m4a",
+        ] {
+            let path = format!("media/samples/hit.{extension}");
+            assert_eq!(resource_size_limit(Path::new(&path)), market_limit);
+        }
+        for path in [
+            "media/samples/index.json",
+            "media/samples/hit.sfz",
+            "media/samples/nested/hit.wav",
+            "media/local-samples/hit.wav",
+            "hit.wav",
+        ] {
+            assert_eq!(resource_size_limit(Path::new(path)), MAX_FILE_BYTES);
+        }
     }
 
     #[test]
