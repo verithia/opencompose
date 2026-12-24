@@ -23,6 +23,8 @@ OpenSynth（`builtin.open_synth`）是内置合成器。轨道通过预设来使
 
 OpenSynth 自带 4 个原创预设（`Init`、`Neon Bass`、`Glass Pad`、`Pulse Pluck`）和 62 个分类预设：贝斯 10 个、主音 10 个、铺底 12 个、拨弦 9 个、键盘 8 个、铜管 6 个、效果 7 个，共 66 个出厂预设。[OpenSynth 出厂预设](../factory-presets.md)列出了它们的用途与构成；浏览器中每个类别有独立标题，圆点标出当前预设加载自哪一行。
 
+在终端会话中，以 `device: "builtin.open_synth"` 调用 `device_presets_list`。可用 `source` 和 `query` 筛选，并用 `next_offset` 翻页。传入出厂预设 id 可取得 `preset_source` 声明，其中包含编辑器使用的音色与重置设置。用 `project_insert` 添加声明，或用 `project_edit` 替换现有预设并保留名称和轨道引用。当前配置的用户库仅显示元数据，最多扫描 256 个目录条目。如需在终端工程中复用用户预设，请先在桌面浏览器中载入，再用另存为将状态和素材收集到工程中。
+
 ### 生命周期
 
 加载后的预设属于当前工程本身，不再反向依赖出厂库。
@@ -99,7 +101,8 @@ OpenSynth 有三个振荡器（A、B、C）、一个副振荡器、一个噪声�
 | `33`–`65` | FM、PD、AM、RM 系列；可选，读取结果不变 |
 | `66`–`69` | 固定的 `1 - amount` 增益 |
 
-扭曲模式 `17`–`18` 和 `33`–`65` 当前暂无可闻效果，并在编辑器中标为未启用。
+扭曲模式 `17`–`18` 和 `33`–`65` 当前暂无可闻效果，并在编辑器中标为未启用。工程校验会对无播放效果的选项发出警告。请在 OpenSynth 目录中查看模式的支持状态。
+颗粒和频谱振荡器需要加载带有对应振荡器样本的音色。仅选择波形时，该振荡器保持静音。工程没有声明音色来源时，校验会发出警告。
 
 副振荡器的键有 `sub.level`、`sub.semitones`、`sub.fine`、`sub.pan`、`sub.waveform`（`0` 正弦，`1` 圆角矩形，`2` 三角，`3` 锯齿，`4` 方波，`5` 脉冲）、`sub.initial_phase` 和 `sub.contiguous_phase`。噪声源和环形调制器分别有 `noise.level` 和 `ring.level`。
 
@@ -216,7 +219,9 @@ OpenSynth 有三个振荡器（A、B、C）、一个副振荡器、一个噪声�
 | `osc.start_phase`、`osc.random_phase` | 振荡器起始相位及其随机分布 |
 | `tuning.reference_hz`、`tuning.transpose`、`tuning.fine` | 调音 |
 | `mpe.enabled`、`mpe.bend_range`、`mpe.lower_first`/`lower_last`、`mpe.upper_first`/`upper_last` | MPE 分区 |
-| `output.gain` | 预设输出电平 |
+| `output.gain` | 编写的预设输出电平，采用线性比例 |
+
+自动响度微调可能会补偿预设增益的变化。调整混音平衡时，请更改轨道音量。比较增益时，可将 `output.loudness_trim_db` 固定为不带后缀的分贝数值。`output.loudness_trim_db: 0` 表示使用单位增益。
 
 ## 合成器效果架
 
@@ -224,13 +229,13 @@ OpenSynth 有三个振荡器（A、B、C）、一个副振荡器、一个噪声�
 
 ```ocp
 @preset motion | source: builtin, plugin: "builtin.open_synth"
-  params: {fx.count: 2, fx.1.type: delay, fx.1.mix: 0.3, fx.1.feedback: 0.35, fx.1.time: 0.375s, fx.2.type: reverb, fx.2.mix: 0.2, fx.2.decay: 2.4s}
+  params: {fx.count: 2, fx.1.type: delay, fx.1.mix: 0.3, fx.1.feedback: 0.35, fx.1.time: 0.375s, fx.2.type: reverb, fx.2.mix: 0.2, fx.2.size: 0.55}
 ```
 
 - `fx.count` 设定链的长度。槽位从 1 开始计数。
 - `fx.N.type` 是模块标签或其数字索引：`drive`、`compressor`、`eq3`、`delay`、`reverb`、`chorus`、`distortion`、`phaser`、`flanger`、`filter`、`utils`、`split`、`split3`、`split_ms`、`bode`、`parallel`、`hyperd`、`conv`、`multiband`。
 - `fx.N.enabled`（0/1）旁通一个模块。
-- 其他所有 `fx.N.<name>` 都是该模块的参数（`mix`、`drive`、`feedback`、`time`、`cutoff`、`width` 等）。在中文界面中，`drive` 效果器显示为**过载失真**、其 `drive` 参数显示为**驱动量**，`distortion`（失真）中的 `drive` 参数显示为**失真强度**，与滤波器上的**饱和度**（`filter.drive` / `filter2.drive`）区分开来。
+- 只设置所选模块声明的 `fx.N.<name>` 控件。在 OpenSynth 目录的效果模块参数列表中查看键名和单位。比如，机架混响提供 `size`，调音台混响使用独立的参数表。
 - `split`、`split3`、`split_ms` 和 `parallel` 把紧随其后的槽位作为子链。
 
 只有设置了 `type` 的槽位才会创建模块。没有类型的槽位上的参数不起作用。

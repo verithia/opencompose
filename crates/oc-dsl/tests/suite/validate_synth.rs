@@ -1,4 +1,5 @@
 use super::*;
+use oc_dsl::authored::validation::Severity;
 
 const SYNTH: &str = r#"builtin, plugin: "builtin.open_synth""#;
 
@@ -89,7 +90,13 @@ fn patches_and_points_share_native_units_and_ranges() {
             (lane.replace("clip(c).x.", "preset(p)."), "lane"),
         ] {
             for v in good.into_iter().chain(["0%", "100%"]) {
-                valid(&source.replace("VALUE", v));
+                let source = source.replace("VALUE", v);
+                if key == "waveform" && matches!(v, "6" | "100%") {
+                    let finding = one(&source, "authored.synth_missing_source", owner, v);
+                    assert_eq!(finding.severity(), Severity::Warning);
+                } else {
+                    valid(&source);
+                }
             }
             for v in bad {
                 let s = source.replace("VALUE", v);
@@ -108,6 +115,98 @@ fn patches_and_points_share_native_units_and_ranges() {
     valid(&format!(
         "@preset p | source: {SYNTH}\n  params: {{waveform: saw, osc.b.waveform: \"sine\", lfo.rate_x10: true, lfo.rate: 0.005Hz}}"
     ));
+}
+
+#[test]
+fn synth_invalid_values_name_the_owner_key_units_and_range() {
+    let preset = format!("@preset p | source: {SYNTH}");
+    let patch = format!("{preset}\n  params: {{cutoff: 20s}}");
+    let lane = format!(
+        "{preset}\n@clip c\n  - x | preset: p\n    C4\n@clip lane | automation: preset(p).output.gain\n  @1 -6dB\n@track t\n  clip: c [0 - 2]"
+    );
+    for (source, owner, token, target, range) in [
+        (
+            &patch,
+            "p",
+            "20s",
+            "preset 'p' parameter 'filter.cutoff'",
+            "20Hz to 20000Hz",
+        ),
+        (
+            &lane,
+            "lane",
+            "-6dB",
+            "automation target preset(p).output.gain",
+            "a bare number from",
+        ),
+    ] {
+        let finding = one(source, "authored.invalid_value", owner, token);
+        let message = finding.to_string();
+        assert!(
+            message.contains(target) && message.contains(range),
+            "{message}"
+        );
+        assert!(finding.hint().contains("range"));
+    }
+}
+
+#[test]
+fn synth_capability_warnings_use_the_authored_assignment_or_point() {
+    let preset = format!("@preset p | source: {SYNTH}");
+    for (key, value, code, label) in [
+        ("osc.a.warp_mode", "17", "authored.synth_no_effect", "LPF"),
+        ("osc.c.warp2_mode", "48%", "authored.synth_no_effect", "FM"),
+        ("waveform", "5", "authored.synth_missing_source", "Granular"),
+        (
+            "osc.b.waveform",
+            "6",
+            "authored.synth_missing_source",
+            "Spectral",
+        ),
+    ] {
+        let source = format!("{preset}\n  params: {{{key}: {value}}}");
+        let finding = one(&source, code, "p", value);
+        assert_eq!(finding.severity(), Severity::Warning);
+        let message = finding.to_string();
+        assert!(message.contains(label), "{message}");
+        if key == "waveform" {
+            assert!(message.contains("osc.a.waveform"));
+        }
+    }
+
+    let lane = format!(
+        "{preset}\n@clip c\n  - x | preset: p\n    C4\n@clip lane | automation: preset(p).osc.a.warp_mode\n  @0 1\n  @1 17\n  @2 18\n@track t\n  clip: c [0 - 4]"
+    );
+    let warning = one(&lane, "authored.synth_no_effect", "lane", "17");
+    assert_eq!(warning.severity(), Severity::Warning);
+
+    valid(&format!(
+        "{preset}\n  params: {{osc.a.warp_mode: 1, waveform: 4}}"
+    ));
+    valid(&format!(
+        "{preset}\n  state: \"patch.ocpatch\"\n  params: {{waveform: 5}}"
+    ));
+    valid(&format!(
+        "{preset}\n  create_from: file(\"patch.ocpatch\")\n  params: {{waveform: 6}}"
+    ));
+    valid(&format!(
+        "{preset}\n  params: {{open_synth_state_file: \"patch.ocpatch\", waveform: 5}}"
+    ));
+    valid("@preset p | source: clap\n  params: {waveform: 5, osc.a.warp_mode: 17}");
+}
+
+#[test]
+fn authored_open_synth_can_pin_loudness_trim_in_native_db() {
+    let source = format!(
+        "@preset p | source: {SYNTH}\n  params: {{output.gain: 0.4, output.loudness_trim_db: 0}}\n@clip c\n  - x | preset: p\n    C4\n@track t\n  clip: c [0 - 2]"
+    );
+    let lowered = valid(&source).lower().unwrap();
+    let params = &lowered.presets[0].params;
+    assert!(
+        params.iter().any(|(name, value)| {
+            name == "output.loudness_trim_db" && value.as_f64() == Some(0.0)
+        })
+    );
 }
 
 #[test]

@@ -1,9 +1,9 @@
 //! Unit domains available without loading a plugin. A physical native
 //! parameter needs host metadata to establish its particular range.
 use super::*;
-use crate::address::MixControl;
+use crate::address::{CanonicalParameter, CanonicalPoint, MixControl};
 use oc_device_schema::{ParamSchema, effect_slot::SlotControl};
-use synth_control::SynthControl;
+use synth_control::{Advisory, SynthControl};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum ValueDomain {
@@ -20,18 +20,52 @@ pub enum ValueSubject {
     Automation {
         target: Address,
         point: PointId,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        canonical_key: Option<String>,
     },
     Assignment {
         device: Device,
         parameter: ParameterIdentity,
+        name: String,
+        key: String,
     },
+}
+
+impl std::fmt::Display for ValueSubject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Automation {
+                target,
+                canonical_key,
+                ..
+            } => {
+                write!(f, "automation target {target}")?;
+                if let Some(key) = canonical_key {
+                    write!(f, " (parameter '{key}')")?;
+                }
+                Ok(())
+            }
+            Self::Assignment {
+                device, name, key, ..
+            } => {
+                let kind = match device {
+                    Device::Preset(_) => "preset",
+                    Device::Effect(_) => "effect",
+                };
+                write!(f, "{kind} '{name}' parameter '{key}'")
+            }
+        }
+    }
 }
 
 pub(super) enum ValueRule {
     Pan,
     Level,
     Hosted,
-    Synth(SynthControl),
+    Synth {
+        control: SynthControl,
+        declares_patch: bool,
+    },
     Effect(&'static ParamSchema),
 }
 
@@ -51,21 +85,68 @@ impl ValueRule {
         }
     }
 
-    pub(super) fn invalid_point(&self, target: &Address, point: PointId) -> FindingKind {
+    pub(super) fn invalid_point(
+        &self,
+        target: &Address,
+        point: PointId,
+        resolved: &CanonicalPoint,
+    ) -> FindingKind {
         let domain = match self {
             Self::Effect(param) => return invalid_control(&target.to_string(), param),
             Self::Pan => ValueDomain::Pan,
             Self::Level => ValueDomain::Level,
             Self::Hosted => ValueDomain::Hosted,
-            Self::Synth(_) => ValueDomain::Synth,
+            Self::Synth { .. } => ValueDomain::Synth,
+        };
+        let canonical_key = match (self, resolved) {
+            (
+                Self::Synth { .. },
+                CanonicalPoint::InstrumentParameter {
+                    parameter: CanonicalParameter::Schema(key),
+                },
+            ) if target
+                .parameter_identity()
+                .is_some_and(|p| p.canonical_text() != *key) =>
+            {
+                Some(key.clone())
+            }
+            _ => None,
         };
         FindingKind::InvalidValue {
             domain,
             subject: ValueSubject::Automation {
                 target: target.clone(),
                 point,
+                canonical_key,
+            },
+            expected: match self {
+                Self::Synth { control, .. } => control.expectation(),
+                _ => domain.expectation().to_owned(),
             },
         }
+    }
+
+    pub(super) fn synth_advisory(
+        &self,
+        target: &CanonicalPoint,
+        value: &Value,
+    ) -> Option<FindingKind> {
+        let Self::Synth {
+            control,
+            declares_patch,
+        } = self
+        else {
+            return None;
+        };
+        let CanonicalPoint::InstrumentParameter {
+            parameter: CanonicalParameter::Schema(key),
+        } = target
+        else {
+            return None;
+        };
+        control
+            .advisory(value, *declares_patch)
+            .map(|advisory| advisory.finding(key))
     }
 
     pub(super) fn accepts(&self, value: &Value) -> bool {
@@ -73,7 +154,7 @@ impl ValueRule {
             (Self::Effect(param), _) => value
                 .scalar()
                 .is_some_and(|v| v.control_value(param).is_some()),
-            (Self::Synth(control), _) => control.native(value).is_some(),
+            (Self::Synth { control, .. }, _) => control.native(value).is_some(),
             (Self::Pan, Value::Number(n)) => super::super::valid_pan(*n),
             (Self::Level, Value::Level(Level::Percent(n))) => n.is_finite() && *n >= 0.,
             (Self::Level | Self::Hosted, Value::Level(Level::Silence)) => true,
@@ -96,6 +177,23 @@ impl ValueRule {
                 a.is_finite() && b.is_finite() && *a > 0. && *b > 0.
             }
             _ => false,
+        }
+    }
+}
+
+impl Advisory {
+    pub(super) fn finding(self, key: &str) -> FindingKind {
+        match self {
+            Self::NoOp(choice) => FindingKind::UnsupportedSynthControl {
+                control: match choice {
+                    Some(label) => format!("selection '{label}' for '{key}'"),
+                    None => format!("parameter '{key}'"),
+                },
+            },
+            Self::MissingSource(waveform) => FindingKind::MissingSynthSource {
+                parameter: key.to_owned(),
+                waveform,
+            },
         }
     }
 }
@@ -132,6 +230,21 @@ pub(super) fn invalid_insert(effect: &Effect, key: &str, value: &Value) -> Optio
 }
 
 impl ValueDomain {
+    pub(super) fn expectation(self) -> &'static str {
+        match self {
+            Self::Pan => "a bare number from -1 to 1",
+            Self::Level => "dB, -inf, or a nonnegative percentage",
+            Self::Hosted => {
+                "a normalized number from 0 to 1, 0% to 100%, or a supported physical unit"
+            }
+            Self::Synth => "the declared synth parameter unit and range",
+            Self::DynamicEqWidth => {
+                "a width from 0 to 8 octaves on a bell, notch, or band-pass filter"
+            }
+            Self::DynamicEqWidthWithQ => "a zero width when an explicit Q is set",
+        }
+    }
+
     pub(super) fn hint(self) -> &'static str {
         match self {
             Self::DynamicEqWidth => {
@@ -238,7 +351,14 @@ pub(super) fn dynamic_eq_widths(effect: &Effect, site: Site, r: &mut Report) -> 
                 subject: ValueSubject::Assignment {
                     device,
                     parameter: parameter.clone(),
+                    name: effect
+                        .label
+                        .as_deref()
+                        .unwrap_or_else(|| effect.device.lane_name())
+                        .into(),
+                    key: parameter.canonical_text(),
                 },
+                expected: domain.expectation().into(),
             },
         )?;
     }

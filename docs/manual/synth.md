@@ -44,6 +44,16 @@ therefore lists 66 patches. [OpenSynth factory presets](../factory-presets.md)
 lists them with the use each one is written for. A header labels each category,
 and a dot marks the row the current preset was loaded from.
 
+In a terminal session, call `device_presets_list` with
+`device: "builtin.open_synth"`. Filter by `source` and `query`, then use
+`next_offset` to continue. Use a listed factory id to retrieve an authored
+`preset_source` declaration, including the voice settings and resets from
+the editor. Add the declaration with `project_insert`, or replace an
+existing preset with `project_edit` while keeping its name and track references.
+The profile user-library results show metadata from up to 256 directory entries. To reuse a user patch in a
+terminal project, load it in the desktop browser and use Save As to collect
+its state and media into that project.
+
 ### Lifecycle
 
 A patch belongs to the project. It does not point back into the factory bank.
@@ -190,7 +200,11 @@ and `warp_var` is the secondary control of the shape. The second slot
 | `66`–`69` | a flat `1 - amount` gain |
 
 Warp modes `17`–`18` and `33`–`65` currently have no audible effect and are
-marked inactive in the editor.
+marked inactive in the editor. Authored validation reports selections that
+have no playback effect. Use the OpenSynth catalog status to choose a mode.
+Granular and spectral oscillators require a loaded patch containing the sample
+for that oscillator. The waveform selection alone leaves that slot silent.
+Authored validation warns when the project declares no patch source.
 
 Sub-oscillator keys are `sub.level`, `sub.semitones`, `sub.fine`, `sub.pan`,
 `sub.waveform` (`0` sine, `1` round rect, `2` triangle, `3` saw, `4` square,
@@ -324,7 +338,12 @@ The FX rack has its own modulation slots, `fxmod.N.*`, with the fields `source`,
 | `osc.start_phase`, `osc.random_phase` | oscillator start phase and its random spread |
 | `tuning.reference_hz`, `tuning.transpose`, `tuning.fine` | tuning |
 | `mpe.enabled`, `mpe.bend_range`, `mpe.lower_first`/`lower_last`, `mpe.upper_first`/`upper_last` | MPE zones |
-| `output.gain` | patch output level |
+| `output.gain` | authored patch output level, as a linear fraction |
+
+Automatic loudness trim can compensate for changes to the authored patch gain.
+For a mix balance change, set the track volume. To keep a controlled gain
+comparison, pin `output.loudness_trim_db` to a bare number in dB. For example,
+`output.loudness_trim_db: 0` applies unity trim. See [OpenSynth levels](../synth-levels.md).
 
 ## The synth FX rack
 
@@ -333,7 +352,7 @@ The rack runs after the voice sum and before the output stage, and holds up to
 
 ```ocp
 @preset motion | source: builtin, plugin: "builtin.open_synth"
-  params: {fx.count: 2, fx.1.type: delay, fx.1.mix: 0.3, fx.1.feedback: 0.35, fx.1.time: 0.375s, fx.2.type: reverb, fx.2.mix: 0.2, fx.2.decay: 2.4s}
+  params: {fx.count: 2, fx.1.type: delay, fx.1.mix: 0.3, fx.1.feedback: 0.35, fx.1.time: 0.375s, fx.2.type: reverb, fx.2.mix: 0.2, fx.2.size: 0.55}
 ```
 
 - `fx.count` sets the length of the chain. Slots count from 1.
@@ -342,8 +361,9 @@ The rack runs after the voice sum and before the output stage, and holds up to
   `filter`, `utils`, `split`, `split3`, `split_ms`, `bode`, `parallel`,
   `hyperd`, `conv`, `multiband`.
 - `fx.N.enabled` (0/1) bypasses a module.
-- Every other `fx.N.<name>` is a parameter of that module (`mix`, `drive`,
-  `feedback`, `time`, `cutoff`, `width`, …).
+- Set only `fx.N.<name>` controls declared for the selected module. Use the
+  OpenSynth catalog's FX module parameter list for the keys and units. For
+  example, the rack Reverb exposes `size`. The mixer reverb uses its own schema.
 - `split`, `split3`, `split_ms` and `parallel` take the slots that follow them as
   child chains.
 

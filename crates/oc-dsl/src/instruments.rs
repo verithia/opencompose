@@ -572,23 +572,23 @@ fn params(patch: &Patch) -> Vec<(String, ParamValue)> {
     }
 }
 
-/// Seven pads with explicit notes; each falls back to its synthesised voice,
-/// so a kit written from the pad table alone is audible.
+/// The default kit's pad names, MIDI notes and synthesized fallback voices.
+pub const DEFAULT_DRUM_PADS: &[(&str, u8, &str)] = &[
+    ("kick", 36, "kick"),
+    ("snare", 38, "snare"),
+    ("hat_closed", 42, "hat_closed"),
+    ("hat_open", 46, "hat_open"),
+    ("tom", 45, "tom"),
+    ("clap", 39, "clap"),
+    ("rim", 37, "rim"),
+];
+
 fn kit_params() -> Vec<(String, ParamValue)> {
-    const PADS: &[(&str, u8, &str)] = &[
-        ("kick", 36, "kick"),
-        ("snare", 38, "snare"),
-        ("hat_closed", 42, "hat_closed"),
-        ("hat_open", 46, "hat_open"),
-        ("tom", 45, "tom"),
-        ("clap", 39, "clap"),
-        ("rim", 37, "rim"),
-    ];
     let mut params = vec![(
         "kit.max_voices".to_string(),
         ParamValue::Number(f64::from(32u32)),
     )];
-    for (name, note, voice) in PADS {
+    for (name, note, voice) in DEFAULT_DRUM_PADS {
         let prefix = format!("pad.{name}.");
         params.push((
             format!("{prefix}note"),

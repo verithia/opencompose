@@ -15,7 +15,7 @@ use serde::Serialize;
 pub const SYNTH_PLUGIN_ID: &str = "builtin.open_synth";
 
 /// Catalog schema revision; bump when fields change shape.
-pub const SYNTH_CATALOG_VERSION: u32 = 4;
+pub const SYNTH_CATALOG_VERSION: u32 = 5;
 
 pub use crate::units::Unit as SynthUnit;
 
@@ -464,6 +464,9 @@ pub struct SynthEnumOption {
     pub status: SupportStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<&'static str>,
+    /// A loaded source patch is required to make this oscillator sound.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub requires_source: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -608,6 +611,7 @@ const fn opt(id: usize, label: &'static str, status: SupportStatus) -> SynthEnum
         label,
         status,
         note: None,
+        requires_source: false,
     }
 }
 
@@ -622,6 +626,14 @@ const fn opt_note(
         label,
         status,
         note: Some(note),
+        requires_source: false,
+    }
+}
+
+const fn source_waveform(id: usize, label: &'static str, note: &'static str) -> SynthEnumOption {
+    SynthEnumOption {
+        requires_source: true,
+        ..opt_note(id, label, PART, note)
     }
 }
 
@@ -1425,7 +1437,7 @@ const PARAMS: &[SynthParam] = &[
         control: SLIDER,
         status: WORK,
         enum_id: None,
-        note: None,
+        note: Some("Authored patch gain is linear. Automatic loudness trim can offset gain changes. Use track volume for a mix-level change or pin output.loudness_trim_db to a bare number in dB."),
         aliases: &[],
     }
     .alias(&["gain"]),
@@ -4353,16 +4365,14 @@ const WAVEFORMS: SynthEnum = SynthEnum {
         opt(2, "Square", WORK),
         opt(3, "Triangle", WORK),
         opt(4, "Wavetable", WORK),
-        opt_note(
+        source_waveform(
             5,
             "Granular",
-            PART,
             "Needs a granular source patch; a bare waveform id plays nothing useful.",
         ),
-        opt_note(
+        source_waveform(
             6,
             "Spectral",
-            PART,
             "Needs a spectral source patch; a bare waveform id plays nothing useful.",
         ),
     ],
@@ -5453,6 +5463,7 @@ export interface SynthEnumOption {
   label: string;
   status: SupportStatus;
   note?: string;
+  requiresSource?: boolean;
 }
 
 export interface SynthEnum {
@@ -5534,6 +5545,28 @@ mod primary_tests {
     use super::*;
 
     #[test]
+    fn waveform_source_requirements_are_machine_readable() {
+        let waveform = super::find_enum("waveform").unwrap();
+        let sourced: Vec<_> = waveform
+            .options
+            .iter()
+            .filter(|o| o.requires_source)
+            .map(|o| o.id)
+            .collect();
+        assert_eq!(sourced, [5, 6]);
+        assert_eq!(
+            serde_json::to_value(waveform.options[5]).unwrap()["requiresSource"],
+            true
+        );
+        assert!(
+            serde_json::to_value(waveform.options[0])
+                .unwrap()
+                .get("requiresSource")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn every_primary_key_resolves() {
         for key in SYNTH_CATALOG.primary {
             assert!(
@@ -5590,7 +5623,7 @@ mod tests {
         }
         assert_eq!(count, 20);
         assert_eq!(AMPLITUDE_FRACTION, UNIT_FRACTION);
-        assert_eq!(SYNTH_CATALOG_VERSION, 4);
+        assert_eq!(SYNTH_CATALOG_VERSION, 5);
     }
 
     #[test]
@@ -5975,7 +6008,7 @@ mod tests {
         }
         let encoded = serde_json::to_value(find_param("output.gain").unwrap()).unwrap();
         assert_eq!(encoded["dspNormalization"], "identity");
-        assert_eq!(SYNTH_CATALOG_VERSION, 4);
+        assert_eq!(SYNTH_CATALOG_VERSION, 5);
         let typescript = render_typescript();
         assert!(typescript.contains("export type SynthDspLaw = 'identity' | 'linear' | 'square' | 'cubic' | 'log10' | 'log';"));
         // Existing law tags and descriptor fields retain their wire spelling.

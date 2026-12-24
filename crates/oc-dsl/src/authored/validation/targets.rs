@@ -279,9 +279,13 @@ impl<'a> Context<'a> {
                     // source. Other aliases depend on the receiving device.
                     if automation::is_pitch_bend_lane(key) {
                         *key = "pitch_bend".into();
-                    } else if preset.is_some_and(|p| p.source.is_open_synth()) {
+                    } else if let Some(preset) = preset.filter(|p| p.source.is_open_synth()) {
                         if synth_control::bind(key) {
-                            rule = SynthControl::new(key).map(ValueRule::Synth);
+                            rule = SynthControl::new(key).map(|control| ValueRule::Synth {
+                                declares_patch: control.requires_patch_for_some_options()
+                                    && preset.declares_synth_patch(),
+                                control,
+                            });
                         } else if let Some(cc) = automation::automation_param_to_cc(key) {
                             *parameter = CanonicalParameter::Controller(cc);
                         } else {
@@ -431,10 +435,20 @@ impl<'a> Context<'a> {
                 eq_lanes.push((site, &a.target, eq, bounds));
             }
             if let Some(rule) = rule {
+                let mut warned = false;
                 for point in &a.points {
-                    if !rule.accepts(&point.value) {
+                    let issue = if !rule.accepts(&point.value) {
+                        Some(rule.invalid_point(&a.target, point.id, &target.point))
+                    } else if !warned {
+                        let issue = rule.synth_advisory(&target.point, &point.value);
+                        warned = issue.is_some();
+                        issue
+                    } else {
+                        None
+                    };
+                    if let Some(issue) = issue {
                         let at = r.site(point.id.0, &clip.name).at(r.point_value(point.id));
-                        r.issue(at, rule.invalid_point(&a.target, point.id))?;
+                        r.issue(at, issue)?;
                     }
                 }
             }
