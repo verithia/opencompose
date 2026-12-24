@@ -348,6 +348,79 @@ impl RenderCache {
         independent_tracks(project) && self.aux_pairs.iter().all(Vec::is_empty)
     }
 
+    fn source_scratch(&mut self, expanded: &Project) -> Result<RenderCache, String> {
+        let mut scratch = RenderCache::new();
+        scratch.set_pattern_previews(false);
+        scratch.set_resource_root(self.resource_root.clone());
+        scratch.set_pre_roll_seconds(self.pre_roll_seconds)?;
+        scratch.cancel = self.cancel.clone();
+        self.refresh_clip_fingerprints(expanded, self.sample_rate);
+        scratch.sample_rate = self.sample_rate;
+        scratch
+            .track_clip_fingerprints
+            .clone_from(&self.track_clip_fingerprints);
+
+        Ok(scratch)
+    }
+
+    fn render_source_batch(
+        &mut self,
+        requested: &Project,
+        expanded: &Project,
+        soundfont: &Path,
+        plan: &mut Plan<'_>,
+        batch: &[usize],
+    ) -> Result<(), String> {
+        let inputs = plan.program.take_batch(batch);
+        self.render_scoped(
+            requested,
+            soundfont,
+            self.sample_rate,
+            plan.plugins,
+            RenderPass {
+                timeline: Some(expanded),
+                scope: RenderScope::SourceBatch {
+                    program: &plan.program,
+                    inputs,
+                    tracks: batch,
+                    frames: plan.frames,
+                },
+                target: RenderTarget::Scratch,
+                workers: plan.workers,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// The mix spill proof allows only independent sources and track gain
+    /// envelopes. Run those envelopes before taking the pre-fader tap, then
+    /// release each batch without a disk round trip.
+    pub(super) fn render_batched_taps(
+        &mut self,
+        requested: &Project,
+        expanded: &Project,
+        soundfont: &Path,
+        mut plan: Plan<'_>,
+        taps: TrackTaps<'_>,
+        graph: &mut AudioGraph,
+    ) -> Result<Vec<f32>, String> {
+        let mut scratch = self.source_scratch(expanded)?;
+        let mut sum = vec![0.0; taps.frames * 2];
+        for batch in std::mem::take(&mut plan.batches) {
+            scratch.render_source_batch(requested, expanded, soundfont, &mut plan, &batch)?;
+            for index in batch {
+                let mut samples = scratch.track_buffers[index]
+                    .take()
+                    .ok_or("Missing render source PCM")?;
+                if taps.tracks.binary_search(&index).is_ok() && !graph.routing[index].mute {
+                    apply_track_gain(graph, expanded, index, &mut samples, self.cancel.as_ref())?;
+                    taps.add(&mut sum, &samples);
+                }
+            }
+        }
+        Ok(sum)
+    }
+
     pub(super) fn render_spilled_mix(
         &mut self,
         requested: &Project,
@@ -378,16 +451,7 @@ impl RenderCache {
         self.discard_cached_pcm();
         let cancel = self.cancel.clone();
         let cancel = cancel.as_ref();
-        let mut scratch = RenderCache::new();
-        scratch.set_pattern_previews(false);
-        scratch.set_resource_root(self.resource_root.clone());
-        scratch.set_pre_roll_seconds(self.pre_roll_seconds)?;
-        scratch.cancel = cancel.cloned();
-        self.refresh_clip_fingerprints(expanded, self.sample_rate);
-        scratch.sample_rate = self.sample_rate;
-        scratch
-            .track_clip_fingerprints
-            .clone_from(&self.track_clip_fingerprints);
+        let mut scratch = self.source_scratch(expanded)?;
 
         // The PCM builder owns its file and disk lease, including on refusal.
         // The process pool and volume checks also cover concurrent exports.
@@ -543,7 +607,7 @@ impl RenderCache {
             }
             self.report_progress(RenderStage::Rendering, completed, count);
         }
-        for batch in plan.batches {
+        for batch in std::mem::take(&mut plan.batches) {
             let batch: Vec<usize> = batch
                 .into_iter()
                 .filter(|&index| tracks[index].is_none())
@@ -551,24 +615,7 @@ impl RenderCache {
             if batch.is_empty() {
                 continue;
             }
-            let inputs = plan.program.take_batch(&batch);
-            scratch.render_scoped(
-                requested,
-                soundfont,
-                self.sample_rate,
-                plan.plugins,
-                RenderPass {
-                    timeline: Some(expanded),
-                    scope: RenderScope::SourceBatch {
-                        program: &plan.program,
-                        inputs,
-                        tracks: &batch,
-                        frames: plan.frames,
-                    },
-                    target: RenderTarget::Scratch,
-                    workers: plan.workers,
-                },
-            )?;
+            scratch.render_source_batch(requested, expanded, soundfont, &mut plan, &batch)?;
             for index in batch {
                 let mut samples = scratch.track_buffers[index]
                     .take()
@@ -1051,6 +1098,49 @@ mod tests {
         )
         .unwrap();
         score.tracks[0].gain_automation = std::mem::take(&mut gain.tracks[0].gain_automation);
+    }
+
+    #[test]
+    fn independent_tap_batches_match_the_resident_sum_before_pan_and_fader() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut score = fixture(dir.path());
+        add_track_gain(&mut score);
+        let font = Path::new("unused.sf2");
+        let tracks = [0, 1];
+        let expected = cache(dir.path(), &score)
+            .render_track_taps(
+                &score,
+                font,
+                8000,
+                &mut HashMap::new(),
+                &tracks,
+                3000..18000,
+            )
+            .unwrap();
+        assert!(expected.iter().any(|x| x.abs() > 0.01));
+        let actual = cache(dir.path(), &score)
+            .render_batched_taps(
+                &score,
+                &score,
+                font,
+                Plan {
+                    program: program::Fixture::new(&score, 8000).program(),
+                    frames: 40000,
+                    batches: vec![vec![0], vec![1]],
+                    plugins: &mut HashMap::new(),
+                    workers: Default::default(),
+                },
+                TrackTaps {
+                    tracks: &tracks,
+                    start: 3000,
+                    frames: 15000,
+                },
+                &mut cache(dir.path(), &score)
+                    .graph_for(&score, 8000, None)
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(bits(&actual).eq(bits(&expected)));
     }
 
     #[test]

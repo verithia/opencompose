@@ -9,6 +9,53 @@ pub struct ExportScore {
     pub contributions: ContributionMap,
 }
 
+impl ExportScore {
+    /// Select the pre-fader taps on one arrangement row. A shared sample uses
+    /// one physical track across placements, so filter its passes before mixing.
+    /// Consuming the export keeps these temporary mutes out of the document.
+    pub fn into_row_taps(mut self, row: TrackId) -> Result<(score::Project, Vec<usize>)> {
+        let map = &self.contributions;
+        if !map.rows.contains_key(&row) || self.score.tracks.len() != map.sources.len() {
+            return Err(LowerError::InvalidProject);
+        }
+        let belongs = |id: &PlacementId| {
+            map.placements
+                .get(id)
+                .map(|p| p.row == row)
+                .ok_or(LowerError::InvalidProject)
+        };
+        let mut selected = Vec::new();
+        for (index, source) in map.sources.iter().enumerate() {
+            if !map
+                .owners(source.clip)
+                .is_some_and(|owners| owners.contains(&row))
+            {
+                continue;
+            }
+            let audible = match &source.performance {
+                Performance::Instrument { placement, .. } => belongs(placement)?,
+                Performance::Sample { clips } => {
+                    let track = &mut self.score.tracks[index];
+                    if track.clips.audio_count() != clips.len() {
+                        return Err(LowerError::InvalidProject);
+                    }
+                    let mut any = false;
+                    for (audio, pass) in track.audio_clips_mut().zip(clips) {
+                        let keep = belongs(&pass.placement)?;
+                        audio.muted |= !keep;
+                        any |= keep;
+                    }
+                    any
+                }
+            };
+            if audible {
+                selected.push(index);
+            }
+        }
+        Ok((self.score, selected))
+    }
+}
+
 /// No paths, printed names or device state are needed to identify a signal.
 #[derive(Debug, Default, PartialEq)]
 pub struct ContributionMap {

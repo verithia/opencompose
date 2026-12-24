@@ -222,6 +222,8 @@ enum RenderScope<'a> {
     Full,
     /// Only these tracks; the program length is unchanged.
     Tracks(&'a [usize]),
+    /// Stop after the track inserts and return just the requested sum.
+    TrackTaps(TrackTaps<'a>),
     /// Full source and post-track-FX history for width witnesses, without a mix.
     TrackWidths(&'a [usize]),
     /// Render an admitted subset of sources and their inserts at the full horizon.
@@ -248,6 +250,7 @@ impl<'a> RenderScope<'a> {
     fn tracks(&self) -> Option<&'a [usize]> {
         match self {
             Self::Full => None,
+            Self::TrackTaps(taps) => Some(taps.tracks),
             Self::Tracks(tracks) | Self::TrackWidths(tracks) | Self::SourceBatch { tracks, .. } => {
                 Some(tracks)
             }
@@ -298,19 +301,47 @@ struct RenderPass<'a> {
     workers: crate::render_parallel::RenderWorkerOptions,
 }
 
+/// Track indices are physical score indices. The source pass can also
+/// render sibling outputs and detectors without adding them to this sum.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TrackTaps<'a> {
+    tracks: &'a [usize],
+    start: u64,
+    frames: usize,
+}
+
+impl TrackTaps<'_> {
+    fn add(self, sum: &mut [f32], samples: &[f32]) {
+        let start = usize::try_from(self.start)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(2);
+        let tail = samples.get(start..).unwrap_or_default();
+        for (out, &sample) in sum.iter_mut().zip(tail) {
+            *out += sample;
+        }
+    }
+}
+
 /// The offline graph stage a pass needs to complete.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum GraphMixPurpose {
+enum GraphMixPurpose<'a> {
     FullAudio,
     SparsePrefix,
     SparseSubset,
     Audio,
     TrackWidths,
+    TrackTaps(TrackTaps<'a>),
+}
+
+impl GraphMixPurpose<'_> {
+    fn ends_at_tracks(self) -> bool {
+        matches!(self, Self::TrackWidths | Self::TrackTaps(_))
+    }
 }
 
 /// Timing and routing for a graph pass over cached source buffers.
 struct GraphMixOptions<'a> {
-    purpose: GraphMixPurpose,
+    purpose: GraphMixPurpose<'a>,
     sample_rate: u32,
     total_samples: usize,
     timeline_start: u64,
@@ -334,6 +365,7 @@ struct RangeRenderPass<'a> {
 
 #[derive(Clone, Copy)]
 enum ScratchPurpose<'a> {
+    TrackTaps(TrackTaps<'a>),
     Audio,
     Prefix { start: u64, end: u64 },
     Sampler { end: u64 },
@@ -732,30 +764,14 @@ impl RenderCache {
         start_sample: u64,
         end_sample: u64,
     ) -> Result<Vec<f32>, String> {
-        let name = project
-            .tracks
-            .get(track)
-            .map(|track| track.name.clone())
-            .ok_or_else(|| format!("track {track} out of range"))?;
-        self.capture_track_pre_fader();
-        let output = self.render_range(
+        self.render_track_taps(
             project,
             soundfont_path,
             sample_rate,
             plugin_instances,
-            RangeRenderRequest {
-                start_sample,
-                end_sample,
-                tracks: Some(vec![track]),
-                stems: true,
-            },
-        )?;
-        output
-            .stems
-            .into_iter()
-            .find(|(_, stem, _)| stem == &name)
-            .map(|(_, _, samples)| samples)
-            .ok_or_else(|| format!("the render captured no signal for track '{name}'"))
+            &[track],
+            start_sample..end_sample,
+        )
     }
 
     /// Consuming one-shot export: no reusable dry/master cache is retained.

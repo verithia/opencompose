@@ -104,3 +104,144 @@ fn project_snapshot_invalid_payload_leaves_existing_output_unchanged() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("decoded size exceeds"));
     assert_eq!(std::fs::read(output).unwrap(), b"existing output");
 }
+
+#[test]
+fn bounce_sums_the_row_once_and_keeps_shared_samples_on_their_own_rows() {
+    let root = oc_audio::private_fs::test_root().join("row-bounce");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut writer = hound::WavWriter::create(
+        root.join("tone.wav"),
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 48000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        },
+    )
+    .unwrap();
+    for i in 0..24000 {
+        writer
+            .write_sample(0.25 * (std::f32::consts::TAU * (i % 100) as f32 / 100.0).sin())
+            .unwrap();
+    }
+    writer.finalize().unwrap();
+    let source = r#"@project "Layers"
+  tempo: 120
+@clip common | sample: "tone.wav"
+@track Neighbor
+  clip: common [1 - 2]
+@track "Two layers"
+  clip: common [0 - 1]
+  @clip double [0 - 1] | sample: "tone.wav"
+  clip: common [2 - 3]
+@track Reference
+  @clip alone [0 - 1] | sample: "tone.wav"
+@master | vol: -30dB
+"#;
+    let input = root.join("source.ocp");
+    std::fs::write(&input, source).unwrap();
+    let mixed = bounce(&root, "Two layers", "mix.wav");
+    let single = bounce(&root, "Reference", "single.wav");
+    assert_eq!(mixed.len(), 3 * 48000);
+    assert!(single.iter().any(|x| x.abs() > 0.1));
+    for (i, sample) in single.iter().enumerate().take(48000) {
+        assert!((mixed[i] - 2.0 * sample).abs() < 1e-6);
+        assert_eq!(mixed[48000 + i], 0.0);
+        assert!((mixed[96000 + i] - sample).abs() < 1e-6);
+    }
+    assert_eq!(std::fs::read_to_string(input).unwrap(), source);
+}
+
+fn bounce(root: &std::path::Path, name: &str, file: &str) -> Vec<f32> {
+    let input = root.join("source.ocp");
+    let output = root.join(file);
+    let result = crate::ocp()
+        .arg("bounce")
+        .arg(&input)
+        .args([
+            "--track",
+            name,
+            "--from",
+            "1:1",
+            "--to",
+            "1:4",
+            "--sample-rate",
+            "48000",
+            "-o",
+        ])
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    hound::WavReader::open(output)
+        .unwrap()
+        .into_samples::<f32>()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+}
+
+#[test]
+fn bounce_keeps_both_parts_of_a_shared_instrument_clip_and_skips_other_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = r#"@project "Chords"
+  tempo: 120
+@preset tone
+  source: builtin
+  plugin: "builtin.open_synth"
+@clip chord
+  - Low | preset: tone
+    C4 q mf
+  - High | preset: tone
+    G4 q mf
+@track Duo
+  clip: chord [0 - 1]
+@track Elsewhere
+  clip: chord [2 - 3]
+@track Low
+  @clip low [0 - 1]
+    - Low | preset: tone
+      C4 q mf
+@track High
+  @clip high [0 - 1]
+    - High | preset: tone
+      G4 q mf
+@track Muted | mute
+  clip: chord [0 - 1]
+"#;
+    std::fs::write(root.join("source.ocp"), source).unwrap();
+    let duo = bounce(root, "Duo", "duo.wav");
+    let low = bounce(root, "Low", "low.wav");
+    let high = bounce(root, "High", "high.wav");
+    assert!(low.iter().any(|x| x.abs() > 0.01));
+    assert!(high.iter().any(|x| x.abs() > 0.01));
+    for ((a, b), c) in low.iter().zip(&high).zip(&duo) {
+        assert!((a + b - c).abs() < 1e-6);
+    }
+    for name in ["Muted", "Absent"] {
+        let path = root.join("untouched.wav");
+        std::fs::write(&path, b"untouched").unwrap();
+        let result = crate::ocp()
+            .current_dir(root)
+            .args([
+                "bounce",
+                "source.ocp",
+                "--track",
+                name,
+                "--from",
+                "1:1",
+                "--to",
+                "1:4",
+                "-o",
+                "untouched.wav",
+            ])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert_eq!(std::fs::read(&path).unwrap(), b"untouched");
+    }
+}

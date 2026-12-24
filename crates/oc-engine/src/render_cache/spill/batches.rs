@@ -9,6 +9,16 @@ pub(in crate::render_cache) fn plan(
     targets: &[usize],
     costs: &[usize],
 ) -> Result<Vec<Vec<usize>>, String> {
+    plan_with_budget(lanes, targets, costs, PcmBudget::default())
+}
+
+/// A row bounce retains one output while every batch is in flight.
+pub(in crate::render_cache) fn plan_with_budget(
+    lanes: &Project,
+    targets: &[usize],
+    costs: &[usize],
+    reserved: PcmBudget,
+) -> Result<Vec<Vec<usize>>, String> {
     if lanes.tracks.len() != targets.len() || targets.iter().any(|&track| track >= costs.len()) {
         return Err("Invalid offline spill source targets".into());
     }
@@ -47,7 +57,7 @@ pub(in crate::render_cache) fn plan(
 
     let mut batches = Vec::new();
     let mut batch = Vec::new();
-    let mut budget = PcmBudget::default();
+    let mut budget = reserved;
     for unit in units.into_iter().filter(|unit| !unit.is_empty()) {
         let frames = unit
             .iter()
@@ -58,7 +68,7 @@ pub(in crate::render_cache) fn plan(
                 return Err(error);
             }
             finish_batch(&mut batches, &mut batch);
-            budget = PcmBudget::default();
+            budget = reserved;
             budget.stereo(frames, 1)?;
         }
         batch.extend(unit);

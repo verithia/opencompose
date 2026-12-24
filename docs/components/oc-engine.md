@@ -257,6 +257,26 @@ its bounds, the worker checks the remaining occupied spans in bounded,
 cancellable blocks. Only a successful pass publishes the proof. Reuse requires
 the same track fingerprint, sample rate and balance mode.
 
+## Bouncing an arrangement row
+
+The CLI passes the physical source indices from the document's contribution
+map. A sample used across rows has one playback source. Its temporary score
+mutes out-of-row passes before rendering. The source plan expands shared
+plug-in outputs and supplies detector inputs to track inserts. Only the
+requested outputs enter the sum, once each, in score order.
+
+The offline graph stops after track inserts. The tap precedes polarity,
+pan, faders and sends, so it needs no pan-law witness or bus and master
+stems. Processing from the origin keeps notes and effect state across the
+left edge. The last active sample can precede the requested end. The output
+then contains silence for the remaining frames.
+
+When resident sources exceed the PCM budget, independent sources can
+use the mixer's batch plan. Each batch uses the prepared performance,
+applies its track gain envelopes and adds its slice to one reserved stereo
+buffer before releasing the source PCM. Coupled track processors still require
+a resident pass and can refuse an oversized bounce.
+
 ## Export and WAV analysis
 
 The export report decodes the published stereo file in packets. It keeps the

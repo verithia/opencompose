@@ -1018,10 +1018,8 @@ fn subset_window_recomputes_when_no_snapshot_covers_it() {
     );
 }
 
-#[test]
-fn a_sidechain_source_outside_the_selection_blocks_the_snapshot() {
-    let rate = 8_000;
-    let project = oc_dsl::parse(
+fn sidechain_project() -> Project {
+    oc_dsl::parse(
         r#"@ocp "0.2.0"
 
 @project "ducked"
@@ -1043,7 +1041,72 @@ fn a_sidechain_source_outside_the_selection_blocks_the_snapshot() {
   performance: { @1 ch0 note_on 60 90; @2 ch0 note_off 60 0; }
 "#,
     )
-    .expect("sidechain project parses");
+    .expect("sidechain project parses")
+}
+
+#[test]
+fn track_taps_use_the_full_mix_detector_without_summing_it_or_duplicating_outputs() {
+    let project = sidechain_project();
+    let font = Path::new("unused.sf2");
+    let mut cache = RenderCache::new();
+    cache.capture_track_pre_fader();
+    cache
+        .render_full(&project, font, 8000, &mut HashMap::new())
+        .unwrap();
+    let first = 4500;
+    let last = 7100;
+    let captured = &cache.stem_capture.as_ref().unwrap().tracks;
+    let low = &captured[1].1[first * 2..last * 2];
+    let pad = &captured[2].1[first * 2..last * 2];
+    assert!(
+        captured[0].1[first * 2..last * 2]
+            .iter()
+            .any(|x| x.abs() > 0.01)
+    );
+    let taps = RenderCache::new()
+        .render_track_taps(
+            &project,
+            font,
+            8000,
+            &mut HashMap::new(),
+            &[2, 1, 2],
+            first as u64..last as u64,
+        )
+        .unwrap();
+    assert_eq!(taps.len(), low.len());
+    for ((a, b), c) in low.iter().zip(pad).zip(taps) {
+        assert!((a + b - c).abs() < 1e-6, "{a} + {b} != {c}");
+    }
+}
+
+#[test]
+fn selected_taps_budget_one_output_even_with_many_unselected_tracks() {
+    let mut project = range_project();
+    for i in 0..280 {
+        let mut extra = project.tracks[1].clone();
+        extra.name = format!("other{i}");
+        project.tracks.push(extra);
+    }
+    // A full stem for every row would reserve more than 1 GiB.
+    let taps = RenderCache::new()
+        .render_track_taps(
+            &project,
+            Path::new("unused.sf2"),
+            8000,
+            &mut HashMap::new(),
+            &[0, 1],
+            0..480_000,
+        )
+        .unwrap();
+    assert_eq!(taps.len(), 960_000);
+    assert!(taps.iter().any(|x| x.abs() > 0.01));
+    assert_eq!(*taps.last().unwrap(), 0.0);
+}
+
+#[test]
+fn a_sidechain_source_outside_the_selection_blocks_the_snapshot() {
+    let rate = 8_000;
+    let project = sidechain_project();
     let mut cache = RenderCache::new();
     cache
         .render_full(&project, Path::new("unused.sf2"), rate, &mut HashMap::new())

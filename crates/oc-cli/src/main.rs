@@ -1312,6 +1312,7 @@ fn run() -> Result<()> {
                 document,
                 stem_groups,
                 missing_sfz_samples,
+                ..
             } = project::render(&input, purpose, sample_rate)?;
             if !missing_sfz_samples.is_empty() {
                 let details: Vec<String> = missing_sfz_samples
@@ -1678,14 +1679,10 @@ fn run() -> Result<()> {
         } => {
             let project::RenderInput {
                 score: mut project,
-                document,
+                bounce_tracks,
                 missing_sfz_samples,
                 ..
-            } = project::render(
-                &input,
-                project::RenderPurpose::Score(ScorePurpose::FullPerformance),
-                sample_rate,
-            )?;
+            } = project::render(&input, project::RenderPurpose::Bounce(&track), sample_rate)?;
             if !missing_sfz_samples.is_empty() {
                 anyhow::bail!(
                     "SFZ sampler resource preflight failed:\n{}",
@@ -1712,26 +1709,6 @@ fn run() -> Result<()> {
             if to_beat <= from_beat {
                 anyhow::bail!("bounce range end must be after its start");
             }
-            let index = if let Some(document) = document {
-                let mut rows = document
-                    .tracks
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, t)| t.name == track);
-                let (index, _) = rows
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("no track named '{track}'"))?;
-                if rows.next().is_some() {
-                    anyhow::bail!("Ambiguous track name '{track}'");
-                }
-                project::track_index(&document, &project, index)?
-            } else {
-                project
-                    .tracks
-                    .iter()
-                    .position(|candidate| candidate.name == track)
-                    .ok_or_else(|| anyhow::anyhow!("no track named '{track}'"))?
-            };
             if let Some(parent) = output.parent()
                 && !parent.as_os_str().is_empty()
                 && !parent.is_dir()
@@ -1750,15 +1727,16 @@ fn run() -> Result<()> {
             let mut plugin_instances = load_project_clap_instances(&project, sample_rate)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             oc_engine::render_warnings::clear();
-            let samples = oc_engine::render::render_track_post_fx_range(
+            let samples = oc_engine::render::render_tracks_post_fx_range(
                 &project,
                 &soundfont,
-                sample_rate,
                 &mut plugin_instances,
-                input.parent(),
-                index,
-                from_beat,
-                to_beat,
+                &bounce_tracks,
+                from_beat..to_beat,
+                oc_engine::render::RenderOptions {
+                    resource_root: input.parent(),
+                    ..oc_engine::render::RenderOptions::new(sample_rate, Default::default())
+                },
             )
             .map_err(|e| anyhow::anyhow!("Bounce error: {}", e))?;
             render_output::print_warnings();
@@ -2486,22 +2464,19 @@ fn level_bake(
     soundfont: Option<PathBuf>,
 ) -> Result<()> {
     let document = project::read(input)?;
-    let mut matches = document
-        .tracks
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| t.name == track);
-    let (index, _) = matches
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("track '{track}' not found"))?;
-    if matches.next().is_some() {
-        anyhow::bail!("Ambiguous playlist track '{track}'");
-    }
+    let index = project::named_row(document.tracks.iter().map(|t| t.name.as_str()), track)?;
     if write || output.is_some() {
         anyhow::bail!("Cannot write a post-insert track gain lane into a playlist row");
     }
-    let mut project = document.lower_for(ScorePurpose::FullPerformance)?;
-    let key = project::level_source(&document, &mut project, index)?;
+    let (mut project, sources) = document
+        .lower_with_contributions()?
+        .into_row_taps(document.tracks[index].id)?;
+    let [source] = sources.as_slice() else {
+        anyhow::bail!(
+            "Track '{track}' must select exactly one playback source for leveler inspection"
+        );
+    };
+    let key = project::level_source(&document, &mut project, *source)?;
     let mut plugins = load_project_clap_instances(&project, sample_rate)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     let soundfont = soundfont.unwrap_or_default();
