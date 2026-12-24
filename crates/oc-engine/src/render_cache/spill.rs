@@ -824,9 +824,12 @@ impl RenderCache {
                 let end = win.end.min(layout.output_total).max(start);
                 start..end
             });
-        let win_render = retained
-            .as_ref()
-            .map(|win| (win.start + layout.master_latency)..(win.end + layout.master_latency));
+        let (retain_start, loop_end) = retained.as_ref().map_or((0, layout.render_total), |win| {
+            (
+                win.start + layout.master_latency,
+                win.end + layout.master_latency,
+            )
+        });
         let retained_master_frames = retained
             .as_ref()
             .map_or(layout.render_total, |win| win.len());
@@ -868,31 +871,26 @@ impl RenderCache {
         graph
             .prepare(block_frames)
             .map_err(|error| error.to_string())?;
-        // Cropped windows reuse a single scratch block, so their master
-        // must be processed immediately. Only retained PCM can be pipelined.
-        let mut master_batch =
-            if schedule && win_render.is_none() && layout.render_total > block_frames {
-                graph.offline_master_batch()
-            } else {
-                None
-            };
+        // Render blocks that need a crop immediately. The existing block
+        // boundaries preserve the master state at the first retained block.
+        let retained_blocks = loop_end.div_ceil(block_frames) - retain_start.div_ceil(block_frames);
+        let mut master_batch = if schedule && retained_blocks > 1 {
+            graph.offline_master_batch()
+        } else {
+            None
+        };
         let feeds = source_feed_ranges(project, &mut graph, tracks, capture.as_ref());
         let mut buffers = vec![Vec::new(); tracks.len()];
         let mut master = Vec::new();
         master
             .try_reserve_exact(retained_master_frames * 2)
             .map_err(|_| "Cannot allocate render mix")?;
-        let mut block_scratch = if win_render.is_some() {
-            let mut buf = Vec::new();
-            buf.try_reserve_exact(block_frames * 2)
+        let mut block_scratch = Vec::new();
+        if schedule && retain_start > 0 {
+            block_scratch
+                .try_reserve_exact(block_frames * 2)
                 .map_err(|_| "Cannot allocate block scratch")?;
-            buf
-        } else {
-            Vec::new()
-        };
-        let loop_end = win_render
-            .as_ref()
-            .map_or(layout.render_total, |range| range.end);
+        }
         let aux = HashMap::new();
         let result = (|| -> Result<(), String> {
             for start in (0..loop_end).step_by(block_frames) {
@@ -909,15 +907,15 @@ impl RenderCache {
                 }
                 let transport = project_transport(project, start as u64, self.sample_rate);
                 let samples = (end - start) * 2;
-                let mut produced_scratch = false;
+                let keep_from = retain_start.clamp(start, end);
                 if schedule && let Some(workers) = pool.as_mut() {
                     // A failed job may have changed DSP state. Only a declined
                     // schedule can safely fall back to the staged graph.
-                    let dest = if win_render.is_some() {
-                        block_scratch.clear();
-                        &mut block_scratch
+                    let (dest, batch) = if keep_from == start {
+                        (&mut master, master_batch.as_mut())
                     } else {
-                        &mut master
+                        block_scratch.clear();
+                        (&mut block_scratch, None)
                     };
                     schedule = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         graph.append_post_insert_mix(
@@ -926,7 +924,7 @@ impl RenderCache {
                             samples,
                             workers,
                             dest,
-                            master_batch.as_mut(),
+                            batch,
                         )
                     }))
                     .map_err(|_| "Render refused: an offline graph worker panicked")?
@@ -936,47 +934,34 @@ impl RenderCache {
                     if let Some(batch) = master_batch.as_mut()
                         && (!schedule || end == loop_end || batch.full())
                     {
-                        batch.finish(&mut graph, dest, workers, cancel)?;
+                        batch.finish(&mut graph, &mut master, workers, cancel)?;
                     }
-                    produced_scratch = schedule && win_render.is_some();
                 }
                 #[cfg(test)]
                 if schedule && start == 0 {
                     self.counters.offline_graph_dag += 1;
                 }
-                let rendered_block: Option<&[f32]> = if produced_scratch {
-                    Some(&block_scratch)
-                } else if !schedule {
-                    let block = graph.mix_processed_block(
+                let rendered_block = if !schedule {
+                    Some(graph.mix_processed_block(
                         &mut buffers,
                         samples,
                         Some(&transport),
                         capture.as_mut(),
                         &aux,
                         pool.as_mut(),
-                    );
-                    if win_render.is_some() {
-                        Some(block)
-                    } else {
-                        master.extend_from_slice(block);
-                        None
-                    }
+                    ))
+                } else if keep_from != start {
+                    Some(block_scratch.as_slice())
                 } else {
                     None
                 };
-                if let Some(target) = win_render.as_ref() {
-                    let block = rendered_block.ok_or("Missing windowed spill block")?;
+                if let Some(block) = rendered_block {
                     if block.len() != samples {
                         return Err("The offline graph did not render a complete block".into());
                     }
-                    let overlap_start = start.max(target.start);
-                    let overlap_end = end.min(target.end);
-                    if overlap_start < overlap_end {
-                        let lo = (overlap_start - start) * 2;
-                        let hi = (overlap_end - start) * 2;
-                        master.extend_from_slice(&block[lo..hi]);
-                    }
-                } else if master.len() != end * 2 {
+                    master.extend_from_slice(&block[(keep_from - start) * 2..]);
+                }
+                if master.len() != end.saturating_sub(retain_start) * 2 {
                     return Err("The offline graph did not render a complete block".into());
                 }
                 if let Some(capture) = capture.as_mut()
@@ -1178,6 +1163,117 @@ mod tests {
         assert!(bits(&actual[..(first + DELAY) * 2]).all(|sample| sample == 0));
     }
 
+    #[test]
+    fn offline_spill_batches_retained_master_blocks_after_the_latency_crop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountMasterFrames(Arc<AtomicUsize>);
+
+        impl crate::dsp::AudioEffect for CountMasterFrames {
+            fn process(&mut self, block: &mut [f32], _: u32) {
+                self.0.fetch_add(block.len() / 2, Ordering::Relaxed);
+            }
+
+            fn set_param(&mut self, _: &str, _: f64) {}
+
+            fn get_param(&self, _: &str) -> Option<f64> {
+                None
+            }
+
+            fn name(&self) -> &str {
+                "Count master frames"
+            }
+
+            fn reset(&mut self) {}
+        }
+
+        const RATE: u32 = 8000;
+        let score = oc_dsl::parse(
+            r#"@project
+@track signal | instrument: keys/piano
+@track silent | instrument: keys/piano
+@master
+  vol: -3dB
+  effects:
+    - compression: threshold=-18dB, ratio=4:1, attack=5ms, release=110ms
+    - limiter: ceiling=-2dB, lookahead=5ms
+"#,
+        )
+        .unwrap();
+        let frames = BLOCK_FRAMES * 7;
+        let window = BLOCK_FRAMES + 5..BLOCK_FRAMES * 5 + 7;
+        let mut signal = vec![0.0; frames * 2];
+        for frame in (0..frames).step_by(17) {
+            signal[frame * 2..frame * 2 + 2].copy_from_slice(&[0.75, -0.5]);
+        }
+        let sources = || {
+            let mut spool = PcmBuilder::new(None);
+            let mut file_frame = 0;
+            let audible = TrackPcm::append(&mut spool, &mut file_frame, &signal, None).unwrap();
+            let silent = TrackPcm::append(&mut spool, &mut file_frame, &[], None).unwrap();
+            MixInputs::spooled(spool.finish().unwrap(), vec![audible, silent])
+        };
+        let build = || AudioGraph::from_project(&score, RATE);
+        let layout = MixLayout::new(&build(), RATE, frames, &[]).unwrap();
+        assert!((1..BLOCK_FRAMES - 7).contains(&layout.master_latency));
+
+        let mut cache = RenderCache::new();
+        cache.sample_rate = RATE;
+        let reference = cache
+            .mix_input_blocks(
+                &score,
+                &layout,
+                build(),
+                sources(),
+                &mut None,
+                RenderWorkerOptions::from_pin(Some("1"), || 1),
+            )
+            .unwrap();
+
+        let mut graph = build();
+        let master_frames = Arc::new(AtomicUsize::new(0));
+        graph
+            .master_chain
+            .effects
+            .push(Box::new(CountMasterFrames(Arc::clone(&master_frames))));
+        let frames_at_progress = Arc::new(Mutex::new(Vec::new()));
+        let observations = Arc::clone(&frames_at_progress);
+        cache.spill_retain_window = Some(window.clone());
+        cache.set_progress(Box::new(move |event| {
+            if event.stage == RenderStage::Mixing {
+                observations
+                    .lock()
+                    .unwrap()
+                    .push(master_frames.load(Ordering::Relaxed));
+            }
+        }));
+        let actual = cache
+            .mix_input_blocks(
+                &score,
+                &layout,
+                graph,
+                sources(),
+                &mut None,
+                RenderWorkerOptions::from_pin(Some("4"), || 4),
+            )
+            .unwrap();
+        assert_eq!(cache.counters.offline_graph_dag, 1);
+        assert_eq!(
+            *frames_at_progress.lock().unwrap(),
+            [
+                BLOCK_FRAMES,
+                BLOCK_FRAMES * 2,
+                BLOCK_FRAMES * 2,
+                BLOCK_FRAMES * 2,
+                BLOCK_FRAMES * 2,
+                window.end + layout.master_latency,
+            ]
+        );
+        assert_eq!(cache.spilled_window_start, Some(window.start as u64));
+        assert!(actual.iter().any(|sample| sample.abs() > 0.01));
+        assert!(bits(&actual).eq(bits(&reference[window.start * 2..window.end * 2])));
+    }
+
     fn fixture_batches(score: &Project, costs: &[usize]) -> Vec<Vec<usize>> {
         let lanes = crate::source_lanes::plan(score).unwrap();
         batches::plan(lanes.tracks(), &lanes.targets, costs).unwrap()
@@ -1249,6 +1345,62 @@ mod tests {
         )
         .unwrap();
         score.tracks[0].gain_automation = std::mem::take(&mut gain.tracks[0].gain_automation);
+    }
+
+    #[test]
+    fn spilled_prefix_keeps_complete_soundfont_width_evidence() {
+        let project = oc_dsl::parse(
+            r#"@project
+  tempo: 120
+@preset piano | source: soundfont
+  program: 0
+@track first | preset: piano, instrument: keys/piano
+  mix: | pan: -0.4
+  @phrase early [1:1 - 2:1]
+    C4 q
+  @phrase late [2:4 - 3:1]
+    E4 q
+@track second | preset: piano, instrument: keys/piano
+  mix: | pan: 0.4
+  @phrase early [1:1 - 2:1]
+    G4 q
+  @phrase late [2:4 - 3:1]
+    B4 q
+"#,
+        )
+        .unwrap();
+        let rate = 8_000;
+        let frames = 25_000;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let font = root.join("tests/fixtures/minimal-test.sf2");
+        let mut reference = cache(root, &project);
+        let full = reference
+            .render_full(&project, &font, rate, &mut HashMap::new())
+            .unwrap();
+        let mut spilled = cache(root, &project);
+        spilled.spill_retain_window = Some(0..frames as usize);
+        let mut program = program::Fixture::new(&project, rate);
+        let prefix = spilled
+            .render_spilled_mix(
+                &project,
+                &project,
+                &font,
+                Plan {
+                    program: program.program().with_prefix_end(Some(frames)),
+                    frames,
+                    batches: vec![vec![0], vec![1]],
+                    plugins: &mut HashMap::new(),
+                    workers: RenderWorkerOptions::from_pin(Some("1"), || 1),
+                },
+            )
+            .unwrap();
+        assert!(prefix.iter().any(|&sample| sample != 0.0));
+        assert_eq!(prefix, &full[..frames as usize * 2]);
+        assert_eq!(spilled.full_mix_widths, [SourceWidth::Mono; 2]);
+        assert_eq!(
+            spilled.track_channel_symmetry,
+            [oc_audio::ChannelSymmetry::DualMono; 2]
+        );
     }
 
     #[test]

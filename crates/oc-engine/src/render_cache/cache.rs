@@ -597,6 +597,13 @@ impl RenderCache {
         } else {
             scope
         };
+        // Source batches keep the origin prefix's lookahead boundary. The
+        // SoundFont job can still consume the complete lane for width evidence.
+        let prefix_end = prefix_graph
+            .as_ref()
+            .and(scope.window())
+            .map(|window| window.end_sample)
+            .or_else(|| batch.and_then(|program| program.prefix_end));
         // Certify the whole authored source program before a window truncates
         // its events. The actual prepared instrument owns the proof.
         let prepared;
@@ -763,7 +770,7 @@ impl RenderCache {
         let total_samples = usize::try_from(total_frames)
             .map_err(|_| "instrument tail render length exceeds platform size".to_string())?;
 
-        let tail_end = if scope.window().is_some() {
+        let tail_end = if scope.window().is_some() || prefix_end.is_some() {
             // A guarded prefix already covers every frame this pass will read.
             total_samples
         } else if let Some(taps) = requested_taps {
@@ -905,7 +912,8 @@ impl RenderCache {
                         source_proof_plan,
                         num_tracks,
                     )
-                    .with_synth_assets(&inputs.synth_assets),
+                    .with_synth_assets(&inputs.synth_assets)
+                    .with_prefix_end(prefix_end.filter(|_| requested_taps.is_none())),
                     frames: total_frames,
                     batches,
                     plugins: plugin_instances,
@@ -945,10 +953,6 @@ impl RenderCache {
         // Split events by source lane. Interpretation runs over the lane
         // project, so its track index is already a lane index.
         let mut events_by_track: Vec<Vec<&MidiEvent>> = vec![Vec::new(); num_lanes];
-        let prefix_end = prefix_graph
-            .as_ref()
-            .and(scope.window())
-            .map(|window| window.end_sample);
         let mut future = if prefix_end.is_some() {
             vec![Vec::new(); num_lanes]
         } else {

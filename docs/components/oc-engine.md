@@ -126,6 +126,11 @@ connected through a common track. A group that cannot fit on its own fails admis
 whole-span mixer exceeds its budget, the engine stages the prepared tracks
 directly. Both paths release the source buffers and retain the stereo result.
 
+Each batch inherits the guarded end of a prefix render. SoundFont lanes can
+check the remaining events for stereo width without retaining their later
+audio. A width that cannot be established still requires a complete pass.
+Tap capture keeps its own scope.
+
 Track gain runs before the engine measures pan width over the complete signal.
 The same graph then replays the staged sources in order, including silent
 blocks. Mixer automation, sidechains, delay compensation and tails advance
@@ -218,9 +223,11 @@ may share the existing workers across up to 64 blocks. Each job waits for
 the preceding insert on its block and for its own preceding block. Jobs on
 the same diagonal have disjoint state and samples. The batch stores only
 transport snapshots and offsets. A cancellation is checked at every diagonal.
-The pass drains earlier blocks before a synchronous fallback. A cropped
-scratch buffer, live controls, side inputs, metering and hosted processors
-keep their immediate processing order.
+The pass drains earlier blocks before a synchronous fallback. A window
+renders its leading crop immediately in scratch space, including the master
+latency. Subsequent blocks can enter the same pipeline once the retained
+master owns their samples. Live controls, side inputs, metering and hosted
+processors keep their immediate processing order.
 
 A selection, width proof, stem capture or auxiliary-output pass can require
 pre-routing buffers. Hosted inserts can require thread-owned teardown and

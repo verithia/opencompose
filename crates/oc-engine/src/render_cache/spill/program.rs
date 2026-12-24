@@ -17,6 +17,7 @@ pub(in crate::render_cache) struct Program<'a> {
     pub(in crate::render_cache) targets: &'a [usize],
     pub(in crate::render_cache) proofs: &'a SourceProofPlan,
     pub(in crate::render_cache) synth_assets: Option<&'a source_horizon::SynthAssets>,
+    pub(in crate::render_cache) prefix_end: Option<u64>,
     pub(in crate::render_cache) pool: Mutex<oc_synth::sampler::SamplePool>,
     by_lane: Vec<Vec<MidiEvent>>,
     direct: Vec<Option<usize>>,
@@ -49,6 +50,7 @@ impl<'a> Program<'a> {
             direct,
             proofs,
             synth_assets: None,
+            prefix_end: None,
             pool: Mutex::default(),
             chains: inputs.chains,
             performance: inputs.performance,
@@ -60,6 +62,11 @@ impl<'a> Program<'a> {
         assets: &'a source_horizon::SynthAssets,
     ) -> Self {
         self.synth_assets = Some(assets);
+        self
+    }
+
+    pub(in crate::render_cache) fn with_prefix_end(mut self, end: Option<u64>) -> Self {
+        self.prefix_end = end;
         self
     }
 
