@@ -1,6 +1,7 @@
 //! A constant-size accounting record bounds receipt storage. Only its initial
 //! migration reads the directory. A pending entry lets a later writer recover
-//! either side of an interrupted atomic replacement from one file.
+//! the exact live length after any phase of the same invocation. The session
+//! lock excludes other writers until a new entry takes over the reservation.
 use super::{Error, MAX_RECEIPTS, MAX_RESULT, MAX_TOTAL, Result, private_fs};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -19,6 +20,9 @@ struct Pending {
     entry: String,
     previous: Option<u64>,
     size: u64,
+    // Legacy intents allowed exactly one replacement length.
+    #[serde(default)]
+    allowance: Option<u64>,
 }
 
 fn io(_: std::io::Error) -> Error {
@@ -43,12 +47,15 @@ impl Ledger {
         } else {
             Self::migrate(dir)?
         };
-        if let Some(pending) = ledger.pending.take() {
+        if let Some(pending) = &ledger.pending {
             if !crate::project_data::is_sha256(&pending.entry) {
                 return Err(Error::SessionStore);
             }
             let current = length(&dir.join(&pending.entry))?;
-            if current == Some(pending.size) {
+            if let Some(actual) = current
+                && (actual == pending.size
+                    || pending.allowance.is_some_and(|limit| actual <= limit))
+            {
                 ledger.count = ledger
                     .count
                     .checked_add(usize::from(pending.previous.is_none()))
@@ -56,7 +63,7 @@ impl Ledger {
                 ledger.bytes = ledger
                     .bytes
                     .checked_sub(pending.previous.unwrap_or(0))
-                    .and_then(|bytes| bytes.checked_add(pending.size))
+                    .and_then(|bytes| bytes.checked_add(actual))
                     .ok_or(Error::SessionStore)?;
             } else if current != pending.previous {
                 return Err(Error::SessionStore);
@@ -113,29 +120,62 @@ pub(super) fn write(path: &Path, data: &[u8], new: bool) -> Result<()> {
         .ok_or(Error::SessionStore)?;
     let available = MAX_TOTAL.saturating_sub(other);
     let size = data.len() as u64;
-    if (new && (ledger.count == MAX_RECEIPTS || available < MAX_RESULT as u64 + 4096))
-        || available < size
+    let max_record = MAX_RESULT as u64 + 4096;
+    if (new && (ledger.count == MAX_RECEIPTS || available < max_record))
+        || size > available.min(max_record)
     {
         return Err(Error::TooLarge);
     }
-    ledger.pending = Some(Pending {
-        entry: path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or(Error::SessionStore)?
-            .to_owned(),
-        previous,
-        size,
-    });
-    let accounting = serde_json::to_vec(&ledger).map_err(|_| Error::SessionStore)?;
+    let entry = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(Error::SessionStore)?;
     let publish = crate::file_rename::replace_durable;
-    private_fs::write_atomic_with_publish(&accounting_path, &accounting, publish).map_err(io)?;
+    // The intent stores totals *before* this entry changed. Any later phase
+    // under the same reservation can replace the entry directly. Each read
+    // settles the intent from the live file, never from an assumed phase.
+    let covered = !new
+        && ledger.pending.as_ref().is_some_and(|intent| {
+            intent.entry == entry && intent.allowance.is_some_and(|limit| size <= limit)
+        });
+    if !covered {
+        ledger.pending = Some(Pending {
+            entry: entry.to_owned(),
+            previous,
+            size,
+            allowance: Some(available.min(max_record)),
+        });
+        let accounting = serde_json::to_vec(&ledger).map_err(|_| Error::SessionStore)?;
+        private_fs::write_atomic_with_publish(&accounting_path, &accounting, publish)
+            .map_err(io)?;
+    }
     private_fs::write_atomic_with_publish(path, data, publish).map_err(io)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_intent_covers_all_phases_and_recovery_charges_only_live_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let first = dir.join(format!("{:064x}", 1));
+        let second = dir.join(format!("{:064x}", 2));
+        write(&first, b"reserved", true).unwrap();
+        let intent = std::fs::read(dir.join(NAME)).unwrap();
+        for phase in ["started", "committed preview", "done"] {
+            write(&first, phase.as_bytes(), false).unwrap();
+            assert_eq!(std::fs::read(dir.join(NAME)).unwrap(), intent);
+            let recovered = Ledger::read(dir).unwrap();
+            assert_eq!((recovered.count, recovered.bytes), (1, phase.len() as u64));
+        }
+        write(&second, b"next", true).unwrap();
+        write(&first, b"recovered", false).unwrap();
+        let recovered = Ledger::read(dir).unwrap();
+        assert_eq!((recovered.count, recovered.bytes), (2, 13));
+        assert_eq!(write(&first, b"duplicate", true), Err(Error::Indeterminate));
+    }
 
     #[test]
     fn accounting_recovers_interrupted_updates_and_stays_bounded_near_capacity() {
@@ -169,6 +209,7 @@ mod tests {
                 entry: format!("{count:064x}"),
                 previous: Some(13),
                 size: 100,
+                allowance: None,
             });
             std::fs::write(dir.join(NAME), serde_json::to_vec(&pending).unwrap()).unwrap();
             assert_eq!(Ledger::read(&dir).unwrap().bytes, count as u64 + 13);

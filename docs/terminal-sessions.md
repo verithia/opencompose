@@ -301,6 +301,11 @@ its placements and instruments. Other rows stay out of the mix while needed
 sidechain detector feeds remain active. `render_range` combines source taps
 into one stem per visible track and refuses ambiguous shared-sample stems.
 
+For short stem exports, request the interval you need. Eligible native
+projects retain just that interval for the master and track outputs.
+Processing can start earlier to preserve effect history. A long interval
+with many tracks can still exceed the offline memory budget.
+
 Omit the output path for `audition_range`. It uses the offline render
 service. The session stores the listening clip and an optional full render
 under its audio settings and archive budget. `artifact ID` returns the
@@ -313,8 +318,9 @@ WAV archive copies use 44.1 kHz. Retained synchronized renders keep the native
 float WAV and project clock. Frame count and duration can be unavailable for
 compressed media without a reported extent. `full_render_frames` counts
 engine frames at `full_render_format.sample_rate`. You can retrieve an artifact
-again after reopening the conversation. Copy material you need to keep
-outside the archive.
+again after reopening the conversation. A cache hit describes the audio
+render only. Each new audition still records its own result and history.
+Copy material you need to keep outside the archive.
 Clearing the archive or exhausting its budget can make a file unavailable.
 If archiving stopped before it retained an audition, recovery reports
 `result_expired`. Use a new ID for another render. If older activity was
