@@ -5,6 +5,11 @@ and lists free plugins in a built-in catalog. This chapter covers which
 formats are hosted, where the app looks for plugins, how a project names a
 plugin, and what the free-plugin catalog contains.
 
+You can open a project and browse **Resources** without activating its
+external instruments or effects. The first **Play**, preview, plug-in editor
+request or explicit scan can take longer while external plug-ins start.
+A plug-in may ask you to authorize it at that point.
+
 ## Formats hosted
 
 | Format | Instruments | Effects | Notes |

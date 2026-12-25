@@ -1,6 +1,6 @@
 //! Playback transport, previews, audio devices, and audio configuration.
 
-use oc_dsl::ast::BarBeat;
+use oc_dsl::ast::{BarBeat, Project};
 use oc_dsl::timing::ProjectClock;
 use serde::Serialize;
 use std::sync::atomic::Ordering;
@@ -11,7 +11,9 @@ use crate::state::eager_audition::AuditionPosition;
 use crate::state::{AppState, AppStateInner};
 
 use super::clip_reply::{EditReply, Patch};
-use super::plugin_host::{collect_plugin_render_warnings, prepare_clap_playback};
+use super::plugin_host::{
+    ClapPlaybackPreparation, collect_plugin_render_warnings, prepare_clap_playback,
+};
 use super::score_ipc::{DesktopScoreReply, score_command};
 use super::shared::{DocumentBase, ProjectSnapshot, run_blocking, snapshot};
 
@@ -320,8 +322,10 @@ fn preview_pattern_inner(
 /// Silence any audition without changing the transport.
 #[tauri::command]
 pub fn stop_audition(state: State<AppState>) -> Result<(), String> {
-    state.preview_focus.cancel_pending_start();
     let mut inner = state.lock_inner();
+    if !inner.audio.recorder.recording() && !inner.audio.midi_recorder.recording() {
+        state.preview_focus.cancel_pending_start();
+    }
     state.audition.cancel_all();
     state.audition_pause_intent.store(false, Ordering::Release);
     inner.audio.stop_audition();
@@ -361,9 +365,11 @@ fn resume_track_preview_inner(
 
 score_command! {[]
 pub fn pause_audition(state: State<AppState>) -> Result<TransportSnapshot, String> {
-    state.preview_focus.cancel_pending_start();
     {
         let mut inner = state.lock_inner();
+        if !inner.audio.recorder.recording() && !inner.audio.midi_recorder.recording() {
+            state.preview_focus.cancel_pending_start();
+        }
         state.audition_pause_intent.store(true, Ordering::Release);
         inner.audio.pause_private_audition();
     }
@@ -829,8 +835,8 @@ pub(super) fn fail_authored_preview(state: &AppState, generation: u64, error: St
 pub async fn transport_play<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<TransportSnapshot, String> {
-    with_native_start(app, |state| {
-        let snapshot = play_with_take_policy(state, false)?;
+    with_native_start_epoch(app, |state, epoch| {
+        let snapshot = play_with_take_policy(state, false, epoch)?;
         let inner = state.lock_inner();
         Ok(with_record(snapshot, &inner))
     })
@@ -842,38 +848,69 @@ pub(super) async fn with_native_start<R: tauri::Runtime, T: Send + 'static>(
     app: tauri::AppHandle<R>,
     start: impl FnOnce(&AppState) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
+    with_native_start_epoch(app, move |state, _| start(state)).await
+}
+
+async fn with_native_start_epoch<R: tauri::Runtime, T: Send + 'static>(
+    app: tauri::AppHandle<R>,
+    start: impl FnOnce(&AppState, u64) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
     let epoch = app.state::<AppState>().preview_focus.start_epoch();
     super::shared::run_blocking(move || {
         let state = app.state::<AppState>();
         let _handoff = state.preview_focus.start_native(&app, epoch)?;
-        start(state.inner())
+        start(state.inner(), epoch)
     })
     .await
 }
 
-/// The play path shared with recording, which must start the transport too.
+#[cfg(test)]
 pub(crate) fn play_inner(state: &AppState) -> Result<TransportSnapshot, String> {
-    play_with_take_policy(state, true)
+    play_with_take_policy(state, true, state.preview_focus.start_epoch())
 }
 
 fn play_with_take_policy(
     state: &AppState,
     starting_take: bool,
+    epoch: u64,
+) -> Result<TransportSnapshot, String> {
+    play_with_preparation(
+        state,
+        starting_take,
+        epoch,
+        prepare_clap_playback,
+        collect_plugin_render_warnings,
+    )
+}
+
+fn play_with_preparation(
+    state: &AppState,
+    starting_take: bool,
+    epoch: u64,
+    prepare: impl FnOnce(&AppState) -> Result<ClapPlaybackPreparation, String>,
+    collect_warnings: impl FnOnce(&Project) -> Vec<String>,
 ) -> Result<TransportSnapshot, String> {
     let _foreground = state.eager.foreground();
     {
         let inner = state.lock_inner();
+        state.preview_focus.check_start_epoch(epoch)?;
         if !starting_take {
             inner.audio.refuse_during_take("starting playback again")?;
         }
         inner.audio.retire_idle_trims();
     }
-    let prepared = prepare_clap_playback(state)?;
-    let resource_root = prepared
-        .media
-        .for_score(&prepared.project)?
-        .map(std::path::Path::to_owned);
+    let prepared = prepare(state);
+    state.preview_focus.check_start_epoch(epoch)?;
+    let prepared = prepared?;
+    let resource_root = prepared.media.for_score(&prepared.project);
+    // Cold resolution may wait on a scanner. The transport command runs on
+    // the blocking pool, so leave the document available to UI work meanwhile.
+    state.preview_focus.check_start_epoch(epoch)?;
+    let resource_root = resource_root?.map(std::path::Path::to_owned);
+    let mut warnings = collect_warnings(&prepared.project);
     let mut inner = state.lock_inner();
+    // Stop and Pause invalidate this epoch under the same lock.
+    state.preview_focus.check_start_epoch(epoch)?;
     if !prepared.matches(&inner) {
         return Err("The project changed during native playback preparation; retry".into());
     }
@@ -883,7 +920,6 @@ fn play_with_take_policy(
     state.transport_pause_intent.store(false, Ordering::Release);
     state.audition.cancel_all();
     inner.eager.pause();
-    let mut warnings = collect_plugin_render_warnings(&prepared.project);
     warnings.extend(prepared.warnings);
     let project = &prepared.project;
     let audio = &mut inner.audio;
@@ -922,8 +958,6 @@ pub(super) fn pause_inner(state: &AppState) -> Result<TransportSnapshot, String>
 score_command! {[]
 /// Stop — finalise any take, then pause and reset to the beginning.
 pub fn transport_stop(state: State<AppState>) -> Result<TransportSnapshot, String> {
-    state.preview_focus.cancel_pending_start();
-    state.transport_pause_intent.store(true, Ordering::Release);
     stop_inner(state.inner())
 }
 }
@@ -935,6 +969,8 @@ pub fn transport_stop(state: State<AppState>) -> Result<TransportSnapshot, Strin
 pub(crate) fn stop_inner(state: &AppState) -> Result<TransportSnapshot, String> {
     let _foreground = state.eager.foreground();
     let mut inner = state.lock_inner();
+    state.preview_focus.cancel_pending_start();
+    state.transport_pause_intent.store(true, Ordering::Release);
     inner.eager.pause();
     state.audition.cancel_all();
     state.audition_pause_intent.store(false, Ordering::Release);
@@ -998,12 +1034,18 @@ pub fn arm_track(
 pub async fn start_recording<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<TransportSnapshot, String> {
-    with_native_start(app, start_recording_inner).await
+    with_native_start_epoch(app, start_recording_at_epoch).await
 }
 
+#[cfg(test)]
 pub(super) fn start_recording_inner(state: &AppState) -> Result<TransportSnapshot, String> {
+    start_recording_at_epoch(state, state.preview_focus.start_epoch())
+}
+
+fn start_recording_at_epoch(state: &AppState, epoch: u64) -> Result<TransportSnapshot, String> {
     let midi = {
         let mut inner = state.lock_inner();
+        state.preview_focus.check_start_epoch(epoch)?;
         if inner.exit_ready {
             return Err("Cannot start recording while quitting.".into());
         }
@@ -1038,13 +1080,18 @@ pub(super) fn start_recording_inner(state: &AppState) -> Result<TransportSnapsho
         inner.audio.unmute();
         midi
     };
-    let snapshot = match play_inner(state) {
+    let snapshot = match play_with_take_policy(state, true, epoch) {
         Ok(snapshot) => snapshot,
         Err(error) => {
             // A take whose transport never started must not stay armed: the
             // file is closed and removed, the capture stops and the count-in
             // is dropped.
-            cancel_press(&mut state.lock_inner(), midi);
+            let mut inner = state.lock_inner();
+            // Stop finalizes this press. A canceled request must not touch a
+            // take armed later.
+            if state.preview_focus.check_start_epoch(epoch).is_ok() {
+                cancel_press(&mut inner, midi);
+            }
             return Err(error);
         }
     };
@@ -1156,13 +1203,12 @@ pub(super) fn transport_state_inner(state: &AppState) -> Result<TransportSnapsho
     // runs, and a capture error finalises the take instead of losing it.
     crate::record::poll_before_failure(&mut inner, |inner| take.before_audio_finalizes(inner))?;
     crate::midi_record::poll_inner(&mut inner)?;
-    let mut snapshot = document_transport_snapshot(&mut inner)?;
-    let mut audition = state.audition.snapshot();
-    inner.audio.fill_audition_snapshot(&mut audition);
-    if audition.finished {
+    let (audio, clock) = document_transport(&mut inner)?;
+    let mut snapshot =
+        audio.transport_snapshot_with_audition(clock, Some(state.audition.snapshot()))?;
+    if snapshot.audition.as_ref().is_some_and(|a| a.finished) {
         inner.eager.preview_finished();
     }
-    snapshot.audition = Some(audition);
     snapshot.project = take.finish(&inner);
     let snapshot = with_record(snapshot, &inner);
     Ok(snapshot)
@@ -1282,6 +1328,76 @@ pub fn list_audio_devices(state: State<AppState>) -> Vec<AudioDeviceInfo> {
 pub fn get_audio_config(state: State<AppState>) -> Result<AudioConfig, String> {
     let inner = state.lock_inner();
     Ok(inner.audio.config())
+}
+
+#[cfg(test)]
+mod play_tests {
+    use super::*;
+    use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn pause_and_stop_cancel_a_play_waiting_on_plugin_resolution() {
+        let deadline = Duration::from_secs(5);
+        for (stop, block_preparation) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let state = AppState::new();
+            {
+                let mut inner = state.lock_inner();
+                inner.audio.enable_simulated_output();
+                inner.project = oc_dsl::parse(
+                    "@project\n@preset tone\n  source: builtin\n  plugin: \"builtin.test_tone\"\n@track lead | preset: tone, instrument: synth/lead\n  @phrase p [1:1 - 2:1]\n    C4 w mf\n",
+                )
+                .unwrap();
+            }
+            seek_inner(1.0, &state).unwrap();
+            let (resolving, wait_for_resolution) = mpsc::channel();
+            let (continue_resolution, resume) = mpsc::channel();
+            std::thread::scope(|threads| {
+                let play_state = &state;
+                let pending = threads.spawn(move || {
+                    let wait = || {
+                        resolving.send(()).unwrap();
+                        resume.recv_timeout(deadline).unwrap();
+                    };
+                    play_with_preparation(
+                        play_state,
+                        false,
+                        play_state.preview_focus.start_epoch(),
+                        |state| {
+                            let prepared = prepare_clap_playback(state);
+                            if block_preparation {
+                                wait();
+                            }
+                            prepared
+                        },
+                        |_| {
+                            assert!(
+                                !block_preparation,
+                                "A canceled start cannot begin discovery"
+                            );
+                            wait();
+                            Vec::new()
+                        },
+                    )
+                });
+                wait_for_resolution.recv_timeout(deadline).unwrap();
+                let snapshot = if stop {
+                    stop_inner(&state).unwrap()
+                } else {
+                    pause_inner(&state).unwrap()
+                };
+                assert!(!snapshot.playing && !snapshot.starting);
+                assert_eq!(snapshot.position_beats, if stop { 0.0 } else { 1.0 });
+                continue_resolution.send(()).unwrap();
+                assert!(pending.join().unwrap().unwrap_err().contains("canceled"));
+                let snapshot = transport_state_inner(&state).unwrap();
+                assert!(!snapshot.playing && !snapshot.starting);
+                assert_eq!(snapshot.position_beats, if stop { 0.0 } else { 1.0 });
+                assert!(state.transport_pause_intent.load(Ordering::Acquire));
+            });
+        }
+    }
 }
 
 #[cfg(test)]

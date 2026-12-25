@@ -9,21 +9,25 @@ import { sampleCredentialsChanged } from "../stores/sampleCredentials";
 import {
   captureResourceDocument, closeNewClip, createResourceClip, defaultResourceTarget, dragResource, endResourceDrag, importResourceSample,
   initializeResources, newClipRequest, openNewClip, openProviderSearch, openResourceClip, placeResource, recentResourceSamples,
-  resourcesBlocked,
+  resourceDrag, resourcesBlocked,
   type ClipResource,
 } from "../stores/clipResources";
 import { i18n } from "../stores/i18n";
+import { builtinInstrumentLabel, presetSourceLabel } from "../stores/presetNames";
 import { panelStore } from "../stores/panels";
 import { preferencesUi } from "../stores/preferencesUi";
 import { store } from "../stores/project";
 import { authoredPresetsToDefs } from "../utils/authoredAdapters";
 import { isDrumKitPreset } from "../utils/drumkit";
 import { clipInk } from "../utils/clipRows";
-import type { Level } from "../utils/clipMusic";
+import type { Level, Score } from "../utils/clipMusic";
+import { formatClipSeconds } from "../utils/waveform";
+import { createRowWindow } from "./createRowWindow";
 import { ClipKindIcon, type ClipKind } from "./ClipKindIcon";
 import { useContextMenuTrigger, type ContextMenuItem } from "./ContextMenu";
 import { useDialogFocus } from "./dialogFocus";
 import { useTopmostEscape } from "./modalEscape";
+import { useTooltip, type TooltipContent, type TooltipRow } from "./Tooltip";
 import "./ResourcesPanel.css";
 
 const t = i18n.t;
@@ -31,6 +35,7 @@ const categories = ["clips", "presets", "samples", "providers"] as const;
 type Category = typeof categories[number];
 const categoryKey = { clips: "resources.clips", presets: "panel.presets", samples: "panel.samples", providers: "resources.providers" } as const;
 const kindKey = { notes: "resources.instrument", sample: "resources.sample", automation: "resources.automation" } as const;
+const resourceTooltip = { delay: 175 };
 
 function matches(query: string, ...terms: string[]) {
   const text = terms.join(" ").toLocaleLowerCase(i18n.locale());
@@ -122,10 +127,42 @@ function previewActions(
   return items;
 }
 
+function clipTooltip(item: Extract<ClipResource, { kind: "clip" }>, kind: Exclude<ClipKind, "provider">): TooltipContent {
+  const definition = store.authoredClipDefinitions().get(item.clipId);
+  const use = store.preferredClipUse(item.clipId);
+  const content = definition ?? use?.item;
+  const duration = item.duration ?? use?.item.sourceLength;
+  const rows: TooltipRow[] = [];
+  if (duration != null && Number.isFinite(duration)) {
+    rows.push({ label: t("clip.info.duration"), value: t(duration === 1 ? "resources.quarterNote" : "resources.quarterNotes", {
+      count: duration.toLocaleString(i18n.locale(), { maximumFractionDigits: 3 }),
+    }) });
+  }
+  if (use) rows.push({ label: t("clip.info.track"), value: use.row.name });
+  if (kind === "notes") {
+    const parts = (content?.data as Score | undefined)?.instruments ?? [];
+    for (const part of parts.slice(0, 3)) {
+      rows.push({ label: part.name || t("clip.info.instrument"), value: part.preset || t("tooltip.noSound") });
+    }
+    if (parts.length > 3) rows.push({ value: t("change.more", { count: parts.length - 3 }) });
+  }
+  const file = definition?.file ?? use?.item.file;
+  if (file) rows.push({ label: t("clip.info.file"), value: file });
+  const target = content?.target;
+  if (target) {
+    const name = t("mixer.master");
+    const value = target === "master.vol" ? t("resources.busLevel", { name })
+      : target === "master.pan" ? t("mixer.panLabel", { name }) : target;
+    rows.push({ label: t("resources.target"), value });
+  }
+  return { title: item.label, subtitle: t(kindKey[kind]), rows };
+}
+
 function ResourceRow(props: {
-  item: ClipResource; kind: ClipKind; detail: string; selection: ResourceSelection;
+  item: ClipResource; kind: Exclude<ClipKind, "provider">; detail: string; selection: ResourceSelection;
   draggable?: boolean; action?: JSX.Element;
   previewSample?: ResourcePreview;
+  tooltip?: () => TooltipContent;
 }) {
   const key = () => props.item.kind === "clip" ? props.item.clipId : props.item.path;
   const openClip = () => {
@@ -193,12 +230,17 @@ function ResourceRow(props: {
       },
     };
   });
+  const tooltip = useTooltip(() => {
+    const item = props.item;
+    return item.kind === "clip" ? clipTooltip(item, props.kind) : props.tooltip?.();
+  }, resourceTooltip);
   const row = <button type="button" class="resource-list-row" disabled={resourcesBlocked()}
     {...menuTrigger} aria-haspopup="menu"
+    {...tooltip}
     style={{ "--resource-ink": ink() }}
     aria-label={props.item.label + ", " + props.detail} aria-pressed={props.selection.selected() === key()}
     aria-keyshortcuts={props.item.kind === "clip" ? "Enter Shift+F10" : "Shift+F10"}
-    draggable={props.draggable !== false && !resourcesBlocked()} title={props.item.label + " · " + props.detail}
+    draggable={props.draggable !== false && !resourcesBlocked()}
     onDragStart={event => props.draggable === false ? event.preventDefault() : dragResource(event, props.item)}
     onDragEnd={endResourceDrag}
     onClick={event => { if (!isSecondaryClick(event)) props.selection.select(key()); }}
@@ -215,17 +257,43 @@ function ResourceRow(props: {
 }
 
 function ClipResources(props: { query: string; selection: ResourceSelection }) {
-  const entries = createMemo(() => [...store.authoredClipDefinitions().values()]);
+  let list!: HTMLDivElement;
+  let probe!: HTMLDivElement;
+  const [focusedId, setFocusedId] = createSignal<number>();
   const clips = createMemo(() => {
     const rank = new Map(store.recentClipUses().map((use, i) => [use.clipId, i]));
-    return entries().filter(clip => matches(props.query, clip.name, t(kindKey[clip.kind])))
+    const query = props.query.trim();
+    const rows = [...store.authoredClipDefinitions().values()];
+    return (query ? rows.filter(clip => matches(query, clip.name, t(kindKey[clip.kind]))) : rows)
       .sort((a, b) => (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity) || a.name.localeCompare(b.name));
   });
-  return <Show when={clips().length} fallback={<p role="status">{t("resources.noClips")}</p>}>
-    <For each={clips()}>{clip => <ResourceRow
-      item={{ kind: "clip", clipId: clip.id, label: clip.name, duration: clip.duration }}
-      selection={props.selection} kind={clip.kind} detail={t(kindKey[clip.kind])} />}</For>
-  </Show>;
+  const { indices, visible, scrollTo, setScrollTop } = createRowWindow(clips, positions => {
+    const id = focusedId(), drag = resourceDrag(), all = store.authoredClipDefinitions();
+    const active = id === undefined ? undefined : all.get(id);
+    const held = drag?.kind === "clip" ? all.get(drag.clipId) : undefined;
+    const index = active && positions.get(active);
+    // Tab and Shift+Tab need the logical neighbors even after a wheel jump.
+    return index === undefined ? [held] : [held, clips()[index - 1], active, clips()[index + 1]];
+  }, () => list, () => probe, 36);
+  createEffect(on([() => props.query, () => store.documentIdentity().generation], () => scrollTo(0), { defer: true }));
+  return <div class="resource-clip-list" ref={list} onScroll={e => setScrollTop(e.currentTarget.scrollTop)}
+    onFocusOut={event => {
+      if (event.relatedTarget instanceof Node && list.contains(event.relatedTarget)) return;
+      setFocusedId(undefined);
+    }}>
+    <div class="resource-clip-probe" ref={probe} aria-hidden="true" />
+    <Show when={clips().length} fallback={<p role="status">{t("resources.noClips")}</p>}>
+      <div class="resource-clip-rows" style={{ "--row-count": clips().length }}>
+        <For each={visible()}>{clip =>
+          <div class="resource-clip-row" style={{ "--row-index": indices().get(clip) }}
+            onFocusIn={() => setFocusedId(clip.id)}>
+            <ResourceRow item={{ kind: "clip", clipId: clip.id, label: clip.name, duration: clip.duration }}
+              selection={props.selection} kind={clip.kind} detail={t(kindKey[clip.kind])} />
+          </div>
+        }</For>
+      </div>
+    </Show>
+  </div>;
 }
 
 function PresetResources(props: { query: string; selection: ResourceSelection }) {
@@ -244,7 +312,19 @@ function PresetResources(props: { query: string; selection: ResourceSelection })
       const isKit = () => isDrumKitPreset(preset);
       const key = `preset:${preset.name}`;
       const detail = () => [preset.plugin ?? preset.source ?? "", preset.effects.length ? `${preset.effects.length} FX` : ""].filter(Boolean).join(" · ");
+      const tooltip = useTooltip(() => {
+        const rows: TooltipRow[] = [];
+        const source = presetSourceLabel(preset.source);
+        const plugin = preset.plugin && (builtinInstrumentLabel(preset.plugin) ?? preset.plugin);
+        if (plugin) rows.push({ label: t("tooltip.plugin"), value: plugin });
+        if (source) rows.push({ label: t("tooltip.source"), value: source });
+        if (preset.program != null) rows.push({ label: t("clip.info.program"), value: String(preset.program), mono: true });
+        if (preset.file) rows.push({ label: t("clip.info.file"), value: preset.file });
+        if (preset.effects.length) rows.push({ label: t("clip.info.effects"), value: String(preset.effects.length), mono: true });
+        return { title: preset.name, subtitle: t("tooltip.preset"), rows };
+      }, resourceTooltip);
       return <button type="button" class="resource-list-row"
+        {...tooltip}
         aria-pressed={props.selection.selected() === key}
         onClick={() => props.selection.select(key)}
         onDblClick={() => openPreset(preset.name, isKit())}
@@ -305,6 +385,17 @@ function SampleResources(props: { query: string; selection: ResourceSelection; v
           const item = { kind: "sample", path: sample.path, label: sample.name } as const;
           return <ResourceRow item={item} kind="sample" detail={[sample.format, sample.relative].join(" · ")}
             selection={props.selection}
+            tooltip={() => {
+              const rows: TooltipRow[] = [
+                { label: t("clip.info.file"), value: sample.path },
+                { label: t("resources.format"), value: sample.format },
+              ];
+              const duration = sample.duration_seconds;
+              if (duration != null && Number.isFinite(duration)) {
+                rows.push({ label: t("clip.info.duration"), value: formatClipSeconds(duration), mono: true });
+              }
+              return { title: sample.name, subtitle: t("resources.sample"), rows };
+            }}
             previewSample={{
               action: () => store.localSampleAction(previewOwner, sample.path),
               toggle: () => {
@@ -351,6 +442,13 @@ function ProviderResources(props: { query: string }) {
       const detail = () => searchable() ? provider.license : provider.requires_key
         ? t("sample.source.needsKey", { provider: provider.label })
         : t("sample.source.unavailable", { provider: provider.label });
+      const tooltip = useTooltip(() => {
+        const rows: TooltipRow[] = [];
+        if (provider.license) rows.push({ label: t("resources.license"), value: provider.license });
+        if (!searchable()) rows.push({ label: t("tooltip.state"), value: detail() });
+        if (command()) rows.push({ value: t(searchable() ? "resources.searchProvider" : "resources.configureProvider") });
+        return { title: provider.label, subtitle: t("resources.provider"), rows };
+      }, resourceTooltip);
       const activate = (action: ReturnType<typeof command>, opener: HTMLElement) => {
         if (action === "search") openProviderSearch(provider.id, opener);
         else if (action === "settings") preferencesUi.openOn("sources", undefined, opener);
@@ -373,10 +471,11 @@ function ProviderResources(props: { query: string }) {
       });
       return <button type="button" class="resource-list-row resource-provider" data-provider={provider.id}
         {...menuTrigger} aria-haspopup={searchable() || configurable() ? "menu" : undefined}
+        {...tooltip}
         aria-keyshortcuts={searchable() || configurable() ? "Shift+F10" : undefined}
         data-state={searchable() ? "ready" : configurable() ? "needs-setup" : "unavailable"}
         disabled={!searchable() && !configurable()} draggable={false}
-        aria-label={provider.label + ", " + detail()} title={provider.label + " · " + detail()}
+        aria-label={provider.label + ", " + detail()}
         onClick={event => { if (!isSecondaryClick(event)) activate(command(), event.currentTarget); }}>
         <ResourceDetails kind="provider" label={provider.label} detail={detail()} />
       </button>;
@@ -388,10 +487,14 @@ export function ResourcesToggle() {
   const command = "view.togglePianoRoll";
   const hasShortcut = () => editorShortcutTarget() === "resources";
   const shortcut = () => hasShortcut() ? commandBindingLabel(command) : undefined;
+  const tooltip = useTooltip(() => {
+    const key = shortcut();
+    return key ? t("resources.titleShortcut", { key }) : t("resources.title");
+  }, resourceTooltip);
   return <button type="button" class="toolbar-btn text-btn" aria-expanded={panelStore.resourcesOpen()}
     aria-controls="resources-panel" aria-keyshortcuts={hasShortcut() ? commandAriaKeyShortcuts(command) : undefined}
     aria-label={t("resources.title")}
-    title={shortcut() ? t("resources.titleShortcut", { key: shortcut()! }) : t("resources.title")}
+    {...tooltip}
     classList={{ active: panelStore.resourcesOpen() }}
     onClick={panelStore.toggleResources}>
     <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"
@@ -436,7 +539,7 @@ function ResourcesPanel() {
       <input type="search" value={query()} aria-label={t("resources.search")} placeholder={t("resources.search")}
         onInput={event => setQueries({ ...queries(), [category()]: event.currentTarget.value })} />
       <button type="button" class="resources-new" disabled={resourcesBlocked()} aria-label={t("resources.newClip")}
-        title={t("resources.newClip")} onClick={() => openNewClip()}>
+        {...useTooltip(() => t("resources.newClip"), resourceTooltip)} onClick={() => openNewClip()}>
         <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor"
           stroke-width="1.6" stroke-linecap="round"><path d="M8 3v10M3 8h10" /></svg>
       </button>

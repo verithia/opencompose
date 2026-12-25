@@ -13,10 +13,13 @@ const styles = css("styles/daw.css").replace(/@import\s+"([^"]+)";/g, (_, file) 
   + css("styles/catppuccin.css") + css("components/InstrumentPicker.css") + css("components/ClipRoutes.css")
   + css("components/ClipRoll.css") + css("components/OpenedClips.css") + css("components/ClipEditor.css");
 
-async function loadClips() {
+async function loadClips(routeBuses: readonly string[] = []) {
   const preset = "Concert grand piano with close microphones";
   const instruments = Array.from({ length: 19 }, (_, i) => ({
     id: 400 + i, name: "Countermelody in the upper register " + i, preset, events: [],
+    ...(i === 0 && routeBuses.length ? { main_mix: {
+      routes: { Explicit: routeBuses.map(name => ({ destination: { Bus: name } })) },
+    } } : {}),
   }));
   const clips = Array.from({ length: 101 }, (_, i) => ({
     id: i + 1, name: "Variation on a long theme " + i,
@@ -24,6 +27,7 @@ async function loadClips() {
   }));
   const at = (bar: number) => ({ bar, beat: 1, subdivision: 0 });
   const project = { clips, buses: [
+    ...routeBuses.map((name, i) => ({ id: 350 + i, name })),
     { id: 302, name: "Concert hall with an exceptionally long return bus name one" },
     { id: 303, name: "Concert hall with an exceptionally long return bus name two", mix: {
       routes: { Explicit: [{ destination: { Bus: "Concert hall with an exceptionally long return bus name one" } }] },
@@ -42,6 +46,75 @@ async function loadClips() {
 }
 
 for (const engine of [chromium, webkit]) {
+  it(engine.name() + " fits folded route labels and keeps numbered buses distinct", async () => {
+    const buses = ["parallel_reverb_wet_103_0", "parallel_reverb_wet_104_0", "残響用の長いバス名を省略して表示する", "Room", "Room_wet_103_01_input"];
+    await loadClips(buses);
+    const mounted = render(() => <ClipEditor />);
+    fireEvent.click(screen.getByRole("button", { name: "Compact audio output" }));
+    buses.forEach(name => expect(screen.getByRole("button", { name: "Connection target · Bus · " + name })).toBeInTheDocument());
+    const markup = mounted.container.innerHTML;
+    mounted.unmount();
+
+    const browser = await engine.launch({ headless: true });
+    try {
+      const page = await browser.newPage({ viewport: { width: 1400, height: 600 } });
+      await page.setContent(`<!doctype html><html lang="en"><style>${styles}</style><body>${markup}</body></html>`);
+      const issues = await page.evaluate((names) => {
+        const editor = document.querySelector<HTMLElement>(".clip-editor")!;
+        const strip = editor.querySelector<HTMLElement>(".ce-outputs[data-compact]")!;
+        const mix = strip.querySelector<HTMLElement>(".ce-mix")!;
+        const roll = editor.querySelector<HTMLElement>(".ce-performance")!;
+        const problems: string[] = [];
+        for (const [width, zoom] of [[1340, 1], [920, 1.5]]) {
+          document.body.style.zoom = String(zoom);
+          document.documentElement.style.setProperty("--ui-scale", String(zoom));
+          editor.style.width = width / zoom + "px";
+          editor.style.height = "245px";
+          const fail = (reason: string) => problems.push(`${width} at ${zoom} ${reason}`);
+          const fits = (el: HTMLElement) => el.scrollWidth <= el.clientWidth + 1;
+          if (!fits(mix) || !fits(strip)) fail("horizontal output overflow");
+          for (const [index, name] of names.entries()) {
+            const button = strip.querySelector<HTMLElement>(`[data-route="${index}"]`)!;
+            const target = button.closest<HTMLElement>(".cr-route-target")!;
+            const label = button.querySelector<HTMLElement>(".cr-route-compact")!;
+            const prefix = label.querySelector<HTMLElement>("bdi")!;
+            const suffix = label.querySelector<HTMLElement>(".cr-route-suffix");
+            const knob = target.parentElement!.querySelector<HTMLElement>("[data-clip-level]")!;
+            const box = button.getBoundingClientRect();
+            const bounds = strip.getBoundingClientRect();
+            if (!box.width || !fits(button) || !fits(label) || box.left < bounds.left ||
+              box.right > bounds.right || box.right > roll.getBoundingClientRect().left + 1) fail("route bounds: " + name);
+            if (getComputedStyle(label).whiteSpace !== "nowrap" || label.textContent?.trim() !== name || !target.title.includes(name))
+              fail("route text: " + name);
+            if (index < 3 && (getComputedStyle(prefix).textOverflow !== "ellipsis" || fits(prefix))) fail("ellipsis: " + name);
+            if (index < 2 && (!suffix || !fits(suffix) || suffix.textContent !== ["103_0", "104_0"][index])) fail("visible suffix: " + name);
+            if (index === 3 && !fits(prefix)) fail("short route text: " + name);
+            if (index === 4 && suffix) {
+              const number = document.createRange();
+              number.setStart(suffix.firstChild!, 0);
+              number.setEnd(suffix.firstChild!, "103_01".length);
+              const ellipsis = document.createElement("span");
+              ellipsis.textContent = "…";
+              ellipsis.style.position = "absolute";
+              suffix.appendChild(ellipsis);
+              const required = number.getBoundingClientRect().width + ellipsis.getBoundingClientRect().width;
+              ellipsis.remove();
+              if (!fits(suffix) && required > suffix.getBoundingClientRect().width + 1)
+                fail("number group clipped: " + name);
+            } else if (index === 4) fail("missing number group: " + name);
+            const knobBox = knob.getBoundingClientRect();
+            if (Math.abs((knobBox.left + knobBox.right) / 2 - (box.left + box.right) / 2) > 1 || knobBox.top < box.bottom)
+              fail("knob placement: " + name);
+          }
+        }
+        return problems;
+      }, buses);
+      expect(issues).toEqual([]);
+    } finally {
+      await browser.close();
+    }
+  });
+
   it(engine.name() + " keeps the clip columns compact and the narrow dock navigable at zoom", async () => {
     await loadClips();
     const browser = await engine.launch({ headless: true });

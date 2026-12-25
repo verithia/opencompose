@@ -260,8 +260,16 @@ pub(crate) fn declares_hosted_inserts(project: &Project) -> bool {
     project
         .tracks
         .iter()
-        .flat_map(|track| &track.effects)
+        .flat_map(|track| {
+            track.effects.iter().chain(
+                track
+                    .inline_patterns
+                    .iter()
+                    .flat_map(|pattern| &pattern.effects),
+            )
+        })
         .chain(project.presets.iter().flat_map(|preset| &preset.effects))
+        .chain(project.patterns.iter().flat_map(|pattern| &pattern.effects))
         .chain(project.buses.iter().flat_map(|bus| &bus.effects))
         .chain(project.master.iter().flat_map(|master| &master.effects))
         .any(|effect| matches!(effect.effect_type, oc_dsl::ast::EffectType::Plugin(_)))

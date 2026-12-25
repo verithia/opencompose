@@ -454,10 +454,9 @@ fn path_backward_seek_vst3() -> (FirstBlockSnapshot, u64, u64) {
     let project = four_vst3_project();
     let mut audio = test_audio(None);
     audio.preload_project(&project);
-    let render_thread = audio.render_thread.as_ref().expect("render thread");
-    render_thread
-        .wait_project_loaded(Duration::from_secs(5))
-        .expect("VST3 project loaded without rendering its opening");
+    // Hosted instruments must stay idle until Play. The measured seek starts
+    // after all four lanes have played through the opening.
+    assert!(audio.render_thread.is_none(), "idle preload started VST3");
     play_once(&mut audio, &project);
     let clock = oc_dsl::timing::ProjectClock::new(&project.properties).unwrap();
     let bar_eight = clock.sample_at_quarter(28.0, 48_000).unwrap();
@@ -467,6 +466,7 @@ fn path_backward_seek_vst3() -> (FirstBlockSnapshot, u64, u64) {
     );
     let playback = Arc::clone(&audio.render_thread.as_ref().unwrap().playback);
     let before = playback.instrument_instantiations.load(Ordering::Acquire);
+    assert!(before >= 4, "expected four active VST3 lanes, got {before}");
     audio.seek(0.0, &clock).unwrap();
     let trace = transport_trace(&audio).unwrap();
     let snapshot = wait_delivered(&trace);

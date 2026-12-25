@@ -635,14 +635,6 @@ fn resolve_state_resource_path(path: &str, resource_root: Option<&Path>) -> Path
     }
 }
 
-pub(super) fn is_sfizz_sample_preset(preset: &PresetDef) -> bool {
-    preset.source.as_deref() == Some("sample")
-        && preset
-            .plugin
-            .as_deref()
-            .is_some_and(|plugin| plugin.eq_ignore_ascii_case("sfizz"))
-}
-
 /// Encode sfizz-ui's public VST3 component-state ABI (version 5). This lets an
 /// OCP sample preset load an SFZ without opening a plugin editor. The format is
 /// defined by sfizz-ui's BSD-licensed `SfizzVstState::store` implementation.

@@ -194,9 +194,27 @@ pub fn hosts_plugin(preset: Option<&PresetDef>) -> bool {
         matches!(
             preset.source.as_deref(),
             Some("clap" | "vst3" | "vst2" | "au" | "lv2")
-        ) || (preset.source.as_deref() == Some("sample")
-            && preset.plugin.as_deref() == Some("sfizz"))
+        ) || is_sfizz_sample_preset(preset)
     })
+}
+
+pub(crate) fn is_sfizz_sample_preset(preset: &PresetDef) -> bool {
+    preset.source.as_deref() == Some("sample")
+        && preset
+            .plugin
+            .as_deref()
+            .is_some_and(|plugin| plugin.eq_ignore_ascii_case("sfizz"))
+}
+
+/// Test declarations without resolving presets, splitting lanes, or looking
+/// up a plug-in. An inherited source or insert is declared somewhere in the
+/// document, so admission can conservatively defer the whole graph.
+pub fn declares_hosted_plugins(project: &Project) -> bool {
+    project
+        .presets
+        .iter()
+        .any(|preset| hosts_plugin(Some(preset)))
+        || crate::graph::declares_hosted_inserts(project)
 }
 
 fn validate_performance_preparation(

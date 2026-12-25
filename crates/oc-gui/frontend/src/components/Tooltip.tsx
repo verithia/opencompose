@@ -217,12 +217,22 @@ export function TooltipLayer(): JSX.Element {
       }
     });
     const onViewportResize = () => apply();
+    const onScroll = (event: Event) => {
+      const target = event.target;
+      // Scrolling can move a connected, still-focused anchor out of view.
+      // The portaled card's own scroll does not move its anchor.
+      if (target === window || (target instanceof Node && target !== state.anchor && target.contains(state.anchor))) {
+        setActiveTooltip(current => current?.id === state.id ? null : current);
+      }
+    };
     window.addEventListener("resize", onViewportResize);
+    window.addEventListener("scroll", onScroll, { capture: true, passive: true });
     onCleanup(() => {
       live = false;
       cancelFrame(frame);
       observer?.disconnect();
       window.removeEventListener("resize", onViewportResize);
+      window.removeEventListener("scroll", onScroll, true);
     });
   });
 

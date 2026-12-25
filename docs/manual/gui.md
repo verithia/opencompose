@@ -34,6 +34,11 @@ reusable clips, files in your sound folders, or available sample providers.
 Each category remembers its search and its list, so switching categories does
 not re-scan folders or providers.
 
+Hover over a row or focus it with the keyboard to see its details. A clip
+card shows its length and, when available, its track, instruments and presets,
+sample file or automation target. The card reads the project's existing data.
+It does not load an instrument or start a preview.
+
 Right-click a resource row or focus it and press **Shift+F10**. You can open a
 clip in the editor, show one of its placements in the timeline, or place a
 reusable clip or local sample at the playhead. From a provider row, choose
@@ -771,7 +776,9 @@ In the clip editor, choose an instrument and its **Audio output**. Under
 instrument preset on that output. The output's **Level** knob adjusts its
 mix level separately. Its **0 dB** position is at the center of the dial.
 Click the **Audio output** header to collapse or expand the panel. The panel
-keeps its selected output.
+keeps its selected output. In the compact view, long route names can wrap
+at their number so you can tell similar buses apart. Hover over a destination
+to read the full route, level and tap.
 
 Right-click **+ FX** or the effect chain summary, or focus it and press
 **Shift+F10**, to add a built-in effect. Use the same menu shortcut on an effect

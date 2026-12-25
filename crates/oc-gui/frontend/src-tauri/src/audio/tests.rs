@@ -1010,6 +1010,136 @@ fn pattern_test_project() -> Project {
     .unwrap()
 }
 
+#[test]
+fn idle_open_defers_hosted_instruments() {
+    for (source, plugin) in [
+        ("clap", "com.example.instrument"),
+        ("vst2", "com.example.instrument"),
+        ("vst3", "com.example.instrument"),
+        ("au", "com.example.instrument"),
+        ("lv2", "urn:example:instrument"),
+        ("sample", "sfizz"),
+        ("sample", "Sfizz"),
+    ] {
+        let mut project = native_test_project();
+        project.presets[0].source = Some(source.into());
+        project.presets[0].plugin = Some(plugin.into());
+        let mut audio = audio_on(&fake_backend());
+
+        audio.preload_opened_project(&project);
+
+        assert!(audio.render_thread.is_none(), "{source}, {plugin}");
+        assert!(!audio.streaming_active);
+        assert!(audio.render_dirty && !audio.load_queued);
+    }
+}
+
+#[test]
+fn idle_open_defers_hosted_inserts_on_every_chain() {
+    let mixer = oc_dsl::parse(
+        "@project\n@bus fx\n  routes: [master]\n@master\n  effects:\n    - plugin(\"vst2.com.example.effect\"): bypass=true\n",
+    )
+    .unwrap();
+    let master = mixer.master.unwrap();
+    let effect = master.effects[0].clone();
+    for owner in [
+        "track",
+        "preset",
+        "pattern",
+        "inline pattern",
+        "bus",
+        "master",
+    ] {
+        let mut project = pattern_test_project();
+        match owner {
+            "track" => project.tracks[0].effects.push(effect.clone()),
+            "preset" => project.presets[0].effects.push(effect.clone()),
+            "pattern" => project.patterns[0].effects.push(effect.clone()),
+            "inline pattern" => {
+                let mut pattern = project.patterns[0].clone();
+                pattern.effects.push(effect.clone());
+                project.tracks[0].inline_patterns.push(pattern);
+            }
+            "bus" => {
+                project.buses.clone_from(&mixer.buses);
+                project.buses[0].effects.push(effect.clone());
+            }
+            "master" => project.master = Some(master.clone()),
+            _ => unreachable!(),
+        }
+        let mut audio = audio_on(&fake_backend());
+
+        audio.preload_opened_project(&project);
+
+        assert!(audio.render_thread.is_none(), "{owner}");
+        assert!(audio.render_dirty && !audio.load_queued);
+    }
+}
+
+#[test]
+fn idle_open_still_queues_a_builtin_graph() {
+    let mut audio = audio_on(&fake_backend());
+    let project = native_test_project();
+
+    audio.preload_opened_project(&project);
+
+    assert!(audio.render_thread.is_some());
+    assert!(!audio.render_dirty && audio.load_queued);
+    assert_eq!(audio.last_queued.as_ref(), Some(&project));
+}
+
+#[test]
+fn paused_hosted_edit_replaces_the_warm_graph_on_explicit_play() {
+    let mut audio = audio_on(&fake_backend());
+    let original = native_test_project();
+    audio.preload_opened_project(&original);
+    audio.set_playback_state(PlaybackState::Paused);
+    let clock = oc_dsl::timing::ProjectClock::new(&original.properties).unwrap();
+    audio.seek(1.0, &clock).unwrap();
+    let frame = audio.timeline_cursor_frame();
+    assert!(frame > 0);
+
+    // Missing IDs fail before lookup, so a cold Play needs no vendor plug-in.
+    let mut edited = original.clone();
+    edited.presets[0].source = Some("vst3".into());
+    edited.presets[0].plugin = None;
+    audio.preload_project(&edited);
+
+    assert!(matches!(audio.playback_state, PlaybackState::Paused));
+    assert_eq!(audio.parked_cursor, Some(ParkedCursor::Seek(frame)));
+    assert!(audio.render_dirty && !audio.load_queued);
+    assert_eq!(audio.last_queued.as_ref(), Some(&original));
+
+    assert!(matches!(
+        audio.play(&edited, &mut Default::default()).unwrap(),
+        PlayDispatch::Started { did_render: true }
+    ));
+    assert_eq!(audio.last_queued.as_ref(), Some(&edited));
+    assert_eq!(audio.pending_start.as_ref().unwrap().frame, frame);
+}
+
+#[test]
+fn idle_mixer_and_chain_edits_cannot_rebuild_hosted_graphs() {
+    let original = native_test_project();
+    let mut hosted = original.clone();
+    hosted.presets[0].source = Some("vst3".into());
+    hosted.presets[0].plugin = None;
+    for apply in [
+        AudioState::apply_mixer_change as fn(&mut AudioState, &Project),
+        AudioState::apply_chain_change,
+    ] {
+        let mut audio = audio_on(&fake_backend());
+        audio.preload_opened_project(&original);
+        assert!(!audio.render_dirty && audio.load_queued);
+
+        apply(&mut audio, &hosted);
+
+        assert!(audio.render_dirty && !audio.load_queued);
+        assert!(audio.pending_chain.is_none());
+        assert_eq!(audio.last_queued.as_ref(), Some(&original));
+    }
+}
+
 fn late_clip_project() -> Project {
     oc_dsl::parse(
         r#"@ocp "0.1.0"
@@ -1175,6 +1305,56 @@ fn play_after_an_effect_drain_restarts_the_arrangement_at_zero() {
     assert!(starting.playing);
     assert_eq!(starting.position_beats, 0.0);
     audio.reset_project();
+}
+
+#[test]
+fn deferred_hosted_mixer_edit_preserves_completion_and_explicit_end_seek() {
+    let mut project = native_test_project();
+    let mut unused = project.presets[0].clone();
+    unused.name = "unused hosted instrument".into();
+    unused.source = Some("vst3".into());
+    unused.plugin = None;
+    project.presets.push(unused);
+    let clock = oc_dsl::timing::ProjectClock::new(&project.properties).unwrap();
+    let mut edited = project.clone();
+    edited.tracks[0].mix.volume_db = -6.0;
+
+    for seek_to_end in [false, true] {
+        let mut audio = AudioState::new();
+        audio.enable_simulated_output();
+        audio.sample_rate = 8_000;
+        let mut instances = Default::default();
+        audio.play(&project, &mut instances).unwrap();
+        let playback = Arc::clone(&audio.render_thread.as_ref().unwrap().playback);
+        drop(audio.simulated_output.take());
+        drain_playback(&playback);
+        let ended = audio.transport_snapshot(&clock).unwrap();
+        let end = audio.timeline_cursor_frame();
+        assert!(!ended.playing && end > 0);
+
+        audio.apply_mixer_change(&edited);
+        assert!(audio.render_dirty);
+        assert_eq!(audio.parked_cursor, Some(ParkedCursor::PlayedOut(end)));
+        assert_eq!(
+            audio.transport_snapshot(&clock).unwrap().position_beats,
+            ended.position_beats
+        );
+        if seek_to_end {
+            audio.seek(ended.position_beats, &clock).unwrap();
+            assert_eq!(audio.parked_cursor, Some(ParkedCursor::Seek(end)));
+        }
+
+        let started = audio.play(&edited, &mut instances).unwrap();
+        assert!(matches!(
+            started,
+            PlayDispatch::Started { did_render: true }
+        ));
+        assert_eq!(
+            audio.pending_start.unwrap().frame,
+            if seek_to_end { end } else { 0 }
+        );
+        audio.reset_project();
+    }
 }
 
 #[test]
@@ -1660,7 +1840,14 @@ fn block_preview_auditions_without_moving_the_transport_cursor() {
         audio.audition_active(),
         "the audition stream should be active"
     );
-    let during = audio.transport_snapshot(&clock).unwrap();
+    let (controller, _) = crate::audition::AuditionController::new();
+    let during = audio
+        .transport_snapshot_with_audition(&clock, Some(controller.snapshot()))
+        .unwrap();
+    assert!(during.audition_active);
+    assert!(!during.audition.unwrap().finished);
+    // Even an open playback gate must not override the sampled end of a preview.
+    assert!(!audio.audition_active_at(true));
     assert_eq!(during.position_beats, before.position_beats);
     assert!(!during.playing);
 
