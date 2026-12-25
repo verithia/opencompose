@@ -332,6 +332,16 @@ rate for both passages and reports `comparison_sample_rate`. Set
 `allow_mismatch: false` to require equal rates and frame counts. Whole-file
 comparisons are strict by default. Retrieve listening clips separately with
 `artifact` or `audition_clip_source`. Use WAV archive settings for note analysis.
+
+For offline measurements, use `source_render_format` and the actual retained
+file's time span to check available bandwidth, channels and frames. The
+analysis reports describe the retained file. Read `measurement_validity`
+under `oc.audio_measurement_validity.v1` for exact readings, bounds and band
+coverage. Short windows can have usable level measurements while spectral
+measurements are unavailable. Read `measurement_validity.score.value`
+alongside its `eligible_weight` and `total_weight`. A null reading or score is
+unavailable. An older result without a recognized schema has unknown support.
+
 Use `content_libraries {}` for registered libraries or `soundfonts_list {}`
 for installed SoundFonts. Both list the bundled GM bank when available. Pass
 an id from `soundfonts_list` to inspect its programs. Use `bank`, `query`

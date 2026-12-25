@@ -39,6 +39,28 @@ tool_registry::catalog  ──►  /tools, /mcp tools/list, /ai/tools
 agent_api::dispatch  ◄──  POST /call, POST /mcp tools/call, panel calls
 ```
 
+## Offline audio measurements
+
+Read `measurement_validity` inside `/call`'s `result`, or parse the JSON in
+MCP's `result.content[0].text`. The schema `oc.audio_measurement_validity.v1`
+applies to `audio_analyze` reports for levels and spectrum, `level_window`
+and `mono_fold`, and to `audio_compare` reports with metrics. Check the
+nested `valid`, `value`, `reason` and coverage fields before using a
+measurement. A null value may carry a bound. Successful calls can contain
+unavailable measurements.
+
+The comparison sidecar describes the input and aligned PCM geometry. An
+exact level delta is measured before alignment. The coverage-aware
+`measurement_validity.score` reports the aggregate and eligible weight.
+The legacy `score` fields retain their historical definitions. For an older
+report without a recognized validity schema, treat measurement support
+as unknown.
+
+When the panel abbreviates a large report for the provider, the bounded
+`measurement_validity_preview` carries selected measurement statuses and
+the score summary. To inspect the full band rows and score components,
+read the raw tool result or page it with `read_toolcall`.
+
 ## The catalog
 
 <!-- tool-registry: mcp=131 panel=103 -->

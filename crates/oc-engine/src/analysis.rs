@@ -11,6 +11,8 @@ mod body_fft;
 mod comparison_budget;
 mod comparison_inputs;
 mod export;
+/// Typed support for offline audio measurements.
+pub mod measurement_validity;
 use body_fft::BodyFft;
 use comparison_budget::{
     ComparisonShape, check_comparison_input, check_listening_pair_budget, comparison_plan,
@@ -21,6 +23,7 @@ pub use comparison_inputs::{
     read_comparison_pair_cancellable,
 };
 pub use export::measure_export;
+use measurement_validity::*;
 
 use std::path::Path;
 
@@ -30,6 +33,8 @@ use serde::Serialize;
 
 const NEG_INF_DB: f64 = -120.0;
 const MEL_BANDS: usize = 64;
+const LOG_MEL_ABSOLUTE_FLOOR: f64 = 1e-30;
+const LOG_MEL_ABSOLUTE_FLOOR_DB: f64 = -300.0;
 const MEL_FMIN: f64 = 30.0;
 const MEL_FMAX: f64 = 16_000.0;
 const OCTAVE_CENTERS: [f64; 10] = [
@@ -85,8 +90,14 @@ const SILENCE_HOP_S: f64 = 0.01;
 const MIN_SILENCE_S: f64 = 0.1;
 const MIN_SECTION_S: f64 = 0.05;
 const TOP_SPECTRAL_PEAKS: usize = 8;
-const PEAK_N_FFT: usize = 16_384;
-const PEAK_HOP: usize = 8_192;
+const OCTAVE_N_FFT: usize = 16_384;
+const OCTAVE_HOP: usize = 8_192;
+const FLUX_N_FFT: usize = 1_024;
+const FLUX_HOP: usize = 240;
+const DETECTOR_MIN_FLUX: usize = 3;
+const TRANSIENT_MIN_FLUX: usize = 4;
+const THIRD_OCTAVE_MIN_BANDS: usize = 2;
+const BAND_RELATIVE_GATE_DB: f64 = 60.0;
 const DTW_N_FFT: usize = 2048;
 const DTW_HOP: usize = 1024;
 const DTW_MEL_BANDS: usize = 40;
@@ -587,41 +598,61 @@ fn log_mel_spectrogram(
         for value in &mut row {
             // Keep the relative 80 dB floor authoritative; an absolute -120 dB
             // floor here would bind 33 dB earlier than compare.py's scaling.
-            *value = 10.0 * value.max(1e-30).log10();
+            *value = 10.0 * value.max(LOG_MEL_ABSOLUTE_FLOOR).log10();
         }
         rows.push(row);
     }
     Ok(rows)
 }
 
-/// Mean STFT power per octave band, normalized to mean square (a 0.5-amplitude
-/// sine peaks at -9 dBFS); compare.py's absolute scale differs by a constant.
-fn octave_energies(buffer: &AudioBuffer) -> Vec<f64> {
-    octave_energies_with_fft(buffer, 16_384)
+fn band_edges(center: f64, factor: f64) -> [f64; 2] {
+    [center / factor, center * factor]
 }
 
-fn octave_energies_with_fft(buffer: &AudioBuffer, n_fft: usize) -> Vec<f64> {
-    let mut analyzer = FramePower::new(n_fft, n_fft / 2);
-    let frames = analyzer.frames(buffer);
-    if frames == 0 {
-        return vec![NEG_INF_DB; OCTAVE_CENTERS.len()];
-    }
-    let bins = n_fft / 2 + 1;
-    let bin_hz = f64::from(buffer.sample_rate) / n_fft as f64;
-    let mut totals = vec![0.0; OCTAVE_CENTERS.len()];
-    for frame in 0..frames {
-        let power = analyzer.power(buffer, frame);
-        for (band, center) in OCTAVE_CENTERS.iter().enumerate() {
-            let low = center / std::f64::consts::SQRT_2;
-            let high = center * std::f64::consts::SQRT_2;
-            let first = ((low / bin_hz).ceil() as usize).min(bins);
-            let last = ((high / bin_hz).ceil() as usize).min(bins);
-            totals[band] += power[first..last].iter().sum::<f64>();
-        }
-    }
-    totals
+#[cfg(test)]
+fn octave_energies(buffer: &AudioBuffer) -> Vec<f64> {
+    octave_measurements(buffer, OCTAVE_N_FFT).0
+}
+
+fn octave_measurements(
+    buffer: &AudioBuffer,
+    n_fft: usize,
+) -> (Vec<f64>, BandAnalysis<BandReading>) {
+    let factor = std::f64::consts::SQRT_2;
+    let edges = OCTAVE_CENTERS.map(|center| band_edges(center, factor));
+    let window = Window::fft(buffer.sample_rate, buffer.frames(), n_fft, n_fft / 2);
+    let powers = band_powers(buffer, &edges, window, ComparisonCancellation::default())
+        .expect("the default octave analysis does not stop");
+    let energies: Vec<_> = powers.into_iter().map(power_db).collect();
+    let bands = band_readings(
+        &OCTAVE_CENTERS,
+        &edges,
+        &energies,
+        window,
+        f64::from(buffer.sample_rate) * 0.5,
+    );
+    (energies, BandAnalysis::single(window, bands))
+}
+
+fn band_readings(
+    centers: &[f64],
+    edges: &[[f64; 2]],
+    energies: &[f64],
+    window: Window,
+    ceiling_hz: f64,
+) -> Vec<BandReading> {
+    centers
         .iter()
-        .map(|total| power_db(total / frames as f64))
+        .zip(edges)
+        .zip(energies)
+        .map(|((&center_hz, &edges), &energy)| {
+            let coverage = BandCoverage::new(edges, window, ceiling_hz);
+            BandReading {
+                center_hz,
+                coverage,
+                reading: coverage.reading(window, energy, NEG_INF_DB),
+            }
+        })
         .collect()
 }
 
@@ -643,6 +674,7 @@ pub struct MonoFoldReport {
     pub resolution_hz: f64,
     pub floor_dbfs: f64,
     pub bands: Vec<MonoFoldOctave>,
+    pub measurement_validity: SingleMeasurementValidity,
 }
 
 /// Mono-fold octave band report for a stereo buffer.
@@ -650,7 +682,7 @@ pub fn mono_fold_octaves(buffer: &AudioBuffer) -> Result<MonoFoldReport, String>
     if buffer.channel_count() != 2 {
         return Err("Mono fold analysis needs two source channels".into());
     }
-    let frames = buffer.frames().min(16_384);
+    let frames = buffer.frames().min(OCTAVE_N_FFT);
     if frames < 2 || buffer.sample_rate == 0 || buffer.duration_s() < 0.5 {
         return Err("Mono fold analysis needs at least half a second of stereo audio".into());
     }
@@ -660,14 +692,14 @@ pub fn mono_fold_octaves(buffer: &AudioBuffer) -> Result<MonoFoldReport, String>
         channels: vec![buffer.mono()],
     };
     let resolution_hz = f64::from(buffer.sample_rate) / n_fft as f64;
-    let stereo_db = octave_energies_with_fft(buffer, n_fft);
-    let mono_db = octave_energies_with_fft(&mono, n_fft);
+    let (stereo_db, stereo_support) = octave_measurements(buffer, n_fft);
+    let (mono_db, mono_support) = octave_measurements(&mono, n_fft);
     let bands = OCTAVE_CENTERS
         .into_iter()
         .zip(stereo_db.into_iter().zip(mono_db))
         .filter(|(center, _)| {
-            center / std::f64::consts::SQRT_2 >= resolution_hz
-                && center * std::f64::consts::SQRT_2 <= f64::from(buffer.sample_rate) * 0.5
+            let [low, high] = band_edges(*center, std::f64::consts::SQRT_2);
+            low >= resolution_hz && high <= f64::from(buffer.sample_rate) * 0.5
         })
         .map(|(center_hz, (stereo_dbfs, mono_dbfs))| MonoFoldOctave {
             center_hz,
@@ -677,47 +709,71 @@ pub fn mono_fold_octaves(buffer: &AudioBuffer) -> Result<MonoFoldReport, String>
             mono_at_floor: mono_dbfs <= NEG_INF_DB,
         })
         .collect();
+    let fold_bands = stereo_support
+        .bands
+        .into_iter()
+        .zip(mono_support.bands)
+        .map(|(stereo, mono)| {
+            let mut row = BandDelta::paired(stereo, mono);
+            row.delta = Scalar::delta(&row.candidate, &row.reference);
+            if let Some(loss) = row.delta.value() {
+                row.delta = Scalar::exact(loss.max(0.0));
+            }
+            row
+        })
+        .collect();
     Ok(MonoFoldReport {
         resolution_hz,
         floor_dbfs: NEG_INF_DB,
         bands,
+        measurement_validity: SingleMeasurementValidity::new(
+            buffer,
+            SingleMetrics {
+                mono_fold: Some(BandAnalysis::paired(
+                    stereo_support.support.window,
+                    fold_bands,
+                )),
+                ..SingleMetrics::default()
+            },
+        ),
     })
 }
 
-/// Mean band power in compare.py's absolute scale (its `stft_power` is
-/// `FramePower` times `n_fft` for the same window and channel average).
-fn band_energies_scaled(
+/// Mean STFT power per band, normalized to mean square.
+fn band_powers(
     buffer: &AudioBuffer,
-    centers: &[f64],
-    factor: f64,
-    scale: f64,
+    edges: &[[f64; 2]],
+    window: Window,
     cancel: ComparisonCancellation<'_>,
 ) -> Result<Vec<f64>, &'static str> {
-    let n_fft = 16_384;
-    let hop = 8_192;
-    let mut analyzer = FramePower::new(n_fft, hop);
-    let frames = analyzer.frames(buffer);
+    let mut totals = vec![0.0; edges.len()];
+    let frames = window.analysis_frame_count;
     if frames == 0 {
-        return Ok(vec![NEG_INF_DB; centers.len()]);
+        return Ok(totals);
     }
-    let bins = n_fft / 2 + 1;
-    let bin_hz = f64::from(buffer.sample_rate) / n_fft as f64;
-    let mut totals = vec![0.0; centers.len()];
+    let n_fft = window.window_frames;
+    let mut analyzer = FramePower::new(n_fft, window.hop_frames);
+    let ranges: Vec<_> = edges
+        .iter()
+        .map(|&edges| {
+            band_bins(
+                edges,
+                window.resolution_hz.unwrap_or_default(),
+                n_fft / 2 + 1,
+            )
+        })
+        .collect();
     for frame in 0..frames {
         cancel.check()?;
         let power = analyzer.power(buffer, frame);
-        for (band, center) in centers.iter().enumerate() {
-            let low = center / factor;
-            let high = center * factor;
-            let first = ((low / bin_hz).ceil() as usize).min(bins);
-            let last = ((high / bin_hz).ceil() as usize).min(bins);
-            totals[band] += power[first..last].iter().sum::<f64>();
+        for (total, range) in totals.iter_mut().zip(&ranges) {
+            *total += power[range.clone()].iter().sum::<f64>();
         }
     }
-    Ok(totals
-        .iter()
-        .map(|total| power_db(total / frames as f64 * scale))
-        .collect())
+    for total in &mut totals {
+        *total /= frames as f64;
+    }
+    Ok(totals)
 }
 
 fn band_table(
@@ -725,35 +781,68 @@ fn band_table(
     candidate: &AudioBuffer,
     centers: &[f64],
     factor: f64,
-    scale: f64,
+    ceiling_hz: [f64; 2],
     cancel: ComparisonCancellation<'_>,
-) -> Result<BandTable, &'static str> {
-    let reference_db = band_energies_scaled(reference, centers, factor, scale, cancel)?;
-    let candidate_db = band_energies_scaled(candidate, centers, factor, scale, cancel)?;
+) -> Result<(BandTable, BandAnalysis<BandDelta>), &'static str> {
+    let window = Window::fft(
+        reference.sample_rate,
+        reference.frames(),
+        OCTAVE_N_FFT,
+        OCTAVE_HOP,
+    );
+    let edges: Vec<_> = centers
+        .iter()
+        .map(|&center| band_edges(center, factor))
+        .collect();
+    // The historical comparison scale is mean square times FFT size.
+    let energies = |buffer| {
+        Ok::<Vec<f64>, &'static str>(
+            band_powers(buffer, &edges, window, cancel)?
+                .into_iter()
+                .map(|power| power_db(power * OCTAVE_N_FFT as f64))
+                .collect(),
+        )
+    };
+    let reference_db = energies(reference)?;
+    let candidate_db = energies(candidate)?;
     let delta_db = candidate_db
         .iter()
         .zip(&reference_db)
         .map(|(candidate, reference)| candidate - reference)
         .collect();
-    Ok(BandTable {
-        centers_hz: centers.to_vec(),
-        reference_db,
-        candidate_db,
-        delta_db,
-    })
+    let ref_bands = band_readings(centers, &edges, &reference_db, window, ceiling_hz[0]);
+    let cand_bands = band_readings(centers, &edges, &candidate_db, window, ceiling_hz[1]);
+    let support = BandAnalysis::paired(
+        window,
+        ref_bands
+            .into_iter()
+            .zip(cand_bands)
+            .map(|(reference, candidate)| BandDelta::paired(reference, candidate))
+            .collect(),
+    );
+    Ok((
+        BandTable {
+            centers_hz: centers.to_vec(),
+            reference_db,
+            candidate_db,
+            delta_db,
+        },
+        support,
+    ))
 }
 
 fn third_octave_table(
     reference: &AudioBuffer,
     candidate: &AudioBuffer,
+    ceiling_hz: [f64; 2],
     cancel: ComparisonCancellation<'_>,
-) -> Result<BandTable, &'static str> {
+) -> Result<(BandTable, BandAnalysis<BandDelta>), &'static str> {
     band_table(
         reference,
         candidate,
         &THIRD_OCTAVE_CENTERS,
         2.0_f64.powf(1.0 / 6.0),
-        16_384.0,
+        ceiling_hz,
         cancel,
     )
 }
@@ -761,23 +850,33 @@ fn third_octave_table(
 /// RMS third-octave delta over bands within 60 dB of the loudest band. The
 /// level-matched value removes the median band delta so gain does not read as
 /// spectral shape; the score uses that one.
-fn third_octave_rms(third: &BandTable) -> (Option<f64>, Option<f64>) {
-    let peak = third
-        .reference_db
-        .iter()
-        .chain(&third.candidate_db)
-        .fold(f64::NEG_INFINITY, |max, &value| max.max(value));
-    let usable: Vec<f64> = third
+fn third_octave_rms(
+    third: &BandTable,
+    support: Option<&[BandDelta]>,
+) -> (Option<f64>, Option<f64>, usize) {
+    let bands = third
         .delta_db
         .iter()
         .zip(&third.reference_db)
         .zip(&third.candidate_db)
-        .filter_map(|((&delta, &reference), &candidate)| {
-            (reference.max(candidate) >= peak - 60.0).then_some(delta)
+        .enumerate()
+        .filter(|(index, _)| support.is_none_or(|bands| bands[*index].delta.measurement.valid));
+    let peak = bands
+        .clone()
+        .map(|(_, ((_, &reference), &candidate))| reference.max(candidate))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let usable: Vec<f64> = bands
+        .filter_map(|(_, ((&delta, &reference), &candidate))| {
+            (reference.max(candidate) >= peak - BAND_RELATIVE_GATE_DB).then_some(delta)
         })
         .collect();
-    if usable.is_empty() {
-        return (None, None);
+    let minimum = if support.is_some() {
+        THIRD_OCTAVE_MIN_BANDS
+    } else {
+        1
+    };
+    if usable.len() < minimum {
+        return (None, None, usable.len());
     }
     let raw = (usable.iter().map(|value| value * value).sum::<f64>() / usable.len() as f64).sqrt();
     let middle = median(&usable);
@@ -787,7 +886,7 @@ fn third_octave_rms(third: &BandTable) -> (Option<f64>, Option<f64>) {
         .sum::<f64>()
         / usable.len() as f64)
         .sqrt();
-    (Some(raw), Some(matched))
+    (Some(raw), Some(matched), usable.len())
 }
 
 fn mel_log_rows(
@@ -821,19 +920,34 @@ fn mel_log_rows(
 fn mfcc_metrics(
     reference: &AudioBuffer,
     candidate: &AudioBuffer,
+    bandwidth_reason: Option<Reason>,
     cancel: ComparisonCancellation<'_>,
-) -> Result<MfccMetrics, &'static str> {
+) -> Result<(MfccMetrics, MfccValidity), &'static str> {
     let mut ref_analyzer = FramePower::new(SHAPE_N_FFT, SHAPE_HOP);
     let mut cand_analyzer = FramePower::new(SHAPE_N_FFT, SHAPE_HOP);
     let frames = ref_analyzer
         .frames(reference)
         .min(cand_analyzer.frames(candidate));
+    let window = Window::fft(
+        reference.sample_rate,
+        reference.frames(),
+        SHAPE_N_FFT,
+        SHAPE_HOP,
+    );
     if frames < 2 {
-        return Ok(MfccMetrics {
-            coefficients: MFCC_COEFFICIENTS,
-            mean_cosine_distance: None,
-            mean_vector_cosine_distance: None,
-        });
+        return Ok((
+            MfccMetrics {
+                coefficients: MFCC_COEFFICIENTS,
+                mean_cosine_distance: None,
+                mean_vector_cosine_distance: None,
+            },
+            MfccValidity {
+                mean_cosine_distance: Scalar::missing(Reason::InsufficientFrames),
+                mean_vector_cosine_distance: Scalar::missing(Reason::InsufficientFrames),
+                window,
+                usable_rows: 0,
+            },
+        ));
     }
     let filters = mel_filterbank(
         reference.sample_rate,
@@ -952,7 +1066,14 @@ fn mfcc_metrics(
     });
     let mut cosine_sum = 0.0;
     let mut usable = 0usize;
-    for (ref_row, cand_row) in ref_mfcc.iter().zip(&cand_mfcc) {
+    let mut supported_count = 0;
+    let mut supported_sum = 0.0;
+    let mut energetic_pairs = 0;
+    let threshold = floor.max(10.0 * LSD_FLOOR.log10());
+    for (frame, (ref_row, cand_row)) in ref_mfcc.iter().zip(&cand_mfcc).enumerate() {
+        let has_energy = ref_rows[frame].iter().any(|&value| value > threshold)
+            && cand_rows[frame].iter().any(|&value| value > threshold);
+        energetic_pairs += usize::from(has_energy);
         let ref_norm = ref_row[1..14]
             .iter()
             .map(|value| value * value)
@@ -964,53 +1085,98 @@ fn mfcc_metrics(
             .sum::<f64>()
             .sqrt();
         if ref_norm > 1e-9 && cand_norm > 1e-9 {
-            cosine_sum += 1.0
+            let cosine = 1.0
                 - ref_row[1..14]
                     .iter()
                     .zip(&cand_row[1..14])
                     .map(|(reference, candidate)| reference * candidate)
                     .sum::<f64>()
                     / (ref_norm * cand_norm);
+            cosine_sum += cosine;
             usable += 1;
+            if has_energy {
+                supported_sum += cosine;
+                supported_count += 1;
+            }
         }
     }
-    Ok(MfccMetrics {
-        coefficients: MFCC_COEFFICIENTS,
-        mean_cosine_distance: (usable > 0).then(|| cosine_sum / usable as f64),
-        mean_vector_cosine_distance: vector_cosine,
-    })
+    let energy_reason = (energetic_pairs == 0).then_some(Reason::BelowFloor);
+    let reason = bandwidth_reason
+        .or(energy_reason)
+        .unwrap_or(Reason::Unavailable);
+    Ok((
+        MfccMetrics {
+            coefficients: MFCC_COEFFICIENTS,
+            mean_cosine_distance: (usable > 0).then(|| cosine_sum / usable as f64),
+            mean_vector_cosine_distance: vector_cosine,
+        },
+        MfccValidity {
+            mean_cosine_distance: Scalar::from_option(
+                (bandwidth_reason.is_none() && supported_count > 0)
+                    .then(|| supported_sum / supported_count as f64),
+                reason,
+            ),
+            mean_vector_cosine_distance: Scalar::from_option(
+                vector_cosine.filter(|_| bandwidth_reason.is_none() && energetic_pairs == frames),
+                reason,
+            ),
+            window,
+            usable_rows: supported_count,
+        },
+    ))
 }
 
 fn lsd_metrics(
     reference: &AudioBuffer,
     candidate: &AudioBuffer,
+    bandwidth_reason: Option<Reason>,
     cancel: ComparisonCancellation<'_>,
-) -> Result<LsdMetrics, &'static str> {
+) -> Result<(LsdMetrics, Windowed<LsdMetrics>), &'static str> {
     let mut ref_analyzer = FramePower::new(SHAPE_N_FFT, SHAPE_HOP);
     let mut cand_analyzer = FramePower::new(SHAPE_N_FFT, SHAPE_HOP);
     let frames = ref_analyzer
         .frames(reference)
         .min(cand_analyzer.frames(candidate));
+    let window = Window::fft(
+        reference.sample_rate,
+        reference.frames(),
+        SHAPE_N_FFT,
+        SHAPE_HOP,
+    );
     if frames == 0 {
-        return Ok(LsdMetrics {
+        let metrics = LsdMetrics {
             broadband_db: 0.0,
             level_matched_db: 0.0,
-        });
+        };
+        return Ok((
+            metrics.clone(),
+            Windowed::new(window, metrics, window.reason(1)),
+        ));
     }
     let bins = SHAPE_N_FFT / 2 + 1;
     let mut broadband = 0.0;
     let mut level_matched = 0.0;
+    let mut reference_has_energy = false;
+    let mut candidate_has_energy = false;
     for frame in 0..frames {
         cancel.check()?;
         let ref_power = ref_analyzer.power(reference, frame);
         let ref_db: Vec<f64> = ref_power
             .iter()
-            .map(|power| 10.0 * (power * SHAPE_N_FFT as f64).max(LSD_FLOOR).log10())
+            .map(|power| {
+                let scaled = power * SHAPE_N_FFT as f64;
+                reference_has_energy |= scaled > LSD_FLOOR;
+                10.0 * scaled.max(LSD_FLOOR).log10()
+            })
             .collect();
         let cand_power = cand_analyzer.power(candidate, frame);
         let cand_db: Vec<f64> = cand_power
             .iter()
-            .map(|power| 10.0 * (power * SHAPE_N_FFT as f64).max(LSD_FLOOR).log10())
+            .map(|power| {
+                let scaled = power * SHAPE_N_FFT as f64;
+                candidate_has_energy |= scaled > LSD_FLOOR;
+                10.0 * scaled.max(LSD_FLOOR).log10()
+            })
             .collect();
         broadband += (ref_db
             .iter()
@@ -1029,10 +1195,13 @@ fn lsd_metrics(
             / bins as f64)
             .sqrt();
     }
-    Ok(LsdMetrics {
+    let metrics = LsdMetrics {
         broadband_db: broadband / frames as f64,
         level_matched_db: level_matched / frames as f64,
-    })
+    };
+    let reason = bandwidth_reason
+        .or((!reference_has_energy || !candidate_has_energy).then_some(Reason::BelowFloor));
+    Ok((metrics.clone(), Windowed::new(window, metrics, reason)))
 }
 
 fn onset_flux_floor(
@@ -1040,9 +1209,9 @@ fn onset_flux_floor(
     floor: f64,
     cancel: ComparisonCancellation<'_>,
 ) -> Result<Vec<f64>, &'static str> {
-    let mut analyzer = FramePower::new(1024, 240);
-    let filters = mel_filterbank(buffer.sample_rate, 1024, 48, MEL_FMIN, MEL_FMAX);
-    let mut bin_weights: Vec<Vec<(usize, f64)>> = vec![Vec::new(); 1024 / 2 + 1];
+    let mut analyzer = FramePower::new(FLUX_N_FFT, FLUX_HOP);
+    let filters = mel_filterbank(buffer.sample_rate, FLUX_N_FFT, 48, MEL_FMIN, MEL_FMAX);
+    let mut bin_weights: Vec<Vec<(usize, f64)>> = vec![Vec::new(); FLUX_N_FFT / 2 + 1];
     for (band, filter) in filters.iter().enumerate() {
         for (bin, &weight) in filter.iter().enumerate() {
             if weight > 0.0 {
@@ -1055,7 +1224,7 @@ fn onset_flux_floor(
         buffer,
         &bin_weights,
         48,
-        1024.0,
+        FLUX_N_FFT as f64,
         floor,
         cancel,
     )?;
@@ -1072,18 +1241,32 @@ fn onset_flux_floor(
     Ok(flux)
 }
 
+const SHIFT_MIN_FLUX: usize = 4;
+const FLUX_POWER_FLOOR: f64 = 1e-12;
+const ALIGN_MIN_ROWS: usize = 8;
+
+struct FluxShift {
+    correlation: f64,
+    lag: i64,
+    measurement: Option<(f64, i64)>,
+}
+
 fn best_shift(
     a: &[f64],
     b: &[f64],
     max_frames: usize,
     cancel: ComparisonCancellation<'_>,
-) -> Result<(f64, i64), &'static str> {
+) -> Result<FluxShift, &'static str> {
     let n = a.len().min(b.len());
-    if n < 4 {
-        return Ok((0.0, 0));
+    if n < SHIFT_MIN_FLUX {
+        return Ok(FluxShift {
+            correlation: 0.0,
+            lag: 0,
+            measurement: None,
+        });
     }
     // A short passage can be smaller than the requested alignment search.
-    let max_frames = max_frames.min(n - 4);
+    let max_frames = max_frames.min(n - SHIFT_MIN_FLUX);
     let a_mean = a[..n].iter().sum::<f64>() / n as f64;
     let b_mean = b[..n].iter().sum::<f64>() / n as f64;
     let a_centered: Vec<f64> = a[..n].iter().map(|value| value - a_mean).collect();
@@ -1096,6 +1279,7 @@ fn best_shift(
     }
     let mut best_corr = 0.0;
     let mut best_lag = -(max_frames as i64);
+    let mut measurement = None;
     for lag in -(max_frames as i64)..=(max_frames as i64) {
         cancel.check()?;
         let (i0, i1, j0, j1) = if lag >= 0 {
@@ -1121,12 +1305,19 @@ fn best_shift(
             best_corr = corr;
             best_lag = lag;
         }
+        if measurement.is_none_or(|(best, _)| corr > best) {
+            measurement = Some((corr, lag));
+        }
     }
-    Ok((best_corr, best_lag))
+    Ok(FluxShift {
+        correlation: best_corr,
+        lag: best_lag,
+        measurement,
+    })
 }
 
 fn detect_onsets(strength: &[f64], frame_rate: f64) -> Vec<usize> {
-    if strength.len() < 3 {
+    if strength.len() < DETECTOR_MIN_FLUX {
         return Vec::new();
     }
     let n = strength.len();
@@ -1176,13 +1367,14 @@ fn detect_onsets(strength: &[f64], frame_rate: f64) -> Vec<usize> {
 fn onset_metrics(
     reference: &AudioBuffer,
     candidate: &AudioBuffer,
+    bandwidth_reason: Option<Reason>,
     cancel: ComparisonCancellation<'_>,
-) -> Result<OnsetMetrics, &'static str> {
-    let flux_ref = onset_flux_floor(reference, 1e-12, cancel)?;
-    let flux_cand = onset_flux_floor(candidate, 1e-12, cancel)?;
+) -> Result<(OnsetMetrics, OnsetValidity), &'static str> {
+    let flux_ref = onset_flux_floor(reference, FLUX_POWER_FLOOR, cancel)?;
+    let flux_cand = onset_flux_floor(candidate, FLUX_POWER_FLOOR, cancel)?;
     let frame_rate: f64 = 200.0;
     let max_frames = (300.0 * frame_rate / 1000.0).round() as usize;
-    let (best_corr, best_lag) = best_shift(&flux_ref, &flux_cand, max_frames, cancel)?;
+    let shift = best_shift(&flux_ref, &flux_cand, max_frames, cancel)?;
     let onsets_ref = detect_onsets(&flux_ref, frame_rate);
     let onsets_cand = detect_onsets(&flux_cand, frame_rate);
     let duration = reference.duration_s().min(candidate.duration_s()).max(1e-9);
@@ -1223,18 +1415,87 @@ fn onset_metrics(
             strengths.push(20.0 * (after / before).log10());
         }
     }
-    Ok(OnsetMetrics {
+    let metrics = OnsetMetrics {
         reference_count: onsets_ref.len(),
         candidate_count: onsets_cand.len(),
-        best_lag_ms: best_lag as f64 * 5.0,
-        best_correlation: best_corr,
+        best_lag_ms: shift.lag as f64 * 5.0,
+        best_correlation: shift.correlation,
         search_ms: 300.0,
         reference_density_per_s: reference_density,
         candidate_density_per_s: candidate_density,
         density_ratio_db: density_ratio,
         paired_count: strengths.len(),
         onset_strength_median_db: (!strengths.is_empty()).then(|| median(&strengths)),
-    })
+    };
+    let flux_count = flux_ref.len().min(flux_cand.len());
+    let detector_reason = (flux_count < DETECTOR_MIN_FLUX)
+        .then_some(Reason::InsufficientFrames)
+        .or(bandwidth_reason);
+    let shift_reason = (flux_count < SHIFT_MIN_FLUX)
+        .then_some(Reason::InsufficientFrames)
+        .or(bandwidth_reason);
+    let shift_measurement = shift.measurement.filter(|_| shift_reason.is_none());
+    let count = |flux: &[f64], detected| {
+        // Flat zero flux carries no attacks, even though an inclusive peak
+        // threshold can count positions on that plateau in the legacy scan.
+        if flux.iter().any(|&value| value > 0.0) {
+            detected
+        } else {
+            0
+        }
+    };
+    let reference_count = count(&flux_ref, metrics.reference_count);
+    let candidate_count = count(&flux_cand, metrics.candidate_count);
+    let both_zero = reference_count == 0 && candidate_count == 0;
+    let density = density_ratio.filter(|_| reference_count > 0 && candidate_count > 0);
+    let density_score_eligible = detector_reason.is_none()
+        && (both_zero
+            || (reference_count >= DENSITY_MIN_EVENTS && candidate_count >= DENSITY_MIN_EVENTS));
+    let reason = detector_reason.unwrap_or(Reason::Unavailable);
+    Ok((
+        metrics.clone(),
+        OnsetValidity {
+            density_ratio_db: Scalar::from_option(
+                density.filter(|_| detector_reason.is_none()),
+                reason,
+            ),
+            window: Window::fft(
+                reference.sample_rate,
+                reference.frames(),
+                FLUX_N_FFT,
+                FLUX_HOP,
+            ),
+            reference_count: Measurement::from_option(
+                detector_reason.is_none().then_some(reference_count),
+                reason,
+            ),
+            candidate_count: Measurement::from_option(
+                detector_reason.is_none().then_some(candidate_count),
+                reason,
+            ),
+            best_correlation: Scalar::from_option(
+                shift_measurement.map(|(value, _)| value),
+                shift_reason.unwrap_or(Reason::BelowFloor),
+            ),
+            best_lag_ms: Scalar::from_option(
+                shift_measurement.map(|(_, lag)| lag as f64 * 5.0),
+                shift_reason.unwrap_or(Reason::BelowFloor),
+            ),
+            onset_strength_median_db: Scalar::from_option(
+                metrics
+                    .onset_strength_median_db
+                    .filter(|_| detector_reason.is_none()),
+                reason,
+            ),
+            density_score_eligibility: Measurement::from_option(
+                density_score_eligible.then_some(true),
+                reason,
+            ),
+            zero_event_match: detector_reason.is_none() && both_zero,
+            flux_count,
+            reported_lattice_hz: frame_rate,
+        },
+    ))
 }
 
 // ============================================================================
@@ -1281,6 +1542,7 @@ pub(crate) fn measure_stereo_interleaved_cancellable(
         },
         cancel,
     )
+    .map(|(level, _)| level)
 }
 
 use oc_dsp::limiter::{TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, TruePeakDetector, true_peak_coefficients};
@@ -1345,12 +1607,31 @@ pub fn true_peak_buffer(buffer: &AudioBuffer) -> f64 {
 pub fn level_metrics(buffer: &AudioBuffer) -> LevelMetrics {
     level_metrics_cancellable(buffer, ComparisonCancellation::default())
         .expect("the default analysis signal never stops")
+        .0
+}
+
+/// Measure the level-window tool with the same support used by the full analysis.
+pub fn level_window_measurement_validity(
+    buffer: &AudioBuffer,
+) -> (LevelMetrics, SingleMeasurementValidity) {
+    let (level, support) = level_metrics_cancellable(buffer, ComparisonCancellation::default())
+        .expect("the default level analysis never stops");
+    (
+        level,
+        SingleMeasurementValidity::new(
+            buffer,
+            SingleMetrics {
+                level: Some(support),
+                ..SingleMetrics::default()
+            },
+        ),
+    )
 }
 
 fn level_metrics_cancellable(
     buffer: &AudioBuffer,
     cancel: ComparisonCancellation<'_>,
-) -> Result<LevelMetrics, &'static str> {
+) -> Result<(LevelMetrics, LevelMeasurementValidity), &'static str> {
     let mut peak = 0.0_f64;
     let mut sum_squares = 0.0_f64;
     let mut count = 0usize;
@@ -1370,13 +1651,31 @@ fn level_metrics_cancellable(
         (sum_squares / count as f64).sqrt()
     };
     let loudness = loudness_cancellable(buffer, cancel)?;
-    Ok(LevelMetrics {
+    let level = LevelMetrics {
         peak_dbfs: db(peak),
         rms_dbfs: db(rms),
         crest_db: db(peak) - db(rms),
         integrated_lufs: loudness.integrated(),
         short_term_max_lufs: loudness.short_term_max(),
-    })
+    };
+    let db_support = |value| {
+        if count == 0 {
+            Scalar::missing(Reason::InsufficientFrames)
+        } else {
+            Scalar::at_floor(value, NEG_INF_DB)
+        }
+    };
+    let peak_dbfs = db_support(level.peak_dbfs);
+    let rms_dbfs = db_support(level.rms_dbfs);
+    let crest_db = Scalar::delta(&rms_dbfs, &peak_dbfs);
+    let validity = LevelMeasurementValidity {
+        peak_dbfs,
+        rms_dbfs,
+        crest_db,
+        integrated_lufs: loudness.reading(INTEGRATED_HOPS, level.integrated_lufs),
+        short_term_max_lufs: loudness.reading(SHORT_TERM_HOPS, level.short_term_max_lufs),
+    };
+    Ok((level, validity))
 }
 
 #[derive(Default)]
@@ -1483,6 +1782,9 @@ const HOP_FRAMES: usize = METER_RATE as usize / 10;
 
 // Store one cumulative energy reading per 100 ms, regardless of the number
 // of channels or packet boundaries. Both meters use the same aligned hops.
+const INTEGRATED_HOPS: usize = 4;
+const SHORT_TERM_HOPS: usize = 30;
+
 #[derive(Default)]
 struct Loudness {
     energy: f64,
@@ -1515,7 +1817,7 @@ impl Loudness {
         let gated_mean = |gate: f64| {
             let mut sum = 0.0;
             let mut count = 0usize;
-            for power in self.windows(4) {
+            for power in self.windows(INTEGRATED_HOPS) {
                 if LOUDNESS_OFFSET_LU + 10.0 * power.max(1e-12).log10() > gate {
                     sum += power;
                     count += 1;
@@ -1527,8 +1829,23 @@ impl Loudness {
         gated_mean(relative)
     }
 
+    fn reading(&self, hops: usize, value: Option<f64>) -> LoudnessReading {
+        let window = Window::new(
+            METER_RATE,
+            self.ends.len() * HOP_FRAMES,
+            hops * HOP_FRAMES,
+            HOP_FRAMES,
+        );
+        LoudnessReading {
+            reading: Scalar::from_option(value, window.reason(1).unwrap_or(Reason::BelowFloor)),
+            window,
+        }
+    }
+
     fn short_term_max(&self) -> Option<f64> {
-        let loudest = self.windows(30).fold(f64::NEG_INFINITY, f64::max);
+        let loudest = self
+            .windows(SHORT_TERM_HOPS)
+            .fold(f64::NEG_INFINITY, f64::max);
         (loudest > 1e-12).then(|| LOUDNESS_OFFSET_LU + 10.0 * loudest.log10())
     }
 }
@@ -1606,17 +1923,34 @@ pub struct SpectralPeaks {
 }
 
 /// Mean-power local maxima of the octave STFT, ranked by level.
-fn spectral_peaks(buffer: &AudioBuffer, count: usize) -> SpectralPeaks {
-    let resolution_hz = f64::from(buffer.sample_rate) / PEAK_N_FFT as f64;
-    let mut analyzer = FramePower::new(PEAK_N_FFT, PEAK_HOP);
-    let frames = analyzer.frames(buffer);
-    let bins = PEAK_N_FFT / 2 + 1;
-    if frames == 0 || count == 0 || bins < 3 {
-        return SpectralPeaks {
-            resolution_hz,
-            peaks: Vec::new(),
-        };
+fn spectral_peaks(
+    buffer: &AudioBuffer,
+    count: usize,
+) -> (SpectralPeaks, Windowed<Vec<SpectralPeak>>) {
+    let window = Window::fft(
+        buffer.sample_rate,
+        buffer.frames(),
+        OCTAVE_N_FFT,
+        OCTAVE_HOP,
+    );
+    let resolution_hz = window.resolution_hz.unwrap_or_default();
+    let reason = if count == 0 {
+        Some(Reason::Disabled)
+    } else {
+        window.reason(1)
+    };
+    if let Some(reason) = reason {
+        return (
+            SpectralPeaks {
+                resolution_hz,
+                peaks: Vec::new(),
+            },
+            Windowed::new(window, Vec::new(), Some(reason)),
+        );
     }
+    let mut analyzer = FramePower::new(OCTAVE_N_FFT, OCTAVE_HOP);
+    let frames = window.analysis_frame_count;
+    let bins = OCTAVE_N_FFT / 2 + 1;
     let mut mean = vec![0.0; bins];
     for frame in 0..frames {
         for (slot, &value) in mean.iter_mut().zip(analyzer.power(buffer, frame)) {
@@ -1633,7 +1967,7 @@ fn spectral_peaks(buffer: &AudioBuffer, count: usize) -> SpectralPeaks {
         .collect();
     candidates.sort_by(|&left, &right| levels[right].total_cmp(&levels[left]));
     candidates.truncate(count);
-    let peaks = candidates
+    let peaks: Vec<_> = candidates
         .into_iter()
         .map(|bin| {
             // Parabolic interpolation on log power keeps the frequency estimate
@@ -1652,10 +1986,15 @@ fn spectral_peaks(buffer: &AudioBuffer, count: usize) -> SpectralPeaks {
             }
         })
         .collect();
-    SpectralPeaks {
-        resolution_hz,
-        peaks,
-    }
+    let reason = (loudest <= NEG_INF_DB).then_some(Reason::BelowFloor);
+    let support = Windowed::new(window, peaks.clone(), reason);
+    (
+        SpectralPeaks {
+            resolution_hz,
+            peaks,
+        },
+        support,
+    )
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1697,23 +2036,30 @@ pub struct AnalysisReport {
     pub silence: Vec<SilenceRegion>,
     pub sections: Vec<Section>,
     pub warnings: Vec<String>,
+    pub measurement_validity: SingleMeasurementValidity,
 }
 
-fn stereo_metrics(buffer: &AudioBuffer) -> StereoMetrics {
+fn stereo_metrics(buffer: &AudioBuffer) -> (StereoMetrics, StereoValidity) {
     if buffer.channel_count() < 2 {
-        return StereoMetrics {
-            correlation: None,
-            mid_side_ratio_db: None,
-        };
+        return (
+            StereoMetrics {
+                correlation: None,
+                mid_side_ratio_db: None,
+            },
+            StereoValidity::missing(Reason::MissingChannel),
+        );
     }
     let left = &buffer.channels[0];
     let right = &buffer.channels[1];
     let count = left.len().min(right.len());
     if count == 0 {
-        return StereoMetrics {
-            correlation: None,
-            mid_side_ratio_db: None,
-        };
+        return (
+            StereoMetrics {
+                correlation: None,
+                mid_side_ratio_db: None,
+            },
+            StereoValidity::missing(Reason::InsufficientFrames),
+        );
     }
     let mean = |values: &[f64]| values.iter().take(count).sum::<f64>() / count as f64;
     let (left_mean, right_mean) = (mean(left), mean(right));
@@ -1735,23 +2081,51 @@ fn stereo_metrics(buffer: &AudioBuffer) -> StereoMetrics {
     } else {
         Some(covariance / (left_var.sqrt() * right_var.sqrt()))
     };
-    let ratio = if mid_power <= 1e-12 && side_power <= 1e-12 {
-        None
-    } else {
-        Some((10.0 * (mid_power.max(1e-12) / side_power.max(1e-12)).log10()).clamp(-60.0, 60.0))
+    let raw_ratio = 10.0 * (mid_power.max(1e-12) / side_power.max(1e-12)).log10();
+    let ratio = (mid_power > 1e-12 || side_power > 1e-12).then_some(raw_ratio.clamp(-60.0, 60.0));
+    let ratio_support = match ratio {
+        None => Scalar::missing(Reason::BelowFloor),
+        Some(_) if mid_power <= 1e-12 => {
+            Scalar::bounded(None, Some(10.0 * (1e-12 / side_power).log10()))
+        }
+        Some(_) if side_power <= 1e-12 => {
+            Scalar::bounded(Some(10.0 * (mid_power / 1e-12).log10()), None)
+        }
+        Some(_) if raw_ratio > 60.0 => Scalar::bounded(Some(60.0), None),
+        Some(_) if raw_ratio < -60.0 => Scalar::bounded(None, Some(-60.0)),
+        Some(value) => Scalar::exact(value),
     };
-    StereoMetrics {
-        correlation,
-        mid_side_ratio_db: ratio,
-    }
+    let correlation_support = Scalar::from_option(correlation, Reason::BelowFloor);
+    let measurement = if correlation.is_some() || ratio.is_some() {
+        Measurement::exact(StereoMetrics {
+            correlation: correlation_support.value(),
+            mid_side_ratio_db: ratio_support.value(),
+        })
+    } else {
+        Measurement::missing(Reason::BelowFloor)
+    };
+    (
+        StereoMetrics {
+            correlation,
+            mid_side_ratio_db: ratio,
+        },
+        StereoValidity {
+            measurement,
+            correlation: correlation_support,
+            mid_side_ratio_db: ratio_support,
+        },
+    )
 }
 
-fn silence_and_sections(buffer: &AudioBuffer) -> (Vec<SilenceRegion>, Vec<Section>) {
+fn silence_and_sections(
+    buffer: &AudioBuffer,
+) -> (Vec<SilenceRegion>, Vec<Section>, Window, [usize; 2]) {
     let frames = buffer.frames();
     let window = (SILENCE_WINDOW_S * f64::from(buffer.sample_rate)).round() as usize;
     let hop = (SILENCE_HOP_S * f64::from(buffer.sample_rate)).round() as usize;
-    if frames < window || window == 0 || hop == 0 {
-        return (Vec::new(), Vec::new());
+    let geometry = Window::new(buffer.sample_rate, frames, window, hop);
+    if geometry.analysis_frame_count == 0 {
+        return (Vec::new(), Vec::new(), geometry, [1, 1]);
     }
     let mut mono = vec![0.0; frames];
     for channel in &buffer.channels {
@@ -1774,9 +2148,6 @@ fn silence_and_sections(buffer: &AudioBuffer) -> (Vec<SilenceRegion>, Vec<Sectio
         let power = (cumulative[start + window] - cumulative[start]) / window as f64;
         flags.push(power.sqrt() >= threshold);
         start += hop;
-    }
-    if flags.is_empty() {
-        return (Vec::new(), Vec::new());
     }
     // Merge runs shorter than one frame hop into their neighbours to avoid
     // boundary chatter from a single low-level analysis window.
@@ -1826,7 +2197,12 @@ fn silence_and_sections(buffer: &AudioBuffer) -> (Vec<SilenceRegion>, Vec<Sectio
             });
         }
     }
-    (silence, sections)
+    (
+        silence,
+        sections,
+        geometry,
+        [min_silence_frames, min_section_frames],
+    )
 }
 
 /// Full report with the default number of spectral peaks.
@@ -1845,23 +2221,53 @@ pub fn analyze_buffer_with_peaks(
     if buffer.channel_count() == 1 {
         warnings.push("mono input: stereo correlation and mid/side ratio are null".to_string());
     }
-    let (silence, sections) = silence_and_sections(buffer);
+    let (silence, sections, region_window, [min_silence, min_section]) =
+        silence_and_sections(buffer);
+    let (level, level_support) = level_window_measurement_validity(buffer);
+    let (energy_db, octave_support) = octave_measurements(buffer, OCTAVE_N_FFT);
+    let (spectral_peaks, peaks_support) = spectral_peaks(buffer, top_peaks);
+    let (stereo, stereo_support) = stereo_metrics(buffer);
+    let true_peak_dbfs = true_peak_buffer(buffer);
+    let octave_reason = octave_support.support.measurement.reason;
+    if octave_reason == Some(Reason::InsufficientFrames) {
+        warnings.push("octave analysis needs one complete 16384-frame window".into());
+    }
+    let mut measurement_validity = level_support;
+    measurement_validity.metrics.true_peak_dbfs = Some(if buffer.frames() == 0 {
+        Scalar::missing(Reason::InsufficientFrames)
+    } else {
+        Scalar::at_floor(true_peak_dbfs, NEG_INF_DB)
+    });
+    measurement_validity.metrics.octave = Some(octave_support);
+    measurement_validity.metrics.spectral_peaks = Some(peaks_support);
+    measurement_validity.metrics.stereo = Some(stereo_support);
+    measurement_validity.metrics.silence = Some(Windowed::new(
+        region_window,
+        silence.len(),
+        region_window.reason(min_silence),
+    ));
+    measurement_validity.metrics.sections = Some(Windowed::new(
+        region_window,
+        sections.len(),
+        region_window.reason(min_section),
+    ));
     AnalysisReport {
         path: path.to_string(),
         sample_rate: buffer.sample_rate,
         channels: buffer.channel_count(),
         duration_s: buffer.duration_s(),
-        level: level_metrics(buffer),
-        true_peak_dbfs: true_peak_buffer(buffer),
+        level,
+        true_peak_dbfs,
         octave: SpectrumMetrics {
             centers_hz: OCTAVE_CENTERS.to_vec(),
-            energy_db: octave_energies(buffer),
+            energy_db,
         },
-        spectral_peaks: spectral_peaks(buffer, top_peaks),
-        stereo: stereo_metrics(buffer),
+        spectral_peaks,
+        stereo,
         silence,
         sections,
         warnings,
+        measurement_validity,
     }
 }
 
@@ -2172,6 +2578,7 @@ pub struct CompareReport {
     pub pitch: PitchMetrics,
     pub score: Score,
     pub warnings: Vec<String>,
+    pub measurement_validity: CompareMeasurementValidity,
 }
 
 fn percentile(values: &[f64], fraction: f64) -> f64 {
@@ -2216,8 +2623,9 @@ fn estimate_alignment(
     reference: &AudioBuffer,
     candidate: &AudioBuffer,
     stems: bool,
+    bandwidth_reason: Option<Reason>,
     cancel: ComparisonCancellation<'_>,
-) -> Result<(Alignment, i64), &'static str> {
+) -> Result<(Alignment, AlignmentValidity), &'static str> {
     let hop = ALIGN_HOP;
     let n_fft = ALIGN_FFT;
     let ref_mel = log_mel_spectrogram(
@@ -2246,7 +2654,7 @@ fn estimate_alignment(
     let mut best_score = f64::NEG_INFINITY;
     let mut best_corr = 0.0;
     let mut zero_corr = 0.0;
-    if frames >= 8 {
+    if frames >= ALIGN_MIN_ROWS {
         for lag in -max_frames..=max_frames {
             cancel.check()?;
             let lag_usize = lag.unsigned_abs() as usize;
@@ -2260,7 +2668,7 @@ fn estimate_alignment(
             } else {
                 (&ref_mel[lag_usize..frames], &cand_mel[..frames - lag_usize])
             };
-            if a.len() < 8 {
+            if a.len() < ALIGN_MIN_ROWS {
                 continue;
             }
             for band in 0..ALIGN_BANDS {
@@ -2311,24 +2719,55 @@ fn estimate_alignment(
     } else {
         "low"
     };
+    let measured_lag_samples = best_lag * ALIGN_HOP as i64;
     let lag_frames = if confidence == "low" { 0 } else { lag_frames };
     let lag_ms = lag_frames as f64 * frame_ms;
     let lag_samples = (lag_ms * f64::from(reference.sample_rate) / 1000.0).round() as i64;
-    Ok((
-        Alignment {
-            lag_ms,
-            lag_samples,
-            spectral_corr,
-            zero_lag_corr: zero_corr,
-            search_ms: max_lag_ms,
-            confidence: confidence.to_string(),
-            method: "log-mel 2-D correlation over the aligned overlap".to_string(),
-        },
+    let alignment = Alignment {
+        lag_ms,
         lag_samples,
-    ))
+        spectral_corr,
+        zero_lag_corr: zero_corr,
+        search_ms: max_lag_ms,
+        confidence: confidence.to_string(),
+        method: "log-mel 2-D correlation over the aligned overlap".to_string(),
+    };
+    let window = Window::fft(
+        reference.sample_rate,
+        reference.frames().min(candidate.frames()),
+        n_fft,
+        hop,
+    );
+    let correlation_reason = window
+        .reason(ALIGN_MIN_ROWS)
+        .or(bandwidth_reason)
+        .or((!best_score.is_finite()).then_some(Reason::BelowFloor));
+    let lag_reason = correlation_reason.or((confidence == "low").then_some(Reason::Unavailable));
+    let support = AlignmentValidity {
+        lag_ms: Scalar::from_option(
+            lag_reason.is_none().then_some(lag_ms),
+            lag_reason.unwrap_or(Reason::Unavailable),
+        ),
+        spectral_corr: Scalar::from_option(
+            correlation_reason.is_none().then_some(spectral_corr),
+            correlation_reason.unwrap_or(Reason::Unavailable),
+        ),
+        measured_lag_samples: Scalar::from_option(
+            correlation_reason
+                .is_none()
+                .then_some(measured_lag_samples as f64),
+            correlation_reason.unwrap_or(Reason::Unavailable),
+        ),
+        applied_lag_samples: lag_samples,
+        support: Windowed::new(window, alignment.clone(), lag_reason),
+    };
+    Ok((alignment, support))
 }
 
-fn sample_metrics(reference: &AudioBuffer, candidate: &AudioBuffer) -> SampleMetrics {
+fn sample_metrics(
+    reference: &AudioBuffer,
+    candidate: &AudioBuffer,
+) -> (SampleMetrics, SampleValidity) {
     let frames = reference.frames().min(candidate.frames());
     let channels = reference.channel_count().min(candidate.channel_count());
     let (mut max_abs, mut max_index, mut max_channel) = (0.0_f64, 0usize, 0usize);
@@ -2363,18 +2802,35 @@ fn sample_metrics(reference: &AudioBuffer, candidate: &AudioBuffer) -> SampleMet
             Some((covariance / (var_a.sqrt() * var_b.sqrt())).clamp(-1.0, 1.0))
         }
     };
-    SampleMetrics {
-        max_abs_difference: max_abs,
-        max_abs_difference_at_s: max_index as f64 / f64::from(reference.sample_rate),
-        max_abs_difference_channel: max_channel,
-        correlation,
-    }
+    (
+        SampleMetrics {
+            max_abs_difference: max_abs,
+            max_abs_difference_at_s: max_index as f64 / f64::from(reference.sample_rate),
+            max_abs_difference_channel: max_channel,
+            correlation,
+        },
+        SampleValidity {
+            max_abs_difference: Scalar::exact(max_abs),
+            correlation: Scalar::from_option(
+                correlation,
+                if frames < 2 {
+                    Reason::InsufficientFrames
+                } else {
+                    Reason::BelowFloor
+                },
+            ),
+        },
+    )
 }
 
-fn envelope_correlation(reference: &AudioBuffer, candidate: &AudioBuffer) -> EnvelopeCorrelation {
-    fn envelope(buffer: &AudioBuffer) -> Vec<f64> {
-        let hop = (f64::from(buffer.sample_rate) / 100.0).round().max(1.0) as usize;
-        let window = (0.01 * f64::from(buffer.sample_rate)).round().max(1.0) as usize;
+fn envelope_correlation(
+    reference: &AudioBuffer,
+    candidate: &AudioBuffer,
+) -> (EnvelopeCorrelation, Windowed<f64>) {
+    let hop = (f64::from(reference.sample_rate) / 100.0).round().max(1.0) as usize;
+    let window = (0.01 * f64::from(reference.sample_rate)).round().max(1.0) as usize;
+    let geometry = Window::new(reference.sample_rate, reference.frames(), window, hop);
+    fn envelope(buffer: &AudioBuffer, window: usize, hop: usize) -> Vec<f64> {
         let frames = buffer.frames();
         if frames < window {
             return Vec::new();
@@ -2402,14 +2858,17 @@ fn envelope_correlation(reference: &AudioBuffer, candidate: &AudioBuffer) -> Env
         }
         output
     }
-    let ref_env = envelope(reference);
-    let cand_env = envelope(candidate);
+    let ref_env = envelope(reference, window, hop);
+    let cand_env = envelope(candidate, window, hop);
     let size = ref_env.len().min(cand_env.len());
     if size < 4 {
-        return EnvelopeCorrelation {
-            correlation: None,
-            frames: size,
-        };
+        return (
+            EnvelopeCorrelation {
+                correlation: None,
+                frames: size,
+            },
+            Windowed::new(geometry, 0.0, Some(Reason::InsufficientFrames)),
+        );
     }
     let a = &ref_env[..size];
     let b = &cand_env[..size];
@@ -2423,31 +2882,34 @@ fn envelope_correlation(reference: &AudioBuffer, candidate: &AudioBuffer) -> Env
         var_a += dx * dx;
         var_b += dy * dy;
     }
-    if var_a < 1e-18 || var_b < 1e-18 {
-        if var_a < 1e-18 && var_b < 1e-18 {
-            return EnvelopeCorrelation {
-                correlation: Some(1.0),
-                frames: size,
-            };
-        }
-        return EnvelopeCorrelation {
-            correlation: None,
+    let supported = var_a >= 1e-18 && var_b >= 1e-18;
+    let correlation = if supported {
+        Some((covariance / (var_a.sqrt() * var_b.sqrt())).clamp(-1.0, 1.0))
+    } else {
+        (var_a < 1e-18 && var_b < 1e-18).then_some(1.0)
+    };
+    (
+        EnvelopeCorrelation {
+            correlation,
             frames: size,
-        };
-    }
-    EnvelopeCorrelation {
-        correlation: Some((covariance / (var_a.sqrt() * var_b.sqrt())).clamp(-1.0, 1.0)),
-        frames: size,
-    }
+        },
+        Windowed::new(
+            geometry,
+            correlation.unwrap_or_default(),
+            (!supported).then_some(Reason::BelowFloor),
+        ),
+    )
 }
 
 fn log_mel_distance(
     reference: &AudioBuffer,
     candidate: &AudioBuffer,
+    bandwidth_reason: Option<Reason>,
     cancel: ComparisonCancellation<'_>,
-) -> Result<LogMelDistance, &'static str> {
-    let n_fft = 2048;
-    let hop = 512;
+) -> Result<(LogMelDistance, Windowed<LogMelDistance>), &'static str> {
+    let n_fft = SHAPE_N_FFT;
+    let hop = SHAPE_HOP;
+    let window = Window::fft(reference.sample_rate, reference.frames(), n_fft, hop);
     let ref_mel =
         log_mel_spectrogram(reference, n_fft, hop, MEL_BANDS, MEL_FMIN, MEL_FMAX, cancel)?;
     let cand_mel =
@@ -2455,20 +2917,28 @@ fn log_mel_distance(
     let frames = ref_mel.len().min(cand_mel.len());
     let frame_rate_hz = f64::from(reference.sample_rate) / hop as f64;
     if frames == 0 {
-        return Ok(LogMelDistance {
+        let metrics = LogMelDistance {
             bands: MEL_BANDS,
             floor_db: NEG_INF_DB,
             mean_abs_delta_db: 0.0,
             mean_abs_delta_db_level_matched: 0.0,
             p90_abs_delta_db: 0.0,
             frame_rate_hz,
-        });
+        };
+        return Ok((
+            metrics.clone(),
+            Windowed::new(window, metrics, window.reason(1)),
+        ));
     }
-    let max_energy = ref_mel[..frames]
-        .iter()
-        .chain(cand_mel[..frames].iter())
-        .flat_map(|row| row.iter())
-        .fold(f64::NEG_INFINITY, |max, &value| max.max(value));
+    let max_energy_db = |rows: &[Vec<f64>]| {
+        rows[..frames]
+            .iter()
+            .flat_map(|row| row.iter())
+            .fold(f64::NEG_INFINITY, |max, &value| max.max(value))
+    };
+    let reference_max = max_energy_db(&ref_mel);
+    let candidate_max = max_energy_db(&cand_mel);
+    let max_energy = reference_max.max(candidate_max);
     let floor_db = max_energy - 80.0;
     let mut differences = Vec::with_capacity(frames * MEL_BANDS);
     for frame in 0..frames {
@@ -2486,45 +2956,23 @@ fn log_mel_distance(
         .sum::<f64>()
         / differences.len() as f64;
     let abs_values: Vec<f64> = differences.iter().map(|value| value.abs()).collect();
-    Ok(LogMelDistance {
+    let metrics = LogMelDistance {
         bands: MEL_BANDS,
         floor_db,
         mean_abs_delta_db: mean_abs,
         mean_abs_delta_db_level_matched: level_matched,
         p90_abs_delta_db: percentile(&abs_values, 0.9),
         frame_rate_hz,
-    })
+    };
+    let reason = bandwidth_reason.or((reference_max <= floor_db.max(LOG_MEL_ABSOLUTE_FLOOR_DB)
+        || candidate_max <= floor_db.max(LOG_MEL_ABSOLUTE_FLOOR_DB))
+    .then_some(Reason::BelowFloor));
+    Ok((metrics.clone(), Windowed::new(window, metrics, reason)))
 }
 
 // ============================================================================
 // Body level, octave tilt, transients and harmonic profile
 // ============================================================================
-
-/// Band mean square from the same 16k STFT used by the octave table.
-fn band_power_stft(
-    buffer: &AudioBuffer,
-    low_hz: f64,
-    high_hz: f64,
-    cancel: ComparisonCancellation<'_>,
-) -> Result<f64, &'static str> {
-    let mut analyzer = FramePower::new(16_384, 8_192);
-    let frames = analyzer.frames(buffer);
-    if frames == 0 {
-        return Ok(0.0);
-    }
-    let bins = 16_384 / 2 + 1;
-    let bin_hz = f64::from(buffer.sample_rate) / 16_384.0;
-    let first = ((low_hz / bin_hz).ceil() as usize).min(bins);
-    let last = ((high_hz / bin_hz).ceil() as usize).min(bins);
-    let mut total = 0.0;
-    for frame in 0..frames {
-        cancel.check()?;
-        total += analyzer.power(buffer, frame)[first..last]
-            .iter()
-            .sum::<f64>();
-    }
-    Ok(total / frames as f64)
-}
 
 fn mean_square(buffer: &AudioBuffer) -> f64 {
     let mut sum = 0.0;
@@ -2538,99 +2986,147 @@ fn mean_square(buffer: &AudioBuffer) -> f64 {
     if count == 0 { 0.0 } else { sum / count as f64 }
 }
 
-fn body_band(
-    reference: &AudioBuffer,
-    candidate: &AudioBuffer,
-    range: (f64, f64),
-    gate: f64,
-    fft: &mut BodyFft,
-    cancel: ComparisonCancellation<'_>,
-) -> Result<BodyBand, &'static str> {
-    let reference_power = band_power_stft(reference, range.0, range.1, cancel)?;
-    let candidate_power = band_power_stft(candidate, range.0, range.1, cancel)?;
-    let reference_peak = fft.band_peak(reference, range.0, range.1, cancel)?;
-    let candidate_peak = fft.band_peak(candidate, range.0, range.1, cancel)?;
-    let gated = reference_power.max(candidate_power) < gate;
-    Ok(BodyBand {
-        range_hz: [range.0, range.1],
-        reference_rms_dbfs: power_db(reference_power),
-        candidate_rms_dbfs: power_db(candidate_power),
-        rms_delta_db: if gated {
-            0.0
-        } else {
-            power_db(candidate_power) - power_db(reference_power)
-        },
-        reference_peak_dbfs: Some(db(reference_peak)),
-        candidate_peak_dbfs: Some(db(candidate_peak)),
-        peak_delta_db: Some(if gated {
-            0.0
-        } else {
-            db(candidate_peak) - db(reference_peak)
-        }),
-        gated,
-    })
-}
-
 fn body_metrics(
     reference: &AudioBuffer,
     candidate: &AudioBuffer,
+    ceiling_hz: [f64; 2],
     cancel: ComparisonCancellation<'_>,
-) -> Result<BodyMetrics, String> {
+) -> Result<(BodyMetrics, BodyValidity), String> {
     // Bands more than 60 dB below the louder file overall are numerical floor.
     let gate = mean_square(reference).max(mean_square(candidate)) * 1e-6;
     cancel.check()?;
-    let mut fft = BodyFft::new(reference.frames())?;
-    Ok(BodyMetrics {
-        low: body_band(reference, candidate, BODY_LOW_HZ, gate, &mut fft, cancel)?,
-        mid: body_band(reference, candidate, BODY_MID_HZ, gate, &mut fft, cancel)?,
-    })
+    let frames = reference.frames();
+    let rate = reference.sample_rate;
+    let ranges = [
+        [BODY_LOW_HZ.0, BODY_LOW_HZ.1],
+        [BODY_MID_HZ.0, BODY_MID_HZ.1],
+    ];
+    let window = Window::fft(rate, frames, OCTAVE_N_FFT, OCTAVE_HOP);
+    let peak_window = Window::fft(rate, frames, frames, frames);
+    let reference_power = band_powers(reference, &ranges, window, cancel)?;
+    let candidate_power = band_powers(candidate, &ranges, window, cancel)?;
+    let mut fft = BodyFft::new(frames)?;
+    let mut rms_bands = Vec::with_capacity(ranges.len());
+    let mut peak_bands = Vec::with_capacity(ranges.len());
+    let mut legacy_band = |index| {
+        let range = ranges[index];
+        let reference_power = reference_power[index];
+        let candidate_power = candidate_power[index];
+        let bins = BodyFft::band_bins(rate, frames, range);
+        let reference_peak = fft.band_peak(reference, &bins, cancel)?;
+        let candidate_peak = fft.band_peak(candidate, &bins, cancel)?;
+        let gated = f64::max(reference_power, candidate_power) < gate;
+        let reference_rms_dbfs = power_db(reference_power);
+        let candidate_rms_dbfs = power_db(candidate_power);
+        let reference_peak_dbfs = db(reference_peak);
+        let candidate_peak_dbfs = db(candidate_peak);
+        let make_row = |coverage: [BandCoverage; 2], window: Window, values: [f64; 2]| {
+            let [reference_coverage, candidate_coverage] = coverage;
+            let reference = reference_coverage.reading(window, values[0], NEG_INF_DB);
+            let candidate = candidate_coverage.reading(window, values[1], NEG_INF_DB);
+            BandDelta::new(
+                None,
+                reference_coverage,
+                candidate_coverage,
+                reference,
+                candidate,
+            )
+        };
+        let mut rms = make_row(
+            ceiling_hz.map(|ceiling| BandCoverage::new(range, window, ceiling)),
+            window,
+            [reference_rms_dbfs, candidate_rms_dbfs],
+        );
+        if gated && rms.delta.measurement.valid {
+            rms.delta = Scalar::missing(Reason::BelowFloor);
+        }
+        rms_bands.push(rms);
+        peak_bands.push(make_row(
+            ceiling_hz.map(|ceiling| {
+                BandCoverage::with_bins(
+                    range,
+                    peak_window.resolution_hz.unwrap_or_default(),
+                    ceiling,
+                    bins.clone(),
+                )
+            }),
+            peak_window,
+            [reference_peak_dbfs, candidate_peak_dbfs],
+        ));
+        Ok::<_, &'static str>(BodyBand {
+            range_hz: range,
+            reference_rms_dbfs,
+            candidate_rms_dbfs,
+            rms_delta_db: if gated {
+                0.0
+            } else {
+                candidate_rms_dbfs - reference_rms_dbfs
+            },
+            reference_peak_dbfs: Some(reference_peak_dbfs),
+            candidate_peak_dbfs: Some(candidate_peak_dbfs),
+            peak_delta_db: Some(if gated {
+                0.0
+            } else {
+                candidate_peak_dbfs - reference_peak_dbfs
+            }),
+            gated,
+        })
+    };
+    let legacy = BodyMetrics {
+        low: legacy_band(0)?,
+        mid: legacy_band(1)?,
+    };
+    Ok((
+        legacy,
+        BodyValidity {
+            rms: BandAnalysis::paired(window, rms_bands),
+            peak: BandAnalysis::paired(peak_window, peak_bands),
+        },
+    ))
 }
 
-type OctaveDelta = (Vec<f64>, Vec<f64>, Vec<f64>);
-
-fn octave_delta(
-    reference: &AudioBuffer,
-    candidate: &AudioBuffer,
-    cancel: ComparisonCancellation<'_>,
-) -> Result<OctaveDelta, &'static str> {
-    // Same absolute scale as compare.py, so the -120 dB floor gates the same bands.
-    let reference = band_energies_scaled(
-        reference,
-        &OCTAVE_CENTERS,
-        std::f64::consts::SQRT_2,
-        16_384.0,
-        cancel,
-    )?;
-    let candidate = band_energies_scaled(
-        candidate,
-        &OCTAVE_CENTERS,
-        std::f64::consts::SQRT_2,
-        16_384.0,
-        cancel,
-    )?;
-    let delta = reference
-        .iter()
-        .zip(&candidate)
-        .map(|(reference, candidate)| candidate - reference)
-        .collect();
-    Ok((reference, candidate, delta))
-}
-
-fn octave_center_mean(centers: &[f64], deltas: &[f64]) -> Option<f64> {
+fn octave_center_mean(
+    centers: &[f64],
+    delta: impl Fn(usize) -> Option<f64>,
+) -> (Option<f64>, usize) {
     let mut sum = 0.0;
     let mut count = 0usize;
     for center in centers {
         if let Some(index) = OCTAVE_CENTERS
             .iter()
             .position(|value| (value - center).abs() < 1e-9)
-            && let Some(&delta) = deltas.get(index)
+            && let Some(delta) = delta(index)
             && delta.is_finite()
         {
             sum += delta;
             count += 1;
         }
     }
-    (count > 0).then(|| sum / count as f64)
+    ((count > 0).then(|| sum / count as f64), count)
+}
+
+fn supported_tilt(octave: &BandAnalysis<BandDelta>, legacy: &TiltMetrics) -> TiltValidity {
+    let delta = |index: usize| {
+        octave.bands[index]
+            .delta
+            .value()
+            .filter(|_| !legacy.gated_octaves[index])
+    };
+    // Require at least one supported octave in each declared group.
+    let (low, low_eligible_bands) = octave_center_mean(&TILT_LOW_CENTERS, delta);
+    let (high, high_eligible_bands) = octave_center_mean(&TILT_HIGH_CENTERS, delta);
+    let reason = octave
+        .support
+        .window
+        .reason(1)
+        .unwrap_or(Reason::Unavailable);
+    TiltValidity {
+        low_mean_delta_db: Scalar::from_option(low, reason),
+        high_mean_delta_db: Scalar::from_option(high, reason),
+        tilt_db: Scalar::from_option(low.zip(high).map(|(low, high)| low - high), reason),
+        low_eligible_bands,
+        high_eligible_bands,
+    }
 }
 
 fn tilt_metrics(reference: &[f64], candidate: &[f64], deltas: &[f64]) -> TiltMetrics {
@@ -2641,7 +3137,7 @@ fn tilt_metrics(reference: &[f64], candidate: &[f64], deltas: &[f64]) -> TiltMet
     let gated_flags: Vec<bool> = reference
         .iter()
         .zip(candidate)
-        .map(|(&reference, &candidate)| reference.max(candidate) < peak - 60.0)
+        .map(|(&reference, &candidate)| reference.max(candidate) < peak - BAND_RELATIVE_GATE_DB)
         .collect();
     // Octaves more than 60 dB below the loudest one carry no tilt evidence.
     let gated: Vec<f64> = deltas
@@ -2649,8 +3145,8 @@ fn tilt_metrics(reference: &[f64], candidate: &[f64], deltas: &[f64]) -> TiltMet
         .zip(&gated_flags)
         .map(|(&delta, &gated)| if gated { 0.0 } else { delta })
         .collect();
-    let low_mean = octave_center_mean(&TILT_LOW_CENTERS, &gated);
-    let high_mean = octave_center_mean(&TILT_HIGH_CENTERS, &gated);
+    let low_mean = octave_center_mean(&TILT_LOW_CENTERS, |index| gated.get(index).copied()).0;
+    let high_mean = octave_center_mean(&TILT_HIGH_CENTERS, |index| gated.get(index).copied()).0;
     let tilt = match (low_mean, high_mean) {
         (Some(low), Some(high)) => Some(low - high),
         _ => None,
@@ -2701,7 +3197,7 @@ fn onset_flux(
     buffer: &AudioBuffer,
     cancel: ComparisonCancellation<'_>,
 ) -> Result<Vec<f64>, &'static str> {
-    let rows = log_mel_spectrogram(buffer, 1024, 240, 48, MEL_FMIN, MEL_FMAX, cancel)?;
+    let rows = log_mel_spectrogram(buffer, FLUX_N_FFT, FLUX_HOP, 48, MEL_FMIN, MEL_FMAX, cancel)?;
     let mut flux = Vec::with_capacity(rows.len().saturating_sub(1));
     for pair in rows.windows(2) {
         let mut sum = 0.0;
@@ -2719,18 +3215,28 @@ fn onset_flux(
 fn transient_metrics(
     reference: &AudioBuffer,
     candidate: &AudioBuffer,
+    bandwidth_reason: Option<Reason>,
     cancel: ComparisonCancellation<'_>,
-) -> Result<TransientMetrics, &'static str> {
+) -> Result<(TransientMetrics, Windowed<f64>), &'static str> {
     let reference_flux = onset_flux(reference, cancel)?;
     let candidate_flux = onset_flux(candidate, cancel)?;
     let frames = reference_flux.len().min(candidate_flux.len());
-    if frames < 4 {
-        return Ok(TransientMetrics {
-            frames,
-            reference_flux_mean: None,
-            candidate_flux_mean: None,
-            flux_ratio_db: None,
-        });
+    let window = Window::fft(
+        reference.sample_rate,
+        reference.frames(),
+        FLUX_N_FFT,
+        FLUX_HOP,
+    );
+    if frames < TRANSIENT_MIN_FLUX {
+        return Ok((
+            TransientMetrics {
+                frames,
+                reference_flux_mean: None,
+                candidate_flux_mean: None,
+                flux_ratio_db: None,
+            },
+            Windowed::new(window, 0.0, Some(Reason::InsufficientFrames)),
+        ));
     }
     let reference_mean = reference_flux[..frames].iter().sum::<f64>() / frames as f64;
     let candidate_mean = candidate_flux[..frames].iter().sum::<f64>() / frames as f64;
@@ -2739,12 +3245,16 @@ fn transient_metrics(
     } else {
         None
     };
-    Ok(TransientMetrics {
-        frames,
-        reference_flux_mean: Some(reference_mean),
-        candidate_flux_mean: Some(candidate_mean),
-        flux_ratio_db: ratio,
-    })
+    let reason = bandwidth_reason.or(ratio.is_none().then_some(Reason::BelowFloor));
+    Ok((
+        TransientMetrics {
+            frames,
+            reference_flux_mean: Some(reference_mean),
+            candidate_flux_mean: Some(candidate_mean),
+            flux_ratio_db: ratio,
+        },
+        Windowed::new(window, ratio.unwrap_or_default(), reason),
+    ))
 }
 
 /// MFCC c0..c13 frames standardized per file; compare.py's DTW input.
@@ -2979,6 +3489,10 @@ fn dtw_metrics(
 
 type PitchTrack = (Vec<f64>, Vec<bool>, Vec<f64>);
 
+fn pitch_hop(rate: u32) -> usize {
+    ((PITCH_HOP_S * f64::from(rate)).round() as usize).max(1)
+}
+
 /// YIN-style f0 track: FFT autocorrelation, cumulative-mean normalization.
 fn f0_track(
     buffer: &AudioBuffer,
@@ -2989,11 +3503,11 @@ fn f0_track(
     let mono = buffer.mono();
     let rate = f64::from(buffer.sample_rate);
     let frame = PITCH_FRAME;
-    let hop = ((PITCH_HOP_S * rate).round() as usize).max(1);
+    let hop = pitch_hop(buffer.sample_rate);
     if mono.len() < frame {
         return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
-    let count = 1 + (mono.len() - frame) / hop;
+    let count = complete_frames(mono.len(), frame, hop);
     let mut estimates = vec![f64::NAN; count];
     let mut voiced = vec![false; count];
     let mut clarity = vec![0.0; count];
@@ -3106,7 +3620,7 @@ fn pitch_metrics(
     stems: bool,
     audible: bool,
     cancel: ComparisonCancellation<'_>,
-) -> Result<PitchMetrics, &'static str> {
+) -> Result<(PitchMetrics, Windowed<f64>), &'static str> {
     let (fmin, fmax) = if stems {
         (30.0, 1000.0)
     } else {
@@ -3161,17 +3675,33 @@ fn pitch_metrics(
         median(&absolute_errors)
     };
 
-    let (status, reason) = if !stems {
+    let window = Window::new(
+        reference.sample_rate,
+        reference.frames(),
+        PITCH_FRAME,
+        pitch_hop(reference.sample_rate),
+    );
+    let (status, reason, support_reason) = if !stems {
         (
             "not_applicable",
             Some("full mix is polyphonic; compare a monophonic stem with stems=true"),
+            Some(Reason::Disabled),
         )
     } else if !audible {
-        ("not_applicable", Some("at least one render is near-silent"))
+        (
+            "not_applicable",
+            Some("at least one render is near-silent"),
+            Some(Reason::BelowFloor),
+        )
     } else if errors.len() < PITCH_MIN_COMPARED_FRAMES {
         (
             "not_applicable",
             Some("fewer than 10 frames with confident f0"),
+            Some(
+                window
+                    .reason(PITCH_MIN_COMPARED_FRAMES)
+                    .unwrap_or(Reason::Unavailable),
+            ),
         )
     } else if median_reference_clarity < PITCH_MEDIAN_CLARITY_GATE
         || median_candidate_clarity < PITCH_MEDIAN_CLARITY_GATE
@@ -3179,16 +3709,18 @@ fn pitch_metrics(
         (
             "not_applicable",
             Some("weak periodicity (polyphonic or sub-heavy source)"),
+            Some(Reason::Unavailable),
         )
     } else if median_abs_errors > PITCH_MAX_MEDIAN_CENTS {
         (
             "not_applicable",
             Some("octave/harmonic ambiguity (median |cents| > 1200)"),
+            Some(Reason::Unavailable),
         )
     } else {
-        ("ok", None)
+        ("ok", None, None)
     };
-    let visible = status == "ok";
+    let visible = support_reason.is_none();
     let median_or_none = |values: &[f64]| -> Option<f64> {
         if visible && !values.is_empty() {
             Some(median(values))
@@ -3196,7 +3728,7 @@ fn pitch_metrics(
             None
         }
     };
-    Ok(PitchMetrics {
+    let metrics = PitchMetrics {
         f0_range_hz: [fmin, fmax],
         status: status.to_string(),
         reason: reason.map(str::to_string),
@@ -3224,7 +3756,13 @@ fn pitch_metrics(
         } else {
             None
         },
-    })
+    };
+    let support = Windowed::new(
+        window,
+        metrics.median_abs_cents_error.unwrap_or_default(),
+        support_reason,
+    );
+    Ok((metrics, support))
 }
 
 /// Relative first-8 harmonic levels (dB re H1) of the detected bass f0.
@@ -3374,14 +3912,16 @@ fn component(term: Option<f64>, weight: f64) -> ScoreComponent {
     }
 }
 
-// Pipeline context passed straight through from the caller.
-#[allow(clippy::too_many_arguments)]
-fn weighted_distance(terms: &[Option<f64>], weights: &[f64]) -> f64 {
-    let available: f64 = terms
+fn eligible_weight(terms: &[Option<f64>], weights: &[f64]) -> f64 {
+    terms
         .iter()
         .zip(weights)
         .filter_map(|(term, weight)| term.map(|_| *weight))
-        .sum();
+        .sum()
+}
+
+fn weighted_distance(terms: &[Option<f64>], weights: &[f64]) -> f64 {
+    let available = eligible_weight(terms, weights);
     if available <= 0.0 {
         return 0.0;
     }
@@ -3391,6 +3931,40 @@ fn weighted_distance(terms: &[Option<f64>], weights: &[f64]) -> f64 {
         .filter_map(|(term, weight)| term.map(|value| *weight * value))
         .sum::<f64>()
         / available
+}
+
+fn absolute_term(value: f64, scale: f64) -> f64 {
+    (value.abs() / scale).min(1.0)
+}
+
+fn distance_term(value: f64, scale: f64) -> f64 {
+    (value / scale).min(1.0)
+}
+
+#[allow(clippy::manual_clamp)]
+fn clamped_distance_term(value: f64, scale: f64) -> f64 {
+    // NaN saturates to the top of the range here.
+    (value / scale).min(1.0).max(0.0)
+}
+
+fn envelope_score_term(value: f64) -> f64 {
+    1.0 - value.clamp(0.0, 1.0)
+}
+
+fn body_score_term(low: f64, mid: f64) -> f64 {
+    0.5 * (absolute_term(low, BODY_SCALE_DB) + absolute_term(mid, BODY_SCALE_DB))
+}
+
+fn score_label(value: f64) -> &'static str {
+    if value >= 90.0 {
+        "close"
+    } else if value >= 75.0 {
+        "audible differences"
+    } else if value >= 50.0 {
+        "clearly different"
+    } else {
+        "broken / very different"
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3406,61 +3980,46 @@ fn score(
     harmonics: &HarmonicProfile,
     transient: &TransientMetrics,
     onset: &OnsetMetrics,
+    silent: bool,
     warnings: &mut Vec<String>,
 ) -> Score {
-    let silent = level.reference.rms_dbfs < SILENCE_DBFS
-        || level.candidate.rms_dbfs < SILENCE_DBFS
-        || level.reference.peak_dbfs < SILENCE_DBFS
-        || level.candidate.peak_dbfs < SILENCE_DBFS;
     let spectral_db = log_mel.mean_abs_delta_db_level_matched;
     let lufs_delta = match (level.delta.integrated_lufs, level.delta.rms_dbfs) {
         (Some(value), _) => value.abs(),
         (None, Some(value)) => value.abs(),
         (None, None) => 0.0,
     };
-    // NaN saturates to the top of the range here; `clamp` would propagate it.
-    #[allow(clippy::manual_clamp)]
-    let spectral_term = (spectral_db / SPECTRAL_SCALE_DB).min(1.0).max(0.0);
-    #[allow(clippy::manual_clamp)]
-    let level_term = (lufs_delta / LEVEL_SCALE_LU).min(1.0).max(0.0);
-    let envelope_term = match envelope.correlation {
-        Some(value) => 1.0 - value.clamp(0.0, 1.0),
-        None => 0.0,
-    };
-    let body_term = Some(
-        0.5 * ((body.low.rms_delta_db.abs() / BODY_SCALE_DB).min(1.0)
-            + (body.mid.rms_delta_db.abs() / BODY_SCALE_DB).min(1.0)),
-    );
+    let spectral_term = clamped_distance_term(spectral_db, SPECTRAL_SCALE_DB);
+    let level_term = clamped_distance_term(lufs_delta, LEVEL_SCALE_LU);
+    let envelope_term = envelope.correlation.map_or(0.0, envelope_score_term);
+    let body_term = Some(body_score_term(
+        body.low.rms_delta_db,
+        body.mid.rms_delta_db,
+    ));
     let tilt_term = tilt
         .tilt_db
-        .map(|value| (value.abs() / TILT_SCALE_DB).min(1.0));
+        .map(|value| absolute_term(value, TILT_SCALE_DB));
     let crest_term = level
         .delta
         .crest_db
-        .map(|value| (value.abs() / CREST_SCALE_DB).min(1.0))
-        .unwrap_or(0.0);
+        .map_or(0.0, |value| absolute_term(value, CREST_SCALE_DB));
     let transient_term = transient
         .flux_ratio_db
-        .map(|value| (value.abs() / FLUX_SCALE_DB).min(1.0))
-        .unwrap_or(0.0);
+        .map_or(0.0, |value| absolute_term(value, FLUX_SCALE_DB));
     let crest_attack_term = Some(crest_term);
-    let harmonic_term = if harmonics.status == "ok" {
-        harmonics
-            .distance_db
-            .map(|value| (value / HARMONIC_SCALE_DB).min(1.0))
-    } else {
-        None
-    };
+    let harmonic_term = harmonics
+        .distance_db
+        .map(|value| distance_term(value, HARMONIC_SCALE_DB));
     let mfcc_term = mfcc
         .mean_cosine_distance
-        .map(|value| (value / MFCC_SCALE).min(1.0));
-    let third_term = third_octave_rms(third)
+        .map(|value| distance_term(value, MFCC_SCALE));
+    let third_term = third_octave_rms(third, None)
         .1
-        .map(|value| (value / THIRD_OCTAVE_SCALE_DB).min(1.0));
+        .map(|value| distance_term(value, THIRD_OCTAVE_SCALE_DB));
     let lsd_term = Some(lsd_score_term(lsd.level_matched_db));
     let onset_term = onset
         .onset_strength_median_db
-        .map(|value| (value.abs() / ONSET_SCALE_DB).min(1.0));
+        .map(|value| absolute_term(value, ONSET_SCALE_DB));
     let density_term = if onset.reference_count == 0 && onset.candidate_count == 0 {
         Some(0.0)
     } else if onset.reference_count < DENSITY_MIN_EVENTS
@@ -3471,7 +4030,7 @@ fn score(
         Some(
             onset
                 .density_ratio_db
-                .map(|value| (value.abs() / DENSITY_SCALE_DB).min(1.0))
+                .map(|value| absolute_term(value, DENSITY_SCALE_DB))
                 .unwrap_or(1.0),
         )
     };
@@ -3513,18 +4072,9 @@ fn score(
         warnings
             .push("headline score pinned to 0 because at least one render is near-silent".into());
     }
-    let label = if value >= 90.0 {
-        "close"
-    } else if value >= 75.0 {
-        "audible differences"
-    } else if value >= 50.0 {
-        "clearly different"
-    } else {
-        "broken / very different"
-    };
     Score {
         value,
-        label: label.to_string(),
+        label: score_label(value).into(),
         legacy_value,
         previous_value,
         spectral: component(terms[0], SCORE_WEIGHTS[0]),
@@ -3610,6 +4160,8 @@ pub fn compare_buffers_cancellable(
         channels: reference.channel_count(),
         duration_s: reference.duration_s(),
     };
+    let mut reference_geometry = SourceGeometry::new(reference);
+    let mut candidate_geometry = SourceGeometry::new(candidate);
     let candidate_source_sample_rate = candidate.sample_rate;
     let mut candidate_info = FileInfo {
         path: candidate_path.to_string(),
@@ -3658,9 +4210,9 @@ pub fn compare_buffers_cancellable(
     }
 
     cancel.check()?;
-    let reference_level = level_metrics_cancellable(reference, cancel)?;
+    let (reference_level, reference_level_support) = level_metrics_cancellable(reference, cancel)?;
     cancel.check()?;
-    let candidate_level = level_metrics_cancellable(candidate, cancel)?;
+    let (candidate_level, candidate_level_support) = level_metrics_cancellable(candidate, cancel)?;
     let delta = LevelDelta {
         peak_dbfs: Some(candidate_level.peak_dbfs - reference_level.peak_dbfs),
         rms_dbfs: Some(candidate_level.rms_dbfs - reference_level.rms_dbfs),
@@ -3675,7 +4227,20 @@ pub fn compare_buffers_cancellable(
     };
 
     cancel.check()?;
-    let (alignment, lag_samples) = estimate_alignment(reference, candidate, stems, cancel)?;
+    let grid_ceiling = f64::from(reference.sample_rate) * 0.5;
+    let shared_ceiling = f64::from(candidate_source_sample_rate.min(reference.sample_rate)) * 0.5;
+    let mel_ceiling = MEL_FMAX.min(grid_ceiling);
+    let mel_reason = if shared_ceiling <= MEL_FMIN {
+        Some(Reason::OutOfBand)
+    } else if shared_ceiling < mel_ceiling {
+        Some(Reason::PartialBand)
+    } else {
+        None
+    };
+    let lsd_reason = (shared_ceiling < grid_ceiling).then_some(Reason::PartialBand);
+    let (alignment, alignment_support) =
+        estimate_alignment(reference, candidate, stems, mel_reason, cancel)?;
+    let lag_samples = alignment.lag_samples;
     if alignment.confidence == "low" {
         warnings.push(
             "weak alignment evidence; global lag forced to 0 ms and comparison uses the overlap"
@@ -3696,6 +4261,12 @@ pub fn compare_buffers_cancellable(
     if frames < 1024 {
         return Err("aligned overlap is shorter than one analysis window".into());
     }
+    reference_geometry.set_comparison_span(reference, (-lag_samples).max(0) as usize, frames);
+    candidate_geometry.set_comparison_span(candidate, lag_samples.max(0) as usize, frames);
+    let ceiling_hz = [
+        reference_geometry.nyquist_ceiling_hz,
+        candidate_geometry.nyquist_ceiling_hz,
+    ];
     let aligned_reference = AudioBuffer {
         sample_rate: reference.sample_rate,
         channels: aligned_reference
@@ -3712,37 +4283,91 @@ pub fn compare_buffers_cancellable(
     };
 
     cancel.check()?;
-    let sample = sample_metrics(&aligned_reference, &aligned_candidate);
+    let (sample, sample_support) = sample_metrics(&aligned_reference, &aligned_candidate);
     cancel.check()?;
-    let log_mel = log_mel_distance(&aligned_reference, &aligned_candidate, cancel)?;
+    let (log_mel, log_mel_support) =
+        log_mel_distance(&aligned_reference, &aligned_candidate, mel_reason, cancel)?;
     cancel.check()?;
-    let envelope = envelope_correlation(&aligned_reference, &aligned_candidate);
+    let (envelope, envelope_support) = envelope_correlation(&aligned_reference, &aligned_candidate);
     cancel.check()?;
-    let body = body_metrics(&aligned_reference, &aligned_candidate, cancel)?;
+    let (body, body_support) =
+        body_metrics(&aligned_reference, &aligned_candidate, ceiling_hz, cancel)?;
     cancel.check()?;
-    let (octave_reference, octave_candidate, octave_deltas) =
-        octave_delta(&aligned_reference, &aligned_candidate, cancel)?;
-    let tilt = tilt_metrics(&octave_reference, &octave_candidate, &octave_deltas);
+    let (octave, octave_support) = band_table(
+        &aligned_reference,
+        &aligned_candidate,
+        &OCTAVE_CENTERS,
+        std::f64::consts::SQRT_2,
+        ceiling_hz,
+        cancel,
+    )?;
+    let tilt = tilt_metrics(&octave.reference_db, &octave.candidate_db, &octave.delta_db);
+    let tilt_support = supported_tilt(&octave_support, &tilt);
     cancel.check()?;
-    let third_octave = third_octave_table(&aligned_reference, &aligned_candidate, cancel)?;
+    let (third_octave, third_support) =
+        third_octave_table(&aligned_reference, &aligned_candidate, ceiling_hz, cancel)?;
+    let (third_raw, third_matched, eligible_bands) =
+        third_octave_rms(&third_octave, Some(&third_support.bands));
+    let third_reason = third_support
+        .support
+        .window
+        .reason(1)
+        .unwrap_or(Reason::Unavailable);
+    let third_support = ThirdOctaveValidity {
+        octave: third_support,
+        rms_db: Scalar::from_option(third_raw, third_reason),
+        level_matched_rms_db: Scalar::from_option(third_matched, third_reason),
+        eligible_bands,
+        minimum_eligible_bands: THIRD_OCTAVE_MIN_BANDS,
+    };
     cancel.check()?;
-    let mfcc = mfcc_metrics(&aligned_reference, &aligned_candidate, cancel)?;
+    let (mfcc, mfcc_support) =
+        mfcc_metrics(&aligned_reference, &aligned_candidate, mel_reason, cancel)?;
     cancel.check()?;
-    let lsd = lsd_metrics(&aligned_reference, &aligned_candidate, cancel)?;
+    let (lsd, lsd_support) =
+        lsd_metrics(&aligned_reference, &aligned_candidate, lsd_reason, cancel)?;
     cancel.check()?;
     let harmonics = harmonic_profile(&aligned_reference, &aligned_candidate, cancel)?;
+    let harmonic_window = Window::fft(reference.sample_rate, frames, HARMONIC_N_FFT, HARMONIC_HOP);
+    let harmonic_reason = harmonic_window
+        .reason(HARMONIC_MIN_FRAMES)
+        .or(
+            (shared_ceiling <= HARMONIC_F0_RANGE.1 * HARMONIC_COUNT as f64)
+                .then_some(Reason::PartialBand),
+        )
+        .or(harmonics
+            .distance_db
+            .is_none()
+            .then_some(Reason::Unavailable));
+    let harmonic_support = Windowed::new(
+        harmonic_window,
+        harmonics.distance_db.unwrap_or_default(),
+        harmonic_reason,
+    );
     cancel.check()?;
-    let transient = transient_metrics(&aligned_reference, &aligned_candidate, cancel)?;
+    let (transient, transient_support) =
+        transient_metrics(&aligned_reference, &aligned_candidate, mel_reason, cancel)?;
     cancel.check()?;
-    let onset = onset_metrics(&aligned_reference, &aligned_candidate, cancel)?;
+    let (onset, onset_support) =
+        onset_metrics(&aligned_reference, &aligned_candidate, mel_reason, cancel)?;
     let audible = reference_level.rms_dbfs >= SILENCE_DBFS
         && candidate_level.rms_dbfs >= SILENCE_DBFS
         && reference_level.peak_dbfs >= SILENCE_DBFS
         && candidate_level.peak_dbfs >= SILENCE_DBFS;
+    let near_silent = reference_level.rms_dbfs < SILENCE_DBFS
+        || candidate_level.rms_dbfs < SILENCE_DBFS
+        || reference_level.peak_dbfs < SILENCE_DBFS
+        || candidate_level.peak_dbfs < SILENCE_DBFS;
     cancel.check()?;
     let dtw = dtw_metrics(&aligned_reference, &aligned_candidate, stems, cancel)?;
+    let dtw_window = Window::fft(reference.sample_rate, frames, DTW_N_FFT, DTW_HOP);
+    let dtw_reason = dtw_window
+        .reason(2)
+        .or(mel_reason)
+        .or(dtw.path_cost.is_none().then_some(Reason::Unavailable));
+    let dtw_support = Windowed::new(dtw_window, dtw.clone(), dtw_reason);
     cancel.check()?;
-    let pitch = pitch_metrics(
+    let (pitch, pitch_support) = pitch_metrics(
         &aligned_reference,
         &aligned_candidate,
         stems,
@@ -3767,16 +4392,34 @@ pub fn compare_buffers_cancellable(
         &harmonics,
         &transient,
         &onset,
+        near_silent,
         &mut warnings,
     );
-    if score.value > 0.0 {
-        if level.reference.rms_dbfs < SILENCE_DBFS || level.reference.peak_dbfs < SILENCE_DBFS {
-            warnings.push("reference is near-silent; most metrics are undefined".into());
-        }
-        if level.candidate.rms_dbfs < SILENCE_DBFS || level.candidate.peak_dbfs < SILENCE_DBFS {
-            warnings
-                .push("candidate is near-silent; envelope and spectral metrics are weak".into());
-        }
+    let validity_metrics = CompareMetricsValidity {
+        level: CompareLevelValidity::new(reference_level_support, candidate_level_support),
+        alignment: alignment_support,
+        sample: sample_support,
+        envelope_correlation: envelope_support,
+        log_mel: log_mel_support,
+        lsd: lsd_support,
+        mfcc: mfcc_support,
+        octave: octave_support,
+        body: body_support,
+        tilt: tilt_support,
+        third_octave: third_support,
+        transient: transient_support,
+        onset: onset_support,
+        harmonics: harmonic_support,
+        dtw: dtw_support,
+        pitch: pitch_support,
+    };
+    let coverage_score = CoverageScore::new(&validity_metrics, near_silent);
+    if coverage_score.eligible_count < SCORE_WEIGHTS.len() {
+        warnings.push(format!(
+            "measurement validity score uses {} of {} eligible components",
+            coverage_score.eligible_count,
+            SCORE_WEIGHTS.len()
+        ));
     }
     if pitch.status != "ok" {
         warnings.push(format!(
@@ -3808,6 +4451,14 @@ pub fn compare_buffers_cancellable(
         pitch,
         score,
         warnings,
+        measurement_validity: CompareMeasurementValidity {
+            schema: SCHEMA,
+            aligned_pcm_frames: frames,
+            reference: reference_geometry,
+            candidate: candidate_geometry,
+            metrics: validity_metrics,
+            score: coverage_score,
+        },
     })
 }
 
@@ -3855,6 +4506,356 @@ fn lsd_score_term(level_matched_db: f64) -> f64 {
 mod tests {
     use super::*;
 
+    fn validity_noise(sample_rate: u32, frames: usize, gain: f64) -> AudioBuffer {
+        let mut state = 123_u32;
+        let channel: Vec<_> = (0..frames)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (f64::from(state) / f64::from(u32::MAX) - 0.5) * 0.2 * gain
+            })
+            .collect();
+        AudioBuffer {
+            sample_rate,
+            channels: vec![channel.clone(), channel],
+        }
+    }
+
+    #[test]
+    fn measurement_validity_distinguishes_windows_floors_and_disabled_peaks() {
+        let schema = "oc.audio_measurement_validity.v1";
+        for rate in [44_100, 48_000] {
+            for frames in [rate as usize / 5, 16_383, 16_384, 16_385] {
+                let buffer = validity_noise(rate, frames, 1.0);
+                let wire = serde_json::to_value(analyze_buffer("noise", &buffer)).unwrap();
+                let validity = &wire["measurement_validity"];
+                let octave = &validity["metrics"]["octave"];
+                let peaks = &validity["metrics"]["spectral_peaks"];
+                let rms = &validity["metrics"]["rms_dbfs"];
+                let complete = frames >= 16_384;
+                assert_eq!(validity["schema"], schema);
+                assert_eq!(validity["pcm_frames"], frames);
+                assert_eq!(octave["fft_size"], 16_384);
+                assert_eq!(octave["hop_frames"], 8_192);
+                assert_eq!(octave["analysis_frame_count"], u32::from(complete));
+                assert_eq!(octave["valid"], complete);
+                assert_eq!(peaks["valid"], complete);
+                assert_eq!(rms["valid"], true);
+                assert_eq!(rms["value"], wire["level"]["rms_dbfs"]);
+                assert!(rms["value"].as_f64().unwrap() > -30.0);
+                assert_eq!(wire["octave"]["energy_db"].as_array().unwrap().len(), 10);
+                if complete {
+                    let high = &octave["bands"][9];
+                    assert_eq!(high["center_hz"], 16_000.0);
+                    if rate == 44_100 {
+                        assert_eq!(high["reason"], "partial_band");
+                        assert_eq!(high["observed_hz"][1], 22_050.0);
+                        assert!(high["coverage"].as_f64().unwrap() < 1.0);
+                    } else {
+                        assert_eq!(high["valid"], true);
+                        assert_eq!(high["coverage"], 1.0);
+                    }
+                } else {
+                    assert_eq!(octave["reason"], "insufficient_frames");
+                    assert_eq!(peaks["reason"], "insufficient_frames");
+                    assert_eq!(octave.get("value"), Some(&serde_json::Value::Null));
+                    assert!(!wire["warnings"].as_array().unwrap().is_empty());
+                }
+            }
+        }
+
+        let silence = validity_noise(48_000, 16_384, 0.0);
+        let wire = serde_json::to_value(analyze_buffer("silence", &silence)).unwrap();
+        let metrics = &wire["measurement_validity"]["metrics"];
+        assert_eq!(metrics["octave"]["analysis_frame_count"], 1);
+        assert_eq!(metrics["octave"]["bands"][0]["reason"], "below_floor");
+        assert_eq!(metrics["octave"]["bands"][0]["upper_bound_db"], -120.0);
+        assert_eq!(metrics["spectral_peaks"]["reason"], "below_floor");
+        assert_eq!(wire["level"]["integrated_lufs"], serde_json::Value::Null);
+
+        let disabled =
+            serde_json::to_value(analyze_buffer_with_peaks("silence", &silence, 0)).unwrap();
+        assert_eq!(
+            disabled["measurement_validity"]["metrics"]["spectral_peaks"]["reason"],
+            "disabled"
+        );
+        assert_eq!(disabled["spectral_peaks"]["peaks"], serde_json::json!([]));
+
+        let mut mono = validity_noise(16_000, 16_384, 1.0);
+        mono.channels.truncate(1);
+        let wire = serde_json::to_value(analyze_buffer("mono", &mono)).unwrap();
+        let metrics = &wire["measurement_validity"]["metrics"];
+        assert_eq!(metrics["stereo"]["reason"], "missing_channel");
+        assert_eq!(metrics["octave"]["bands"][9]["reason"], "out_of_band");
+        assert_eq!(metrics["octave"]["bands"][9]["coverage"], 0.0);
+    }
+
+    #[test]
+    fn measurement_validity_masks_short_comparisons_and_keeps_measured_zero() {
+        for rate in [44_100, 48_000] {
+            for frames in [1_024, 2_047, rate as usize / 5, rate as usize / 2] {
+                let reference = validity_noise(rate, frames, 1.0);
+                let candidate = validity_noise(rate, frames, 0.5);
+                let report = compare_buffers(
+                    "reference",
+                    &reference,
+                    "candidate",
+                    &candidate,
+                    CompareOptions::default(),
+                )
+                .unwrap();
+                assert_eq!(report.alignment.lag_samples, 0);
+                assert!((report.level.delta.rms_dbfs.unwrap() + 6.0206).abs() < 0.01);
+                assert!(report.score.value.is_finite());
+                let wire = serde_json::to_value(report).unwrap();
+                let validity = &wire["measurement_validity"];
+                let metrics = &validity["metrics"];
+                let components = &validity["score"]["components"];
+                assert!(wire.get("valid").is_none());
+                assert_eq!(validity["schema"], "oc.audio_measurement_validity.v1");
+                assert_eq!(validity["aligned_pcm_frames"], frames);
+                assert_eq!(metrics["log_mel"]["valid"], frames >= 2_048);
+                assert_eq!(metrics["lsd"]["valid"], frames >= 2_048);
+                assert_eq!(metrics["mfcc"]["valid"], frames >= 2_560);
+                assert_eq!(
+                    wire["third_octave"]["delta_db"].as_array().unwrap().len(),
+                    30
+                );
+                let third = &metrics["third_octave"];
+                assert_eq!(third["bands"].as_array().unwrap().len(), 30);
+                for key in ["body", "tilt", "third_octave"] {
+                    assert_eq!(metrics[key]["valid"], frames >= 16_384);
+                    if frames < 16_384 {
+                        assert_eq!(metrics[key]["reason"], "insufficient_frames");
+                        assert_eq!(components[key].get("term"), Some(&serde_json::Value::Null));
+                    }
+                }
+                if frames < 16_384 {
+                    assert_eq!(
+                        third["bands"][0]["delta"].get("value"),
+                        Some(&serde_json::Value::Null)
+                    );
+                    // The compatibility payload still carries its numeric placeholder.
+                    assert_eq!(wire["third_octave"]["delta_db"][0], 0.0);
+                } else {
+                    let delta = third["bands"][0]["delta"]["value"].as_f64().unwrap();
+                    assert!((delta + 6.0206).abs() < 0.01);
+                }
+                if frames < 2_048 {
+                    for key in ["spectral", "lsd"] {
+                        assert_eq!(components[key].get("term"), Some(&serde_json::Value::Null));
+                    }
+                }
+                if frames == 1_024 {
+                    assert_eq!(
+                        components["density"].get("term"),
+                        Some(&serde_json::Value::Null)
+                    );
+                }
+            }
+
+            let source = validity_noise(rate, rate as usize / 2, 1.0);
+            let report =
+                compare_buffers("left", &source, "right", &source, CompareOptions::default())
+                    .unwrap();
+            let wire = serde_json::to_value(report).unwrap();
+            let delta =
+                &wire["measurement_validity"]["metrics"]["third_octave"]["bands"][0]["delta"];
+            assert_eq!(delta["valid"], true);
+            assert_eq!(delta.get("value"), Some(&serde_json::json!(0.0)));
+        }
+    }
+
+    #[test]
+    fn measurement_validity_preserves_floor_bounds_and_score_coverage() {
+        let short_silence = validity_noise(48_000, 1_024, 0.0);
+        let report = compare_buffers(
+            "silence",
+            &short_silence,
+            "silence",
+            &short_silence,
+            CompareOptions::default(),
+        )
+        .unwrap();
+        let masked = &report.measurement_validity.score;
+        assert_eq!(masked.eligible_count, 0);
+        assert_eq!(masked.eligible_weight, 0.0);
+        assert_eq!(masked.value, None);
+        assert_eq!(report.score.value, 0.0);
+
+        let silence = validity_noise(48_000, 2_048, 0.0);
+        let report = compare_buffers(
+            "silence",
+            &silence,
+            "silence",
+            &silence,
+            CompareOptions::default(),
+        )
+        .unwrap();
+        let onset = &report.measurement_validity.metrics.onset;
+        assert_eq!(onset.reference_count.value, Some(0));
+        assert_eq!(onset.candidate_count.value, Some(0));
+        assert_eq!(onset.density_ratio_db.value(), None);
+        assert_eq!(
+            report.measurement_validity.score.components["density"].term,
+            Some(0.0)
+        );
+
+        let signal = validity_noise(48_000, 9_600, 1.0);
+        let attenuated = validity_noise(48_000, 9_600, 0.5);
+        let report = compare_buffers(
+            "signal",
+            &signal,
+            "attenuated",
+            &attenuated,
+            CompareOptions::default(),
+        )
+        .unwrap();
+        let validity = &report.measurement_validity;
+        let masked = &validity.score;
+        assert!(masked.eligible_weight > 0.0 && masked.eligible_weight < masked.total_weight);
+        let terms: Vec<_> = masked
+            .components
+            .values()
+            .filter(|component| component.eligible)
+            .collect();
+        let expected_weight: f64 = terms.iter().map(|component| component.weight).sum();
+        let weighted_terms: f64 = terms
+            .iter()
+            .map(|component| component.term.unwrap() * component.weight)
+            .sum();
+        assert_eq!(terms.len(), masked.eligible_count);
+        assert!((masked.eligible_weight - expected_weight).abs() < 1e-12);
+        assert!(
+            (masked.value.unwrap() - 100.0 * (1.0 - weighted_terms / expected_weight)).abs()
+                < 1e-12
+        );
+        assert_eq!(masked.components["level"].term, Some(1.0));
+        assert_eq!(masked.components["body"].term, None);
+        assert!((validity.metrics.body.peak.bands[0].delta.value().unwrap() + 6.0206).abs() < 0.01);
+        assert_eq!(report.body.low.peak_delta_db, Some(0.0));
+        for historical_score in [
+            report.score.value,
+            report.score.previous_value,
+            report.score.legacy_value,
+        ] {
+            assert!(historical_score.is_finite());
+        }
+
+        let signal = validity_noise(48_000, 24_000, 1.0);
+        let silence = validity_noise(48_000, 24_000, 0.0);
+        for (reference, candidate, floor_on_reference) in
+            [(&silence, &signal, true), (&signal, &silence, false)]
+        {
+            let report = compare_buffers(
+                "reference",
+                reference,
+                "candidate",
+                candidate,
+                CompareOptions::default(),
+            )
+            .unwrap();
+            let metrics = &report.measurement_validity.metrics;
+            let delta = &metrics.third_octave.octave.bands[0].delta;
+            assert_eq!(delta.reason(), Some(Reason::BelowFloor));
+            assert_eq!(delta.value(), None);
+            let bound = if floor_on_reference {
+                assert_eq!(delta.upper_bound_db, None);
+                delta.lower_bound_db.unwrap()
+            } else {
+                assert_eq!(delta.lower_bound_db, None);
+                -delta.upper_bound_db.unwrap()
+            };
+            assert!(bound > 0.0);
+            assert_eq!(metrics.lsd.measurement.reason, Some(Reason::BelowFloor));
+            assert_eq!(
+                report.measurement_validity.score.components["body"].term,
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn measurement_validity_keeps_native_and_aligned_geometry() {
+        let reference = validity_noise(48_000, 24_000, 1.0);
+        let candidate = validity_noise(44_100, 22_050, 1.0);
+        let report = compare_buffers(
+            "reference",
+            &reference,
+            "candidate",
+            &candidate,
+            CompareOptions {
+                allow_mismatch: true,
+                ..CompareOptions::default()
+            },
+        )
+        .unwrap();
+        let validity = &report.measurement_validity;
+        let candidate = &validity.candidate;
+        assert_eq!(candidate.sample_rate_hz, 44_100);
+        assert_eq!(candidate.pcm_frames, 22_050);
+        assert_eq!(candidate.comparison_sample_rate_hz, 48_000);
+        assert_eq!(candidate.level_pcm_frames, 24_000);
+        assert_eq!(candidate.nyquist_ceiling_hz, 22_050.0);
+        assert_eq!(candidate.source_bandwidth_hz, None);
+        assert_eq!(
+            candidate.aligned_start_frame,
+            report.alignment.lag_samples.max(0) as usize
+        );
+        assert_eq!(
+            validity.reference.aligned_start_frame,
+            (-report.alignment.lag_samples).max(0) as usize
+        );
+        for geometry in [&validity.reference, candidate] {
+            assert_eq!(
+                geometry.aligned_end_frame_exclusive - geometry.aligned_start_frame,
+                validity.aligned_pcm_frames
+            );
+        }
+        let high = &validity.metrics.octave.bands[9];
+        assert_eq!(high.reference_coverage.coverage, 1.0);
+        assert!(high.candidate_coverage.coverage < 1.0);
+        assert_eq!(high.candidate_coverage.observed_hz.unwrap()[1], 22_050.0);
+        assert_eq!(high.delta.reason(), Some(Reason::PartialBand));
+        assert_eq!(
+            validity.metrics.lsd.measurement.reason,
+            Some(Reason::PartialBand)
+        );
+        assert_eq!(validity.metrics.tilt.high_eligible_bands, 2);
+        assert!(validity.metrics.tilt.tilt_db.measurement.valid);
+    }
+
+    #[test]
+    fn measurement_validity_rejects_a_band_between_bins() {
+        let window = Window::fft(48_000, 16_384, 16_384, 8_192);
+        let empty = BandCoverage::new([40.0, 41.0], window, 24_000.0);
+        assert_eq!(empty.observed_hz, None);
+        assert_eq!(empty.coverage, 0.0);
+        assert_eq!(empty.reason(), Some(Reason::OutOfBand));
+        let containing_bin = BandCoverage::new([40.0, 41.1], window, 24_000.0);
+        assert_eq!(containing_bin.coverage, 1.0);
+    }
+
+    #[test]
+    fn measurement_validity_level_windows_use_meter_hops() {
+        for rate in [44_100, 48_000] {
+            let boundary = rate as usize * 2 / 5;
+            for frames in [boundary - 1, boundary] {
+                let (level, support) =
+                    level_window_measurement_validity(&validity_noise(rate, frames, 1.0));
+                let integrated = support.metrics.level.unwrap().integrated_lufs;
+                assert_eq!(integrated.window.sample_rate_hz, 48_000);
+                assert_eq!(integrated.window.window_frames, 19_200);
+                assert_eq!(integrated.window.hop_frames, 4_800);
+                assert_eq!(
+                    integrated.window.analysis_frame_count,
+                    usize::from(frames == boundary)
+                );
+                assert_eq!(integrated.reading.value(), level.integrated_lufs);
+                assert_eq!(integrated.reading.measurement.valid, frames == boundary);
+            }
+        }
+    }
+
     #[test]
     fn lsd_score_term_preserves_nonfinite_and_boundary_behavior() {
         for (input, expected) in [
@@ -3877,8 +4878,9 @@ mod tests {
     #[test]
     fn short_alignment_search_cannot_run_past_its_frames() {
         let onset = [0.0, 0.8, 0.1, 0.3, 0.9, 0.0];
-        let (correlation, lag) =
-            best_shift(&onset, &onset, 150, ComparisonCancellation::default()).unwrap();
+        let FluxShift {
+            correlation, lag, ..
+        } = best_shift(&onset, &onset, 150, ComparisonCancellation::default()).unwrap();
         assert_eq!(lag, 0);
         assert!((correlation - 1.0).abs() < 1e-12);
     }
@@ -4114,13 +5116,13 @@ mod tests {
     #[test]
     fn stereo_correlation_and_mid_side_track_phase() {
         let left = sine_buffer(1000.0, 0.5, 1.0, 48_000).channels.remove(0);
-        let same = stereo_metrics(&stereo(left.clone(), left.clone()));
+        let (same, _) = stereo_metrics(&stereo(left.clone(), left.clone()));
         assert!((same.correlation.unwrap() - 1.0).abs() < 1e-9);
         let inverted = stereo(left.clone(), left.iter().map(|value| -value).collect());
-        let metrics = stereo_metrics(&inverted);
+        let (metrics, _) = stereo_metrics(&inverted);
         assert!((metrics.correlation.unwrap() + 1.0).abs() < 1e-9);
         assert!(metrics.mid_side_ratio_db.unwrap() < -50.0);
-        let mono = super::stereo_metrics(&sine_buffer(1000.0, 0.5, 1.0, 48_000));
+        let (mono, _) = super::stereo_metrics(&sine_buffer(1000.0, 0.5, 1.0, 48_000));
         assert!(mono.correlation.is_none());
     }
 
@@ -4138,7 +5140,7 @@ mod tests {
             sample_rate: rate,
             channels: vec![channel],
         };
-        let (silence_regions, sections) = silence_and_sections(&buffer);
+        let (silence_regions, sections, _, _) = silence_and_sections(&buffer);
         assert_eq!(sections.len(), 1, "{sections:?}");
         assert!((sections[0].start_s - 0.5).abs() < 0.03, "{sections:?}");
         assert!((sections[0].end_s - 1.0).abs() < 0.03, "{sections:?}");
@@ -4247,6 +5249,7 @@ mod tests {
             &input,
             &input,
             false,
+            None,
             ComparisonCancellation::new(&cancelled),
         );
         assert_eq!(result.unwrap_err(), "Audio comparison cancelled");
@@ -4276,17 +5279,17 @@ mod tests {
         };
         let cancel = ComparisonCancellation::new(&stop);
         assert!(matches!(
-            mfcc_metrics(&input, &input, cancel),
+            mfcc_metrics(&input, &input, None, cancel),
             Err("Audio comparison cancelled")
         ));
         checks.set(0);
         assert!(matches!(
-            lsd_metrics(&input, &input, cancel),
+            lsd_metrics(&input, &input, None, cancel),
             Err("Audio comparison cancelled")
         ));
         checks.set(0);
         assert!(matches!(
-            third_octave_table(&input, &input, cancel),
+            third_octave_table(&input, &input, [24_000.0; 2], cancel),
             Err("Audio comparison cancelled")
         ));
         checks.set(0);
@@ -4296,12 +5299,12 @@ mod tests {
         ));
         checks.set(0);
         assert!(matches!(
-            onset_metrics(&input, &input, cancel),
+            onset_metrics(&input, &input, None, cancel),
             Err("Audio comparison cancelled")
         ));
         checks.set(0);
         assert!(
-            matches!(body_metrics(&input, &input, cancel), Err(error) if error == "Audio comparison cancelled")
+            matches!(body_metrics(&input, &input, [24_000.0; 2], cancel), Err(error) if error == "Audio comparison cancelled")
         );
     }
 

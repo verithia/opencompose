@@ -5,6 +5,7 @@ use super::{AudioBuffer, ComparisonCancellation};
 use rustfft::algorithm::{BluesteinsAlgorithm, Radix4};
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftDirection, FftPlanner};
+use std::ops::Range;
 use std::sync::Arc;
 
 type FftPlan = Arc<dyn Fft<f64>>;
@@ -72,17 +73,32 @@ impl BodyFft {
         })
     }
 
+    /// The half-open bin range follows the exact-length transform's grid.
+    pub(super) fn band_bins(rate: u32, frames: usize, edges: [f64; 2]) -> Range<usize> {
+        let bin_hz = f64::from(rate) / frames as f64;
+        let bins = frames / 2 + 1;
+        let bin_at_or_above = |hz: f64| {
+            // The multiply matches the transform's frequency test at edges.
+            let mut bin = ((hz / bin_hz).ceil() as usize).min(bins);
+            if bin > 0 && ((bin - 1) as f64) * bin_hz >= hz {
+                bin -= 1;
+            }
+            if bin < bins && (bin as f64) * bin_hz < hz {
+                bin += 1;
+            }
+            bin
+        };
+        bin_at_or_above(edges[0])..bin_at_or_above(edges[1])
+    }
+
     /// Peak of a brick-wall FFT band split over all channels.
     pub(super) fn band_peak(
         &mut self,
         buffer: &AudioBuffer,
-        low_hz: f64,
-        high_hz: f64,
+        bins: &Range<usize>,
         cancel: ComparisonCancellation<'_>,
     ) -> Result<f64, &'static str> {
         let frames = buffer.frames();
-        let bins = frames / 2 + 1;
-        let bin_hz = f64::from(buffer.sample_rate) / frames as f64;
         let scale = 1.0 / frames as f64;
         let mut peak = 0.0_f64;
         for channel in &buffer.channels {
@@ -99,8 +115,7 @@ impl BodyFft {
                 if bin.is_multiple_of(4_096) {
                     cancel.check()?;
                 }
-                let hz = bin as f64 * bin_hz;
-                if bin >= bins || hz < low_hz || hz >= high_hz {
+                if !bins.contains(&bin) {
                     *slot = Complex::new(0.0, 0.0);
                 }
             }

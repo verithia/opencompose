@@ -76,7 +76,7 @@ inline_window_schema!(InlineTransientWindow, TransientWindow);
 inline_window_schema!(InlineBeatGridWindow, BeatGridWindow);
 
 typed_arguments! {
-    /// Analyze audio levels, spectrum and silence for a WAV or decoded media file.
+    /// Analyze audio levels, spectrum and silence for a WAV or decoded media file. Read measurement_validity (oc.audio_measurement_validity.v1) for levels, spectrum and mono fold. Check valid, value, reasons and band coverage before drawing conclusions. A missing or floor-limited value may have a bound. Zero is evidence only when valid.
     pub struct AnalyzeArgs => AudioAnalyze {
         #[schemars(description = "Absolute audio file path, e.g. from render_range or a conversation reference") ]
         pub path: String,
@@ -114,7 +114,7 @@ typed_arguments! {
         #[schemars(description = "Optional .ocp path to read tempo and time_signature from when the WAV is not a render_range output") ]
         pub project: Option<String>,
     }
-    /// Compare two audio files (WAV or supported compressed media such as MP3/FLAC) using shared comparison definitions: LUFS delta, per-octave and body deltas, envelope and waveform correlation, max sample difference, level-matched log-mel error, tilt, crest/attack, bass harmonics and headline score. Compressed media is decoded to stereo at its native sample rate. For a passage, specify duration (up to 30 seconds) and independent reference_start and candidate_start in source seconds. A passage must fit both files. Passage comparisons resample the candidate to the reference rate by default and report comparison_sample_rate. Set allow_mismatch=false to require equal rates and frame counts. Whole-file comparisons are strict by default. Set listen=true with a 0.4–8 second passage to receive two level-matched listening copies when measurable. They preserve source timing; the report verifies the actual delivered PCM. The listening comparison is labeled, so it is open rather than blind.
+    /// Compare two audio files (WAV or supported compressed media such as MP3/FLAC) using shared comparison definitions: LUFS delta, per-octave and body deltas, envelope and waveform correlation, max sample difference, level-matched log-mel error, tilt, crest/attack, bass harmonics and headline score. Compressed media is decoded to stereo at its native sample rate. For a passage, specify duration (up to 30 seconds) and independent reference_start and candidate_start in source seconds. A passage must fit both files. Passage comparisons resample the candidate to the reference rate by default and report comparison_sample_rate. Set allow_mismatch=false to require equal rates and frame counts. Whole-file comparisons are strict by default. Set listen=true with a 0.4–8 second passage to receive two level-matched listening copies when measurable. They preserve source timing; the report verifies the actual delivered PCM. The listening comparison is labeled, so it is open rather than blind. Use measurement_validity (oc.audio_measurement_validity.v1) to check aligned frames, band coverage and exact or bounded deltas. Its score reports eligible weight and uses supported terms. The top-level score retains the historical definition.
     pub struct CompareArgs => AudioCompare {
         #[schemars(description = "Reference audio file path (WAV, MP3, FLAC, or other supported media)") ]
         pub reference: String,

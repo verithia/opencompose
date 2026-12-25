@@ -3,7 +3,7 @@ id: audition-and-listen
 title: Audition and listen
 when: You need to know how a section sounds, not only how loud it measures.
 category: render
-version: 11
+version: 12
 tools: [render_range, audition_range, project_get, audition_clip_source, audio_analyze, audio_compare, separate_stems]
 ---
 Start with the full mix, then name one audible issue and its passage. Read diagnose-a-sound to isolate its cause.
@@ -30,6 +30,8 @@ After eight windows shorter than one bar (and under 4 s) on one project revision
 
 ## Evidence and delivery
 Match playback levels where possible. Metric normalization does not level-match the delivered audio.
-16 kHz mono cannot certify stereo width or full-band detail. Check stereo if supported, then check mono.
+Use a full-rate stereo render for stereo and full-band measurements. For retained files, check the actual rate, channels and frame count in `source_render_format`.
+Read `measurement_validity` before using an analysis or comparison value. Check per-band coverage, and treat a masked value as unavailable even if a legacy field shows zero.
+Use the versioned score with its eligible weight when judging a comparison from supported measurements.
 If delivery fails, use audio_analyze with a retained render path. Never claim to hear measured-only audio.
 Read review-a-complete-arrangement for sequential coverage. Report a failed stage explicitly.

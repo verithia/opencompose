@@ -566,7 +566,21 @@ The report contains:
 | `spectral_peaks` | Mean-power local maxima: `frequency_hz` (parabolic interpolation), `level_db`, `relative_db` to the loudest peak, and the STFT `resolution_hz` |
 | `stereo` | L/R correlation and mid/side ratio (null for mono) |
 | `silence`, `sections` | 20 ms RMS windows below −60 dBFS / sounding runs |
+| `measurement_validity` | Versioned support, exact readings, measurement bounds and band coverage |
 | `warnings` | Mono input and other caveats |
+
+Check `measurement_validity.schema` for `oc.audio_measurement_validity.v1`
+before you interpret a reading. In `metrics`, use the numeric `value` of a
+reading with `valid: true`. A measured zero stays numeric. An unavailable
+reading has `value: null` and a `reason`. Treat `upper_bound_db` and
+`lower_bound_db` as limits. Without a recognized schema, support is unknown.
+
+Check each band's `nominal_hz`, `observed_hz` and `coverage` alongside its
+reading. A full octave measurement needs a complete analysis window and the
+whole nominal band. The default octave window needs 16,384 PCM frames, about
+341 ms at 48 kHz. A 200 ms passage can still yield peak and RMS readings.
+The support data distinguishes too few frames, a disabled peak scan
+(`top_peaks: 0`), band limits and a measured value below the reporting floor.
 
 The level numbers are reused, not re-derived: `audio_analyze` calls
 `level_metrics`, `measure_stereo_interleaved` and `true_peak_dbfs` from
@@ -587,6 +601,11 @@ both levels and the loss in dB. A mono reading at the reported floor makes the
 loss a lower bound. A stereo reading at the floor makes loss undefined.
 The passage must fit in the file and span 0.5–30 seconds. Use only one of
 `mono_fold`, `level_window`, `beat_grid` and `transients` per call.
+
+Use `measurement_validity.metrics.mono_fold.bands` for coverage across all
+requested bands, including those outside the full-band table below. Its
+`delta` gives stereo power minus folded mono power. Level windows also report
+support for their readings under `measurement_validity.metrics`.
 
 The mono-fold payload contains:
 
@@ -702,7 +721,8 @@ Result highlights:
   table with deltas, MFCC c1–c13 cosine distances, and broadband/level-matched
   LSD. All three are score terms, not just diagnostics.
 * `sample` — `max_abs_difference` on the aligned overlap, the time and channel
-  where it happens, and the Pearson `correlation` of the mono mix.
+  where it happens, and the Pearson `correlation` of the mono mix. Maximum
+  sample difference covers the channel indices present in both inputs.
 * `envelope_correlation`, `log_mel`, `alignment` — the existing similarity
   metrics and the detected lag.
 * `dtw` — banded DTW over the aligned overlap: `mean_abs_warp_ms`,
@@ -720,11 +740,37 @@ Result highlights:
   `onset.reference_count`, `candidate_count`, `reference_density_per_s`,
   `candidate_density_per_s`, `density_ratio_db`, `paired_count`,
   `onset_strength_median_db` and the best-lag flux correlation. The onset term
-  is alignment-invariant per-attack strength; density is events/s and is N/A
-  below 5 attacks per side.
-* `score` — the 0–100 heuristic and its components. `value` is the v1.3.0
+  measures per-attack strength. Density is events/s and its score usually
+  requires at least five attacks per side. If both supported detectors find
+  zero attacks, the sidecar can count a `zero_event_match` in the score while
+  the exact density ratio stays null. Onset lag uses the historical
+  `reported_lattice_hz` of 200 Hz. To get the physical duration of a flux step,
+  divide the hop in frames by the analysis sample rate in Hz.
+* `score` — the historical 0–100 heuristic and its components. `value` is the v1.3.0
   formula, `previous_value` the v1.2.0 formula on the same measurements, and
   `legacy_value` the pre-1.1 three-term formula. Each component in the result reports its weight.
+
+Use `measurement_validity.metrics` for measurement evidence. The report keeps
+pre-alignment level readings and records `aligned_pcm_frames` for the aligned
+measurements. An exact band delta needs supported readings over comparable
+edges on both sides. Resampling cannot recover content beyond the source
+rate's Nyquist limit. Check each side's geometry and the band's coverage before
+you draw a conclusion from a delta.
+
+Read `measurement_validity.score.value` for a 0–100 score from eligible terms.
+The score normalizes by eligible weight. Read `eligible_weight / total_weight`
+and `eligible_count` alongside it so you can compare the coverage of two
+scores. A score with zero eligible terms is null. Inspect `components` for
+each term's eligibility and `silence_rule` for a silence adjustment. Keep a
+consistent score definition when comparing with historical results.
+
+The body term needs both supported RMS band deltas. Tilt needs at least one
+eligible octave in each frequency group. Third-octave shape needs at least
+two comparable bands after the relative level gate.
+
+In the panel, a truncated result can carry a compact
+`measurement_validity_preview`. Use `read_toolcall` with `tool_call_id` to
+page the full result for individual bands, bounds and score terms.
 
 When no output path is supplied, the WAV goes to bounded audition scratch
 storage. Keep a durable explicit output path if another workflow depends on the

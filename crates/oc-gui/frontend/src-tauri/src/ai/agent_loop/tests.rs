@@ -4,6 +4,7 @@
 use super::*;
 use crate::ai::sessions::Store;
 use crate::ai::sessions::turns::check_pairing;
+use crate::tool_registry::ToolId;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
@@ -246,7 +247,7 @@ impl Host for Fake {
             .unwrap_or_else(|| Ok(json!({"role":"assistant","content":"done"})))
     }
 
-    async fn call(&self, tool: &str, args: &Value, _cancel: &Cancel) -> Result<Dispatched, Value> {
+    async fn call(&self, tool: &str, args: &Value, cancel: &Cancel) -> Result<Dispatched, Value> {
         let mut world = self.world();
         world.calls.push(tool.to_owned());
         if world.steer_on_tool.as_deref() == Some(tool) {
@@ -265,6 +266,17 @@ impl Host for Fake {
         if let Some(state) = &self.clips {
             drop(world);
             return self.call_clips(state, tool, args);
+        }
+        if let Some(id @ (ToolId::AudioAnalyze | ToolId::AudioCompare)) = ToolId::parse(tool) {
+            drop(world);
+            let flag = cancel.flag();
+            return crate::agent_tools::audio_analysis::dispatch_cancellable(
+                id,
+                args,
+                Some(flag.as_ref()),
+            )
+            .map(Dispatched::from)
+            .map_err(|error| json!({"error": error}));
         }
         let previous = world.revision;
         let before = world.dsl.clone();
@@ -1171,6 +1183,92 @@ fn a_large_result_is_paged_only_inside_its_conversation() {
     assert_eq!(results[0].1["result_truncated"], true);
     assert_eq!(results[1].1["text"], "xxxxx");
     assert!(results::with_results(|store| store.page("elsewhere", "big", None, None)).is_err());
+}
+
+#[test]
+fn measurement_validity_survives_bounded_agent_results_and_paging() {
+    let fake = Fake::new(vec![]);
+    let file = fake._root.path().join("short.wav");
+    let mut noise = 123_u32;
+    let samples: Vec<_> = (0..9_600)
+        .map(|_| {
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (noise as f32 / u32::MAX as f32 - 0.5) * 0.2
+        })
+        .collect();
+    std::fs::write(
+        &file,
+        oc_engine::wav::mono_wav_bytes(&samples, 48_000).unwrap(),
+    )
+    .unwrap();
+    let args = json!({"reference": file, "candidate": file});
+    let call = |id: &str, name: &str, args: &Value| {
+        json!({
+            "role": "assistant", "content": null,
+            "tool_calls": [{
+                "id": id, "type": "function",
+                "function": {"name": name, "arguments": args.to_string()},
+            }],
+        })
+    };
+    fake.world().replies.extend([
+        Ok(call("short-comparison", "audio_compare", &args)),
+        Ok(call(
+            "page-comparison",
+            "read_toolcall",
+            &json!({
+                "id": "short-comparison", "limit": wire::MAX_READ_CHARS
+            }),
+        )),
+    ]);
+    let outcome = block_on(fake.run(SessionPermission::Write));
+    assert!(!outcome.failed);
+
+    let saved = fake.saved();
+    let row = saved
+        .iter()
+        .find(|m| m["tool_call_id"] == "short-comparison")
+        .unwrap();
+    let content = row["content"].as_str().unwrap();
+    assert!(content.chars().count() <= wire::MAX_SENT_CHARS);
+    let result: Value = serde_json::from_str(content).unwrap();
+    assert_eq!(result["result_truncated"], true);
+    assert_eq!(result["tool_failed"], false);
+    assert!(result.get("preview").is_none());
+    let summary = &result["measurement_validity_preview"];
+    assert_eq!(summary["aligned_pcm_frames"], 9_600);
+    assert_eq!(summary["reference"]["sample_rate_hz"], 48_000);
+    assert_eq!(
+        summary["metrics"]["level"]["delta"]["rms_dbfs"]["value"],
+        0.0
+    );
+    let third_octave = &summary["metrics"]["third_octave"];
+    assert_eq!(third_octave["reason"], "insufficient_frames");
+    assert!(third_octave.get("bands").is_none());
+    assert!(summary["score"]["eligible_weight"].as_f64().unwrap() > 0.0);
+
+    let sha = row["result_sha"].as_str().unwrap();
+    let raw = fake
+        .store
+        .stored_result(&fake.session, sha)
+        .unwrap()
+        .unwrap();
+    let report: Value = serde_json::from_str(&raw).unwrap();
+    let bands = report["measurement_validity"]["metrics"]["third_octave"]["bands"]
+        .as_array()
+        .unwrap();
+    assert_eq!(bands.len(), 30);
+    assert_eq!(bands[0]["delta"].get("value"), Some(&Value::Null));
+    let page = fake
+        .results()
+        .into_iter()
+        .find(|(id, _)| id == "page-comparison")
+        .unwrap()
+        .1;
+    assert_eq!(
+        page["text"].as_str().unwrap(),
+        raw.chars().take(wire::MAX_READ_CHARS).collect::<String>()
+    );
 }
 
 #[test]

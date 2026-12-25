@@ -39,6 +39,25 @@ function number(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+function measurementValidity(value: unknown): RecordValue | null {
+  const validity = record(value);
+  return validity?.schema === "oc.audio_measurement_validity.v1" ? validity : null;
+}
+
+function measuredNumber(metric: unknown): number | null {
+  const reading = record(metric);
+  return reading?.valid === true ? number(reading.value) : null;
+}
+
+function measuredRows(metric: unknown): RecordValue[] {
+  const reading = record(metric);
+  return reading?.valid === true ? rowsOf(reading.value) ?? [] : [];
+}
+
+function readingText(value: number | null, unit = ""): string {
+  return value === null ? "—" : `${formatNumber(value)}${unit ? ` ${unit}` : ""}`;
+}
+
 function scalar(value: unknown): value is Scalar {
   return value === null || typeof value === "string" || typeof value === "number" || typeof value === "boolean";
 }
@@ -624,32 +643,39 @@ function AudioResult(props: { value: RecordValue }) {
   );
 }
 
-function Spectrum(props: { value: RecordValue }) {
-  const centers = createMemo(() => Array.isArray(props.value.centers_hz) ? props.value.centers_hz.map(Number) : []);
-  const energy = createMemo(() => Array.isArray(props.value.energy_db) ? props.value.energy_db.map(Number) : []);
+function Spectrum(props: { bands: RecordValue[] }) {
+  const bands = createMemo(() => props.bands.flatMap((band) => {
+    const center = number(band.center_hz);
+    return center === null ? [] : [{ center, value: measuredNumber(band) }];
+  }));
+  const measured = createMemo(() => bands().flatMap(({ value }) => value === null ? [] : [value]));
   const bounds = createMemo(() => {
-    const values = energy().filter(Number.isFinite);
-    if (values.length === 0) return { min: 0, max: 1 };
-    const min = Math.min(...values);
-    const max = Math.max(...values);
+    const min = Math.min(...measured());
+    const max = Math.max(...measured());
     return { min, max: max === min ? min + 1 : max };
   });
   return (
-    <Show when={energy().length > 0}>
-      <div class="ai-tool-spectrum" aria-label={i18n.t("ai.tool.spectrum")}>
-        <For each={energy()}>{(value, index) => {
-          const normalized = () => (value - bounds().min) / (bounds().max - bounds().min);
-          return (
-            <div class="ai-tool-spectrum-bar" title={`${formatNumber(centers()[index()] ?? 0)} Hz · ${formatNumber(value)} dB`}>
-              <span style={{ height: `${Math.max(2, normalized() * 100)}%` }} />
+    <>
+      <Show when={measured().length > 0}>
+        <div class="ai-tool-spectrum" aria-label={i18n.t("ai.tool.spectrum")}>
+          <For each={bands()}>{({ center, value }) => (
+            <div class="ai-tool-spectrum-bar" title={`${formatNumber(center)} Hz · ${value === null ? i18n.t("ai.result.measurementUnavailable") : readingText(value, "dB")}`}>
+              <Show when={value !== null}>
+                <span style={{ height: `${Math.max(2, (value! - bounds().min) * 100 / (bounds().max - bounds().min))}%` }} />
+              </Show>
             </div>
-          );
-        }}</For>
-      </div>
-      <div class="ai-tool-spectrum-scale">
-        <For each={centers()}>{(center) => <span>{center >= 1000 ? `${formatNumber(center / 1000)}k` : formatNumber(center)}</span>}</For>
-      </div>
-    </Show>
+          )}</For>
+        </div>
+        <div class="ai-tool-spectrum-scale">
+          <For each={bands()}>{({ center }) => <span>{center >= 1000 ? `${formatNumber(center / 1000)}k` : formatNumber(center)}</span>}</For>
+        </div>
+      </Show>
+      <Show when={measured().length < bands().length || bands().length === 0}>
+        <div class="ai-tool-warning">{bands().length === 0
+          ? i18n.t("ai.result.measurementUnavailable")
+          : i18n.t("ai.result.bandCoverage", { measured: measured().length, total: bands().length })}</div>
+      </Show>
+    </>
   );
 }
 
@@ -735,15 +761,55 @@ function TransientEvidenceView(props: { path: string; evidence: RecordValue }) {
 
 function LevelWindowView(props: { value: RecordValue; window: RecordValue }) {
   const level = () => record(props.value.level) ?? {};
+  const validity = createMemo(() => measurementValidity(props.value.measurement_validity));
+  const metrics = () => record(validity()?.metrics);
+  const levelText = (key: string, unit: string) => readingText(
+    validity() ? measuredNumber(metrics()?.[key]) : number(level()[key]), unit,
+  );
   return (
     <>
       <Stats items={[
         { label: label("file"), value: cell(props.value.path) },
         { label: label("window"), value: `${number(props.window.start_s)?.toFixed(3)}–${number(props.window.end_s)?.toFixed(3)} s` },
-        { label: label("peak"), value: `${cell(level().peak_dbfs)} dBFS` },
-        { label: "RMS", value: `${cell(level().rms_dbfs)} dBFS` },
-        { label: label("crest"), value: `${cell(level().crest_db)} dB` },
+        { label: label("peak"), value: levelText("peak_dbfs", "dBFS") },
+        { label: label("RMS dB"), value: levelText("rms_dbfs", "dBFS") },
+        { label: label("crest"), value: levelText("crest_db", "dB") },
       ]} />
+      <Show when={!validity()}><div class="ai-tool-warning">{i18n.t("ai.result.measurementUnknown")}</div></Show>
+      <Warnings value={props.value.warnings} />
+    </>
+  );
+}
+
+function MonoFoldView(props: { value: RecordValue }) {
+  const validity = createMemo(() => measurementValidity(props.value.measurement_validity));
+  const window = () => record(props.value.window);
+  const bands = createMemo(() => {
+    const fold = record(record(validity()?.metrics)?.mono_fold);
+    return (rowsOf(fold?.bands) ?? []).map((band) => {
+      const loss = record(band.delta);
+      const exact = measuredNumber(loss);
+      const lower = number(loss?.lower_bound_db);
+      return {
+        center_hz: number(band.center_hz),
+        loss_db: exact === null && lower !== null ? `≥ ${formatNumber(lower)}` : exact,
+      };
+    });
+  });
+  return (
+    <>
+      <Stats items={[
+        { label: label("file"), value: cell(props.value.path) },
+        { label: label("window"), value: `${number(window()?.start_s)?.toFixed(3)}–${number(window()?.end_s)?.toFixed(3)} s` },
+      ]} />
+      <Show when={validity()} fallback={<div class="ai-tool-warning">{i18n.t("ai.result.measurementUnknown")}</div>}>
+        <Section title={i18n.t("ai.result.monoFoldLoss")}>
+          <DataTable rows={bands()} columns={[
+            { key: "center_hz", label: "Hz", numeric: true },
+            { key: "loss_db", label: "dB", numeric: true },
+          ]} />
+        </Section>
+      </Show>
       <Warnings value={props.value.warnings} />
     </>
   );
@@ -752,19 +818,21 @@ function LevelWindowView(props: { value: RecordValue; window: RecordValue }) {
 function AnalysisView(props: { value: RecordValue }) {
   const level = createMemo(() => record(props.value.level) ?? {});
   const stereo = createMemo(() => record(props.value.stereo) ?? {});
-  const octave = createMemo(() => record(props.value.octave) ?? {});
-  const peaks = createMemo(() => {
-    const list = record(props.value.spectral_peaks)?.peaks;
-    return Array.isArray(list) ? list.filter((item): item is RecordValue => record(item) !== null) : [];
-  });
-  const silence = createMemo(() => {
-    const list = props.value.silence;
-    return Array.isArray(list) ? list.filter((item): item is RecordValue => record(item) !== null) : [];
-  });
-  const sections = createMemo(() => {
-    const list = props.value.sections;
-    return Array.isArray(list) ? list.filter((item): item is RecordValue => record(item) !== null) : [];
-  });
+  const validity = createMemo(() => measurementValidity(props.value.measurement_validity));
+  const metrics = createMemo(() => record(validity()?.metrics));
+  const metricText = (key: string, unit: string, legacy: unknown = level()[key]) => readingText(
+    validity() ? measuredNumber(metrics()?.[key]) : number(legacy), unit,
+  );
+  const stereoText = (key: string, unit = "") => readingText(
+    validity() ? measuredNumber(record(metrics()?.stereo)?.[key]) : number(stereo()[key]), unit,
+  );
+  const octaveBands = createMemo(() => rowsOf(record(metrics()?.octave)?.bands) ?? []);
+  const peaks = createMemo(() => measuredRows(metrics()?.spectral_peaks));
+  const regionRows = (key: "silence" | "sections") => !validity() || measuredNumber(metrics()?.[key]) !== null
+    ? rowsOf(props.value[key]) ?? []
+    : [];
+  const silence = createMemo(() => regionRows("silence"));
+  const sections = createMemo(() => regionRows("sections"));
   return (
     <>
       <Stats items={[
@@ -772,18 +840,20 @@ function AnalysisView(props: { value: RecordValue }) {
         { label: label("duration"), value: `${formatNumber(number(props.value.duration_s) ?? 0)} s` },
         { label: label("sample rate"), value: `${number(props.value.sample_rate) ?? "—"} Hz` },
         { label: label("channels"), value: String(number(props.value.channels) ?? "—") },
-        { label: label("peak"), value: `${formatNumber(number(level().peak_dbfs) ?? 0)} dBFS` },
-        { label: label("true peak"), value: `${formatNumber(number(props.value.true_peak_dbfs) ?? 0)} dBFS` },
-        { label: "RMS", value: `${formatNumber(number(level().rms_dbfs) ?? 0)} dBFS` },
-        { label: label("crest"), value: `${formatNumber(number(level().crest_db) ?? 0)} dB` },
-        { label: label("integrated"), value: number(level().integrated_lufs) === null ? "—" : `${formatNumber(number(level().integrated_lufs) ?? 0)} LUFS` },
-        { label: label("stereo corr"), value: number(stereo().correlation) === null ? "—" : formatNumber(number(stereo().correlation) ?? 0) },
-        { label: label("mid/side"), value: number(stereo().mid_side_ratio_db) === null ? "—" : `${formatNumber(number(stereo().mid_side_ratio_db) ?? 0)} dB` },
+        { label: label("peak"), value: metricText("peak_dbfs", "dBFS") },
+        { label: label("true peak"), value: metricText("true_peak_dbfs", "dBFS", props.value.true_peak_dbfs) },
+        { label: label("RMS dB"), value: metricText("rms_dbfs", "dBFS") },
+        { label: label("crest"), value: metricText("crest_db", "dB") },
+        { label: label("integrated"), value: metricText("integrated_lufs", "LUFS") },
+        { label: label("stereo corr"), value: stereoText("correlation") },
+        { label: label("mid/side"), value: stereoText("mid_side_ratio_db", "dB") },
       ]} />
       <Show when={string(props.value.path)} keyed>
         {(path) => <AudioCard path={path} />}
       </Show>
-      <Section title={i18n.t("ai.tool.spectrum")}><Spectrum value={octave()} /></Section>
+      <Show when={validity()} fallback={<div class="ai-tool-warning">{i18n.t("ai.result.measurementUnknown")}</div>}>
+        <Section title={i18n.t("ai.tool.spectrum")}><Spectrum bands={octaveBands()} /></Section>
+      </Show>
       <Show when={peaks().length}>
         <Section title={label("spectral peaks")} count={peaks().length}>
           <DataTable rows={peaks()} columns={[
@@ -898,45 +968,39 @@ function NotesView(props: { value: RecordValue }) {
   );
 }
 
-function ScoreCard(props: { value: RecordValue }) {
-  const score = createMemo(() => record(props.value.score) ?? {});
-  const value = createMemo(() => number(score().value) ?? 0);
-  const components = createMemo(() => Object.entries(score())
-    .filter(([, item]) => record(item) !== null && number(record(item)!.term) !== null)
-    .map(([key, item]) => {
-      const component = record(item)!;
-      return {
-        term: label(key),
-        term_value: number(component.term),
-        weight: number(component.weight),
-        contribution: number(component.contribution),
-      };
-    }));
+function ScoreCard(props: { score: RecordValue | null; historical: boolean }) {
+  const value = () => number(props.score?.value);
+  const coverage = createMemo(() => {
+    const eligible = number(props.score?.eligible_weight);
+    const total = number(props.score?.total_weight);
+    return !props.historical && eligible !== null && total !== null && total > 0
+      ? formatNumber(eligible * 100 / total)
+      : null;
+  });
   return (
-    <>
-      <div class="ai-tool-score">
-        <div class="ai-tool-score-value">{formatNumber(value() * 100)}%</div>
-        <div class="ai-tool-score-track"><span style={{ width: `${Math.max(0, Math.min(1, value())) * 100}%` }} /></div>
-        <div class="ai-tool-score-label">{string(score().label) || i18n.t("ai.tool.score")}</div>
-      </div>
-      <Show when={components().length}>
-        <Section title={label("score components")} count={components().length}>
-          <DataTable rows={components()} columns={[
-            { key: "term", label: label("term") },
-            { key: "term_value", label: label("value"), numeric: true },
-            { key: "weight", label: label("weight"), numeric: true },
-            { key: "contribution", label: label("contribution"), numeric: true },
-          ]} />
-        </Section>
+    <div class="ai-tool-score">
+      <div class="ai-tool-score-label">{i18n.t(props.historical ? "ai.result.historicalScore" : "ai.result.measuredScore")}</div>
+      <div class="ai-tool-score-value">{value() === null ? i18n.t("ai.result.measurementUnavailable") : `${formatNumber(value()!)}%`}</div>
+      <Show when={!props.historical && value() !== null}>
+        <div class="ai-tool-score-track"><span style={{ width: `${Math.max(0, Math.min(100, value()!))}%` }} /></div>
       </Show>
-    </>
+      <Show when={coverage() !== null}>
+        <div class="ai-tool-score-label">{i18n.t("ai.result.scoreCoverage", { percent: coverage()! })}</div>
+      </Show>
+    </div>
   );
 }
 
 function CompareView(props: { value: RecordValue }) {
-  const alignment = createMemo(() => record(props.value.alignment) ?? {});
-  const level = createMemo(() => record(props.value.level) ?? {});
-  const warnings = () => props.value.warnings;
+  const validity = createMemo(() => measurementValidity(props.value.measurement_validity));
+  const metrics = createMemo(() => record(validity()?.metrics));
+  const alignment = () => record(metrics()?.alignment);
+  const level = () => record(validity() ? metrics()?.level : props.value.level);
+  const levelReading = (side: "reference" | "candidate" | "delta", key: string) => {
+    const reading = record(level()?.[side])?.[key];
+    return validity() ? measuredNumber(reading) : number(reading);
+  };
+  const thirdOctaves = createMemo(() => rowsOf(record(metrics()?.third_octave)?.bands) ?? []);
   const listening = createMemo(() => record(props.value.listening));
   const passage = (side: "reference" | "candidate") => {
     const window = record(props.value.window);
@@ -953,17 +1017,30 @@ function CompareView(props: { value: RecordValue }) {
   };
   return (
     <>
-      <Show when={props.value.listening_only !== true}><ScoreCard value={props.value} /></Show>
+      <Show when={props.value.listening_only !== true}>
+        <Show when={validity() || record(props.value.score)}>
+          <ScoreCard score={record(validity() ? validity()?.score : props.value.score)} historical={!validity()} />
+        </Show>
+        <Show when={!validity()}><div class="ai-tool-warning">{i18n.t("ai.result.measurementUnknown")}</div></Show>
+      </Show>
       <Stats items={[
         { label: label("reference"), value: source("reference") },
         { label: label("candidate"), value: source("candidate") },
         ...(props.value.listening_only === true ? [] : [
-          { label: label("lag"), value: `${formatNumber(number(alignment().lag_ms) ?? 0)} ms` },
-          { label: label("alignment"), value: statusLabel(string(alignment().confidence)) || "—" },
-          { label: label("spectral corr"), value: formatNumber(number(alignment().spectral_corr) ?? 0) },
-          { label: label("aligned"), value: `${formatNumber(number(props.value.aligned_duration_s) ?? 0)} s` },
-          { label: label("ref LUFS"), value: `${formatNumber(number(record(level().reference)?.integrated_lufs) ?? 0)}` },
-          { label: label("cand LUFS"), value: `${formatNumber(number(record(level().candidate)?.integrated_lufs) ?? 0)}` },
+          { label: label("lag"), value: readingText(measuredNumber(alignment()?.lag_ms), "ms") },
+          { label: label("alignment"), value: statusLabel(string(record(alignment()?.value)?.confidence)) || "—" },
+          { label: label("spectral corr"), value: readingText(measuredNumber(alignment()?.spectral_corr)) },
+          { label: label("aligned"), value: readingText(number(props.value.aligned_duration_s), "s") },
+          { label: label("ref LUFS"), value: readingText(levelReading("reference", "integrated_lufs")) },
+          { label: label("cand LUFS"), value: readingText(levelReading("candidate", "integrated_lufs")) },
+          { label: i18n.t("ai.result.rmsDifference"), value: readingText(levelReading("delta", "rms_dbfs"), "dB") },
+          ...(thirdOctaves().length === 0 ? [] : [{
+            label: i18n.t("ai.result.thirdOctaveCoverage"),
+            value: i18n.t("ai.result.bandCoverage", {
+              measured: thirdOctaves().filter((band) => measuredNumber(band.delta) !== null).length,
+              total: thirdOctaves().length,
+            }),
+          }]),
         ]),
       ]} />
       <Show when={passage("reference") && passage("candidate")}>
@@ -991,8 +1068,7 @@ function CompareView(props: { value: RecordValue }) {
           </Show>
         </Section>}
       </Show>
-      <AutoView value={Object.fromEntries(Object.entries(props.value).filter(([key]) => !["score", "alignment", "reference", "candidate", "level", "window", "listening", "listening_only"].includes(key)))} />
-      <Warnings value={warnings()} />
+      <Warnings value={props.value.warnings} />
     </>
   );
 }
@@ -1325,21 +1401,20 @@ function SnapshotReceipt(props: { value: RecordValue }) {
 }
 
 /**
- * A result the loop bounded to 8 000 characters. The backend keeps the full
- * payload in memory for the conversation that produced it, so the view asks
- * for it; after a restart only the summary and the preview remain.
+ * Ask for the bounded full result behind the summary. The owning conversation
+ * can recover it from the running call or the saved result hash.
  */
-function TruncatedResult(props: { tool: string; value: RecordValue; args?: string; sessionId?: string; resultSha?: string }) {
+function TruncatedResult(props: { tool: string; value: RecordValue; args?: string; sessionId?: string; resultSha?: string; raw?: string }) {
+  const request = createMemo(() => {
+    const id = string(props.value.tool_call_id);
+    return props.sessionId && (id || props.resultSha) ? { session: props.sessionId, id, sha: props.resultSha } : null;
+  });
   const [full] = createResource(
-    () => {
-      const id = string(props.value.tool_call_id);
-      return props.sessionId && (id || props.resultSha)
-        ? { session: props.sessionId, id, sha: props.resultSha }
-        : null;
-    },
+    request,
     ({ session, id, sha }) => aiApi.toolResult(session, id, sha).catch(() => null),
   );
   const parsed = createMemo<unknown>(() => {
+    if (!request() || full.loading) return undefined;
     const text = full();
     if (!text) return undefined;
     try {
@@ -1350,31 +1425,56 @@ function TruncatedResult(props: { tool: string; value: RecordValue; args?: strin
   });
   const recovered = createMemo(() => record(parsed()));
   const recoveredRows = createMemo(() => rowsOf(parsed()));
+  const preview = createMemo(() => measurementValidity(props.value.measurement_validity_preview));
+  const previewMetrics = () => record(preview()?.metrics);
+  const previewRms = () => props.tool === "audio_compare"
+    ? record(record(previewMetrics()?.level)?.delta)?.rms_dbfs
+    : previewMetrics()?.rms_dbfs;
   return (
-    <Show when={parsed() !== undefined} fallback={
-      <>
-        <Stats items={[
-          { label: i18n.t("ai.tool.status"), value: props.value.tool_failed ? i18n.t("ai.activity.failed") : i18n.t("ai.tool.status") },
-          { label: label("characters"), value: String(number(props.value.original_characters) ?? "—") },
-          { label: label("tracks"), value: String(number(props.value.track_count) ?? "—") },
-          { label: label("revision"), value: String(number(props.value.revision) ?? "—") },
-          { label: label("dirty"), value: yesNo(!!props.value.dirty) },
-        ]} />
-        <div class="ai-tool-warning">{i18n.t("ai.tool.truncated")}</div>
-        <Show when={string(props.value.preview)}>
-          <details class="ai-tool-nested" open>
-            <summary>{label("preview")}</summary>
-            <AiToolContent content={string(props.value.preview)} />
-          </details>
-        </Show>
-      </>
+    <Show when={props.raw === undefined} fallback={
+      <Show when={parsed() !== undefined} fallback={<AiToolContent content={props.raw!} />}>
+        <CodeBlock language="JSON" text={full()!} />
+      </Show>
     }>
-      <Show when={recovered()} fallback={
-        <Show when={recoveredRows()} fallback={<PrimitiveResult value={parsed()} />}>
-          <ArrayTool tool={props.tool} rows={recoveredRows()!} />
+      <Show when={parsed() !== undefined} fallback={
+        <Show when={preview()} fallback={
+          <>
+            <Stats items={[
+              { label: i18n.t("ai.tool.status"), value: props.value.tool_failed ? i18n.t("ai.activity.failed") : i18n.t("ai.tool.status") },
+              { label: label("characters"), value: String(number(props.value.original_characters) ?? "—") },
+              { label: label("tracks"), value: String(number(props.value.track_count) ?? "—") },
+              { label: label("revision"), value: String(number(props.value.revision) ?? "—") },
+              { label: label("dirty"), value: yesNo(!!props.value.dirty) },
+            ]} />
+            <div class="ai-tool-warning">{i18n.t("ai.tool.truncated")}</div>
+            <Show when={string(props.value.preview)}>
+              <details class="ai-tool-nested" open>
+                <summary>{label("preview")}</summary>
+                <AiToolContent content={string(props.value.preview)} />
+              </details>
+            </Show>
+          </>
+        }>
+          <Show when={props.tool === "audio_compare"}>
+            <ScoreCard score={record(preview()?.score)} historical={false} />
+          </Show>
+          <Show when={record(previewRms())}>
+            <Stats items={[props.tool === "audio_compare"
+              ? { label: i18n.t("ai.result.rmsDifference"), value: readingText(measuredNumber(previewRms()), "dB") }
+              : { label: label("RMS dB"), value: readingText(measuredNumber(previewRms()), "dBFS") },
+            ]} />
+          </Show>
+          <div class="ai-tool-warning">{i18n.t(full.loading ? "ai.result.loading" : "ai.result.measurementSummary")}</div>
+          <Warnings value={props.value.warnings} />
         </Show>
       }>
-        <GenericTool name={props.tool} value={recovered()!} args={props.args} />
+        <Show when={recovered()} fallback={
+          <Show when={recoveredRows()} fallback={<PrimitiveResult value={parsed()} />}>
+            <ArrayTool tool={props.tool} rows={recoveredRows()!} />
+          </Show>
+        }>
+          <GenericTool name={props.tool} value={recovered()!} args={props.args} />
+        </Show>
       </Show>
     </Show>
   );
@@ -1437,7 +1537,11 @@ function GenericTool(props: { name: string; value: RecordValue; args?: string })
     case "render_stems": return <StemsView value={props.value} />;
     case "audio_analyze": return <Show when={record(props.value.transients)} fallback={
       <Show when={record(props.value.beat_grid)} fallback={
-        <Show when={record(props.value.level_window)} fallback={<AnalysisView value={props.value} />}>
+        <Show when={record(props.value.level_window)} fallback={
+          <Show when={record(props.value.mono_fold)} fallback={<AnalysisView value={props.value} />}>
+            <MonoFoldView value={props.value} />
+          </Show>
+        }>
           {(window) => <LevelWindowView value={props.value} window={window()} />}
         </Show>
       }>
@@ -1554,18 +1658,18 @@ export function AiToolResult(props: { tool: string; content: string; args?: stri
   return (
     <div class="ai-tool-rich">
       <Show when={rich()} fallback={<AiToolContent content={props.content} />}>
-        <Show when={!raw()} fallback={<AiToolContent content={props.content} />}>
-          <Show when={object()} fallback={
-            <Show when={rows()} fallback={<PrimitiveResult value={value()} />}>
-              <ArrayTool tool={props.tool} rows={rows()!} />
-            </Show>
-          }>
-            <Show when={object()!.result_truncated === true} fallback={
-              <GenericTool name={props.tool} value={object()!} args={props.args} />
+        <Show when={object()?.result_truncated === true} fallback={
+          <Show when={!raw()} fallback={<AiToolContent content={props.content} />}>
+            <Show when={object()} fallback={
+              <Show when={rows()} fallback={<PrimitiveResult value={value()} />}>
+                <ArrayTool tool={props.tool} rows={rows()!} />
+              </Show>
             }>
-              <TruncatedResult tool={props.tool} value={object()!} args={props.args} sessionId={props.sessionId} resultSha={props.resultSha} />
+              <GenericTool name={props.tool} value={object()!} args={props.args} />
             </Show>
           </Show>
+        }>
+          <TruncatedResult tool={props.tool} value={object()!} args={props.args} sessionId={props.sessionId} resultSha={props.resultSha} raw={raw() ? props.content : undefined} />
         </Show>
         <button type="button" class="ai-tool-raw-toggle" onClick={() => setRaw(!raw())}>
           {i18n.t(raw() ? "ai.tool.details" : "ai.tool.raw")}

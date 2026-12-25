@@ -144,6 +144,20 @@ describe("panel system prompt", () => {
     expect(prompt).not.toContain("render_offline(");
     expect(prompt).not.toContain("plugins_scan(");
   });
+  it("teaches how to use available measurement evidence and recover truncated detail", () => {
+    const prompt = buildSystemPrompt(ctx, capabilities, tools());
+    expect(prompt).toContain("oc.audio_measurement_validity.v1");
+    expect(prompt).toContain("A measured zero is valid");
+    expect(prompt).toContain("support is unknown");
+    expect(prompt).toContain("measurement_validity.score.value with eligible_weight / total_weight");
+    expect(prompt).toContain("measurement_validity_preview. Page full details with read_toolcall when offered");
+    const analyzeOnly = buildSystemPrompt(ctx, capabilities, [def("audio_analyze", "analysis")]);
+    expect(analyzeOnly).toContain("oc.audio_measurement_validity.v1");
+    expect(analyzeOnly).not.toContain("measurement_validity.score.value");
+    expect(analyzeOnly).toContain("read_toolcall when offered");
+    expect(buildSystemPrompt(ctx, capabilities, [def("analyze_notes", "analysis")])).not.toContain("measurement_validity");
+  });
+
   it("states the approval rule only when a destructive tool is offered", () => {
     const deleting = [...tools(), {...def("tracks_remove", "tracks", {index:{type:"integer"}}, ["index"]), approval:"confirm" as const}];
     const prompt = buildSystemPrompt(ctx, capabilities, deleting);

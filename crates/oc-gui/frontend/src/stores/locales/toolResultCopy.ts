@@ -1,5 +1,15 @@
 /** Labels for known rich-result fields and theme choices. Wire values stay unchanged. */
 const rows = {
+  "ai.result.measurementUnknown": ["Measurement support is unknown for this result.", "此结果的测量有效性未知。", "此結果的測量有效性未知。", "この結果の測定の有効性は不明です。", "Se desconoce la validez de las mediciones de este resultado."],
+  "ai.result.measurementSummary": ["Measurement summary. The full result is unavailable here.", "测量摘要。此处无法查看完整结果。", "測量摘要。此處無法查看完整結果。", "測定の概要です。ここでは完全な結果を表示できません。", "Resumen de mediciones. El resultado completo no está disponible aquí."],
+  "ai.result.measurementUnavailable": ["Unavailable", "不可用", "無法取得", "測定不可", "No disponible"],
+  "ai.result.historicalScore": ["Historical comparison score", "历史比较评分", "歷史比較評分", "従来の比較スコア", "Puntuación histórica de comparación"],
+  "ai.result.measuredScore": ["Score from available measurements", "基于可用测量的评分", "依可用測量得出的評分", "有効な測定に基づくスコア", "Puntuación con las mediciones disponibles"],
+  "ai.result.scoreCoverage": ["{percent}% of score weight measured", "已测量评分权重的 {percent}%", "已測量評分權重的 {percent}%", "スコアの重みの {percent}% を測定", "{percent}% del peso de la puntuación medido"],
+  "ai.result.bandCoverage": ["{measured} of {total} bands measured", "已测量 {total} 个频段中的 {measured} 个", "已測量 {total} 個頻帶中的 {measured} 個", "{total} バンド中 {measured} バンドを測定", "{measured} de {total} bandas medidas"],
+  "ai.result.thirdOctaveCoverage": ["Third-octave coverage", "三分之一倍频程覆盖", "三分之一倍頻程涵蓋範圍", "1/3 オクターブの測定範囲", "Cobertura de tercios de octava"],
+  "ai.result.rmsDifference": ["RMS difference", "RMS 差值", "RMS 差值", "RMS 差", "Diferencia RMS"],
+  "ai.result.monoFoldLoss": ["Mono fold loss by band", "各频段合并为单声道的损失", "各頻帶合併為單聲道的損失", "モノラル合成時の帯域別損失", "Pérdida por banda al convertir a mono"],
   "ai.result.listeningPair": ["Listening comparison", "试听对比", "試聽比較", "試聴比較", "Comparación de audio"],
   "ai.result.listeningMatched": ["Playback levels matched", "播放响度已匹配", "播放響度已匹配", "再生ラウドネスを一致", "Niveles de reproducción igualados"],
   "ai.result.listeningUnsupported": ["The selected model cannot receive audio.", "当前模型无法接收音频。", "目前的模型無法接收音訊。", "選択中のモデルは音声を受け取れません。", "El modelo seleccionado no admite audio."],

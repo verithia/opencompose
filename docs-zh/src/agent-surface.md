@@ -23,6 +23,14 @@ tool_registry::catalog  ──►  /tools, /mcp tools/list, /ai/tools
 agent_api::dispatch  ◄──  POST /call, POST /mcp tools/call, panel calls
 ```
 
+## 离线音频测量 {#offline-audio-measurements}
+
+在 `/call` 的 `result` 中读取 `measurement_validity`，或解析 MCP 的 `result.content[0].text` 中的 JSON。`oc.audio_measurement_validity.v1` schema 适用于 `audio_analyze` 的电平与频谱、`level_window` 和 `mono_fold` 报告，以及包含测量指标的 `audio_compare` 报告。使用测量值前，检查嵌套的 `valid`、`value`、`reason` 和覆盖率字段。值为 null 时可能附有上界或下界。调用成功时也可能有个别测量项不可用。
+
+比对结果中的 `measurement_validity` 描述输入与对齐后的 PCM。精确电平差在对齐前测量。`measurement_validity.score` 提供按覆盖情况计算的总分与参与计分的权重。原有的 `score` 字段沿用历史定义。对于缺少可识别的有效性 schema 的旧报告，测量是否有数据支持仍属未知。
+
+AI 助手为服务商缩减较大的报告时，会在有限长度的 `measurement_validity_preview` 中保留部分测量项的状态和评分概要。要查看完整的频段数据与评分分项，请读取原始工具结果，或用 `read_toolcall` 分页读取。
+
 ## 编辑回执 {#edit-receipts}
 
 AI 助手、`/call` 和 MCP 共用同一套编辑回执。提交后可用顶层的 `revision` 确认修订号。同一事务中的多次操作可能共用一个修订号。回执提供 `content_epoch` 时，可用它区分各次操作的临时状态。确认编辑已保存前，请检查操作是否被拒绝、保存是否出现警告。

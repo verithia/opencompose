@@ -7,6 +7,9 @@ import { invokeMock } from "./setup";
 import { store } from "../stores/project";
 
 const baseInvoke = invokeMock.getMockImplementation()!;
+const measurementSchema = "oc.audio_measurement_validity.v1";
+const exact = <T,>(value: T) => ({ valid: true, value });
+const unavailable = (reason: string) => ({ valid: false, reason, value: null });
 
 function mount(tool: string, value: unknown, sessionId?: string, resultSha?: string) {
   return render(() => <AiToolResult tool={tool} content={JSON.stringify(value)} sessionId={sessionId} resultSha={resultSha} />);
@@ -88,6 +91,69 @@ describe("rich tool results", () => {
     expect(view.getByText("0.012 LU")).toBeTruthy();
   });
 
+  it("shows score coverage and supported zero readings in a masked comparison", () => {
+    const view = mount("audio_compare", {
+      score: { value: 100 },
+      alignment: { lag_ms: 0, spectral_corr: 1 },
+      level: { reference: { integrated_lufs: -18 }, candidate: { integrated_lufs: null } },
+      third_octave: { bands: [{ delta_db: 0 }] },
+      measurement_validity: {
+        schema: measurementSchema,
+        metrics: {
+          alignment: { lag_ms: exact(0), spectral_corr: unavailable("insufficient_frames") },
+          level: {
+            reference: { integrated_lufs: unavailable("below_floor") },
+            candidate: { integrated_lufs: exact(0) },
+            delta: { rms_dbfs: exact(-6.0206) },
+          },
+          third_octave: { bands: [{ delta: exact(0) }, { delta: unavailable("partial_band") }] },
+        },
+        score: { value: 0, eligible_weight: 0.25, total_weight: 1, eligible_count: 2 },
+      },
+    });
+    const stat = (label: string) => view.getByText(label).nextElementSibling?.textContent;
+    expect(view.getByText("0%")).toBeTruthy();
+    expect(view.queryByText("100%")).toBeNull();
+    expect(view.getByText("25% of score weight measured")).toBeTruthy();
+    expect(stat("Time offset")).toBe("0 ms");
+    expect(stat("Spectral correlation")).toBe("—");
+    expect(stat("Reference (LUFS)")).toBe("—");
+    expect(stat("Candidate (LUFS)")).toBe("0");
+    expect(stat("RMS difference")).toBe("-6.02 dB");
+    expect(stat("Third-octave coverage")).toBe("1 of 2 bands measured");
+    expect(view.queryByText("measurement validity")).toBeNull();
+    fireEvent.click(view.getByRole("button", { name: "Raw JSON" }));
+    expect(view.container.querySelector("pre")?.textContent).toContain('"reason": "partial_band"');
+  });
+
+  it("uses the compact score when a truncated comparison cannot be recovered", () => {
+    const view = mount("audio_compare", {
+      result_truncated: true,
+      measurement_validity_preview: {
+        schema: measurementSchema,
+        metrics: { level: { delta: { rms_dbfs: unavailable("below_floor") } } },
+        score: { value: null, eligible_weight: 0, total_weight: 1, eligible_count: 0 },
+      },
+    });
+    expect(view.getByText("Unavailable")).toBeTruthy();
+    expect(view.getByText("0% of score weight measured")).toBeTruthy();
+    expect(view.getByText("Measurement summary. The full result is unavailable here.")).toBeTruthy();
+    expect(view.container.querySelector(".ai-tool-score-track")).toBeNull();
+  });
+
+  it("labels the score in a saved comparison without measurement metadata", () => {
+    const view = mount("audio_compare", {
+      score: { value: 90 },
+      alignment: { lag_ms: 0, spectral_corr: 1 },
+      level: { reference: { integrated_lufs: null }, candidate: { integrated_lufs: -20 } },
+    });
+    expect(view.getByText("Historical comparison score")).toBeTruthy();
+    expect(view.getByText("90%")).toBeTruthy();
+    expect(view.getByText("Measurement support is unknown for this result.")).toBeTruthy();
+    expect(view.getByText("Reference (LUFS)").nextElementSibling?.textContent).toBe("—");
+    expect(view.container.querySelector(".ai-tool-score-track")).toBeNull();
+  });
+
   it("renders a track list as a table and keeps the raw result one click away", () => {
     i18n.setLocale("en");
     const view = mount("tracks_list", {
@@ -122,20 +188,69 @@ describe("rich tool results", () => {
   });
 
   it("shows analysis metrics, a spectrum, and the segment timeline", () => {
+    const peaks = [{ frequency_hz: 440, level_db: -12, relative_db: 0 }];
+    const sections = [{ start_s: 0, end_s: 2, peak_dbfs: -1, rms_dbfs: -12 }];
+    const silence = [{ start_s: 2, end_s: 4, duration_s: 2 }];
     const view = mount("audio_analyze", {
       path: "/tmp/mix.wav", sample_rate: 48000, channels: 2, duration_s: 4,
       level: { peak_dbfs: -1, rms_dbfs: -12, crest_db: 11, integrated_lufs: -14 },
       true_peak_dbfs: -0.8,
-      octave: { centers_hz: [31.5, 63, 125, 250], energy_db: [-40, -30, -20, -10] },
-      spectral_peaks: { peaks: [{ frequency_hz: 440, level_db: -12, relative_db: 0 }] },
+      octave: { centers_hz: [31.5, 63, 8000, 16000], energy_db: [-40, -120, -20, -10] },
+      spectral_peaks: { peaks },
       stereo: { correlation: 0.8, mid_side_ratio_db: 6 },
-      sections: [{ start_s: 0, end_s: 2, peak_dbfs: -1, rms_dbfs: -12 }],
-      silence: [], warnings: [],
+      sections,
+      silence, warnings: [],
+      measurement_validity: {
+        schema: measurementSchema,
+        metrics: {
+          peak_dbfs: exact(-1), true_peak_dbfs: exact(-0.8), rms_dbfs: exact(-12), crest_db: exact(11),
+          integrated_lufs: exact(-14), stereo: { correlation: exact(0.8), mid_side_ratio_db: exact(6) },
+          octave: { bands: [
+            { center_hz: 31.5, ...exact(-40) },
+            { center_hz: 63, ...unavailable("below_floor"), upper_bound_db: -120 },
+            { center_hz: 8000, ...exact(0) },
+            { center_hz: 16000, ...unavailable("partial_band"), coverage: 0.96 },
+          ] },
+          spectral_peaks: exact(peaks), silence: exact(silence.length), sections: exact(sections.length),
+        },
+      },
     });
-    expect(view.container.querySelectorAll(".ai-tool-stat").length).toBeGreaterThanOrEqual(10);
-    expect(view.container.querySelectorAll(".ai-tool-spectrum-bar")).toHaveLength(4);
+    expect(view.getByText("-14 LUFS")).toBeTruthy();
+    expect(view.container.querySelectorAll(".ai-tool-spectrum-bar > span")).toHaveLength(2);
+    expect(view.getByTitle("8000 Hz · 0 dB").querySelector("span")).toBeTruthy();
+    expect(view.getByTitle("16000 Hz · Unavailable").querySelector("span")).toBeNull();
+    expect(view.getByText("2 of 4 bands measured")).toBeTruthy();
     expect(view.container.querySelectorAll(".ai-tool-timeline-span")).toHaveLength(1);
+    expect(view.getByText("Silent regions")).toBeTruthy();
     expect(view.getByText("440")).toBeTruthy();
+  });
+
+  it("keeps a short-file level while skipping unsupported spectra", () => {
+    const view = mount("audio_analyze", {
+      path: "short.wav", sample_rate: 48000, channels: 2, duration_s: 0.2,
+      level: { rms_dbfs: -24.73 }, octave: { centers_hz: [31.5], energy_db: [-120] },
+      measurement_validity: {
+        schema: measurementSchema,
+        pcm_frames: 9600,
+        metrics: {
+          rms_dbfs: exact(-24.73),
+          octave: { ...unavailable("insufficient_frames"), bands: [{ center_hz: 31.5, ...unavailable("insufficient_frames") }] },
+        },
+      },
+    });
+    expect(view.getByText("-24.73 dBFS")).toBeTruthy();
+    expect(view.getByText("0 of 1 bands measured")).toBeTruthy();
+    expect(view.container.querySelector(".ai-tool-spectrum")).toBeNull();
+    expect(view.getByRole("button", { name: "Load audio preview" })).toBeTruthy();
+  });
+
+  it("does not treat an unknown schema as measured spectrum data", () => {
+    const view = mount("audio_analyze", {
+      octave: { centers_hz: [31.5], energy_db: [-120] },
+      measurement_validity: { schema: "oc.audio_measurement_validity.v2", metrics: { octave: { bands: [{ center_hz: 31.5, ...exact(0) }] } } },
+    });
+    expect(view.getByText("Measurement support is unknown for this result.")).toBeTruthy();
+    expect(view.container.querySelector(".ai-tool-spectrum")).toBeNull();
   });
 
   it("summarizes the aligned stem import and retains its warnings", () => {
@@ -179,6 +294,27 @@ describe("rich tool results", () => {
     expect(view.getByText("-9.5 dBFS")).toBeTruthy();
     expect(view.getByText("-6 dBFS")).toBeTruthy();
     expect(view.queryByRole("button", { name: "Load audio preview" })).toBeNull();
+  });
+
+  it("uses level-window support and exposes a mono-fold loss bound", () => {
+    const level = mount("audio_analyze", {
+      level_window: { start_s: 0, end_s: 0.04 },
+      level: { peak_dbfs: -120, rms_dbfs: -120, crest_db: 0 },
+      measurement_validity: { schema: measurementSchema, metrics: {
+        peak_dbfs: unavailable("below_floor"), rms_dbfs: unavailable("below_floor"), crest_db: unavailable("below_floor"),
+      } },
+    });
+    expect(level.getByText("Crest factor").nextElementSibling?.textContent).toBe("—");
+    expect(level.queryByText("-120 dBFS")).toBeNull();
+    const fold = mount("audio_analyze", {
+      window: { start_s: 0, end_s: 0.5 }, mono_fold: {},
+      measurement_validity: { schema: measurementSchema, metrics: { mono_fold: { bands: [
+        { center_hz: 125, delta: { ...unavailable("below_floor"), lower_bound_db: 96 } },
+        { center_hz: 16000, delta: unavailable("partial_band") },
+      ] } } },
+    });
+    expect(fold.getByText("125").nextElementSibling?.textContent).toBe("≥ 96");
+    expect(fold.getByText("16000").nextElementSibling?.textContent).toBe("—");
   });
 
   it("shows close file attacks with their timing resolution and paused preview", () => {
@@ -276,6 +412,29 @@ describe("rich tool results", () => {
     });
     expect(view.getByText(i18n.t("ai.tool.truncated"))).toBeTruthy();
     expect(view.container.querySelector("pre")?.textContent).toContain('"tracks"');
+  });
+
+  it("shows recovered validity in a bounded comparison and its raw JSON", async () => {
+    const full = {
+      score: { value: 100 },
+      measurement_validity: {
+        schema: measurementSchema,
+        score: { value: 60, eligible_weight: 0.5, total_weight: 1, eligible_count: 4 },
+      },
+    };
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === "ai_tool_result") return JSON.stringify(full);
+      return baseInvoke(command, args);
+    });
+    const view = mount("audio_compare", {
+      result_truncated: true, tool_call_id: "call-compare", original_characters: 16000,
+    }, "s1", "e".repeat(64));
+    await waitFor(() => expect(view.getByText("60%")).toBeTruthy());
+    expect(view.container.querySelector<HTMLElement>(".ai-tool-score-track span")?.style.width).toBe("60%");
+    expect(view.getByText("50% of score weight measured")).toBeTruthy();
+    fireEvent.click(view.getByRole("button", { name: "Raw JSON" }));
+    expect(view.container.querySelector("pre")?.textContent).toBe(JSON.stringify(full));
+    expect(invokeMock.mock.calls.filter(([command]) => command === "ai_tool_result")).toHaveLength(1);
   });
 
   it("shows snapshot metadata without an internal serialization notice", () => {

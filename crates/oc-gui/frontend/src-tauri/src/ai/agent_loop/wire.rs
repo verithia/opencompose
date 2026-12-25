@@ -281,10 +281,28 @@ pub fn bounded(result: &Value, failed: bool, call_id: &str) -> (String, bool) {
         "result_truncated": true,
         "tool_call_id": call_id,
         "original_characters": chars,
-        "preview": text.chars().take(MAX_SENT_CHARS - 1_000).collect::<String>(),
         "tool_failed": failed,
         "note": "The result is truncated here. Read the rest with read_toolcall {id: tool_call_id, offset, limit}; do not repeat a successful mutation to retrieve it.",
     });
+    if let Some(validity) = audio_measurement_preview(result) {
+        summary["measurement_validity_preview"] = validity;
+        summary["warnings"] = json!(
+            result["warnings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .take(4)
+                .map(|warning| warning.chars().take(160).collect::<String>())
+                .collect::<Vec<_>>()
+        );
+    } else {
+        summary["preview"] = json!(
+            text.chars()
+                .take(MAX_SENT_CHARS - 1_000)
+                .collect::<String>()
+        );
+    }
     for key in [
         "revision",
         "dirty",
@@ -313,6 +331,101 @@ pub fn bounded(result: &Value, failed: bool, call_id: &str) -> (String, bool) {
         }
     }
     (summary.to_string(), true)
+}
+
+/// Keep the status and scalar evidence available when detailed band rows
+/// exceed the provider cap. The full report remains available to the pager.
+fn audio_measurement_preview(result: &Value) -> Option<Value> {
+    let validity = &result["measurement_validity"];
+    if validity["schema"] != oc_engine::analysis::measurement_validity::SCHEMA {
+        return None;
+    }
+    const SCALAR_FIELDS: &[&str] = &[
+        "valid",
+        "value",
+        "reason",
+        "lower_bound_db",
+        "upper_bound_db",
+    ];
+    const WINDOW_FIELDS: &[&str] = &[
+        "valid",
+        "value",
+        "reason",
+        "fft_size",
+        "hop_frames",
+        "analysis_frame_count",
+        "sample_rate_hz",
+    ];
+    let mut preview = preview_scalars(validity, &["schema", "pcm_frames", "aligned_pcm_frames"]);
+    for role in ["source", "reference", "candidate"] {
+        if let Some(geometry) = validity.get(role) {
+            preview[role] = preview_scalars(
+                geometry,
+                &[
+                    "sample_rate_hz",
+                    "pcm_frames",
+                    "channels",
+                    "source_channels",
+                    "channel_origin",
+                    "source_bandwidth_hz",
+                    "comparison_sample_rate_hz",
+                    "aligned_start_frame",
+                    "aligned_end_frame_exclusive",
+                    "nyquist_ceiling_hz",
+                ],
+            );
+        }
+    }
+    let metrics = &validity["metrics"];
+    for (name, fields) in [
+        ("rms_dbfs", SCALAR_FIELDS),
+        ("integrated_lufs", WINDOW_FIELDS),
+        ("octave", WINDOW_FIELDS),
+        ("mono_fold", WINDOW_FIELDS),
+        ("third_octave", WINDOW_FIELDS),
+        ("log_mel", WINDOW_FIELDS),
+        ("lsd", WINDOW_FIELDS),
+    ] {
+        if let Some(metric) = metrics.get(name) {
+            preview["metrics"][name] = preview_scalars(metric, fields);
+        }
+    }
+    if let Some(delta) = metrics.pointer("/level/delta") {
+        for name in ["rms_dbfs", "integrated_lufs"] {
+            if let Some(reading) = delta.get(name) {
+                preview["metrics"]["level"]["delta"][name] =
+                    preview_scalars(reading, SCALAR_FIELDS);
+            }
+        }
+    }
+    if let Some(score) = validity.get("score") {
+        preview["score"] = preview_scalars(
+            score,
+            &[
+                "value",
+                "label",
+                "eligible_weight",
+                "total_weight",
+                "eligible_count",
+                "silence_rule",
+            ],
+        );
+    }
+    Some(preview)
+}
+
+fn preview_scalars(value: &Value, fields: &[&str]) -> Value {
+    Value::Object(
+        fields
+            .iter()
+            .filter_map(|&key| {
+                let value = value.get(key)?;
+                (matches!(value, Value::Null | Value::Bool(_) | Value::Number(_))
+                    || value.as_str().is_some_and(|text| text.len() <= 64))
+                .then(|| (key.to_owned(), value.clone()))
+            })
+            .collect(),
+    )
 }
 
 /// The listening clip one result delivered, as the user message that carries
