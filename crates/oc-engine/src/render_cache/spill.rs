@@ -45,6 +45,16 @@ impl PreparedMix {
         Ok(Self { graph, repeats })
     }
 
+    pub(super) fn restrict_copies(&mut self, window: &stem_window::StemWindow) {
+        for (owner, copies) in self.repeats.copies.iter_mut().enumerate() {
+            copies.retain(|&(dest, _)| {
+                let keep = window.includes(owner) && window.includes(dest);
+                self.repeats.borrowed[dest] = keep;
+                keep
+            });
+        }
+    }
+
     pub(super) fn borrows_pcm(&self, track: usize) -> bool {
         self.repeats.borrowed[track]
     }
@@ -153,6 +163,15 @@ enum MixScope {
     Origin,
 }
 
+pub(super) fn native_sources(project: &Project) -> bool {
+    project.presets.iter().all(|preset| {
+        matches!(
+            preset.source.as_deref(),
+            None | Some("builtin" | "soundfont" | "sample")
+        ) && !is_sfizz_sample_preset(preset)
+    })
+}
+
 fn mixer_supports(project: &Project, scope: MixScope) -> bool {
     let fixed_tempo = project.properties.tempo_map.is_empty();
     let spill_effect = |effect: &Effect| {
@@ -162,12 +181,7 @@ fn mixer_supports(project: &Project, scope: MixScope) -> bool {
                     || (scope == MixScope::Origin && effect.effect_type == EffectType::Multiband)))
     };
     independent_tracks(project)
-        && project.presets.iter().all(|preset| {
-            matches!(
-                preset.source.as_deref(),
-                None | Some("builtin" | "soundfont" | "sample")
-            ) && !is_sfizz_sample_preset(preset)
-        })
+        && native_sources(project)
         && project.buses.iter().all(|bus| {
             bus.effects.iter().all(spill_effect)
                 && bus.input_routes.is_empty()
@@ -221,7 +235,7 @@ fn capture_frames(block: Range<usize>, output_total: usize) -> Option<Range<usiz
 // The first pass owns isolated source lanes and post-gain width detection.
 // A pre-mixer insert with cross-track inputs or extra output pairs cannot be
 // evaluated in isolated batches. Keep such projects on the resident path.
-fn independent_tracks(project: &Project) -> bool {
+pub(super) fn independent_tracks(project: &Project) -> bool {
     project.properties.control_sources.is_empty()
         && project.properties.control_links.is_empty()
         && project.presets.iter().all(|preset| {
@@ -694,7 +708,13 @@ impl RenderCache {
         let master_frames = self.spill_retain_window.as_ref().map_or(frames, |win| {
             win.end.min(frames).saturating_sub(win.start.min(frames))
         });
-        PcmBudget::default().stereo(master_frames, 1)?;
+        if let Some(window) = &self.stem_window {
+            let mut memory = self.mix_pcm_budget;
+            window.admit(&mut memory)?;
+            memory.stereo(window.frames(), 1)?;
+        } else {
+            PcmBudget::default().stereo(master_frames, 1)?;
+        }
         let mut capture = self.stem_capture.take();
         // Free any previous timeline before preparing another source batch.
         // The spilled result has no resident source cache to reuse.
@@ -734,6 +754,14 @@ impl RenderCache {
         // without allocating whole-timeline zero buffers or splitting batches.
         let mut remaining_clip_frames = u64::from(self.sample_rate) * EAGER_CLIP_SECONDS;
         for (index, track_def) in expanded.tracks.iter().enumerate() {
+            if self
+                .stem_window
+                .as_ref()
+                .is_some_and(|w| !w.includes(index))
+            {
+                tracks[index] = Some(TrackPcm::empty());
+                continue;
+            }
             if !is_direct_audio_clip_track(track_def) {
                 continue;
             }
@@ -1015,6 +1043,12 @@ impl RenderCache {
         } else {
             MixLayout::new(&graph, self.sample_rate, frames, &self.track_source_tails)?
         };
+        if let Some(window) = &mut self.stem_window {
+            if let Some(clock) = &mut self.range_clock {
+                clock.capture(&graph, &layout, 0, frames);
+            }
+            self.spill_retain_window = Some(window.master_span(self.range_clock.as_ref()));
+        }
         // The same dry span can feed several placements. Restrict each
         // consumer *after* shifting, before the graph adds route delays.
         let mut tracks = tracks;
@@ -1102,9 +1136,15 @@ impl RenderCache {
                 win.end + layout.master_latency,
             )
         });
-        let retained_master_frames = retained
-            .as_ref()
-            .map_or(layout.render_total, |win| win.len());
+        // Include any requested zero padding in both admission and allocation.
+        let retained_master_frames = self.stem_window.as_ref().map_or_else(
+            || {
+                retained
+                    .as_ref()
+                    .map_or(layout.render_total, |win| win.len())
+            },
+            stem_window::StemWindow::frames,
+        );
         let (memory, block_frames) = match &sources.pcm {
             MixPcm::Resident {
                 memory,
@@ -1119,6 +1159,9 @@ impl RenderCache {
                 if let ClipPcm::Resident(samples) = pcm {
                     memory.mono(samples.capacity(), 1)?;
                 }
+                if let Some(window) = &self.stem_window {
+                    window.admit(&mut memory)?;
+                }
                 let frames = admit_blocks(
                     layout,
                     &graph,
@@ -1131,8 +1174,16 @@ impl RenderCache {
             }
         };
         let parallelism = workers.workers().min(tracks.len() + graph.bus_chains.len());
+        // Only blocks intersecting the requested taps need the capture path.
+        // The preceding blocks still advance the same graph and its keys.
+        let tap_start = if let Some(window) = &mut self.stem_window {
+            window.prepare(project)?;
+            window.span.start
+        } else {
+            0
+        };
         let mut pool = (parallelism > 1
-            && capture.is_none()
+            && (capture.is_none() || tap_start > 0)
             && !crate::graph::declares_hosted_inserts(project))
         .then(|| crate::block_workers::BlockWorkers::offline(parallelism, "spill-mix").ok())
         .flatten();
@@ -1157,7 +1208,9 @@ impl RenderCache {
         // The discarded prefix and retained output have separate storage.
         // Drain at their seam, so neither the master clock nor its fader
         // skips the prefix. A tight budget keeps the single-block crop.
-        let mut master_batch = schedule.then(|| graph.offline_master_batch()).flatten();
+        let mut master_batch = (schedule && capture.is_none())
+            .then(|| graph.offline_master_batch())
+            .flatten();
         let prefix = retain_start.saturating_sub(first);
         let mix_start = std::time::Instant::now();
         let mut buffers = vec![Vec::new(); tracks.len()];
@@ -1198,6 +1251,10 @@ impl RenderCache {
                 let transport = project_transport(project, start as u64, self.sample_rate);
                 let samples = (end - start) * 2;
                 let keep_from = retain_start.clamp(start, end);
+                let mut block_capture = capture.as_mut().filter(|_| end > tap_start);
+                if block_capture.is_some() {
+                    schedule = false;
+                }
                 if schedule && let Some(workers) = pool.as_mut() {
                     // A failed job may have changed DSP state. Only a declined
                     // schedule can safely fall back to the staged graph.
@@ -1245,7 +1302,7 @@ impl RenderCache {
                         &mut buffers,
                         samples,
                         Some(&transport),
-                        capture.as_mut(),
+                        block_capture.as_deref_mut(),
                         &aux,
                         pool.as_mut(),
                     ))
@@ -1263,17 +1320,21 @@ impl RenderCache {
                 if master.len() != end.saturating_sub(retain_start) * 2 {
                     return Err("The offline graph did not render a complete block".into());
                 }
-                if let Some(capture) = capture.as_mut()
+                if let Some(capture) = block_capture
                     && let Some(frames) = capture_frames(start..end, layout.output_total)
                 {
-                    self.stem_block_sink
-                        .as_mut()
-                        .ok_or("Missing stem spool writer")?(
-                        project,
-                        frames,
-                        layout.output_total,
-                        capture,
-                    )?;
+                    if let Some(window) = &mut self.stem_window {
+                        window.push(frames, capture, self.range_clock.as_ref())?;
+                    } else {
+                        self.stem_block_sink
+                            .as_mut()
+                            .ok_or("Missing stem spool writer")?(
+                            project,
+                            frames,
+                            layout.output_total,
+                            capture,
+                        )?;
+                    }
                 }
                 self.report_progress(RenderStage::Mixing, end, loop_end);
             }

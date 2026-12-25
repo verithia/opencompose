@@ -991,13 +991,14 @@ impl RenderCache {
             .iter()
             .try_for_each(|&frames| source_memory.stereo(frames, 1));
         // The same bounded block mixer serves sparse seeks and PCM spill.
-        if admission.is_err() || self.audition_plan.is_some() {
+        let window_capture = self.stem_window.is_some();
+        if admission.is_err() || self.audition_plan.is_some() || window_capture {
             let spillable_prefix = self.spill_retain_window.is_some()
                 && scope
                     .tracks()
                     .is_none_or(|tracks| tracks.len() == num_tracks);
-            if (scope.is_full() || spillable_prefix || requested_taps.is_some())
-                && (self.stem_capture.is_none() || self.stem_block_sink.is_some())
+            if (scope.is_full() || spillable_prefix || requested_taps.is_some() || window_capture)
+                && (self.stem_capture.is_none() || self.stem_block_sink.is_some() || window_capture)
                 && self.can_spool_mix(project)
             {
                 // A source spill discards the stems and individual tracks. Only
@@ -1045,14 +1046,24 @@ impl RenderCache {
                         Some(graph) => graph,
                         None => self.graph_for(project, sample_rate, None)?,
                     };
-                    let prepared = spill::PreparedMix::new(
+                    let stem_demand = self
+                        .stem_window
+                        .as_ref()
+                        .map(|w| w.source_demand(total_frames));
+                    let mut prepared = spill::PreparedMix::new(
                         &mut program,
                         project,
                         graph,
                         total_samples,
-                        self.audition_plan.as_ref().map(|p| p.tracks.as_slice()),
+                        self.audition_plan
+                            .as_ref()
+                            .map(|p| p.tracks.as_slice())
+                            .or(stem_demand.as_deref()),
                         cancel.as_ref(),
                     )?;
+                    if let Some(window) = &self.stem_window {
+                        prepared.restrict_copies(window);
+                    }
                     if self.eager_audition
                         && !prepared.admits_eager_sources(
                             project,
@@ -1071,7 +1082,11 @@ impl RenderCache {
                         .enumerate()
                         .map(|(track, &frames)| {
                             let def = &project.tracks[track];
-                            if prepared.borrows_pcm(track)
+                            if self
+                                .stem_window
+                                .as_ref()
+                                .is_some_and(|w| !w.includes(track))
+                                || prepared.borrows_pcm(track)
                                 || spill::is_direct_audio_clip_track(def)
                                 || spill::is_direct_drumkit_track(project, def)
                             {
@@ -3104,22 +3119,40 @@ impl RenderCache {
         // source pass before checking either master or subset readiness.
         let timeline = render_timeline(project).inspect_err(|_| self.discard_cached_pcm())?;
         self.refresh_clip_fingerprints(&timeline, sample_rate);
-        let Some(tracks) = request.tracks.clone() else {
-            return self.render_full_window(
+        let mut selected = request.tracks.clone().unwrap_or_default();
+        if request.tracks.is_some() {
+            selected.sort_unstable();
+            selected.dedup();
+            expand_shared_output_groups(&timeline, &mut selected);
+        }
+        let ready = request.tracks.is_some()
+            && self.render_horizon_samples > 0
+            && self.master_buffer.is_some()
+            && !self.is_dirty();
+        let full = request.tracks.is_none() || selected.len() == timeline.tracks.len();
+        // An explicitly requested full capture can also have bus and master
+        // consumers. Never expose a window as that complete cache entry.
+        if request.stems
+            && (self.stem_capture.is_none() || self.range_clock.is_some())
+            && (full || !ready)
+            && plugin_instances.is_empty()
+            && spill::independent_tracks(&timeline)
+            && spill::native_sources(&timeline)
+            && !crate::graph::declares_hosted_inserts(&timeline)
+        {
+            if full {
+                selected = (0..timeline.tracks.len()).collect();
+            }
+            return self.render_stem_window(
                 project,
                 &timeline,
                 soundfont_path,
                 sample_rate,
-                plugin_instances,
+                &selected,
                 pass,
             );
-        };
-        let mut selected = tracks;
-        selected.sort_unstable();
-        selected.dedup();
-        expand_shared_output_groups(&timeline, &mut selected);
-        // Keeping every track is the full-mix path: only it may fill the cache.
-        if selected.len() == project.tracks.len() {
+        }
+        if full {
             return self.render_full_window(
                 project,
                 &timeline,
@@ -3129,8 +3162,6 @@ impl RenderCache {
                 pass,
             );
         }
-        let ready =
-            !self.is_dirty() && self.master_buffer.is_some() && self.render_horizon_samples > 0;
         if ready {
             if self.vst_state_files.current(self.cancel.as_ref()) {
                 return self.render_subset_window(&timeline, sample_rate, &selected, pass);

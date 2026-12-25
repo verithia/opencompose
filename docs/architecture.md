@@ -274,6 +274,11 @@ release or extends an explicitly requested window.
 
 If the sources cannot all fit in memory, the offline renderer can stage eligible tracks in bounded batches and run the same bus graph with one worker pool for the whole pass. Empty inputs may be omitted only when no delayed route, tap or control feed needs their history. Bus tails continue through silent blocks. A retained stereo master can serve a subsequent full-mix window. Its missing track buffers stay dirty and cannot answer a subset request. A sparse subset keeps the original track indices and latency graph.
 
+An exact range with track stems uses the same block graph when its sources
+can be staged independently. A scratch render owns the window. It keeps
+the prefix needed for routing and processor state out of the returned PCM.
+Only a complete capture can populate the reusable full-length stem cache.
+
 ## Realtime rules
 
 The desktop render thread produces blocks and puts them in a ring buffer.

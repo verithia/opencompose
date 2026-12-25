@@ -1,0 +1,162 @@
+//! Exact track windows on the offline block graph.
+
+use super::*;
+
+#[test]
+fn stem_windows_match_full_taps_across_blocks_and_pad_the_tail() {
+    let project = sustained_project();
+    let font = Path::new("unused.sf2");
+    let mut reference = RenderCache::new();
+    reference.capture_export_stems();
+    let full = reference
+        .render_full(&project, font, 8000, &mut HashMap::new())
+        .unwrap();
+    let end = full.len() / 2;
+    let taps = &reference.stems().unwrap().tracks;
+    let mut cache = RenderCache::new();
+    for start in [0, 7813, end - 92, end + 5] {
+        let request = RangeRenderRequest {
+            start_sample: start as u64,
+            end_sample: start as u64 + 2051,
+            tracks: None,
+            stems: true,
+        };
+        let (range, timing, clocks) = cache
+            .render_synchronized_range(&project, font, 8000, &mut HashMap::new(), request)
+            .unwrap();
+        assert_eq!(timing.program_end_frame + timing.tail_frames, end as u64);
+        assert_eq!(clocks.len(), taps.len());
+        assert_eq!(range.stems.len(), taps.len());
+        let compare = |audio: &[f32], source: &[f32]| {
+            assert_eq!(audio.len(), 4102);
+            for (i, &sample) in audio.iter().enumerate() {
+                assert_eq!(
+                    sample,
+                    source.get(start * 2 + i).copied().unwrap_or_default(),
+                    "at {start} + {i}/2"
+                );
+            }
+        };
+        compare(&range.audio, &full);
+        for (i, name, samples) in range.stems {
+            assert_eq!(name, taps[i].0);
+            compare(&samples, &taps[i].1);
+        }
+        assert!(!cache.has_master_audio());
+    }
+}
+
+#[test]
+fn stem_window_budget_charges_requested_frames_even_past_the_program() {
+    let project = sustained_project();
+    let mut cache = RenderCache::new();
+    cache.mix_pcm_budget = crate::render_memory::PcmBudget::with_limit(2 * 1024 * 1024);
+    let mut render = |start_sample, frames| {
+        cache.render_range(
+            &project,
+            Path::new("unused.sf2"),
+            8000,
+            &mut HashMap::new(),
+            RangeRenderRequest {
+                start_sample,
+                end_sample: start_sample + frames,
+                stems: true,
+                tracks: None,
+            },
+        )
+    };
+    assert!(
+        render(100_000, 100_000)
+            .unwrap_err()
+            .contains("PCM buffer budget")
+    );
+    let window = render(8190, 2000).unwrap();
+    assert_eq!(window.stems.len(), 2);
+    assert!(window.audio.iter().any(|s| s.abs() > 0.001));
+}
+
+#[test]
+fn synchronized_stem_window_keeps_sidechain_history_and_both_latency_origins() {
+    let mut project = sustained_project();
+    let routing = oc_dsl::parse(r#"@project
+@bus ducked
+  effects:
+    - compression: threshold=-24dB, ratio=4:1, attack=2ms, release=80ms, lookahead=4ms, sidechain=high
+@master
+  effects:
+    - limiter: lookahead=6ms
+"#).unwrap();
+    project.buses = routing.buses;
+    project.master = routing.master;
+    project.tracks[0].mix.output = Some("ducked".into());
+    project.tracks[0].mix.latency_offset = 12;
+    let mut reference = RenderCache::new();
+    reference.capture_export_stems();
+    let font = Path::new("unused.sf2");
+    let full = reference
+        .render_full(&project, font, 8000, &mut HashMap::new())
+        .unwrap();
+    let mut cache = RenderCache::new();
+    let (output, timing, clocks) = cache
+        .render_synchronized_range(
+            &project,
+            font,
+            8000,
+            &mut HashMap::new(),
+            RangeRenderRequest {
+                start_sample: 8191,
+                end_sample: 10111,
+                tracks: None,
+                stems: true,
+            },
+        )
+        .unwrap();
+    assert!(timing.master_insert_latency_frames > 0);
+    assert!(timing.pre_master_alignment_frames > 0);
+    let compare = |audio: &[f32], source: &[f32], trim: u32| {
+        let start = 2 * (8191 + trim as usize);
+        let peak = audio
+            .iter()
+            .zip(&source[start..start + 3840])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(audio.len(), 3840);
+        assert!(peak <= 1e-6, "peak error {peak}");
+    };
+    compare(&output.audio, &full, timing.pre_master_alignment_frames);
+    for (i, _, samples) in output.stems {
+        compare(
+            &samples,
+            &reference.stems().unwrap().tracks[i].1,
+            clocks[i].tap_trim_frames,
+        );
+    }
+    assert!(!cache.has_master_audio());
+}
+
+#[test]
+fn a_late_stem_window_reuses_only_its_covered_mix_on_the_same_clock() {
+    let project = sustained_project();
+    let mut cache = RenderCache::new();
+    let mut render = |start_sample, end_sample, stems| {
+        cache
+            .render_range(
+                &project,
+                Path::new("unused.sf2"),
+                8000,
+                &mut HashMap::new(),
+                RangeRenderRequest {
+                    start_sample,
+                    end_sample,
+                    stems,
+                    tracks: None,
+                },
+            )
+            .unwrap()
+    };
+    let capture = render(8205, 12401, true);
+    let hit = render(8208, 8408, false);
+    assert!(hit.cache_hit);
+    assert_eq!(hit.audio, capture.audio[6..406]);
+    assert!(!render(8204, 8408, false).cache_hit);
+}

@@ -1222,9 +1222,6 @@ impl Client<'_> {
                 entry.changed = false;
             }
         }
-        if audition {
-            receipt.start()?;
-        }
         reply["result"] = if audition {
             archive_preview(&result)
         } else {
@@ -1264,7 +1261,14 @@ impl Client<'_> {
         };
         // The terminal writer keeps the committed document private until its
         // marker is stored. Files, history and notifications follow that point.
-        let recorded = receipt.commit(commit.clone()).is_ok();
+        // Audition has no document mutation. Its first durable effect is the
+        // archive below. Publish Started with the recoverable commit, and
+        // never append a session row if that publication failed.
+        let published = receipt.commit(commit.clone());
+        let recorded = published.is_ok();
+        if audition {
+            published?;
+        }
         if edit {
             self.settle_document(binding, &mut commit);
         }

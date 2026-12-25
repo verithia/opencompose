@@ -263,8 +263,12 @@ impl Receipt {
     }
 
     pub fn commit(&mut self, commit: Commit) -> Result<()> {
+        self.record.phase = Some(Phase::Started);
         self.record.committed = Some(commit);
+        // A failed marker can become an error reply. Never serialize the
+        // unrecorded commit alongside it or a retry could resume its archive.
         self.write(false)
+            .inspect_err(|_| self.record.committed = None)
     }
 
     pub fn committed(&self) -> Option<Commit> {
