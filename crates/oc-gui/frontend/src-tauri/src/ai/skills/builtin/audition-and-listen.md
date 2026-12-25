@@ -30,7 +30,7 @@ After eight windows shorter than one bar (and under 4 s) on one project revision
 
 ## Evidence and delivery
 Match playback levels where possible. Metric normalization does not level-match the delivered audio.
-Use a full-rate stereo render for stereo and full-band measurements. For retained files, check the actual rate, channels and frame count in `source_render_format`.
+16 kHz mono cannot certify stereo width or full-band detail. Use a full-rate stereo render, then check the mono fold. For retained files, check the actual rate, channels and frame count in `source_render_format`.
 Read `measurement_validity` before using an analysis or comparison value. Check per-band coverage, and treat a masked value as unavailable even if a legacy field shows zero.
 Use the versioned score with its eligible weight when judging a comparison from supported measurements.
 If delivery fails, use audio_analyze with a retained render path. Never claim to hear measured-only audio.
