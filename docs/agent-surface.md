@@ -56,6 +56,12 @@ The legacy `score` fields retain their historical definitions. For an older
 report without a recognized validity schema, treat measurement support
 as unknown.
 
+With `alignment: "project_clock"`, `audio_compare` requires synchronized render
+artifacts and compares their complete native frame spans. Read `project_clock`
+for clock and source metadata. `alignment.measured_lag_samples` is positive
+when the candidate is late. The applied shift is zero. When the lag evidence
+is unavailable, the measured lag is null.
+
 When the panel abbreviates a large report for the provider, the bounded
 `measurement_validity_preview` carries selected measurement statuses and
 the score summary. To inspect the full band rows and score components,

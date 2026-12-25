@@ -13,6 +13,7 @@ mod comparison_inputs;
 mod export;
 /// Typed support for offline audio measurements.
 pub mod measurement_validity;
+mod project_clock_lag;
 pub mod stereo_evidence;
 use body_fft::BodyFft;
 use comparison_budget::{
@@ -20,8 +21,9 @@ use comparison_budget::{
     dtw_band_seconds, dtw_layout,
 };
 pub use comparison_inputs::{
-    ComparisonInput, ComparisonMode, ComparisonPair, ComparisonWindow, read_comparison_pair,
-    read_comparison_pair_cancellable,
+    ComparisonInput, ComparisonMode, ComparisonPair, ComparisonWindow, ProjectClockWav,
+    check_project_clock_comparison_budget, read_comparison_pair, read_comparison_pair_cancellable,
+    read_project_clock_pair_cancellable,
 };
 pub use export::measure_export;
 use measurement_validity::*;
@@ -30,7 +32,7 @@ use std::path::Path;
 
 use rustfft::FftPlanner;
 use rustfft::num_complex::Complex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const NEG_INF_DB: f64 = -120.0;
 const MEL_BANDS: usize = 64;
@@ -351,6 +353,14 @@ fn prepare_comparison_wav(
 ) -> Result<PreparedComparisonWav<'_, impl std::io::Read + std::io::Seek>, String> {
     let reader =
         crate::wav::open_reader(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    prepare_comparison_wav_reader(path, reader, window)
+}
+
+fn prepare_comparison_wav_reader<'a, R: std::io::Read + std::io::Seek>(
+    path: &'a Path,
+    reader: hound::WavReader<R>,
+    window: Option<(f64, f64)>,
+) -> Result<PreparedComparisonWav<'a, R>, String> {
     let spec = reader.spec();
     let available = reader.duration() as usize;
     let frames = match window {
@@ -2375,6 +2385,15 @@ pub struct CompareOptions {
     pub allow_mismatch: bool,
 }
 
+/// Whether two buffers are aligned for reference matching or share an imposed clock.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComparisonAlignment {
+    #[default]
+    Reference,
+    ProjectClock,
+}
+
 #[derive(Debug, Clone, Serialize)]
 /// Candidate-minus-reference level readings.
 pub struct LevelDelta {
@@ -2393,12 +2412,24 @@ pub struct CompareLevel {
 }
 
 #[derive(Debug, Clone, Serialize)]
-/// Best alignment lag and its confidence.
+/// Measured lag and the translation applied to candidate time before measurement.
 pub struct Alignment {
+    pub mode: ComparisonAlignment,
+    /// Legacy alignment lag, signed as the candidate delay used for trimming.
     pub lag_ms: f64,
     pub lag_samples: i64,
+    /// Positive values shift candidate content later on the comparison grid.
+    pub applied_shift_samples: i64,
+    pub applied_shift_ms: f64,
+    /// Positive values mean candidate content occurs later than the reference.
+    pub measured_lag_samples: Option<i64>,
+    pub measured_lag_ms: Option<f64>,
     pub spectral_corr: f64,
     pub zero_lag_corr: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waveform_corr: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zero_lag_waveform_corr: Option<f64>,
     pub search_ms: f64,
     pub confidence: String,
     pub method: String,
@@ -2777,15 +2808,6 @@ fn estimate_alignment(
     let lag_frames = if confidence == "low" { 0 } else { lag_frames };
     let lag_ms = lag_frames as f64 * frame_ms;
     let lag_samples = (lag_ms * f64::from(reference.sample_rate) / 1000.0).round() as i64;
-    let alignment = Alignment {
-        lag_ms,
-        lag_samples,
-        spectral_corr,
-        zero_lag_corr: zero_corr,
-        search_ms: max_lag_ms,
-        confidence: confidence.to_string(),
-        method: "log-mel 2-D correlation over the aligned overlap".to_string(),
-    };
     let window = Window::fft(
         reference.sample_rate,
         reference.frames().min(candidate.frames()),
@@ -2797,6 +2819,24 @@ fn estimate_alignment(
         .or(bandwidth_reason)
         .or((!best_score.is_finite()).then_some(Reason::BelowFloor));
     let lag_reason = correlation_reason.or((confidence == "low").then_some(Reason::Unavailable));
+    let measured_lag_samples = correlation_reason.is_none().then_some(measured_lag_samples);
+    let alignment = Alignment {
+        mode: ComparisonAlignment::Reference,
+        lag_ms,
+        lag_samples,
+        applied_shift_samples: -lag_samples,
+        applied_shift_ms: if lag_samples == 0 { 0.0 } else { -lag_ms },
+        measured_lag_samples,
+        measured_lag_ms: measured_lag_samples
+            .map(|lag| 1000.0 * lag as f64 / f64::from(reference.sample_rate)),
+        spectral_corr,
+        zero_lag_corr: zero_corr,
+        waveform_corr: None,
+        zero_lag_waveform_corr: None,
+        search_ms: max_lag_ms,
+        confidence: confidence.to_string(),
+        method: "log-mel 2-D correlation over the aligned overlap".to_string(),
+    };
     let support = AlignmentValidity {
         lag_ms: Scalar::from_option(
             lag_reason.is_none().then_some(lag_ms),
@@ -2807,9 +2847,7 @@ fn estimate_alignment(
             correlation_reason.unwrap_or(Reason::Unavailable),
         ),
         measured_lag_samples: Scalar::from_option(
-            correlation_reason
-                .is_none()
-                .then_some(measured_lag_samples as f64),
+            measured_lag_samples.map(|lag| lag as f64),
             correlation_reason.unwrap_or(Reason::Unavailable),
         ),
         applied_lag_samples: lag_samples,
@@ -4165,7 +4203,13 @@ fn check_comparison_budget(
     candidate: ComparisonShape,
     options: CompareOptions,
 ) -> Result<(), String> {
-    comparison_plan(reference, candidate, options).map(|_| ())
+    comparison_plan(
+        reference,
+        candidate,
+        options,
+        ComparisonAlignment::Reference,
+    )
+    .map(|_| ())
 }
 
 /// Compare two decoded buffers and report their differences.
@@ -4195,6 +4239,50 @@ pub fn compare_buffers_cancellable(
     options: CompareOptions,
     cancel: ComparisonCancellation<'_>,
 ) -> Result<CompareReport, String> {
+    compare_with_alignment(
+        reference_path,
+        reference,
+        candidate_path,
+        candidate,
+        options,
+        ComparisonAlignment::Reference,
+        cancel,
+    )
+}
+
+/// Compare two equal, native-rate frame spans whose shared origin the caller
+/// has verified. Report waveform lag as evidence without applying a shift.
+pub fn compare_project_clock_buffers_cancellable(
+    reference_path: &str,
+    reference: &AudioBuffer,
+    candidate_path: &str,
+    candidate: &AudioBuffer,
+    stems: bool,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<CompareReport, String> {
+    compare_with_alignment(
+        reference_path,
+        reference,
+        candidate_path,
+        candidate,
+        CompareOptions {
+            stems,
+            allow_mismatch: false,
+        },
+        ComparisonAlignment::ProjectClock,
+        cancel,
+    )
+}
+
+fn compare_with_alignment(
+    reference_path: &str,
+    reference: &AudioBuffer,
+    candidate_path: &str,
+    candidate: &AudioBuffer,
+    options: CompareOptions,
+    mode: ComparisonAlignment,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<CompareReport, String> {
     cancel.check()?;
     for buffer in [reference, candidate] {
         if buffer
@@ -4205,7 +4293,7 @@ pub fn compare_buffers_cancellable(
             return Err("comparison channels have unequal frame counts".into());
         }
     }
-    let plan = comparison_plan(reference.into(), candidate.into(), options)?;
+    let plan = comparison_plan(reference.into(), candidate.into(), options, mode)?;
     let stems = options.stems;
     let mut warnings = Vec::new();
     let reference_info = FileInfo {
@@ -4292,10 +4380,16 @@ pub fn compare_buffers_cancellable(
         None
     };
     let lsd_reason = (shared_ceiling < grid_ceiling).then_some(Reason::PartialBand);
-    let (alignment, alignment_support) =
-        estimate_alignment(reference, candidate, stems, mel_reason, cancel)?;
+    let (alignment, alignment_support) = match mode {
+        ComparisonAlignment::Reference => {
+            estimate_alignment(reference, candidate, stems, mel_reason, cancel)?
+        }
+        ComparisonAlignment::ProjectClock => {
+            project_clock_lag::estimate(reference, candidate, stems, cancel)?
+        }
+    };
     let lag_samples = alignment.lag_samples;
-    if alignment.confidence == "low" {
+    if mode == ComparisonAlignment::Reference && alignment.confidence == "low" {
         warnings.push(
             "weak alignment evidence; global lag forced to 0 ms and comparison uses the overlap"
                 .into(),
@@ -4413,10 +4507,24 @@ pub fn compare_buffers_cancellable(
         || reference_level.peak_dbfs < SILENCE_DBFS
         || candidate_level.peak_dbfs < SILENCE_DBFS;
     cancel.check()?;
-    let dtw = dtw_metrics(&aligned_reference, &aligned_candidate, stems, cancel)?;
     let dtw_window = Window::fft(reference.sample_rate, frames, DTW_N_FFT, DTW_HOP);
-    let dtw_reason = dtw_window
-        .reason(2)
+    let dtw = if mode == ComparisonAlignment::ProjectClock {
+        DtwMetrics {
+            mean_abs_warp_ms: None,
+            max_abs_warp_ms: None,
+            median_signed_warp_ms: None,
+            path_cost: None,
+            band_ms: 0.0,
+            hop_ms: 1000.0 * DTW_HOP as f64 / f64::from(reference.sample_rate),
+            frames: 0,
+            note: "Dynamic time warping is disabled in project-clock mode.".into(),
+        }
+    } else {
+        dtw_metrics(&aligned_reference, &aligned_candidate, stems, cancel)?
+    };
+    let dtw_reason = (mode == ComparisonAlignment::ProjectClock)
+        .then_some(Reason::Disabled)
+        .or(dtw_window.reason(2))
         .or(mel_reason)
         .or(dtw.path_cost.is_none().then_some(Reason::Unavailable));
     let dtw_support = Windowed::new(dtw_window, dtw.clone(), dtw_reason);
@@ -4572,6 +4680,77 @@ mod tests {
             sample_rate,
             channels: vec![channel.clone(), channel],
         }
+    }
+
+    #[test]
+    fn project_clock_measures_a_480_frame_delay_without_shifting_samples() {
+        let rate = 48_000;
+        let frames = 24_000;
+        let delay = 480;
+        let mut reference = validity_noise(rate, frames, 1.0);
+        // Opposite polarity across channels would erase lag evidence in a mono fold.
+        for sample in &mut reference.channels[1] {
+            *sample = -*sample;
+        }
+        let mut candidate = reference.clone();
+        for channel in &mut candidate.channels {
+            channel.rotate_right(delay);
+            channel[..delay].fill(0.0);
+        }
+        let compare = |reference, candidate| {
+            compare_project_clock_buffers_cancellable(
+                "reference",
+                reference,
+                "candidate",
+                candidate,
+                true,
+                ComparisonCancellation::default(),
+            )
+            .unwrap()
+        };
+        for (left, right, sign) in [(&reference, &candidate, 1), (&candidate, &reference, -1)] {
+            let report = compare(left, right);
+            assert_eq!(report.alignment.mode, ComparisonAlignment::ProjectClock);
+            assert_eq!(
+                report.alignment.measured_lag_samples,
+                Some(sign * delay as i64)
+            );
+            assert_eq!(report.alignment.measured_lag_ms, Some(sign as f64 * 10.0));
+            assert_eq!(report.alignment.applied_shift_samples, 0);
+            assert_eq!(report.alignment.applied_shift_ms, 0.0);
+            assert_eq!(report.candidate_source_sample_rate, rate);
+            assert_eq!(report.comparison_sample_rate, rate);
+            let geometry = &report.measurement_validity;
+            assert_eq!(geometry.aligned_pcm_frames, frames);
+            for source in [&geometry.reference, &geometry.candidate] {
+                assert_eq!(source.aligned_start_frame, 0);
+                assert_eq!(source.aligned_end_frame_exclusive, frames);
+            }
+            assert!(report.sample.max_abs_difference > 0.1);
+            assert_eq!(report.dtw.path_cost, None);
+            assert_eq!(
+                geometry.metrics.dtw.measurement.reason,
+                Some(Reason::Disabled)
+            );
+        }
+
+        let identical = compare(&reference, &reference);
+        assert_eq!(identical.alignment.measured_lag_samples, Some(0));
+        assert_eq!(identical.sample.max_abs_difference, 0.0);
+
+        let silence = validity_noise(rate, frames, 0.0);
+        let missing = compare(&reference, &silence);
+        assert_eq!(missing.alignment.measured_lag_samples, None);
+        assert_eq!(missing.alignment.applied_shift_samples, 0);
+        assert_eq!(
+            missing
+                .measurement_validity
+                .metrics
+                .alignment
+                .measured_lag_samples
+                .reason(),
+            Some(Reason::BelowFloor),
+        );
     }
 
     #[test]

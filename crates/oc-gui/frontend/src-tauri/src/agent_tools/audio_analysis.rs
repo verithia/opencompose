@@ -1,7 +1,9 @@
 //! Typed audio-evidence requests shared by the panel and external agent API.
 
+use crate::agent_api::ToolError;
 use crate::tool_registry::ToolId;
 use crate::tool_registry::arguments::{ArgumentError, ToolArguments, typed_arguments};
+use oc_engine::analysis::ComparisonAlignment;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
@@ -85,6 +87,26 @@ inline_window_schema!(InlineLevelWindow, LevelWindow);
 inline_window_schema!(InlineTransientWindow, TransientWindow);
 inline_window_schema!(InlineBeatGridWindow, BeatGridWindow);
 
+struct InlineAlignment;
+impl JsonSchema for InlineAlignment {
+    fn schema_name() -> String {
+        "ComparisonAlignment".into()
+    }
+
+    fn is_referenceable() -> bool {
+        false
+    }
+
+    fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+        let mut schema = String::json_schema(generator).into_object();
+        schema.enum_values = Some(vec![
+            serde_json::json!(ComparisonAlignment::Reference),
+            serde_json::json!(ComparisonAlignment::ProjectClock),
+        ]);
+        schema.into()
+    }
+}
+
 typed_arguments! {
     /// Analyze audio levels, spectrum and silence for a WAV or decoded media file. Read measurement_validity (oc.audio_measurement_validity.v1) for levels, spectrum and mono fold. Check valid, value, reasons and band coverage before drawing conclusions. A missing or floor-limited value may have a bound. Zero is evidence only when valid. Use stereo_evidence for signed stereo measurements in a bounded native-rate passage.
     pub struct AnalyzeArgs => AudioAnalyze {
@@ -126,12 +148,14 @@ typed_arguments! {
         #[schemars(description = "Optional .ocp path to read tempo and time_signature from when the WAV is not a render_range output") ]
         pub project: Option<String>,
     }
-    /// Compare two audio files (WAV or supported compressed media such as MP3/FLAC) using shared comparison definitions: LUFS delta, per-octave and body deltas, envelope and waveform correlation, max sample difference, level-matched log-mel error, tilt, crest/attack, bass harmonics and headline score. Compressed media is decoded to stereo at its native sample rate. For a passage, specify duration (up to 30 seconds) and independent reference_start and candidate_start in source seconds. A passage must fit both files. Passage comparisons resample the candidate to the reference rate by default and report comparison_sample_rate. Set allow_mismatch=false to require equal rates and frame counts. Whole-file comparisons are strict by default. Set listen=true with a 0.4–8 second passage to receive two level-matched listening copies when measurable. They preserve source timing; the report verifies the actual delivered PCM. The listening comparison is labeled, so it is open rather than blind. Use measurement_validity (oc.audio_measurement_validity.v1) to check aligned frames, band coverage and exact or bounded deltas. Its score reports eligible weight and uses supported terms. The top-level score retains the historical definition.
+    /// Compare two audio files (WAV or supported compressed media such as MP3/FLAC) using shared comparison definitions: LUFS delta, per-octave and body deltas, envelope and waveform correlation, max sample difference, level-matched log-mel error, tilt, crest/attack, bass harmonics and headline score. Compressed media is decoded to stereo at its native sample rate. For a passage, specify duration (up to 30 seconds) and independent reference_start and candidate_start in source seconds. A passage must fit both files. Passage comparisons resample the candidate to the reference rate by default and report comparison_sample_rate. Set allow_mismatch=false to require equal rates and frame counts. Whole-file comparisons are strict by default. Set alignment=project_clock with two synchronized render_range float WAVs to compare their complete native project span. The report separates the detected delay from the zero applied shift. Choose the span with render_range and omit independent offsets, resampling and listening options. Set listen=true with a 0.4–8 second passage to receive two level-matched listening copies when measurable. They preserve source timing; the report verifies the actual delivered PCM. The listening comparison is labeled, so it is open rather than blind. Use measurement_validity (oc.audio_measurement_validity.v1) to check aligned frames, band coverage and exact or bounded deltas. Its score reports eligible weight and uses supported terms. The top-level score retains the historical definition.
     pub struct CompareArgs => AudioCompare {
         #[schemars(description = "Reference audio file path (WAV, MP3, FLAC, or other supported media)") ]
         pub reference: String,
         #[schemars(description = "Candidate audio file path (WAV, MP3, FLAC, or other supported media)") ]
         pub candidate: String,
+        #[schemars(description = "reference matches by waveform (default). project_clock compares synchronized render_range float WAVs on their native frame spans with zero applied shift.", with = "Option<InlineAlignment>")]
+        pub alignment: Option<ComparisonAlignment>,
         #[schemars(description = "Reference passage start in source seconds, default 0. Requires duration.") ]
         pub reference_start: Option<f64>,
         #[schemars(description = "Candidate passage start in source seconds, default 0. Requires duration.") ]
@@ -174,24 +198,26 @@ impl Request {
 }
 
 /// Execute a decoded audio-analysis request.
-fn execute(request: Request, cancel: Option<&AtomicBool>) -> Result<Value, String> {
+fn execute(request: Request, cancel: Option<&AtomicBool>) -> Result<Value, ToolError> {
     match request {
-        Request::Analyze(args) => crate::agent_api::audio_analyze_request(args, cancel),
-        Request::Notes(args) => crate::agent_api::analyze_notes_request(args),
+        Request::Analyze(args) => {
+            crate::agent_api::audio_analyze_request(args, cancel).map_err(Into::into)
+        }
+        Request::Notes(args) => crate::agent_api::analyze_notes_request(args).map_err(Into::into),
         Request::Compare(args) => crate::agent_api::audio_compare_cancellable_request(args, cancel),
     }
 }
 
 /// Decode and execute one audio-analysis call.
 pub fn dispatch(id: ToolId, value: &Value) -> Result<Value, String> {
-    dispatch_cancellable(id, value, None)
+    dispatch_cancellable(id, value, None).map_err(Into::into)
 }
 
 pub(crate) fn dispatch_cancellable(
     id: ToolId,
     value: &Value,
     cancel: Option<&AtomicBool>,
-) -> Result<Value, String> {
+) -> Result<Value, ToolError> {
     execute(
         Request::decode(id, value).map_err(|error| error.to_string())?,
         cancel,
@@ -209,11 +235,15 @@ mod tests {
         let args = json!({"reference":"missing-reference.wav","candidate":"missing-candidate.wav"});
         let flag = AtomicBool::new(true);
         assert_eq!(
-            dispatch_cancellable(ToolId::AudioCompare, &args, Some(&flag)).unwrap_err(),
+            dispatch_cancellable(ToolId::AudioCompare, &args, Some(&flag))
+                .unwrap_err()
+                .to_string(),
             "Audio comparison cancelled"
         );
         flag.store(false, std::sync::atomic::Ordering::Release);
-        let active = dispatch_cancellable(ToolId::AudioCompare, &args, Some(&flag)).unwrap_err();
+        let active = dispatch_cancellable(ToolId::AudioCompare, &args, Some(&flag))
+            .unwrap_err()
+            .to_string();
         assert!(
             active.starts_with("comparison reference failed:"),
             "{active}"
@@ -277,6 +307,7 @@ mod tests {
             &json!({
                 "reference":"source.wav", "candidate":"render.wav", "listen":null,
                 "channel":null, "clip_sample_rate":null, "stems":null, "allow_mismatch":null,
+                "alignment":null,
                 "extension":true,
             }),
         )
@@ -285,6 +316,7 @@ mod tests {
         };
         assert!(args.listen.is_none());
         assert!(args.clip_sample_rate.is_none());
+        assert!(args.alignment.is_none());
     }
 
     #[test]
@@ -342,6 +374,10 @@ mod tests {
             (
                 ToolId::AudioCompare,
                 json!({"reference":"absent.wav", "candidate":"absent.wav", "clip_sample_rate":4_294_967_296u64}),
+            ),
+            (
+                ToolId::AudioCompare,
+                json!({"reference":"absent.wav", "candidate":"absent.wav", "alignment":"locked"}),
             ),
         ] {
             let error = dispatch(id, &value).unwrap_err();
@@ -438,7 +474,7 @@ mod tests {
             Some(&AtomicBool::new(true)),
         )
         .unwrap_err();
-        assert_eq!(error, "Stereo evidence cancelled");
+        assert_eq!(error.to_string(), "Stereo evidence cancelled");
     }
 
     #[test]

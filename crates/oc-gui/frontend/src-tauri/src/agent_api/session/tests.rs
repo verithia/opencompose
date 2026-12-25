@@ -3272,6 +3272,21 @@ fn session_owner_cleanup_removes_only_matching_owned_host() {
 }
 
 #[test]
+fn terminal_render_preview_keeps_source_identity_without_archive_paths() {
+    let preview = super::outcome::archive_preview(&json!({
+        "manifest_path":"/private/manifest", "source_render":"/private/master",
+        "stems":[{"path":"/private/file", "frames":480}],
+        "retained_sources":[{"source_render":"/private/row", "owner_id":7}]
+    }));
+    assert_eq!(
+        preview,
+        json!({
+            "stems":[{"frames":480}], "retained_sources":[{"owner_id":7}]
+        })
+    );
+}
+
+#[test]
 fn structured_tool_failure_preserves_cause_and_redacts_paths() {
     let dir = tempfile::tempdir().unwrap();
     let rig = Rig::new(dir.path(), true, None);

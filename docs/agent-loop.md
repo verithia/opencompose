@@ -342,9 +342,38 @@ whose sample peak exceeds +6 dBFS.
 its `pre_encode` report describes that full window. The inline listening WAV
 keeps its existing integer format and may be shorter than the saved window.
 
+### Synchronized range capture
+
+In a clip project, set `stems: true` and `float_wav: true` and omit `bus`,
+track selectors, targeted selectors and `dry`. One offline graph pass renders
+the mix and visible-row taps at the full configured sample rate in stereo
+32-bit float WAV. `manifest_path` names the adjacent `<mix.wav>.range.json`,
+and `manifest_sha256` binds the response to its exact bytes. Each WAV has an
+adjacent `.clock.json` sidecar that binds its samples to the capture, document,
+revision and content epoch. Use these WAVs for project-clock comparisons.
+
+Seconds are rounded to the nearest native frame. Requested and realized spans
+are half-open, and file frame zero corresponds to the realized start. The
+manifest records how much of the timeline ran before the range, the requested
+wall-clock plug-in preroll, the graph's reported effect tail and any zero
+padding beyond the available audio. The mix removes the shared graph latency
+and the master inserts' reported latency. Track taps identify the removed
+upstream latency, the applied manual offset and the maximum outgoing route
+delay. Captures with external media or processor state qualify their
+dependencies within the capture.
+
+Each row has an authored owner ID and a visible index. The listed outputs
+retain their authored clip, placement, instrument and port identities where
+available. Rows with no captured output carry an absent or muted state. A
+captured zero signal carries a silent state. A row tap can precede bus inserts
+or combine several source outputs. Its attribution limits flag bus routing,
+sidechain feeds and uncaptured additional ports. Row taps have
+`mix_sum_member: false`. See [the export format](export-format.md) for the
+files that sum to pre-master.
+
 ### Semantics
 
-* **Exact slice.** Without `tracks`, the output is sample-for-sample
+* **Exact slice.** In a standard full-mix render, the output is sample-for-sample
   `full[start_sample..end_sample]` of the full render, including bus/master
   effect tails and notes that started before the window. Tests pin this for a
   project with a stateful master reverb.
@@ -742,6 +771,7 @@ committing a pitch: the lower octave can be a harmonic, not the sung note.
 | Argument | Type | Meaning |
 |---|---|---|
 | `reference` / `candidate` | string | WAV or supported compressed media paths (required) |
+| `alignment` | string | `reference` for waveform alignment (default) or `project_clock` for a verified native render span. |
 | `duration` | number | Passage length in seconds, greater than zero and at most 30. Omit to request both full files. |
 | `reference_start` / `candidate_start` | number | Independent start times in seconds. Both default to zero and require a duration when supplied. |
 | `listen` | boolean | Request a matched pair of listening copies for a passage of 0.4 to 8 seconds. |
@@ -753,6 +783,30 @@ For a long mix, compare the same phrase in each file. For example, set
 `reference_start` to 42, `candidate_start` to 36 and `duration` to 8.
 Both passages must fit. If the pair exceeds the [comparison limits](components/oc-engine.md#export-and-wav-analysis),
 reduce `duration`. The tool never shortens an oversized request silently.
+
+To measure timing on the project clock, call `render_range` with
+`stems: true`, `float_wav: true`, and the same full-graph window for both
+sources. In `audio_compare`, pass the two original WAV paths and
+`alignment: "project_clock"`. Terminal sessions use the retained synchronized
+WAV references. Select passage boundaries in `render_range` and omit
+comparison offsets, conversion, and listening options.
+
+The `project_clock` result gives each source's `file_span`, requested and
+realized project frame ranges, frame origin, native rate, capture identity,
+source attribution, compensation, warm-up, and tails. All spans are half-open.
+`project_clock.overlap` is the project interval the metrics share. Project-clock
+comparison checks both WAVs against their capture metadata. Sources must share
+one document revision and render context. Sources with capture-scoped
+dependencies also require the same capture. Use the original synchronized WAVs
+or their lossless retained copies.
+
+Read `alignment.measured_lag_samples` for the detected timing difference. A
+positive lag means the candidate occurs later. `alignment.applied_shift_samples`
+reports the signed translation of candidate time and is zero on the project
+clock. Weak, ambiguous or silent lag evidence gives `null` for measured lag.
+Sample, envelope and spectral comparisons use the original frame pairing, and
+dynamic time warping is disabled. Default reference matching retains the legacy
+`alignment.lag_samples` convention for the lag used when trimming the overlap.
 
 Result highlights:
 

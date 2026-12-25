@@ -59,6 +59,7 @@ mod project_persist;
 mod project_resources;
 mod quit_intent;
 mod record;
+mod render_clock;
 mod render_grid;
 mod render_thread;
 mod samples;

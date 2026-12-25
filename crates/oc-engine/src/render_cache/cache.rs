@@ -2624,6 +2624,9 @@ impl RenderCache {
             layout.output_total,
         );
         self.master_latency_samples = layout.master_latency as u32;
+        if let Some(clock) = &mut self.range_clock {
+            clock.capture(&graph, &layout, timeline_start, total_samples);
+        }
         #[cfg(test)]
         if selection.is_some()
             && self.render_horizon_samples > 0
@@ -3202,17 +3205,24 @@ impl RenderCache {
             Err(error) => return Err(error.into()),
         };
         let cache_hit = matches!(master, RenderedMaster::Reused);
+        // The common master inserts already had their latency removed. The
+        // synchronized capture also removes the upstream PDC reference.
+        let master_start = request.start_sample.saturating_add(u64::from(
+            self.range_clock
+                .as_ref()
+                .map_or(0, |clock| clock.timing.pre_master_alignment_frames),
+        ));
         let (audio, owned_master) = match master {
             RenderedMaster::Cached | RenderedMaster::Reused => (
                 slice_stereo_range(
                     self.master_buffer.as_deref().unwrap_or_default(),
-                    request.start_sample,
+                    master_start,
                     frames,
                 ),
                 None,
             ),
             RenderedMaster::Owned(master) => (
-                slice_stereo_range(&master, request.start_sample, frames),
+                slice_stereo_range(&master, master_start, frames),
                 Some(master),
             ),
         };
@@ -3221,11 +3231,25 @@ impl RenderCache {
             && let Some(capture) = self.stem_capture.as_ref()
         {
             for (index, (name, buffer)) in capture.tracks.iter().enumerate() {
-                stems.push((
-                    index,
-                    name.clone(),
-                    slice_stereo_range(buffer, request.start_sample, frames),
-                ));
+                let samples = if let Some(clock) = &self.range_clock {
+                    let tap = clock
+                        .tracks
+                        .get(index)
+                        .ok_or("Missing clock for a track tap")?;
+                    let start = request
+                        .start_sample
+                        .saturating_add(u64::from(tap.tap_trim_frames));
+                    let covered = (clock
+                        .captured_end_frame()
+                        .saturating_sub(request.start_sample))
+                    .min(frames as u64) as usize;
+                    let mut samples = vec![0.0; frames * 2];
+                    copy_stereo_range(buffer, start, &mut samples[..covered * 2]);
+                    samples
+                } else {
+                    slice_stereo_range(buffer, request.start_sample, frames)
+                };
+                stems.push((index, name.clone(), samples));
             }
         }
         if let Some(master) = owned_master

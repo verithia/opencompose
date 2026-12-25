@@ -490,11 +490,14 @@ impl Host {
         }
         if can(ToolId::AudioAnalyze) {
             guide.push(
-                "Pass a retained source_render to audio_analyze for levels, spectrum, or attacks.",
+                "Pass a retained source_render to audio_analyze for levels, spectrum or attacks. Check measurement_validity before using a score or band. For stereo direction, request stereo_evidence on up to four seconds.",
             );
         }
         if can(ToolId::AudioCompare) {
             guide.push("Pass two retained source_render references to audio_compare.");
+            if clips && can(ToolId::RenderRange) {
+                guide.push("For timing, use one full-graph render_range with stems, float_wav and retain_audio all true. Compare source_render values from retained_sources with alignment=project_clock. Check the measured lag separately from the applied shift.");
+            }
         }
         json!(guide)
     }

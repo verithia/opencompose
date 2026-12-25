@@ -60,6 +60,8 @@ pub(crate) type StemBlockSink = Box<
 mod builtin;
 mod cache;
 mod clap_prepare;
+mod clock;
+pub use clock::{RangeClockTiming, RangeTrackTiming};
 mod direct_audio;
 mod eager_media;
 pub(crate) use eager_media::{EagerMedia, ForegroundMedia};
@@ -465,6 +467,7 @@ pub struct RenderCache {
     // A stereo result may outlive the source buffers that produced it.
     master_identity: Option<Box<master::MasterIdentity>>,
     stem_capture: Option<crate::graph::StemCapture>,
+    range_clock: Option<clock::RangeClock>,
     consume_source_buffers: bool,
     mix_pcm_budget: crate::render_memory::PcmBudget,
     eager_audition: bool,
@@ -588,6 +591,7 @@ impl RenderCache {
             master_buffer: None,
             master_identity: None,
             stem_capture: None,
+            range_clock: None,
             consume_source_buffers: false,
             mix_pcm_budget: crate::render_memory::PcmBudget::default(),
             eager_audition: false,
