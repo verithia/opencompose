@@ -991,7 +991,7 @@ mod tests {
   params: {osc.a.waveform: 0, osc.a.unison: 1, osc.a.detune: 0, osc.a.level: 1, osc.b.level: 0, osc.c.level: 0, amp.attack: 0.005s, amp.sustain: 1, amp.release: 0.05s, filter.cutoff: 5000Hz, output.loudness_trim_db: 0}
 @bus wet
   effects:
-    - duck | compression: threshold=-24dB, ratio=4:1, attack=1ms, release=80ms
+    - duck | compression: threshold=-40dB, ratio=10:1, attack=0.1ms, release=100ms, knee=0dB, makeup=0dB, mix=100%
     - room | reverb: mix=20%, decay=0.8s
 @track lead
   @clip melody [0 - 16]
@@ -1007,6 +1007,10 @@ mod tests {
       D3 w
       D3 w
       D3 w
+@track later
+  @clip later_detector [12 - 16]
+    - key | preset: synth, routes: [bus(wet).fx(duck).sidechain1: 100%]
+      F3 w
 "#,
         )
         .unwrap();
@@ -1031,6 +1035,16 @@ mod tests {
                     .any(|phrase| phrase.events.iter().any(|note| note.pitch.to_midi() == 50))
             })
             .unwrap();
+        let mut muted = authored.clone();
+        muted
+            .tracks
+            .iter_mut()
+            .find(|row| row.name == "trigger")
+            .unwrap()
+            .make_mut()
+            .muted = true;
+        // The later send keeps the same detector bound after muting the row.
+        let muted = muted.lower().unwrap();
         let window = RangeRenderRequest {
             start_sample: 8_000,
             end_sample: 12_000,
@@ -1053,6 +1067,33 @@ mod tests {
         };
         let (mut cache, prepared) = prepare(&project);
         let source_renders = cache.render_counters().source_renders;
+        let normal = |project: &Project| {
+            let mut cache = RenderCache::new();
+            cache.set_pattern_previews(false);
+            let master = cache
+                .render_full(project, bank, rate, &mut HashMap::new())
+                .unwrap();
+            slice_stereo_range(
+                &master,
+                window.start_sample,
+                (window.end_sample - window.start_sample) as usize,
+            )
+        };
+        let assert_matches_normal = |actual: &[f32], expected: &[f32]| {
+            assert_eq!(actual.len(), expected.len());
+            let peak_error = actual
+                .iter()
+                .zip(expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(peak_error < 0.001, "peak error {peak_error}");
+        };
+        let keyed = normal(&project);
+        let unkeyed = normal(&muted);
+        assert_matches_normal(&prepared, &keyed);
+        assert_matches_normal(&prepare(&muted).1, &unkeyed);
+        let energy = |audio: &[f32]| audio.iter().map(|&sample| sample * sample).sum::<f32>();
+        assert!(energy(&keyed) < energy(&unkeyed) * 0.5);
         std::fs::write(bank, b"unused").unwrap();
         assert!(
             cache
@@ -1096,15 +1137,38 @@ mod tests {
         );
 
         let mut key_edit = project.clone();
-        key_edit.tracks[key].phrases[0].events[0].pitch =
-            oc_dsl::ast::Pitch::from_midi(52).unwrap();
+        key_edit.tracks[key].phrases[0].events[0].muted = true;
+        let edited_key = normal(&key_edit);
+        assert_matches_normal(&edited_key, &unkeyed);
+        assert_matches_normal(&prepare(&key_edit).1, &edited_key);
         let mut source_edit = project.clone();
         source_edit.tracks[lead].phrases[0].events[0].pitch =
             oc_dsl::ast::Pitch::from_midi(72).unwrap();
         let mut tempo_edit = project.clone();
-        tempo_edit.properties.tempo = 110.0;
-        let mut routing_edit = project.clone();
-        routing_edit.tracks[lead].mix.mute = true;
+        tempo_edit
+            .properties
+            .tempo_map
+            .push(oc_dsl::ast::TempoPoint {
+                position: oc_dsl::ast::BarBeat::new(1, 2, 0),
+                offset_quarters: 0.0,
+                bpm: 110.0,
+            });
+        let mut mute_source = project.clone();
+        mute_source.tracks[lead].mix.mute = true;
+        let mut mute_bus = project.clone();
+        mute_bus
+            .buses
+            .iter_mut()
+            .find(|bus| bus.name == "wet")
+            .unwrap()
+            .mute = true;
+        let mut solo_bus = project.clone();
+        solo_bus
+            .buses
+            .iter_mut()
+            .find(|bus| bus.name == "wet")
+            .unwrap()
+            .solo = true;
         let mut effect_edit = project.clone();
         effect_edit
             .buses
@@ -1117,7 +1181,10 @@ mod tests {
             &key_edit,
             &source_edit,
             &tempo_edit,
-            &routing_edit,
+            &muted,
+            &mute_source,
+            &mute_bus,
+            &solo_bus,
             &effect_edit,
         ] {
             assert!(

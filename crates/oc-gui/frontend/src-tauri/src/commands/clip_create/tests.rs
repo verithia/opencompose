@@ -243,3 +243,134 @@ fn inserted_tracks_keep_order_and_identity_through_undo_redo_save_and_reopen() {
     let names: Vec<String> = rows(&inner).into_iter().map(|(_, name)| name).collect();
     assert_eq!(names, ["Track", "Lead", "Track 3", "Bass", "Track 2"]);
 }
+
+#[test]
+fn definition_audition_uses_its_own_audio_and_authored_mix() {
+    let mix = r#"@project
+  tempo: 150
+@preset tone | source: builtin, plugin: "builtin.open_synth"
+  effects:
+    - duck | compression: ratio=4:1
+@bus sum | routes: [return]
+  effects:
+    - duck | compression: ratio=4:1
+@bus return
+  effects:
+    - amp | gain: factor=0.5
+@master
+  vol: -3dB
+  effects:
+    - amp | gain: factor=0.75
+"#;
+    let melody = r#"@clip melody | length: 2q
+  - lead | preset: tone, routes: [sum]
+    A4 q
+  - own_key | preset: tone, routes: [clip(melody).lead.out(main).fx(duck).sidechain1]
+    D3 q
+"#;
+    let arrangement = r#"@bus foreign | routes: [bus(sum).fx(duck).sidechain1]
+@clip outside
+  - trigger | preset: tone, routes: [foreign]
+    C4 q
+@clip level | automation: bus(sum).vol, hold, length: 1q
+  @0 10%
+@clip cutoff | automation: preset(tone).filter.cutoff, hold, length: 1q
+  @0 200Hz
+@track muted | mute
+  clip: melody [4 - 5], name: arrangement, offset: 1q, loop: 2q, mute
+@track other
+  clip: outside [0 - 1], name: outside_use
+  clip: level [0 - 1]
+  clip: cutoff [0 - 1]
+"#;
+    let outbound = melody.replace(
+        "fx(duck).sidechain1]",
+        "fx(duck).sidechain1, clip(outside).trigger.out(main).fx(duck).sidechain1: {scope: placement(outside_use)}]",
+    );
+    let original = Candidate::parse(format!("{mix}{outbound}{arrangement}"))
+        .unwrap()
+        .document
+        .project;
+    let (audition, selected) = definition_project(&original, original.clips[0].id).unwrap();
+    let prepared = oc_engine::clip_preview::prepare(&audition, &[], &[selected], None, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(prepared.window_seconds, Some((0.0, 0.8)));
+    assert!(prepared.plan.edges.iter().any(|edge| {
+        use oc_dsl::authored::preview::Node;
+        edge.from == Node::Placement(selected)
+            && edge.route.to == Node::Placement(selected)
+            && edge.route.detector.is_some()
+            && edge.role.key
+    }));
+    let score = prepared.score.unwrap();
+    assert_eq!(score.tracks.len(), 2);
+    let sum = score.buses.iter().find(|bus| bus.name == "sum").unwrap();
+    assert!(sum.gain_automation.is_empty());
+    assert_eq!(sum.effects.len(), 1);
+    assert_eq!(sum.routes(), ["return"]);
+    assert_eq!(audition.buses.len(), 2);
+    let return_bus = score.buses.iter().find(|bus| bus.name == "return").unwrap();
+    assert_eq!(return_bus.effects.len(), 1);
+    let master = score.master.unwrap();
+    assert_eq!(master.volume_db, -3.0);
+    assert_eq!(master.effects.len(), 1);
+
+    let clean = Candidate::parse(format!(
+        "{mix}{melody}@track audition\n  clip: melody [0 - 2]\n"
+    ))
+    .unwrap()
+    .document
+    .project;
+    let render = |project, placement| {
+        oc_engine::clip_preview::render(
+            project,
+            &[],
+            &[placement],
+            oc_engine::clip_preview::Window {
+                start_sample: 0,
+                frames: 38_400,
+                sample_rate: 48_000,
+                resource_root: None,
+                cancel: None,
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .audio
+    };
+    let expected = render(&clean, clean.tracks[0].placements[0].id);
+    assert!(expected.iter().any(|sample| sample.abs() > 0.001));
+    assert!(render(&audition, selected) == expected);
+    assert!(original.tracks[0].muted && original.tracks[0].placements[0].muted);
+    assert_eq!(original.clips.len(), 4);
+}
+
+#[test]
+fn definition_audition_resolves_an_inline_clip_by_its_definition_id() {
+    let original = Candidate::parse(
+        r#"@project
+  tempo: 100
+@preset p | source: builtin, plugin: "builtin.open_synth"
+@track take | mute
+  @clip line [3 - 4], offset: 1q, loop: 2q, mute | length: 2q
+    - x | preset: p
+      C4 q
+"#
+        .into(),
+    )
+    .unwrap()
+    .document
+    .project;
+    let PlacedContent::Inline(clip) = &original.tracks[0].placements[0].content else {
+        panic!("expected an inline definition");
+    };
+    let (audition, selected) = definition_project(&original, clip.id).unwrap();
+    let prepared = oc_engine::clip_preview::prepare(&audition, &[], &[selected], None, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(prepared.window_seconds, Some((0.0, 1.2)));
+    assert_eq!(prepared.score.unwrap().tracks.len(), 1);
+    assert_eq!(audition.clips[0].id, clip.id);
+    assert!(Shared::ptr_eq(&audition.clips[0], clip));
+}

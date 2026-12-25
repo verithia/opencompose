@@ -1186,6 +1186,7 @@ fn audition_range_repeats_byte_identically() {
 fn an_authored_seek_supersedes_active_preparation_and_edits_requalify_listening() {
     use crate::commands::{AuditionChannel, RangeRequest, audition_range_for_agent};
     use crate::state::{UndoEdit, UndoScope, clip_document::Candidate};
+    use oc_audio::audio_io::{FakeBackend, OutputDevice};
 
     const SOURCE: &str = r#"@project "Listening"
   tempo: 120
@@ -1200,7 +1201,19 @@ fn an_authored_seek_supersedes_active_preparation_and_edits_requalify_listening(
   clip: melody [18q - 19q]
 "#;
     let dir = tempfile::tempdir().unwrap();
-    let state = Arc::new(AppState::new());
+    let backend = Arc::new(FakeBackend::new(
+        vec![OutputDevice {
+            key: "audition-test".into(),
+            name: "Audition test device".into(),
+            is_default: true,
+            channels: 2,
+            sample_rates: vec![8_000, 16_000],
+            default_rate: 16_000,
+            buffer_frames: None,
+        }],
+        Some("audition-test".into()),
+    ));
+    let state = Arc::new(AppState::with_audio_backend(backend));
     let (started, starting) = mpsc::sync_channel(1);
     let (resume, suspended) = mpsc::sync_channel(1);
     let suspended = std::sync::Mutex::new(suspended);
@@ -1341,6 +1354,130 @@ fn an_authored_seek_supersedes_active_preparation_and_edits_requalify_listening(
     let rewarmed = listen(&request);
     assert_eq!(rewarmed.audio.base64, after.audio.base64);
     assert_eq!(state.eager.stats().hits, 3);
+
+    check_eager_clip_stream_handoff(&state, &dir.path().join("Replacement.ocp"), SOURCE);
+}
+
+fn check_eager_clip_stream_handoff(state: &AppState, replacement: &std::path::Path, source: &str) {
+    use crate::commands::DocumentBase;
+    use crate::commands::transport::{AuthoredPreview, preview_authored_inner};
+    use crate::state::clip_document::Candidate;
+    use oc_audio::audio_io::AudioSelection;
+    use std::sync::atomic::Ordering::Acquire;
+    use std::time::Instant;
+
+    let (base, clip) = {
+        let inner = state.lock_inner();
+        (
+            DocumentBase::capture(&inner),
+            inner.authored.as_ref().unwrap().project.clips[0].id,
+        )
+    };
+    let await_clip = |before: oc_engine::eager::EagerStats| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let stats = state.eager.stats();
+            if stats.streams_prepared > before.streams_prepared {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline && stats.refused == before.refused,
+                "the clip did not prepare: {stats:?}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let mut inner = state.lock_inner();
+        let output = inner.audio.authored_preview_output();
+        assert!(inner.audio.audition_render.is_none());
+        assert_eq!(inner.audio.heard_audition_blocks(), 0);
+        let worker = inner.eager.take_clip(clip, &output).expect("prepared clip");
+        assert!(worker.primed);
+        let playback = Arc::clone(&worker.thread.playback);
+        assert!(playback.ready.load(Acquire));
+        assert!(playback.output_suspended.load(Acquire));
+        assert!(!playback.active.load(Acquire));
+        assert_eq!(playback.timeline_frames(), 0);
+        inner.eager.store_clip(output, worker);
+        playback
+    };
+
+    let before = state.eager.stats();
+    state.lock_inner().eager.focus_clip(Some(clip));
+    let parked = await_clip(before);
+    let generation = parked.seek_generation.load(Acquire);
+    preview_authored_inner(AuthoredPreview::Clip(clip), base, false, state).unwrap();
+    {
+        let inner = state.lock_inner();
+        let playing = &inner.audio.audition_render.as_ref().unwrap().playback;
+        assert!(Arc::ptr_eq(&parked, playing));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state.lock_inner().audio.heard_audition_peak() < 0.01 {
+        assert!(Instant::now() < deadline, "the prepared clip never sounded");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(parked.seek_generation.load(Acquire), generation);
+    state.lock_inner().retire_authored_audition();
+    drop(parked);
+
+    let before = state.eager.stats();
+    {
+        let mut inner = state.lock_inner();
+        inner.eager.preview_finished();
+        inner.eager.preview_finished();
+    }
+    assert_eq!(state.eager.stats().queued, before.queued + 1);
+    let previous_output = Arc::downgrade(&await_clip(before));
+    let before = state.eager.stats();
+    {
+        let mut inner = state.lock_inner();
+        let old = inner.audio.authored_preview_output();
+        let rate = if old.0.sample_rate == 16_000 {
+            8_000
+        } else {
+            16_000
+        };
+        inner.change_audio_output(|audio| {
+            audio.set_audio_io(AudioSelection {
+                sample_rate: Some(rate),
+                ..AudioSelection::default()
+            })
+        });
+        let output = inner.audio.authored_preview_output();
+        assert_ne!(old, output);
+        assert!(base.matches(&inner));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while previous_output.strong_count() > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the old output kept its prepared clip"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let previous_document = Arc::downgrade(&await_clip(before));
+    {
+        let mut inner = state.lock_inner();
+        crate::commands::install_clip_project(
+            &mut inner,
+            replacement.to_path_buf(),
+            Candidate::parse(source.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+        let output = inner.audio.authored_preview_output();
+        assert!(!base.matches(&inner));
+        assert!(inner.eager.take_clip(clip, &output).is_none());
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while previous_document.strong_count() > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the replaced document kept its prepared clip"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]

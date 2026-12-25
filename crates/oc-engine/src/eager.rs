@@ -1,4 +1,4 @@
-//! Shared idle preparation for disposable master listening ranges.
+//! Idle preparation for disposable master ranges and private clip streams.
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -17,6 +17,13 @@ use crate::render_parallel::RenderWorkerOptions;
 
 mod admit;
 pub(crate) use admit::bounded_score_witness;
+
+/// Qualify a disposable streaming clip and pin any ready automatic OpenSynth
+/// trims on its private score. A miss leaves the score untouched. Speculative
+/// streaming uses only self-contained native sources and completed trims.
+pub fn prepare_clip_stream(project: &mut Project, sample_rate: u32) -> bool {
+    admit::clip_stream(project, sample_rate, crate::loudness::ready_native_trim)
+}
 #[cfg(test)]
 mod tests;
 
@@ -50,6 +57,7 @@ pub struct EagerStats {
     pub cancelled: u64,
     pub refused: u64,
     pub published: u64,
+    pub streams_prepared: u64,
     pub hits: u64,
     pub last_refusal: Option<EagerRefusal>,
 }
@@ -114,11 +122,18 @@ pub enum EagerTarget {
     Range { start_sample: u64, end_sample: u64 },
 }
 
-type Snapshot = Box<dyn FnOnce() -> Option<(EagerInput, EagerTarget)> + Send + 'static>;
+type MasterSnapshot = Box<dyn FnOnce() -> Option<(EagerInput, EagerTarget)> + Send>;
+type StreamPreparation = Box<dyn FnOnce(&CancelToken) -> Result<(), EagerRefusal> + Send>;
+
+enum Snapshot {
+    Master(MasterSnapshot),
+    Stream(StreamPreparation),
+}
 
 #[derive(PartialEq, Eq)]
 enum Intent {
     Deferred([u64; 3]),
+    Stream(oc_dsl::authored::ClipId),
     Known {
         cursor: u64,
         options: PlaybackOptions,
@@ -409,7 +424,9 @@ impl EagerAuditions {
         self.enqueue(
             input.revision,
             intent,
-            Box::new(move || Some((input, EagerTarget::Cursor(cursor_sample)))),
+            Snapshot::Master(Box::new(move || {
+                Some((input, EagerTarget::Cursor(cursor_sample)))
+            })),
         )
     }
 
@@ -423,7 +440,27 @@ impl EagerAuditions {
         intent: [u64; 3],
         snapshot: impl FnOnce() -> Option<(EagerInput, EagerTarget)> + Send + 'static,
     ) -> bool {
-        self.enqueue(revision, Intent::Deferred(intent), Box::new(snapshot))
+        self.enqueue(
+            revision,
+            Intent::Deferred(intent),
+            Snapshot::Master(Box::new(snapshot)),
+        )
+    }
+
+    /// Use the same debounce, global work permit and foreground cancellation
+    /// for the private streaming graph. The client owns the stream and checks
+    /// its document and focus under the publication lock.
+    pub fn schedule_clip_stream(
+        &self,
+        revision: u64,
+        clip: oc_dsl::authored::ClipId,
+        prepare: impl FnOnce(&CancelToken) -> Result<(), EagerRefusal> + Send + 'static,
+    ) -> bool {
+        self.enqueue(
+            revision,
+            Intent::Stream(clip),
+            Snapshot::Stream(Box::new(prepare)),
+        )
     }
 
     fn enqueue(&self, revision: u64, intent: Intent, snapshot: Snapshot) -> bool {
@@ -651,6 +688,7 @@ fn next_job(shared: &Shared) -> Option<Work> {
 enum Completion {
     Prepared(Box<Ready>),
     Covered,
+    Stream,
     Refused(EagerRefusal),
 }
 
@@ -672,6 +710,15 @@ fn work(shared: &Shared) {
             if cancel.is_cancelled() {
                 return Completion::Refused(EagerRefusal::Snapshot);
             }
+            let snapshot = match snapshot {
+                Snapshot::Stream(stream) => {
+                    return match stream(&cancel) {
+                        Ok(()) => Completion::Stream,
+                        Err(reason) => Completion::Refused(reason),
+                    };
+                }
+                Snapshot::Master(snapshot) => snapshot,
+            };
             match snapshot() {
                 Some((input, target)) if input.revision == revision && !cancel.is_cancelled() => {
                     prepare(shared, &input, target, &cancel)
@@ -714,6 +761,10 @@ fn work(shared: &Shared) {
                 drop(state);
                 drop(replaced);
                 drop(retired);
+            }
+            Completion::Stream => {
+                state.stats.streams_prepared += 1;
+                drop(state);
             }
             Completion::Covered => {
                 state.stats.coalesced += 1;

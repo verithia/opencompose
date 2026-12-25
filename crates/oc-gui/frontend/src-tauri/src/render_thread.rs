@@ -31,6 +31,7 @@ use oc_engine::graph::{
 };
 
 mod clip_gain_reload;
+mod clip_prime;
 mod deferred_lanes;
 mod device_progress;
 mod lane_build;
@@ -1058,10 +1059,20 @@ fn streaming_playback(consumer: rtrb::Consumer<f32>) -> StreamingPlayback {
     }
 }
 
+enum Startup {
+    Normal(SoundFontScoreScope),
+    Clip(clip_prime::Prime),
+}
+
 impl RenderThreadHandle {
     /// Spawn a standalone worker, including for audition projects.
     pub fn spawn(sample_rate: u32) -> Self {
-        Self::spawn_worker(sample_rate, None, None, SoundFontScoreScope::Open)
+        Self::spawn_worker(
+            sample_rate,
+            None,
+            None,
+            Startup::Normal(SoundFontScoreScope::Open),
+        )
     }
 
     /// Spawn the editor worker that owns the full arrangement.
@@ -1074,7 +1085,7 @@ impl RenderThreadHandle {
             sample_rate,
             midi_cc,
             preset_macros,
-            SoundFontScoreScope::Fixed,
+            Startup::Normal(SoundFontScoreScope::Fixed),
         )
     }
 
@@ -1082,7 +1093,7 @@ impl RenderThreadHandle {
         sample_rate: u32,
         midi_cc: Option<Arc<MidiControlInput>>,
         preset_macros: Option<Arc<PresetMacroInput>>,
-        score_scope: SoundFontScoreScope,
+        startup: Startup,
     ) -> Self {
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
         let (build_tx, build_rx) = std::sync::mpsc::channel();
@@ -1123,7 +1134,7 @@ impl RenderThreadHandle {
                     sample_rate,
                     worker_shutdown,
                     render_build_tx,
-                    score_scope,
+                    startup,
                 );
                 log::info!("[render_thread] Render worker stopped");
             })
@@ -4051,14 +4062,20 @@ fn render_loop(
     sample_rate: u32,
     shutdown: Arc<AtomicBool>,
     build_tx: Sender<SourceWork>,
-    score_scope: SoundFontScoreScope,
+    startup: Startup,
 ) {
     #[cfg(target_os = "macos")]
     let _bridge_scope =
         oc_host::vst2_bridge::BridgeScope::enter(oc_host::vst2_bridge::BridgeMode::Streaming);
+    let (scope, mut prime) = match startup {
+        Startup::Normal(scope) => (scope, None),
+        Startup::Clip(prime) => (SoundFontScoreScope::Open, Some(prime)),
+    };
     let mut state = RenderState::new(sample_rate);
-    state.score_scope = score_scope;
-    state.block_workers = spawn_block_workers();
+    state.score_scope = scope;
+    if prime.is_none() {
+        state.block_workers = spawn_block_workers();
+    }
     let lookahead = lookahead_frames(sample_rate);
     let ring_frames = producer.buffer().capacity() / 2;
     let mut chunk = Vec::with_capacity(CHUNK_FRAMES * 2);
@@ -4067,7 +4084,7 @@ fn render_loop(
     state.chain_latency_frames = Arc::clone(&playback.chain_latency_frames);
     state.bind_worker_controls(&playback);
     // This worker runs the background loader, so its loads may defer lanes.
-    state.defer_lanes = true;
+    state.defer_lanes = prime.is_none();
     // Reset whenever a seek generation has not been acknowledged for this long.
     let mut ack_wait_started: Option<std::time::Instant> = None;
     // Seek generation and cursor where this loop opened playback, so chunk
@@ -4279,6 +4296,10 @@ fn render_loop(
                         continue;
                     }
                     if !count_in_pending && resume && state.paused && state.seek_target.is_none() {
+                        // Only the explicit preview press promotes a parked clip.
+                        if prime.take().is_some() {
+                            state.block_workers = spawn_block_workers();
+                        }
                         state.paused = false;
                         state.start_playing();
                         playback.publish_play_run(playback.timeline_frames(), run);
@@ -4926,8 +4947,11 @@ fn render_loop(
             // Only the callback owns the consumer, so wait for it to discard the
             // previous generation before publishing. The wait is bounded: a
             // stream that never acks must not wedge the producer.
-            if playback.callback_generation.load(Ordering::Acquire)
-                != playback.seek_generation.load(Ordering::Acquire)
+            // A priming worker has a fresh empty ring and no device to
+            // acknowledge the initial generation. There is nothing to flush.
+            if prime.is_none()
+                && playback.callback_generation.load(Ordering::Acquire)
+                    != playback.seek_generation.load(Ordering::Acquire)
             {
                 let waited = ack_wait_started.get_or_insert_with(std::time::Instant::now);
                 if waited.elapsed() < ACK_TIMEOUT {
@@ -5004,6 +5028,14 @@ fn render_loop(
                 // Signal ready after first chunk
                 if !playback.ready.load(Ordering::Acquire) {
                     playback.ready.store(true, Ordering::Release);
+                }
+                // Use the normal opening ramp. Stage enough for a large
+                // device callback, or all remaining frames of a short clip.
+                if let Some(prime) = &prime
+                    && (state.render_cursor >= state.playback_end()
+                        || queued_samples + chunk.len() >= CHUNK_FRAMES * 2)
+                {
+                    prime.park(&mut state, &playback);
                 }
             } else {
                 // Spend idle lookahead on a late loop, yielding after each

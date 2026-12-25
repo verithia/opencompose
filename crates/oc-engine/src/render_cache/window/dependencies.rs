@@ -114,14 +114,17 @@ impl WindowDependencies {
             if before.phrases.len() != after.phrases.len()
                 || before.inline_patterns.len() != after.inline_patterns.len()
                 || !before.phrases.iter().zip(&after.phrases).all(|(a, b)| {
-                    same_wire(a, b)
-                        || (plain_native(None)
-                            && notes_only_phrase(a, b)
-                            && source.deadline.is_none_or(|end| {
-                                source.stable_width
-                                    && plain_clock
-                                    && same_notes_through(a, b, &clock, rate, end)
-                            }))
+                    same_phrase_configuration(a, b)
+                        && (std::ptr::eq(a.events.as_slice(), b.events.as_slice())
+                            || same_wire(&a.events, &b.events)
+                            || (plain_native(None)
+                                && plain_phrase(a)
+                                && plain_phrase(b)
+                                && source.deadline.is_none_or(|end| {
+                                    source.stable_width
+                                        && plain_clock
+                                        && same_notes_through(a, b, &clock, rate, end)
+                                })))
                 })
                 || !before
                     .inline_patterns
@@ -235,16 +238,31 @@ fn same_track_configuration(a: &Track, b: &Track) -> bool {
         && same_clips(a, b)
 }
 
-fn notes_only_phrase(a: &Phrase, b: &Phrase) -> bool {
-    a.name == b.name
-        && a.channel == b.channel
-        && same_wire(&a.time_range, &b.time_range)
-        && [a, b].into_iter().all(|phrase| {
-            phrase.pedals.is_empty()
-                && phrase.hairpins.is_empty()
-                && phrase.controllers.is_empty()
-                && plain_notes(&phrase.events)
-        })
+fn same_phrase_configuration(a: &Phrase, b: &Phrase) -> bool {
+    let Phrase {
+        name,
+        playlist_lane,
+        time_range,
+        events: _,
+        pedals,
+        hairpins,
+        controllers,
+        channel,
+    } = a;
+    *name == b.name
+        && *playlist_lane == b.playlist_lane
+        && same_wire(time_range, &b.time_range)
+        && same_wire(pedals, &b.pedals)
+        && same_wire(hairpins, &b.hairpins)
+        && same_wire(controllers, &b.controllers)
+        && *channel == b.channel
+}
+
+fn plain_phrase(phrase: &Phrase) -> bool {
+    phrase.pedals.is_empty()
+        && phrase.hairpins.is_empty()
+        && phrase.controllers.is_empty()
+        && plain_notes(&phrase.events)
 }
 
 fn same_notes_through(a: &Phrase, b: &Phrase, clock: &ProjectClock, rate: u32, end: u64) -> bool {
@@ -261,15 +279,16 @@ fn same_notes_through(a: &Phrase, b: &Phrase, clock: &ProjectClock, rate: u32, e
         rate: u32,
         start: f64,
         end: u64,
-    ) -> Option<Vec<&'a NoteEvent>> {
+    ) -> Option<Vec<(usize, &'a NoteEvent)>> {
         let mut notes = Vec::new();
-        for note in &phrase.events {
+        for (ordinal, note) in phrase.events.iter().enumerate() {
             if clock
                 .sample_at_quarter(start + note.start_beat, rate)
                 .ok()?
                 < end
             {
-                notes.push(note);
+                // Presets can route a note by ordinal even with project MPE off.
+                notes.push((ordinal, note));
             }
         }
         Some(notes)
@@ -314,4 +333,59 @@ fn plain_notes(notes: &[NoteEvent]) -> bool {
             && !note.grace
             && note.modifiers.is_empty()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interpret::{InterpretSettings, MidiMessage, try_interpret_render_at};
+
+    #[test]
+    fn future_note_order_cannot_change_a_prefix_member_channel() {
+        let project = oc_dsl::parse(
+            r#"@project
+  tempo: 120
+@preset p | source: builtin, plugin: "builtin.open_synth"
+  params: {mpe.enabled: true, mpe.lower_first: 3, mpe.lower_last: 4}
+@track t | preset: p, instrument: synth/lead
+  mix: | pan_law: balance
+  @phrase notes [1:1 - 3:1]
+    C4 w
+    E4 w
+"#,
+        )
+        .unwrap();
+        assert!(project.properties.mpe.is_none());
+        let rate = 8_000;
+        let window = WindowDependencies {
+            tracks: vec![SourceDependency {
+                deadline: Some(4_000),
+                stable_width: true,
+            }],
+        };
+        let mut edited = project.clone();
+        edited.tracks[0].phrases[0].events[1].pitch = oc_dsl::ast::Pitch::from_midi(67).unwrap();
+        assert!(window.matches(&project, &edited, rate));
+
+        edited.tracks[0].phrases[0].events.swap(0, 1);
+        let first_channel = |project: &Project| {
+            try_interpret_render_at(
+                project,
+                &InterpretSettings {
+                    sample_rate: rate,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap()
+            .into_iter()
+            .find_map(|event| match event.event {
+                MidiMessage::NoteOn { channel, .. } if event.time_samples == 0 => Some(channel),
+                _ => None,
+            })
+            .unwrap()
+        };
+        assert_ne!(first_channel(&project), first_channel(&edited));
+        assert!(!window.matches(&project, &edited, rate));
+    }
 }

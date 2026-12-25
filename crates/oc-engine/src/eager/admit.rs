@@ -26,6 +26,9 @@ const MAX_INSERTS: usize = 96;
 const MAX_SOURCE_INSERTS: usize = 128;
 const MAX_AUTOMATION_POINTS: usize = 4096;
 const MAX_AUDIO_CLIPS: usize = 128;
+const MAX_CLIP_STREAM_LANES: usize = 8;
+const MAX_CLIP_STREAM_PRESETS: usize = 8;
+const MAX_CLIP_STREAM_BUSES: usize = 8;
 // Clip placement, source horizons and graph admission use the same timing map.
 // Bound their aggregate clock construction before any of those passes run.
 const MAX_CLOCK_POINTS: usize = 256;
@@ -185,15 +188,83 @@ pub(crate) fn bounded_score_witness(project: &Project) -> bool {
 }
 
 pub(super) fn project(input: &EagerInput) -> bool {
-    let project = &input.project;
-    let properties = &project.properties;
-    if !(8_000..=48_000).contains(&input.sample_rate)
-        || input.pre_roll_seconds != 0.0
-        || input.soundfont.as_os_str().len() > 4096
-        || input
+    input.pre_roll_seconds == 0.0
+        && input.soundfont.as_os_str().len() <= 4096
+        && input
             .resource_root
             .as_ref()
-            .is_some_and(|path| path.as_os_str().len() > 4096)
+            .is_none_or(|path| path.as_os_str().len() <= 4096)
+        && score(&input.project, input.sample_rate, MAX_LANES)
+}
+
+pub(super) fn clip_stream(
+    project: &mut Project,
+    sample_rate: u32,
+    mut ready_trim: impl FnMut(&PresetDef) -> Option<f64>,
+) -> bool {
+    if project.tracks.len() > MAX_CLIP_STREAM_LANES
+        || project.presets.len() > MAX_CLIP_STREAM_PRESETS
+        || project.buses.len() > MAX_CLIP_STREAM_BUSES
+        || !project.sections.is_empty()
+        || !score(project, sample_rate, MAX_CLIP_STREAM_LANES)
+        || project
+            .presets
+            .iter()
+            .any(|preset| preset.source.as_deref() != Some("builtin"))
+        || !oc_dsl::media::declarations(project).is_empty()
+    {
+        return false;
+    }
+
+    let Ok(lanes) = crate::source_lanes::plan(project) else {
+        return false;
+    };
+    let trim_param = crate::loudness::TRIM_PARAM;
+    let mut needs_trim = [false; MAX_CLIP_STREAM_PRESETS];
+    for lane in &lanes.tracks().tracks {
+        let Some(index) = project
+            .presets
+            .iter()
+            .position(|preset| Some(preset.name.as_str()) == lane.preset.as_deref())
+        else {
+            // A split lane can inherit an empty preset and open the GM bank.
+            return false;
+        };
+        let preset = &project.presets[index];
+        if preset.plugin.as_deref() == Some(oc_synth::synth::PLUGIN_ID)
+            && !preset
+                .params
+                .iter()
+                .chain(lane.engine_params.iter().flatten())
+                .any(|(key, _)| key == trim_param)
+        {
+            needs_trim[index] = true;
+        }
+    }
+
+    let mut trims = [None; MAX_CLIP_STREAM_PRESETS];
+    for (index, preset) in project.presets.iter().enumerate() {
+        if needs_trim[index] {
+            let Some(trim) = ready_trim(preset) else {
+                return false;
+            };
+            trims[index] = Some(trim);
+        }
+    }
+    for (preset, trim) in project.presets.iter_mut().zip(trims) {
+        if let Some(trim) = trim {
+            // Pin even a unity trim so a later eviction cannot start a probe.
+            preset
+                .params
+                .push((trim_param.into(), ParamValue::Number(trim)));
+        }
+    }
+    true
+}
+
+fn score(project: &Project, sample_rate: u32, max_lanes: usize) -> bool {
+    let properties = &project.properties;
+    if !(8_000..=48_000).contains(&sample_rate)
         || project.sections.len() > 8
         || project
             .sections
@@ -256,7 +327,7 @@ pub(super) fn project(input: &EagerInput) -> bool {
     let mut automation = 0;
     let mut gain_points = 0;
     let mut audio_clips = 0;
-    let rate = input.sample_rate as usize;
+    let rate = sample_rate as usize;
     let automated = project.tracks.iter().any(|track| {
         track
             .clips
@@ -296,7 +367,7 @@ pub(super) fn project(input: &EagerInput) -> bool {
             || track.output_port.is_some()
             || track.output_pair.is_some()
             || track.mix.sends.iter().any(|send| send.source.is_some())
-            || track.mix.latency_offset.unsigned_abs() > input.sample_rate / 10
+            || track.mix.latency_offset.unsigned_abs() > sample_rate / 10
             || track
                 .engine_params
                 .as_ref()
@@ -351,7 +422,7 @@ pub(super) fn project(input: &EagerInput) -> bool {
             for effect in source_effects.iter().chain(&pattern.effects) {
                 scratch.charge(effect, rate, automated);
             }
-            lanes <= MAX_LANES && events <= MAX_EVENTS && bounded_notes(&pattern.events)
+            lanes <= max_lanes && events <= MAX_EVENTS && bounded_notes(&pattern.events)
         };
         if !track.inline_patterns.iter().all(&mut add_pattern)
             || !track.pattern_clips().all(|clip| {
@@ -389,7 +460,7 @@ pub(super) fn project(input: &EagerInput) -> bool {
     }
 
     routes <= MAX_ROUTES
-        && lanes <= MAX_LANES
+        && lanes <= max_lanes
         && events <= MAX_EVENTS
         && source_inserts <= MAX_SOURCE_INSERTS
         && automation + gain_points <= MAX_AUTOMATION_POINTS
@@ -400,6 +471,90 @@ pub(super) fn project(input: &EagerInput) -> bool {
 mod tests {
     use super::*;
     use oc_dsl::ast::{BarBeat, TempoPoint, TimeSigPoint};
+
+    #[test]
+    fn clip_stream_requires_native_sources_after_lane_splitting() {
+        let mut project = oc_dsl::parse(
+            r#"@project
+@preset tone | source: builtin, plugin: "builtin.test_tone"
+@pattern notes | preset: tone
+  events:
+    C4 q
+@track t | instrument: synth/lead
+  clip: notes [1:1 - 2:1]
+"#,
+        )
+        .unwrap();
+        project.tracks[0].preset = None;
+        assert!(super::super::prepare_clip_stream(&mut project, 8_000));
+
+        let mut implicit = project.clone();
+        implicit.patterns[0].preset = None;
+        assert!(!super::super::prepare_clip_stream(&mut implicit, 8_000));
+
+        let placement = project.tracks[0].pattern_clips().next().unwrap().clone();
+        for _ in 0..MAX_CLIP_STREAM_LANES {
+            project.tracks[0].push_pattern_clip(placement.clone());
+        }
+        assert!(!super::super::prepare_clip_stream(&mut project, 8_000));
+    }
+
+    #[test]
+    fn clip_stream_refuses_kit_sample_media() {
+        let mut project = oc_dsl::parse(
+            r#"@project
+@kit hits
+  pad kick | note: C2, voice: kick
+@track drums | preset: hits, instrument: drums/drumkit
+  @phrase p [1:1 - 2:1]
+    C2 q
+"#,
+        )
+        .unwrap();
+        assert!(super::super::prepare_clip_stream(&mut project, 8_000));
+        project.presets[0].params.push((
+            "layer.kick.0.sample".into(),
+            ParamValue::String("kick.wav".into()),
+        ));
+        assert!(!super::super::prepare_clip_stream(&mut project, 8_000));
+    }
+
+    #[test]
+    fn clip_stream_pins_only_ready_trims_and_preserves_overrides() {
+        let mut project = oc_dsl::parse(
+            r#"@project
+@preset first | source: builtin, plugin: "builtin.open_synth"
+@preset second | source: builtin, plugin: "builtin.open_synth"
+@track a | preset: first, instrument: synth/lead
+  @phrase p [1:1 - 2:1]
+    C4 q
+@track b | preset: second, instrument: synth/lead
+  @phrase p [1:1 - 2:1]
+    E4 q
+"#,
+        )
+        .unwrap();
+        let original = project.clone();
+        let ready_trim = |preset: &PresetDef| (preset.name == "first").then_some(-3.0);
+        assert!(!clip_stream(&mut project, 8_000, ready_trim));
+        assert_eq!(project, original);
+
+        let trim_param = crate::loudness::TRIM_PARAM;
+        project.tracks[1].engine_params = Some(vec![(trim_param.into(), ParamValue::Number(2.0))]);
+        assert!(clip_stream(&mut project, 8_000, ready_trim));
+        assert!(super::super::prepare_clip_stream(&mut project, 8_000));
+        assert_eq!(project.presets[1].params, original.presets[1].params);
+        for (index, expected_trim) in [(0, -3.0_f64), (1, 2.0_f64)] {
+            let params = crate::preset::builtin_track_params_at(
+                &project,
+                Some(&project.presets[index]),
+                &project.tracks[index],
+                None,
+            );
+            let patch = oc_synth::synth::load_project_patch(&params, None).unwrap();
+            assert_eq!(patch.loudness_gain, 10.0_f64.powf(expected_trim / 20.0));
+        }
+    }
 
     #[test]
     fn score_admission_bounds_the_combined_timing_maps() {

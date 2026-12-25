@@ -66,6 +66,7 @@ import { PreferencesDialog } from "./components/PreferencesDialog";
 import { uiScaleStore } from "./stores/uiScale";
 import { workspaceStore } from "./stores/workspace";
 import { dispatchKeydown } from "./stores/keymap";
+import { spacePlaybackCommand } from "./stores/commands";
 import { prepareQuit, projectBuildProgress, quitNow, stopRecording } from "./stores/api";
 import type { BuildSnapshot } from "./types/transport";
 import { QuitDialog } from "./components/QuitDialog";
@@ -118,6 +119,7 @@ export default function App() {
   let buildPollFastUntil = 0;
   let dividerRef: HTMLDivElement | undefined;
   let clipCursorLayer!: HTMLDivElement;
+  let appRef: HTMLDivElement | undefined;
   let splitContainerRef: HTMLDivElement | undefined;
 
   const statusProject = () => store.authored()?.project ?? store.project;
@@ -181,19 +183,14 @@ export default function App() {
 
   // Keep the Space target visible: the status bar names what the next press hits.
   const spaceTarget = createMemo(() => {
-    if (store.auditionActive()) return i18n.t("status.spaceAudition");
-    const command = panelStore.spaceCommand(
-      panelStore.activeRegion(),
-      panelStore.bottomMode(),
-      store.selectedPresetName(),
-      store.selectedPatternName(),
-      store.auditionActive(),
-    );
+    const command = spacePlaybackCommand();
     switch (command.kind) {
       case "audition-preset":
         return i18n.t("status.spacePreset", { preset: command.preset });
       case "audition-pattern":
         return i18n.t("status.spaceClip", { clip: command.pattern });
+      case "audition-clip":
+        return i18n.t("status.spaceClip", { clip: command.clip.label });
       case "toggle-audition":
         return i18n.t("status.spaceAudition");
       default:
@@ -269,8 +266,8 @@ export default function App() {
       () => dialogOpen() || onboardingStore.pending() || !languageChosen() || quitPrompt()));
     uiScaleStore.init();
     void midiStore.init();
-    splitContainerRef?.addEventListener("pointerdown", handleRegionPointerDown, true);
-    splitContainerRef?.addEventListener("focusin", handleRegionPointerDown, true);
+    appRef?.addEventListener("pointerdown", handleRegionInteraction, true);
+    appRef?.addEventListener("focusin", handleRegionInteraction, true);
     log.info("app", "OpenCompose DAW started");
 
     // Close ends the document window (and the app when it is the last one).
@@ -459,9 +456,10 @@ export default function App() {
   };
 
   // ── Active editing region (capture: clip handlers may stop bubbling) ──
-  const handleRegionPointerDown = (event: Event) => {
+  const handleRegionInteraction = (event: Event) => {
     const target = event.target as HTMLElement | null;
-    if (target?.closest(".split-bottom")) panelStore.setActiveRegion("bottom");
+    if (target?.closest(".clip-editor")) panelStore.setActiveRegion("clip-editor");
+    else if (target?.closest(".split-bottom")) panelStore.setActiveRegion("bottom");
     else if (target?.closest(".split-top")) panelStore.setActiveRegion("timeline");
   };
 
@@ -502,8 +500,8 @@ export default function App() {
   onMount(() => window.addEventListener("resize", panelStore.reclampFloatingPanels));
   onCleanup(() => window.removeEventListener("resize", panelStore.reclampFloatingPanels));
   onCleanup(() => {
-    splitContainerRef?.removeEventListener("pointerdown", handleRegionPointerDown, true);
-    splitContainerRef?.removeEventListener("focusin", handleRegionPointerDown, true);
+    appRef?.removeEventListener("pointerdown", handleRegionInteraction, true);
+    appRef?.removeEventListener("focusin", handleRegionInteraction, true);
   });
 
   // ── Split ratio CSS ──
@@ -524,7 +522,7 @@ export default function App() {
         <button onClick={reset} style={{ padding: "8px 16px", background: "var(--accent, #7c3aed)", color: "white", border: "none", "border-radius": "6px", cursor: "pointer" }}>{i18n.t("dialog.retry")}</button>
       </div>
     )}>
-    <div class="daw-root" data-clip-write={(store.clipMenuPending() && !writing()) || undefined}>
+    <div class="daw-root" ref={appRef} data-clip-write={(store.clipMenuPending() && !writing()) || undefined}>
       <ArrangementHeader layer={el => { clipCursorLayer = el; }}>
         <ProxySuggestion />
         <WindowResizeEdges />
@@ -565,7 +563,8 @@ export default function App() {
             {/* Bottom panel */}
             <div
               class="split-bottom"
-              classList={{ "region-active": panelStore.activeRegion() === "bottom" }}
+              classList={{ "region-active": panelStore.activeRegion() === "bottom" ||
+                (panelStore.activeRegion() === "clip-editor" && panelStore.bottomMode() === "clips") }}
               style={{ height: bottomHeight(), "min-height": "100px" }}
             >
               {/* Tab strip header */}
@@ -904,7 +903,7 @@ export function BottomPanelContent(props: { mode: BottomMode }) {
     <Show when={keepClips()} fallback={<BottomPanelSwitch mode={props.mode} />}>
       <div class="bottom-kept">
         <div class="bottom-kept-editor" classList={{ covered: props.mode !== "clips" }} inert={props.mode !== "clips"}>
-          <ClipEditor />
+          <ClipEditor visible={props.mode === "clips"} />
         </div>
         <Show when={props.mode === "history"}>
           <div class="bottom-kept-cover"><HistoryPanel /></div>

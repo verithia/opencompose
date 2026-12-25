@@ -2046,14 +2046,16 @@ impl AppStateInner {
         &mut self,
         change: impl FnOnce(&mut AudioState) -> T,
     ) -> T {
-        let authored_output = self
-            .audio
-            .has_authored_audition()
+        let was_auditioning = self.audio.has_authored_audition();
+        let authored_output = (was_auditioning || self.eager.has_focus())
             .then(|| self.audio.authored_preview_output());
         let result = change(&mut self.audio);
         if authored_output.is_some_and(|old| old != self.audio.authored_preview_output()) {
-            self.audio.clear_authored_audition();
-            self.audition.cancel_all();
+            if was_auditioning {
+                self.audio.clear_authored_audition();
+                self.audition.cancel_all();
+            }
+            self.eager.output_changed();
         }
         result
     }

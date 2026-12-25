@@ -147,7 +147,7 @@ function ResourceRow(props: {
     const clipId = item.kind === "clip" ? item.clipId : undefined;
     const placementUse = clipId === undefined ? undefined : store.preferredClipUse(clipId);
     const placement = placementUse?.item.id;
-    const previewPlacement = clipId === undefined ? undefined : store.clipPreviewTarget(clipId);
+    const previewClip = clipId === undefined ? undefined : store.clipPreviewTarget(clipId);
     const available = () => documentCurrent() && !resourcesBlocked();
     const canPlace = () => item.kind === "sample" || (props.draggable !== false && store.authoredClipDefinitions().has(item.clipId));
     return {
@@ -166,8 +166,8 @@ function ResourceRow(props: {
             },
           });
         }
-        if (previewPlacement) {
-          const { target, start, label } = previewPlacement;
+        if (previewClip) {
+          const { target, start, label } = previewClip;
           items.push(...previewActions({
             action: () => store.authoredPreviewAction(target),
             toggle: () => {

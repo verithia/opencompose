@@ -103,7 +103,10 @@ For aligned stem import, use an empty destination project without sections. Ever
 | A shift works alone but fails with stretch | Keep pitch within ±24st. With pitch preservation on, keep `(stretch / speed) × 2^(semitones/12)` between 0.25 and 4; with `keep_pitch: false`, that limit applies to `stretch / speed` alone (omitted ratios default to 1) |
 | Repeated material clicks | Keep fades inside the first and last passes and align boundaries with a quiet point; playback does not currently support `crossfade:` |
 
-Right-click a clip and choose **Preview clip** to audition it through its own output and mixer routing while leaving the arrangement playhead parked; press **Space** to pause or resume.
+In the timeline, right-click an audio placement and choose **Preview this
+placement** to hear its range and mixer processing. Use **Preview clip** in
+the Clip Editor or Resources to hear the clip from its start. Both previews
+leave the arrangement playhead parked. Press **Space** to pause or resume.
 
 ## Streaming and cache
 

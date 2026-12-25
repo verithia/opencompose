@@ -623,6 +623,20 @@ export take priority. Exact named renders, bus taps, stems and targeted listenin
 keep their existing rendering paths. Preparation creates no audio device stream,
 exported file or history entry.
 
+The Clip Editor and Resources audition definitions by clip ID, including
+inline definitions in the editor. The preview lowers one pass at quarter zero
+with the project clock, the clip's own inserts and routes, and the reachable
+bus and master processing. Its detector inputs come from routes within that
+projection. Placement masks, trims and loops, arrangement automation and
+placement-scoped sends apply to timeline playback. Explicit placement and track
+previews retain their arrangement projection, including required detector feeds.
+
+While idle, the desktop can prepare the focused editor clip's first output
+block in a bounded built-in graph. The clip ID, document revision and output
+settings must still match when you start the preview. Media loading, hosted
+plugins and any preparation miss use the foreground preview path. The
+background worker opens neither an audio output stream nor a plugin instance.
+
 ### Reusing timeline rows
 
 The store expands a sparse edit against the matching base and records

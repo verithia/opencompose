@@ -408,7 +408,16 @@ media, a transform that needs new processing, third-party plug-ins and
 unproven state or width all leave the normal foreground renderer in charge.
 The worker never opens a plug-in editor or creates a user-visible artifact.
 
-Idle preparation keeps a bounded stereo window. You can check readiness
+A focused clip in the desktop editor shares this idle queue. It can park
+one private streaming producer across the process, without an audio device.
+The stream accepts up to eight native source lanes, eight presets and eight
+buses. OpenSynth must have an explicit trim or a completed calibration.
+The normal opening ramp fills at least 4,096 frames or reaches the clip end.
+A foreground preview consumes that ring and continues from the same DSP
+state. Changing the definition, document or output retires the producer.
+Stopping or draining the preview can queue one more preparation.
+
+Master preparation keeps a bounded stereo window. You can check readiness
 with `RenderCache::has_cached_audition_range` or read the samples with
 `RenderCache::probe_audition_range`. A miss leaves the resident window
 available. These operations run outside the real-time audio path.

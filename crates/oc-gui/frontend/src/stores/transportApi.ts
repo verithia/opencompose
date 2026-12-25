@@ -108,6 +108,8 @@ export const previewBlock = (
 export type AuthoredPreviewSelection = { kind: "track" | "placement" | "clip"; id: number };
 export const previewAuthored = (selection: AuthoredPreviewSelection, base: ClipBase, startPaused: boolean) =>
   startNativeAudio(() => invoke<void>("preview_authored", { selection, base, startPaused }));
+export const setClipAuditionFocus = (clipId: number | null, base: ClipBase) =>
+  invoke<void>("set_clip_audition_focus", { clipId, base });
 export class RenderAudioError extends Error {
   readonly code: "cancelled" | "failed";
 

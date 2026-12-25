@@ -94,12 +94,19 @@ the same time in every hosted format, offline and in streaming playback.
 
 ## Listen to a selection
 
-Right-click a track to solo it, or right-click a clip to preview just that
-placement. Previewing keeps the selected bus paths and their sidechain
-detectors without adding dry detector audio to the master. Editing ends the
-preview and leaves the arrangement playhead where it is. For external
-instruments, plugin effects, or separate processing histories, play the full
-project instead.
+Click **Preview** in a track header to hear the track. To hear one placement,
+right-click it in the timeline and choose **Preview this placement**. These
+previews use the arrangement clock, trims, repeats and mute settings. They
+preserve the selected bus paths and the sidechain detector feeds those paths
+need. Editing ends the preview and leaves the arrangement playhead where it is.
+
+Use **Preview clip** in the Clip Editor or Resources to hear one pass from
+the start of an instrument or sample clip. The Clip Editor also auditions
+clips defined directly on a track. This preview uses the project clock from
+bar 1, the clip's routes and internal sidechains, and the bus and master
+processing they reach. Placement trims and repeats, track and placement mutes,
+arrangement automation, and sidechain signals from other clips apply to
+timeline playback. Automation clips have no preview action.
 
 Projects with control sources or control links cannot yet play or export the
 full arrangement, though the editor preserves those declarations when you save.
@@ -114,11 +121,9 @@ the view so you can inspect another passage; click **Follow the playhead** or
 restart playback to reattach. Dragging either ruler brings the playhead into
 view temporarily—release to seek, or press **Escape** to cancel.
 
-Use the track header to preview a track, or the Clip Editor preview button to
-play the selected placement with its trim (other tracks dim while previewing).
-During a placed preview, the toolbar and status bar follow its position in the
-arrangement, including while paused. An unplaced preview shows its own elapsed
-time in the status bar.
+During a timeline preview, the toolbar and status bar follow its arrangement
+position, including while paused. A clip preview from the editor or Resources
+shows its own elapsed time in the status bar.
 
 The note roll brings the first occupied lane into view when you open an
 instrument for the first time. Returning to an instrument restores its scroll
@@ -129,6 +134,3 @@ axis and interpolate in elapsed time at the placement. Double-clicking on a
 linear bend adds an anchor on the existing curve at the snapped position.
 Repeated pitch-bend thumbnails draw each tempo-dependent pass with its own
 clock. Dense repeats can show a subset of the curves.
-For a reusable clip, Resources prefers its most recent audible placement; if
-the clip has not been placed yet, preview plays it directly from its start
-without adding a track or creating an undo entry.
