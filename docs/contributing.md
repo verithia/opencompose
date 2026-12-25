@@ -58,10 +58,12 @@ Tool registration, dispatch, mutation policy and approval must agree on the
 same typed specification. Permissions come from the trusted caller context,
 not model-supplied arguments.
 
-Preserve serialized keys, public identifiers and compatibility aliases. An
-internal rename does not authorize a wire-format change. Test intentional
-migrations with old input and a new round trip. Keep protocol handling
-separate from localized presentation.
+Preserve released keys, public identifiers and compatibility aliases.
+For built-in devices, check saved parameter units, automation, defaults and
+signal timing against the official releases that shipped those devices.
+Change unreleased behavior in place and update the examples and tests.
+Test intentional migrations with released input and a new round trip. Keep
+protocol handling separate from localized presentation.
 
 ## Preserve documents and asynchronous ownership
 

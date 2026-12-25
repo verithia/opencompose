@@ -21,6 +21,7 @@ use super::modulation::{
     self, DEFAULT_MODULATORS, MAX_ZONE_MODULATORS, MODULATOR_RECORD_SIZE, ModInput, Modulation,
     Modulator,
 };
+use super::note_index::{NoteIndex, VelocityRun};
 use super::riff::{self, Chunk, ChunkReader};
 use super::vorbis;
 
@@ -34,6 +35,10 @@ const BAG_SIZE: usize = 4;
 const GEN_SIZE: usize = 4;
 const INST_SIZE: usize = 22;
 const SHDR_SIZE: usize = 46;
+
+/// Preset bags can reuse instrument bags, so the resolved zone table can be
+/// much larger than either input table. Budget their expansion per bank.
+const ZONE_EXPANSION_BYTES: usize = 256 * 1024 * 1024;
 
 /// `initialAttenuation` is applied at 0.4 centibels per unit — the EMU8k
 /// factor the format multiplies into the generator, so one raw unit is
@@ -74,6 +79,10 @@ pub enum Error {
     Invalid(String),
     #[error("SoundFont decoded waveform exceeds the {limit}-byte streaming preparation limit")]
     PreparationLimit { limit: usize },
+    #[error("SoundFont note-zone index exceeds the {limit}-byte preparation limit")]
+    NoteIndexLimit { limit: usize },
+    #[error("SoundFont resolved-zone expansion exceeds the {limit}-byte preparation budget")]
+    ZoneExpansionLimit { limit: usize },
 }
 
 /// Loop behaviour from the `sampleModes` generator.
@@ -444,12 +453,34 @@ impl SampleBank {
 }
 
 /// A `phdr` record and its resolved playable zones.
+///
+/// Zone order and key and velocity ranges back the bank's prepared note index.
+/// A parsed preset exposes its zones through a shared slice.
+///
+/// ```compile_fail
+/// use oc_engine::sf2::SoundFont;
+/// fn clear_zones(bank: &mut SoundFont) {
+///     bank.presets[0].zones.clear();
+/// }
+/// ```
 #[derive(Clone, Debug)]
 pub struct Preset {
     pub name: String,
     pub bank: u16,
     pub program: u16,
-    pub zones: Vec<Zone>,
+    zones: Vec<Zone>,
+    notes: Arc<NoteIndex>,
+}
+
+impl Preset {
+    /// Playable zones in bank order.
+    pub fn zones(&self) -> &[Zone] {
+        &self.zones
+    }
+
+    pub(super) fn velocity_runs(&self, note: u8) -> &[VelocityRun] {
+        self.notes.runs(note)
+    }
 }
 
 /// An `inst` record; kept for diagnostics and parser tests.
@@ -548,6 +579,15 @@ struct SharedBanks {
 }
 
 impl SharedBanks {
+    #[cfg(feature = "plugin-host")]
+    fn peek(&self, key: &Path) -> Option<(FileStamp, Arc<SoundFont>)> {
+        if let Some((cached, font)) = self.entries.get(key) {
+            return Some((*cached, Arc::clone(font)));
+        }
+        let (cached, weak) = self.held.get(key)?;
+        Some((*cached, weak.upgrade()?))
+    }
+
     fn get(&mut self, key: &Path, identity: &FileStamp) -> Option<Arc<SoundFont>> {
         if let Some((cached, font)) = self.entries.get(key) {
             return (cached == identity).then(|| Arc::clone(font));
@@ -670,13 +710,26 @@ impl SoundFont {
         Ok(font)
     }
 
-    /// Reuse a completed full-bank entry without waiting behind another load.
-    /// This only probes file identity and the cache; it never reads sample data
-    /// or takes the global lock while another bank is being decoded.
     #[cfg(test)]
     fn ready_shared(path: &Path) -> Option<Arc<Self>> {
         let bank = BankFile::open(path).ok()?;
         Self::ready_shared_identity(&bank.key, &bank.stamp?, bank.epoch)
+    }
+
+    /// Borrow a full bank without changing cache residency or waiting for a load.
+    #[cfg(feature = "plugin-host")]
+    pub(crate) fn try_ready_shared(
+        path: &Path,
+        sample_limit: usize,
+    ) -> Option<(Arc<Self>, FileStamp)> {
+        let epoch = bank_cache_epoch();
+        let key = cache_key(path);
+        let (stamp, font) = shared_banks().try_lock().ok()?.peek(&key)?;
+        if FileStamp::read_path_metadata(path).ok()? != stamp || bank_cache_epoch() != epoch {
+            return None;
+        }
+        font.check_preparation_limit(sample_limit).ok()?;
+        Some((font, stamp))
     }
 
     fn ready_shared_identity(key: &Path, identity: &FileStamp, epoch: u64) -> Option<Arc<Self>> {
@@ -1426,7 +1479,14 @@ fn split_global(zones: &[GenSet], identity: Generator) -> (Option<GenSet>, &[Gen
 // Zone resolution
 // ============================================================================
 
-fn resolve_presets(region: &RawRegion, frames: usize, warnings: &mut Vec<String>) -> Vec<Preset> {
+fn resolve_presets(
+    region: &RawRegion,
+    frames: usize,
+    warnings: &mut Vec<String>,
+    zone_budget: usize,
+) -> Result<Vec<Preset>, Error> {
+    let mut index_budget = super::note_index::INDEX_BYTES;
+    let mut remaining_zone_bytes = zone_budget;
     let frames = frames as i64;
     let mut presets = Vec::with_capacity(region.preset_headers.len());
     for (index, header) in region.preset_headers.iter().enumerate() {
@@ -1487,6 +1547,13 @@ fn resolve_presets(region: &RawRegion, frames: usize, warnings: &mut Vec<String>
                     .get(inst_offset + local_index)
                     .map(Vec::as_slice)
                     .unwrap_or_default();
+                // Charge candidates before resolution so discarded zones and
+                // their diagnostics also stay within bounded expansion work.
+                let bytes = size_of::<Zone>()
+                    + (inst_modulator.len() + preset_modulator.len()) * size_of::<Modulator>();
+                remaining_zone_bytes = remaining_zone_bytes
+                    .checked_sub(bytes)
+                    .ok_or(Error::ZoneExpansionLimit { limit: zone_budget })?;
                 let mut merged = inst_global.unwrap_or_default();
                 merged.overlay(inst_local);
                 match resolve_zone(
@@ -1505,14 +1572,16 @@ fn resolve_presets(region: &RawRegion, frames: usize, warnings: &mut Vec<String>
                 }
             }
         }
+        let notes = NoteIndex::prepare(&zones, &mut index_budget)?;
         presets.push(Preset {
+            notes: Arc::new(notes),
             name: header.name.clone(),
             bank: header.bank,
             program: header.program,
             zones,
         });
     }
-    presets
+    Ok(presets)
 }
 
 fn resolve_zone(
@@ -1763,7 +1832,12 @@ impl<'a> RawBank<'a> {
         sample_headers: Vec<SampleHeader>,
     ) -> Result<BankLayout, Error> {
         self.region.sample_headers = sample_headers;
-        let presets = resolve_presets(&self.region, frames, &mut self.warnings);
+        let presets = resolve_presets(
+            &self.region,
+            frames,
+            &mut self.warnings,
+            ZONE_EXPANSION_BYTES,
+        )?;
 
         if presets.is_empty() {
             return Err(Error::Invalid(
@@ -1828,6 +1902,31 @@ mod tests {
 
     fn write_fixture(path: &Path, bytes: &[u8]) {
         std::fs::write(path, bytes).expect("write the bank fixture");
+    }
+
+    #[test]
+    fn reused_instrument_zones_are_charged_before_expansion() {
+        let bytes = fixture_bytes();
+        let mut raw = RawBank::parse(&bytes).unwrap();
+        let region = &mut raw.region;
+        let reference = region.preset_zone_sets[0];
+        region.preset_zone_sets.insert(1, reference);
+        region.preset_bag_end = 2;
+        let modulators = vec![DEFAULT_MODULATORS[0]];
+        region.preset_zone_modulators = vec![modulators.clone(), modulators];
+        region
+            .instrument_zone_modulators
+            .iter_mut()
+            .for_each(Vec::clear);
+
+        let exact = 2 * (size_of::<Zone>() + size_of::<Modulator>());
+        let presets = resolve_presets(region, 4096, &mut Vec::new(), exact).unwrap();
+        assert_eq!(presets[0].zones().len(), 2);
+        let limit = exact - 1;
+        assert!(matches!(
+            resolve_presets(region, 4096, &mut Vec::new(), limit),
+            Err(Error::ZoneExpansionLimit { limit: actual }) if actual == limit
+        ));
     }
 
     /// Set the first `shdr` record's sample rate: a 20-byte name, four offsets,

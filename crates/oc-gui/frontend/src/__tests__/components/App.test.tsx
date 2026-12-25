@@ -317,14 +317,20 @@ it("opens one authored clip editor from the timeline and restores a minimized fl
     expect(editor.closest(".split-bottom")).not.toBeNull();
     expect(editor).toHaveFocus();
     expect(editor).toHaveTextContent("Upper");
+    const space = () => root.container.querySelector(".space-target");
+    expect(space()).toHaveTextContent(i18n.t("status.spaceClip", { clip: "Solo" }));
     panelStore.detachPanel("clips");
     panelStore.toggleMinimize("clips");
     fireEvent.keyDown(placement, { key: "Enter" });
     expect(root.getAllByRole("region", { name: i18n.t("clipEditor.title") })).toHaveLength(1);
     expect(root.container.querySelector(".floating-panel-content .clip-editor")).toHaveFocus();
     expect(panelStore.bottomMode()).toBeNull();
+    expect(space()).toHaveTextContent(i18n.t("status.spaceClip", { clip: "Solo" }));
+    placement.focus();
+    expect(space()).toHaveTextContent(i18n.t("status.spaceTimeline"));
   } finally {
     panelStore.closePanel("clips");
     panelStore.closeBottom();
+    panelStore.setActiveRegion("timeline");
   }
 });

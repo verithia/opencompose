@@ -326,6 +326,7 @@ vi.mock("@tauri-apps/api/core", () => {
       return ownedGestures.delete(token);
     }
     if (cmd === "get_transport_state") return TRANSPORT_STOPPED();
+    if (cmd === "set_clip_audition_focus") return;
     if (cmd === "get_midi_config") return { input: null, monitor: false, active: false, audition_active: false, error: null };
     if (cmd === "list_audio_io" || cmd === "get_audio_io") return AUDIO_IO_EMPTY;
     if (cmd === "set_audio_io") {

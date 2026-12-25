@@ -70,6 +70,7 @@ export const en = {
   "gainEditor.stale": "This envelope changed. Reload before applying your draft.",
 
   "device.automation.exponentialUnavailable": "This curve requires effect or instrument-parameter automation.",
+  "device.automation.staticOnly": "Set this parameter on the effect. It changes the mixer’s latency and cannot be automated.",
   "device.automation.curve.exponential": "Exponential",
   "device.automation.curvature": "Curvature",
   "device.automation.curvature.hint": "Exponential segment coefficient. Zero is a straight line.",

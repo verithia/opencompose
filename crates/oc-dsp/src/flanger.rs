@@ -1,10 +1,12 @@
 //! Stereo flanger with one or more interpolated, swept taps.
 
 use super::AudioEffect;
+use super::delay::feedback_echo_tail;
 use oc_device_schema::flanger::{MAX_DELAY_MS, MAX_GAIN_PERCENT, MAX_VOICES, MIN_DELAY_MS};
 use std::f64::consts::PI;
 
-const SWEEP_CAP_MS: f64 = 9.5;
+const MAX_DEPTH_MS: f64 = 20.0;
+const MAX_FEEDBACK: f64 = 0.95;
 const DELAY_SPREAD: f64 = 0.25;
 
 #[derive(Clone, Copy, Default)]
@@ -18,7 +20,8 @@ struct Tap {
 impl Tap {
     fn delay_samples(self, phase: f64, sample_rate: u32) -> f64 {
         let lfo = (2.0 * PI * phase).sin();
-        (self.base_ms + self.sweep_ms * (0.5 + 0.5 * lfo)) * 0.001 * f64::from(sample_rate)
+        ((self.base_ms + self.sweep_ms * (0.5 + 0.5 * lfo)) * 0.001 * f64::from(sample_rate))
+            .max(1.0)
     }
 }
 
@@ -39,14 +42,18 @@ pub struct Flanger {
     dry_gain: f64,
     wet_gain: f64,
     sample_rate: u32,
+    geometry_automated: bool,
+    feedback_automated: bool,
+    mix_automated: bool,
+    wet_gain_automated: bool,
 }
 
 impl Flanger {
     /// Prepare the processor at the given sample rate.
     pub fn new(sample_rate: u32) -> Self {
         let sample_rate = sample_rate.max(1);
-        let max_ms = (MAX_DELAY_MS + SWEEP_CAP_MS) * (1.0 + DELAY_SPREAD);
-        let max_delay = (f64::from(sample_rate) * max_ms * 0.001).ceil() as usize + 2;
+        let max_ms = (MAX_DELAY_MS + MAX_DEPTH_MS) * (1.0 + DELAY_SPREAD);
+        let max_delay = (f64::from(sample_rate) * (0.001 * max_ms)).ceil() as usize + 2;
         Self {
             buf_l: vec![0.0; max_delay],
             buf_r: vec![0.0; max_delay],
@@ -63,6 +70,10 @@ impl Flanger {
             dry_gain: 100.0,
             wet_gain: 100.0,
             sample_rate,
+            geometry_automated: false,
+            feedback_automated: false,
+            mix_automated: false,
+            wet_gain_automated: false,
         }
     }
 
@@ -78,7 +89,6 @@ impl Flanger {
     fn tap_geometry(&self, taps: &mut [Tap]) {
         let span = self.voices.saturating_sub(1).max(1) as f64;
         let spread = self.spread * 0.01;
-        let sweep_ms = self.depth_ms.min(SWEEP_CAP_MS);
         for (index, tap) in taps.iter_mut().enumerate() {
             let pan = if self.voices == 1 {
                 0.0
@@ -89,7 +99,7 @@ impl Flanger {
             let delay_scale = 1.0 + separation * DELAY_SPREAD;
             *tap = Tap {
                 base_ms: (self.delay_ms * delay_scale).max(MIN_DELAY_MS),
-                sweep_ms: sweep_ms * delay_scale,
+                sweep_ms: self.depth_ms * delay_scale,
                 phase_step: self.rate_hz * (1.0 + separation * 0.35) / f64::from(self.sample_rate),
                 phase_offset: separation * 0.25,
             };
@@ -150,8 +160,8 @@ impl AudioEffect for Flanger {
         }
         match name {
             "rate" => self.rate_hz = value.clamp(0.05, 10.0),
-            "depth" => self.depth_ms = value.clamp(0.1, 20.0),
-            "feedback" => self.feedback = value.clamp(0.0, 0.95),
+            "depth" => self.depth_ms = value.clamp(0.1, MAX_DEPTH_MS),
+            "feedback" => self.feedback = value.clamp(0.0, MAX_FEEDBACK),
             "mix" => self.mix = value.clamp(0.0, 1.0),
             "voices" => self.voices = value.round().clamp(1.0, MAX_VOICES as f64) as usize,
             "delay" => self.delay_ms = value.clamp(MIN_DELAY_MS, MAX_DELAY_MS),
@@ -161,6 +171,17 @@ impl AudioEffect for Flanger {
             "wet_gain" => self.wet_gain = value.clamp(-MAX_GAIN_PERCENT, MAX_GAIN_PERCENT),
             _ => {}
         }
+    }
+
+    fn prepare_parameter(&mut self, name: &str) -> Option<oc_audio::PreparedParameterHandle> {
+        match name {
+            "voices" | "delay" | "spread" | "depth" => self.geometry_automated = true,
+            "feedback" => self.feedback_automated = true,
+            "mix" => self.mix_automated = true,
+            "wet_gain" => self.wet_gain_automated = true,
+            _ => {}
+        }
+        None
     }
 
     fn get_param(&self, name: &str) -> Option<f64> {
@@ -184,6 +205,32 @@ impl AudioEffect for Flanger {
         self.buf_r.fill(0.0);
         self.write_pos = 0;
         self.phases.fill(0.0);
+    }
+
+    fn tail_samples(&self) -> u32 {
+        if (self.mix == 0.0 && !self.mix_automated)
+            || (self.wet_gain == 0.0 && !self.wet_gain_automated)
+        {
+            return 0;
+        }
+        let tap = if self.geometry_automated {
+            self.buf_l.len() as u32 - 2
+        } else {
+            let mut taps = [Tap::default(); MAX_VOICES];
+            let taps = &mut taps[..self.voices];
+            self.tap_geometry(taps);
+            // A quarter-cycle phase reaches the longest tap.
+            taps.iter()
+                .map(|tap| tap.delay_samples(0.25, self.sample_rate).ceil() as u32)
+                .max()
+                .unwrap_or(0)
+        };
+        let feedback = if self.feedback_automated {
+            MAX_FEEDBACK
+        } else {
+            self.feedback
+        };
+        feedback_echo_tail(tap, feedback, 0)
     }
 
     fn name(&self) -> &str {
@@ -279,4 +326,44 @@ fn flanger_stack_preserves_channels_crosses_wet_only_and_resets_without_allocati
     let mut dry = input;
     effect.process(&mut dry, 48_000);
     assert_eq!(dry, input.map(|sample| -sample));
+}
+
+#[test]
+fn flanger_depth_uses_the_whole_range_and_keeps_the_longest_wet_tap() {
+    let rate = 48_000;
+    let offsets = [9.5, 15.0, 20.0].map(|depth| {
+        let mut effect = Flanger::new(rate);
+        effect.set_param("depth", depth);
+        effect.set_param("rate", 0.05);
+        effect.set_param("mix", 1.0);
+        effect.set_param("feedback", 0.0);
+        let mut audio = vec![0.0; (effect.tail_samples() as usize + 2) * 2];
+        audio[1] = 1.0;
+        effect.process(&mut audio, rate);
+        audio
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .position(|frame| frame[1] > 0.99)
+            .expect("the first right echo reaches the crest of the sweep")
+    });
+    assert_eq!(offsets, [480, 744, 984]);
+
+    let mut effect = Flanger::new(rate);
+    effect.set_param("mix", 1.0);
+    effect.set_param("feedback", 0.0);
+    effect.set_param("depth", MAX_DEPTH_MS);
+    effect.set_param("delay", MAX_DELAY_MS);
+    effect.set_param("spread", 100.0);
+    effect.set_param("voices", MAX_VOICES as f64);
+    let mut taps = [Tap::default(); MAX_VOICES];
+    effect.tap_geometry(&mut taps);
+    assert_eq!(effect.tail_samples(), 3_600);
+    for tap in taps {
+        for (phase, expected) in [(0.25, tap.base_ms + tap.sweep_ms), (0.75, tap.base_ms)] {
+            let delay = tap.delay_samples(phase, rate);
+            assert!(delay >= 1.0 && delay.ceil() as usize + 1 < effect.buf_l.len());
+            assert!((delay - expected * 48.0).abs() < 1e-8);
+        }
+    }
 }

@@ -28,9 +28,9 @@ fn fixture_parses_into_one_playable_preset() {
     let preset = &font.presets[0];
     assert_eq!(preset.name, "TestPreset");
     assert_eq!((preset.bank, preset.program), (0, 0));
-    assert_eq!(preset.zones.len(), 1);
+    assert_eq!(preset.zones().len(), 1);
 
-    let zone = &preset.zones[0];
+    let zone = &preset.zones()[0];
     assert_eq!((zone.key_low, zone.key_high), (0, 127));
     assert_eq!((zone.vel_low, zone.vel_high), (0, 127));
     assert_eq!(zone.sample, 0);
@@ -124,7 +124,7 @@ fn padded_preset_records_are_tolerated() {
     font.single_preset(Sample::sine("tone", 44_100, 60, 441.0, 64), 0, 127);
     let parsed = SoundFont::load(&font.write_temp()).expect("padding is tolerated");
     assert_eq!(parsed.presets.len(), 1);
-    assert_eq!(parsed.presets[0].zones[0].end, 64);
+    assert_eq!(parsed.presets[0].zones()[0].end, 64);
 }
 
 #[test]
@@ -150,7 +150,7 @@ fn preset_and_instrument_ranges_intersect() {
         ]],
     );
     let parsed = SoundFont::load(&font.write_temp()).unwrap();
-    let zone = &parsed.presets[0].zones[0];
+    let zone = &parsed.presets[0].zones()[0];
     assert_eq!((zone.key_low, zone.key_high), (60, 64));
     assert_eq!((zone.vel_low, zone.vel_high), (40, 100));
 }
@@ -173,7 +173,7 @@ fn an_inverted_range_drops_the_zone_with_a_warning() {
         vec![vec![(generators::INSTRUMENT, instrument as i16)]],
     );
     let parsed = SoundFont::load(&font.write_temp()).unwrap();
-    assert!(parsed.presets[0].zones.is_empty());
+    assert!(parsed.presets[0].zones().is_empty());
     assert!(
         parsed
             .warnings
@@ -196,7 +196,7 @@ fn a_zone_naming_a_missing_sample_is_dropped_with_a_warning() {
         vec![vec![(generators::INSTRUMENT, instrument as i16)]],
     );
     let parsed = SoundFont::load(&font.write_temp()).unwrap();
-    assert!(parsed.presets[0].zones.is_empty());
+    assert!(parsed.presets[0].zones().is_empty());
     assert!(
         parsed
             .warnings
@@ -242,7 +242,7 @@ fn tuning_and_envelope_generators_become_playback_values() {
         vec![vec![(generators::INSTRUMENT, instrument as i16)]],
     );
     let parsed = SoundFont::load(&font.write_temp()).unwrap();
-    let zone = &parsed.presets[0].zones[0];
+    let zone = &parsed.presets[0].zones()[0];
 
     assert_eq!(zone.root_key, 48, "overridingRootKey wins over the header");
     assert_eq!(zone.coarse_tune, 12);
@@ -293,7 +293,7 @@ fn address_generators_shift_the_play_region_inside_the_sample() {
         vec![vec![(generators::INSTRUMENT, instrument as i16)]],
     );
     let parsed = SoundFont::load(&font.write_temp()).unwrap();
-    let zone = &parsed.presets[0].zones[0];
+    let zone = &parsed.presets[0].zones()[0];
     assert_eq!((zone.start, zone.end), (100, 800));
     assert_eq!((zone.loop_start, zone.loop_end), (250, 750));
 }
@@ -316,7 +316,7 @@ fn loop_points_outside_the_play_region_are_clamped() {
         vec![vec![(generators::INSTRUMENT, instrument as i16)]],
     );
     let parsed = SoundFont::load(&font.write_temp()).unwrap();
-    let zone = &parsed.presets[0].zones[0];
+    let zone = &parsed.presets[0].zones()[0];
     assert_eq!(zone.end, 5);
     assert!(zone.loop_start < zone.loop_end || zone.loop_end == 0);
 }
@@ -409,7 +409,7 @@ fn attenuation_and_pan_records_are_parsed_onto_the_zone() {
         ModRecord::cc(2, destinations::PAN, 250),
     ]];
     let parsed = SoundFont::load(&font.write_temp()).expect("the records parse");
-    let zone = &parsed.presets[0].zones[0];
+    let zone = &parsed.presets[0].zones()[0];
     assert_eq!(zone.modulators.len(), 2);
     assert_eq!(
         zone.modulators[0].destination,

@@ -17,6 +17,13 @@ the four pieces that sit around a voice engine:
 | `performance` | Ordered channel commands (raw MIDI-shaped events) and their scheduling. |
 | `native_performance` | Binding a patch to a performance program, and rendering it without the project. |
 
+## Drum kit audition
+
+The range renderer uses the same kit event order, round robin selection,
+velocity layers and choke groups as a complete render. It restores playing
+hits and keeps their original sample positions at the requested boundary.
+The caller supplies the absolute frame interval and the shared sample pool.
+
 ## Key types
 
 | Type | Role |

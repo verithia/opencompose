@@ -74,6 +74,7 @@ export const es = {
   "gainEditor.stale": "Esta envolvente ha cambiado. Recárgala antes de aplicar el borrador.",
 
   "device.automation.exponentialUnavailable": "Esta curva requiere automatización de efectos o de parámetros de instrumento.",
+  "device.automation.staticOnly": "Ajusta este parámetro en el efecto. Cambia la latencia del mezclador y no se puede automatizar.",
   "device.automation.curve.exponential": "Exponencial",
   "device.automation.curvature": "Curvatura",
   "device.automation.curvature.hint": "Coeficiente exponencial del segmento. Cero es una línea recta.",

@@ -5,11 +5,13 @@
 //! sample rate, [`Sf2Renderer::enable_drum_channel`], feed MIDI with
 //! [`Sf2Renderer::send`], then pull interleaved stereo frames.
 //!
-//! Allocation happens in construction and per note-on zone, never per sample.
+//! Dispatch and rendering reuse the bank index, voice slots and send buffers.
 //! The two effect sends are one chorus and one reverb bus per player, shared by
 //! every voice (see [`super::sends`]).
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -17,8 +19,9 @@ use crate::interpret::{MidiEvent, MidiMessage};
 
 use super::font::SoundFont;
 use super::modulation::ModInput;
+use super::note_index::{NoteIndex, VelocityRun};
 use super::sends::{SEND_BLOCK_FRAMES, SendBuses};
-use super::voice::{DynamicLayer, MAX_DYNAMIC_LAYERS, MAX_VOICES, Voice, velocity_gain};
+use super::voice::{DynamicLayer, LayerCentres, MAX_VOICES, Voice, velocity_gain};
 
 /// Pitch-bend range in semitones, the MIDI default both paths assume.
 pub const BEND_RANGE_SEMITONES: f64 = 2.0;
@@ -217,7 +220,7 @@ pub struct Sf2Renderer {
     /// Crossfade velocity layers along a hairpin; on unless a preset opts out.
     dynamic_layers: bool,
     /// The track's hairpin ramps, in output frames. Empty disables the path.
-    dynamic_ramps: Vec<DynamicRamp>,
+    dynamic_ramps: Vec<RampSpan>,
     /// Per-channel gain of the preset's output stage; unity at 0 dB, centre.
     output_gains: (f32, f32),
     /// Frames rendered so far, so a note can place itself on the timeline.
@@ -409,8 +412,7 @@ impl Sf2Renderer {
             output_gains: (1.0, 1.0),
             position: 0,
         };
-        renderer.select_program(0, 0);
-        for channel in 1..16 {
+        for channel in 0..16 {
             renderer.select_program(channel, 0);
         }
         renderer
@@ -433,7 +435,7 @@ impl Sf2Renderer {
     /// Install the track's hairpin ramps in output frames. An empty list keeps
     /// every note on its single hard-selected layer.
     pub fn set_dynamic_ramps(&mut self, ramps: Vec<DynamicRamp>) {
-        self.dynamic_ramps = ramps;
+        self.dynamic_ramps = prepare_ramp_spans(&ramps);
     }
 
     /// Apply the preset's output stage after the voices and before the track
@@ -474,17 +476,15 @@ impl Sf2Renderer {
     /// stays shared; channels, voices, sends and the clock reset, and the
     /// lane's drum/dynamic/output settings survive.
     pub fn reset(&mut self) {
-        let admission = self.admission.take();
-        let drum = self.drum_channel.get();
-        let dynamic_layers = self.dynamic_layers;
-        let ramps = std::mem::take(&mut self.dynamic_ramps);
-        let output_gains = self.output_gains;
-        *self = Self::from_font(Arc::clone(&self.font), self.sample_rate);
-        self.admission = admission;
-        self.drum_channel.set(drum);
-        self.dynamic_layers = dynamic_layers;
-        self.dynamic_ramps = ramps;
-        self.output_gains = output_gains;
+        self.channels = [Channel::default(); 16];
+        self.controllers = [power_up_controllers(); 16];
+        self.voices.clear();
+        self.sends.reset();
+        self.age = 0;
+        self.position = 0;
+        for channel in 0..16 {
+            self.select_program(channel, 0);
+        }
     }
 
     /// Apply the drum flag to channel 9 before its next note.
@@ -664,34 +664,38 @@ impl Sf2Renderer {
         let Some(preset_index) = self.channels[channel].preset else {
             return;
         };
-        let plan = self.dynamic_plan(preset_index, note);
-        // One voice per zone; a crossfaded note starts one voice per velocity
-        // layer instead of only the layer its own velocity selects.
-        let specs: Vec<(usize, u8, Option<usize>)> = {
-            let preset = &self.font.presets[preset_index];
-            match &plan {
-                Some(plan) => plan
-                    .layers
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(layer, (probe, zones))| {
-                        zones.iter().map(move |&zone| (zone, *probe, Some(layer)))
-                    })
-                    .collect(),
-                None => preset
-                    .zones
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, zone)| zone.matches(note, velocity))
-                    .map(|(index, _)| (index, velocity, None))
-                    .collect(),
+        let runs = self.font.presets[preset_index].velocity_runs(note);
+        let mut specs = [VoiceSpec::default(); MAX_VOICES];
+        let layer_count = if runs.len() > 1 {
+            self.dynamic_ramp().map_or(0, |ramp| {
+                select_dynamic(runs, ramp, self.position, velocity, &mut specs)
+            })
+        } else {
+            0
+        };
+        let count = if layer_count == 0 {
+            let zones = NoteIndex::matching(runs, velocity);
+            for (spec, &zone) in specs.iter_mut().zip(zones) {
+                *spec = VoiceSpec {
+                    zone,
+                    velocity,
+                    dynamic: None,
+                };
             }
+            zones.len()
+        } else {
+            layer_count
         };
         // Choke: a new note in the same exclusive class ends the previous one.
         let mut exclusive_classes: [i16; MAX_VOICES] = [0; MAX_VOICES];
         let mut exclusive_count = 0usize;
-        for (index, probe, layer) in specs {
-            let zone = &self.font.presets[preset_index].zones[index];
+        for VoiceSpec {
+            zone: index,
+            velocity: probe,
+            dynamic,
+        } in specs.into_iter().take(count)
+        {
+            let zone = &self.font.presets[preset_index].zones()[index];
             if zone.exclusive_class != 0 && exclusive_count < exclusive_classes.len() {
                 exclusive_classes[exclusive_count] = zone.exclusive_class;
                 exclusive_count += 1;
@@ -702,7 +706,7 @@ impl Sf2Renderer {
                 self.channels[channel].pressure,
                 zone.effective_key(note),
                 zone.effective_velocity(probe),
-                self.channels[channel].bend,
+                self.channels[channel].bend / BEND_RANGE_SEMITONES,
             )
             .with_poly_pressure(self.channels[channel].poly_pressure[usize::from(note)]);
             let mut voice = Voice::start(
@@ -717,13 +721,16 @@ impl Sf2Renderer {
                 self.age,
                 zone.modulation(&input),
             );
-            if let (Some(layer), Some(plan)) = (layer, plan.as_ref()) {
+            if let Some(layer) = dynamic {
                 // The layer decides the spectrum; the note's own velocity stays
                 // the level so the track ramp is still the only level move.
                 let base = velocity_gain(zone.effective_velocity(velocity));
                 let probe = velocity_gain(zone.effective_velocity(probe));
                 voice.set_gain_scale((base / probe) as f32);
-                voice.set_dynamic_layer(plan.layer(zone.effective_velocity(velocity), layer));
+                voice.set_dynamic_layer(layer);
+            }
+            if self.channels[channel].bend != 0.0 {
+                voice.set_bend(self.channels[channel].bend);
             }
             voice.set_channel_pan(self.channels[channel].pan);
             if voice.send_chorus > 0.0 || voice.send_reverb > 0.0 {
@@ -743,42 +750,48 @@ impl Sf2Renderer {
         }
     }
 
-    /// The velocity layers this note crosses while a hairpin ramp is active.
-    fn dynamic_plan(&self, preset_index: usize, note: u8) -> Option<DynamicPlan> {
-        if !self.dynamic_layers || self.dynamic_ramps.is_empty() {
+    fn dynamic_ramp(&self) -> Option<DynamicRamp> {
+        if !self.dynamic_layers {
             return None;
         }
         let frame = self.position;
-        let ramp = self
-            .dynamic_ramps
-            .iter()
-            .rev()
-            .find(|ramp| frame >= ramp.start_frame && frame < ramp.end_frame)
-            .copied()?;
-        let end_gain = ramp.end_gain();
-        if (end_gain - 1.0).abs() < 1e-6 {
-            return None;
-        }
-        // The whole ladder, not the velocities this note reaches: a note that
-        // starts late in the ramp still has to sound the layer the ramp is at.
-        let layers = velocity_layers(&self.font.presets[preset_index].zones, note);
-        (layers.len() > 1).then_some(DynamicPlan { ramp, layers })
+        let index = self.dynamic_ramps.partition_point(|span| span.end <= frame);
+        self.dynamic_ramps
+            .get(index)
+            .filter(|span| span.start <= frame)
+            .map(|span| span.ramp)
+            .filter(|ramp| (ramp.end_gain() - 1.0).abs() >= 1e-6)
     }
 
     fn note_off(&mut self, channel: usize, note: u8) {
+        self.release_keys(channel, Some(note));
+    }
+
+    fn release_keys(&mut self, channel: usize, note: Option<u8>) {
         let sustain = self.channels[channel].sustain;
         for voice in &mut self.voices {
-            if usize::from(voice.channel) != channel || voice.finished || voice.note != note {
-                continue;
-            }
-            if !voice.key_down {
+            if usize::from(voice.channel) != channel
+                || voice.finished
+                || !voice.key_down
+                || note.is_some_and(|note| voice.note != note)
+            {
                 continue;
             }
             if sustain {
-                // The pedal holds the note; `control_change` releases it.
                 voice.hold_for_pedal();
             } else {
                 voice.release();
+            }
+        }
+    }
+
+    fn set_sustain(&mut self, channel: usize, engaged: bool) {
+        let was = std::mem::replace(&mut self.channels[channel].sustain, engaged);
+        if was && !engaged {
+            for voice in &mut self.voices {
+                if usize::from(voice.channel) == channel && voice.pedal_held() {
+                    voice.release();
+                }
             }
         }
     }
@@ -820,35 +833,20 @@ impl Sf2Renderer {
             11 => {
                 self.channels[channel].expression = volume_gain(value);
             }
-            64 => {
-                let engaged = value >= 64.0 / 127.0;
-                let was = self.channels[channel].sustain;
-                self.channels[channel].sustain = engaged;
-                if was && !engaged {
-                    for voice in self
-                        .voices
-                        .iter_mut()
-                        .filter(|voice| usize::from(voice.channel) == channel)
-                    {
-                        if voice.pedal_held() {
-                            voice.release();
-                        }
-                    }
-                }
-            }
+            64 => self.set_sustain(channel, raw >= 64),
             120 => {
                 self.voices
                     .retain(|voice| usize::from(voice.channel) != channel);
             }
             121 => {
+                self.set_sustain(channel, false);
                 self.controllers[channel] = power_up_controllers();
                 let state = &mut self.channels[channel];
                 state.bank_msb = 0;
                 state.bank_lsb = 0;
-                state.volume = 1.0;
+                state.volume = DEFAULT_VOLUME;
                 state.expression = 1.0;
                 state.pan = 0.0;
-                state.sustain = false;
                 state.bend = 0.0;
                 state.pressure = 0;
                 state.poly_pressure = [0; 128];
@@ -861,15 +859,7 @@ impl Sf2Renderer {
                     voice.set_bend(0.0);
                 }
             }
-            123 => {
-                for voice in self
-                    .voices
-                    .iter_mut()
-                    .filter(|voice| usize::from(voice.channel) == channel)
-                {
-                    voice.release();
-                }
-            }
+            123 => self.release_keys(channel, None),
             _ => {}
         }
         self.refresh_modulation(channel, None);
@@ -893,7 +883,7 @@ impl Sf2Renderer {
             let Some(zone) = font
                 .presets
                 .get(voice.preset)
-                .and_then(|preset| preset.zones.get(voice.zone))
+                .and_then(|preset| preset.zones().get(voice.zone))
             else {
                 continue;
             };
@@ -902,7 +892,7 @@ impl Sf2Renderer {
                 state.pressure,
                 voice.effective_key,
                 voice.effective_velocity,
-                state.bend,
+                state.bend / BEND_RANGE_SEMITONES,
             )
             .with_poly_pressure(state.poly_pressure[usize::from(voice.note)]);
             voice.set_modulation(zone.modulation(&input));
@@ -918,7 +908,7 @@ impl Sf2Renderer {
         output.fill(0.0);
         let block_start = self.position;
         let block_frames = (output.len() / 2) as u64;
-        let gains: [f32; 16] = self.channels.map(|channel| channel.gain() * MASTER_GAIN);
+        let gains: [f32; 16] = std::array::from_fn(|i| self.channels[i].gain() * MASTER_GAIN);
         if !self.sends.is_active() {
             let font = &self.font;
             for voice in &mut self.voices {
@@ -929,18 +919,13 @@ impl Sf2Renderer {
                     voice.finished = true;
                     continue;
                 };
-                let Some(zone) = preset.zones.get(voice.zone) else {
+                let Some(zone) = preset.zones().get(voice.zone) else {
                     voice.finished = true;
                     continue;
                 };
                 let gain = gains[usize::from(voice.channel)];
                 voice.set_frame_base(block_start);
-                for frame in output.chunks_exact_mut(2) {
-                    voice.render_frame(&font.sample_bank, zone, gain, frame);
-                    if voice.finished {
-                        break;
-                    }
-                }
+                voice.render_block(&font.sample_bank, zone, gain, output, None);
             }
             self.voices.retain(|voice| !voice.finished);
             self.apply_output(output);
@@ -962,27 +947,19 @@ impl Sf2Renderer {
                     voice.finished = true;
                     continue;
                 };
-                let Some(zone) = preset.zones.get(voice.zone) else {
+                let Some(zone) = preset.zones().get(voice.zone) else {
                     voice.finished = true;
                     continue;
                 };
                 let gain = gains[usize::from(voice.channel)];
                 voice.set_frame_base(block_start + chunk_offset);
-                let buses = chorus_bus
-                    .chunks_exact_mut(2)
-                    .zip(reverb_bus.chunks_exact_mut(2));
-                for (frame, (chorus, reverb)) in chunk.chunks_exact_mut(2).zip(buses) {
-                    voice.render_frame_with_sends(
-                        &font.sample_bank,
-                        zone,
-                        gain,
-                        frame,
-                        (chorus, reverb),
-                    );
-                    if voice.finished {
-                        break;
-                    }
-                }
+                voice.render_block(
+                    &font.sample_bank,
+                    zone,
+                    gain,
+                    chunk,
+                    Some((chorus_bus, reverb_bus)),
+                );
             }
             self.sends.finish(chunk);
             self.apply_output(chunk);
@@ -1030,11 +1007,39 @@ impl Sf2Renderer {
         duration_seconds: f64,
         cancel: Option<&crate::render_cancel::CancelToken>,
     ) -> Result<Vec<f32>, String> {
+        self.render_event_window(events, duration_seconds, None, cancel)
+            .map(|(pcm, _)| pcm)
+    }
+
+    /// Retain only the requested absolute frames while preserving the original
+    /// event clock and observing the first stereo frame of the admitted span.
+    pub(crate) fn try_render_window_with_cancel(
+        &mut self,
+        events: &[MidiEvent],
+        duration_seconds: f64,
+        window: Range<usize>,
+        cancel: Option<&crate::render_cancel::CancelToken>,
+    ) -> Result<(Vec<f32>, Option<usize>), String> {
+        self.render_event_window(events, duration_seconds, Some(window), cancel)
+    }
+
+    fn render_event_window(
+        &mut self,
+        events: &[MidiEvent],
+        duration_seconds: f64,
+        window: Option<Range<usize>>,
+        cancel: Option<&crate::render_cancel::CancelToken>,
+    ) -> Result<(Vec<f32>, Option<usize>), String> {
         const BLOCK_FRAMES: usize = 64;
         let total_frames = Self::offline_frames(duration_seconds, self.sample_rate)?;
-        let stereo_samples = usize::try_from(total_frames)
-            .ok()
-            .and_then(|frames| frames.checked_mul(2))
+        let total = usize::try_from(total_frames)
+            .map_err(|_| "SoundFont offline render length exceeds platform size")?;
+        let retained = window.as_ref().map_or(0..total, |range| {
+            range.start.min(total)..range.end.min(total)
+        });
+        let stereo_samples = retained
+            .len()
+            .checked_mul(2)
             .ok_or("SoundFont offline render length exceeds platform size")?;
         let mut output = Vec::new();
         output
@@ -1042,6 +1047,7 @@ impl Sf2Renderer {
             .map_err(|_| "Cannot allocate SoundFont offline render PCM")?;
         let mut event_index = 0;
         let mut sample_position = 0u64;
+        let mut first_stereo = None;
         let mut block = [0.0; BLOCK_FRAMES * 2];
         while sample_position < total_frames {
             if crate::render_cancel::stopped(cancel) {
@@ -1057,65 +1063,130 @@ impl Sf2Renderer {
                 .map(|event| event.time_samples)
                 .unwrap_or(total_frames);
             let remaining = total_frames - sample_position;
+            if self.voices.is_empty() && !self.sends.is_active() {
+                // A detached placement can begin late. Advance its transport
+                // through silence without processing empty 64-frame blocks.
+                let idle = remaining.min(next_event.saturating_sub(sample_position));
+                if idle > 0 {
+                    let begin = sample_position as usize;
+                    let finish = (sample_position + idle) as usize;
+                    let keep = begin.max(retained.start)..finish.min(retained.end);
+                    output.resize(output.len() + keep.len() * 2, 0.0);
+                    self.position += idle;
+                    sample_position += idle;
+                    continue;
+                }
+            }
             let frames = (BLOCK_FRAMES as u64)
                 .min(remaining)
                 .min(next_event.saturating_sub(sample_position).max(1))
                 as usize;
             let block = &mut block[..frames * 2];
             self.render_into(block);
-            output.extend_from_slice(block);
+            if window.is_some() {
+                let begin = sample_position as usize;
+                if first_stereo.is_none() {
+                    first_stereo = crate::graph::SourceWidth::first_difference(block)
+                        .map(|frame| begin + frame);
+                }
+                let keep = begin.max(retained.start)..(begin + frames).min(retained.end);
+                if !keep.is_empty() {
+                    output.extend_from_slice(
+                        &block[(keep.start - begin) * 2..(keep.end - begin) * 2],
+                    );
+                }
+            } else {
+                output.extend_from_slice(block);
+            }
             sample_position += frames as u64;
         }
-        Ok(output)
+        Ok((output, first_stereo))
     }
 }
 
-/// The velocity layers one note crossfades through and the ramp that moves it.
-struct DynamicPlan {
+/// Nonoverlapping spans let note-on find the most recently authored ramp
+/// without walking long timelines or losing the precedence of overlaps.
+struct RampSpan {
+    start: u64,
+    end: u64,
     ramp: DynamicRamp,
-    /// Ascending (probe velocity, zone indices) for each layer.
-    layers: Vec<(u8, Vec<usize>)>,
 }
 
-impl DynamicPlan {
-    /// The per-voice crossfade state for one layer of one note.
-    fn layer(&self, base_velocity: u8, layer: usize) -> DynamicLayer {
-        let ladder: Vec<u8> = self.layers.iter().map(|(velocity, _)| *velocity).collect();
-        DynamicLayer::new(base_velocity, self.ramp, &ladder, layer)
-    }
-}
-
-/// Split `[low, high]` into the runs of zones a note selects, one run per
-/// velocity layer. A bank with a single layer yields a single run.
-fn velocity_layers(zones: &[crate::sf2::font::Zone], note: u8) -> Vec<(u8, Vec<usize>)> {
-    let mut runs: Vec<(u8, u8, Vec<usize>)> = Vec::new();
-    let mut current: Option<(u8, u8, Vec<usize>)> = None;
-    for velocity in 1..=127 {
-        let selected: Vec<usize> = zones
-            .iter()
-            .enumerate()
-            .filter(|(_, zone)| zone.matches(note, velocity))
-            .map(|(index, _)| index)
-            .collect();
-        match current.take() {
-            Some((start, _end, previous)) if previous == selected => {
-                current = Some((start, velocity, previous))
-            }
-            Some((start, end, previous)) => {
-                runs.push((start, end, previous));
-                current = Some((velocity, velocity, selected));
-            }
-            None => current = Some((velocity, velocity, selected)),
+fn prepare_ramp_spans(ramps: &[DynamicRamp]) -> Vec<RampSpan> {
+    let mut changes = Vec::new();
+    for (index, ramp) in ramps.iter().enumerate() {
+        if ramp.start_frame < ramp.end_frame {
+            changes.push((ramp.start_frame, index, true));
+            changes.push((ramp.end_frame, index, false));
         }
     }
-    if let Some(run) = current {
-        runs.push(run);
+    changes.sort_unstable();
+    let mut spans = Vec::new();
+    let mut active: BTreeSet<usize> = BTreeSet::new();
+    let mut start = 0;
+    for (frame, index, enters) in changes {
+        if frame > start {
+            if let Some(&winner) = active.last() {
+                spans.push(RampSpan {
+                    start,
+                    end: frame,
+                    ramp: ramps[winner],
+                });
+            }
+            start = frame;
+        }
+        if enters {
+            active.insert(index);
+        } else {
+            active.remove(&index);
+        }
     }
-    runs.into_iter()
-        .filter(|(_, _, selected)| !selected.is_empty())
-        .take(MAX_DYNAMIC_LAYERS)
-        .map(|(start, end, selected)| (((u16::from(start) + u16::from(end)) / 2) as u8, selected))
-        .collect()
+    spans
+}
+
+#[derive(Clone, Copy, Default)]
+struct VoiceSpec {
+    zone: usize,
+    velocity: u8,
+    dynamic: Option<DynamicLayer>,
+}
+
+fn select_dynamic(
+    runs: &[VelocityRun],
+    ramp: DynamicRamp,
+    frame: u64,
+    base_velocity: u8,
+    output: &mut [VoiceSpec],
+) -> usize {
+    let start = f32::from(base_velocity) * ramp.gain_at(frame).sqrt();
+    let end = f32::from(base_velocity) * ramp.end_gain().sqrt();
+    let mut count = 0;
+    for (index, run) in runs.iter().enumerate() {
+        let centres = LayerCentres {
+            previous: index.checked_sub(1).map(|index| runs[index].centre()),
+            current: run.centre(),
+            next: runs.get(index + 1).map(VelocityRun::centre),
+        };
+        if !centres.overlaps(start.min(end), start.max(end)) {
+            continue;
+        }
+        let next = count + run.zones.len();
+        if run.overflow || next > output.len() {
+            // Keep the complete hard-selected layer if the active crossfade
+            // cannot fit. Partial layers can lose one side of a stereo sample.
+            return 0;
+        }
+        let dynamic = Some(DynamicLayer::new(base_velocity, ramp, centres));
+        for (spec, &zone) in output[count..next].iter_mut().zip(&run.zones) {
+            *spec = VoiceSpec {
+                zone,
+                velocity: centres.current,
+                dynamic,
+            };
+        }
+        count = next;
+    }
+    count
 }
 
 /// Push a voice, stealing the oldest one when the pool is full.
@@ -1145,4 +1216,114 @@ fn power_up_controllers() -> [u8; 128] {
     controllers[10] = 64;
     controllers[11] = 127;
     controllers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_offline_window_keeps_pcm_clock_and_uncropped_width() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal-test.sf2");
+        let rate = 8_000;
+        let build = || {
+            let mut player = Sf2Renderer::new(rate, &path).unwrap();
+            player.set_output(0.0, 0.8);
+            player
+        };
+        let note_on = |time_samples| MidiEvent {
+            time_samples,
+            track_index: 0,
+            event: MidiMessage::NoteOn {
+                channel: 0,
+                note: 60,
+                velocity: 100,
+            },
+        };
+        let events = [
+            note_on(900),
+            MidiEvent {
+                time_samples: 1_450,
+                track_index: 0,
+                event: MidiMessage::NoteOff {
+                    channel: 0,
+                    note: 60,
+                },
+            },
+            note_on(2_400),
+        ];
+        let mut full = build();
+        let reference = full.try_render_events(&events, 0.5).unwrap();
+        let mut compact = build();
+        let span = 2_131..3_207;
+        let (actual, first_stereo) = compact
+            .try_render_window_with_cancel(&events, 0.5, span.clone(), None)
+            .unwrap();
+        assert_eq!(compact.position, full.position);
+        assert_eq!(
+            first_stereo,
+            crate::graph::SourceWidth::first_difference(&reference)
+        );
+        // A silent prefix needs the future stereo evidence but none of
+        // the future samples in its retained allocation.
+        let (head, width) = build()
+            .try_render_window_with_cancel(&events, 0.5, 0..800, None)
+            .unwrap();
+        assert_eq!(head.len(), 1600);
+        assert!(head.capacity() < reference.len());
+        assert!(head.iter().all(|&v| v == 0.0));
+        assert_eq!(width, first_stereo);
+        assert!(first_stereo.is_some_and(|frame| frame < span.start));
+        assert!(actual.iter().any(|sample| sample.abs() > 0.01));
+        assert!(
+            actual
+                .iter()
+                .map(|sample| sample.to_bits())
+                .eq(reference[span.start * 2..span.end * 2]
+                    .iter()
+                    .map(|sample| sample.to_bits()))
+        );
+        let (silent, _) = build()
+            .try_render_window_with_cancel(&events, 0.5, 4_100..4_800, None)
+            .unwrap();
+        assert_eq!(silent.capacity(), 0);
+    }
+
+    #[test]
+    fn sf2_ramp_spans_keep_authored_precedence_and_half_open_boundaries() {
+        let ramps = [
+            DynamicRamp {
+                start_frame: 2,
+                end_frame: 20,
+                start_velocity: 20,
+                target_velocity: 40,
+            },
+            DynamicRamp {
+                start_frame: 9,
+                end_frame: 16,
+                start_velocity: 15,
+                target_velocity: 45,
+            },
+            DynamicRamp {
+                start_frame: 6,
+                end_frame: 12,
+                start_velocity: 75,
+                target_velocity: 40,
+            },
+        ];
+        let spans = prepare_ramp_spans(&ramps);
+        for frame in 0..=21 {
+            let index = spans.partition_point(|span| span.end <= frame);
+            let prepared = spans
+                .get(index)
+                .filter(|span| span.start <= frame)
+                .map(|span| span.ramp);
+            let authored = ramps
+                .iter()
+                .rev()
+                .find(|ramp| frame >= ramp.start_frame && frame < ramp.end_frame)
+                .copied();
+            assert_eq!(prepared, authored, "frame {frame}");
+        }
+    }
 }

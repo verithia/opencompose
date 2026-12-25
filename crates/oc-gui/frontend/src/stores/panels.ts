@@ -25,6 +25,7 @@ import { createSignal } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import { log } from "./log";
 import { hasSampleDraft } from "./documentAdmission";
+import type { store } from "./project";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -34,12 +35,15 @@ import { hasSampleDraft } from "./documentAdmission";
 export type BottomMode = "clips" | "pianoroll" | "presets" | "mixer" | "drumpads" | "samples" | "history" | "detail";
 
 /** Region that starts playback when no preview owns audio; set by pointer or keyboard focus. */
-export type EditingRegion = "timeline" | "bottom";
+export type EditingRegion = "timeline" | "bottom" | "clip-editor";
+
+type ClipPreview = NonNullable<ReturnType<typeof store.focusedClipPreview>>;
 
 /** What Space does: audition the bottom panel's selection or drive the timeline. */
 export type SpaceCommand =
   | { kind: "audition-preset"; preset: string }
   | { kind: "audition-pattern"; pattern: string }
+  | { kind: "audition-clip"; clip: ClipPreview }
   | { kind: "toggle-audition" }
   | { kind: "transport" };
 
@@ -145,8 +149,12 @@ export function spaceCommand(
   selectedPreset: string | null,
   selectedPattern: string | null,
   auditionActive: boolean,
+  authoredClip?: ClipPreview | null,
 ): SpaceCommand {
   if (auditionActive) return { kind: "toggle-audition" };
+  if ((region === "clip-editor" || (region === "bottom" && mode === "clips")) && authoredClip !== undefined) {
+    return authoredClip ? { kind: "audition-clip", clip: authoredClip } : { kind: "transport" };
+  }
   if (region !== "bottom") return { kind: "transport" };
   if (mode === "presets" && selectedPreset) {
     return { kind: "audition-preset", preset: selectedPreset };

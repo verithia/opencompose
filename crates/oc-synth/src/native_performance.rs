@@ -1,7 +1,7 @@
 //! Explicit, fail-closed native performance rendering. No score conversion.
 //! A declared program binds one MIDI program to the supplied patch, not a GM bank.
 use crate::performance::ScheduledCommand;
-use crate::synth::{OpenSynth, SynthPatch};
+use crate::synth::{OpenSynth, PreparedSynthPatch, SynthPatch};
 use oc_dsl::{performance::ChannelCommand, timing::ProjectClock};
 
 /// The bank and program a performance channel starts from.
@@ -135,9 +135,12 @@ impl PerformanceRenderer {
         let binding = binding.into();
         validate(commands, binding)?;
         let mut channels: Vec<Option<OpenSynth>> = (0..16).map(|_| None).collect();
-        for command in commands {
-            channels[command.channel as usize]
-                .get_or_insert_with(|| OpenSynth::new_with_tempo(patch.clone(), tempo));
+        if !commands.is_empty() {
+            let prepared = PreparedSynthPatch::try_new(patch).map_err(|error| error.to_string())?;
+            for command in commands {
+                channels[command.channel as usize]
+                    .get_or_insert_with(|| prepared.clone().into_instrument(tempo));
+            }
         }
         Ok(Self {
             channels,

@@ -1093,6 +1093,7 @@ fn clip_command(name: &str) -> bool {
                 | "audio_clip_peaks"
                 | "audio_file_preview"
                 | "preview_authored"
+                | "set_clip_audition_focus"
                 | "clip_track_solo"
                 | "preview_saved_audition"
                 | "open_saved_audition_render"

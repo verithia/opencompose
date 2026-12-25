@@ -133,10 +133,22 @@ pub fn try_interpret_render_at(
 ) -> Result<Vec<MidiEvent>, String> {
     try_interpret_with_setup(project, settings, resource_root, TrackSetup::NativeRender)
 }
-#[derive(Clone, Copy)]
+/// Interpret dry source events after the caller has separately admitted any
+/// authored performance timelines. The mixer owns volume, pan and mute.
+#[cfg(feature = "plugin-host")]
+pub(crate) fn try_interpret_source_at(
+    project: &Project,
+    settings: &InterpretSettings,
+    resource_root: Option<&std::path::Path>,
+) -> Result<Vec<MidiEvent>, String> {
+    try_interpret_with_setup(project, settings, resource_root, TrackSetup::DrySource)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum TrackSetup {
     GeneralMidi,
     NativeRender,
+    DrySource,
 }
 fn try_interpret_with_setup(
     project: &Project,
@@ -191,10 +203,10 @@ fn try_interpret_with_setup(
         crate::channel_plan::resolve_track_channels(project, &selected_tracks, &BTreeMap::new())?;
 
     for (track_idx, track) in project.tracks.iter().enumerate() {
-        if track.performance.is_some() {
+        if setup != TrackSetup::DrySource && track.performance.is_some() {
             return Err("performance timeline playback is not yet qualified; refusing silent or doubled rendering".into());
         }
-        let (range, receiver_zones) = crate::mpe::playback_receiver(project, track);
+        let (range, receiver_zones) = crate::mpe::playback_receiver(project, track)?;
         settings.pitch_bend_range = range;
         let track_start = events.len();
         let settings = &settings;
@@ -225,7 +237,7 @@ fn try_interpret_with_setup(
             .as_deref()
             .and_then(|name| project.presets.iter().find(|p| p.name == name));
         let native_score = track.instrument.is_midi_only()
-            || (matches!(setup, TrackSetup::NativeRender)
+            || (setup != TrackSetup::GeneralMidi
                 && preset.is_some_and(|p| {
                     p.source.as_deref() == Some("vst3")
                         || (p.source.as_deref() == Some("sample")
@@ -247,8 +259,13 @@ fn try_interpret_with_setup(
             });
         }
         if !native_score {
-            // Set volume from mix
-            let volume_cc = db_to_midi_volume(track.mix.volume_db);
+            // Dry audio sources must not apply the mixer a second time.
+            let (volume, pan) = if setup == TrackSetup::DrySource {
+                (0.0, 0.0)
+            } else {
+                (track.mix.volume_db, track.mix.pan)
+            };
+            let volume_cc = db_to_midi_volume(volume);
             events.push(MidiEvent {
                 time_samples: 0,
                 event: MidiMessage::ControlChange {
@@ -259,8 +276,7 @@ fn try_interpret_with_setup(
                 track_index: track_idx,
             });
 
-            // Set pan from mix
-            let pan_cc = pan_to_midi(track.mix.pan);
+            let pan_cc = pan_to_midi(pan);
             events.push(MidiEvent {
                 time_samples: 0,
                 event: MidiMessage::ControlChange {

@@ -79,7 +79,7 @@ pub(super) fn plan(
             clip.name
         ));
     }
-    // A linked plan compensates each section's own tape shift, so only the
+    // A linked plan compensates each section's tape shift and pitch step, so only the
     // clip's stated displacement is bounded here; the sections are checked once
     // the plan knows its lengths. Any other plan corrects for its pitch step,
     // which is the same for every frame.

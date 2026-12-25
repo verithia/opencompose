@@ -71,6 +71,7 @@ export const zhHans = {
   "gainEditor.stale": "包络已被修改。请重新载入后再应用草稿。",
 
   "device.automation.exponentialUnavailable": "此曲线需要效果器或乐器参数自动化。",
+  "device.automation.staticOnly": "请在效果器上设置此参数。它会改变混音器延迟，不能自动化。",
   "device.automation.curve.exponential": "指数",
   "device.automation.curvature": "曲率",
   "device.automation.curvature.hint": "曲线段的指数系数。零表示直线。",

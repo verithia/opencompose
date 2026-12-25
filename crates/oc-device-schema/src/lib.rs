@@ -21,6 +21,7 @@ pub use dynamic_eq::{
 };
 
 pub mod allpass;
+pub mod automation;
 pub mod automation_curves;
 pub mod clip_controls;
 pub mod delay;
@@ -122,6 +123,34 @@ impl ParamKind {
     }
 }
 
+/// Mapping from a mixer control's catalog coordinates to its DSP setter.
+/// Interpolation, mapping, and live touch all operate in catalog coordinates.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum DspBinding {
+    #[default]
+    Direct,
+    PercentToFraction,
+    /// A time in milliseconds targets T60 in seconds. Bare feedback uses `decay`.
+    ReverbTime,
+}
+
+impl DspBinding {
+    pub fn value(self, control: f64) -> f64 {
+        match self {
+            Self::Direct => control,
+            Self::PercentToFraction => control / 100.0,
+            Self::ReverbTime => control / 1000.0,
+        }
+    }
+
+    pub fn setter(self, control: &str) -> &str {
+        match self {
+            Self::ReverbTime => "decay_seconds",
+            _ => control,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize)]
 /// One control of a device: its key, its range, its unit and how the editor
 /// draws it.
@@ -144,6 +173,24 @@ pub struct ParamSchema {
     pub description: &'static str,
     #[serde(skip)]
     pub aliases: &'static [&'static str],
+    /// Internal DSP coordinates do not change the public project or editor unit.
+    #[serde(skip)]
+    pub binding: DspBinding,
+    /// Changing this setting requires rebuilding the processor and its delay plan.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub static_only: bool,
+}
+
+impl ParamSchema {
+    const fn static_only(mut self) -> Self {
+        self.static_only = true;
+        self
+    }
+
+    const fn bind(mut self, binding: DspBinding) -> Self {
+        self.binding = binding;
+        self
+    }
 }
 
 fn options_are_empty(options: &&'static [&'static str]) -> bool {
@@ -300,6 +347,8 @@ const fn param(
         options: &[],
         description: "",
         aliases: &[],
+        binding: DspBinding::Direct,
+        static_only: false,
     }
 }
 
@@ -318,6 +367,8 @@ const fn bool_param(id: &'static str, name: &'static str, default: bool) -> Para
         options: &[],
         description: "",
         aliases: &[],
+        binding: DspBinding::Direct,
+        static_only: false,
     }
 }
 
@@ -341,6 +392,8 @@ const fn enum_param(
         options,
         description: "",
         aliases: &[],
+        binding: DspBinding::Direct,
+        static_only: false,
     }
 }
 
@@ -370,6 +423,8 @@ const fn stepped_param(
         options: &[],
         description: "",
         aliases: &[],
+        binding: DspBinding::Direct,
+        static_only: false,
     }
 }
 
@@ -573,15 +628,7 @@ pub static DEVICES: &[DeviceSchema] = &[
                 20.0,
                 Log,
             ),
-            param(
-                "detector",
-                "Detector (accepted; always peak)",
-                ParamUnit::None,
-                0.0,
-                1.0,
-                0.0,
-                Linear,
-            ),
+            enum_param("detector", "Detector", &["Peak", "RMS"], 0),
             param(
                 "stereo_link",
                 "Stereo Link",
@@ -590,36 +637,12 @@ pub static DEVICES: &[DeviceSchema] = &[
                 100.0,
                 100.0,
                 Linear,
-            ),
+            )
+            .bind(DspBinding::PercentToFraction),
             param("hold", "Hold", Ms, 0.0, 500.0, 0.0, Linear),
-            param(
-                "auto_release",
-                "Auto Release (0/1)",
-                ParamUnit::None,
-                0.0,
-                1.0,
-                0.0,
-                Linear,
-            ),
+            bool_param("auto_release", "Auto Release", false),
             param("mix", "Mix", Fraction, 0.0, 1.0, 1.0, Linear),
-            param(
-                "auto_makeup",
-                "Auto Makeup (0/1)",
-                ParamUnit::None,
-                0.0,
-                1.0,
-                0.0,
-                Linear,
-            ),
-            param(
-                "mode",
-                "Mode (0 = legacy, 1 = modern)",
-                ParamUnit::None,
-                0.0,
-                1.0,
-                1.0,
-                Linear,
-            ),
+            bool_param("auto_makeup", "Auto Makeup", false),
             with_description(
                 bool_param("sidechain_eq1_on", "Side Chain EQ 1 On", false),
                 "Detector-only filter band; off keeps the detector path unchanged.",
@@ -1006,7 +1029,8 @@ pub static DEVICES: &[DeviceSchema] = &[
             ),
             param("output", "Output", Db, -12.0, 12.0, 0.0, Linear),
             with_description(
-                param("bias", "Bias", Percent, 0.0, 100.0, 25.0, Linear),
+                param("bias", "Bias", Percent, 0.0, 100.0, 25.0, Linear)
+                    .bind(DspBinding::PercentToFraction),
                 "Quiescent bias; 100% is nearest pinch-off (all buttons) and raises the ratio.",
             ),
         ],
@@ -1108,7 +1132,7 @@ pub static DEVICES: &[DeviceSchema] = &[
                 "On gates the reduction to detected sibilant segments; a sustained sibilant stays engaged.",
             ),
             with_description(
-                enum_param("band_processing", "Band Processing", &DEESSER_MODES, 0),
+                enum_param("band_processing", "Band Processing", &DEESSER_MODES, 0).static_only(),
                 "Wide scales the full band; Split scales only the zero-phase x^2/(1+x^2) high band.",
             ),
             with_description(
@@ -1216,15 +1240,15 @@ pub static DEVICES: &[DeviceSchema] = &[
         category: DeviceCategory::Dynamics,
         params: &[
             with_description(
-                enum_param("band_count", "Band Count", &MULTIBAND_COUNTS, 0),
+                enum_param("band_count", "Band Count", &MULTIBAND_COUNTS, 0).static_only(),
                 "Two to four bands; the active splits are the first N-1 crossovers.",
             ),
             with_description(
-                enum_param("slope", "Slope", &MULTIBAND_SLOPES, 2),
+                enum_param("slope", "Slope", &MULTIBAND_SLOPES, 2).static_only(),
                 "Butterworth/Linkwitz-Riley slope of every split.",
             ),
             with_description(
-                enum_param("phase_mode", "Phase Mode", &MULTIBAND_PHASES, 0),
+                enum_param("phase_mode", "Phase Mode", &MULTIBAND_PHASES, 0).static_only(),
                 "Minimum: IIR split, zero latency. Dynamic: IIR plus a program-dependent alignment allpass. Linear: FFT split, linear phase, 1024 frames of latency at 48 kHz.",
             ),
             with_description(
@@ -1285,7 +1309,7 @@ pub static DEVICES: &[DeviceSchema] = &[
                     0.0,
                     Linear,
                 ),
-                "Compander pivot; the gain law is zero at threshold.",
+                "Upper threshold for gain reduction. Knee rounds the transition.",
             ),
             with_description(
                 param("band1_range", "Band 1 Range", Db, -60.0, 60.0, 0.0, Linear),
@@ -1293,7 +1317,31 @@ pub static DEVICES: &[DeviceSchema] = &[
             ),
             with_description(
                 param("band1_ratio", "Band 1 Ratio", Ratio, 1.0, 20.0, 1.0, Log),
-                "Gain-law slope below and above threshold; 1:1 is neutral.",
+                "Downward compression ratio. Set Upward Ratio separately to lift quiet signals.",
+            ),
+            with_description(
+                param(
+                    "band1_threshold_below",
+                    "Band 1 Lower Threshold",
+                    Db,
+                    -60.0,
+                    0.0,
+                    -60.0,
+                    Linear,
+                ),
+                "Start lifting quiet signals below this level, capped at the upper threshold.",
+            ),
+            with_description(
+                param(
+                    "band1_ratio_below",
+                    "Band 1 Upward Ratio",
+                    Ratio,
+                    1.0,
+                    20.0,
+                    1.0,
+                    Log,
+                ),
+                "Use a positive range and a ratio above 1 to lift quiet signals.",
             ),
             with_description(
                 param("band1_attack", "Band 1 Attack", Ms, 0.1, 200.0, 10.0, Log),
@@ -1374,6 +1422,30 @@ pub static DEVICES: &[DeviceSchema] = &[
                 "Bipolar clamp on the gain change. +N allows +-N dB (boost quiet, cut loud); -N cuts only, at most N dB; 0 is neutral.",
             ),
             param("band2_ratio", "Band 2 Ratio", Ratio, 1.0, 20.0, 1.0, Log),
+            with_description(
+                param(
+                    "band2_threshold_below",
+                    "Band 2 Lower Threshold",
+                    Db,
+                    -60.0,
+                    0.0,
+                    -60.0,
+                    Linear,
+                ),
+                "Start lifting quiet signals below this level, capped at the upper threshold.",
+            ),
+            with_description(
+                param(
+                    "band2_ratio_below",
+                    "Band 2 Upward Ratio",
+                    Ratio,
+                    1.0,
+                    20.0,
+                    1.0,
+                    Log,
+                ),
+                "Use a positive range and a ratio above 1 to lift quiet signals.",
+            ),
             param("band2_attack", "Band 2 Attack", Ms, 0.1, 200.0, 10.0, Log),
             param(
                 "band2_release",
@@ -1432,6 +1504,30 @@ pub static DEVICES: &[DeviceSchema] = &[
                 "Bipolar clamp on the gain change. +N allows +-N dB (boost quiet, cut loud); -N cuts only, at most N dB; 0 is neutral.",
             ),
             param("band3_ratio", "Band 3 Ratio", Ratio, 1.0, 20.0, 1.0, Log),
+            with_description(
+                param(
+                    "band3_threshold_below",
+                    "Band 3 Lower Threshold",
+                    Db,
+                    -60.0,
+                    0.0,
+                    -60.0,
+                    Linear,
+                ),
+                "Start lifting quiet signals below this level, capped at the upper threshold.",
+            ),
+            with_description(
+                param(
+                    "band3_ratio_below",
+                    "Band 3 Upward Ratio",
+                    Ratio,
+                    1.0,
+                    20.0,
+                    1.0,
+                    Log,
+                ),
+                "Use a positive range and a ratio above 1 to lift quiet signals.",
+            ),
             param("band3_attack", "Band 3 Attack", Ms, 0.1, 200.0, 10.0, Log),
             param(
                 "band3_release",
@@ -1490,6 +1586,30 @@ pub static DEVICES: &[DeviceSchema] = &[
                 "Bipolar clamp on the gain change. +N allows +-N dB (boost quiet, cut loud); -N cuts only, at most N dB; 0 is neutral.",
             ),
             param("band4_ratio", "Band 4 Ratio", Ratio, 1.0, 20.0, 1.0, Log),
+            with_description(
+                param(
+                    "band4_threshold_below",
+                    "Band 4 Lower Threshold",
+                    Db,
+                    -60.0,
+                    0.0,
+                    -60.0,
+                    Linear,
+                ),
+                "Start lifting quiet signals below this level, capped at the upper threshold.",
+            ),
+            with_description(
+                param(
+                    "band4_ratio_below",
+                    "Band 4 Upward Ratio",
+                    Ratio,
+                    1.0,
+                    20.0,
+                    1.0,
+                    Log,
+                ),
+                "Use a positive range and a ratio above 1 to lift quiet signals.",
+            ),
             param("band4_attack", "Band 4 Attack", Ms, 0.1, 200.0, 10.0, Log),
             param(
                 "band4_release",
@@ -1551,7 +1671,7 @@ pub static DEVICES: &[DeviceSchema] = &[
                 1,
             ),
             param("lookahead", "Lookahead", Ms, 0.0, 20.0, 5.0, Linear),
-            bool_param("true_peak", "True Peak", true),
+            bool_param("true_peak", "True Peak", true).static_only(),
             enum_param("oversampling", "Oversampling", &["4x", "8x", "16x"], 0),
             // 100 % is the linked detector; 0 % limits each channel on its own.
             param("link", "Link", Percent, 0.0, 100.0, 100.0, Linear),
@@ -1563,10 +1683,12 @@ pub static DEVICES: &[DeviceSchema] = &[
         name: "Reverb",
         category: DeviceCategory::Time,
         params: &[
-            param("decay", "Decay", Ms, 10.0, 60_000.0, 2_000.0, Log),
+            param("decay", "Decay", Ms, 10.0, 60_000.0, 2_000.0, Log).bind(DspBinding::ReverbTime),
             param("predelay", "Pre-delay", Ms, 0.0, 300.0, 0.0, Linear),
-            param("damping", "Damping", Percent, 0.0, 100.0, 30.0, Linear),
-            param("mix", "Mix", Percent, 0.0, 100.0, 30.0, Linear),
+            param("damping", "Damping", Percent, 0.0, 100.0, 30.0, Linear)
+                .bind(DspBinding::PercentToFraction),
+            param("mix", "Mix", Percent, 0.0, 100.0, 30.0, Linear)
+                .bind(DspBinding::PercentToFraction),
             // Long-form controls; their defaults are the legacy signal path.
             param("modulation", "Modulation", Percent, 0.0, 100.0, 0.0, Linear),
             param(
@@ -2060,7 +2182,8 @@ pub static DEVICES: &[DeviceSchema] = &[
         params: &[
             param("rate", "Rate", Hz, 0.1, 10.0, 1.5, Log),
             param("depth", "Depth", Ms, 0.1, 20.0, 3.0, Log),
-            param("mix", "Mix", Percent, 0.0, 100.0, 50.0, Linear),
+            param("mix", "Mix", Percent, 0.0, 100.0, 50.0, Linear)
+                .bind(DspBinding::PercentToFraction),
         ],
         ports: AUDIO_IN,
     },
@@ -2069,8 +2192,10 @@ pub static DEVICES: &[DeviceSchema] = &[
         name: "Saturator",
         category: DeviceCategory::Color,
         params: &[
-            param("drive", "Drive", Percent, 0.0, 100.0, 0.0, Linear),
-            param("mix", "Mix", Percent, 0.0, 100.0, 100.0, Linear),
+            param("drive", "Drive", Percent, 0.0, 100.0, 0.0, Linear)
+                .bind(DspBinding::PercentToFraction),
+            param("mix", "Mix", Percent, 0.0, 100.0, 100.0, Linear)
+                .bind(DspBinding::PercentToFraction),
         ],
         ports: AUDIO_IN,
     },
@@ -2088,7 +2213,8 @@ pub static DEVICES: &[DeviceSchema] = &[
                 "Asymmetry before the shaper; sets the second-order balance.",
             ),
             with_description(
-                param("ceiling", "Ceiling", Percent, 0.0, 100.0, 0.0, Linear),
+                param("ceiling", "Ceiling", Percent, 0.0, 100.0, 0.0, Linear)
+                    .bind(DspBinding::PercentToFraction),
                 "One-sided soft ceiling on the positive half; scales with drive.",
             ),
             with_description(
@@ -2160,7 +2286,8 @@ pub static DEVICES: &[DeviceSchema] = &[
                 param("focus", "Focus", Hz, 200.0, 400.0, 300.0, Log),
                 "High-pass before the taps; below it the wet path stays mono.",
             ),
-            param("mix", "Mix", Percent, 0.0, 100.0, 50.0, Linear),
+            param("mix", "Mix", Percent, 0.0, 100.0, 50.0, Linear)
+                .bind(DspBinding::PercentToFraction),
         ],
         ports: AUDIO_IN,
     },
@@ -2230,7 +2357,8 @@ pub static DEVICES: &[DeviceSchema] = &[
                 param("release", "Release", Ms, 20.0, 1_000.0, 150.0, Log),
                 "Time for the reduction to fall 63 % of the way back to zero.",
             ),
-            param("mix", "Mix", Percent, 0.0, 100.0, 100.0, Linear),
+            param("mix", "Mix", Percent, 0.0, 100.0, 100.0, Linear)
+                .bind(DspBinding::PercentToFraction),
             with_description(
                 bool_param("enabled", "Enabled", true),
                 "Off is a bit-exact bypass with zero reported latency.",
@@ -2244,7 +2372,8 @@ pub static DEVICES: &[DeviceSchema] = &[
         category: DeviceCategory::Utility,
         params: &[
             with_description(
-                param("amount", "Amount", Percent, 0.0, 100.0, 100.0, Linear),
+                param("amount", "Amount", Percent, 0.0, 100.0, 100.0, Linear)
+                    .bind(DspBinding::PercentToFraction),
                 "Correction depth; 0 % is a bit-exact bypass with zero reported latency.",
             ),
             with_description(
@@ -2260,7 +2389,7 @@ pub static DEVICES: &[DeviceSchema] = &[
                 "Chromatic is the no-assumption set; a note-level snap keeps vibrato intact.",
             ),
             with_description(
-                enum_param("mode", "Mode", &TUNER_MODE_LABELS, 0),
+                enum_param("mode", "Mode", &TUNER_MODE_LABELS, 0).static_only(),
                 "Full Range detects 80 Hz and reports 40 ms; Low Latency starts at 120 Hz and reports 20 ms.",
             ),
             with_description(
@@ -2275,10 +2404,13 @@ pub static DEVICES: &[DeviceSchema] = &[
         name: "Distortion",
         category: DeviceCategory::Color,
         params: &[
-            param("drive", "Drive", Percent, 0.0, 100.0, 50.0, Linear),
-            param("tone", "Tone", Percent, 0.0, 100.0, 50.0, Linear),
+            param("drive", "Drive", Percent, 0.0, 100.0, 50.0, Linear)
+                .bind(DspBinding::PercentToFraction),
+            param("tone", "Tone", Percent, 0.0, 100.0, 50.0, Linear)
+                .bind(DspBinding::PercentToFraction),
             param("output", "Output", Db, -24.0, 24.0, 0.0, Linear),
-            param("mix", "Mix", Percent, 0.0, 100.0, 100.0, Linear),
+            param("mix", "Mix", Percent, 0.0, 100.0, 100.0, Linear)
+                .bind(DspBinding::PercentToFraction),
         ],
         ports: AUDIO_IN,
     },
@@ -2295,9 +2427,12 @@ pub static DEVICES: &[DeviceSchema] = &[
         category: DeviceCategory::Time,
         params: &[
             param("rate", "Rate", Hz, 0.05, 10.0, 0.5, Log),
-            param("depth", "Depth", Percent, 0.0, 100.0, 50.0, Linear),
-            param("feedback", "Feedback", Percent, 0.0, 95.0, 30.0, Linear),
-            param("mix", "Mix", Percent, 0.0, 100.0, 50.0, Linear),
+            param("depth", "Depth", Percent, 0.0, 100.0, 50.0, Linear)
+                .bind(DspBinding::PercentToFraction),
+            param("feedback", "Feedback", Percent, 0.0, 95.0, 30.0, Linear)
+                .bind(DspBinding::PercentToFraction),
+            param("mix", "Mix", Percent, 0.0, 100.0, 50.0, Linear)
+                .bind(DspBinding::PercentToFraction),
         ],
         ports: AUDIO_IN,
     },
@@ -2332,9 +2467,10 @@ pub static DEVICES: &[DeviceSchema] = &[
         id: "stereo-width",
         name: "Stereo Width",
         category: DeviceCategory::Utility,
-        params: &[param(
-            "amount", "Amount", Percent, 0.0, 200.0, 100.0, Linear,
-        )],
+        params: &[
+            param("amount", "Amount", Percent, 0.0, 200.0, 100.0, Linear)
+                .bind(DspBinding::PercentToFraction),
+        ],
         ports: AUDIO_IN,
     },
     DeviceSchema {
@@ -2644,6 +2780,36 @@ mod tests {
         assert!(compression.ports.iter().any(|port| port.id == "control"));
         let eq = find_device("eq").unwrap();
         assert!(!eq.ports.iter().any(|port| port.kind == PortKind::Control));
+    }
+
+    #[test]
+    fn catalog_and_mixer_agree_on_the_settings_that_rebuild_a_path() {
+        let data = serde_json::to_value(catalog()).unwrap();
+        let mut fixed = Vec::new();
+        for device in data["devices"].as_array().unwrap() {
+            let id = device["id"].as_str().unwrap();
+            for param in device["params"].as_array().unwrap() {
+                let key = param["id"].as_str().unwrap();
+                let rebuild = automation::requires_rebuild(id, key);
+                assert_eq!(param["static_only"].as_bool().unwrap_or(false), rebuild);
+                if rebuild {
+                    fixed.push((id, key));
+                }
+            }
+        }
+        fixed.sort_unstable();
+        assert_eq!(
+            fixed,
+            [
+                ("de-esser", "band_processing"),
+                ("dynamic-eq", "oversample_fir"),
+                ("limiter", "true_peak"),
+                ("multiband", "band_count"),
+                ("multiband", "phase_mode"),
+                ("multiband", "slope"),
+                ("tuner", "mode"),
+            ]
+        );
     }
 
     #[test]
@@ -3145,9 +3311,28 @@ mod tests {
     }
 
     #[test]
+    fn compression_detector_and_automatic_switches_offer_only_valid_states() {
+        let device = find_device("compression").unwrap();
+        let detector = device.param("detector").unwrap();
+        assert_eq!(detector.kind, ParamKind::Enum);
+        assert_eq!(detector.options, &["Peak", "RMS"]);
+        assert_eq!(detector.default, 0.0);
+        for name in ["auto_release", "auto_makeup"] {
+            let switch = device.param(name).unwrap();
+            assert_eq!(switch.kind, ParamKind::Bool);
+            assert_eq!(switch.default, 0.0);
+        }
+        assert!(device.param("mode").is_none());
+    }
+
+    #[test]
     fn compression_exposes_a_six_band_detector_eq_with_an_off_default() {
         let device = find_device("compression").unwrap();
-        assert_eq!(device.params.len(), 50);
+        let eq_params = device
+            .params
+            .iter()
+            .filter(|p| p.id.starts_with("sidechain_eq"));
+        assert_eq!(eq_params.count(), 6 * 5);
         for band in 1..=6 {
             let prefix = format!("sidechain_eq{band}");
             let switch = device
@@ -3188,7 +3373,7 @@ mod tests {
     fn multiband_exposes_mode_slope_range_and_enable_controls() {
         let device = find_device("multiband").unwrap();
         assert_eq!(device.name, "Multiband Compander");
-        assert_eq!(device.params.len(), 57);
+        assert_eq!(device.params.len(), 65);
         let count = device.param("band_count").unwrap();
         assert_eq!(count.kind, ParamKind::Enum);
         assert_eq!(count.options, &["2 Bands", "3 Bands", "4 Bands"]);
@@ -3210,7 +3395,9 @@ mod tests {
             "the detector description must name what the mode changes"
         );
         for crossover in ["crossover_1", "crossover_2", "crossover_3"] {
-            assert!(device.param(crossover).is_some(), "missing {crossover}");
+            let setting = device.param(crossover).unwrap();
+            assert_eq!(setting.kind, ParamKind::Continuous);
+            assert!(!setting.static_only, "{crossover} accepts automation");
         }
         for band in 1..=4 {
             let range = device
@@ -3225,7 +3412,16 @@ mod tests {
                 .expect("missing enable");
             assert_eq!(enabled.kind, ParamKind::Bool);
             assert_eq!(enabled.default, 1.0);
-            for field in ["threshold", "ratio", "attack", "release", "knee", "makeup"] {
+            for field in [
+                "threshold",
+                "threshold_below",
+                "ratio",
+                "ratio_below",
+                "attack",
+                "release",
+                "knee",
+                "makeup",
+            ] {
                 let id = format!("band{band}_{field}");
                 assert!(device.param(&id).is_some(), "missing {id}");
             }

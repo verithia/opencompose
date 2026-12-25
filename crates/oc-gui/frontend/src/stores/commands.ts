@@ -331,6 +331,18 @@ export function editorShortcutTarget() {
   return store.authored() ? "resources" : "pianoroll";
 }
 
+/** Share the shortcut's target with the transport status bar. */
+export function spacePlaybackCommand() {
+  return panelStore.spaceCommand(
+    panelStore.activeRegion(),
+    panelStore.bottomMode(),
+    store.selectedPresetName(),
+    store.selectedPatternName(),
+    store.auditionActive(),
+    store.authored() ? store.focusedClipPreview() ?? null : undefined,
+  );
+}
+
 export const COMMANDS: readonly Command[] = [
   // transport
   {
@@ -345,15 +357,10 @@ export const COMMANDS: readonly Command[] = [
     ignoreMod: false,
     ignoreRepeat: true,
     run: () => {
-      const command = panelStore.spaceCommand(
-        panelStore.activeRegion(),
-        panelStore.bottomMode(),
-        store.selectedPresetName(),
-        store.selectedPatternName(),
-        store.auditionActive(),
-      );
+      const command = spacePlaybackCommand();
       if (command.kind === "audition-preset") void store.previewPreset(command.preset);
       else if (command.kind === "audition-pattern") void store.previewPattern(command.pattern);
+      else if (command.kind === "audition-clip") void store.previewAuthored(command.clip.target, command.clip.start, command.clip.label);
       else void store.togglePlayPause();
     },
   },

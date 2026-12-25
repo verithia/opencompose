@@ -8,10 +8,28 @@
 use rustfft::FftPlanner;
 use rustfft::num_complex::Complex;
 
-use crate::tuner::Decimator;
+use crate::tuner::{Decimator, parabolic_dip, yin_lag_bounds};
 
 /// Bump when a change to this module can move any output bit.
-pub const ANALYZER_VERSION: u32 = 6;
+pub const ANALYZER_VERSION: u32 = 7;
+
+pub(crate) const OFFLINE_MIN_F0: f64 = 65.0;
+pub(crate) const OFFLINE_MAX_F0: f64 = 1_200.0;
+pub(crate) const OFFLINE_HOP_SECONDS: f64 = 0.005;
+const OFFLINE_MIN_WINDOW_SECONDS: f64 = 0.040;
+const OFFLINE_WINDOW_CYCLES: f64 = 3.0;
+
+pub(crate) fn offline_window_seconds() -> f64 {
+    OFFLINE_MIN_WINDOW_SECONDS.max(OFFLINE_WINDOW_CYCLES / OFFLINE_MIN_F0)
+}
+
+/// Allow for sub-bin fit error on either edge of the requested pitch range.
+pub(crate) fn supported_frequency(f0: f64, low: f64, high: f64) -> Option<f64> {
+    // A three-cent shoulder covers the interpolation error of a decimated
+    // period at the upper limit while keeping estimates within the range.
+    let tolerance = 2.0_f64.powf(3.0 / 1200.0);
+    (f0 >= 1.0 && (low / tolerance..=high * tolerance).contains(&f0)).then(|| f0.clamp(low, high))
+}
 
 /// Share of the analysis window a new note must fill before a frame flips from
 /// unvoiced to voiced, and the same share for the last voiced frame.
@@ -152,11 +170,11 @@ pub struct DetectorParams {
 impl Default for DetectorParams {
     fn default() -> Self {
         Self {
-            f0_min_hz: 65.0,
-            f0_max_hz: 1_200.0,
-            hop_seconds: 0.005,
-            min_window_seconds: 0.040,
-            window_cycles: 3.0,
+            f0_min_hz: OFFLINE_MIN_F0,
+            f0_max_hz: OFFLINE_MAX_F0,
+            hop_seconds: OFFLINE_HOP_SECONDS,
+            min_window_seconds: OFFLINE_MIN_WINDOW_SECONDS,
+            window_cycles: OFFLINE_WINDOW_CYCLES,
             candidate_threshold: 0.5,
             max_candidates: 3,
             silence_rms: 1e-4,
@@ -325,8 +343,7 @@ pub fn analyze(
     let hop = (rate * params.hop_seconds).round().max(1.0) as usize;
     let hop_seconds = hop as f64 / rate;
 
-    let tau_min = ((rate / params.f0_max_hz).floor() as usize).max(2);
-    let tau_max = ((rate / params.f0_min_hz).ceil() as usize) + 1;
+    let (tau_min, tau_max) = yin_lag_bounds(rate, params.f0_min_hz, params.f0_max_hz);
     let window = ((params.window_cycles / params.f0_min_hz) * rate)
         .max(params.min_window_seconds * rate)
         .round()
@@ -424,6 +441,7 @@ pub fn analyze(
                 params.max_candidates,
                 rate,
                 voicing,
+                params.f0_min_hz..=params.f0_max_hz,
                 &mut candidates,
             );
         }
@@ -479,6 +497,7 @@ fn collect_candidates(
     limit: usize,
     rate: f64,
     voicing: f64,
+    pitch_range: std::ops::RangeInclusive<f64>,
     out: &mut Vec<(f64, f64)>,
 ) {
     if tau_max <= tau_min + 1 {
@@ -493,7 +512,7 @@ fn collect_candidates(
         {
             continue;
         }
-        let period = parabolic_dip(difference, tau, tau_min, tau_max);
+        let period = parabolic_dip(difference, tau, 0, tau_max);
         if !period.is_finite() || period <= 0.0 {
             continue;
         }
@@ -509,10 +528,10 @@ fn collect_candidates(
         if multiple {
             continue;
         }
-        let f0 = rate / period;
-        if !f0.is_finite() || f0 < 1.0 {
+        let Some(f0) = supported_frequency(rate / period, *pitch_range.start(), *pitch_range.end())
+        else {
             continue;
-        }
+        };
         let confidence = (1.0 - normalised[tau]).clamp(0.0, 1.0) * voicing;
         accepted.push((period, normalised[tau]));
         aliases.push(prefers_half_lag(
@@ -533,21 +552,6 @@ fn collect_candidates(
         aliases.pop();
         out.pop();
     }
-}
-
-fn parabolic_dip(values: &[f64], dip: usize, low: usize, high: usize) -> f64 {
-    if dip <= low || dip >= high {
-        return dip as f64;
-    }
-    let left = values[dip - 1];
-    let center = values[dip];
-    let right = values[dip + 1];
-    let denominator = left - 2.0 * center + right;
-    if denominator.abs() < 1e-12 {
-        return dip as f64;
-    }
-    let offset = (0.5 * (left - right) / denominator).clamp(-0.5, 0.5);
-    dip as f64 + offset
 }
 
 /// Value of the parabola through a dip's three samples at the dip.
@@ -747,13 +751,17 @@ fn repair_octaves(frames: &mut [VocalFrame], params: &DetectorParams) {
         let ratio = original[index] / reference;
         if ratio > params.octave_up_ratio {
             let halved = original[index] * 0.5;
-            if (halved / reference - 1.0).abs() < params.octave_tolerance {
-                frames[index].f0_hz = halved;
+            if (halved / reference - 1.0).abs() < params.octave_tolerance
+                && let Some(f0) = supported_frequency(halved, params.f0_min_hz, params.f0_max_hz)
+            {
+                frames[index].f0_hz = f0;
             }
         } else if ratio < params.octave_down_ratio {
             let doubled = original[index] * 2.0;
-            if (doubled / reference - 1.0).abs() < params.octave_tolerance {
-                frames[index].f0_hz = doubled;
+            if (doubled / reference - 1.0).abs() < params.octave_tolerance
+                && let Some(f0) = supported_frequency(doubled, params.f0_min_hz, params.f0_max_hz)
+            {
+                frames[index].f0_hz = f0;
             }
         }
     }
@@ -1890,7 +1898,17 @@ mod tests {
     fn candidates_for(difference: &[f64]) -> Vec<f64> {
         let mut out = Vec::new();
         collect_candidates(
-            difference, difference, 20, 300, 0.5, 0.05, 3, 16_000.0, 1.0, &mut out,
+            difference,
+            difference,
+            20,
+            300,
+            0.5,
+            0.05,
+            3,
+            16_000.0,
+            1.0,
+            OFFLINE_MIN_F0..=OFFLINE_MAX_F0,
+            &mut out,
         );
         out.into_iter().map(|(f0, _)| f0).collect()
     }

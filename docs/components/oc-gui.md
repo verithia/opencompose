@@ -603,6 +603,44 @@ the same base and replacement bytes. Detached history restores and returns
 to a transaction's saved base take the full refresh path. Playback gaps
 keep the graph cleared until a playable document returns.
 
+### Preparing a listening window
+
+The desktop and agent tools share one idle audition worker per open document.
+The desktop submits an intent after opening a project, seeking or committing a
+time range in the ruler. A server or headless session submits an intent after a
+committed edit or a request to hear the master. Opening a headless project leaves
+the worker idle. Pointer moves and provisional batch edits do not start renders.
+
+The worker waits for the document to settle. A seek prepares up to 250 ms before
+the playhead and 750 ms after it. A committed ruler range or a listening miss
+can prepare the whole requested interval when it fits within four seconds. The
+worker resolves both ruler boundaries using the current tempo map, including
+after an edit.
+The listening command uses prepared audio only when it covers the full request
+and still matches the project. Longer requests and arrangements outside the
+worker's admitted built-in subset use the ordinary render path. Playback and
+export take priority. Exact named renders, bus taps, stems and targeted listening
+keep their existing rendering paths. Preparation creates no audio device stream,
+exported file or history entry.
+
+The Clip Editor and Resources audition definitions by clip ID, including
+inline definitions in the editor. The preview lowers one pass at quarter zero
+with the project clock, the clip's own inserts and routes, and the reachable
+bus and master processing. Its detector inputs come from routes within that
+projection. Placement masks, trims and loops, arrangement automation and
+placement-scoped sends apply to timeline playback. Explicit placement and track
+previews retain their arrangement projection, including required detector feeds.
+
+While idle, the desktop can prepare the focused editor clip's first output
+block in a bounded built-in graph. The clip ID, document revision and output
+settings must still match when you start the preview. A sample clip can
+bring its prepared audio lanes from an already authorized project folder.
+The worker checks the source version before publishing. The preview command
+checks it outside the app lock before and after opening the device. The
+stream stays suspended until both checks pass. Hosted
+plugins, unavailable media and preparation misses use the foreground path.
+The background worker opens neither an audio output stream nor a plugin instance.
+
 ### Reusing timeline rows
 
 The store expands a sparse edit against the matching base and records

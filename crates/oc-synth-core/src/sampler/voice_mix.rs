@@ -155,7 +155,6 @@ mod tests {
             env_stage,
             release_ramp: ReleaseRamp::default(),
             key_down: false,
-            group: None,
             age: 0,
             finished: false,
         }

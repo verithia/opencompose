@@ -100,7 +100,10 @@ pub fn ready_native_trim(preset: &PresetDef) -> Option<f64> {
     if !can_prepare_in_parallel(preset) {
         return None;
     }
-    let key = preset_key(preset);
+    ready_trim(preset_key(preset))
+}
+
+fn ready_trim(key: TrimKey) -> Option<f64> {
     TRIMS
         .try_lock()
         .ok()?
@@ -371,6 +374,23 @@ pub(crate) struct TrimQueue<'a> {
     repeated: bool,
 }
 
+/// A placement owns its own preset copy. Match the probes already assigned
+/// to workers by the same identity that guards their shared result.
+pub(crate) struct ConcurrentProbes<'a> {
+    pub(crate) presets: Vec<&'a PresetDef>,
+    keys: HashSet<TrimKey>,
+}
+
+impl ConcurrentProbes<'_> {
+    pub(crate) fn pending(&self, preset: &PresetDef) -> bool {
+        if self.keys.is_empty() {
+            return false;
+        }
+        let key = preset_key(preset);
+        self.keys.contains(&key) && ready_trim(key).is_none()
+    }
+}
+
 impl<'a> TrimQueue<'a> {
     pub(crate) fn new(presets: impl IntoIterator<Item = &'a PresetDef>) -> Self {
         Self::new_in(&TRIMS, presets)
@@ -405,6 +425,20 @@ impl<'a> TrimQueue<'a> {
         }
     }
 
+    /// Leading unique probes can run alongside their voices. Leave at
+    /// least half the team available for rendering, even when two shorter
+    /// placements happen to use the same preset. Claim this prefix before
+    /// the workers share the remaining probes.
+    pub(crate) fn concurrent_probes(&mut self, workers: usize) -> ConcurrentProbes<'a> {
+        let count = self.pending.len().min(workers / 2);
+        *self.next.get_mut() = count;
+        let presets = &self.pending[..count];
+        ConcurrentProbes {
+            presets: presets.to_vec(),
+            keys: presets.iter().map(|p| preset_key(p)).collect(),
+        }
+    }
+
     /// Independent one-off jobs can measure their own gain without waiting
     /// for another track. A single cold key cannot be split across workers.
     pub(crate) fn can_overlap_repeats(&self) -> bool {
@@ -435,6 +469,63 @@ fn probe_work(preset: &PresetDef) -> u64 {
     let note_seconds = STEP_QUARTERS * 60.0 / PROBE_TEMPO;
     (oc_synth::synth::SynthPatch::estimate_oscillator_work(&preset.params, note_seconds)
         * 1_000_000.0) as u64
+}
+
+/// Trims prepared for one disposable audition. Cold probes neither claim a
+/// shared entry nor write a disk record, so foreground never waits on them.
+pub(crate) struct EagerTrims(HashMap<TrimKey, f64>);
+
+impl EagerTrims {
+    pub(crate) fn prepare(
+        project: &Project,
+        cancel: &crate::render_cancel::CancelToken,
+    ) -> Option<Self> {
+        // `probe_work` measures oscillator-lane seconds on the fixed figure.
+        // Charge the distinct cold patch set before running any of its probes.
+        const MAX_WORK: u64 = 96_000_000;
+        let mut used = HashSet::new();
+        crate::source_lanes::visit_instrument_presets(project, |_, name| {
+            used.insert(name.to_owned());
+        });
+        let mut requested = HashSet::new();
+        let mut trims = HashMap::new();
+        let mut cold = Vec::new();
+        let mut remaining = MAX_WORK;
+        for preset in &project.presets {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            if !used.contains(&preset.name) || !can_prepare_in_parallel(preset) {
+                continue;
+            }
+            let key = preset_key(preset);
+            if !requested.insert(key) {
+                continue;
+            }
+            if let Some(trim) = ready_trim(key) {
+                trims.insert(key, trim);
+            } else {
+                remaining = remaining.checked_sub(probe_work(preset))?;
+                cold.push((key, preset));
+            }
+        }
+        for (key, preset) in cold {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            let probe = probe_buffer_cancellable(preset, true, None, Some(cancel));
+            let trim = probe
+                .as_deref()
+                .and_then(rms_dbfs)
+                .map_or(0.0, trim_from_rms);
+            trims.insert(key, trim);
+        }
+        (!cancel.is_cancelled()).then_some(Self(trims))
+    }
+
+    pub(crate) fn get(&self, preset: &PresetDef) -> Option<f64> {
+        self.0.get(&preset_key(preset)).copied()
+    }
 }
 
 /// Whether the native probe can run without a project directory or hosted code.
@@ -499,9 +590,24 @@ fn probe_buffer_at(
     untrimmed: bool,
     resource_root: Option<&Path>,
 ) -> Option<Vec<f32>> {
+    probe_buffer_cancellable(preset, untrimmed, resource_root, None)
+}
+
+fn probe_buffer_cancellable(
+    preset: &PresetDef,
+    untrimmed: bool,
+    resource_root: Option<&Path>,
+    cancel: Option<&crate::render_cancel::CancelToken>,
+) -> Option<Vec<f32>> {
     let probe = probe_project(preset, untrimmed).ok()?;
-    crate::render::render_to_buffer_per_track_at(&probe, Path::new(""), PROBE_RATE, resource_root)
-        .ok()
+    crate::render::render_to_buffer_per_track_with_cancel(
+        &probe,
+        Path::new(""),
+        PROBE_RATE,
+        resource_root,
+        cancel,
+    )
+    .ok()
 }
 
 /// One-track project that plays the fixed figure on a copy of `preset`.
@@ -773,6 +879,20 @@ mod tests {
         let queue = TrimQueue::new([&warm, &first, &second, &warm]);
         assert_eq!(queue.pending, [&first, &second]);
         assert!(!queue.can_overlap_repeats());
+    }
+
+    #[test]
+    fn concurrent_probes_match_cloned_placements_but_only_for_assigned_keys() {
+        let lead = preset("osc.a.level: 0.371521, output.gain: 0.153722");
+        let mut copy = lead.clone();
+        copy.name = "another placement".into();
+        let pad = preset("osc.a.level: 0.519022, output.gain: 0.182911");
+        let mut queue = TrimQueue::new([&lead, &copy, &pad]);
+        let probes = queue.concurrent_probes(2);
+        assert_eq!(probes.presets, [&lead]);
+        assert!(probes.pending(&copy));
+        assert!(!probes.pending(&pad));
+        assert_eq!(queue.claim(None), Some(&pad));
     }
 
     #[test]

@@ -39,8 +39,9 @@ clip in the editor, show one of its placements in the timeline, or place a
 reusable clip or local sample at the playhead. From a provider row, choose
 **Search this provider** or **Open source settings** when setup is required.
 
-Use **Preview clip** to hear an audible placement or **Preview** to hear a
-local sample. Open the menu again to pause, resume, or stop that preview.
+Use **Preview clip** to hear the instrument or sample clip from its start.
+For a local sample file, choose **Preview**. Open the menu again to pause,
+resume, or stop that preview.
 Leaving **Samples** stops its local preview. A local file's menu also offers
 **Copy path**.
 
@@ -74,21 +75,16 @@ creation, including a new track. Reuse the new clip from Resources.
 ## Transport
 
 The toolbar holds stop and play/pause, a beat-position readout, a tempo field
-and a meter menu. The tempo field accepts 1–999 BPM. Press **Space** to start
-and stop playback.
+and a meter menu. The tempo field accepts 1–999 BPM.
 Click the timeline ruler to scrub and seek. The timeline follows the cursor
 during playback until you scroll it by hand; the next play resumes following.
 
-After clicking a timeline clip, a note in the clip editor or a zoom button,
-press **Space** to play or pause. If you use **Tab** to focus a button,
-**Space** activates that button.
-
-If a preview is active, **Space** pauses or resumes it. Otherwise, the last
-region you clicked determines what you hear. The bottom tab strip shows an
-accent edge when active. In that panel, **Space** auditions the selected preset
-in **Presets** or the active clip in **Clip editor**. With no such selection or
-when the timeline is active, **Space** plays or pauses the timeline. Auditioning
-leaves the timeline playhead in place.
+If you use **Tab** to focus a button, **Space** activates that button.
+During a preview, **Space** pauses or resumes it. Otherwise, the active editor
+determines what you hear. In **Presets**, it auditions the selected preset.
+In the **Clip editor**, it auditions the active instrument or sample clip from
+its start. With no preview target or when the timeline is active, **Space**
+plays or pauses the timeline. Auditioning leaves the timeline playhead in place.
 
 **Write automation** sits in the **Transport settings** popover. It is one arm
 for every surface that writes automation points. It has no default key; you can
@@ -289,9 +285,15 @@ to finish. Undo reverses one edit at a time.
 An audio clip shows its waveform with trim handles, can be split at the
 playhead, and sits on its exact frame.
 
-To hear one clip alone, right-click it and choose **Preview clip**. You hear
-its current clip and mixer processing without the other clips on the track.
-**Space** pauses and resumes the preview at its own position.
+To hear the range on the timeline, right-click the audio placement and choose
+**Preview this placement**. To hear the clip from its start, open the Clip
+Editor and choose **Preview clip**. **Space** pauses and resumes the preview.
+
+The editor can prepare short WAV and FLAC samples from the project folder
+while idle. Samples stored elsewhere can reuse audio already rendered in
+this project. Muting a track affects its timeline placements. You can still
+preview the sample itself. If you replace the file, the next preview checks
+the new source before playing.
 
 To change speed or pitch, double-click the clip or choose **Speed and pitch…**
 from its menu:
@@ -576,7 +578,7 @@ text field has focus.
 
 | Shortcut | Action |
 |---|---|
-| Space | Play/pause; auditions the selected preset when the last click was inside the Presets panel |
+| Space | Play or pause playback. Start a preview for the active preset or clip, or pause or resume the current preview |
 | L | Toggle the loop |
 | Mod+N / Mod+O | New project / open project |
 | Mod+S / Mod+Shift+S | Save / Save As |

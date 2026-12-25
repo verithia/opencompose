@@ -92,6 +92,7 @@ fn parallel_builtin_tracks_are_deterministic_and_faster() {
         .unwrap_or(8);
     let jobs: Vec<super::BuiltinTrackJob> = (0..track_count)
         .map(|index| super::BuiltinTrackJob {
+            synth_base: None,
             full_program: None,
             trim_preset: None,
             index,
@@ -109,6 +110,7 @@ fn parallel_builtin_tracks_are_deterministic_and_faster() {
     let parallel = super::render_builtin_tracks_parallel(
         jobs.clone(),
         BuiltinRenderContext {
+            source_windows: None,
             sample_pool: None,
             total_samples,
             start_sample: 0,
@@ -118,6 +120,7 @@ fn parallel_builtin_tracks_are_deterministic_and_faster() {
             clock: &clock,
             cancel: None,
             worker_options: crate::render_parallel::RenderWorkerOptions::default(),
+            eager_work_budget: None,
         },
     )
     .expect("parallel render");
@@ -376,6 +379,7 @@ fn offline_failure_boundary_discards_failed_track_bus_master_and_post_fx_caches(
                 purpose: GraphMixPurpose::Audio,
                 sample_rate: 8_000,
                 total_samples: 128,
+                tail_end: usize::MAX,
                 timeline_start: 0,
                 selection: None,
                 window: None,
@@ -627,4 +631,27 @@ fn full_offline_mix_uses_the_graph_dag_schedule() {
         serial_before.offline_graph_dag
     );
     assert_eq!(audio, serial_audio);
+}
+
+#[test]
+fn spatial_tail_layout_reserves_only_ring_out_the_window_can_read() {
+    let rate = 8_000;
+    let project = oc_dsl::parse(
+        "@project\n@track tape | instrument: audio/clip\n  effects:\n    - delay: time_l=2s, time_r=2s, feedback=0%, mix=100%\n",
+    )
+    .unwrap();
+    let graph = AudioGraph::from_project(&project, rate);
+    let program = 384;
+    let prefix = MixLayout::through(&graph, rate, program, &[], program).unwrap();
+    assert_eq!(prefix.output_total, program);
+    assert_eq!(prefix.render_total, program);
+
+    let end = program + 64;
+    let across_tail = MixLayout::through(&graph, rate, program, &[], end).unwrap();
+    assert_eq!(across_tail.output_total, end);
+    assert_eq!(across_tail.render_total, end);
+
+    let full = MixLayout::new(&graph, rate, program, &[]).unwrap();
+    assert_eq!(full.output_total, program + 16_000);
+    assert_eq!(full.render_total, full.output_total);
 }

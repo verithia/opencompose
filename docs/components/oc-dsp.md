@@ -15,6 +15,79 @@ Because the devices are pure functions of their state and input, they are
 tested per device, bit-identity tested across SIMD backends, and measured for CPU
 cost through the `perf-tests` feature.
 
+The 4× oversampler keeps all four phases of a stereo frame together in a
+mirrored history. Interpolation and decimation retain the same summation
+order across wraparound. On AArch64 with NEON, each interpolation accumulator
+pairs the left and right channels. Both lanes add taps in scalar order with
+separate multiply and add operations. Stereo delay and compressor taps resolve
+their offsets once per processing block. The compressor shares conversions only
+when the computed channel levels agree and evaluates the full curve near
+the knee.
+
+## Mixer delay and modulation
+
+Chorus sweeps a stereo pair of taps about a 7 ms centre at shallow depths.
+At deeper settings the centre rises with depth, keeping the shortest tap at
+least one sample behind the input. Flanger sweeps forward from its minimum
+delay through the full Depth setting. With multiple voices, Spread scales
+the delay and sweep for each voice.
+
+FDN Reverb stores early reflections in a mirrored stereo ring. The longest
+tap sets the history length. Distance changes update read offsets without
+discarding the earlier signal. The delay tanks update their input gains
+along with the feedback coefficients when the decay changes.
+
+Legacy Reverb applies predelay before splitting the input into early
+reflections and the late field. Both histories advance at zero predelay or
+zero early level, so changes use the current timeline. Comb modulation
+moves to either side of each nominal delay within reserved history.
+
+Delay, Chorus, Flanger and Phaser declare their wet ring-out for full renders.
+The delay budgets include the longest tap, the configured feedback and
+feedback-filter settling where applicable. Phaser uses the slowest poles
+across its sweep. A prepared automation lane reserves the parameter's
+supported range where that range can extend the tail.
+
+## Audition history
+
+For a cold audition, the processor reports how many input frames to replay
+before the requested latency-compensated output. Saturator reports the exact
+FIR support. Chorus reports its longest interpolated tap. EQ, Delay, Reverb,
+Phaser, Compressor and Limiter estimate settling from their prepared filter,
+feedback or detector coefficients. The direct-state estimate generally
+targets a residual amplitude of 0.001 (−60 dB) relative to the original state.
+This is a settling estimate, and the difference from continuous playback
+depends on the prior signal and device settings.
+
+The delay keeps its first wet tap and bounds the remaining echoes by the
+sum of a geometric series at the configured wet gain. Only later taps
+traverse the feedback filter. Reverb separates comb repeats from predelay,
+tone filters and diffusion so gain detectors can settle while the combs fill.
+
+The compressor budgets for its slowest gain release and for the time needed
+to reach the sustained end of its release table. The limiter warms its gain
+using the slowest configured release and allows one time constant for the
+auxiliary Auto or Sustain program memory. Long program-dependent dynamics
+can still differ from continuous playback. The audition estimate covers
+audio output. Historical gain-reduction statistics reflect the replayed
+frames.
+
+For the multiband compander, you can audition static minimum-phase and
+linear-phase splits with bounded replay. The minimum-phase estimate follows
+the split and allpass sections in each band's signal path. Linear phase uses
+the FIR support beyond its compensated delay. Each audible band budgets for
+its detector and gain stages in order, with credit for its prepared lookahead
+tap. The two-band dynamic mode uses the same split as minimum phase.
+With three or four dynamic bands, the fast-to-slow energy ratio controls
+extra alignment stages. That state, an active bypass fade, and crossover
+or dynamics automation require replay from the origin.
+
+Chorus and Phaser initialize their oscillator phase at the first input frame
+of the replay. Legacy Reverb also aligns the modulation update clock and the
+delay-line cursors. The graph checks whether authored controls preserve the
+assumptions about static parameters and clock continuity. A device without a
+history estimate requires playback from its origin.
+
 ## Key types
 
 | Type | Role |
@@ -45,6 +118,81 @@ ranges), `serde` and `rustfft`. No engine, host or plugin crate.
   and the tests assert that.
 - A new device family gets its own module, its schema entry and a test that
   fails if the device is absent.
+
+## Crossover updates
+
+`MultibandCrossover::configure` owns topology changes. The compressor and
+Compander send frequency edits to `set_frequencies`. It stores the clamped,
+ordered targets and leaves the filter histories intact. The Minimum and
+Dynamic paths share the same frequency motion and section state conversion.
+The Linear path owns its clock, preallocated responses and overlap buffers
+in `crossover/linear.rs`. The compressor uses `linear_frames_until_update` to
+consume sparse control events before splitting and preserves offsets into
+the original block for the sidechain and all other lanes.
+
+The host prepares the initial Linear response after setting the preset.
+This pass uses the full transform to preserve the static reference samples.
+During playback the splitter captures a target at each control boundary
+and spreads the inverse transforms across four slots. The masks are real
+and even. `Fft::inverse_even_prefix` folds the 16,384-point design grid into
+a 4,096-point complex transform and recovers just the taps the window uses.
+It shares the convolution plan and scratch. The grid and FIR length stay
+fixed. Reset cancels unfinished work and invalidates any live response.
+On Apple silicon the moving response can use an Accelerate double-precision
+plan with private split-complex buffers. RustFFT supplies the portable plan
+and the fallback if setup fails. Both inverse transforms include the same
+scaling. The initial static coefficients still use the reference plan.
+
+The processor reports its block-relative observation clock through
+`AudioEffect::parameter_clock` for linear crossover frequencies. An
+unsmoothed envelope writes at clock edges and at the boundaries of its
+active span. Offline, successive clips on the same control can share
+this clock when each starts at or after the preceding clip's exclusive
+end. The engine checks this order once when it prepares the graph. This
+includes the short interval that restores the authored value after a clip.
+Overlapping writers, live touches on a shared control, control links,
+LFOs, smoothers and hand-back fades keep their regular evaluation.
+A new device has no clock by default. Clocked devices must give identical
+output and final parameter values to dense writes even when a block
+splits a sweep.
+
+At the next boundary the splitter flushes pending input with the previous
+response pair and installs the complete bank. Short blocks pack left and
+right into the real and imaginary parts of one transform. A blend uses one
+transform for each response. The convolution that fills a 256-frame head
+returns only the outputs the caller has yet to receive. Earlier outputs
+have already been evaluated directly. A caller without a preparation pass
+or with a different first automation point pays for the initial design on
+the first input block.
+
+The initial design keeps the reference transform. Moving banks prepare
+all but the highest band and recover that band from the delayed input
+minus the others. They reuse the prepared SIMD transform scratch for
+convolution. The output consumes only the prefix and overlap needed by
+the current block.
+
+The [crossover timing contract](../multiband.md#moving-a-crossover) applies
+to one-frame processing, normal host buffers and offline renders. Tests check
+the IIR state conversion against an independent integrator, the moving FIR
+against two static responses, and authored sweeps against actual band energy.
+Retuning must preserve latency, flush no audible history and allocate nothing.
+
+## True-peak measurements
+
+The limiter, export checks and decoded audio analysis use the same
+`TruePeakDetector`. The detector and the output guard traverse each stereo
+tap once and accumulate the interpolation phases side by side. Each writes
+its incoming frame into both halves of a fixed ring so the entire filter
+window stays contiguous through wraparound. Independent
+channel pairs start with empty history. Offline analysis drains the final
+interpolation window with silence and keeps decoded samples at full precision.
+The limiter detector and its output guard use separate preallocated rolling
+maxima. The input meters store linear peaks and convert them to dB on read.
+
+For silent blocks, Phaser and Saturator check the actual filter history
+before skipping signal math. Phaser advances its oscillator with the same
+per-frame additions. Saturator keeps the FIR and dry-delay cursors aligned.
+Feedback and pending impulses continue through the regular signal path.
 
 ## Exact references and portable laws
 

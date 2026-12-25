@@ -75,6 +75,7 @@ pub struct BreathSplit {
     threshold: f64,
     smoothing_ms: f64,
     monitor: bool,
+    latency_reserved: bool,
     split_hz: f64,
     sample_rate: u32,
     taps: Vec<f64>,
@@ -96,6 +97,7 @@ pub struct BreathSplit {
     low_energy: f64,
     high_energy: f64,
     smooth_coeff: f64,
+    voice_gain: Option<f64>,
     breath_gain: f64,
     target_gain: f64,
     last_confidence: f64,
@@ -111,6 +113,7 @@ impl BreathSplit {
             threshold: DEFAULT_THRESHOLD,
             smoothing_ms: DEFAULT_SMOOTHING_MS,
             monitor: false,
+            latency_reserved: false,
             split_hz: DEFAULT_SPLIT_HZ
                 .min(sample_rate as f64 * 0.45)
                 .max(MIN_SPLIT_HZ),
@@ -134,6 +137,7 @@ impl BreathSplit {
             low_energy: 0.0,
             high_energy: 0.0,
             smooth_coeff: 0.0,
+            voice_gain: None,
             breath_gain: 1.0,
             target_gain: 1.0,
             last_confidence: 0.0,
@@ -146,6 +150,10 @@ impl BreathSplit {
 
     fn bypassed(&self) -> bool {
         !self.monitor && self.breath_level_db == 0.0 && self.voice_level_db == 0.0
+    }
+
+    fn delayed(&self) -> bool {
+        self.latency_reserved || !self.bypassed()
     }
 
     fn rebuild_detector(&mut self) {
@@ -192,6 +200,7 @@ impl BreathSplit {
         self.detect_prefix.fill(0.0);
         self.low_energy = 0.0;
         self.high_energy = 0.0;
+        self.voice_gain = None;
         self.breath_gain = 1.0;
         self.target_gain = 1.0;
         self.last_confidence = 0.0;
@@ -237,10 +246,14 @@ impl BreathSplit {
 
 impl AudioEffect for BreathSplit {
     fn process(&mut self, buffer: &mut [f32], _sample_rate: u32) {
-        if self.bypassed() {
+        if !self.delayed() {
             return;
         }
-        let voice_gain = db_to_linear(self.voice_level_db);
+        let voice_target = if self.monitor {
+            0.0
+        } else {
+            db_to_linear(self.voice_level_db)
+        };
         let frames = buffer.len() / 2;
         for frame in 0..frames {
             let input_l = buffer[frame * 2] as f64;
@@ -286,16 +299,16 @@ impl AudioEffect for BreathSplit {
             self.breath_gain += (self.target_gain - self.breath_gain) * self.smooth_coeff;
             let gain = self.breath_gain;
 
-            let (output_l, output_r) = if self.monitor {
-                (breath_l * gain, breath_r * gain)
+            let voice_gain = if self.latency_reserved {
+                let voice_gain = self.voice_gain.get_or_insert(voice_target);
+                *voice_gain += (voice_target - *voice_gain) * self.smooth_coeff;
+                *voice_gain
             } else {
-                (
-                    voice_gain * delayed_l + (gain - voice_gain) * breath_l,
-                    voice_gain * delayed_r + (gain - voice_gain) * breath_r,
-                )
+                voice_target
             };
-            buffer[frame * 2] = output_l as f32;
-            buffer[frame * 2 + 1] = output_r as f32;
+            buffer[frame * 2] = (voice_gain * delayed_l + (gain - voice_gain) * breath_l) as f32;
+            buffer[frame * 2 + 1] =
+                (voice_gain * delayed_r + (gain - voice_gain) * breath_r) as f32;
             self.ring_pos = (position + 1) % TAPS;
         }
     }
@@ -304,33 +317,16 @@ impl AudioEffect for BreathSplit {
         if !value.is_finite() {
             return;
         }
+        let was_delayed = self.delayed();
         match name {
-            "breath_level" => {
-                let bypassed = self.bypassed();
-                self.breath_level_db = value.clamp(MIN_BREATH_DB, MAX_BREATH_DB);
-                if bypassed != self.bypassed() {
-                    self.clear_state();
-                }
-            }
-            "voice_level" => {
-                let bypassed = self.bypassed();
-                self.voice_level_db = value.clamp(MIN_VOICE_DB, MAX_VOICE_DB);
-                if bypassed != self.bypassed() {
-                    self.clear_state();
-                }
-            }
+            "breath_level" => self.breath_level_db = value.clamp(MIN_BREATH_DB, MAX_BREATH_DB),
+            "voice_level" => self.voice_level_db = value.clamp(MIN_VOICE_DB, MAX_VOICE_DB),
             "threshold" => self.threshold = value.clamp(0.0, 1.0),
             "smoothing" => {
                 self.smoothing_ms = value.clamp(MIN_SMOOTHING_MS, MAX_SMOOTHING_MS);
                 self.update_smoothing();
             }
-            "monitor" => {
-                let bypassed = self.bypassed();
-                self.monitor = value >= 0.5;
-                if bypassed != self.bypassed() {
-                    self.clear_state();
-                }
-            }
+            "monitor" => self.monitor = value >= 0.5,
             "split_frequency" => {
                 self.split_hz = value
                     .clamp(MIN_SPLIT_HZ, MAX_SPLIT_HZ)
@@ -339,6 +335,15 @@ impl AudioEffect for BreathSplit {
             }
             _ => {}
         }
+        if was_delayed != self.delayed() {
+            self.clear_state();
+        }
+    }
+
+    fn prepare_parameter(&mut self, name: &str) -> Option<oc_audio::PreparedParameterHandle> {
+        self.latency_reserved |=
+            oc_device_schema::automation::reserves_latency("breath-split", name);
+        None
     }
 
     fn get_param(&self, name: &str) -> Option<f64> {
@@ -358,18 +363,18 @@ impl AudioEffect for BreathSplit {
     }
 
     fn latency_samples(&self) -> u32 {
-        if self.bypassed() {
-            0
-        } else {
+        if self.delayed() {
             SPLIT_DELAY as u32
+        } else {
+            0
         }
     }
 
     fn tail_samples(&self) -> u32 {
-        if self.bypassed() {
-            0
-        } else {
+        if self.delayed() {
             (2 * SPLIT_DELAY) as u32
+        } else {
+            0
         }
     }
 
@@ -760,6 +765,61 @@ mod tests {
             .expect("delayed impulse");
         assert_eq!(onset, 1_000 + SPLIT_DELAY);
         assert_eq!(input[onset * 2], 0.5);
+    }
+
+    #[test]
+    fn automated_breath_levels_and_monitor_keep_the_delayed_program() {
+        let marker = 37;
+        let frames = marker + 2 * SPLIT_DELAY + 1;
+        let mut input = vec![0.0f32; 2 * frames];
+        input[marker * 2..marker * 2 + 2].copy_from_slice(&[0.5, -0.25]);
+        for (name, engaged) in [
+            ("breath_level", -12.0),
+            ("voice_level", 6.0),
+            ("monitor", 1.0),
+        ] {
+            let mut effect = BreathSplit::new(SR);
+            effect.set_param("threshold", 1.0);
+            assert!(effect.prepare_parameter("smoothing").is_none());
+            assert_eq!(effect.latency_samples(), 0);
+            assert!(effect.prepare_parameter(name).is_none());
+            assert_eq!(effect.latency_samples(), SPLIT_DELAY as u32);
+            let mut output = input.clone();
+            let first = (marker + 1) * 2;
+            effect.process(&mut output[..first], SR);
+            assert_eq!(&output[marker * 2..first], &[0.0, 0.0]);
+            effect.set_param(name, engaged);
+            effect.process(&mut output[first..first + 18], SR);
+            effect.set_param(name, 0.0);
+            effect.process(&mut output[first + 18..], SR);
+            let delayed = (marker + SPLIT_DELAY) * 2;
+            assert!((output[delayed] - 0.5).abs() < 0.01, "{name}");
+            assert!((output[delayed + 1] + 0.25).abs() < 0.005, "{name}");
+            assert_eq!(effect.latency_samples(), SPLIT_DELAY as u32);
+
+            effect.reset();
+            let output = run(&mut effect, &input, 37);
+            assert_eq!(effect.latency_samples(), SPLIT_DELAY as u32);
+            assert_eq!(&output[..SPLIT_DELAY * 2], &[0.0; 2 * SPLIT_DELAY]);
+            assert_eq!(
+                &output[SPLIT_DELAY * 2..],
+                &input[..(frames - SPLIT_DELAY) * 2]
+            );
+        }
+    }
+
+    #[test]
+    fn automated_monitor_fades_the_voice_without_a_step() {
+        let mut effect = BreathSplit::new(SR);
+        effect.prepare_parameter("monitor");
+        let mut steady = vec![0.25; TAPS * 4];
+        effect.process(&mut steady, SR);
+        let before = *steady.last().unwrap();
+        effect.set_param("monitor", 1.0);
+        let mut next = [0.25; 2];
+        effect.process(&mut next, SR);
+        assert!((next[0] - before).abs() < 0.001);
+        assert!(next[0] < before);
     }
 
     #[test]

@@ -11,6 +11,7 @@ import { cleanup, fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { DevicePanel } from "../../components/DevicePanel";
 import { OpenSynthEditor } from "../../components/OpenSynthEditor";
 import { TooltipLayer } from "../../components/Tooltip";
+import { FALLBACK_DEVICES, findDevice } from "../../devices/catalog";
 import { store } from "../../stores/project";
 import { automationReadout, unwatchAutomation } from "../../stores/automationReadout";
 import {
@@ -118,6 +119,8 @@ function installBackend() {
       return answer;
     }
     if (command === "begin_guarded_effect_param_touch") return null;
+    if (command === "begin_parameter_gesture") return "effect-static-edit";
+    if (command === "end_owned_undo_gesture") return true;
     if (command === "get_undo_state") {
       return {
         can_undo: false, can_redo: false,
@@ -330,6 +333,30 @@ describe("writing an effect parameter", () => {
     // One cell: the last value of the drag is the point that stays.
     expect(lane?.points[0].value).toEqual({ Db: 0 });
     expect(automationWriteReport()).toBe("Recorded 1 point at 1:2:2.");
+  });
+
+  it("edits True Peak as a static effect setting while automation write is armed", async () => {
+    const project = pianoProject([]);
+    const limiter = makeEffect("Limiter", [["true_peak", { Bool: false }]]);
+    project.tracks[0].effects = [limiter];
+    await loadProject(project);
+    setAutomationWriteArmed(true);
+    const device = findDevice(FALLBACK_DEVICES, "limiter")!;
+    const { getByRole } = render(() =>
+      <DevicePanel target="track:0" index={0} count={1} effect={limiter} device={device} onClose={() => {}} />,
+    );
+
+    fireEvent.click(getByRole("switch", { name: /True Peak/ }));
+
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("set_effect_param_owned", {
+      target: "track:0",
+      effectIndex: 0,
+      paramName: "true_peak",
+      paramValue: "true",
+      token: "effect-static-edit",
+    }));
+    expect(writeCalls).toHaveLength(0);
+    expect(loaded.tracks[0].automation).toHaveLength(0);
   });
 
   it("leaves an unarmed drag to the ordinary edit and creates no lane", async () => {

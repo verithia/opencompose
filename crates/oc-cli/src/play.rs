@@ -64,7 +64,8 @@ pub fn run(project: &Project, root: Option<&Path>, options: PlayOptions) -> Resu
         .context("render project for playback")?;
 
     let patch = live_patch(project, root).context("prepare live instrument")?;
-    let synth = OpenSynth::new_with_tempo(patch, project.properties.tempo);
+    let synth = OpenSynth::try_new_with_tempo(patch, project.properties.tempo)
+        .context("prepare live instrument")?;
     let (producer, consumer) = event_queue(1024);
     let position = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));
@@ -314,22 +315,50 @@ fn live_patch(project: &Project, root: Option<&Path>) -> Result<SynthPatch> {
         let preset = resolved.presets.iter().find(|preset| preset.name == name)?;
         (preset.plugin.as_deref() == Some(oc_synth::synth::PLUGIN_ID)).then_some((track, preset))
     });
-    let mut patch = match found {
+    match found {
         Some((track, preset)) => {
             let params =
                 oc_engine::preset::builtin_track_params_at(&resolved, Some(preset), track, root);
-            load_project_patch(&params, root).map_err(anyhow::Error::msg)?
+            load_project_patch(&params, root).map_err(anyhow::Error::msg)
         }
-        None => SynthPatch::default(),
-    };
-    patch.apply_params(Some(&oc_engine::mpe::patch_params(&resolved)));
-    Ok(patch)
+        None => {
+            let mut patch = SynthPatch::default();
+            patch.try_apply_params(&oc_engine::mpe::patch_params(&resolved))?;
+            Ok(patch)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::describe_failure;
+    use super::{describe_failure, live_patch};
     use oc_audio::audio_io::AudioFailure;
+
+    #[test]
+    fn live_patch_mpe_preserves_valid_track_overrides() {
+        use oc_dsl::ast::ParamValue;
+        use oc_synth::synth::MpeMemberRange;
+
+        let mut project = oc_dsl::parse(
+            r#"@project
+  mpe: {lower: 2-8, upper: 9-15}
+@preset voice
+  source: builtin
+  plugin: "builtin.open_synth"
+@track lead | instrument: synth/lead_square, preset: voice
+  @phrase notes [1:1 - 1:2]
+    C4 q
+"#,
+        )
+        .unwrap();
+        project.tracks[0].engine_params = Some(vec![
+            ("mpe.lower_last".into(), ParamValue::Number(10.0)),
+            ("mpe.upper_first".into(), ParamValue::Number(11.0)),
+        ]);
+        let mpe = live_patch(&project, None).unwrap().mpe.unwrap();
+        assert_eq!(mpe.lower, Some(MpeMemberRange::new(2, 10)));
+        assert_eq!(mpe.upper, Some(MpeMemberRange::new(11, 15)));
+    }
 
     #[test]
     fn recording_blocks_audio_device_changes() {

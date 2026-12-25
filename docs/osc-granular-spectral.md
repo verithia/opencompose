@@ -9,8 +9,12 @@ while rendering.
 Oscillator slots A, B and C select their engine through the normal
 `osc.a/b/c.waveform` field (`5` = granular, `6` = spectral via
 `set_param`/JSON). The source patch lives in `SynthPatch::granular[slot]` and
-`SynthPatch::spectral[slot]`; a slot whose engine has no patch or whose sample
-failed to decode renders silence, never a substituted wavetable.
+`SynthPatch::spectral[slot]`. Playback and export report the oscillator and
+cause when a selected source is missing, unreadable or cannot be prepared.
+Choose a granular or spectral engine and its asset in the patch. Waveform
+automation can switch among ordinary waveforms and can repeat the prepared
+source waveform. Changing to or from a source engine requires preparing the
+patch again.
 
 ## Granular engine
 
@@ -20,6 +24,9 @@ A voice keeps a fixed pool of 64 grains, a 64-bit xorshift stream seeded from
 the patch and the note, a spawn accumulator and one playhead. Rendering is
 grain-local: no FFT, no look-ahead and no interpolation state beyond the source
 sample's linear read.
+
+Granular oscillators that use the same asset path, channel mode and read mode
+share the prepared source. Each oscillator keeps its own grain settings.
 
 - Grains spawn at `density` grains/second. The spawn accumulator is bounded by
   the pool, so a density change cannot grow memory or cost.
@@ -147,19 +154,24 @@ overflowing travel leaves its previous finite position unchanged.
 The source is analysed once at load time: a 1024-point FFT with a sqrt-Hann
 window and a 256-sample hop stores magnitude, phase and the instantaneous phase
 advance per bin, plus a spectral-flux transient flag per frame. Analysis is the
-only place that allocates.
+only place that allocates. Preparation allows up to 4,096 analysis frames per
+source and 8,192 in the patch. For one source, that allows up to 1,049,599 PCM
+frames, about 23.8 seconds at 44.1 kHz. The decoder also limits the interleaved
+buffer to eight channels' worth of samples at that frame limit. Oscillators
+that reference the same path share one analysis and count it once.
 
 Each voice keeps a phase accumulator, a 1024-sample overlap-add ring and one
 preallocated inverse-FFT scratch buffer. Every 256 samples it rebuilds the
 magnitude spectrum from the current playhead, applies the two warp slots and
 the band edges, advances each bin's phase by the analysed advance, and performs
 one inverse FFT. Two sqrt-Hann windows with a 75 % overlap sum to 2, so the
-ring is scaled by `1 / (2 * 1024)`. The engine reports 512 samples of latency.
+ring is scaled by `1 / (2 * 1024)`. Pitch follows the source frequency in Hz
+and the selected transposition at each output rate. The scan uses seconds
+at both rates.
 
-Phase lock is applied on the first block (and on detected transients): after
-that the accumulator tracks the instantaneous frequency. The earlier behaviour
-of snapping every block back to the absolute analysis phase cancelled the
-advance whenever the playhead was held, so it was removed.
+Phase lock sets the initial phase, and transient detection can reseed it as the
+playhead scans. Between resets the accumulator follows the instantaneous
+frequency, including when the playhead is fixed at the first analysis frame.
 
 ### Spectral warps
 

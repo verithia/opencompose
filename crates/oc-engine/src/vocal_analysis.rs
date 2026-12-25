@@ -36,6 +36,7 @@ const CHECKSUM_BYTES: usize = 8;
 #[derive(Debug, Clone)]
 pub struct VocalAnalysisKey {
     playback_clock: Option<crate::audio_clip::SourceClock>,
+    tuned_pcm: Option<[u8; 16]>,
     pub stretch: StretchKey,
     /// First frame of the analysed playback window inside the stretched media.
     pub offset_frames: u64,
@@ -54,6 +55,7 @@ impl VocalAnalysisKey {
         Self {
             stretch,
             playback_clock: None,
+            tuned_pcm: None,
             offset_frames: 0,
             length_frames: 0,
             loop_frames: 0,
@@ -73,6 +75,7 @@ impl VocalAnalysisKey {
         Self {
             stretch,
             playback_clock: None,
+            tuned_pcm: None,
             offset_frames,
             length_frames,
             loop_frames: 0,
@@ -104,7 +107,16 @@ impl VocalAnalysisKey {
                 let _ = write!(stamp, "|loop_frames={}", self.loop_frames);
             }
         }
+        if let Some(digest) = self.tuned_pcm {
+            use std::fmt::Write;
+            let _ = write!(stamp, "|tuned={:032x}", u128::from_be_bytes(digest));
+        }
         stamp
+    }
+
+    pub(crate) fn with_tuned_pcm(mut self, digest: Option<[u8; 16]>) -> Self {
+        self.tuned_pcm = digest;
+        self
     }
 
     /// Cache file name.
@@ -182,11 +194,14 @@ pub fn clip_playback(
     root: Option<&Path>,
 ) -> Result<(VocalAnalysisKey, Vec<f32>), String> {
     let (key, playback) = clip_stereo_playback(project, clip, target_rate, root)?;
-    let mut mono = Vec::with_capacity(playback.len() / 2);
-    for frame in playback.chunks_exact(2) {
-        mono.push(0.5 * (frame[0] + frame[1]));
-    }
-    Ok((key, mono))
+    Ok((key, mono_playback(&playback)))
+}
+
+fn mono_playback(playback: &[f32]) -> Vec<f32> {
+    playback
+        .chunks_exact(2)
+        .map(|frame| 0.5 * (frame[0] + frame[1]))
+        .collect()
 }
 
 /// Audible playback window for one clip as interleaved stereo, plus its key.
@@ -282,6 +297,34 @@ pub fn analyze_clip(
         Some(path) => get_or_analyze_file(path, &key, &mono, target_rate)?,
         None => get_or_analyze_dir(default_cache_dir().as_deref(), &key, &mono, target_rate)?,
     };
+    clip_analysis(project, clip, key, cached)
+}
+
+/// Measure the same stereo window a renderer will consume.
+pub(crate) fn analyze_window(
+    project: &Project,
+    clip: &AudioClip,
+    key: VocalAnalysisKey,
+    window: &[f32],
+) -> Result<ClipAnalysis, String> {
+    if !window.len().is_multiple_of(2) || (window.len() / 2) as u64 != key.length_frames {
+        return Err("the playback window length does not match its analysis key".into());
+    }
+    let directory = default_cache_dir();
+    let cached =
+        get_or_analyze_in_dir(directory.as_deref(), &key, key.stretch.target_rate, || {
+            mono_playback(window)
+        })?;
+    clip_analysis(project, clip, key, cached)
+}
+
+fn clip_analysis(
+    project: &Project,
+    clip: &AudioClip,
+    key: VocalAnalysisKey,
+    cached: CachedVocalAnalysis,
+) -> Result<ClipAnalysis, String> {
+    let target_rate = key.stretch.target_rate;
     let (start, _) = audio_clip::range_frames(project, clip, target_rate)
         .map_err(|error| format!("audio clip '{}': {error}", clip.name))?;
     Ok(ClipAnalysis {
@@ -353,29 +396,33 @@ pub fn get_or_analyze_dir(
     samples: &[f32],
     sample_rate: u32,
 ) -> Result<CachedVocalAnalysis, String> {
-    let Some(dir) = dir else {
-        return Ok(CachedVocalAnalysis {
-            analysis: dsp::analyze(samples, sample_rate, &key.detector)?,
-            from_cache: false,
-            path: None,
-        });
-    };
-    let path = cache_path(dir, key);
-    if let Some(analysis) = read_file(&path, key) {
+    get_or_analyze_in_dir(dir, key, sample_rate, || samples)
+}
+
+fn get_or_analyze_in_dir<S: AsRef<[f32]>>(
+    dir: Option<&Path>,
+    key: &VocalAnalysisKey,
+    sample_rate: u32,
+    samples: impl FnOnce() -> S,
+) -> Result<CachedVocalAnalysis, String> {
+    let path = dir.map(|dir| cache_path(dir, key));
+    if let Some(path) = &path
+        && let Some(analysis) = read_file(path, key)
+    {
         return Ok(CachedVocalAnalysis {
             analysis,
             from_cache: true,
-            path: Some(path),
+            path: Some(path.clone()),
         });
     }
+    let samples = samples();
+    let samples = samples.as_ref();
     let analysis = dsp::analyze(samples, sample_rate, &key.detector)?;
-    let path = match write_file(&path, key, samples.len(), &analysis) {
-        Ok(()) => {
-            crate::vocal_cache::trim(dir, crate::vocal_cache::DEFAULT_BUDGET_BYTES, Some(&path));
-            Some(path)
-        }
-        Err(_) => None,
-    };
+    let path = dir.zip(path).and_then(|(dir, path)| {
+        write_file(&path, key, samples.len(), &analysis).ok()?;
+        crate::vocal_cache::trim(dir, crate::vocal_cache::DEFAULT_BUDGET_BYTES, Some(&path));
+        Some(path)
+    });
     Ok(CachedVocalAnalysis {
         analysis,
         from_cache: false,

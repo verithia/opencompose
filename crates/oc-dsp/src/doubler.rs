@@ -20,7 +20,7 @@ const MAX_DEPTH_MS: f64 = 3.0;
 const MAX_DETUNE_CENTS: f64 = 20.0;
 const MIN_MIX: f64 = 0.0;
 const MAX_MIX: f64 = 1.0;
-const MAX_DELAY_MS_TOTAL: f64 = 32.0;
+const MAX_DELAY_MS_TOTAL: f64 = MAX_DELAY_MS + MAX_DEPTH_MS;
 const MAX_DRIFT_MS: f64 = 60.0;
 const VOICE_RATE_SCALE: [f64; MAX_VOICES] = [1.00, 1.27, 0.84, 1.13];
 const VOICE_DEPTH_SCALE: [f64; MAX_VOICES] = [1.00, 0.86, 1.14, 0.92];
@@ -46,7 +46,7 @@ pub struct Doubler {
     mix: f64,
     sample_rate: f64,
     voice_gain: f64,
-    detune_step: f64,
+    drift_step: [f64; 2],
 }
 
 impl Doubler {
@@ -80,7 +80,7 @@ impl Doubler {
             mix: 0.5,
             sample_rate,
             voice_gain: 0.5,
-            detune_step: 0.0,
+            drift_step: [0.0; 2],
         };
         doubler.rebuild();
         doubler
@@ -123,8 +123,14 @@ impl Doubler {
             };
         }
         self.voice_gain = 1.0 / (voices).sqrt();
-        let ratio = 2f64.powf(self.detune_cents / 1200.0) - 1.0;
-        self.detune_step = ratio * 0.001 * self.sample_rate;
+    }
+
+    fn set_detune(&mut self, cents: f64) {
+        self.detune_cents = cents.clamp(0.0, MAX_DETUNE_CENTS);
+        let ratio = 2.0_f64.powf(self.detune_cents / 1200.0);
+        // The read head gains one frame per input frame minus the change in
+        // delay. The signed pitch ratios therefore need no rate conversion.
+        self.drift_step = [1.0 - ratio, 1.0 - ratio.recip()];
     }
 
     fn read(&self, delay_samples: f64) -> f64 {
@@ -153,11 +159,8 @@ impl AudioEffect for Doubler {
             let mut wet_r = low;
             for index in 0..self.voices {
                 let lfo = (TAU * self.phases[index]).sin();
-                if self.detune_cents > 0.0 {
-                    let direction = if index % 2 == 0 { -1.0 } else { 1.0 };
-                    self.drift[index] = (self.drift[index] + direction * self.detune_step)
-                        .clamp(-max_drift, max_drift);
-                }
+                self.drift[index] =
+                    (self.drift[index] + self.drift_step[index % 2]).clamp(-max_drift, max_drift);
                 let delay = (self.base_samples[index]
                     + self.depth_samples[index] * lfo
                     + self.drift[index])
@@ -201,14 +204,7 @@ impl AudioEffect for Doubler {
                 self.depth_ms = value.clamp(MIN_DEPTH_MS, MAX_DEPTH_MS);
                 self.rebuild();
             }
-            "detune" => {
-                let next = value.clamp(0.0, MAX_DETUNE_CENTS);
-                if (next - self.detune_cents).abs() > f64::EPSILON {
-                    self.drift = [0.0; MAX_VOICES];
-                }
-                self.detune_cents = next;
-                self.rebuild();
-            }
+            "detune" => self.set_detune(value),
             "focus" => {
                 self.focus_hz = value.clamp(MIN_FOCUS_HZ, MAX_FOCUS_HZ);
                 self.focus.set_params(self.focus_hz, FOCUS_Q, 0.0);
@@ -248,7 +244,7 @@ impl AudioEffect for Doubler {
     }
 
     fn tail_samples(&self) -> u32 {
-        ((MAX_DELAY_MS_TOTAL + MAX_DRIFT_MS) * 0.001 * self.sample_rate) as u32
+        ((MAX_DELAY_MS_TOTAL + MAX_DRIFT_MS) * 0.001 * self.sample_rate).ceil() as u32
     }
 }
 
@@ -410,6 +406,86 @@ mod tests {
             assert!((0.2..=0.5).contains(&rate), "voice {index} rate {rate}");
             assert!((1.0..=3.0).contains(&depth), "voice {index} depth {depth}");
         }
+    }
+
+    #[test]
+    fn doubler_detune_moves_each_voice_by_the_authored_cents_at_every_rate() {
+        fn crossing_frequency(samples: &[[f32; 2]], channel: usize, rate: u32) -> f64 {
+            let mut crossings = samples.windows(2).enumerate().filter_map(|(i, frames)| {
+                let (a, b) = (f64::from(frames[0][channel]), f64::from(frames[1][channel]));
+                (a <= 0.0 && b > 0.0).then(|| i as f64 - a / (b - a))
+            });
+            let first = crossings.next().unwrap();
+            let (count, last) = crossings.fold((0, first), |(n, _), frame| (n + 1, frame));
+            f64::from(count) * f64::from(rate) / (last - first)
+        }
+
+        for rate in [44_100, 48_000, 96_000] {
+            let input: Vec<f32> = (0..rate * 2)
+                .flat_map(|frame| {
+                    [(TAU * 1_000.0 * f64::from(frame) / f64::from(rate)).sin() as f32 * 0.2; 2]
+                })
+                .collect();
+            let render = |cents| {
+                let mut effect = Doubler::new(rate);
+                effect.set_param("delay", 30.0);
+                effect.set_param("depth", 1.0);
+                effect.set_param("rate", 0.2);
+                effect.set_param("detune", cents);
+                effect.set_param("mix", 1.0);
+                let mut audio = input.clone();
+                effect.process(&mut audio, rate);
+                for (channel, sign) in [1.0, -1.0].into_iter().enumerate() {
+                    let expected = 2.0_f64.powf(sign * cents / 1200.0);
+                    let actual = 1.0 - effect.drift[channel] / f64::from(rate * 2);
+                    assert!((expected - actual).abs() < 1e-9);
+                }
+                audio
+            };
+            let reference = render(0.0);
+            let start = rate as usize / 4;
+            let end = rate as usize * 7 / 4;
+            let reference = &reference.as_chunks::<2>().0[start..end];
+            for cents in [5.0, 20.0] {
+                let shifted = render(cents);
+                let shifted = &shifted.as_chunks::<2>().0[start..end];
+                for (channel, sign) in [1.0, -1.0].into_iter().enumerate() {
+                    let baseline = crossing_frequency(reference, channel, rate);
+                    let frequency = crossing_frequency(shifted, channel, rate);
+                    let measured = 1200.0 * (frequency / baseline).log2();
+                    assert!(
+                        (measured - sign * cents).abs() < 0.2,
+                        "{rate} Hz, channel {channel}: {measured:.3} cents, expected {}",
+                        sign * cents
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn doubler_detune_retargets_the_slope_without_resetting_the_read_head() {
+        let mut effect = Doubler::new(RATE);
+        effect.set_param("detune", 20.0);
+        effect.process(&mut [0.0; 512], RATE);
+        let before = effect.drift;
+        assert!(before[0] < -2.0 && before[1] > 2.0);
+        assert_eq!(
+            oc_test_support::operations(|| {
+                effect.set_param("detune", 5.0);
+                effect.process(&mut [0.0; 2], RATE);
+            }),
+            0
+        );
+        for (voice, drift) in before.into_iter().enumerate().take(2) {
+            assert_eq!(effect.drift[voice], drift + effect.drift_step[voice]);
+        }
+        let before = effect.drift;
+        effect.set_param("detune", 0.0);
+        effect.process(&mut [0.0; 512], RATE);
+        assert_eq!(effect.drift, before);
+        effect.reset();
+        assert_eq!(effect.drift, [0.0; MAX_VOICES]);
     }
 
     #[test]

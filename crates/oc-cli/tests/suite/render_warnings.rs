@@ -1,7 +1,8 @@
 //! Exercise the CLI warning drains with two lookahead inserts and a direct track.
 use std::{fs, path::Path};
 
-// At 8 kHz the inserts delay their returns by 16 frames. The tones peak
+// At 8 kHz the requested 16 frames are below the 94-frame true-peak minimum.
+// The inserts therefore delay both returns by 94 frames. The tones peak
 // together above full scale, so encoding the float mix also emits a warning.
 const TRIO: &str = r#"@project "trio🎹\u2028🎶"
   tempo: 120
@@ -90,11 +91,12 @@ fn run(root: &Path, args: &[&str], expected_code: i32) -> String {
     run_with(root, TRIO, args, expected_code)
 }
 
-fn assert_latency(stderr: &str, source: &str, stage: &str) {
+fn assert_latency(stderr: &str, source: &str, stage: &str, frames: u32) {
+    let delta = format!("(delta -{frames})");
     assert!(
         stderr
             .lines()
-            .any(|line| line.contains(source) && line.contains(stage) && line.contains("-16")),
+            .any(|line| line.contains(source) && line.contains(stage) && line.contains(&delta)),
         "{stderr:?}"
     );
 }
@@ -117,7 +119,18 @@ fn render_and_bounce_escape_generated_stage_names() {
         &["render", INPUT, "--sample-format", "f32"],
         0,
     );
-    assert_latency(&stderr, "clip.a.bass", "glue");
+    assert_latency(&stderr, "clip.a.bass", "glue", 94);
+
+    // With the true-peak detector disabled only the requested delay remains.
+    let dir = tempfile::tempdir().unwrap();
+    let sample_peak = USER_BUS_LATENCY.replace("lookahead=2ms", "lookahead=2ms, true_peak=false");
+    let stderr = run_with(
+        dir.path(),
+        &sample_peak,
+        &["render", INPUT, "--sample-format", "f32"],
+        0,
+    );
+    assert_latency(&stderr, "clip.a.bass", "glue", 16);
 
     let dir = tempfile::tempdir().unwrap();
     let stderr = run_with(
@@ -135,7 +148,7 @@ fn render_and_bounce_escape_generated_stage_names() {
         ],
         0,
     );
-    assert_latency(&stderr, "clip.a.bass", "glue");
+    assert_latency(&stderr, "clip.a.bass", "glue", 94);
 }
 
 #[test]
@@ -149,7 +162,7 @@ fn stem_render_reports_latency_even_if_publication_fails() {
         &["render", INPUT, "--stems", "stems"],
         1,
     );
-    assert_latency(&stderr, "clip.a.bass", "glue");
+    assert_latency(&stderr, "clip.a.bass", "glue", 94);
     assert_eq!(fs::read(blocked).unwrap(), b"occupied");
     assert!(!dir.path().join(OUTPUT).exists());
 }

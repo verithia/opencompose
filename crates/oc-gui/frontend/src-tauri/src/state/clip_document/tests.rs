@@ -1462,6 +1462,7 @@ fn clip_workspace_refuses_stale_or_unrecordable_edits_and_score_writers() {
     assert_eq!(inner.undo.applied_level(), 0);
     assert!(!inner.dirty);
     assert!(clip_command("clip_label"));
+    assert!(clip_command("set_clip_audition_focus"));
     assert!(clip_command("clip_replace_preset"));
     assert!(!clip_command("move_clip"));
     assert!(!clip_command("apply_plugin_state"));

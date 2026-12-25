@@ -521,7 +521,7 @@ fn pattern_preview_hit_uses_the_authored_public_channel() {
 
 #[test]
 fn voice_stealing_keeps_rendering_inside_the_reserved_block() {
-    // One zone per note, so every note-on allocates a voice: well past the cap.
+    // One zone per note drives voice stealing well past the pool cap.
     let mut player = Sf2Renderer::new(SAMPLE_RATE, &fixture()).expect("bank loads");
     player.enable_drum_channel();
     for channel in (0..16u8).filter(|channel| *channel != 9) {

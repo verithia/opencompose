@@ -36,11 +36,11 @@ const origin = 1.5, length = 12;
 
 type End = { id: number; end: number; min: number; trim: (end: number, revision: number) => void };
 
-function mount(width = 1200, placement: () => End | undefined = () => undefined) {
+function mount(width = 1200, placement: () => End | undefined = () => undefined, clipId?: number) {
   const [grid, setGrid] = createSignal<HTMLDivElement>();
   let viewport!: HTMLDivElement;
   const result = render(() => {
-    const timeline = createClipRollGrid(() => ({ viewport, grid: grid()! }), () => clock, () => origin, () => length, placement);
+    const timeline = createClipRollGrid(() => ({ viewport, grid: grid()! }), () => clock, () => origin, () => length, placement, () => clipId);
     return <div class="ce-roll" ref={el => { viewport = el; sizes.set(el, { client: 1200 }); }}>
       <timeline.Ruler />
       <div class="ce-grid" ref={el => { sizes.set(el, { offset: width }); setGrid(el); }}><timeline.Grid /></div>
@@ -60,6 +60,18 @@ function mount(width = 1200, placement: () => End | undefined = () => undefined)
 }
 
 const local = (q: number) => (q - origin) * 100 / length;
+
+it("draws an isolated clip audition from the roll's local origin", () => {
+  const [selection, setSelection] = createSignal<{ kind: "clip"; id: number }>({ kind: "clip", id: 42 });
+  vi.spyOn(store, "authoredSelection").mockImplementation(selection);
+  vi.spyOn(store, "auditionLocalBeats").mockReturnValue(2);
+  store.adoptTransport({ playing: false, position_beats: 5, position_seconds: 0, duration_seconds: 30 });
+  const { ruler } = mount(1200, undefined, 42);
+  const head = () => parseFloat(ruler.querySelector<HTMLElement>(".ce-play-head")!.style.left);
+  expect(head()).toBeCloseTo(2 * 100 / length, 6);
+  setSelection({ kind: "clip", id: 43 });
+  expect(head()).toBeCloseTo(local(5), 6);
+});
 
 it("aligns bars and beats to the clip-local clock across a 3/4 to 6/8 change and a 1.5 quarter offset", () => {
   const { bars, beats } = mount();

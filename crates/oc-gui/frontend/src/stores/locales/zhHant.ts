@@ -71,6 +71,7 @@ export const zhHant = {
   "gainEditor.stale": "包絡已被修改。請重新載入後再套用草稿。",
 
   "device.automation.exponentialUnavailable": "此曲線需要效果器或樂器參數自動化。",
+  "device.automation.staticOnly": "請在效果器上設定此參數。它會改變混音器延遲，無法自動化。",
   "device.automation.curve.exponential": "指數",
   "device.automation.curvature": "曲率",
   "device.automation.curvature.hint": "曲線段的指數係數。零表示直線。",

@@ -31,6 +31,7 @@ use oc_engine::graph::{
 };
 
 mod clip_gain_reload;
+mod clip_prime;
 mod deferred_lanes;
 mod device_progress;
 mod lane_build;
@@ -1058,10 +1059,20 @@ fn streaming_playback(consumer: rtrb::Consumer<f32>) -> StreamingPlayback {
     }
 }
 
+enum Startup {
+    Normal(SoundFontScoreScope),
+    Clip(clip_prime::Prime),
+}
+
 impl RenderThreadHandle {
     /// Spawn a standalone worker, including for audition projects.
     pub fn spawn(sample_rate: u32) -> Self {
-        Self::spawn_worker(sample_rate, None, None, SoundFontScoreScope::Open)
+        Self::spawn_worker(
+            sample_rate,
+            None,
+            None,
+            Startup::Normal(SoundFontScoreScope::Open),
+        )
     }
 
     /// Spawn the editor worker that owns the full arrangement.
@@ -1074,7 +1085,7 @@ impl RenderThreadHandle {
             sample_rate,
             midi_cc,
             preset_macros,
-            SoundFontScoreScope::Fixed,
+            Startup::Normal(SoundFontScoreScope::Fixed),
         )
     }
 
@@ -1082,7 +1093,7 @@ impl RenderThreadHandle {
         sample_rate: u32,
         midi_cc: Option<Arc<MidiControlInput>>,
         preset_macros: Option<Arc<PresetMacroInput>>,
-        score_scope: SoundFontScoreScope,
+        startup: Startup,
     ) -> Self {
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
         let (build_tx, build_rx) = std::sync::mpsc::channel();
@@ -1123,7 +1134,7 @@ impl RenderThreadHandle {
                     sample_rate,
                     worker_shutdown,
                     render_build_tx,
-                    score_scope,
+                    startup,
                 );
                 log::info!("[render_thread] Render worker stopped");
             })
@@ -1574,6 +1585,14 @@ struct RenderState {
     correlation: Correlation,
 }
 
+/// A parked definition already owns the decoded PCM. Loading from its path
+/// again would both duplicate work and race replacement of the file.
+enum ClipLoad {
+    Immediate,
+    Progressive(u64),
+    Prepared(Box<ClipLanes>),
+}
+
 impl RenderState {
     fn new(sample_rate: u32) -> Self {
         Self {
@@ -1783,7 +1802,8 @@ impl RenderState {
             return Ok(());
         }
         let previous_root = std::mem::replace(&mut self.root, root);
-        let result = self.replace_project(project, soundfont_path, Some(cursor), None);
+        let result =
+            self.replace_project(project, soundfont_path, ClipLoad::Progressive(cursor), None);
         if result.is_err() {
             self.root = previous_root;
         }
@@ -1791,7 +1811,12 @@ impl RenderState {
     }
 
     fn load_project(&mut self, project: &Project, soundfont_path: PathBuf) -> Result<(), String> {
-        self.replace_project(Cow::Borrowed(project), soundfont_path, None, None)
+        self.replace_project(
+            Cow::Borrowed(project),
+            soundfont_path,
+            ClipLoad::Immediate,
+            None,
+        )
     }
 
     /// Rebuild internal state from a new project.
@@ -1799,7 +1824,7 @@ impl RenderState {
         &mut self,
         project: Cow<'_, Project>,
         soundfont_path: PathBuf,
-        progressive_cursor: Option<u64>,
+        clips: ClipLoad,
         preview_timing: Option<track_preview::PreviewTiming>,
     ) -> Result<(), String> {
         // Build a replacement completely before publishing it. No partial track
@@ -1835,13 +1860,9 @@ impl RenderState {
             .spectrum_target
             .clone_from(&self.spectrum_target);
         let chain_latency = self.chain_latency_frames.load(Ordering::Acquire);
-        if let Err(error) = replacement.build_project(
-            &project,
-            soundfont_path,
-            progressive_cursor,
-            self,
-            &mut reuse,
-        ) {
+        if let Err(error) =
+            replacement.build_project(&project, soundfont_path, clips, self, &mut reuse)
+        {
             self.meter_hub = replacement.meter_hub.take();
             self.block_workers = replacement.block_workers.take();
             self.meter_input_peaks = std::mem::take(&mut replacement.meter_input_peaks);
@@ -1873,7 +1894,7 @@ impl RenderState {
         &mut self,
         project: &Project,
         soundfont_path: PathBuf,
-        progressive_cursor: Option<u64>,
+        clips: ClipLoad,
         previous: &mut Self,
         reuse: &mut source_reuse::SourceReuse,
     ) -> Result<(), String> {
@@ -1886,7 +1907,12 @@ impl RenderState {
         }
         #[cfg(test)]
         let phase = std::time::Instant::now();
-        let worker_options = crate::gui_settings::load().worker_options();
+        let worker_options = if matches!(clips, ClipLoad::Prepared(_)) {
+            // Speculation runs a single bounded producer, even on large hosts.
+            oc_engine::render_parallel::RenderWorkerOptions::new(std::num::NonZeroUsize::MIN)
+        } else {
+            crate::gui_settings::load().worker_options()
+        };
         self.worker_options = worker_options;
         let preset_definitions = &project.presets;
         let resolved = oc_dsl::preset::resolve_cow(project)?;
@@ -2038,18 +2064,28 @@ impl RenderState {
             .max(self.sample_rate as u64)
             .max(declared_frames);
 
-        if let Some(cursor) = progressive_cursor {
-            self.clip_lanes = ClipLanes::load_progressively_for_tracks(
-                project,
-                self.sample_rate,
-                self.root.as_deref(),
-                cursor,
-                self.preview_timing
-                    .as_ref()
-                    .map(track_preview::PreviewTiming::track_mask),
-            )?;
-            self.clip_media = self.clip_lanes.identities();
-        }
+        let immediate = matches!(clips, ClipLoad::Immediate);
+        let progressive_cursor = match clips {
+            ClipLoad::Immediate => None,
+            ClipLoad::Prepared(lanes) => {
+                self.clip_lanes = *lanes;
+                self.clip_media = self.clip_lanes.identities();
+                None
+            }
+            ClipLoad::Progressive(cursor) => {
+                self.clip_lanes = ClipLanes::load_progressively_for_tracks(
+                    project,
+                    self.sample_rate,
+                    self.root.as_deref(),
+                    cursor,
+                    self.preview_timing
+                        .as_ref()
+                        .map(track_preview::PreviewTiming::track_mask),
+                )?;
+                self.clip_media = self.clip_lanes.identities();
+                Some(cursor)
+            }
+        };
 
         // Split events by track (store indices for efficiency)
         self.events_by_track = vec![Vec::new(); source_project.tracks.len()];
@@ -2371,7 +2407,7 @@ impl RenderState {
         #[cfg(test)]
         let phase = std::time::Instant::now();
 
-        if progressive_cursor.is_none() {
+        if immediate {
             self.clip_lanes = ClipLanes::load(project, self.sample_rate, self.root.as_deref())?;
             self.clip_media = self.clip_lanes.identities();
         }
@@ -4051,14 +4087,20 @@ fn render_loop(
     sample_rate: u32,
     shutdown: Arc<AtomicBool>,
     build_tx: Sender<SourceWork>,
-    score_scope: SoundFontScoreScope,
+    startup: Startup,
 ) {
     #[cfg(target_os = "macos")]
     let _bridge_scope =
         oc_host::vst2_bridge::BridgeScope::enter(oc_host::vst2_bridge::BridgeMode::Streaming);
+    let (scope, mut prime) = match startup {
+        Startup::Normal(scope) => (scope, None),
+        Startup::Clip(prime) => (SoundFontScoreScope::Open, Some(prime)),
+    };
     let mut state = RenderState::new(sample_rate);
-    state.score_scope = score_scope;
-    state.block_workers = spawn_block_workers();
+    state.score_scope = scope;
+    if prime.is_none() {
+        state.block_workers = spawn_block_workers();
+    }
     let lookahead = lookahead_frames(sample_rate);
     let ring_frames = producer.buffer().capacity() / 2;
     let mut chunk = Vec::with_capacity(CHUNK_FRAMES * 2);
@@ -4067,7 +4109,7 @@ fn render_loop(
     state.chain_latency_frames = Arc::clone(&playback.chain_latency_frames);
     state.bind_worker_controls(&playback);
     // This worker runs the background loader, so its loads may defer lanes.
-    state.defer_lanes = true;
+    state.defer_lanes = prime.is_none();
     // Reset whenever a seek generation has not been acknowledged for this long.
     let mut ack_wait_started: Option<std::time::Instant> = None;
     // Seek generation and cursor where this loop opened playback, so chunk
@@ -4279,6 +4321,10 @@ fn render_loop(
                         continue;
                     }
                     if !count_in_pending && resume && state.paused && state.seek_target.is_none() {
+                        // Only the explicit preview press promotes a parked clip.
+                        if prime.take().is_some() {
+                            state.block_workers = spawn_block_workers();
+                        }
                         state.paused = false;
                         state.start_playing();
                         playback.publish_play_run(playback.timeline_frames(), run);
@@ -4526,14 +4572,22 @@ fn render_loop(
                     state.clear_seek_history(&playback.first_block);
                     let loaded = state
                         .refresh_clip_gains(*project, &soundfont_path, root.as_deref())
-                        .and_then(|remaining| match remaining {
-                            None => Ok(()),
-                            Some(project) => state.load_project_from(
-                                Cow::Owned(project),
-                                soundfont_path,
-                                root,
-                                prepare_from,
-                            ),
+                        .and_then(|remaining| {
+                            match (remaining, prime.as_mut().and_then(|p| p.lanes.take())) {
+                                (None, _) => Ok(()),
+                                (Some(project), Some(lanes)) => state.replace_project(
+                                    Cow::Owned(project),
+                                    soundfont_path,
+                                    ClipLoad::Prepared(lanes),
+                                    None,
+                                ),
+                                (Some(project), None) => state.load_project_from(
+                                    Cow::Owned(project),
+                                    soundfont_path,
+                                    root,
+                                    prepare_from,
+                                ),
+                            }
                         });
                     if let Err(error) = loaded {
                         log::error!("[render_thread] Project load failed: {error}");
@@ -4926,8 +4980,11 @@ fn render_loop(
             // Only the callback owns the consumer, so wait for it to discard the
             // previous generation before publishing. The wait is bounded: a
             // stream that never acks must not wedge the producer.
-            if playback.callback_generation.load(Ordering::Acquire)
-                != playback.seek_generation.load(Ordering::Acquire)
+            // A priming worker has a fresh empty ring and no device to
+            // acknowledge the initial generation. There is nothing to flush.
+            if prime.is_none()
+                && playback.callback_generation.load(Ordering::Acquire)
+                    != playback.seek_generation.load(Ordering::Acquire)
             {
                 let waited = ack_wait_started.get_or_insert_with(std::time::Instant::now);
                 if waited.elapsed() < ACK_TIMEOUT {
@@ -5004,6 +5061,14 @@ fn render_loop(
                 // Signal ready after first chunk
                 if !playback.ready.load(Ordering::Acquire) {
                     playback.ready.store(true, Ordering::Release);
+                }
+                // Use the normal opening ramp. Stage enough for a large
+                // device callback, or all remaining frames of a short clip.
+                if let Some(prime) = &prime
+                    && (state.render_cursor >= state.playback_end()
+                        || queued_samples + chunk.len() >= CHUNK_FRAMES * 2)
+                {
+                    prime.park(&mut state, &playback);
                 }
             } else {
                 // Spend idle lookahead on a late loop, yielding after each

@@ -85,6 +85,10 @@ To pick files from another folder yourself, use
   with all their placements and instruments while other tracks are isolated
   (retaining required sidechain feeds). `audition_range` uses the same
   selection.
+- When you omit `path`, a full-mix audition can warm up effects from a later
+  point in the project. If present, `audition_start_s` gives that mixer start
+  in seconds. The excerpt still begins at the requested time. For a precise
+  comparison with a continuous render, supply `path` or use `render_range`.
 - `stems: true` combines the source taps for each visible track. If a sample
   shared by several rows cannot be attributed to a single row, the stem
   request is refused. Omit `tracks` to capture stems from the full mix.

@@ -127,6 +127,7 @@ fn unknown_builtin_live_source_and_native_performance_name_the_failed_plugin() {
     let clock = oc_dsl::timing::ProjectClock::new(&project.properties).unwrap();
     let error = render_builtin_tracks_parallel(
         vec![BuiltinTrackJob {
+            synth_base: None,
             full_program: None,
             trim_preset: None,
             index: 0,
@@ -137,6 +138,7 @@ fn unknown_builtin_live_source_and_native_performance_name_the_failed_plugin() {
             performance: Some(Vec::new()),
         }],
         BuiltinRenderContext {
+            source_windows: None,
             sample_pool: None,
             total_samples: 1024,
             start_sample: 0,
@@ -146,6 +148,7 @@ fn unknown_builtin_live_source_and_native_performance_name_the_failed_plugin() {
             clock: &clock,
             cancel: None,
             worker_options: crate::render_parallel::RenderWorkerOptions::default(),
+            eager_work_budget: None,
         },
     )
     .unwrap_err();
@@ -171,18 +174,26 @@ fn worker_normalization_matches_authoritative_parameters_and_exact_pcm() {
     let untrimmed = crate::preset::builtin_track_params_untrimmed(&project, Some(preset), track);
     let events = events();
     let clock = oc_dsl::timing::ProjectClock::new(&project.properties).unwrap();
-    let rendered = render_builtin_tracks_parallel(
-        vec![BuiltinTrackJob {
-            index: 0,
-            plugin_id: oc_synth::synth::PLUGIN_ID.into(),
-            preset_name: preset.name.clone(),
-            params: untrimmed,
-            trim_preset: Some(preset.clone()),
-            full_program: None,
-            events: events.clone(),
-            performance: None,
-        }],
+    let job = BuiltinTrackJob {
+        synth_base: None,
+        index: 0,
+        plugin_id: oc_synth::synth::PLUGIN_ID.into(),
+        preset_name: preset.name.clone(),
+        params: untrimmed,
+        trim_preset: Some(preset.clone()),
+        full_program: None,
+        events: events.clone(),
+        performance: None,
+    };
+    // A graph-pruned lane must not render the probe merely to return no PCM.
+    let empty = [Some(spill::DryWindow {
+        range: 0..0,
+        history: spill::DryHistory::Independent { release_frames: 0 },
+    })];
+    let silent = render_builtin_tracks_parallel(
+        vec![job.clone()],
         BuiltinRenderContext {
+            source_windows: Some(&empty),
             sample_pool: None,
             total_samples: 1600,
             start_sample: 0,
@@ -191,7 +202,30 @@ fn worker_normalization_matches_authoritative_parameters_and_exact_pcm() {
             resource_root: None,
             clock: &clock,
             cancel: None,
-            worker_options: crate::render_parallel::RenderWorkerOptions::default(),
+            worker_options: crate::render_parallel::RenderWorkerOptions::new(2.try_into().unwrap()),
+            eager_work_budget: None,
+        },
+    )
+    .unwrap();
+    assert!(silent[0].audio.is_empty());
+    assert!(crate::loudness::ready_native_trim(preset).is_none());
+    let mut other = job.clone();
+    other.index = 1;
+    other.trim_preset = None;
+    let rendered = render_builtin_tracks_parallel(
+        vec![job, other],
+        BuiltinRenderContext {
+            source_windows: None,
+            sample_pool: None,
+            total_samples: 1600,
+            start_sample: 0,
+            sample_rate: 8000,
+            tempo: 120.0,
+            resource_root: None,
+            clock: &clock,
+            cancel: None,
+            worker_options: crate::render_parallel::RenderWorkerOptions::new(2.try_into().unwrap()),
+            eager_work_budget: None,
         },
     )
     .unwrap();
@@ -233,6 +267,7 @@ fn unsafe_normalization_cannot_enter_a_builtin_worker() {
     let clock = oc_dsl::timing::ProjectClock::new(&project.properties).unwrap();
     let result = render_builtin_tracks_parallel(
         vec![BuiltinTrackJob {
+            synth_base: None,
             index: 0,
             plugin_id: oc_synth::synth::PLUGIN_ID.into(),
             preset_name: "unsafe".into(),
@@ -243,6 +278,7 @@ fn unsafe_normalization_cannot_enter_a_builtin_worker() {
             performance: None,
         }],
         BuiltinRenderContext {
+            source_windows: None,
             sample_pool: None,
             total_samples: 1600,
             start_sample: 0,
@@ -252,6 +288,7 @@ fn unsafe_normalization_cannot_enter_a_builtin_worker() {
             clock: &clock,
             cancel: None,
             worker_options: crate::render_parallel::RenderWorkerOptions::default(),
+            eager_work_budget: None,
         },
     );
     assert!(result.unwrap_err().contains("requires serial preparation"));

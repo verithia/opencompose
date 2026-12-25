@@ -156,7 +156,7 @@
         "mix": 1,
         "auto_release": 0,
         "auto_makeup": 0,
-        "mode": 1,
+        "detector": "peak",
         "sidechain_eq1_on": true,
         "sidechain_eq1_type": "high_shelf",
         "sidechain_eq1_frequency": 6500,
@@ -183,7 +183,7 @@
         "mix": 0.8,
         "detector_hpf": 30,
         "auto_makeup": 0,
-        "mode": 1
+        "detector": "peak"
       }
     },
     {

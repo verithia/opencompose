@@ -101,7 +101,8 @@ impl EffectType {
 
     /// A change to this setting requires a new latency-compensation plan.
     pub fn parameter_changes_latency(&self, name: &str) -> bool {
-        matches!(self, Self::DynamicEq) && name == "oversample_fir"
+        self.device_id()
+            .is_some_and(|id| oc_device_schema::automation::requires_rebuild(id, name))
     }
 }
 
@@ -127,7 +128,7 @@ impl ParamValue {
                     .contains(n)
                     .then_some(*n);
             }
-            return self.control_value(param).map(|n| n / 100.0);
+            return self.control_value(param).map(|n| param.binding.value(n));
         }
         self.control_value(param)
     }

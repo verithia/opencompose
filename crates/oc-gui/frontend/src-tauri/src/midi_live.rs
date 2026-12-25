@@ -469,6 +469,12 @@ impl MidiLive {
         self.loaded = true;
         if let Some(path) = &self.path {
             self.preferences = load_preferences(path);
+            if let Some(config) = self.preferences.mpe
+                && let Err(error) = config.validate()
+            {
+                self.preferences.mpe = None;
+                self.error = Some(error.to_string());
+            }
         }
     }
 
@@ -481,6 +487,12 @@ impl MidiLive {
         start: impl FnOnce(&str) -> Result<MidiRuntime, String>,
     ) -> MidiConfigView {
         self.ensure_loaded();
+        if let Some(config) = mpe
+            && let Err(error) = config.validate()
+        {
+            self.error = Some(error.to_string());
+            return self.view();
+        }
         self.stop();
         self.error = None;
         let input = input
@@ -719,7 +731,7 @@ pub fn set_midi_config(
         .configure_with_mpe(input, monitor, mpe, move |selector| {
             MidiRuntime::start_midir(selector, sink)
         });
-    inner.audio.set_mpe_config(mpe);
+    inner.audio.set_mpe_config(view.mpe);
     view.audition_active = inner.audio.live_synth_active();
     view
 }
@@ -829,6 +841,52 @@ mod tests {
         let path = dir.file();
         std::fs::write(&path, "{not json").unwrap();
         assert_eq!(load_preferences(&path), MidiPreferences::default());
+    }
+
+    #[test]
+    fn invalid_mpe_preferences_leave_midi_selection_and_valid_state_intact() {
+        use oc_synth::synth::{MpeConfig, MpeMemberRange};
+
+        let dir = TempDir::new("invalid-mpe");
+        let path = dir.file();
+        let invalid = MpeConfig {
+            lower: Some(MpeMemberRange::new(2, 16)),
+            upper: Some(MpeMemberRange::new(1, 15)),
+            ..MpeConfig::default()
+        };
+        let preferences = MidiPreferences {
+            input: Some("Keys".into()),
+            monitor: false,
+            mpe: Some(MpeConfig::lower_or_default()),
+        };
+        save_preferences(&path, &preferences).unwrap();
+        let mut live = MidiLive::new(Some(path.clone()));
+        let before = std::fs::read(&path).unwrap();
+        let refused =
+            live.configure_with_mpe(Some("Other input".into()), true, Some(invalid), |_| {
+                panic!("an invalid MPE request must not open an input")
+            });
+        assert_eq!(refused.input, preferences.input);
+        assert_eq!(refused.monitor, preferences.monitor);
+        assert_eq!(refused.mpe, preferences.mpe);
+        assert!(refused.error.unwrap().contains("MPE lower and upper zones"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        save_preferences(
+            &path,
+            &MidiPreferences {
+                mpe: Some(invalid),
+                ..preferences
+            },
+        )
+        .unwrap();
+        let mut fresh = MidiLive::new(Some(path));
+        fresh.ensure_loaded();
+        let loaded = fresh.view();
+        assert_eq!(loaded.input.as_deref(), Some("Keys"));
+        assert!(!loaded.monitor);
+        assert!(loaded.mpe.is_none());
+        assert!(loaded.error.unwrap().contains("MPE lower and upper zones"));
     }
 
     #[test]

@@ -31,6 +31,10 @@
 //! writes them. A bus therefore starts as soon as the tracks it hears are
 //! done instead of after every source in the project.
 
+#[cfg(feature = "plugin-host")]
+mod master;
+#[cfg(feature = "plugin-host")]
+use master::MasterBatch;
 mod ready;
 
 use super::prepared::{PreparedBus, PreparedGraph, SignalSlot};
@@ -652,16 +656,19 @@ impl BusPlan {
             *live.get_mut() = false;
         }
     }
+
+    fn jobs(&self, workers: &BlockWorkers) -> usize {
+        workers.parallelism().min(self.width).min(self.order.len())
+    }
+
+    fn work(&self, run: &impl Fn(usize)) {
+        self.queue
+            .work(&self.order, |node| self.dependents_of(node), run);
+    }
+
     fn dispatch(&self, workers: &mut BlockWorkers, run: impl Fn(usize) + Sync) {
-        let jobs = workers.parallelism().min(self.width).min(self.order.len());
-        if jobs == 0 {
-            return;
-        }
         // A failed chain unwinds the render thread as it would serially.
-        if let Err(error) = workers.dispatch(jobs, &|_| {
-            self.queue
-                .work(&self.order, |node| self.dependents_of(node), &run);
-        }) {
+        if let Err(error) = workers.dispatch(self.jobs(workers), &|_| self.work(&run)) {
             panic!("graph block: {error}");
         }
     }
@@ -742,7 +749,7 @@ fn buses_capacity(graph: &AudioGraph) -> usize {
 enum BlockOutput<'a> {
     Copy(&'a mut [f32]),
     #[cfg(feature = "plugin-host")]
-    Append(usize, &'a mut Vec<f32>),
+    Append(usize, &'a mut Vec<f32>, Option<&'a mut MasterBatch>),
     #[cfg(feature = "plugin-host")]
     Take(usize, &'a mut Vec<f32>),
 }
@@ -1063,11 +1070,12 @@ impl AudioGraph {
         samples: usize,
         workers: &mut BlockWorkers,
         output: &mut Vec<f32>,
+        batch: Option<&mut MasterBatch>,
     ) -> Result<bool, PreparationError> {
         self.process_scheduled_block::<false>(
             tracks,
             Some(transport),
-            BlockOutput::Append(samples, output),
+            BlockOutput::Append(samples, output, batch),
             workers,
             TrackInput::PostInsert,
         )
@@ -1097,7 +1105,7 @@ impl AudioGraph {
         &mut self,
         tracks: &mut [Vec<f32>],
         transport: Option<&PluginTransport>,
-        output: BlockOutput<'_>,
+        mut output: BlockOutput<'_>,
         workers: &mut BlockWorkers,
         input: TrackInput<'_>,
     ) -> Result<bool, PreparationError> {
@@ -1109,7 +1117,7 @@ impl AudioGraph {
         let samples = match &output {
             BlockOutput::Copy(buffer) => buffer.len(),
             #[cfg(feature = "plugin-host")]
-            BlockOutput::Take(samples, _) | BlockOutput::Append(samples, _) => *samples,
+            BlockOutput::Take(samples, _) | BlockOutput::Append(samples, _, _) => *samples,
         };
         let no_aux = HashMap::new();
         // A device may change latency between blocks. Only offline work can
@@ -1147,6 +1155,13 @@ impl AudioGraph {
         {
             return Ok(false);
         }
+        #[cfg(feature = "plugin-host")]
+        if let BlockOutput::Append(_, _, Some(_)) = &output {
+            self.master_chain
+                .boundary
+                .admit(samples, transport)
+                .map_err(PreparationError::ChainProcessing)?;
+        }
         let mut prepared = self.prepared.take().unwrap();
         let mut parallel = prepared.parallel.take().expect("checked above");
         let plan = parallel.flow.as_mut().expect("checked above");
@@ -1173,12 +1188,22 @@ impl AudioGraph {
             },
             workers,
             &mut prepared,
+            &mut output,
         );
         plan.unbind();
         prepared.parallel = Some(parallel);
         let mut master = std::mem::take(&mut prepared.master);
-        let ramp_frames = gain_ramp::ramp_frames(self.sample_rate);
-        self.finish_master(&mut master, &prepared, transport, ramp_frames, None);
+        match &output {
+            #[cfg(feature = "plugin-host")]
+            BlockOutput::Append(_, _, Some(_)) => {}
+            _ => self.finish_master(
+                &mut master,
+                &prepared,
+                transport,
+                gain_ramp::ramp_frames(self.sample_rate),
+                None,
+            ),
+        }
         match output {
             BlockOutput::Copy(buffer) => {
                 buffer.copy_from_slice(&master);
@@ -1186,7 +1211,13 @@ impl AudioGraph {
                 self.prepared = Some(prepared);
             }
             #[cfg(feature = "plugin-host")]
-            BlockOutput::Append(_, buffer) => {
+            BlockOutput::Append(_, buffer, batch) => {
+                if let Some(batch) = batch {
+                    batch.push(
+                        buffer.len(),
+                        transport.expect("post-insert blocks carry a clock"),
+                    );
+                }
                 buffer.extend_from_slice(&master);
                 prepared.master = master;
                 self.prepared = Some(prepared);
@@ -1205,6 +1236,7 @@ impl AudioGraph {
         input: FlowInput<'_>,
         workers: &mut BlockWorkers,
         prepared: &mut PreparedGraph,
+        _output: &mut BlockOutput<'_>,
     ) {
         let FlowInput {
             post_insert,
@@ -1321,7 +1353,34 @@ impl AudioGraph {
                     }
                 }
             };
-            plan.dispatch(workers, run);
+            #[cfg(feature = "plugin-host")]
+            let pipelined = if let BlockOutput::Append(_, pcm, Some(batch)) = _output
+                && batch.has_pending()
+            {
+                // These master cells depend only on completed blocks. Their
+                // input lives in the retained output, separate from this mix.
+                let jobs = plan.jobs(workers);
+                batch
+                    .advance(
+                        &mut self.master_chain,
+                        pcm,
+                        self.sample_rate,
+                        workers,
+                        master::ConcurrentFlow {
+                            jobs,
+                            run: &|| plan.work(&run),
+                        },
+                    )
+                    .unwrap_or_else(|error| panic!("graph block: {error}"));
+                true
+            } else {
+                false
+            };
+            #[cfg(not(feature = "plugin-host"))]
+            let pipelined = false;
+            if !pipelined {
+                plan.dispatch(workers, run);
+            }
         }
         plan.scratch = scratch;
         plan.pre_fader = pre_fader;

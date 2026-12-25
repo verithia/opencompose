@@ -26,6 +26,7 @@ const BINS: usize = FFT_SIZE / 2 + 1;
 /// Sum of `w^2` over the eight overlapping Hann frames.
 const OLA_SUM: f64 = 3.0;
 const MIN_LEVEL: f64 = 1e-30;
+const MIX_FADE_SECONDS: f64 = 0.005;
 /// Log-spaced analysis bands spanning 40 Hz to 16 kHz, as a band-count proxy.
 const MIN_BANDS: f64 = 12.0;
 const MAX_BANDS: f64 = 52.0;
@@ -66,6 +67,8 @@ pub struct Resonance {
     release_ms: f64,
     mix: f64,
     enabled: bool,
+    latency_reserved: bool,
+    wet_mix: Option<f64>,
     attack_coeff: f64,
     release_coeff: f64,
     bin_hz: f64,
@@ -125,6 +128,8 @@ impl Resonance {
             release_ms: 150.0,
             mix: 1.0,
             enabled: true,
+            latency_reserved: false,
+            wet_mix: None,
             attack_coeff: 0.0,
             release_coeff: 0.0,
             bin_hz: sample_rate as f64 / FFT_SIZE as f64,
@@ -168,6 +173,10 @@ impl Resonance {
 
     fn bypass(&self) -> bool {
         !self.enabled || self.depth_db <= 0.0 || self.mix <= 0.0
+    }
+
+    fn delayed(&self) -> bool {
+        self.latency_reserved || !self.bypass()
     }
 
     /// Bytes held by the construction-time buffers; the audio path allocates none.
@@ -244,6 +253,7 @@ impl Resonance {
         self.total = 0;
         self.last_gr_db = 0.0;
         self.peak_gr_db = 0.0;
+        self.wet_mix = None;
     }
 
     /// Minimum-phase response from the current `dilated` reduction curve.
@@ -385,9 +395,11 @@ impl Resonance {
 
 impl AudioEffect for Resonance {
     fn process(&mut self, buffer: &mut [f32], _sample_rate: u32) {
-        if self.bypass() {
+        if !self.delayed() {
             return;
         }
+        let mix_target = if self.bypass() { 0.0 } else { self.mix };
+        let mix_step = 1.0 / (self.sample_rate as f64 * MIX_FADE_SECONDS).max(1.0);
         for frame in buffer.as_chunks_mut::<2>().0 {
             let input_l = frame[0] as f64;
             let input_r = frame[1] as f64;
@@ -397,11 +409,17 @@ impl AudioEffect for Resonance {
             self.dry_l[dry_index] = input_l;
             self.dry_r[dry_index] = input_r;
             self.dry_pos = (dry_index + 1) % LATENCY;
+            let mix = if self.latency_reserved {
+                let mix = self.wet_mix.get_or_insert(mix_target);
+                *mix += (mix_target - *mix).clamp(-mix_step, mix_step);
+                *mix
+            } else {
+                mix_target
+            };
             if self.out_pending > 0 {
                 let index = self.out_read;
                 let wet_l = self.out_l[index];
                 let wet_r = self.out_r[index];
-                let mix = self.mix;
                 frame[0] = (dry_l + (wet_l - dry_l) * mix) as f32;
                 frame[1] = (dry_r + (wet_r - dry_r) * mix) as f32;
                 self.out_read += 1;
@@ -425,7 +443,7 @@ impl AudioEffect for Resonance {
         if !value.is_finite() {
             return;
         }
-        let was_bypass = self.bypass();
+        let was_delayed = self.delayed();
         match name {
             "threshold" => self.threshold_db = value.clamp(MIN_THRESHOLD_DB, MAX_THRESHOLD_DB),
             "depth" => self.depth_db = value.clamp(MIN_DEPTH_DB, MAX_DEPTH_DB),
@@ -445,9 +463,14 @@ impl AudioEffect for Resonance {
             "enabled" => self.enabled = value >= 0.5,
             _ => return,
         }
-        if was_bypass != self.bypass() {
+        if was_delayed != self.delayed() {
             self.clear_state();
         }
+    }
+
+    fn prepare_parameter(&mut self, name: &str) -> Option<oc_audio::PreparedParameterHandle> {
+        self.latency_reserved |= oc_device_schema::automation::reserves_latency("resonance", name);
+        None
     }
 
     fn get_param(&self, name: &str) -> Option<f64> {
@@ -468,7 +491,7 @@ impl AudioEffect for Resonance {
     }
 
     fn latency_samples(&self) -> u32 {
-        if self.bypass() { 0 } else { LATENCY as u32 }
+        if self.delayed() { LATENCY as u32 } else { 0 }
     }
 
     fn tail_samples(&self) -> u32 {
@@ -476,7 +499,7 @@ impl AudioEffect for Resonance {
     }
 
     fn gain_reduction_db(&self) -> f64 {
-        self.last_gr_db
+        if self.bypass() { 0.0 } else { self.last_gr_db }
     }
 
     fn max_gain_reduction_db(&self) -> f64 {
@@ -593,6 +616,62 @@ mod tests {
         effect.process(&mut output, RATE);
         assert_eq!(output, input);
         assert_eq!(effect.latency_samples(), 0);
+    }
+
+    #[test]
+    fn automated_resonance_bypass_keeps_impulses_on_the_same_timeline() {
+        let first = FFT_SIZE + 17;
+        let second = first + LATENCY + HOP + 64;
+        let frames = second + LATENCY + HOP;
+        let mut input = vec![0.0f32; frames * 2];
+        for marker in [first, second] {
+            input[marker * 2..marker * 2 + 2].copy_from_slice(&[0.5, -0.25]);
+        }
+        for (name, engaged) in [("mix", 1.0), ("depth", DEPTH_DB), ("enabled", 1.0)] {
+            let mut effect = configured();
+            effect.set_param("threshold", MAX_THRESHOLD_DB);
+            effect.set_param(name, 0.0);
+            assert!(effect.prepare_parameter("attack").is_none());
+            assert_eq!(effect.latency_samples(), 0);
+            assert!(effect.prepare_parameter(name).is_none());
+            assert_eq!(effect.latency_samples(), LATENCY as u32);
+
+            let mut output = input.clone();
+            let input_marker = (first + 1) * 2;
+            let fade_out = (first + LATENCY - HOP) * 2;
+            let fade_in = (first + LATENCY + 1) * 2;
+            effect.process(&mut output[..input_marker], RATE);
+            effect.set_param(name, engaged);
+            effect.process(&mut output[input_marker..fade_out], RATE);
+            effect.set_param(name, 0.0);
+            effect.process(&mut output[fade_out..fade_in], RATE);
+            effect.set_param(name, engaged);
+            effect.process(&mut output[fade_in..], RATE);
+            assert_eq!(effect.latency_samples(), LATENCY as u32);
+            assert!(
+                output[..(first + LATENCY) * 2]
+                    .iter()
+                    .all(|value| value.abs() < 1e-7)
+            );
+            for marker in [first, second] {
+                let at = (marker + LATENCY) * 2;
+                assert!((output[at] - 0.5).abs() < 1e-6, "{name}, marker {marker}");
+                assert!(
+                    (output[at + 1] + 0.25).abs() < 1e-6,
+                    "{name}, marker {marker}"
+                );
+            }
+
+            effect.reset();
+            effect.set_param(name, 0.0);
+            let mut dry = input.clone();
+            for block in dry.chunks_mut(86) {
+                effect.process(block, RATE);
+            }
+            assert_eq!(effect.latency_samples(), LATENCY as u32);
+            assert_eq!(&dry[..LATENCY * 2], &[0.0; LATENCY * 2]);
+            assert_eq!(&dry[LATENCY * 2..], &input[..(frames - LATENCY) * 2]);
+        }
     }
 
     #[test]

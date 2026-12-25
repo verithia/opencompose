@@ -45,11 +45,12 @@ out     = (1 - mix) * dry + mix * wet
   depths are `depth * {1.00, 0.86, 1.14, 0.92}` clamped to 1–3 ms. The phases
   are `{0.00, 0.37, 0.71, 0.58}` of a cycle. The multipliers are our choice:
   different rates and starting phases are what keeps two voices from locking.
-- `detune` is a **read-rate** offset, not a resample of the voice. It is applied
-  with alternating sign across the voices, so a pair stays centred on the dry
-  pitch while each voice drifts apart and beats. The accumulated offset is
-  clamped at ±60 ms; a note held long enough at 20 cents (about 5 s one way)
-  stops drifting and holds its delay instead of running off the line.
+- `detune` changes each read head's speed by the pitch ratio
+  `2^(±cents / 1200)` at every sample rate. The signs alternate across voices.
+  Automation changes this speed from the current offset, and zero cents holds
+  that offset until it changes again or playback resets the device. The
+  accumulated offset can move up to 60 ms in either direction. The advancing
+  voice stops shortening its delay when it reaches one frame.
 - `mix` is a crossfade between the dry input and the wet path. The wet path
   always contains the dry low band, so the bottom stays mono at every mix.
 
@@ -249,18 +250,17 @@ the pre-delay belongs to the wet return, not to the dry path.
 ## Real-time safety
 
 All three allocate in `new` only. `process` touches scalar state, biquads and
-fixed delay lines; no locks, threads or per-block allocation. The doubler
-allocates one mono delay window of `30 + 10 ms`; the ducked send allocates a
-stereo window of `40 ms`; the exciter has no delay line of its own beyond the
-shared FIR. All three are invariant to the host block size (tests process 97-
+fixed delay lines. The Doubler allocates one mono delay window for up to 30 ms
+of base delay, 3 ms of modulation and 60 ms of drift. Ducked Send allocates a
+40 ms stereo window. Exciter uses the shared FIR. All three are invariant to the host block size (tests process 97-
 and 480-frame blocks and require the same output).
 
 ## Failure modes
 
-- **Doubler, detune at a held note.** The read-rate offset is clamped at
-  ±60 ms. At 20 cents a note held longer than about 5 s one way stops drifting
-  and holds its delay; at 5 cents the window is about 20 s. That is deliberate:
-  the alternative is running off the delay line and clicking.
+- **Doubler, detune at a held note.** At 20 cents a receding voice can stretch
+  its delay for about 5 seconds before reaching the 60 ms drift limit. At
+  5 cents it can move for about 21 seconds. An advancing voice can reach its
+  one-frame minimum earlier.
 - **Doubler, delay at the ends.** At 8 or 30 ms the spread collapses to zero
   because the law shrinks the voice spacing to stay inside 8–30 ms; at the very
   ends the voices become one.

@@ -39,8 +39,45 @@ code), `oc-synth-fx` (the rack after the voice sum) and `oc-device-schema`
 
 For continuous wavetable reads between two frames, the oscillator computes
 each interpolation coefficient once for both frames. It keeps independent
-sums in the same order as the scalar read. Wrapped windows use the general
-read path.
+sums in the same order as the scalar read. Built-in, imported and sub oscillator
+tables receive a cyclic extension after decimation so reads across a frame
+boundary stay contiguous. The 16-tap reader shares coefficient differences
+across voices and preserves the imported table's delay compensation.
+At a fixed position in the built-in bank, the synth prepares both frame windows
+for each mip level. Warps and pitch-dependent fades reuse these windows.
+
+The built-in shape bank shares one table of prefiltered responses for levels
+with at most 128 samples per cycle. The same finite impulse response kernel
+evaluates both ends of each fractional delay interval during preparation.
+The oscillator then interpolates those values. This keeps the cutoff bins,
+phase resolution and pitch fades intact. The table takes less than 5 MiB
+across all instances. Larger levels and user tables run the filter directly.
+
+An oscillator resolves the combined sync factor and pulse-width correction
+when it prepares the two warp slots. Unison members reuse those values and
+retain separate phases. A voice without active modulation routes skips
+matrix evaluation and uses control values clamped when the patch changes.
+Routes that change warp settings prepare the corresponding values again.
+The dry oscillator reads its waveform directly. All three oscillators call
+the same multi-stage kernel when a warp slot is active.
+Fixed unison weights and channel gains are prepared when their controls
+change. Width modulation still updates the active spread.
+An immutable offline note program can omit unused LFOs after checking the
+voice and rack routes. Live processing and parameter events keep the clocks
+available for later edits.
+
+Glide reuses its smoothing coefficient until the time or sample rate
+changes. Filter setup computes cutoff and key tracking when refreshing
+coefficients for the selected model. An immutable
+offline program prepares only the enabled filters. Live playback keeps the
+second filter's coefficients ready for an enable event.
+
+The offline renderer can start a voice while the engine measures its level.
+It holds at most three seconds of stereo samples after the FX rack in double
+precision. Their storage and the corresponding output together fit within
+the original output allocation. The same master gain and soft clip then
+finish the prefix before the remaining frames render. Parameter changes
+require the trim before processing starts.
 
 ## Rules
 
@@ -54,6 +91,60 @@ read path.
   `oc-synth-import` and a note in the DSL chapter.
 - A patch never silently substitutes a factory wavetable for a missing custom
   one; the packaging step must say so.
+
+A mono legato voice preserves its envelope while its gate is open, including
+under the sustain pedal. A note arriving during release starts a new attack.
+If you release the top note while holding another, the voice returns to the
+held note's expression and gate timing.
+
+Changing either filter model clears that filter's topology state and uses its
+new coefficients on the next frame. Continuous cutoff and resonance
+modulation refreshes both filters every 32 frames.
+
+Every note channel uses the patch's [bend range](../mpe.md) when decoding
+pitch events. Only MPE members add the zone master's two-semitone bend.
+Both bends track during release.
+
+## Idle modulation
+
+Rendering a silent span advances the same fixed-point LFO clock used for
+active samples. Each cycle of a Chaos LFO advances its map by 32 steps.
+The fractional step carries across block and tempo boundaries. Offline
+rendering polls cancellation at least once per 16,384 skipped frames.
+
+An offline patch with fixed controls advances auxiliary envelopes only
+when a voice or rack route reads them. A static rack still processes the
+voice sum. Live controls and parameter events keep the full modulation
+state. Each oscillator prepares its phase map when the warp settings
+change and shares that map across the unison voices.
+
+## Dry note windows
+
+For a fixed-tempo polyphonic program with a dry patch, you can use
+[`try_render_note_window`](../api/oc_synth_core/synth/fn.try_render_note_window.html)
+to request an exact source window by sample position. The synth follows the
+original note order and advances the amplitude envelopes to determine which
+voices reach the window. Those voices replay from their note-on positions
+with their original identities, preserving the noise sequence, oscillator
+phases and filter history. Free-running triangle LFOs without smoothing,
+rise, delay or phase shaping use their absolute fixed-point clocks, even
+through idle gaps. This lets a voice resume at the correct phase without
+copying its audio to a later placement. Retriggered or stateful LFOs and
+insert racks still require the ordinary renderer.
+
+For a fixed mono patch without clock modulation, a new attack after all
+keys lift resets the oscillators and filters. With legato disabled every
+attack resets them. The lifetime pass preserves the pitch of a releasing
+voice by advancing the same glide calculation as ordinary playback.
+The synth runs the connected phrase from the last reset in MIDI order,
+including key returns, releases and events at the same sample.
+
+You can use `SynthPatch::note_program_span` to rule out a dry source once all its
+paired notes and releases have ended. For parallel rendering,
+`SynthPatch::note_program_bounds` supplies the same span and the maximum
+release length in frames. That bound includes key damping and the rounding
+of each envelope tick. This check also applies when pitch depends
+on an LFO and the source requires ordinary rendering inside its active span.
 
 ## API
 

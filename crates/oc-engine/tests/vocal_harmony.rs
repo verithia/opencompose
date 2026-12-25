@@ -98,6 +98,33 @@ fn harmony_window(project: &Project, dir: &Path) -> Vec<f32> {
         .expect("a harmony voice")
 }
 
+fn mix(project: &Project, dir: &Path, frames: usize) -> Vec<f32> {
+    let mut mixed = vec![0.0; frames * 2];
+    let clip = vocal_analysis::resolve_clip(project, "lead").unwrap();
+    audio_clip::mix_into_track(&mut mixed, project, clip, RATE, Some(dir)).unwrap();
+    mixed
+}
+
+fn harmony_from_mix(project: &Project, dir: &Path, frames: usize) -> Vec<f32> {
+    let mut lead = project.clone();
+    lead.properties.vocal_harmonies.clear();
+    mix(project, dir, frames)
+        .into_iter()
+        .zip(mix(&lead, dir, frames))
+        .map(|(mixed, lead)| mixed - lead)
+        .collect()
+}
+
+fn put_tone(samples: &mut [f32], start_s: f64, duration_s: f64, midi: f64) {
+    let start = (start_s * f64::from(RATE)).round() as usize;
+    for (frame, sample) in samples[start * 2..]
+        .chunks_exact_mut(2)
+        .zip(tone(hz(midi), duration_s))
+    {
+        frame.fill(sample as f32);
+    }
+}
+
 fn mono(samples: &[f32]) -> Vec<f32> {
     samples.iter().step_by(2).copied().collect()
 }
@@ -403,6 +430,49 @@ fn a_new_tuned_input_cannot_reuse_a_bake_for_the_old_pcm() {
 }
 
 #[test]
+fn the_mixed_harmony_follows_retuned_and_moved_lead_pitches() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let frames = 2 * RATE as usize;
+    let mut input = vec![0.0; frames * 2];
+    put_tone(&mut input, 0.25, 0.32, 60.0);
+    put_tone(&mut input, 1.15, 0.32, 64.0);
+    wav::write_stereo_wav(dir.join("take.wav"), &input, RATE).unwrap();
+    let text = project_text(
+        "  snap: off\n  max_move: 250ms\n    @0.250s +200ct start=+200ms\n    @1.150s +200ct amount=50% start=-120ms\n@vocal_harmony third | clip: lead\n  interval: 2\n",
+    );
+    let project = parse(&text);
+    let harmony = harmony_from_mix(&project, dir, frames);
+    let mono_harmony = mono(&harmony);
+    // The first note becomes D4 and voices F4. The partial shift makes the
+    // later note F4 and voices A4, at its earlier destination.
+    for (at, expected_midi) in [(0.55, 65.0), (1.08, 69.0)] {
+        let expected = hz(expected_midi);
+        assert!(span_rms(&harmony, at, at + 0.08) > 0.02);
+        let measured = measured_f0(
+            &mono_harmony,
+            (at * f64::from(RATE)) as usize,
+            expected,
+            2000,
+        );
+        assert!(
+            cents(measured, expected).abs() < 12.0,
+            "{at}s: {measured} Hz"
+        );
+    }
+    // A gain-matched duplicate cannot fill the vacated original spans.
+    assert_eq!(span_rms(&harmony, 0.28, 0.40), 0.0);
+    assert_eq!(span_rms(&harmony, 1.42, 1.46), 0.0);
+
+    let source = dir.join("source.ocp");
+    let printed = dir.join("printed.ocp");
+    std::fs::write(&source, &text).unwrap();
+    vocal_tune::apply(&project, &source, "lead", RATE, Some(&printed)).unwrap();
+    let printed = parse(&std::fs::read_to_string(printed).unwrap());
+    assert_eq!(mix(&project, dir, frames), mix(&printed, dir, frames));
+}
+
+#[test]
 fn an_interval_beyond_twelve_semitones_names_the_note() {
     let dir = temp_dir("range");
     write_melody(&dir, 0.0);
@@ -489,4 +559,44 @@ fn a_low_confidence_note_is_left_out_of_the_voice() {
     assert_eq!(partial.notes.len(), MELODY.len() - 1);
     assert_eq!(partial.notes[2].detected_index, 3);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn harmony_mix_excludes_unvoiced_audio_and_rejected_notes() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let frames = 2 * RATE as usize;
+    let mut input = vec![0.0; frames * 2];
+    for (start, midi) in [(0.2, 60.0), (0.75, 62.0), (1.3, 64.0)] {
+        put_tone(&mut input, start, 0.3, midi);
+    }
+    let mut random = 723_341_u32;
+    for frame in (RATE as usize * 54 / 100)..(RATE as usize * 69 / 100) {
+        random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let noise = (random as i32) as f32 / i32::MAX as f32 * 0.12;
+        input[frame * 2] = noise;
+        input[frame * 2 + 1] = noise;
+    }
+    wav::write_stereo_wav(dir.join("take.wav"), &input, RATE).unwrap();
+    let text = project_text("@vocal_harmony third | clip: lead\n  interval: 2\n  pan: -1\n")
+        .replace("@vocal_tune lead_tune | clip: lead\n  scale: C major\n", "");
+    let project = parse(&text);
+    let mut analysis = analysis_of(&project, dir);
+    assert_eq!(analysis.analysis.notes.len(), 3);
+    // Store a rejected note on this fixture's unique playback key to exercise
+    // the renderer's confidence handling with two accepted neighbors.
+    analysis.analysis.notes[1].confidence = 0.2;
+    let cache =
+        vocal_analysis::cache_path(&vocal_analysis::default_cache_dir().unwrap(), &analysis.key);
+    vocal_analysis::write_file(&cache, &analysis.key, frames, &analysis.analysis).unwrap();
+    let harmony = harmony_from_mix(&project, dir, frames);
+    std::fs::remove_file(cache).unwrap();
+    for (start, end) in [(0.56, 0.66), (0.81, 1.0)] {
+        assert!(span_rms(&input, start, end) > 0.02);
+        assert_eq!(span_rms(&harmony, start, end), 0.0);
+    }
+    for (start, end) in [(0.28, 0.43), (1.38, 1.54)] {
+        assert!(span_rms(&harmony, start, end) > 0.02);
+    }
+    assert!(harmony.chunks_exact(2).all(|frame| frame[1].abs() < 1e-7));
 }

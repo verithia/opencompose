@@ -10,25 +10,6 @@ pub fn device_for_effect(effect: &EffectType) -> Option<&'static DeviceSchema> {
     effect.device_id().and_then(find_device)
 }
 
-/// Validate a static mixer effect value in its physical schema coordinates.
-/// Typed percentages on fractional mixer controls use conventional /100 scaling,
-/// matching the effect factory. Automation deliberately retains its historical
-/// physical-value interpretation through `validate_param` instead.
-pub fn validate_static_param(
-    device: &DeviceSchema,
-    id: &str,
-    value: &ParamValue,
-) -> Result<f64, String> {
-    if device
-        .param(id)
-        .is_some_and(|param| param.unit == ParamUnit::Fraction)
-        && let ParamValue::Percentage(percent) = value
-    {
-        return validate_param(device, id, &ParamValue::Number(percent / 100.0));
-    }
-    validate_param(device, id, value)
-}
-
 /// Resolve a named parameter of `device` and convert `value` into the device
 /// unit, validating the range. Returns the numeric value in that unit.
 pub fn validate_param(device: &DeviceSchema, id: &str, value: &ParamValue) -> Result<f64, String> {
@@ -117,9 +98,7 @@ fn param_value_in_unit(param: &ParamSchema, value: &ParamValue) -> Option<f64> {
         (ParamUnit::Db, ParamValue::Db(db)) => Some(*db),
         (ParamUnit::Ms, ParamValue::Time(seconds)) => Some(*seconds * 1000.0),
         (ParamUnit::Percent, ParamValue::Percentage(percent)) => Some(*percent),
-        // Effect automation historically uses physical percentage coordinates.
-        // Static inserts use validate_static_param and the factory conversion.
-        (ParamUnit::Fraction, ParamValue::Percentage(physical)) => Some(*physical),
+        (ParamUnit::Fraction, ParamValue::Percentage(percent)) => Some(*percent / 100.0),
         (ParamUnit::Seconds, ParamValue::Time(seconds)) => Some(*seconds),
         (ParamUnit::Cents, ParamValue::Cents(cents)) => Some(*cents),
         (ParamUnit::Ratio, ParamValue::String(text)) => parse_ratio(text),
@@ -156,7 +135,7 @@ pub fn validate_static_value(
             .map(|_| ())
             .map_err(|e| e.to_string())
     } else {
-        validate_static_param(device, id, value).map(|_| ())
+        validate_param(device, id, value).map(|_| ())
     }
 }
 

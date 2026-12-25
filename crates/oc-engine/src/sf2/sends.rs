@@ -64,6 +64,12 @@ impl SendBuses {
         }
     }
 
+    pub(super) fn reset(&mut self) {
+        self.chorus.reset();
+        self.reverb.reset();
+        self.active = false;
+    }
+
     /// True once a voice has a send or a send controller moved; from then on
     /// the buses run every block, so a reverb tail outlives its voices.
     pub fn is_active(&self) -> bool {

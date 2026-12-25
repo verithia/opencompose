@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use tauri::{Manager, State};
 
 use crate::audio::{self, AudioConfig, AudioDeviceInfo, PlayDispatch, TransportSnapshot};
+use crate::state::eager_audition::AuditionPosition;
 use crate::state::{AppState, AppStateInner};
 
 use super::clip_reply::{EditReply, Patch};
@@ -324,6 +325,7 @@ pub fn stop_audition(state: State<AppState>) -> Result<(), String> {
     state.audition.cancel_all();
     state.audition_pause_intent.store(false, Ordering::Release);
     inner.audio.stop_audition();
+    inner.eager.preview_finished();
     Ok(())
 }
 
@@ -632,6 +634,18 @@ pub enum AuthoredPreview {
     Placement(oc_dsl::authored::PlacementId),
 }
 
+mod clip_focus;
+#[tauri::command]
+pub async fn set_clip_audition_focus(
+    clip_id: Option<oc_dsl::authored::ClipId>,
+    base: DocumentBase,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    clip_focus::focus(&mut state.lock_inner(), base, clip_id);
+    Ok(())
+}
+pub(crate) use clip_focus::schedule_clip_preview;
+
 /// Audition an exact authored selection on the private streaming worker.
 #[tauri::command]
 pub async fn preview_authored(
@@ -655,13 +669,9 @@ pub(super) fn preview_authored_inner(
     const STALE: &str = "The project changed during preview preparation. Select it again.";
     let started = std::time::Instant::now();
     let started_ns = crate::first_block::now_ns();
-    let (tracks, mut placements) = match selection {
-        AuthoredPreview::Clip(_) => (None, None),
-        AuthoredPreview::Track(id) => (Some(id), None),
-        AuthoredPreview::Placement(id) => (None, Some(id)),
-    };
+    let _foreground = state.eager.foreground();
     let previous_output;
-    let (mut input, media, output, io, generation, cancel, epoch) = {
+    let (primed, media, output, io, generation, cancel, epoch) = {
         let mut inner = state.lock_inner();
         if !base.matches(&inner) || inner.transaction.is_some() {
             return Err(STALE.into());
@@ -670,12 +680,10 @@ pub(super) fn preview_authored_inner(
         inner.audio.refuse_during_take("starting an audition")?;
         let document = inner.authored.as_ref().ok_or("Expected a clip document")?;
         let label = match selection {
-            AuthoredPreview::Clip(id) => document
-                .project
-                .clips
-                .iter()
-                .find(|clip| clip.id == id)
-                .map(|clip| clip.name.as_str()),
+            AuthoredPreview::Clip(id) => {
+                super::clip_create::audition_definition(&document.project, id)
+                    .map(|clip| clip.name.as_str())
+            }
             AuthoredPreview::Track(id) => document
                 .project
                 .tracks
@@ -701,13 +709,19 @@ pub(super) fn preview_authored_inner(
         }
         .ok_or(STALE)?
         .to_owned();
-        let input = document.project.clone();
+        let output = inner.audio.authored_preview_output();
+        let primed = match selection {
+            AuthoredPreview::Clip(id) if inner.can_prepare_audition() => {
+                inner.eager.take_clip(id, &output)
+            }
+            _ => None,
+        };
         previous_output = inner.audio.detach_audition_output();
         let (generation, cancel) = inner.begin_authored_audition(&label, start_paused)?;
         (
-            input,
+            primed,
             super::shared::ProjectMedia::capture(&inner),
-            inner.audio.authored_preview_output(),
+            output,
             inner.audio.audio_io.clone(),
             generation,
             cancel,
@@ -718,62 +732,66 @@ pub(super) fn preview_authored_inner(
     let spec = &output.0;
     let current = || state.audition.is_current(generation) && state.audition.epoch() == epoch;
     let result: Result<(), String> = (|| {
-        if let AuthoredPreview::Clip(id) = selection {
-            placements = Some(
-                super::clip_create::preview_definition(&mut input, id)
-                    .map_err(|issue| issue.message)?,
-            );
-        }
-        let prepared = oc_engine::clip_preview::prepare(
-            &input,
-            tracks.as_slice(),
-            placements.as_slice(),
-            media.root(),
-            Some(&cancel),
-        )
-        .map_err(|error| match error {
-            oc_engine::clip_preview::Error::ResourceRoot if media.path.is_some() => {
-                super::shared::ProjectMedia::MISSING_FOLDER.to_owned()
-            }
-            other => other.to_string(),
-        })?
-        .ok_or("Expected a preview selection")?;
-        if !current() {
-            return Err(STALE.into());
-        }
-        let score = prepared.score.ok_or("The selection has no audible route")?;
-        let (start, end) = prepared
-            .window_seconds
-            .ok_or("The selection has no playback range")?;
-        let frames = |seconds: f64| (seconds * f64::from(spec.sample_rate)).round();
-        let (start, end) = (frames(start), frames(end));
-        if !start.is_finite()
-            || !end.is_finite()
-            || start < 0.0
-            || end >= u64::MAX as f64
-            || start >= end
-        {
-            return Err("The selection has an invalid playback range".into());
-        }
-        let score = oc_engine::block_source::prepare_project(&score, media.for_score(&score)?)?;
-        if !current() {
-            return Err(STALE.into());
-        }
         #[cfg(test)]
         let simulated = state.audio_simulated();
         #[cfg(not(test))]
         let simulated = false;
-        let stream = audio::AudioState::open_audition_render_window(
-            &io,
-            spec,
-            Default::default(),
-            score,
-            simulated,
-            started_ns,
-            crate::first_block::StartPath::ClipPreview,
-            start as u64,
-            Some(end as u64),
-        )?;
+        let path = crate::first_block::StartPath::ClipPreview;
+        // An editor revision cannot detect an in-place edit by a sample editor.
+        // Check the file off the app lock, and snapshot the score on a miss only.
+        let primed = if let Some((worker, witness)) = primed
+            && media.matches_clip(&witness)
+        {
+            let stream = audio::AudioState::attach_audition_worker(
+                &io, spec, simulated, started_ns, path, worker,
+            )?;
+            // Device negotiation can block. The ring remains suspended while
+            // we verify that the file did not change during that interval.
+            media.matches_clip(&witness).then_some(stream)
+        } else {
+            None
+        };
+        let stream = match primed {
+            Some(stream) => stream,
+            None => {
+                let project = {
+                    let inner = state.lock_inner();
+                    if !current() || !base.matches(&inner) || inner.transaction.is_some() {
+                        return Err(STALE.into());
+                    }
+                    inner.authored.as_ref().ok_or(STALE)?.project.clone()
+                };
+                let preview = clip_focus::project_window(
+                    &project,
+                    selection,
+                    media.root(),
+                    media.path.is_some(),
+                    &cancel,
+                    spec.sample_rate,
+                )?;
+                if !current() {
+                    return Err(STALE.into());
+                }
+                let score = oc_engine::block_source::prepare_project(
+                    &preview.score,
+                    media.for_score(&preview.score)?,
+                )?;
+                if !current() {
+                    return Err(STALE.into());
+                }
+                audio::AudioState::open_audition_render_window(
+                    &io,
+                    spec,
+                    Default::default(),
+                    score,
+                    simulated,
+                    started_ns,
+                    path,
+                    preview.start,
+                    Some(preview.end),
+                )?
+            }
+        };
         let mut inner = state.lock_inner();
         if !current() || !base.matches(&inner) || inner.transaction.is_some() {
             return Err(STALE.into());
@@ -783,6 +801,10 @@ pub(super) fn preview_authored_inner(
         }
         inner.refuse_in_preview()?;
         inner.audio.install_authored_audition(stream)?;
+        inner.eager.preview_started(match selection {
+            AuthoredPreview::Clip(id) => Some(id),
+            _ => None,
+        });
         state.audition.complete(generation, started);
         Ok(())
     })();
@@ -838,6 +860,7 @@ fn play_with_take_policy(
     state: &AppState,
     starting_take: bool,
 ) -> Result<TransportSnapshot, String> {
+    let _foreground = state.eager.foreground();
     {
         let inner = state.lock_inner();
         if !starting_take {
@@ -859,6 +882,7 @@ fn play_with_take_policy(
     }
     state.transport_pause_intent.store(false, Ordering::Release);
     state.audition.cancel_all();
+    inner.eager.pause();
     let mut warnings = collect_plugin_render_warnings(&prepared.project);
     warnings.extend(prepared.warnings);
     let project = &prepared.project;
@@ -890,6 +914,7 @@ pub(super) fn pause_inner(state: &AppState) -> Result<TransportSnapshot, String>
     state.transport_pause_intent.store(true, Ordering::Release);
 
     inner.audio.pause();
+    inner.eager.pause();
     let snapshot = document_transport_snapshot(&mut inner)?;
     Ok(with_record(snapshot, &inner))
 }
@@ -908,7 +933,9 @@ pub fn transport_stop(state: State<AppState>) -> Result<TransportSnapshot, Strin
 /// The transport stops even when a take could not be committed: the recording
 /// state is cleared first, so every later Stop is an ordinary one.
 pub(crate) fn stop_inner(state: &AppState) -> Result<TransportSnapshot, String> {
+    let _foreground = state.eager.foreground();
     let mut inner = state.lock_inner();
+    inner.eager.pause();
     state.audition.cancel_all();
     state.audition_pause_intent.store(false, Ordering::Release);
 
@@ -1059,6 +1086,9 @@ pub(super) fn seek_inner(beat: f64, state: &AppState) -> Result<TransportSnapsho
     }
     audio.seek(beat, clock)?;
     let snapshot = audio.transport_snapshot(clock)?;
+    inner
+        .eager
+        .listen(AuditionPosition::Quarter(snapshot.position_beats));
     Ok(with_record(snapshot, &inner))
 }
 
@@ -1069,11 +1099,20 @@ pub fn set_loop_region(
     start_beats: Option<f64>,
     end_beats: Option<f64>,
     enabled: bool,
+    prepare_audition: Option<bool>,
     state: State<AppState>,
 ) -> Result<audio::LoopState, String> {
     let mut inner = state.lock_inner();
     let (audio, clock) = document_transport(&mut inner)?;
-    audio.set_loop_region(start_beats, end_beats, enabled, clock)
+    let region = audio.set_loop_region(start_beats, end_beats, enabled, clock)?;
+    match (region.start_beats, region.end_beats) {
+        (Some(start), Some(end)) if prepare_audition == Some(true) => {
+            inner.eager.select(start, end)
+        }
+        (None, None) => inner.eager.clear_selection(),
+        _ => {}
+    }
+    Ok(region)
 }
 
 /// Set or clear the punch range, in beats. A take keeps only the notes whose
@@ -1120,6 +1159,9 @@ pub(super) fn transport_state_inner(state: &AppState) -> Result<TransportSnapsho
     let mut snapshot = document_transport_snapshot(&mut inner)?;
     let mut audition = state.audition.snapshot();
     inner.audio.fill_audition_snapshot(&mut audition);
+    if audition.finished {
+        inner.eager.preview_finished();
+    }
     snapshot.audition = Some(audition);
     snapshot.project = take.finish(&inner);
     let snapshot = with_record(snapshot, &inner);

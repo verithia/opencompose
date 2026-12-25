@@ -28,6 +28,14 @@ pub(crate) fn project_transport(
         .expect("render timing preflight must succeed")
 }
 
+/// These events can require an instrument even without an audio clip.
+pub(super) fn instrument_event(event: &MidiEvent) -> bool {
+    matches!(
+        event.event,
+        MidiMessage::NoteOn { .. } | MidiMessage::NoteOff { .. } | MidiMessage::NativeVoice(_)
+    )
+}
+
 pub(super) fn group_tracks_by_preset(
     project: &Project,
     track_indices: &[usize],
@@ -375,7 +383,7 @@ pub fn validate_aux_sends(project: &Project) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) type NativeStateStamps = HashMap<PathBuf, (u64, std::time::SystemTime)>;
+pub(super) type NativeStateStamps = HashMap<PathBuf, oc_audio::bounded_file::FileStamp>;
 
 pub(super) fn native_states_current(stamps: &NativeStateStamps) -> bool {
     stamps
@@ -383,13 +391,23 @@ pub(super) fn native_states_current(stamps: &NativeStateStamps) -> bool {
         .all(|(path, stamp)| native_state_stamp(path).as_ref() == Ok(stamp))
 }
 
-pub(super) fn native_state_stamp(path: &Path) -> Result<(u64, std::time::SystemTime), String> {
-    let metadata =
-        std::fs::metadata(path).map_err(|e| format!("OpenSynth state {}: {e}", path.display()))?;
-    Ok((
-        metadata.len(),
-        metadata.modified().map_err(|e| e.to_string())?,
-    ))
+impl RenderCache {
+    pub(super) fn render_states_current(&self, stamps: &NativeStateStamps) -> bool {
+        if self.eager_audition {
+            stamps.iter().all(|(path, stamp)| {
+                oc_audio::bounded_file::FileStamp::read_path_metadata(path)
+                    .is_ok_and(|current| current == *stamp)
+            })
+        } else {
+            native_states_current(stamps)
+        }
+    }
+}
+
+pub(super) fn native_state_stamp(path: &Path) -> Result<oc_audio::bounded_file::FileStamp, String> {
+    crate::media_cache::media_key(path)?
+        .version
+        .ok_or_else(|| format!("Cannot verify resource identity: {}", path.display()))
 }
 
 /// Copy `frames` interleaved stereo samples starting at `start_sample`.
@@ -441,6 +459,7 @@ pub(super) fn track_clip_fingerprint(
 /// version digest only, so it still excludes the absolute parent path.
 pub(super) struct ClipMediaVersions<'project, 'root> {
     root: Option<&'root std::path::Path>,
+    ready_stamps: Option<&'root NativeStateStamps>,
     versions: HashMap<&'project str, Option<u64>>,
 }
 
@@ -448,18 +467,25 @@ impl<'project, 'root> ClipMediaVersions<'project, 'root> {
     pub(super) fn new(root: Option<&'root std::path::Path>) -> Self {
         Self {
             root,
+            ready_stamps: None,
             versions: HashMap::new(),
         }
+    }
+
+    pub(super) fn with_ready_stamps(mut self, stamps: &'root NativeStateStamps) -> Self {
+        self.ready_stamps = Some(stamps);
+        self
     }
 
     fn version(&mut self, file: &'project str) -> Option<u64> {
         *self.versions.entry(file).or_insert_with(|| {
             use std::hash::{Hash, Hasher};
 
-            let stamp = crate::audio_clip::resolve_path(file, self.root)
-                .and_then(|path| crate::media_cache::media_key(&path))
-                .ok()?
-                .version?;
+            let path = crate::audio_clip::resolve_path(file, self.root).ok()?;
+            let stamp = match self.ready_stamps {
+                Some(stamps) => *stamps.get(&path)?,
+                None => crate::media_cache::media_key(&path).ok()?.version?,
+            };
             let mut identity = std::hash::DefaultHasher::new();
             stamp.hash(&mut identity);
             Some(identity.finish())

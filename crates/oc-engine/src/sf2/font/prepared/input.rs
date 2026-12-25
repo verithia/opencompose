@@ -737,12 +737,11 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         let make_font = || {
             let mut font = SoundFont::parse(&bytes).unwrap();
-            font.presets.push(Preset {
-                name: "Second program".into(),
-                bank: 0,
-                program: 1,
-                zones: font.presets[0].zones.clone(),
-            });
+            let mut second = font.presets[0].clone();
+            second.name = "Second program".into();
+            second.bank = 0;
+            second.program = 1;
+            font.presets.push(second);
             Arc::new(font)
         };
         let first = make_font();

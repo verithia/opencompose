@@ -20,10 +20,7 @@ use crate::vocal_analysis::{ClipAnalysis, VocalAnalysisKey};
 use crate::vocal_snap;
 
 /// Bump when any change here can move a baked harmony sample.
-///
-/// The lead's [`crate::vocal_tune::BAKE_VERSION`] stays where it is: a harmony
-/// edit must not invalidate the lead's bake, and the tune bake did not change.
-pub const HARMONY_VERSION: u32 = 2;
+pub const HARMONY_VERSION: u32 = 3;
 /// A harmony this far from the lead note is refused: the shifter stops there.
 pub const MAX_INTERVAL_CENTS: f64 = vocal_shift::MAX_SHIFT_CENTS as f64;
 /// Glide into a note's shift when the clip has no `@vocal_tune` to inherit.
@@ -222,26 +219,9 @@ pub fn harmony_curve(
 ) -> Result<ShiftCurve, String> {
     let rate = f64::from(sample_rate);
     let ramp = (plan.retune_seconds(tune).max(0.0) * rate).round() as usize;
-    let mut segments = Vec::with_capacity(plan.notes.len());
-    let mut cursor = 0usize;
-    for note in &plan.notes {
-        let start = ((note.start_s * rate).round().max(0.0) as usize).max(cursor);
-        let end = (note.end_s * rate).round().max(0.0) as usize;
-        let end = end.min(frames);
-        if end <= start + 1 {
-            continue;
-        }
-        cursor = end;
-        segments.push((
-            ShiftSegment {
-                start,
-                end,
-                cents: note.shift_cents as f32,
-                formant_cents: 0.0,
-            },
-            Some(ramp),
-        ));
-    }
+    let segments: Vec<_> = note_segments(plan, frames, sample_rate)
+        .map(|segment| (segment, Some(ramp)))
+        .collect();
     ShiftCurve::from_ramped_segments(frames, &segments)
         .map_err(|error| format!("harmony shift curve: {error}"))
 }
@@ -265,18 +245,23 @@ fn spans_rms(samples: &[f32], spans: &[(usize, usize)]) -> f64 {
     (energy / count as f64).sqrt()
 }
 
-/// Frame spans the voice covers, one per resolved note.
-fn note_spans(plan: &HarmonyPlan, frames: usize, sample_rate: u32) -> Vec<(usize, usize)> {
+/// Renderable frame bounds, in note order, including any unison targets.
+fn note_segments(
+    plan: &HarmonyPlan,
+    frames: usize,
+    sample_rate: u32,
+) -> impl Iterator<Item = ShiftSegment> + '_ {
     let rate = f64::from(sample_rate);
-    plan.notes
-        .iter()
-        .filter_map(|note| {
-            let start = (note.start_s * rate).round().max(0.0) as usize;
-            let end = (note.end_s * rate).round().max(0.0) as usize;
-            let end = end.min(frames);
-            (end > start + 1).then_some((start, end))
-        })
-        .collect()
+    let mut cursor = 0;
+    plan.notes.iter().filter_map(move |note| {
+        let start = ((note.start_s * rate).round() as usize).clamp(cursor, frames);
+        let end = ((note.end_s * rate).round() as usize).clamp(start, frames);
+        if end - start <= 1 {
+            return None;
+        }
+        cursor = end;
+        Some(ShiftSegment::new(start, end, note.shift_cents as f32))
+    })
 }
 
 /// Scale the voice so its RMS over the notes sits `level_db` below the lead's.
@@ -318,6 +303,15 @@ impl HarmonyKey {
         plan: &HarmonyPlan,
         tuned_pcm: Option<&[f32]>,
     ) -> Self {
+        Self::for_measured(lead, harmony, plan, tuned_pcm.map(pcm_digest))
+    }
+
+    fn for_measured(
+        lead: crate::vocal_tune::BakeKey,
+        harmony: &VocalHarmony,
+        plan: &HarmonyPlan,
+        tuned_pcm: Option<[u8; 16]>,
+    ) -> Self {
         let mut key = Self::new(lead, harmony);
         let mut stamp = Md5::new();
         stamp.update(key.voice.to_le_bytes());
@@ -330,14 +324,8 @@ impl HarmonyKey {
         // Reference-tuned or inherited lead decisions can change the input
         // without changing its original analysis stamp.
         stamp.update([u8::from(tuned_pcm.is_some())]);
-        if let Some(samples) = tuned_pcm {
-            if cfg!(target_endian = "little") {
-                stamp.update(bytemuck::cast_slice::<f32, u8>(samples));
-            } else {
-                for sample in samples {
-                    stamp.update(sample.to_bits().to_le_bytes());
-                }
-            }
+        if let Some(digest) = tuned_pcm {
+            stamp.update(digest);
         }
         key.voice = u64::from_le_bytes(stamp.finalize()[..8].try_into().expect("MD5 digest"));
         key
@@ -361,6 +349,18 @@ impl HarmonyKey {
     pub fn dir_name(&self) -> String {
         self.lead.dir_name()
     }
+}
+
+fn pcm_digest(samples: &[f32]) -> [u8; 16] {
+    let mut digest = Md5::new();
+    if cfg!(target_endian = "little") {
+        digest.update(bytemuck::cast_slice::<f32, u8>(samples));
+    } else {
+        for sample in samples {
+            digest.update(sample.to_bits().to_le_bytes());
+        }
+    }
+    digest.finalize().into()
 }
 
 /// The fields that shape the baked voice. `pan` is a mix-time balance, so it is
@@ -414,6 +414,9 @@ pub(crate) fn render_harmony_window_with_key(
     };
     let owned: Vec<f32>;
     let (key, window): (VocalAnalysisKey, &[f32]) = match lead {
+        Some((key, _)) if key.stretch.target_rate != sample_rate => {
+            return Err("the lead playback rate does not match the harmony rate".into());
+        }
         Some((key, window)) => (key.clone(), window),
         None => {
             let (key, window) =
@@ -434,25 +437,17 @@ pub(crate) fn render_harmony_window_with_key(
             harmony.name, clip.name, harmony.interval
         ));
     }
-    let analysis = crate::vocal_analysis::analyze_clip(
-        project,
-        clip,
-        sample_rate,
-        root,
-        &oc_dsp::vocal_analysis::DetectorParams::default(),
-        None,
-    )?;
-    let mut input_analysis = key.clone();
-    input_analysis.detector = analysis.key.detector.clone();
-    if analysis.key.stamp() != input_analysis.stamp() {
-        return Err("The input changed during harmony analysis".into());
-    }
+    let tuned_pcm = lead.map(|(_, samples)| pcm_digest(samples));
+    let analysis_key = key.clone().with_tuned_pcm(tuned_pcm);
+    // A new lead pitch or timing changes both the input and the scale degree
+    // that determines the voice. Measure the exact samples passed to PSOLA.
+    let analysis = crate::vocal_analysis::analyze_window(project, clip, analysis_key, window)?;
     let plan = resolve_harmony(project, clip, harmony, &analysis)?;
-    let bake_key = HarmonyKey::for_resolved(
+    let bake_key = HarmonyKey::for_measured(
         crate::vocal_tune::BakeKey::new(key.clone(), tune.unwrap_or(&VocalTune::default()), None),
         harmony,
         &plan,
-        lead.map(|(_, samples)| samples),
+        tuned_pcm,
     );
     let frames = window.len() / 2;
     let cached = shared_path(&bake_key, &clip.name);
@@ -466,11 +461,20 @@ pub(crate) fn render_harmony_window_with_key(
     }
     let curve = harmony_curve(frames, sample_rate, &plan, tune)?;
     let mut config = ShiftConfig::new(sample_rate);
-    config.ramp_frames =
-        (plan.retune_seconds(tune).max(0.0) * f64::from(sample_rate)).round() as usize;
-    let output = vocal_shift::shift(window, 2, sample_rate, &curve, &config)
+    let glide = (plan.retune_seconds(tune).max(0.0) * f64::from(sample_rate)).round() as usize;
+    config.ramp_frames = glide.max(config.crossfade_frames);
+    let segments: Vec<_> = note_segments(&plan, frames, sample_rate).collect();
+    let unison: Vec<_> = segments
+        .iter()
+        .filter(|segment| segment.cents == 0.0)
+        .map(|segment| (segment.start, segment.end))
+        .collect();
+    let output = vocal_shift::shift_voice(window, sample_rate, &curve, &unison, &config)
         .map_err(|error| format!("@vocal_harmony '{}': {error}", harmony.name))?;
-    let spans = note_spans(&plan, frames, sample_rate);
+    let spans: Vec<_> = segments
+        .iter()
+        .map(|segment| (segment.start, segment.end))
+        .collect();
     let gain = level_gain(window, &output.samples, &spans, harmony.level_db);
     let mut samples = output.samples;
     for sample in &mut samples {

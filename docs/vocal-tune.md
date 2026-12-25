@@ -50,6 +50,8 @@ Set defaults on the sub-block. Individual notes override them with `=` attribute
 
 Put `harmony:` alongside `tune:`. In a diatonic scale, `interval: 2` moves up two scale steps, giving a third. Negative intervals move down. Choose the voice's level with `vol:` and separate it from the lead with `pan:`. Formatting also accepts `level:` as the harmony level.
 
+Harmony follows the pitch and timing you give the tuned lead. The added voice is silent outside accepted voiced notes.
+
 ## Choosing automatic targets
 
 Use an isolated monophonic recording. Align the guide and take on the project timeline before using a reference. A guide an octave away can still give a useful pitch class. A rest in the guide leaves the scale to decide. Give the scale explicitly if you want a stable key across all uses.

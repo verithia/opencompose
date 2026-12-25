@@ -94,6 +94,7 @@
 pub mod font;
 pub mod generator;
 pub mod modulation;
+mod note_index;
 mod player;
 pub mod progress;
 pub mod riff;

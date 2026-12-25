@@ -43,6 +43,8 @@ pub(super) enum ScopedRenderError {
     Cancelled,
     #[error("No events to render")]
     Empty,
+    #[error("Requested prefix exceeds the proven source lookahead")]
+    UnprovenPrefix,
     #[error("{0}")]
     PcmBudget(String),
     #[error("{0}")]
@@ -80,7 +82,9 @@ pub(super) enum RenderedMaster {
 #[derive(Default)]
 struct PreparedInputs {
     state_files: VstStateFiles,
+    synth_assets: source_horizon::SynthAssets,
     master: Option<Box<master::MasterIdentity>>,
+    sample_pool: Arc<Mutex<oc_synth::sampler::SamplePool>>,
 }
 
 impl RenderCache {
@@ -137,6 +141,12 @@ impl RenderCache {
         let root = self.resource_root.clone();
         let clips = clips_by_track(project);
         let mut media = ClipMediaVersions::new(root.as_deref());
+        let eager_media = self.eager_media.clone();
+        let empty_stamps = NativeStateStamps::new();
+        if self.eager_audition {
+            media =
+                media.with_ready_stamps(eager_media.as_ref().map_or(&empty_stamps, |m| &m.stamps));
+        }
         for (index, track) in project.tracks.iter().enumerate() {
             let fingerprint = fingerprint_with_media(
                 project,
@@ -191,8 +201,14 @@ impl RenderCache {
                 return Err(error.to_string().into());
             }
         }
-        let prefix = matches!(pass.scope, RenderScope::Prefix(..));
+        let prefix = matches!(pass.scope, RenderScope::Prefix { .. });
         let mut inputs = PreparedInputs::default();
+        if self.eager_audition {
+            inputs.sample_pool = self.eager_media.as_ref().map_or_else(
+                || Arc::new(Mutex::new(oc_synth::sampler::SamplePool::ready_kit_pool())),
+                |media| Arc::clone(&media.kits),
+            );
+        }
         let result = self.render_scoped_inner(
             project,
             soundfont_path,
@@ -205,6 +221,9 @@ impl RenderCache {
             self.discard_cached_pcm();
         } else {
             self.vst_state_files = inputs.state_files;
+            if !matches!(result, Ok(RenderedMaster::Reused)) {
+                self.remember_ready_media(project, sample_rate, &inputs.sample_pool);
+            }
             if prefix || matches!(result, Ok(RenderedMaster::Cached | RenderedMaster::Reused)) {
                 self.master_identity = inputs.master;
             }
@@ -316,7 +335,7 @@ impl RenderCache {
         };
         // The outer full pass prepared the request owners. Reapplying their
         // state between batches would reset prior MIDI and controller history.
-        if batch.is_none() {
+        if batch.is_none() && !self.eager_audition {
             super::clap_prepare::prepare_clap_render_owners(
                 lane_project,
                 plugin_instances,
@@ -336,13 +355,18 @@ impl RenderCache {
             && self.stem_capture.is_none()
             && self.stem_block_sink.is_none()
             && plugin_instances.is_empty();
-        let cache_prefix = matches!(scope, RenderScope::Prefix(..))
+        let cache_prefix = matches!(scope, RenderScope::Prefix { .. })
             && plugin_instances.is_empty()
             && master::native_master(project, true);
         // The outer spill pass validated the same lanes and owns their
         // dependencies. A PCM batch has no independently reusable output.
         let mut sampler_files = None;
-        if batch.is_none() {
+        if batch.is_none() && self.eager_audition {
+            self.native_state_stamps = self
+                .eager_media
+                .as_ref()
+                .map_or_else(NativeStateStamps::new, |media| media.stamps.clone());
+        } else if batch.is_none() {
             let (stamps, files) = self.native_resources(
                 project,
                 lane_project,
@@ -519,8 +543,8 @@ impl RenderCache {
         } else {
             let performance =
                 prepare_performance_tracks(lane_project, sample_rate, plugin_instances)?;
-            let events = interpret::try_interpret_render_at(
-                &note_source_project(lane_project),
+            let events = interpret::try_interpret_source_at(
+                lane_project,
                 &settings,
                 self.resource_root.as_deref(),
             )?;
@@ -545,7 +569,7 @@ impl RenderCache {
             )));
             return Ok(RenderedMaster::Owned(Vec::new()));
         }
-        // Static origin mixes need only the future source frames consumed by
+        // Eligible origin mixes need only the future source frames consumed by
         // master latency compensation. Keep the same graph for the mix, then
         // finish its input delays when the instruments report their latency.
         let mut prefix_graph = None;
@@ -553,18 +577,109 @@ impl RenderCache {
         let tap_request;
         let mut requested_taps = None;
         let prefix_request;
-        let scope = if let RenderScope::Prefix(request, end) = scope
-            && request.start_sample == 0
-            && spill::eligible(project)
+        let scope = if let RenderScope::Prefix {
+            audition,
+            window,
+            end,
+            terminal,
+        } = scope
+            && window.start_sample == 0
+            && (!terminal || cache_prefix)
+            && (spill::exact_prefix(project)
+                || (audition.is_some() && cache_prefix && self.can_spool_mix(project)))
         {
             let graph = self.graph_for(project, sample_rate, None)?;
             let latency = u64::from(graph.master_chain.latency_samples());
-            prefix_request = RangeRenderRequest {
-                end_sample: end.saturating_add(latency).min(request.end_sample),
-                ..request.clone()
-            };
+            let needed = end.saturating_add(latency);
+            // Source inserts run outside the mixer. Never assume an unknown
+            // processor starts from silence, or guess its latency from a tail.
+            if let Some(start) = audition
+                && cache_prefix
+                && self.can_spool_mix(project)
+                && self.spill_retain_window.is_some()
+                && source_chains.iter().all(|chain| chain.effects.is_empty())
+                && let Some(plan) = graph.audition_plan(start, end)
+                && plan.end == needed
+                && plan.end <= window.end_sample
+            {
+                self.spill_retain_window = Some((start as usize)..(end as usize));
+                self.audition_plan = Some(plan);
+            }
+            if self.eager_audition {
+                let Some(plan) = &self.audition_plan else {
+                    log::debug!("Eager audition refused by graph demand admission");
+                    return Err(ScopedRenderError::UnprovenPrefix);
+                };
+                let output_frames = end - audition.expect("admitted eager audition start");
+                let history_frames = (plan.end - plan.start).saturating_sub(output_frames);
+                let limit = u64::from(sample_rate) * window::EAGER_HISTORY_SECONDS;
+                if history_frames > limit {
+                    log::debug!(
+                        "Eager audition refused by graph replay limit ({history_frames} > {limit} frames)"
+                    );
+                    return Err(ScopedRenderError::UnprovenPrefix);
+                }
+            }
+            if self.audition_plan.is_none() && !spill::exact_prefix(project) {
+                return Err(ScopedRenderError::UnprovenPrefix);
+            }
+            if terminal && self.audition_plan.is_none() {
+                // The content boundary can include muted clips or authored
+                // rests. Check the played program's minimum horizon before
+                // truncating events or spending work on any source PCM.
+                let last_event = all_events
+                    .iter()
+                    .filter(|event| performance[event.track_index].is_none())
+                    .map(|event| event.time_samples)
+                    .chain(
+                        performance
+                            .iter()
+                            .flatten()
+                            .filter_map(|commands| commands.last().map(|event| event.sample)),
+                    )
+                    .max();
+                let audio_end = crate::audio_clip::project_end_frame(project, sample_rate)?;
+                let arrangement_end =
+                    oc_dsl::arrangement::playback_floor_sample(project, sample_rate)?;
+                let horizon = source_horizon::render_horizon(source_horizon::SourceHorizon {
+                    ends: &[last_event.unwrap_or(0)],
+                    tails: &[0],
+                    audio_end,
+                    fallback_tail: u64::from(sample_rate) * u64::from(DEFAULT_RENDER_TAIL_SECONDS),
+                    minimum_end: ((self.minimum_duration_seconds * f64::from(sample_rate)).ceil()
+                        as u64)
+                        .max(arrangement_end),
+                })?;
+                // The full scope can be empty even when a minimum duration
+                // is set. Do not let the prefix synthesize its own horizon.
+                if needed > horizon
+                    || needed > window.end_sample
+                    || (last_event.is_none() && audio_end == 0 && arrangement_end == 0)
+                {
+                    return Err(ScopedRenderError::UnprovenPrefix);
+                }
+            }
+            self.prefix_width_inputs = Some(WidthInputs::new(&graph));
             prefix_graph = Some(graph);
-            RenderScope::Window(&prefix_request)
+            if terminal && self.audition_plan.is_some() {
+                // Only the mix is windowed. Use the same event admission,
+                // instrument tails and source horizon as an entire project.
+                // This is a scratch render, never a reusable full master.
+                RenderScope::Full
+            } else {
+                prefix_request = RangeRenderRequest {
+                    end_sample: needed.min(window.end_sample),
+                    ..window.clone()
+                };
+                RenderScope::Window(&prefix_request)
+            }
+        } else if matches!(scope, RenderScope::Prefix { terminal: true, .. })
+            || self.eager_audition && matches!(scope, RenderScope::Prefix { .. })
+        {
+            if self.eager_audition {
+                log::debug!("Eager audition refused by native prefix admission");
+            }
+            return Err(ScopedRenderError::UnprovenPrefix);
         } else if let RenderScope::TrackTaps(taps) = scope {
             let graph = self.graph_for(project, sample_rate, None)?;
             tap_sources = taps.tracks.to_vec();
@@ -596,13 +711,20 @@ impl RenderCache {
         } else {
             scope
         };
+        // Source batches keep the origin prefix's lookahead boundary. The
+        // SoundFont job can still consume the complete lane for width evidence.
+        let prefix_end = prefix_graph
+            .as_ref()
+            .and(scope.window())
+            .map(|window| window.end_sample)
+            .or_else(|| batch.and_then(|program| program.prefix_end));
         // Certify the whole authored source program before a window truncates
         // its events. The actual prepared instrument owns the proof.
         let prepared;
         let source_proof_plan = if let Some(program) = batch {
             program.proofs
         } else {
-            let mut programs = if scope.window().is_some() {
+            let mut programs = if scope.window().is_some() || self.audition_plan.is_some() {
                 super::window::mono_proof::source_programs(&all_events, num_lanes)
             } else {
                 vec![None; num_lanes]
@@ -699,15 +821,27 @@ impl RenderCache {
             scope.end_sample - scope.start_sample
         } else {
             let mut ends = vec![0; num_lanes];
+            let mut active_lanes = vec![false; num_lanes];
             for event in &all_events {
                 let end = ends
                     .get_mut(event.track_index)
                     .ok_or("instrument horizon event lane out of range")?;
                 *end = (*end).max(event.time_samples);
+                active_lanes[event.track_index] = true;
             }
-            for (end, commands) in ends.iter_mut().zip(&performance) {
+            for (lane, (end, commands)) in ends.iter_mut().zip(&performance).enumerate() {
                 if let Some(last) = commands.as_ref().and_then(|commands| commands.last()) {
                     *end = (*end).max(last.sample);
+                    active_lanes[lane] = true;
+                }
+            }
+            if let Some(tracks) = scope.tracks() {
+                let mut selected = vec![false; num_tracks];
+                for &track in tracks {
+                    selected[track] = true;
+                }
+                for (active, &target) in active_lanes.iter_mut().zip(targets) {
+                    *active &= selected[target];
                 }
             }
             #[cfg(test)]
@@ -724,6 +858,12 @@ impl RenderCache {
                 InstrumentTailProbes {
                     vst3: self.vst3_tail_probe,
                     vst2: self.vst2_tail_probe,
+                    synth: Some(source_horizon::SynthHorizonContext {
+                        assets: &mut inputs.synth_assets,
+                        active_lanes: &active_lanes,
+                        kit_pool: (self.capture_foreground_media.is_some() || self.eager_audition)
+                            .then_some(inputs.sample_pool.as_ref()),
+                    }),
                 },
             )?;
             // Tail probes have admitted the same state files required by
@@ -742,9 +882,27 @@ impl RenderCache {
                     .max(arrangement_end),
             })?
         };
+        let (total_frames, prefix_end) = if let Some(plan) = &mut self.audition_plan {
+            // A terminal audition still needs the same width evidence as a
+            // prefix. Only the mixer can contribute beyond the source end.
+            let frames = plan.limit_sources(total_frames);
+            (frames, Some(frames))
+        } else {
+            (total_frames, prefix_end)
+        };
         self.duration_seconds = total_frames as f64 / sample_rate as f64;
         let total_samples = usize::try_from(total_frames)
             .map_err(|_| "instrument tail render length exceeds platform size".to_string())?;
+
+        let tail_end = if scope.window().is_some() || prefix_end.is_some() {
+            // A guarded prefix already covers every frame this pass will read.
+            total_samples
+        } else if let Some(taps) = requested_taps {
+            // An exact tap can reach into the tail beyond the source horizon.
+            usize::try_from(taps.start.saturating_add(taps.frames as u64)).unwrap_or(usize::MAX)
+        } else {
+            usize::MAX
+        };
 
         // Source lanes and cached track PCM can coexist while their outputs
         // are folded. Include each independently captured auxiliary pair.
@@ -778,7 +936,10 @@ impl RenderCache {
         let mut extra_frames = Vec::with_capacity(num_lanes);
         for (&track, chain) in targets.iter().zip(&source_chains) {
             let extra = u64::from(chain.latency_samples())
-                .checked_add(bounded_tail_samples(chain.tail_samples(), sample_rate))
+                .checked_add(
+                    bounded_tail_samples(chain.tail_samples(), sample_rate)
+                        .min(tail_end.saturating_sub(total_samples) as u64),
+                )
                 .ok_or("Source insert render length overflow")?;
             // Direct clips decode straight into the already charged track
             // buffer. They have no separate instrument or insert lane PCM.
@@ -793,7 +954,25 @@ impl RenderCache {
             }
             extra_frames.push(extra);
         }
-        let mut source_memory = PcmBudget::default();
+        let mut source_memory = if self.eager_audition {
+            self.mix_pcm_budget
+        } else {
+            PcmBudget::default()
+        };
+        let synth_assets = batch
+            .and_then(|program| program.synth_assets)
+            .unwrap_or(&inputs.synth_assets);
+        synth_assets
+            .admit(&mut source_memory)
+            .map_err(ScopedRenderError::PcmBudget)?;
+        if let Some(program) = batch {
+            for (track, cost) in track_frames.iter_mut().enumerate() {
+                *cost = program.retained_frames(track, total_samples, *cost);
+            }
+            source_memory
+                .stereo(program.spool_frames, 1)
+                .map_err(ScopedRenderError::PcmBudget)?;
+        }
         if matches!(scope, RenderScope::DirectClips(..)) {
             direct_audio::admit_width_probes(
                 &mut source_memory,
@@ -808,10 +987,11 @@ impl RenderCache {
                 .map_err(ScopedRenderError::PcmBudget)?;
         }
         let reserved = source_memory;
-        if let Err(error) = track_frames
+        let admission = track_frames
             .iter()
-            .try_for_each(|&frames| source_memory.stereo(frames, 1))
-        {
+            .try_for_each(|&frames| source_memory.stereo(frames, 1));
+        // The same bounded block mixer serves sparse seeks and PCM spill.
+        if admission.is_err() || self.audition_plan.is_some() {
             let spillable_prefix = self.spill_retain_window.is_some()
                 && scope
                     .tracks()
@@ -826,6 +1006,25 @@ impl RenderCache {
                 if scope.is_full() && self.master_only() {
                     return Ok(RenderedMaster::Reused);
                 }
+                let mut program = spill::Program::new(
+                    lane_project,
+                    targets,
+                    spill::Inputs {
+                        events: all_events,
+                        performance,
+                        chains: source_chains,
+                    },
+                    source_proof_plan,
+                    num_tracks,
+                )
+                .with_synth_assets(&inputs.synth_assets)
+                .with_sample_pool(Arc::clone(&inputs.sample_pool))
+                .with_prefix_end(prefix_end.filter(|_| requested_taps.is_none()));
+                if self.eager_audition {
+                    let limit = u64::from(sample_rate) * window::EAGER_HISTORY_SECONDS * 64;
+                    program.eager_work_budget = Some(std::sync::Mutex::new(limit as f64));
+                }
+                let mut mix = None;
                 let batches = if requested_taps.is_some() {
                     let mut batches = spill::batches::plan_with_budget(
                         lane_project,
@@ -840,35 +1039,87 @@ impl RenderCache {
                     batches.retain(|batch| !batch.is_empty());
                     batches
                 } else {
+                    // Account for repeated sources before batching. They read
+                    // the owner's spool spans and hold no additional lane PCM.
+                    let graph = match prefix_graph.take() {
+                        Some(graph) => graph,
+                        None => self.graph_for(project, sample_rate, None)?,
+                    };
+                    let prepared = spill::PreparedMix::new(
+                        &mut program,
+                        project,
+                        graph,
+                        total_samples,
+                        self.audition_plan.as_ref().map(|p| p.tracks.as_slice()),
+                        cancel.as_ref(),
+                    )?;
+                    if self.eager_audition
+                        && !prepared.admits_eager_sources(
+                            project,
+                            &program,
+                            sample_rate,
+                            total_frames,
+                            self.spill_retain_window
+                                .as_ref()
+                                .map_or(0, |w| w.len() as u64),
+                        )
+                    {
+                        return Err(ScopedRenderError::UnprovenPrefix);
+                    }
                     let costs: Vec<_> = track_frames
                         .iter()
                         .enumerate()
                         .map(|(track, &frames)| {
                             let def = &project.tracks[track];
-                            if spill::is_direct_audio_clip_track(def)
+                            if prepared.borrows_pcm(track)
+                                || spill::is_direct_audio_clip_track(def)
                                 || spill::is_direct_drumkit_track(project, def)
                             {
                                 0
                             } else {
-                                frames
+                                program.retained_frames(track, total_samples, frames)
                             }
                         })
                         .collect();
-                    spill::batches::plan(lane_project, targets, &costs)
-                        .map_err(ScopedRenderError::PcmBudget)?
+                    mix = Some(prepared);
+                    if let Some(seek) = &self.audition_plan {
+                        // Keep at most one quarter of the offline PCM allowance
+                        // for the shared sparse spool. Reserve the same space
+                        // in the admission plan and every executing batch.
+                        let mut budget = reserved;
+                        let limit = crate::render_memory::MAX_OFFLINE_PCM_BYTES
+                            / (4 * size_of::<[f32; 2]>());
+                        let capacity = seek.tracks.iter().fold(0usize, |sum, r| {
+                            sum.saturating_add(r.end.saturating_sub(r.start) as usize)
+                                .min(limit)
+                        });
+                        if budget.stereo(capacity, 1).is_ok()
+                            && let Ok(batches) = spill::batches::plan_with_budget(
+                                lane_project,
+                                targets,
+                                &costs,
+                                budget,
+                            )
+                        {
+                            program.spool_frames = capacity;
+                            batches
+                        } else {
+                            spill::batches::plan_with_budget(
+                                lane_project,
+                                targets,
+                                &costs,
+                                reserved,
+                            )
+                            .map_err(ScopedRenderError::PcmBudget)?
+                        }
+                    } else {
+                        spill::batches::plan(lane_project, targets, &costs)
+                            .map_err(ScopedRenderError::PcmBudget)?
+                    }
                 };
                 let plan = spill::Plan {
-                    program: spill::Program::new(
-                        lane_project,
-                        targets,
-                        spill::Inputs {
-                            events: all_events,
-                            performance,
-                            chains: source_chains,
-                        },
-                        source_proof_plan,
-                        num_tracks,
-                    ),
+                    program,
+                    mix,
                     frames: total_frames,
                     batches,
                     plugins: plugin_instances,
@@ -887,12 +1138,20 @@ impl RenderCache {
                 }
                 let master =
                     self.render_spilled_mix(requested_project, project, soundfont_path, plan)?;
+                if self.audition_plan.is_some()
+                    && self.track_source_latencies.iter().any(|&v| v != 0)
+                {
+                    return Err(ScopedRenderError::UnprovenPrefix);
+                }
                 if scope.is_full() {
                     return Ok(self.retain_spilled_master(master, target));
                 }
                 return Ok(RenderedMaster::Owned(master));
             }
-            return Err(ScopedRenderError::PcmBudget(error));
+            return Err(admission.err().map_or(
+                ScopedRenderError::UnprovenPrefix,
+                ScopedRenderError::PcmBudget,
+            ));
         }
         if scope.is_full() && self.pattern_previews {
             let preview_start = std::time::Instant::now();
@@ -908,10 +1167,6 @@ impl RenderCache {
         // Split events by source lane. Interpretation runs over the lane
         // project, so its track index is already a lane index.
         let mut events_by_track: Vec<Vec<&MidiEvent>> = vec![Vec::new(); num_lanes];
-        let prefix_end = prefix_graph
-            .as_ref()
-            .and(scope.window())
-            .map(|window| window.end_sample);
         let mut future = if prefix_end.is_some() {
             vec![Vec::new(); num_lanes]
         } else {
@@ -1055,14 +1310,9 @@ impl RenderCache {
             let has_audio_clips = audio
                 .get(track.name.as_str())
                 .is_some_and(|clips| clips.iter().any(|clip| !clip.muted));
-            let has_musical_events = events_by_track[i].iter().any(|event| {
-                matches!(
-                    event.event,
-                    MidiMessage::NoteOn { .. }
-                        | MidiMessage::NoteOff { .. }
-                        | MidiMessage::NativeVoice(_)
-                )
-            });
+            let has_musical_events = events_by_track[i]
+                .iter()
+                .any(|event| instrument_event(event));
             if !(has_musical_events
                 || performance[i].is_some()
                 || has_audio_clips
@@ -1112,6 +1362,31 @@ impl RenderCache {
             }
         }
 
+        // Width witnesses never mix a master. Preserve the reference timeline
+        // even when source symmetry proves the width before mixing.
+        let prove_mono = if scope.widths_only() {
+            let reference = self
+                .width_reference
+                .as_ref()
+                .ok_or("missing width timeline reference")?;
+            let selected = selected.unwrap_or_default();
+            for index in 0..num_tracks {
+                if !selected.contains(&index) {
+                    self.track_source_latencies[index] =
+                        reference.source_latencies.get(index).copied().unwrap_or(0);
+                    self.track_source_tails[index] =
+                        reference.source_tails.get(index).copied().unwrap_or(0);
+                }
+            }
+            reference.preserves_mono
+                && selected.iter().all(|&index| {
+                    !audio.contains_key(project.tracks[index].name.as_str())
+                        && self.aux_pairs[index].is_empty()
+                })
+        } else {
+            false
+        };
+
         // Build parallel render jobs for SoundFont tracks
         let mut font_groups = std::collections::BTreeMap::<PathBuf, Vec<usize>>::new();
         for i in soundfont_tracks {
@@ -1120,6 +1395,9 @@ impl RenderCache {
                 .as_ref()
                 .and_then(|name| lane_project.presets.iter().find(|p| &p.name == name));
             let declared = preset.and_then(|p| p.file.as_deref());
+            if self.eager_audition && declared.is_some() {
+                return Err(ScopedRenderError::UnprovenPrefix);
+            }
             let path = if let Some(file) = declared {
                 let path = Path::new(file);
                 if path.is_absolute() {
@@ -1142,7 +1420,7 @@ impl RenderCache {
             }
             // A declared file that is not there is a project defect, not an I/O
             // accident: name the track, the preset and the path it wanted.
-            if !path.is_file() {
+            if !self.eager_audition && !path.is_file() {
                 return Err(match declared {
                     Some(file) => {
                         // A relative declaration only tells the reader where to
@@ -1172,7 +1450,16 @@ impl RenderCache {
             if crate::render_cancel::stopped(cancel.as_ref()) {
                 return Err(ScopedRenderError::Cancelled);
             }
-            let pool = RenderPool::with_options(font_path, sample_rate, worker_options);
+            let pool = if self.eager_audition {
+                let font = self
+                    .eager_media
+                    .as_ref()
+                    .and_then(|media| media.soundfont(&font_path))
+                    .ok_or(ScopedRenderError::UnprovenPrefix)?;
+                RenderPool::with_ready_font(font, sample_rate, worker_options)
+            } else {
+                RenderPool::with_options(font_path, sample_rate, worker_options)
+            };
             let mut complete = Vec::with_capacity(soundfont_tracks.len());
             let jobs: Vec<_> = soundfont_tracks
                 .iter()
@@ -1223,10 +1510,20 @@ impl RenderCache {
                         suffix,
                         total_samples,
                         sample_rate,
-                        &mut source_memory,
+                        if self.eager_audition
+                            && batch.and_then(|program| program.window(i)).is_some()
+                        {
+                            window::eager_soundfont_suffix_frames(sample_rate) as usize
+                        } else {
+                            total_samples
+                        },
                     );
-                    complete.push(proof);
-                    Ok(crate::render_parallel::TrackRenderJob {
+                    complete.push(proof.is_some());
+                    let window = batch
+                        .and_then(|program| program.window(i))
+                        .map(|window| window.range.clone())
+                        .or(proof);
+                    let job = crate::render_parallel::TrackRenderJob {
                         track_index: i,
                         events,
                         total_duration_seconds: track_duration,
@@ -1235,12 +1532,13 @@ impl RenderCache {
                         dynamic_layers,
                         output_gain_db,
                         output_pan,
-                    })
+                    };
+                    Ok((job, window))
                 })
                 .collect::<Result<Vec<_>, String>>()?;
 
             let source_start = std::time::Instant::now();
-            let rendered = pool.render_tracks_with_cancel(jobs, cancel.as_ref())?;
+            let rendered = pool.render_track_windows_with_cancel(jobs, cancel.as_ref())?;
             crate::stage_log::push("soundfont tracks", source_start);
             log::info!(
                 "Parallel render of {} SoundFont tracks took {:.2}s",
@@ -1248,15 +1546,32 @@ impl RenderCache {
                 render_start.elapsed().as_secs_f64()
             );
 
-            for ((&lane, mut buf), complete) in soundfont_tracks.iter().zip(rendered).zip(complete)
-            {
-                if complete && SourceWidth::of_buffer(&buf) == SourceWidth::Mono {
+            for ((&lane, pcm), complete) in soundfont_tracks.iter().zip(rendered).zip(complete) {
+                let mut buf = pcm.samples;
+                if let Some(window) = batch.and_then(|program| program.window(lane)) {
+                    let spill::DryHistory::SoundFont(witness) = &window.history else {
+                        return Err("Unexpected SoundFont source window".into());
+                    };
+                    let width = if pcm.first_stereo.is_some_and(|first| first < total_samples) {
+                        SourceWidth::Stereo
+                    } else {
+                        SourceWidth::Mono
+                    };
+                    witness
+                        .set(width)
+                        .map_err(|_| "Duplicate SoundFont width evidence")?;
+                }
+                // The worker inspects both channels beyond a retained prefix.
+                // A stereo event there rules out a whole-lane mono proof.
+                let mono = if complete {
+                    pcm.first_stereo.is_none()
+                } else {
+                    prove_mono && SourceWidth::of_buffer(&buf) == SourceWidth::Mono
+                };
+                if mono {
                     lane_symmetry[lane] = oc_audio::ChannelSymmetry::DualMono;
                 }
-                // Growing geometrically can exceed the admitted lane span.
-                buf.try_reserve_exact((total_samples * 2).saturating_sub(buf.len()))
-                    .map_err(|_| "Cannot allocate SoundFont lane padding")?;
-                buf.resize(total_samples * 2, 0.0);
+                buf.truncate(total_samples * 2);
                 lane_buffers[lane] = Some(buf);
                 lane_latencies[lane] = 0;
             }
@@ -1266,6 +1581,56 @@ impl RenderCache {
                 progress_done,
                 progress_total,
             );
+        }
+        // A zero-padded sum of complete dual-mono players remains dual
+        // mono through inserts that certify equality. A stereo player can
+        // become mono later, so it still takes the full post-insert path.
+        // Other source types have no certificate at this point.
+        if prove_mono {
+            let proof = super::window::mono_proof::fold_sources(
+                project,
+                targets,
+                &lane_symmetry,
+                &source_chains,
+            );
+            if selected.is_some_and(|tracks| {
+                tracks
+                    .iter()
+                    .all(|&track| proof[track] == oc_audio::ChannelSymmetry::DualMono)
+            }) {
+                if crate::render_cancel::stopped(cancel.as_ref()) {
+                    return Err(ScopedRenderError::Cancelled);
+                }
+                for (lane, chain) in source_chains.iter().enumerate() {
+                    let track = targets[lane];
+                    if self.track_dirty[track] {
+                        self.track_source_latencies[track] =
+                            self.track_source_latencies[track].max(chain.latency_samples());
+                    }
+                }
+                self.full_mix_widths = vec![SourceWidth::Mono; num_tracks];
+                return Ok(RenderedMaster::Owned(Vec::new()));
+            }
+        }
+        // Only SoundFont jobs have completed. Delay their padding until a
+        // width pass has had the opportunity to finish on the short buffers.
+        for (lane, buffer) in lane_buffers.iter_mut().enumerate() {
+            let Some(buf) = buffer else { continue };
+            let track = targets[lane];
+            if let RenderScope::SourceBatch { program, graph, .. } = &scope
+                && (program.window(lane).is_some()
+                    || (program.single_lane(track) == Some(lane)
+                        && source_chains[lane].effects.is_empty()
+                        && graph.track_chains[track].effects.is_empty()
+                        && !audio.contains_key(project.tracks[track].name.as_str())))
+            {
+                // A sparse consumer already supplies zero beyond a dry lane.
+                // Inserts, other lanes and clips still need their padded input.
+                continue;
+            }
+            buf.try_reserve_exact(total_samples * 2 - buf.len())
+                .map_err(|_| "Cannot allocate SoundFont lane padding")?;
+            buf.resize(total_samples * 2, 0.0);
         }
 
         // Render each shared CLAP instrument once and fan its requested output
@@ -1745,19 +2110,44 @@ impl RenderCache {
                         });
                     // Only the normalization owner can authorize independent
                     // preparation. Asset-backed and hosted probes stay serial.
-                    let trim_preset = preset
-                        .filter(|preset| crate::loudness::can_prepare_in_parallel(preset))
-                        .cloned();
-                    if trim_preset.is_none()
-                        && let Some(preset) = preset
-                    {
-                        crate::loudness::append_trim(
-                            &mut params,
-                            preset,
-                            self.resource_root.as_deref(),
-                        );
-                    }
-                    BuiltinTrackJob {
+                    let trim_preset = if self.eager_audition {
+                        if let Some(preset) = preset
+                            && preset.plugin.as_deref() == Some(oc_synth::synth::PLUGIN_ID)
+                            && !params
+                                .iter()
+                                .any(|(name, _)| name == crate::loudness::TRIM_PARAM)
+                        {
+                            let trim = self
+                                .eager_trims
+                                .as_ref()
+                                .and_then(|trims| trims.get(preset))
+                                .or_else(|| crate::loudness::ready_native_trim(preset))
+                                .ok_or(ScopedRenderError::UnprovenPrefix)?;
+                            if trim != 0.0 {
+                                params.push((
+                                    crate::loudness::TRIM_PARAM.into(),
+                                    ParamValue::Number(trim),
+                                ));
+                            }
+                        }
+                        None
+                    } else {
+                        let parallel = preset
+                            .filter(|preset| crate::loudness::can_prepare_in_parallel(preset))
+                            .cloned();
+                        if parallel.is_none()
+                            && let Some(preset) = preset
+                        {
+                            crate::loudness::append_trim(
+                                &mut params,
+                                preset,
+                                self.resource_root.as_deref(),
+                            );
+                        }
+                        parallel
+                    };
+                    Ok(BuiltinTrackJob {
+                        synth_base: synth_assets.cached(&params),
                         full_program: source_proof_plan.program(i),
                         index: i,
                         preset_name: preset.map_or("", |p| p.name.as_str()).to_owned(),
@@ -1769,14 +2159,18 @@ impl RenderCache {
                         trim_preset,
                         events: events_by_track[i].iter().map(|e| (*e).clone()).collect(),
                         performance: performance[i].clone(),
-                    }
+                    })
                 })
-                .collect();
+                .collect::<Result<_, ScopedRenderError>>()?;
             let source_start = std::time::Instant::now();
             let rendered = render_builtin_tracks_parallel(
                 jobs,
                 BuiltinRenderContext {
-                    sample_pool: batch.map(|program| &program.pool),
+                    source_windows: batch.and_then(|program| program.source_windows.as_deref()),
+                    sample_pool: batch.map(|program| program.pool.as_ref()).or_else(|| {
+                        (self.capture_foreground_media.is_some() || self.eager_audition)
+                            .then_some(inputs.sample_pool.as_ref())
+                    }),
                     total_samples,
                     start_sample: scope.window().map_or(0, |scope| scope.start_sample),
                     sample_rate,
@@ -1785,6 +2179,7 @@ impl RenderCache {
                     clock: &clock,
                     cancel: cancel.as_ref(),
                     worker_options,
+                    eager_work_budget: batch.and_then(|program| program.eager_work_budget.as_ref()),
                 },
             )?;
             crate::stage_log::push("builtin synth tracks", source_start);
@@ -1796,6 +2191,7 @@ impl RenderCache {
             for result in rendered {
                 lane_buffers[result.index] = Some(result.audio);
                 lane_latencies[result.index] = result.latency;
+                lane_symmetry[result.index] = result.symmetry;
             }
             progress_done = (progress_done + builtin_tracks.len()).min(progress_total);
             self.report_progress(
@@ -1952,12 +2348,22 @@ impl RenderCache {
                 let clips: &[&oc_dsl::ast::AudioClip] = audio
                     .get(project.tracks[i].name.as_str())
                     .map_or(&[], Vec::as_slice);
+                if self.eager_audition && !clips.is_empty() {
+                    return Err(ScopedRenderError::UnprovenPrefix);
+                }
                 if self.track_buffers[i].is_none() {
-                    self.track_buffers[i] = Some(if sparse && i != 0 && clips.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![0.0; total_samples * 2]
+                    let compact = batch.is_some_and(|program| {
+                        program
+                            .single_lane(i)
+                            .and_then(|lane| program.window(lane))
+                            .is_some_and(|window| window.range.is_empty())
                     });
+                    self.track_buffers[i] =
+                        Some(if clips.is_empty() && (compact || (sparse && i != 0)) {
+                            Vec::new()
+                        } else {
+                            vec![0.0; total_samples * 2]
+                        });
                     self.track_source_latencies[i] = 0;
                 }
                 let mut clip_buffer = None;
@@ -2013,21 +2419,7 @@ impl RenderCache {
             if crate::render_cancel::stopped(cancel.as_ref()) {
                 return Err(ScopedRenderError::Cancelled);
             }
-            if scope.widths_only() {
-                let reference = self
-                    .width_reference
-                    .as_ref()
-                    .ok_or("missing width timeline reference")?;
-                let selected = scope.tracks().unwrap_or_default();
-                for index in 0..num_tracks {
-                    if !selected.contains(&index) {
-                        self.track_source_latencies[index] =
-                            reference.source_latencies.get(index).copied().unwrap_or(0);
-                        self.track_source_tails[index] =
-                            reference.source_tails.get(index).copied().unwrap_or(0);
-                    }
-                }
-            }
+
             let mut capture = self.stem_capture.take();
             let mixed = self.mix_cached(
                 project,
@@ -2047,6 +2439,7 @@ impl RenderCache {
                     },
                     sample_rate,
                     total_samples,
+                    tail_end,
                     timeline_start,
                     selection: if scope.widths_only() || requested_taps.is_some() {
                         scope.tracks()
@@ -2205,6 +2598,7 @@ impl RenderCache {
             purpose,
             sample_rate,
             total_samples,
+            tail_end,
             timeline_start,
             selection,
             window,
@@ -2213,7 +2607,13 @@ impl RenderCache {
         crate::processing_failure::graph(&graph, self.cancel.as_ref())
             .map_err(|error| error.to_string())?;
         let mix_start = std::time::Instant::now();
-        let layout = MixLayout::new(&graph, sample_rate, total_samples, &self.track_source_tails)?;
+        let layout = MixLayout::through(
+            &graph,
+            sample_rate,
+            total_samples,
+            &self.track_source_tails,
+            tail_end,
+        )?;
         log::info!(
             target: "oc_engine::render_clock",
             "offline mix clock: timeline_start_frame={timeline_start} sample_rate={sample_rate} \
@@ -2345,17 +2745,21 @@ impl RenderCache {
             .min(track_bufs.len() + graph.bus_chains.len());
         let hosted = crate::graph::declares_hosted_inserts(project);
         let mut scheduled = None;
-        if purpose == GraphMixPurpose::FullAudio
-            && selection.is_none()
+        // An origin prefix owns its entire mix from frame zero. Its empty
+        // source slots are supported by the same offline DAG as a full mix.
+        let can_schedule = matches!(
+            purpose,
+            GraphMixPurpose::FullAudio | GraphMixPurpose::SparsePrefix
+        ) && selection.is_none()
             && window.is_none()
             && control_only.is_empty()
             && stems.is_none()
             && self.aux_buffers.is_empty()
             && !hosted
-            && workers > 1
-            && permits_offline_flow(&graph, mix_memory, layout.render_total)
-            && let Ok(mut pool) = BlockWorkers::offline(workers, "offline-cache")
-        {
+            && workers > 1;
+        let whole_flow =
+            can_schedule && permits_offline_flow(&graph, mix_memory, layout.render_total);
+        if whole_flow && let Ok(mut pool) = BlockWorkers::offline(workers, "offline-cache") {
             let transport = project_transport(project, timeline_start, graph.sample_rate);
             // A failed job may have mutated its chain. Never retry that graph.
             scheduled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2493,6 +2897,26 @@ impl RenderCache {
             });
         }
 
+        // A large routing graph can exceed the whole-span scratch cap even
+        // though the track PCM fits. Feed the resident post-insert buffers
+        // through the bounded graph without writing and reading a spool.
+        if can_schedule
+            && !whole_flow
+            && purpose == GraphMixPurpose::SparsePrefix
+            && self.spill_retain_window.is_some()
+            && timeline_start == 0
+            && let Some(inputs) = spill::MixInputs::resident(self, &layout, &graph, &track_bufs)
+        {
+            let master =
+                self.mix_input_blocks(project, &layout, graph, inputs, stems, worker_options)?;
+            crate::stage_log::push("mix + buses + master", mix_start);
+            return Ok(GraphMixOutput {
+                master,
+                layout,
+                spilled: false,
+            });
+        }
+
         // A window keeps what it just processed for the next window on the
         // same tracks, so a repeat request skips the chains entirely.
         if window.is_some_and(|window| window.capture) {
@@ -2601,9 +3025,66 @@ impl RenderCache {
         plugin_instances: &mut HashMap<String, ClapInstance>,
         request: RangeRenderRequest,
     ) -> Result<RangeRenderOutput, String> {
+        drop(self.take_ready_foreground_media());
+        self.range_pass(
+            project,
+            soundfont_path,
+            sample_rate,
+            plugin_instances,
+            request,
+            false,
+        )
+    }
+
+    /// Fast listening pass. A cold native mix may begin at a graph-proved
+    /// warm-up point, with a decaying DSP residual. Use `render_range` for
+    /// exports, comparisons that require exact samples, or effect stems.
+    pub fn render_audition_range(
+        &mut self,
+        project: &Project,
+        soundfont_path: &Path,
+        sample_rate: u32,
+        plugin_instances: &mut HashMap<String, ClapInstance>,
+        request: RangeRenderRequest,
+    ) -> Result<RangeRenderOutput, String> {
+        self.ready_foreground_media = None;
+        let rendered = self.range_pass(
+            project,
+            soundfont_path,
+            sample_rate,
+            plugin_instances,
+            request,
+            true,
+        );
+        self.capture_foreground_media = None;
+        if rendered.is_err() {
+            self.ready_foreground_media = None;
+        }
+        rendered
+    }
+
+    fn range_pass(
+        &mut self,
+        project: &Project,
+        soundfont_path: &Path,
+        sample_rate: u32,
+        plugin_instances: &mut HashMap<String, ClapInstance>,
+        request: RangeRenderRequest,
+        audition: bool,
+    ) -> Result<RangeRenderOutput, String> {
         self.admit_project_version(project)?;
         let frames = validate_range(project, &request)?;
+        if self.eager_audition
+            && (!audition
+                || request.tracks.is_some()
+                || request.stems
+                || self.stem_capture.is_some()
+                || !plugin_instances.is_empty())
+        {
+            return Err("request is ineligible for bounded audition preparation".into());
+        }
         let pass = RangeRenderPass {
+            audition,
             request: &request,
             frames,
             workers: self.worker_options.unwrap_or_default(),
@@ -2678,6 +3159,7 @@ impl RenderCache {
             request,
             frames,
             workers,
+            ..
         } = pass;
         if request.stems {
             self.capture_stems(true);
@@ -2685,6 +3167,7 @@ impl RenderCache {
         if !self.has_master_audio() {
             match self.try_cold_full_window(
                 project,
+                timeline,
                 soundfont_path,
                 sample_rate,
                 plugin_instances,
@@ -2697,6 +3180,9 @@ impl RenderCache {
                     return Err(error);
                 }
             }
+        }
+        if self.eager_audition {
+            return Err("audition has no bounded preparation path".into());
         }
         let master = match self.render_scoped_master(
             project,
@@ -2753,7 +3239,14 @@ impl RenderCache {
             holder.sample_rate = sample_rate;
             holder.native_state_stamps = self.native_state_stamps.clone();
             holder.master_buffer = Some(master);
-            self.remember_bounded_prefix(project, soundfont_path, 0, full_frames, None, holder);
+            self.remember_bounded_prefix(
+                project,
+                soundfont_path,
+                0..full_frames,
+                false,
+                None,
+                holder,
+            );
         }
         Ok(RangeRenderOutput {
             audio,
@@ -2762,6 +3255,7 @@ impl RenderCache {
             frames,
             tracks: (0..project.tracks.len()).collect(),
             cache_hit,
+            audition_start: None,
             window: None,
         })
     }
@@ -2826,6 +3320,7 @@ impl RenderCache {
             frames,
             tracks: selected,
             cache_hit: false,
+            audition_start: None,
             window: None,
         })
     }

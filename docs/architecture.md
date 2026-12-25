@@ -54,7 +54,16 @@ The desktop requests an explicit process exit only after approval.
 
 For ordinary playback, the lowering cache keeps inline clip positions with each immutable row. It can also reuse placement timing when the clock and every referenced definition still match. An edit to a shared definition invalidates the rows that use it. The scheduler still assembles active performances and charges expansion limits in document order, since earlier rows may have changed the remaining budget. Preview and contribution mapping build their own schedules.
 
-Clip preview starts with the authored route plan. Project the selected placements and their detector dependencies onto the original clock before lowering. Keep a detector's feed while removing its unrelated audible outputs. A shared definition that needs incompatible masks must be rejected. The desktop publishes a prepared stream only while the document, request and output device still match.
+Timeline previews project the selected placement or track and its detector
+dependencies onto the original clock before lowering. They keep a detector's
+feed while removing its unrelated audible outputs. A shared definition that
+needs incompatible masks is rejected. A clip preview lowers one pass at
+quarter zero, with the project's clock and the routes that the clip can feed.
+The desktop publishes a prepared stream only while the document, request and
+output device still match. For a sample definition the producer receives
+the prepared clip lanes and keeps the file identity and version with the
+parked stream. The desktop checks the pinned folder and source again on
+a preview request, before attaching the stream to the device.
 
 Sample edits keep two clocks. A crop, warp anchor or gain point refers to the original recording. Validate anchors against the original frame count before projecting them onto a cropped or reversed slice. Placement time controls which part of that result plays. Use the shared media preparation path for live and offline audio. A vocal bake also depends on the resolved harmony plan and the tuned lead samples.
 
@@ -141,14 +150,40 @@ publish key taps and run the fader and sends. Reserve the extra memory for
 pre-fader copies and bus scratch before enabling scheduled blocks. Capture
 and hosted inserts keep their ordered processing and teardown.
 
+### Built-in controls and delay compensation
+
+`oc-device-schema` owns each control's unit and its `DspBinding`. Static
+values and lane points use the same catalog units. Links, smoothing and
+touch operate in that space. Bind the setter when compiling the lane and
+convert only the final write. A reset restores the original setter and its
+saved DSP value directly. This matters for time-based reverb decay.
+
+`oc_device_schema::automation` classifies timing changes. Configuration
+switches require a graph rebuild. A movable detector tap or an automated
+bypass reserves its signal path in `prepare_parameter` before the graph
+computes compensation. Static edits that can change an unreserved delay
+rebuild the affected chain. The dry path, wet path and parallel returns
+must deliver the same input frame together after a seek or reset.
+
+Preserve the distinction between a disconnected key and a connected key
+that ends inside a block. Each processing segment keeps the available key
+frames. The routing wrapper supplies silence for the remainder using
+prepared storage, including across tempo and parameter boundaries.
+
 ## 5. Loudness, limiting and the sample rate
 
 The mix stays 32-bit float until the WAV writer. If the project declares
 `loudness:`, `oc_engine::render` measures the finished mix and applies the gain
 in up to two deterministic passes, each starting from the unmodified mix and
-each followed by the master limiter at a −1 dBFS true-peak ceiling. The report
-per pass is available to the caller, so a shortfall is visible instead of
-silent.
+each followed by the master limiter at a −1 dBTP ceiling. The correction
+passes reuse one scratch buffer. `normalise_loudness` reports achieved LUFS,
+residual and gain reduction per pass. A peak between samples can engage
+the limiter even if the largest individual sample is below the ceiling.
+
+Integrated loudness uses the stricter of the absolute −70 LUFS gate and
+the relative gate on the final pass. At end of input the peak interpolator
+alone receives 31 zero frames to finish its filter history. Duration,
+sample peaks, RMS and loudness count only original frames.
 
 Sample rate is a property of the render, not of the project: `ocp render`
 defaults to 44.1 kHz and accepts 8 kHz to 192 kHz, the range the sampler runs.

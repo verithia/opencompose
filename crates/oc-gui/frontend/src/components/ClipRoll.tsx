@@ -289,7 +289,7 @@ export function ClipRoll(props: Props) {
     return { id: placement.id, end: placement.end, min: placement.start + 1 / gridDivision(),
       trim: (end: number, revision: number) => void trimEnd(placement.id, end, revision) };
   };
-  const timeline = createClipRollGrid(() => ({ viewport, grid }), () => props.clock, () => props.origin, rollEnd, placementEnd);
+  const timeline = createClipRollGrid(() => ({ viewport, grid }), clock, origin, rollEnd, placementEnd, () => props.target.clip_id);
   const dragDraft = useDocumentDraft(() => gestures.dragging() || undefined, "note");
   const [pressedKey, setPressedKey] = createSignal<Lane>();
   const activeLanes = createMemo(() => {

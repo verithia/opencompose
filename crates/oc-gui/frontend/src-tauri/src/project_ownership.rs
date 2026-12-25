@@ -106,12 +106,14 @@ impl ProjectOrigin {
         }
     }
 
+    pub(crate) fn pinned_resource_directory(&self, path: &Path) -> Option<&File> {
+        let original = self.directory.get()?;
+        let root = parent_directory(path).canonicalize().ok()?;
+        still_names_directory(&root, original).then_some(original)
+    }
+
     pub(crate) fn names_resource_directory(&self, path: &Path) -> bool {
-        parent_directory(path).canonicalize().is_ok_and(|root| {
-            self.directory
-                .get()
-                .is_some_and(|original| still_names_directory(&root, original))
-        })
+        self.pinned_resource_directory(path).is_some()
     }
 
     /// Pin the parent granted after opening a file-only project. Each clone

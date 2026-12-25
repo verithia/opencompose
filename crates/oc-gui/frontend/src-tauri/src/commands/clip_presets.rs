@@ -378,6 +378,13 @@ pub(super) fn stage(
                 None => None,
             };
             let preset = project.presets[pos].make_mut();
+            let check_mpe = is_opensynth_preset(preset)
+                && (replace_synth
+                    || params.iter().any(|(name, _)| {
+                        let name = name.trim();
+                        oc_synth::synth::MpeConfig::is_parameter(name)
+                            || super::synth::is_provenance_file(name)
+                    }));
             match &mut preset.source {
                 PresetSource::Kit {
                     max_voices,
@@ -412,6 +419,17 @@ pub(super) fn stage(
                         }
                     }
                 }
+            }
+            if check_mpe {
+                let params: Vec<_> = preset
+                    .params
+                    .iter()
+                    .filter_map(|(key, value)| {
+                        authored_to_param_value(value).map(|value| (key.canonical_text(), value))
+                    })
+                    .collect();
+                oc_synth::synth::validate_project_mpe_params(&params)
+                    .map_err(|error| Issue::refusal("clip.invalid_param", error.to_string()))?;
             }
             if let Some(chain) = built_effects {
                 if let Some(group) = preset
@@ -699,6 +717,43 @@ mod tests {
         }
         let base = Base::capture(&state.lock_inner());
         (dir, state, base)
+    }
+
+    #[tokio::test]
+    async fn authored_mpe_edit_refuses_overlap_without_publishing_the_candidate() {
+        let source = r#"@project "MPE Test"
+@preset lead | source: builtin, plugin: "builtin.open_synth"
+  params: {mpe.lower_first: 2, mpe.lower_last: 8, mpe.upper_first: 9, mpe.upper_last: 15}
+@track T1
+  @clip c [0 - 4]
+    - v | preset: lead
+      C4 q
+"#;
+        let (_dir, state, base) = open_state(source);
+        let (before, undo) = {
+            let inner = state.lock_inner();
+            (inner.dsl_source.clone(), inner.undo.undo_entries().len())
+        };
+        let result = apply(
+            &state,
+            Request {
+                base,
+                preset_name: "lead".into(),
+                action: Action::SetParams {
+                    params: vec![("mpe.lower_last".into(), Some("9".into()))],
+                    replace_synth: false,
+                    effects: None,
+                    patch_label: None,
+                },
+            },
+        )
+        .await;
+        let error = result.expect_err("overlapping MPE preset must be refused");
+        assert_eq!(error.code, "clip.invalid_param");
+        assert!(error.message.contains("MPE lower and upper zones"));
+        let inner = state.lock_inner();
+        assert_eq!(inner.dsl_source, before);
+        assert_eq!(inner.undo.undo_entries().len(), undo);
     }
 
     #[tokio::test]

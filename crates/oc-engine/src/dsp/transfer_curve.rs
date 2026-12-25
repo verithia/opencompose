@@ -40,7 +40,7 @@ pub(super) fn create(
             continue;
         }
         if !matches!(name.as_str(), "curve" | "curve_file") {
-            fx.set_param(name, super::validate_static_param(device, name, value)?);
+            fx.set_param(name, super::validate_param(device, name, value)?);
         }
     }
     Ok(Box::new(fx))

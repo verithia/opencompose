@@ -39,7 +39,6 @@ fn impulse_response(
         .map(|index| {
             let input = if index == 0 { PROBE_AMPLITUDE } else { 0.0 };
             process_voice_filter(
-                model,
                 &mut svf,
                 &mut ladder,
                 &mut moog,
@@ -306,7 +305,6 @@ fn full_resonance_impulse_decays_and_zero_input_stays_silent() {
         let mut moog = MoogLadder::default();
         for _ in 0..4_800 {
             let output = process_voice_filter(
-                FilterModel::Svf,
                 &mut svf,
                 &mut ladder,
                 &mut moog,
@@ -325,7 +323,6 @@ fn full_resonance_impulse_decays_and_zero_input_stays_silent() {
         for index in 0..(PROBE_RATE as usize) {
             let input = if index == 0 { 1.0 } else { 0.0 };
             let output = process_voice_filter(
-                FilterModel::Svf,
                 &mut svf,
                 &mut ladder,
                 &mut moog,
@@ -426,7 +423,6 @@ fn moog_range_is_stable_at_full_resonance() {
             let mut moog = MoogLadder::default();
             for _ in 0..2_400 {
                 let output = process_voice_filter(
-                    model,
                     &mut svf,
                     &mut ladder,
                     &mut moog,
@@ -446,7 +442,6 @@ fn moog_range_is_stable_at_full_resonance() {
             for index in 0..(2.0 * PROBE_RATE) as usize {
                 let input = if index == 0 { 1e-3 } else { 0.0 };
                 let output = process_voice_filter(
-                    model,
                     &mut svf,
                     &mut ladder,
                     &mut moog,
@@ -474,7 +469,6 @@ fn moog_range_is_stable_at_full_resonance() {
             for index in 0..4_800 {
                 let input = if index == 0 { 1.0 } else { 0.0 };
                 let output = process_voice_filter(
-                    model,
                     &mut svf,
                     &mut ladder,
                     &mut moog,

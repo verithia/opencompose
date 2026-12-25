@@ -11,7 +11,7 @@ mod rate;
 pub use rate::{check_transposition_changes, check_transposition_changes_for_tracks};
 
 /// Bumped whenever the stretch DSP changes, so old derived entries are ignored.
-pub const ALGO_VERSION: u32 = 9;
+pub const ALGO_VERSION: u32 = 11;
 /// Accepted ratios. Outside this range the render refuses instead of allocating.
 pub const MIN_RATIO: f64 = *AUDIO_CLIP_STRETCH_RATIO.start();
 /// Largest accepted stretch ratio.
@@ -38,8 +38,8 @@ pub struct StretchPlan {
     /// Actual pitch multiplier of the resample step; 1.0 without a transposition.
     pub pitch_ratio: f64,
     pub formant_cents: f32,
-    /// Whether each varispeed section cancels the formant movement of its own
-    /// tape speed, so the voice keeps its size while the pitch follows.
+    /// Whether each varispeed section compensates for formant movement from
+    /// its tape speed and the explicit pitch step.
     pub preserve_formants: bool,
     /// Cumulative boundaries after pitch resampling, paired with output frames.
     pub warp: Vec<(usize, usize)>,
@@ -1014,7 +1014,6 @@ mod tests {
         assert_eq!(moved.len(), 33_600 * 2);
 
         let (kept_band, moved_band) = (centroid(&kept, rate), centroid(&moved, rate));
-        eprintln!("DEBUG kept {kept_band:.0} moved {moved_band:.0}");
         // The speed alone takes the 3 kHz band to 3 / 0.7 = 4.3 kHz.
         assert!(
             (4_000.0..4_600.0).contains(&moved_band),
@@ -1026,6 +1025,85 @@ mod tests {
             (2_700.0..3_600.0).contains(&kept_band),
             "the band stays where the voice left it: {kept_band:.0} Hz"
         );
+    }
+
+    #[test]
+    fn varispeed_compensates_explicit_pitch_at_unity_and_across_warp_sections() {
+        let rate = 48_000;
+        let frames = 96_000;
+        let band_hz = 3_000.0;
+        let source = voiced_source(rate, frames, band_hz);
+        let pitch_probe: Vec<_> = (0..frames)
+            .flat_map(|frame| {
+                let phase = std::f64::consts::TAU * 440.0 * frame as f64 / f64::from(rate);
+                [phase.sin() as f32; 2]
+            })
+            .collect();
+        let fft = rustfft::FftPlanner::<f64>::new().plan_fft_forward(16_384);
+        for (stretch, pitch, formant, warped) in [
+            (1.0, 7.0, 0.0, false),
+            (0.62, -5.2, 1.0, false),
+            (0.95, 4.0, 2.5, true),
+        ] {
+            let mut project = make_project(120.0, stretch, StretchMode::Varispeed, false);
+            let clip = project.audio_clip_mut(0).unwrap();
+            clip.pitch = pitch;
+            clip.formant = formant;
+            clip.preserve_formants = true;
+            if warped {
+                clip.warp_markers.push(oc_dsl::ast::AudioWarpMarker {
+                    source_seconds: 1.0,
+                    target_seconds: 1.25,
+                });
+            }
+            let plan = resolve(&project, project.audio_clip(0).unwrap(), rate, frames).unwrap();
+            let rendered = plan
+                .bake(&source, rate, ResampleQuality::DEFAULT_RENDER)
+                .unwrap();
+            let pitched = plan
+                .bake(&pitch_probe, rate, ResampleQuality::DEFAULT_RENDER)
+                .unwrap();
+            let expected: Vec<_> = if warped {
+                assert_eq!(plan.warp, [(48_000, 60_000), (96_000, 105_600)]);
+                vec![(0, 60_000, 48_000), (60_000, 105_600, 48_000)]
+            } else {
+                vec![(0, (frames as f64 * stretch).round() as usize, frames)]
+            };
+            assert_eq!(rendered.len() / 2, expected.last().unwrap().1);
+            for (start, end, input_frames) in expected {
+                let middle = (start + end) / 2;
+                let f0 = 440.0 * plan.pitch_ratio * input_frames as f64 / (end - start) as f64;
+                let cycles = (middle - 6_000..middle + 6_000)
+                    .filter(|&frame| pitched[frame * 2] <= 0.0 && pitched[frame * 2 + 2] > 0.0)
+                    .count();
+                let measured_pitch = cycles as f64 * 4.0;
+                assert!(
+                    (measured_pitch - f0).abs() < 12.0,
+                    "expected {f0:.1} Hz, measured {measured_pitch:.1} Hz"
+                );
+                let mut spectrum: Vec<_> = (0..fft.len())
+                    .map(|offset| {
+                        let phase = std::f64::consts::TAU * offset as f64 / fft.len() as f64;
+                        let sample = f64::from(rendered[(middle - fft.len() / 2 + offset) * 2]);
+                        rustfft::num_complex::Complex::new(sample * (0.5 - 0.5 * phase.cos()), 0.0)
+                    })
+                    .collect();
+                fft.process(&mut spectrum);
+                let (energy, moment) = spectrum[..fft.len() / 2].iter().enumerate().fold(
+                    (0.0, 0.0),
+                    |(energy, moment), (bin, value)| {
+                        let power = value.norm_sqr();
+                        (energy + power, moment + power * bin as f64)
+                    },
+                );
+                let band = moment / energy * f64::from(rate) / fft.len() as f64;
+                let expected_band = band_hz * 2.0_f64.powf(formant / 12.0);
+                assert!(
+                    (band - expected_band).abs() < 0.18 * expected_band,
+                    "stretch {stretch}, pitch {pitch}, formant {formant}, section {start}..{end}: {band:.0} Hz, expected {expected_band:.0} Hz"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1043,6 +1121,15 @@ mod tests {
         // The same speed keeps the formants where the tape puts them when the
         // clip does not ask for compensation.
         project.audio_clip_mut(0).unwrap().preserve_formants = false;
+        resolve(&project, project.audio_clip(0).unwrap(), rate, frames).unwrap();
+
+        let mut project = make_project(120.0, 0.65, StretchMode::Varispeed, false);
+        let clip = project.audio_clip_mut(0).unwrap();
+        clip.pitch = 7.0;
+        clip.preserve_formants = true;
+        let error = resolve(&project, project.audio_clip(0).unwrap(), rate, frames).unwrap_err();
+        assert!(error.contains("±12 semitones"), "{error}");
+        project.audio_clip_mut(0).unwrap().formant = 3.0;
         resolve(&project, project.audio_clip(0).unwrap(), rate, frames).unwrap();
     }
 

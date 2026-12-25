@@ -128,7 +128,7 @@ export function createTransportRanges(filePath: () => string | null) {
     setLoopPending(true);
     setLoopError(null);
     try {
-      adoptLoop(await api.setLoopRegion(start, end, loop().enabled));
+      adoptLoop(await api.setLoopRegion(start, end, loop().enabled, true));
       return true;
     } catch (e) {
       setLoopError(String(e));

@@ -1,10 +1,125 @@
 //! Per-source release bounds and native declared-tail preparation.
 
 use super::*;
+use crate::render_memory::PcmBudget;
 
-pub(super) struct InstrumentTailProbes {
+use oc_synth::synth::{
+    PROJECT_ASSET_KEYS, SynthPatch, apply_project_patch_params, load_project_patch_assets,
+    project_patch_asset_paths,
+};
+use std::sync::Arc;
+
+type AssetPaths = [Option<String>; PROJECT_ASSET_KEYS.len()];
+
+/// Resolved asset layers belong to the render request. Timing and the source
+/// jobs use the same snapshot; each lane applies its own parameter overrides.
+#[derive(Default)]
+pub(super) struct SynthAssets {
+    bases: HashMap<AssetPaths, Arc<SynthPatch>>,
+    samples: usize,
+}
+
+impl SynthAssets {
+    pub(super) fn cached(&self, params: &[(String, ParamValue)]) -> Option<Arc<SynthPatch>> {
+        self.bases.get(&asset_paths(params)?).cloned()
+    }
+
+    fn timing_patch(
+        &mut self,
+        params: &[(String, ParamValue)],
+        timing_params: &[(String, ParamValue)],
+        resource_root: Option<&Path>,
+    ) -> Result<SynthPatch, String> {
+        let key = asset_paths(params);
+        if let Some(base) = key.as_ref().and_then(|key| self.bases.get(key)) {
+            return apply_project_patch_params(base.as_ref().clone(), timing_params);
+        }
+        let base = load_project_patch_assets(params, resource_root)?;
+        if let Some(key) = key {
+            let samples = self
+                .samples
+                .checked_add(base.embedded_wavetable_samples())
+                .ok_or("Synth wavetable storage length overflow")?;
+            charge_synth_tables(&mut PcmBudget::default(), samples)?;
+            self.samples = samples;
+            self.bases.insert(key, Arc::new(base.clone()));
+        }
+        apply_project_patch_params(base, timing_params)
+    }
+
+    pub(super) fn admit(&self, memory: &mut PcmBudget) -> Result<(), String> {
+        charge_synth_tables(memory, self.samples)
+    }
+}
+
+fn asset_paths(params: &[(String, ParamValue)]) -> Option<AssetPaths> {
+    let mut paths = std::array::from_fn(|_| None);
+    for (slot, value) in paths.iter_mut().zip(project_patch_asset_paths(params)) {
+        if let Some(value) = value {
+            let ParamValue::String(path) = value else {
+                return None;
+            };
+            *slot = Some(path.clone());
+        }
+    }
+    paths.iter().any(Option::is_some).then_some(paths)
+}
+
+fn charge_synth_tables(memory: &mut PcmBudget, samples: usize) -> Result<(), String> {
+    // A table point and its derived mip levels occupy less than three f64s.
+    memory.stereo(samples, 3)
+}
+
+fn synth_tail(
+    assets: &mut SynthAssets,
+    project: &Project,
+    track: &oc_dsl::ast::Track,
+    preset: &PresetDef,
+    sample_rate: u32,
+    resource_root: Option<&Path>,
+) -> Result<u32, String> {
+    let params = crate::preset::builtin_track_params_untrimmed(project, Some(preset), track);
+    let timing_params: Vec<_> = params
+        .iter()
+        .filter(|(key, _)| {
+            matches!(key.as_str(), "amp.release" | "release" | "amp.damping")
+                || key.starts_with("fx.")
+        })
+        .cloned()
+        .collect();
+    if timing_params.is_empty()
+        && project_patch_asset_paths(&params)
+            .iter()
+            .all(Option::is_none)
+    {
+        // The unmodified amplitude release fits inside the standard source margin.
+        return Ok(0);
+    }
+    let patch = assets
+        .timing_patch(&params, &timing_params, resource_root)
+        .map_err(|error| {
+            format!(
+                "Built-in synth preset '{}' on track '{}': {error}",
+                preset.name, track.name
+            )
+        })?;
+    let drain = patch.fx_drain_samples(sample_rate) as u64;
+    // Low-key damping can lengthen the released voice to twice its base time.
+    let release_scale = if patch.amp_damping > 0.0 { 2.0 } else { 1.0 };
+    let release = (patch.release * release_scale * f64::from(sample_rate)).ceil() as u64;
+    Ok(drain.saturating_add(release).min(u64::from(u32::MAX)) as u32)
+}
+
+pub(super) struct SynthHorizonContext<'a> {
+    pub(super) assets: &'a mut SynthAssets,
+    pub(super) active_lanes: &'a [bool],
+    pub(super) kit_pool: Option<&'a Mutex<oc_synth::sampler::SamplePool>>,
+}
+
+pub(super) struct InstrumentTailProbes<'a> {
     pub vst3: super::vst3_tail::Vst3TailProbe,
     pub vst2: super::vst2_prepare::Vst2TailProbe,
+    pub(super) synth: Option<SynthHorizonContext<'a>>,
 }
 
 pub(super) fn instrument_tails_by_lane(
@@ -14,11 +129,15 @@ pub(super) fn instrument_tails_by_lane(
     plugin_instances: &mut HashMap<String, ClapInstance>,
     sample_rate: u32,
     resource_root: Option<&Path>,
-    probes: InstrumentTailProbes,
+    mut probes: InstrumentTailProbes<'_>,
 ) -> Result<Vec<u64>, String> {
     let mut tails = vec![0; project.tracks.len()];
     let mut shared_tails = HashMap::new();
     let mut kit_durations = oc_synth::drumkit::SampleDurations::default();
+    let mut presets = HashMap::with_capacity(project.presets.len());
+    for preset in &project.presets {
+        presets.entry(preset.name.as_str()).or_insert(preset);
+    }
     for (index, track) in project.tracks.iter().enumerate() {
         // MIDI-only lanes never create an audio source in the render plan;
         // their preset state therefore cannot contribute an instrument tail.
@@ -28,11 +147,7 @@ pub(super) fn instrument_tails_by_lane(
         let Some(preset_name) = track.preset.as_deref() else {
             continue;
         };
-        let Some(preset) = project
-            .presets
-            .iter()
-            .find(|preset| preset.name == preset_name)
-        else {
+        let Some(&preset) = presets.get(preset_name) else {
             continue;
         };
         let vst3 = preset.source.as_deref() == Some("vst3") || is_sfizz_sample_preset(preset);
@@ -43,7 +158,10 @@ pub(super) fn instrument_tails_by_lane(
                 preset.plugin.as_deref(),
                 Some(oc_synth::sampler::PLUGIN_ID | oc_synth::drumkit::PLUGIN_ID)
             );
-        let per_lane = vst3 || preset.source.as_deref() == Some("vst2") || sampled_builtin;
+        let synth_builtin = preset.source.as_deref() == Some("builtin")
+            && preset.plugin.as_deref() == Some(oc_synth::synth::PLUGIN_ID);
+        let per_lane =
+            vst3 || preset.source.as_deref() == Some("vst2") || sampled_builtin || synth_builtin;
         if !per_lane && let Some(&tail) = shared_tails.get(preset_name) {
             tails[index] = tail;
             continue;
@@ -109,11 +227,31 @@ pub(super) fn instrument_tails_by_lane(
                     0
                 }
             }
+            Some("builtin") if synth_builtin => match probes.synth.as_mut() {
+                Some(context) if context.active_lanes[index] => synth_tail(
+                    context.assets,
+                    project,
+                    track,
+                    preset,
+                    sample_rate,
+                    resource_root,
+                )?,
+                _ => 0,
+            },
             Some("builtin") if sampled_builtin => {
                 let params =
                     crate::preset::builtin_track_params_untrimmed(project, Some(preset), track);
                 let seconds = if preset.plugin.as_deref() == Some(oc_synth::drumkit::PLUGIN_ID) {
-                    kit_durations.tail_seconds(&params, resource_root)
+                    if let Some(pool) = probes.synth.as_ref().and_then(|ctx| ctx.kit_pool) {
+                        let mut pool = pool.lock().unwrap_or_else(|error| error.into_inner());
+                        kit_durations.tail_seconds_with(&params, resource_root, |path, reverse| {
+                            let duration = pool.kit_sample_duration(path, reverse);
+                            super::builtin::finish_sample_preparation(&mut pool);
+                            duration
+                        })
+                    } else {
+                        kit_durations.tail_seconds(&params, resource_root)
+                    }
                 } else {
                     oc_synth::sampler::params_tail_seconds(&params, resource_root)
                 };
@@ -170,6 +308,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn open_synth_horizon_reuses_asset_state_and_measures_each_lane_override() {
+        use oc_synth::synth::document::PatchDocument;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rack.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&PatchDocument {
+                version: PatchDocument::PORTABLE_VERSION,
+                name: "tail".into(),
+                author: "OpenCompose test".into(),
+                category: "Test".into(),
+                use_policy: "Synthetic test fixture".into(),
+                patch: SynthPatch::default(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let project = oc_dsl::parse(r#"@project
+@preset p | source: builtin, plugin: "builtin.open_synth"
+  params: {open_synth_state_file: "rack.json", amp.release: 0.005s, amp.damping: 0, fx.1.type: "delay", fx.1.time: 1.2, fx.1.feedback: 0, fx.1.mix: 1}
+@track wet | preset: p, instrument: synth/virtual_analog
+@track dry | preset: p, instrument: synth/virtual_analog
+  engine_params: {fx.1.enabled: 0}
+"#).unwrap();
+        let mut assets = SynthAssets::default();
+        let wet = synth_tail(
+            &mut assets,
+            &project,
+            &project.tracks[0],
+            &project.presets[0],
+            48_000,
+            Some(root.path()),
+        )
+        .unwrap();
+        assert_eq!(wet, 57_600 + 3_000 + 240);
+        std::fs::remove_file(path).unwrap();
+        let dry = synth_tail(
+            &mut assets,
+            &project,
+            &project.tracks[1],
+            &project.presets[0],
+            48_000,
+            Some(root.path()),
+        )
+        .unwrap();
+        assert_eq!(dry, 240);
+        assert_eq!(assets.bases.len(), 1);
+    }
+
+    #[test]
     fn horizon_midi_only_sources_never_prepare_native_state() {
         for format in ["vst2", "vst3", "au"] {
             let project = oc_dsl::parse(&format!(
@@ -183,6 +371,7 @@ mod tests {
                 48_000,
                 None,
                 InstrumentTailProbes {
+                    synth: None,
                     vst3: |_| panic!("a MIDI-only lane must not prepare a native tail"),
                     vst2: |_| panic!("a MIDI-only lane must not prepare a native tail"),
                 },
@@ -207,6 +396,7 @@ mod tests {
             48_000,
             None,
             InstrumentTailProbes {
+                synth: None,
                 vst3: |plan| {
                     Ok(
                         (plan.parameters.last().unwrap().native_value.unwrap() * 1000.0).round()
@@ -236,6 +426,7 @@ mod tests {
                 48_000,
                 None,
                 InstrumentTailProbes {
+                    synth: None,
                     vst3: |_| panic!("fixture uses VST2 only"),
                     vst2: |_| panic!("unresolved plugin must fail before probe dispatch"),
                 },

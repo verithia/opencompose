@@ -22,6 +22,23 @@ static WARNINGS: Mutex<Vec<Warning>> = Mutex::new(Vec::new());
 #[cfg(test)]
 pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
+// Synchronous graph checks need to observe exactly their own diagnostics.
+// TEST_LOCK serializes drains, but unrelated render workers also produce warnings.
+#[cfg(test)]
+thread_local! {
+    static CAPTURE: std::cell::RefCell<Option<Vec<Warning>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn capture_current_thread(run: impl FnOnce()) -> Vec<String> {
+    CAPTURE.with_borrow_mut(|slot| {
+        assert!(slot.is_none());
+        *slot = Some(Vec::new());
+    });
+    run();
+    lines(&CAPTURE.take().expect("active warning capture"))
+}
+
 /// Count one occurrence of `message`, in first-occurrence order.
 fn record(warnings: &mut Vec<Warning>, message: String) {
     if let Some(entry) = warnings.iter_mut().find(|entry| entry.message == message) {
@@ -49,6 +66,17 @@ fn lines(warnings: &[Warning]) -> Vec<String> {
 /// line rather than one line per occurrence.
 pub fn push(warning: impl Into<String>) {
     let message = warning.into();
+    #[cfg(test)]
+    if CAPTURE.with_borrow_mut(|capture| {
+        if let Some(local) = capture {
+            record(local, message.clone());
+            true
+        } else {
+            false
+        }
+    }) {
+        return;
+    }
     let mut warnings = WARNINGS.lock().unwrap_or_else(|error| error.into_inner());
     record(&mut warnings, message);
 }

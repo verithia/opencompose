@@ -28,7 +28,6 @@ fn field_kind(key: &str) -> SynthValueKind {
 
 #[test]
 fn every_catalog_key_is_accepted_by_set_param() {
-    let mut patch = SynthPatch::default();
     let loader_only = [
         "wavetable.file",
         "open_synth_state_file",
@@ -36,6 +35,9 @@ fn every_catalog_key_is_accepted_by_set_param() {
         "serum_root",
     ];
     for key in synth::parameter_keys() {
+        // Test one key against a valid baseline. Reusing the last patch would
+        // make independent MPE endpoint checks construct overlapping zones.
+        let mut patch = SynthPatch::default();
         let kind = field_kind(&key);
         match kind {
             SynthValueKind::String => {

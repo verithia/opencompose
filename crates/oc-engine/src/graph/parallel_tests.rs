@@ -775,7 +775,7 @@ fn scratch_spill_workers_skip_unfed_buses_but_keep_routed_descendants() {
     )
     .unwrap();
     let mut workers = BlockWorkers::offline(4, "spill-reachability-test").unwrap();
-    for parallel in [false, true] {
+    for (parallel, autonomous) in [(false, false), (true, false), (true, true)] {
         let mut graph = AudioGraph::from_project(&project, RATE);
         let unused = Arc::new(AtomicUsize::new(0));
         let tail = Arc::new(AtomicUsize::new(0));
@@ -789,7 +789,9 @@ fn scratch_spill_workers_skip_unfed_buses_but_keep_routed_descendants() {
                 .push(Box::new(Count(Arc::clone(count))));
         }
         graph.prepare(MAX_FRAMES).unwrap();
-        graph.skip_unfed_spill_buses(|index| index == 0);
+        // A bus with its own moving state stays scheduled even when
+        // none of the prepared source spans feeds it.
+        graph.skip_unfed_spill_buses(|index| index == 0, |name| autonomous && name == "unused");
         let mut reference = AudioGraph::from_project(&project, RATE);
         reference.prepare(MAX_FRAMES).unwrap();
         for amplitude in [0.0, 0.25, 0.0] {
@@ -821,7 +823,7 @@ fn scratch_spill_workers_skip_unfed_buses_but_keep_routed_descendants() {
             );
             assert_eq!(output.iter().any(|&sample| sample != 0.0), amplitude != 0.0);
         }
-        assert_eq!(unused.load(Ordering::Relaxed), 0);
+        assert_eq!(unused.load(Ordering::Relaxed) > 0, autonomous);
         assert!(tail.load(Ordering::Relaxed) >= 3);
     }
 }
@@ -846,7 +848,7 @@ fn post_insert_jobs_follow_each_blocks_active_inputs_without_allocating() {
     let mut workers = BlockWorkers::offline(4, "sparse-mix").unwrap();
     graph.set_block_sources(Some(&[]));
     graph.prepare(SAMPLES / 2).unwrap();
-    graph.skip_unfed_spill_buses(|_| true);
+    graph.skip_unfed_spill_buses(|_| true, |_| false);
     let mut output = Vec::with_capacity(SAMPLES);
     for (index, count) in [TRACKS, 1, 0, 65, 2, TRACKS].into_iter().enumerate() {
         let mut tracks = vec![Vec::new(); TRACKS];
@@ -866,7 +868,14 @@ fn post_insert_jobs_follow_each_blocks_active_inputs_without_allocating() {
         let operations = crate::test_alloc::operations(|| {
             assert!(
                 graph
-                    .append_post_insert_mix(&mut tracks, &at, SAMPLES, &mut workers, &mut output)
+                    .append_post_insert_mix(
+                        &mut tracks,
+                        &at,
+                        SAMPLES,
+                        &mut workers,
+                        &mut output,
+                        None
+                    )
                     .unwrap()
             );
         });
@@ -890,4 +899,77 @@ fn post_insert_jobs_follow_each_blocks_active_inputs_without_allocating() {
                 .eq(expected.iter().map(|v| v.to_bits()))
         );
     }
+}
+
+#[cfg(feature = "plugin-host")]
+#[test]
+fn offline_master_diagonals_preserve_state_across_batches_and_partial_blocks() {
+    let score = oc_dsl::parse(
+        "@project\n@track lane | instrument: audio/clip\n@master\n  vol: -3dB\n  effects:\n    - compression: threshold=-16dB, ratio=4:1\n    - multiband: phase_mode=linear, band_count=four_bands\n    - limiter: ceiling=-2dB, lookahead=5ms",
+    ).unwrap();
+    let mut graph = AudioGraph::from_project(&score, RATE);
+    let mut reference = AudioGraph::from_project(&score, RATE);
+    let mut pool = BlockWorkers::offline(3, "master-batch").unwrap();
+    graph.set_block_sources(Some(&[]));
+    graph.prepare(512).unwrap();
+    reference.prepare(512).unwrap();
+    let mut batch = graph.offline_master_batch().unwrap();
+    let mut pcm = Vec::new();
+    let mut expected = Vec::new();
+    let mut rng = Lcg(4123);
+    let mut batches = 0;
+    for block in 0..70 {
+        let frames = if block == 69 { 17 } else { 512 };
+        let at = PluginTransport::new((block * 512) as u64, RATE, 120.);
+        let mut tracks = [(0..2 * frames)
+            .map(|_| (rng.below(1024) as f32 - 512.) / 640.)
+            .collect::<Vec<_>>()];
+        expected.extend_from_slice(reference.mix_processed_block(
+            &mut tracks.clone(),
+            frames * 2,
+            Some(&at),
+            None,
+            &HashMap::new(),
+            None,
+        ));
+        assert!(
+            graph
+                .append_post_insert_mix(
+                    &mut tracks,
+                    &at,
+                    frames * 2,
+                    &mut pool,
+                    &mut pcm,
+                    Some(&mut batch)
+                )
+                .unwrap()
+        );
+        if batch.full() || block == 69 {
+            batch.finish(&mut graph, &mut pcm, &mut pool, None).unwrap();
+            batches += 1;
+            assert_eq!(pcm.len(), expected.len());
+            assert!(
+                pcm.iter()
+                    .zip(&expected)
+                    .all(|(x, y)| x.to_bits() == y.to_bits())
+            );
+        }
+    }
+    assert_eq!(batches, 2);
+    assert!(pcm.iter().any(|x| x.abs() > 0.01));
+    let cancel = crate::render_cancel::CancelToken::new();
+    cancel.cancel();
+    let at = PluginTransport::new((pcm.len() / 2) as u64, RATE, 120.);
+    let mut tracks = [vec![0.; 128]];
+    assert!(
+        graph
+            .append_post_insert_mix(&mut tracks, &at, 128, &mut pool, &mut pcm, Some(&mut batch))
+            .unwrap()
+    );
+    assert_eq!(
+        batch
+            .finish(&mut graph, &mut pcm, &mut pool, Some(&cancel))
+            .unwrap_err(),
+        crate::render_cancel::CANCELLED_MESSAGE
+    );
 }

@@ -60,6 +60,10 @@ impl StereoMatrix {
 }
 
 impl AudioEffect for StereoMatrix {
+    fn audition_history(&self) -> Option<u64> {
+        Some(u64::from(self.tail_samples()))
+    }
+
     fn process(&mut self, buffer: &mut [f32], _sample_rate: u32) {
         let delay = self.delay_frames.unsigned_abs() as usize;
         let channel = usize::from(self.delay_frames > 0);

@@ -355,7 +355,7 @@ fn font_metadata(path: String, font: oc_engine::sf2::SoundFont) -> SoundfontMeta
                 name: preset.name.chars().take(128).collect(),
                 bank: preset.bank,
                 program: preset.program,
-                zones: preset.zones.len(),
+                zones: preset.zones().len(),
             })
             .collect(),
         warning_count,
@@ -1080,7 +1080,7 @@ mod tests {
             PathBuf::from(std::env::var_os("OCP_TEST_SOUNDFONT").expect("set OCP_TEST_SOUNDFONT"));
         let font = oc_engine::sf2::SoundFont::load(&path).unwrap();
         let raw_programs: Vec<_> = font.presets.iter().map(|preset| serde_json::json!({
-            "name": preset.name, "bank": preset.bank, "program": preset.program, "zones": preset.zones.len(),
+            "name": preset.name, "bank": preset.bank, "program": preset.program, "zones": preset.zones().len(),
         })).collect();
         let before_bytes = serde_json::to_vec(
             &serde_json::json!({"programs": raw_programs, "warnings": font.warnings}),

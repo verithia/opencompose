@@ -139,24 +139,21 @@ pub struct LoudnessReport {
     pub pass_reports: Vec<LoudnessPass>,
 }
 
-fn peak_linear(samples: &[f32]) -> f64 {
-    samples
-        .iter()
-        .fold(0.0_f64, |peak, value| peak.max(f64::from(value.abs())))
-}
-
-struct LimitedPass {
-    samples: Vec<f32>,
+struct LimitedPass<'a> {
+    samples: &'a [f32],
     gain_reduction: crate::dsp::limiter::GainReductionSummary,
     input_true_peak_dbfs: f64,
-    short_term_max_lufs: Option<f64>,
 }
 
 /// Gain-scale a copy of `input`, run it through the oc-dsp `Limiter`, and
 /// compensate its lookahead delay so the output stays frame-aligned.
-fn limit_pass(input: &[f32], gain_db: f64, sample_rate: u32) -> LimitedPass {
+fn limit_pass<'a>(
+    input: &[f32],
+    gain_db: f64,
+    sample_rate: u32,
+    scratch: &'a mut Vec<f32>,
+) -> LimitedPass<'a> {
     let gain = 10.0_f64.powf(gain_db / 20.0) as f32;
-    let mut samples: Vec<f32> = input.iter().map(|sample| sample * gain).collect();
     let mut limiter = Limiter::new(sample_rate);
     limiter.set_param("ceiling", LOUDNESS_CEILING_DBFS);
     limiter.set_param("release", LOUDNESS_LIMITER_RELEASE_MS);
@@ -164,17 +161,18 @@ fn limit_pass(input: &[f32], gain_db: f64, sample_rate: u32) -> LimitedPass {
     limiter.set_param("lookahead", LOUDNESS_LIMITER_LOOKAHEAD_MS);
     limiter.set_param("true_peak", 1.0);
     let latency = limiter.latency_samples() as usize;
-    samples.resize(samples.len() + latency * 2, 0.0);
-    limiter.process(&mut samples, sample_rate);
-    samples.copy_within(latency * 2..latency * 2 + input.len(), 0);
-    samples.truncate(input.len());
-    let short_term_max_lufs =
-        analysis::measure_stereo_interleaved(&samples, sample_rate).short_term_max_lufs;
+    // Reuse one buffer across passes. Skip the delayed prefix by borrowing
+    // the aligned suffix, leaving the source untouched until the final pass.
+    let padded = input.len() + latency * 2;
+    scratch.clear();
+    scratch.reserve_exact(padded);
+    scratch.extend(input.iter().map(|sample| sample * gain));
+    scratch.resize(padded, 0.0);
+    limiter.process(scratch, sample_rate);
     LimitedPass {
-        samples,
+        samples: &scratch[latency * 2..],
         gain_reduction: limiter.gain_reduction_summary(),
         input_true_peak_dbfs: limiter.max_input_peak_dbfs(),
-        short_term_max_lufs,
     }
 }
 
@@ -203,32 +201,27 @@ pub fn normalise_loudness(
                 "loudness target {target} LUFS cannot be enforced: the mix is shorter than 400 ms or every block is below the absolute gate"
             )
         })?;
-    let original = samples.to_vec();
-    let source_peak = peak_linear(&original);
-    let ceiling = 10.0_f64.powf(LOUDNESS_CEILING_DBFS / 20.0);
     let mut gain_db = target - measured;
-    let mut requested_peak = source_peak * 10.0_f64.powf(gain_db / 20.0);
     let mut pass_reports = Vec::with_capacity(LOUDNESS_MAX_PASSES);
-    let mut output = Vec::new();
-    let mut final_gr = None;
+    let mut scratch = Vec::new();
 
     for pass in 1..=LOUDNESS_MAX_PASSES {
-        let limited = limit_pass(&original, gain_db, sample_rate);
-        let achieved = analysis::measure_stereo_interleaved(&limited.samples, sample_rate)
+        let limited = limit_pass(samples, gain_db, sample_rate, &mut scratch);
+        let metrics = analysis::measure_stereo_interleaved(limited.samples, sample_rate);
+        let achieved = metrics
             .integrated_lufs
             .ok_or_else(|| "loudness meter failed after limiter pass".to_string())?;
         let residual = achieved - target;
-        requested_peak = source_peak * 10.0_f64.powf(gain_db / 20.0);
         let summary = limited.gain_reduction;
         pass_reports.push(LoudnessPass {
             pass,
             gain_db,
             achieved_lufs: achieved,
             residual_lu: residual,
-            sample_peak_dbfs: 20.0 * peak_linear(&limited.samples).max(1e-12).log10(),
-            true_peak_dbfs: analysis::true_peak_dbfs(&limited.samples),
+            sample_peak_dbfs: metrics.peak_dbfs,
+            true_peak_dbfs: analysis::true_peak_dbfs(limited.samples),
             input_true_peak_dbfs: limited.input_true_peak_dbfs,
-            short_term_max_lufs: limited.short_term_max_lufs,
+            short_term_max_lufs: metrics.short_term_max_lufs,
             gain_reduction_max_db: summary.max_db,
             gain_reduction_mean_db: summary.mean_db,
             gain_reduction_p50_db: summary.p50_db,
@@ -236,20 +229,17 @@ pub fn normalise_loudness(
             gain_reduction_p99_db: summary.p99_db,
             limited_fraction: summary.limited_fraction,
         });
-        final_gr = Some(summary);
-        output = limited.samples;
         if residual.abs() <= LOUDNESS_PASS_TOLERANCE_LU || pass == LOUDNESS_MAX_PASSES {
+            samples.copy_from_slice(limited.samples);
             break;
         }
         gain_db -= residual;
     }
 
-    samples.copy_from_slice(&output);
     let final_pass = pass_reports
         .last()
         .expect("the correction loop always runs at least one pass");
-    let final_gr = final_gr.expect("the correction loop always runs at least one pass");
-    let ceiling_reached = requested_peak > ceiling;
+    let ceiling_reached = final_pass.input_true_peak_dbfs > LOUDNESS_CEILING_DBFS;
     let report = LoudnessReport {
         target_lufs: target,
         measured_lufs: measured,
@@ -257,19 +247,15 @@ pub fn normalise_loudness(
         achieved_lufs: final_pass.achieved_lufs,
         sample_peak_dbfs: final_pass.sample_peak_dbfs,
         ceiling_dbfs: LOUDNESS_CEILING_DBFS,
-        limited_by_ceiling: ceiling_reached,
-        peak_over_ceiling_db: if ceiling_reached {
-            20.0 * (requested_peak / ceiling).log10()
-        } else {
-            0.0
-        },
+        limited_by_ceiling: final_pass.gain_reduction_max_db > 0.0,
+        peak_over_ceiling_db: (final_pass.input_true_peak_dbfs - LOUDNESS_CEILING_DBFS).max(0.0),
         shortfall_lu: final_pass.residual_lu,
-        limiter_gain_reduction_max_db: final_gr.max_db,
-        limiter_gain_reduction_mean_db: final_gr.mean_db,
-        limiter_gain_reduction_p50_db: final_gr.p50_db,
-        limiter_gain_reduction_p95_db: final_gr.p95_db,
-        limiter_gain_reduction_p99_db: final_gr.p99_db,
-        limiter_limited_fraction: final_gr.limited_fraction,
+        limiter_gain_reduction_max_db: final_pass.gain_reduction_max_db,
+        limiter_gain_reduction_mean_db: final_pass.gain_reduction_mean_db,
+        limiter_gain_reduction_p50_db: final_pass.gain_reduction_p50_db,
+        limiter_gain_reduction_p95_db: final_pass.gain_reduction_p95_db,
+        limiter_gain_reduction_p99_db: final_pass.gain_reduction_p99_db,
+        limiter_limited_fraction: final_pass.limited_fraction,
         input_true_peak_dbfs: final_pass.input_true_peak_dbfs,
         short_term_max_lufs: final_pass.short_term_max_lufs,
         true_peak_dbfs: final_pass.true_peak_dbfs,
@@ -361,7 +347,7 @@ pub fn render_to_wav_per_track(
         return Err("Per-track offline output gain must be finite and non-positive".into());
     }
     let mut audio =
-        render_to_buffer_per_track_raw(project, soundfont_path, spec.sample_rate, None)?;
+        render_to_buffer_per_track_raw(project, soundfont_path, spec.sample_rate, None, None)?;
     let output_gain = 10.0_f32.powf(output_gain_db / 20.0);
     for sample in &mut audio {
         *sample *= output_gain;
@@ -660,17 +646,23 @@ pub fn render_to_buffer_per_track(
     soundfont_path: &Path,
     sample_rate: u32,
 ) -> Result<Vec<f32>, String> {
-    render_to_buffer_per_track_at(project, soundfont_path, sample_rate, None)
+    render_to_buffer_per_track_with_cancel(project, soundfont_path, sample_rate, None, None)
 }
 
-pub(crate) fn render_to_buffer_per_track_at(
+pub(crate) fn render_to_buffer_per_track_with_cancel(
     project: &Project,
     soundfont_path: &Path,
     sample_rate: u32,
     resource_root: Option<&Path>,
+    cancel: Option<&crate::render_cancel::CancelToken>,
 ) -> Result<Vec<f32>, String> {
-    let mut audio =
-        render_to_buffer_per_track_raw(project, soundfont_path, sample_rate, resource_root)?;
+    let mut audio = render_to_buffer_per_track_raw(
+        project,
+        soundfont_path,
+        sample_rate,
+        resource_root,
+        cancel,
+    )?;
     normalise_for_export(project, &mut audio, sample_rate)?;
     Ok(audio)
 }
@@ -680,7 +672,11 @@ fn render_to_buffer_per_track_raw(
     soundfont_path: &Path,
     sample_rate: u32,
     resource_root: Option<&Path>,
+    cancel: Option<&crate::render_cancel::CancelToken>,
 ) -> Result<Vec<f32>, String> {
+    if crate::render_cancel::stopped(cancel) {
+        return Err(crate::render_cancel::cancelled());
+    }
     let resolved = oc_dsl::preset::resolve_cow(project)?;
     let expanded = oc_dsl::arrangement::expand(&resolved)?;
     let project = &expanded;
@@ -756,6 +752,9 @@ fn render_to_buffer_per_track_raw(
     let render_samples = render_frames * 2;
     let mut track_buffers = Vec::with_capacity(project.tracks.len());
     for track_index in 0..project.tracks.len() {
+        if crate::render_cancel::stopped(cancel) {
+            return Err(crate::render_cancel::cancelled());
+        }
         let track_events: Vec<_> = events
             .iter()
             .filter(|event| event.track_index == track_index)
@@ -791,7 +790,7 @@ fn render_to_buffer_per_track_raw(
                 project.properties.tempo,
                 resource_root,
                 Some(&clock),
-                None,
+                cancel,
             )?;
             track_buffers.push(buffer);
             continue;
@@ -828,7 +827,7 @@ fn render_to_buffer_per_track_raw(
         buffer.resize(render_samples, 0.0);
         track_buffers.push(buffer);
     }
-    crate::processing_failure::graph(&graph, None).map_err(|error| error.to_string())?;
+    crate::processing_failure::graph(&graph, cancel).map_err(|error| error.to_string())?;
     let transport = (!project.properties.tempo_map.is_empty()
         || !project.properties.time_sig_map.is_empty())
     .then(|| crate::render_cache::project_transport(project, 0, sample_rate));
@@ -852,7 +851,7 @@ fn render_to_buffer_per_track_raw(
         bus.chain.end_processing();
     }
     graph.master_chain.end_processing();
-    crate::processing_failure::graph(&graph, None).map_err(|error| error.to_string())?;
+    crate::processing_failure::graph(&graph, cancel).map_err(|error| error.to_string())?;
     let mut mixed = mix_result?;
     mixed.copy_within(master_shift.., 0);
     mixed.truncate(total_frames * 2);
@@ -2171,66 +2170,43 @@ mod tests {
         assert!(matches!(result, Err(RenderError::Cancelled)));
     }
 
-    /// Cancelling after the first source chunk returns the typed outcome.
+    /// Cancel from a second thread at the first completed source boundary.
     #[test]
     fn a_cancelled_render_returns_a_typed_cancelled() {
-        use crate::render_cancel::{CancelToken, RenderError};
+        use crate::render_cancel::{CancelToken, RenderError, RenderStage};
+        use std::time::{Duration, Instant};
 
-        let project = long_native_project(8);
+        let project = long_native_project(2);
         let token = CancelToken::new();
         let from_progress = token.clone();
-        let mut instances = HashMap::new();
+        let (sent, received) = std::sync::mpsc::channel();
         let result = super::render_full_for_export_with_cancel(
             &project,
             Path::new("unused.sf2"),
             48_000,
             0.0,
-            &mut instances,
+            &mut HashMap::new(),
             None,
             0.0,
             0.0,
             Some(token),
-            Some(Box::new(move |_| from_progress.cancel())),
+            Some(Box::new(move |progress| {
+                if progress.stage == RenderStage::Rendering && progress.fraction > 0.0 {
+                    // A fixed sleep can outlast the entire release render.
+                    std::thread::scope(|scope| {
+                        scope.spawn(|| {
+                            sent.send(Instant::now()).unwrap();
+                            from_progress.cancel();
+                        });
+                    });
+                }
+            })),
         );
-        assert!(matches!(result, Err(RenderError::Cancelled)));
-    }
-
-    /// A render cancelled from another thread stops inside one 256-frame block.
-    #[test]
-    fn a_cancelled_native_render_stops_within_a_block() {
-        use crate::render_cancel::{CancelToken, RenderError};
-        use std::time::{Duration, Instant};
-
-        let project = long_native_project(60);
-        let token = CancelToken::new();
-        let render_token = token.clone();
-        let handle = std::thread::spawn(move || {
-            let mut instances = HashMap::new();
-            super::render_full_for_export_with_cancel(
-                &project,
-                Path::new("unused.sf2"),
-                48_000,
-                0.0,
-                &mut instances,
-                None,
-                0.0,
-                0.0,
-                Some(render_token),
-                None,
-            )
-        });
-        // Wait until the render is past its one-time setup and inside the
-        // source loop, which is the state the dialog's Cancel sees mid-export.
-        std::thread::sleep(Duration::from_millis(500));
-        let cancelled_at = Instant::now();
-        token.cancel();
-        let result = handle.join().expect("render thread must not panic");
-        let latency = cancelled_at.elapsed();
-        eprintln!("measured cancel latency: {latency:?}");
+        let latency = received.try_recv().expect("source progress").elapsed();
         assert!(matches!(result, Err(RenderError::Cancelled)));
         assert!(
             latency < Duration::from_millis(100),
-            "cancel took {latency:?}, more than one block"
+            "cancel took {latency:?}"
         );
     }
 
@@ -2964,7 +2940,7 @@ mod tests {
 
 @track tone | preset: tone, instrument: synth/lead_square
   effects:
-    - compression: threshold=-40dB, ratio=20:1, attack=0.1ms, release=10ms, makeup=12dB, lookahead=5ms, detector_hpf=120Hz, auto_makeup=true, mode=1
+    - compression: threshold=-40dB, ratio=20:1, attack=0.1ms, release=10ms, makeup=12dB, lookahead=5ms, detector_hpf=120Hz, auto_makeup=true
   @phrase held [1:1 - 5:1]
     C2 w ff
     C2 w ff
@@ -2973,7 +2949,7 @@ mod tests {
 
 @master
   effects:
-    - compression: threshold=-30dB, ratio=10:1, attack=1ms, release=50ms, makeup=6dB, mode=1
+    - compression: threshold=-30dB, ratio=10:1, attack=1ms, release=50ms, makeup=6dB
     - limiter: ceiling=-1dB, true_peak=true, lookahead=5ms, release=100ms
 "#;
         let project = oc_dsl::parse(source).expect("heavy project should parse");
@@ -3062,6 +3038,28 @@ mod tests {
     }
 
     #[test]
+    fn loudness_target_reports_inter_sample_limiting_even_when_samples_are_below_ceiling() {
+        let rate = 48_000;
+        let mut input = sine_mix(rate, 2, 0.12);
+        let last = input.len() - 4;
+        input[last..].fill(0.85);
+        let level = crate::analysis::measure_stereo_interleaved(&input, rate);
+        assert!(level.peak_dbfs < super::LOUDNESS_CEILING_DBFS);
+        let mut project = oc_dsl::parse("@project\n@master\n  loudness: -14LUFS\n").unwrap();
+        project.master.as_mut().unwrap().loudness_target = level.integrated_lufs;
+        let report = super::normalise_loudness(&project, &mut input, rate)
+            .unwrap()
+            .unwrap();
+        assert!(level.peak_dbfs + report.applied_gain_db < super::LOUDNESS_CEILING_DBFS);
+        assert!(
+            report.ceiling_reached && report.limited_by_ceiling,
+            "{report:?}"
+        );
+        assert!(report.peak_over_ceiling_db > 0.0);
+        assert!(report.true_peak_dbfs <= super::LOUDNESS_CEILING_DBFS + 1e-3);
+    }
+
+    #[test]
     fn loudness_target_limiter_holds_ceiling_and_trims_the_residual() {
         let sample_rate = 48_000;
         let mut samples = transient_mix(sample_rate, 5);
@@ -3115,7 +3113,8 @@ mod tests {
         let onset = 1_000;
         input[onset * 2] = 0.25;
         input[onset * 2 + 1] = 0.25;
-        let limited = super::limit_pass(&input, 0.0, sample_rate);
+        let mut scratch = Vec::new();
+        let limited = super::limit_pass(&input, 0.0, sample_rate, &mut scratch);
         let first = limited
             .samples
             .chunks_exact(2)

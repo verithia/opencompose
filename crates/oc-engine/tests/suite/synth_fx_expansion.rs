@@ -60,3 +60,81 @@ fn new_effects_round_trip_through_project_params() {
         serde_json::to_value(&restored).unwrap()
     );
 }
+
+#[test]
+fn full_render_and_exact_ranges_retain_serial_synth_delay_tails() {
+    use oc_engine::render_cache::{RangeRenderRequest, RenderCache};
+    use std::collections::HashMap;
+    use std::path::Path;
+
+    const RATE: u32 = 48_000;
+    let source = |rack: &str| {
+        format!(
+            r#"@project "Rack tail"
+  tempo: 120
+
+@preset signal | source: builtin, plugin: "builtin.open_synth"
+  params: {{osc.a.waveform: 0, osc.a.level: 0.5, osc.b.level: 0, osc.c.level: 0, amp.attack: 0.005s, amp.sustain: 1, amp.release: 0.005s, output.loudness_trim_db: 0, {rack}}}
+
+@track tone | preset: signal, instrument: synth/virtual_analog
+  mix: | pan_law: balance
+  @phrase test [1:1 - 1:2]
+    C4 q ff
+"#
+        )
+    };
+    let delayed = oc_dsl::parse(&source(concat!(
+        r#"fx.1.type: "delay", fx.1.time: 1.2, fx.1.feedback: 0, fx.1.mix: 1, "#,
+        r#"fx.2.type: "delay", fx.2.time: 1.2, fx.2.feedback: 0, fx.2.mix: 1"#,
+    )))
+    .unwrap();
+    let disabled = oc_dsl::parse(&source(concat!(
+        r#"fx.1.type: "parallel", fx.1.enabled: 0, fx.1.count1: 2, "#,
+        r#"fx.2.type: "delay", fx.2.time: 1.2, fx.2.feedback: 0, fx.2.mix: 1, "#,
+        r#"fx.3.type: "delay", fx.3.time: 1.2, fx.3.feedback: 0, fx.3.mix: 1"#,
+    )))
+    .unwrap();
+    let soundfont = Path::new("");
+    let mut instances = HashMap::new();
+    // The two wet paths start at 2.525 s including their algorithmic latency.
+    // Probe beyond the previous note-off plus two-second source margin.
+    let request = RangeRenderRequest {
+        start_sample: 132_000,
+        end_sample: 134_400,
+        tracks: None,
+        stems: false,
+    };
+    let samples = request.start_sample as usize * 2..request.end_sample as usize * 2;
+
+    let mut reference = RenderCache::new();
+    reference.set_pattern_previews(false);
+    reference.set_minimum_duration(3.5).unwrap();
+    let reference = &reference
+        .render_full(&delayed, soundfont, RATE, &mut instances)
+        .unwrap()[samples.clone()];
+    assert!(reference.iter().map(|sample| sample * sample).sum::<f32>() > 0.01);
+
+    let mut warm = RenderCache::new();
+    warm.set_pattern_previews(false);
+    let full = warm
+        .render_full(&delayed, soundfont, RATE, &mut instances)
+        .unwrap();
+    assert_eq!(&full[samples], reference);
+    let mut cold = RenderCache::new();
+    cold.set_pattern_previews(false);
+    for cache in [&mut warm, &mut cold] {
+        let range = cache
+            .render_range(&delayed, soundfont, RATE, &mut instances, request.clone())
+            .unwrap();
+        assert_eq!(range.frames, 2_400);
+        assert_eq!(range.audio.as_slice(), reference);
+    }
+
+    let mut without_echo = RenderCache::new();
+    without_echo.set_pattern_previews(false);
+    let range = without_echo
+        .render_range(&disabled, soundfont, RATE, &mut instances, request)
+        .unwrap();
+    assert_eq!(range.frames, 2_400);
+    assert!(range.audio.iter().all(|&sample| sample == 0.0));
+}

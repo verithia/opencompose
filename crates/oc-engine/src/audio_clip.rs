@@ -12,10 +12,12 @@ use symphonia::core::codecs::{
 };
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, FormatReader, Packet};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
+#[cfg(feature = "plugin-host")]
+mod eager_container;
 pub mod resize;
 mod riff_vorbis;
 
@@ -406,6 +408,15 @@ fn probe_file(
 ) -> Result<Box<dyn FormatReader>, String> {
     let (source, embedded_ogg) = riff_vorbis::open(file)
         .map_err(|error| format!("unsupported or invalid container: {error}"))?;
+    probe_source(path, source, embedded_ogg, enable_gapless)
+}
+
+fn probe_source(
+    path: &Path,
+    source: Box<dyn MediaSource>,
+    embedded_ogg: bool,
+    enable_gapless: bool,
+) -> Result<Box<dyn FormatReader>, String> {
     let stream = MediaSourceStream::new(source, Default::default());
     let mut hint = Hint::new();
     if embedded_ogg {
@@ -425,6 +436,84 @@ fn probe_file(
         )
         .map_err(|error| format!("unsupported or invalid container: {error}"))?;
     Ok(probed.format)
+}
+
+/// Decode a copied, bounded audition source through the production decoder.
+#[cfg(feature = "plugin-host")]
+pub(crate) fn decode_eager_sample(
+    path: &Path,
+    bytes: Vec<u8>,
+    max_frames: usize,
+    cancellation: crate::clip_pcm::ClipCancellation<'_>,
+) -> Result<DecodedAudio, ClipPreparationError> {
+    use symphonia::core::codecs::{
+        CODEC_TYPE_FLAC, CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_F64LE, CODEC_TYPE_PCM_S16LE,
+        CODEC_TYPE_PCM_S24LE, CODEC_TYPE_PCM_S32LE, CODEC_TYPE_PCM_U8,
+    };
+    cancellation.check()?;
+    let extension = path.extension().ok_or("Unknown audition format")?;
+    let flac = extension.eq_ignore_ascii_case("flac");
+    let bytes = if flac {
+        eager_container::flac(bytes)
+    } else if extension.eq_ignore_ascii_case("wav") {
+        eager_container::wav(bytes)
+    } else {
+        None
+    }
+    .ok_or("Unsupported or malformed audition container")?;
+    cancellation.check()?;
+    let format = probe_source(path, Box::new(std::io::Cursor::new(bytes)), false, true)?;
+    let codec = format
+        .default_track()
+        .ok_or("No audio track")?
+        .codec_params
+        .codec;
+    if (flac && codec != CODEC_TYPE_FLAC)
+        || (!flac
+            && !matches!(
+                codec,
+                CODEC_TYPE_PCM_U8
+                    | CODEC_TYPE_PCM_S16LE
+                    | CODEC_TYPE_PCM_S24LE
+                    | CODEC_TYPE_PCM_S32LE
+                    | CODEC_TYPE_PCM_F32LE
+                    | CODEC_TYPE_PCM_F64LE
+            ))
+    {
+        return Err("Unsupported audition encoding".into());
+    }
+    let info = probed_audio(&*format)?;
+    let frames = info
+        .frames
+        .and_then(|frames| usize::try_from(frames).ok())
+        .filter(|frames| *frames != 0 && *frames <= max_frames)
+        .ok_or("Audition source exceeds its frame budget")?;
+    if !(8_000..=192_000).contains(&info.sample_rate) || !matches!(info.channels, 1 | 2) {
+        return Err("Unsupported audition sample rate or channel count".into());
+    }
+    let mut samples = Vec::with_capacity(frames * 2);
+    let result = decode_reader(
+        PacketReader::from_format(format)?,
+        DecodeLimit::Export {
+            rate: info.sample_rate,
+            max_frames: frames,
+        },
+        || Ok(cancellation.check()?),
+        |block, _, _| {
+            if block.iter().any(|sample| !sample.is_finite()) {
+                return Err("Invalid audition samples".into());
+            }
+            samples.extend_from_slice(block);
+            Ok(true)
+        },
+    )?;
+    if result.decoded_frames != frames {
+        return Err("Audition source ended before its declared extent".into());
+    }
+    Ok(DecodedAudio {
+        sample_rate: result.sample_rate,
+        samples: Arc::new(samples),
+    })
 }
 
 enum DecodeLimit {

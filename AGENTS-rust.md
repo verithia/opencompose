@@ -59,8 +59,9 @@ The hard rules in [AGENTS.md](AGENTS.md) still apply.
   Otherwise add field, enum, unit and default parity tests. A matching count
   is not a matching contract.
 - Persisted keys, wire tags (`opencompose_plugin_scan_receipt_v1`), the bundle
-  identifier and the `OCPC` header are stable. A format change needs a
-  migration and round-trip tests.
+  identifier and the `OCPC` header are stable. A released format change needs
+  a migration and round-trip tests. Apply the built-in device release rule in
+  [AGENTS.md](AGENTS.md) to instrument and effect parameters.
 
 ## Untrusted input and atomic failure
 

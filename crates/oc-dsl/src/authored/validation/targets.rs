@@ -197,8 +197,13 @@ impl<'a> Context<'a> {
                         {
                             return Err(Box::new(F::HostedReceiverChanged { target: a.clone() }));
                         }
-                        automation::validate_effect_parameter(&fx.device, key)
-                            .map_err(|_| bad())?;
+                        automation::validate_effect_parameter(&fx.device, key).map_err(|_| {
+                            if fx.device.parameter_changes_latency(key) {
+                                Box::new(F::StaticEffectParameter { target: a.clone() })
+                            } else {
+                                bad()
+                            }
+                        })?;
                         if let Some(bounds) = mapped {
                             mapping::check_receiver(&fx.device, key, bounds)
                                 .map_err(|reason| Box::new(F::InvalidMapping { reason }))?;

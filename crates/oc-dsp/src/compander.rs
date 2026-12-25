@@ -254,14 +254,14 @@ impl Compander {
                 let frequency = value.clamp(20.0, self.sample_rate as f64 * 0.45);
                 if (frequency - self.crossover_freqs[0]).abs() > 1e-9 {
                     self.crossover_freqs[0] = frequency;
-                    self.configure_crossover();
+                    self.crossover.set_frequencies(self.crossover_freqs);
                 }
             }
             "crossover_high" => {
                 let frequency = value.clamp(20.0, self.sample_rate as f64 * 0.45);
                 if (frequency - self.crossover_freqs[1]).abs() > 1e-9 {
                     self.crossover_freqs[1] = frequency;
-                    self.configure_crossover();
+                    self.crossover.set_frequencies(self.crossover_freqs);
                 }
             }
             "threshold" => {
@@ -326,9 +326,12 @@ impl Compander {
     /// Process one stereo frame. Never allocates.
     pub fn process_frame(&mut self, left: f64, right: f64) -> (f64, f64) {
         let split = self.crossover.process_frame(left, right);
+        let mut neutral = [0.0; 2];
         let mut wet_left = 0.0;
         let mut wet_right = 0.0;
         for (band, split) in self.bands.iter_mut().zip(split.iter()) {
+            neutral[0] += split[0];
+            neutral[1] += split[1];
             let gain_db = band.process(split[0], split[1]);
             let gain = db_to_linear(gain_db);
             wet_left += split[0] * gain;
@@ -338,9 +341,9 @@ impl Compander {
         wet_left *= makeup;
         wet_right *= makeup;
 
-        let mix = self.mix;
-        let mixed_left = left + (wet_left - left) * mix;
-        let mixed_right = right + (wet_right - right) * mix;
+        let [mixed_left, mixed_right] =
+            self.crossover
+                .mix_bands([left, right], neutral, [wet_left, wet_right], self.mix);
         if self.limiter_enabled {
             self.limiter.process(mixed_left, mixed_right)
         } else {
@@ -441,6 +444,42 @@ mod tests {
             );
             compander.reset();
         }
+    }
+
+    #[test]
+    fn changing_crossovers_preserves_the_iir_tail_and_changes_the_steady_band_balance() {
+        let mut retuned = quiet_compander();
+        let mut original = quiet_compander();
+        for compander in [&mut retuned, &mut original] {
+            compander.set_param("band1_gain", 6.0);
+            compander.set_param("band3_gain", -6.0);
+            compander.process_frame(0.5, -0.5);
+        }
+        let frames = 4800;
+        let input = sine(600.0, 0.2, frames);
+        let mut edited_output = vec![0.0; frames];
+        let mut held_output = vec![0.0; frames];
+        let mut tail_peak = 0.0_f64;
+        let ops = oc_test_support::operations(|| {
+            retuned.set_param("crossover_low", 1_400.0);
+            retuned.set_param("crossover_high", 4_800.0);
+            for _ in 0..16 {
+                tail_peak = tail_peak.max(retuned.process_frame(0.0, 0.0).0.abs());
+                original.process_frame(0.0, 0.0);
+            }
+            for (index, &sample) in input.iter().enumerate() {
+                edited_output[index] = retuned.process_frame(sample, sample).0;
+                held_output[index] = original.process_frame(sample, sample).0;
+            }
+        });
+        assert_eq!(ops, 0);
+        assert!(tail_peak > 1e-4, "retuned impulse tail {tail_peak}");
+        let level_change =
+            level_db(&edited_output, frames / 2) - level_db(&held_output, frames / 2);
+        assert!(
+            level_change > 3.0,
+            "retuned level change {level_change:+.3} dB"
+        );
     }
 
     #[test]
@@ -553,6 +592,19 @@ mod tests {
         let latency = compander.latency_samples();
         let gain = level_db(&output, latency + frames / 2) - level_db(&input, frames / 2);
         assert!(gain.abs() < 0.05, "transparency gain {gain:+.3} dB");
+    }
+
+    #[test]
+    fn neutral_parallel_mix_preserves_the_band_sum_near_the_phase_reversal() {
+        let input = sine(550.0, 0.1, 4_800);
+        let wet = render(&mut quiet_compander(), &input);
+        for mix in [0.25, 0.5, 0.75] {
+            let mut compander = quiet_compander();
+            compander.set_param("mix", mix);
+            let output = render(&mut compander, &input);
+            assert!((level_db(&output, 2_400) - level_db(&input, 2_400)).abs() < 0.01);
+            assert!(output.iter().zip(&wet).all(|(a, b)| (a - b).abs() < 1e-10));
+        }
     }
 
     #[test]

@@ -96,6 +96,25 @@ fn midi_cc_link_to_bus_round_trips_through_learn_and_remove() {
 }
 
 #[test]
+fn control_link_creation_refuses_static_effect_settings_before_editing() {
+    let mut inner = test_state();
+    inner.project = oc_dsl::parse(
+        "@project\n@track Lead | instrument: piano/acoustic_grand\n  effects:\n    - limiter\n@bus Return\n  routes: [master]\n  effects:\n    - multiband\n",
+    )
+    .unwrap();
+    let before = inner.project.clone();
+    let mut bus = target("Return", "fx1.phase_mode");
+    bus.address = Some(oc_dsl::address::parse_address("bus(Return).fx1.phase_mode").unwrap());
+    for row in [target("Lead", "fx1.true_peak"), bus] {
+        let error = add_control_link_target_inner(&mut inner, cc(74), row).unwrap_err();
+        assert!(error.contains("can change latency"), "{error}");
+        assert_eq!(inner.project, before);
+    }
+    add_control_link_target_inner(&mut inner, cc(74), target("Lead", "fx1.lookahead")).unwrap();
+    assert_eq!(inner.project.properties.control_links.len(), 1);
+}
+
+#[test]
 fn named_preset_macro_tracks_the_source_through_preset_rename_and_undo() {
     let mut inner = test_state();
     inner.project = oc_dsl::parse(

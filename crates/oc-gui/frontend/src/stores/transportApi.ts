@@ -108,6 +108,8 @@ export const previewBlock = (
 export type AuthoredPreviewSelection = { kind: "track" | "placement" | "clip"; id: number };
 export const previewAuthored = (selection: AuthoredPreviewSelection, base: ClipBase, startPaused: boolean) =>
   startNativeAudio(() => invoke<void>("preview_authored", { selection, base, startPaused }));
+export const setClipAuditionFocus = (clipId: number | null, base: ClipBase) =>
+  invoke<void>("set_clip_audition_focus", { clipId, base });
 export class RenderAudioError extends Error {
   readonly code: "cancelled" | "failed";
 
@@ -193,8 +195,11 @@ export async function nativePlaybackBlocker(): Promise<NativeAudioBlocker | null
 }
 
 export const getTransportState = () => scoreEditTransport("get_transport_state");
-export const setLoopRegion = (startBeats: number | null, endBeats: number | null, enabled: boolean) =>
-  invoke<LoopState>("set_loop_region", { startBeats, endBeats, enabled });
+export const setLoopRegion = (
+  startBeats: number | null, endBeats: number | null, enabled: boolean, prepareAudition = false,
+) => invoke<LoopState>("set_loop_region", {
+  startBeats, endBeats, enabled, ...(prepareAudition ? { prepareAudition } : {}),
+});
 export const setPunchRegion = (
   startBeats: number | null,
   endBeats: number | null,

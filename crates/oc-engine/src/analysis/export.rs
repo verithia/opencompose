@@ -135,6 +135,7 @@ impl MixMeter {
             return None;
         }
         self.advance(true);
+        let true_peak = finish_true_peak(self.true_peak, || self.detector.peak(0.0, 0.0));
         let rms = (self.squares / (2 * self.input) as f64).sqrt();
         Some((
             LevelMetrics {
@@ -144,7 +145,7 @@ impl MixMeter {
                 integrated_lufs: self.loudness.integrated(),
                 short_term_max_lufs: self.loudness.short_term_max(),
             },
-            db(self.true_peak),
+            db(true_peak),
         ))
     }
 }
@@ -152,6 +153,7 @@ impl MixMeter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oc_dsl::ast::SampleFormat;
 
     #[test]
     fn report_matches_file_meter_across_resampler_and_gate_boundaries() {
@@ -174,5 +176,67 @@ mod tests {
             assert_eq!(result.peak_dbfs, expected.peak_dbfs);
             assert_eq!(result.integrated_lufs, expected.integrated_lufs);
         }
+    }
+
+    #[test]
+    fn export_true_peak_drains_without_adding_frames_or_loudness() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = oc_dsl::parse("@project").unwrap();
+        let mut spec = EncodeSpec::for_project(&project, 48_000);
+        spec.wav.dither = false;
+        for depth in [SampleFormat::F32, SampleFormat::I24] {
+            spec.wav.depth = depth;
+            for frames in [2, 4 * HOP_FRAMES - 1, 4 * HOP_FRAMES] {
+                let path = directory
+                    .path()
+                    .join(format!("tail-{depth:?}-{frames}.wav"));
+                let mut samples = vec![0.0; frames * 2];
+                samples[frames * 2 - 4..].copy_from_slice(&[0.94, 0.0, 0.94, 0.0]);
+                let expected = measure_stereo_interleaved(&samples, spec.sample_rate);
+                let report = crate::encode::encode_to_file(&path, &spec, &samples).unwrap();
+                assert_eq!(report.frames, frames);
+                assert!((report.pre_clamp_true_peak_dbfs - 1.40).abs() < 0.02);
+                let (level, true_peak) = measure_export(&path, &spec, &report).unwrap().unwrap();
+                assert!((true_peak - report.pre_clamp_true_peak_dbfs).abs() < 1e-5);
+                assert!((level.peak_dbfs - expected.peak_dbfs).abs() < 1e-5);
+                assert!((level.rms_dbfs - expected.rms_dbfs).abs() < 1e-5);
+                assert_eq!(level.integrated_lufs.is_some(), frames == 4 * HOP_FRAMES);
+                if let Some(expected) = expected.integrated_lufs {
+                    assert!((level.integrated_lufs.unwrap() - expected).abs() < 1e-5);
+                }
+                assert_eq!(level.short_term_max_lufs, None);
+            }
+        }
+    }
+
+    #[test]
+    fn stream_meter_keeps_quiet_blocks_below_the_absolute_gate() {
+        let rate = 48_000;
+        let mut stream = MixMeter::new(rate);
+        let mut interleaved = Vec::new();
+        // A dual-mono 1 kHz sine at amplitude 0.5 reads about -6.01 LUFS.
+        let amplitude = |target: f64| 0.5 * 10.0_f64.powf((target + 6.01) / 20.0);
+        for target in [-68.0, -75.0] {
+            let amplitude = amplitude(target);
+            for frame in 0..6 * rate {
+                let sample =
+                    ((f64::from(frame) * std::f64::consts::TAU / 48.0).sin() * amplitude) as f32;
+                interleaved.extend([sample; 2]);
+                stream.push([f64::from(sample); 2]);
+            }
+        }
+        let expected = measure_stereo_interleaved(&interleaved, rate);
+        let (measured, _) = stream.finish().unwrap();
+        let integrated = measured.integrated_lufs.unwrap();
+        assert_eq!(Some(integrated), expected.integrated_lufs);
+        assert!((integrated - -68.0).abs() < 0.1, "{integrated} LUFS");
+
+        let mut silence = MixMeter::new(rate);
+        for _ in 0..=4 * HOP_FRAMES {
+            silence.push([0.0; 2]);
+        }
+        let (level, true_peak) = silence.finish().unwrap();
+        assert_eq!(true_peak, NEG_INF_DB);
+        assert_eq!(level.integrated_lufs, None);
     }
 }

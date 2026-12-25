@@ -973,6 +973,7 @@ fn check_effect_value(
     };
     let effect_index = oc_dsl::automation::resolve_effect(effects, effect_target)
         .map_err(|error| format!("automation lane '{}': {error}", lane.param))?;
+    oc_dsl::automation::validate_effect_timing(&effects[effect_index].effect_type, parameter)?;
     if let Some(mapping) = lane.value_mapping {
         let mapped = oc_dsl::automation::map_value(mapping, value)?;
         return oc_dsl::automation::validate_mapped_bounds(
@@ -1665,6 +1666,7 @@ fn validate_effect_write_value(
     value: &ast::ParamValue,
 ) -> Result<(), String> {
     let effect = effect_for_write(project, target, effect_index)?;
+    oc_dsl::automation::validate_effect_timing(&effect.effect_type, parameter)?;
     let device = oc_engine::dsp::device_for_effect(&effect.effect_type)
         .ok_or_else(|| "The chain entry is a plugin; use its own panel.".to_string())?;
     oc_engine::dsp::validate_param(device, parameter, value).map(|_| ())

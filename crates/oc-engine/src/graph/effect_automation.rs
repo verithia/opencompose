@@ -14,6 +14,7 @@
 //! crossfade from the hand to the lane hands it back, and the lane's own
 //! smoothing resumes from the state it stopped at.
 
+use super::key_span;
 use super::linked_automation::LinkedLane;
 use super::live_controls::CcReading;
 use super::macro_preview::MacroReading;
@@ -26,8 +27,8 @@ use oc_audio::{
 use oc_dsl::ast::{AutomationLane, Effect, LinkFormula, ProjectProperties};
 use oc_dsl::automation::{LaneCurve, PreparedMapping, smooth_step};
 use oc_dsl::timing::{ProjectClock, SampleTempo};
-use oc_dsp::schema::DeviceSchema;
 use oc_dsp::schema::effect_slot::SlotControl;
+use oc_dsp::schema::{DeviceSchema, DspBinding};
 use std::sync::Arc;
 
 mod mapped_bounds;
@@ -82,6 +83,7 @@ impl ParamInput {
 /// One parameter input with a sample cursor, smoother, and touch arbitration.
 pub(super) struct ParamLane {
     name: String,
+    binding: DspBinding,
     slot_control: Option<SlotControl>,
     prepared: Option<PreparedParameterHandle>,
     input: ParamInput,
@@ -121,7 +123,35 @@ impl LinkSignal {
     }
 }
 
+fn binding(device: Option<&DeviceSchema>, parameter: &str) -> DspBinding {
+    device
+        .and_then(|d| d.param(parameter))
+        .map(|p| p.binding)
+        .unwrap_or_default()
+}
+
 impl ParamLane {
+    fn setter(&self) -> &str {
+        self.binding.setter(&self.name)
+    }
+
+    /// A scoped envelope and its return to the authored value can be
+    /// consecutive writers. Both retain the boundary writes. Held controls,
+    /// links and overlapping spans need the original per-sample order.
+    fn ends_before(&self, next: &Self) -> bool {
+        if self.link.is_none()
+            && next.link.is_none()
+            && let Some(end) = self
+                .input
+                .timeline()
+                .and_then(LaneCurve::end_sample_exclusive)
+            && let Some(curve) = next.input.timeline()
+        {
+            return curve.inactive_envelope_prefix(0, end) == end;
+        }
+        false
+    }
+
     /// Position the lane at `sample` without replaying earlier samples.
     fn seed(&mut self, sample: u64) {
         self.cursor = sample;
@@ -208,12 +238,23 @@ impl ParamLane {
     }
 }
 
+/// Capture in DSP units. The stored setter can differ from the lane setter,
+/// e.g. a feedback coefficient underneath a time-based reverb curve.
+struct StaticParameter {
+    lane: usize,
+    binding: DspBinding,
+    value: Option<f64>,
+}
+
 /// An effect wrapper that applies its parameter lanes every block.
 pub(super) struct AutomatedEffect {
     inner: Box<dyn AudioEffect>,
     lanes: Vec<ParamLane>,
     /// One authored value per parameter, shared by all its automation clips.
-    static_parameters: Vec<(usize, Option<f64>)>,
+    static_parameters: Vec<StaticParameter>,
+    /// The device clock is safe only when no two lanes can write together
+    /// to the same parameter. Establish this once during graph preparation.
+    independent_writers: bool,
     cursor: u64,
     sample_rate: u32,
     /// The project clock; only a tempo-following LFO reads it.
@@ -256,6 +297,7 @@ impl CompiledAutomation {
         let device = crate::dsp::device_for_effect(&effect.effect_type);
         for link in links {
             let parameter = link.parameter.as_str();
+            oc_dsl::automation::validate_effect_timing(&effect.effect_type, parameter)?;
             let slot_control = SlotControl::from_id(parameter);
             let (first, last) = link.bounds;
             let midi = matches!(link.input, ParamInput::MidiCc(_));
@@ -284,6 +326,7 @@ impl CompiledAutomation {
             }
             self.lanes.push(ParamLane {
                 name: parameter.to_owned(),
+                binding: binding(device, parameter),
                 slot_control,
                 prepared: None,
                 input: link.input.clone(),
@@ -339,6 +382,7 @@ pub(super) fn compile(
         }
         let (_, parameter) = oc_dsl::automation::effect_lane(&lane.param)
             .ok_or_else(|| format!("'{}' is not an effect parameter lane", lane.param))?;
+        oc_dsl::automation::validate_effect_timing(&effect.effect_type, parameter)?;
         let named;
         let parameter = if parameter.starts_with(oc_dsl::automation::NAMED_INSERT_AUTOMATION_PREFIX)
         {
@@ -382,12 +426,11 @@ enum Detector<'a> {
 }
 
 impl<'a> Detector<'a> {
-    /// The same detector restricted to one frame span; a short input ends in
-    /// silence, which is what the per-segment checks below do.
+    /// Restrict the detector to a frame span without disconnecting a short key.
     fn slice(self, start: usize, end: usize) -> Self {
         match self {
             Self::None => Self::None,
-            Self::Key(key) => Self::Key(key.get(start * 2..end * 2).unwrap_or(&[])),
+            Self::Key(key) => Self::Key(key_span(key, start, end)),
             Self::Control(control) => Self::Control(control.get(start..end).unwrap_or(&[])),
         }
     }
@@ -410,33 +453,48 @@ impl AutomatedEffect {
         plans
             .try_reserve_exact(lanes.len())
             .map_err(|_| AutomationPreparationError::ScratchAllocation)?;
-        let mut static_parameters: Vec<(usize, Option<f64>)> = Vec::new();
+        let mut static_parameters: Vec<StaticParameter> = Vec::new();
         static_parameters
             .try_reserve_exact(lanes.len())
             .map_err(|_| AutomationPreparationError::ScratchAllocation)?;
+        let mut independent_writers = true;
         for index in 0..lanes.len() {
             if lanes[index].slot_control.is_some() {
+                independent_writers = false;
                 continue;
             }
-            let name = &lanes[index].name;
-            if let Some(&(first, _)) = static_parameters
-                .iter()
-                .find(|&&(first, _)| lanes[first].name == *name)
+            let lane = &lanes[index];
+            if let Some(stored) = static_parameters
+                .iter_mut()
+                .find(|stored| lanes[stored.lane].name == lane.name)
             {
-                lanes[index].prepared = lanes[first].prepared;
+                // A live touch can write outside the authored span. In an
+                // offline graph, each writer need only follow its predecessor.
+                let previous = &lanes[stored.lane];
+                independent_writers &= touch.is_none() && previous.ends_before(lane);
+                lanes[index].prepared = previous.prepared;
+                stored.lane = index;
                 continue;
             }
-            let prepared = inner.prepare_parameter(name);
-            static_parameters.push((
-                index,
-                inner.get_param(name).filter(|value| value.is_finite()),
-            ));
+            let prepared = inner.prepare_parameter(lane.setter());
+            let mut binding = lane.binding;
+            let mut value = inner.get_param(lane.setter());
+            if value.is_none() && lane.setter() != lane.name {
+                binding = DspBinding::Direct;
+                value = inner.get_param(&lane.name);
+            }
+            static_parameters.push(StaticParameter {
+                lane: index,
+                binding,
+                value: value.filter(|v| v.is_finite()),
+            });
             lanes[index].prepared = prepared;
         }
         Ok(Self {
             inner,
             lanes,
             static_parameters,
+            independent_writers,
             cursor: 0,
             sample_rate,
             clock,
@@ -538,6 +596,26 @@ impl AutomatedEffect {
                         continue;
                     }
                 }
+                // A sample-and-hold control only observes its own clock edges.
+                // Preserve the first and last active writes for initial state,
+                // clipped lanes, and readback across arbitrary block boundaries.
+                // Stateful sources and hand-back must still advance every frame.
+                let clock = if self.independent_writers
+                    && matches!(plan, TouchPlan::Lane)
+                    && lane.link.is_none()
+                    && lane.smoothing.is_none()
+                    && let Some(curve) = lane.input.timeline()
+                    && !curve.is_lfo()
+                    && let Some((first, period)) = self.inner.parameter_clock(lane.setter())
+                    && period > 1
+                {
+                    let end = curve
+                        .end_sample_exclusive()
+                        .map_or(span, |end| end.saturating_sub(at).min(span));
+                    Some((u64::from(first), u64::from(period), end))
+                } else {
+                    None
+                };
                 let mut next_step = 0;
                 while next_step < span {
                     let step = next_step;
@@ -566,6 +644,19 @@ impl AutomatedEffect {
                             lane.applied = Some(value);
                         }
                         continue;
+                    }
+                    if let Some((first, period, end)) = clock {
+                        let here = offset + step;
+                        let next = if here < first {
+                            first
+                        } else {
+                            here + period - (here - first) % period
+                        };
+                        let until = (next - offset).min(end.saturating_sub(1));
+                        if until > next_step {
+                            lane.hold(until - next_step);
+                            next_step = until;
+                        }
                     }
                     if lane.applied != Some(lane_value) {
                         events.push((offset + step, index, lane_value));
@@ -690,8 +781,9 @@ impl AutomatedEffect {
                         break;
                     }
                     let relative = u32::try_from(*offset as usize - position).unwrap_or(u32::MAX);
+                    let lane = &self.lanes[*lane];
                     self.inner
-                        .queue_param_at(&self.lanes[*lane].name, *value, relative);
+                        .queue_param_at(lane.setter(), lane.binding.value(*value), relative);
                     index += 1;
                 }
                 let segment = &mut buffer[position * 2..chunk_end * 2];
@@ -705,7 +797,6 @@ impl AutomatedEffect {
                 position = chunk_end;
             }
             self.events = events;
-            self.blend_slot(buffer);
             return;
         }
 
@@ -716,7 +807,13 @@ impl AutomatedEffect {
                 if *offset > position as u64 {
                     break;
                 }
-                if !write_parameter(&mut *self.inner, &self.lanes[*lane], *value) {
+                let lane = &self.lanes[*lane];
+                if !write_parameter(
+                    &mut *self.inner,
+                    lane,
+                    lane.setter(),
+                    lane.binding.value(*value),
+                ) {
                     buffer.fill(0.0);
                     self.events = events;
                     return;
@@ -741,15 +838,6 @@ impl AutomatedEffect {
             position = segment_end;
         }
         self.events = events;
-        self.blend_slot(buffer);
-    }
-
-    fn blend_slot(&self, buffer: &mut [f32]) {
-        if let Some(slot) = &self.slot
-            && !self.inner.processing_failed()
-        {
-            slot.blend(buffer);
-        }
     }
 
     fn process_chunk(
@@ -760,37 +848,21 @@ impl AutomatedEffect {
         chunk_end: usize,
         transport: Option<&PluginTransport>,
     ) {
-        match input {
-            Detector::Key(sidechain) if sidechain.len() >= chunk_end * 2 => {
-                let key = &sidechain[position * 2..chunk_end * 2];
-                self.inner.process_with_context(
-                    segment,
-                    AudioProcessContext {
-                        sample_rate: self.sample_rate,
-                        transport,
-                        input: AudioProcessInput::Sidechain(key),
-                    },
-                );
-            }
-            Detector::Control(control) => {
-                let span = control.get(position..chunk_end).unwrap_or(&[]);
-                self.inner.process_with_context(
-                    segment,
-                    AudioProcessContext {
-                        sample_rate: self.sample_rate,
-                        transport,
-                        input: AudioProcessInput::Control(span),
-                    },
-                );
-            }
-            _ => self.inner.process_with_context(
-                segment,
-                AudioProcessContext {
-                    sample_rate: self.sample_rate,
-                    transport,
-                    input: AudioProcessInput::Main,
-                },
-            ),
+        let input = match input.slice(position, chunk_end) {
+            Detector::None => AudioProcessInput::Main,
+            Detector::Key(key) => AudioProcessInput::Sidechain(key),
+            Detector::Control(control) => AudioProcessInput::Control(control),
+        };
+        let context = AudioProcessContext {
+            sample_rate: self.sample_rate,
+            transport,
+            input,
+        };
+        if let Some(slot) = &self.slot {
+            self.inner
+                .process_parallel(segment, context, slot.span(position, chunk_end));
+        } else {
+            self.inner.process_with_context(segment, context);
         }
     }
 }
@@ -818,6 +890,7 @@ fn compile_lane(
     let smoothing = curve.smoothing_alpha();
     Ok(ParamLane {
         name: parameter.to_string(),
+        binding: binding(device, parameter),
         slot_control,
         prepared: None,
         input: ParamInput::Timeline(Arc::new(curve)),
@@ -832,7 +905,12 @@ fn compile_lane(
     })
 }
 
-fn write_parameter(effect: &mut dyn AudioEffect, lane: &ParamLane, value: f64) -> bool {
+fn write_parameter(
+    effect: &mut dyn AudioEffect,
+    lane: &ParamLane,
+    setter: &str,
+    value: f64,
+) -> bool {
     let outcome = lane
         .prepared
         .map_or(PreparedParameterOutcome::Unsupported, |handle| {
@@ -840,7 +918,7 @@ fn write_parameter(effect: &mut dyn AudioEffect, lane: &ParamLane, value: f64) -
         });
     match outcome {
         PreparedParameterOutcome::Unsupported => {
-            effect.set_param(&lane.name, value);
+            effect.set_param(setter, value);
             true
         }
         PreparedParameterOutcome::Applied => true,
@@ -849,6 +927,18 @@ fn write_parameter(effect: &mut dyn AudioEffect, lane: &ParamLane, value: f64) -
 }
 
 impl AudioEffect for AutomatedEffect {
+    fn audition_history(&self) -> Option<u64> {
+        if self.lanes.is_empty() && self.touch.is_none() {
+            self.inner.audition_history()
+        } else {
+            None
+        }
+    }
+
+    fn seek_audition(&mut self, frame: u64) {
+        self.inner.seek_audition(frame);
+    }
+
     fn preserves_channel_equality(&self) -> bool {
         self.inner.sidechain_source().is_none()
             && self.inner.control_source().is_none()
@@ -942,9 +1032,15 @@ impl AudioEffect for AutomatedEffect {
             _ => {
                 self.inner.set_param(name, value);
                 if value.is_finite() {
-                    for (index, stored) in &mut self.static_parameters {
-                        if self.lanes[*index].name == name {
-                            *stored = Some(value);
+                    for stored in &mut self.static_parameters {
+                        let lane = &self.lanes[stored.lane];
+                        if lane.setter() == name || lane.name == name {
+                            stored.binding = if lane.setter() == name {
+                                lane.binding
+                            } else {
+                                DspBinding::Direct
+                            };
+                            stored.value = Some(value);
                         }
                     }
                 }
@@ -963,9 +1059,9 @@ impl AudioEffect for AutomatedEffect {
     ) -> PreparedParameterOutcome {
         let outcome = self.inner.set_prepared_parameter(handle, value);
         if outcome == PreparedParameterOutcome::Applied && value.is_finite() {
-            for (index, stored) in &mut self.static_parameters {
-                if self.lanes[*index].prepared == Some(handle) {
-                    *stored = Some(value);
+            for stored in &mut self.static_parameters {
+                if self.lanes[stored.lane].prepared == Some(handle) {
+                    stored.value = Some(value);
                 }
             }
         }
@@ -974,6 +1070,10 @@ impl AudioEffect for AutomatedEffect {
 
     fn queue_param_at(&mut self, name: &str, value: f64, sample_offset: u32) -> bool {
         self.inner.queue_param_at(name, value, sample_offset)
+    }
+
+    fn parameter_clock(&self, name: &str) -> Option<(u32, u32)> {
+        self.inner.parameter_clock(name)
     }
 
     fn supports_param_offsets(&self) -> bool {
@@ -995,9 +1095,15 @@ impl AudioEffect for AutomatedEffect {
         self.inner.reset();
         // An automation clip writes nothing before its first point. Restore
         // the authored setting explicitly so that region plays as on a fresh run.
-        for &(index, value) in &self.static_parameters {
-            if let Some(value) = value
-                && !write_parameter(&mut *self.inner, &self.lanes[index], value)
+        for stored in &self.static_parameters {
+            let lane = &self.lanes[stored.lane];
+            if let Some(value) = stored.value
+                && !write_parameter(
+                    &mut *self.inner,
+                    lane,
+                    stored.binding.setter(&lane.name),
+                    value,
+                )
             {
                 break;
             }
@@ -1064,6 +1170,7 @@ mod tests {
 
     include!("effect_automation/inactive_span_tests.rs");
     include!("effect_automation/prepared_parameter_tests.rs");
+    include!("effect_automation/control_units_tests.rs");
 
     /// Default lane values: no smoothing, linear segments.
     fn lane(param: &str, ppq: u32, points: &[(BarBeat, ParamValue)]) -> AutomationLane {

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
+import { createSignal } from "solid-js";
 import { ClipEditor } from "../../components/ClipEditor";
 import { ContextMenuLayer, closeContextMenu } from "../../components/ContextMenu";
 import { ClipTimeline } from "../../components/ClipTimeline";
@@ -91,6 +92,7 @@ beforeEach(async () => {
     if (cmd === "get_project") return fixture();
     if (cmd === "clip_notes") return fixture(store.documentRevision() + 1);
     if (cmd === "get_undo_state") return { can_undo: true, can_redo: false };
+    if (cmd === "set_clip_audition_focus") return;
     throw new Error("Unexpected command " + cmd);
   });
   await store.initProject();
@@ -117,15 +119,94 @@ function enterSample(name: string, value: string) {
   fireEvent.keyDown(field, { key: "Enter" });
 }
 
-it("auditions the selected occurrence from the editor without changing its scope", () => {
-  store.applyPreviewSnapshot(fixture());
-  store.setSelectedPlacementId(3);
+it.each([[4, 2, "Theme"], [8, 6, "Sweep"]])(
+  "auditions the clip at the local start when placement %i and its track are muted",
+  (placementId, clipId, label) => {
+    const snapshot = fixture(2);
+    const project = snapshot.authored.project;
+    store.applyPreviewSnapshot({ ...snapshot, authored: { ...snapshot.authored, project: { ...project,
+      tracks: project.tracks.map(track => ({ ...track, muted: true, placements: track.placements.map(placement => ({
+        ...placement, name: "Muted placement", muted: true,
+      })) })),
+    } } });
+    store.selectPlacement(placementId);
+    const preview = vi.spyOn(store, "previewAuthored").mockImplementation(() => undefined);
+    onTestFinished(() => preview.mockRestore());
+    render(() => <ClipEditor />);
+    fireEvent.click(screen.getByRole("button", { name: "Preview clip" }));
+    expect(preview).toHaveBeenCalledWith({ kind: "clip", id: clipId }, 0, label);
+    expect(store.selectedPlacementId()).toBe(placementId);
+  },
+);
+
+it("auditions the focused clip with Space in the editor", () => {
+  store.selectPlacement(4);
   const preview = vi.spyOn(store, "previewAuthored").mockImplementation(() => undefined);
   onTestFinished(() => preview.mockRestore());
+  panelStore.openBottom("clips");
+  panelStore.setActiveRegion("bottom");
+  onTestFinished(() => { panelStore.setActiveRegion("timeline"); });
   render(() => <ClipEditor />);
-  fireEvent.click(screen.getByRole("button", { name: "Preview clip" }));
-  expect(preview).toHaveBeenCalledWith({ kind: "placement", id: 3 }, expect.any(Number), expect.any(String));
-  expect(store.selectedPlacementId()).toBe(3);
+  const editor = screen.getByRole("region", { name: i18n.t("clipEditor.title") });
+  editor.focus();
+  expect(dispatchKeydown(new KeyboardEvent("keydown", { key: " ", bubbles: true }))).toBe(true);
+  expect(preview).toHaveBeenCalledWith({ kind: "clip", id: 2 }, 0, "Theme");
+});
+
+it("updates audition focus for clip changes, automation, and a covered editor", async () => {
+  const [visible, setVisible] = createSignal(true);
+  const focusCalls = () => invokeMock.mock.calls.filter(([command]) => command === "set_clip_audition_focus");
+  const desired = () => focusCalls().map(([, args]) => args.clipId);
+  const initial = fixture(2);
+  const project = initial.authored.project;
+  const fade = { id: 91, name: "Fade", content: { Automation: { target: { MasterMix: { control: "Vol" } }, points: [] } } };
+  const snapshot = { ...initial, authored: { ...initial.authored, project: { ...project, clips: [...project.clips, fade] } } };
+  store.applyPreviewSnapshot(snapshot);
+  store.selectPlacement(3);
+  render(() => <ClipEditor visible={visible()} />);
+  await waitFor(() => expect(focusCalls()).toEqual([["set_clip_audition_focus", {
+    clipId: 2, base: expect.objectContaining({ document_start: 3, revision: 2, content_epoch: 2, save_epoch: 5 }),
+  }]]));
+
+  expect(store.selectPlacement(4)).toBe(true);
+  expect(store.applyPreviewSnapshot({ ...snapshot, revision: 3, content_epoch: 3 })).toBe(true);
+  await Promise.resolve();
+  expect(desired()).toEqual([2]);
+
+  expect(store.selectPlacement(8)).toBe(true);
+  await waitFor(() => expect(desired()).toEqual([2, 6]));
+  expect(store.openClipDefinition(91)).toBe(true);
+  expect(screen.queryByRole("button", { name: "Preview clip" })).toBeNull();
+  await waitFor(() => expect(desired()).toEqual([2, 6, null]));
+
+  expect(store.selectPlacement(8)).toBe(true);
+  await waitFor(() => expect(desired()).toEqual([2, 6, null, 6]));
+  setVisible(false);
+  await waitFor(() => expect(desired()).toEqual([2, 6, null, 6, null]));
+});
+
+it("keeps focus on the replacement editor when an earlier focus command finishes late", async () => {
+  let finishFirst!: () => void;
+  const first = new Promise<void>(resolve => { finishFirst = resolve; });
+  const fallback = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (command, args) => command === "set_clip_audition_focus" && args.clipId === 2
+    ? first : fallback(command, args));
+  const desired = () => invokeMock.mock.calls.filter(([command]) => command === "set_clip_audition_focus")
+    .map(([, args]) => args.clipId);
+  store.selectPlacement(3);
+  const old = render(() => <ClipEditor />);
+  try {
+    await waitFor(() => expect(desired()).toEqual([2]));
+    old.unmount();
+    store.selectPlacement(8);
+    const next = render(() => <ClipEditor />);
+    finishFirst();
+    await waitFor(() => expect(desired()).toEqual([2, 6]));
+    next.unmount();
+    await waitFor(() => expect(desired()).toEqual([2, 6, null]));
+  } finally {
+    finishFirst();
+  }
 });
 
 it("keeps the open roll's note projection when only instrument gain changes", () => {

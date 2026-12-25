@@ -2520,7 +2520,8 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "default": 0.0,
           "curve": "linear",
           "steps": 2,
-          "kind": "bool"
+          "kind": "bool",
+          "static_only": true
         },
         {
           "id": "output_gain",
@@ -2781,13 +2782,18 @@ export const DEVICE_CATALOG: DevicesCatalog = {
         },
         {
           "id": "detector",
-          "name": "Detector (accepted; always peak)",
+          "name": "Detector",
           "unit": "none",
           "min": 0.0,
           "max": 1.0,
           "default": 0.0,
           "curve": "linear",
-          "steps": null
+          "steps": 2,
+          "kind": "enum",
+          "options": [
+            "Peak",
+            "RMS"
+          ]
         },
         {
           "id": "stereo_link",
@@ -2811,13 +2817,14 @@ export const DEVICE_CATALOG: DevicesCatalog = {
         },
         {
           "id": "auto_release",
-          "name": "Auto Release (0/1)",
+          "name": "Auto Release",
           "unit": "none",
           "min": 0.0,
           "max": 1.0,
           "default": 0.0,
           "curve": "linear",
-          "steps": null
+          "steps": 2,
+          "kind": "bool"
         },
         {
           "id": "mix",
@@ -2831,23 +2838,14 @@ export const DEVICE_CATALOG: DevicesCatalog = {
         },
         {
           "id": "auto_makeup",
-          "name": "Auto Makeup (0/1)",
+          "name": "Auto Makeup",
           "unit": "none",
           "min": 0.0,
           "max": 1.0,
           "default": 0.0,
           "curve": "linear",
-          "steps": null
-        },
-        {
-          "id": "mode",
-          "name": "Mode (0 = legacy, 1 = modern)",
-          "unit": "none",
-          "min": 0.0,
-          "max": 1.0,
-          "default": 1.0,
-          "curve": "linear",
-          "steps": null
+          "steps": 2,
+          "kind": "bool"
         },
         {
           "id": "sidechain_eq1_on",
@@ -3626,7 +3624,8 @@ export const DEVICE_CATALOG: DevicesCatalog = {
             "Wide Band",
             "Split Band"
           ],
-          "description": "Wide scales the full band; Split scales only the zero-phase x^2/(1+x^2) high band."
+          "description": "Wide scales the full band; Split scales only the zero-phase x^2/(1+x^2) high band.",
+          "static_only": true
         },
         {
           "id": "detector",
@@ -3849,7 +3848,8 @@ export const DEVICE_CATALOG: DevicesCatalog = {
             "3 Bands",
             "4 Bands"
           ],
-          "description": "Two to four bands; the active splits are the first N-1 crossovers."
+          "description": "Two to four bands; the active splits are the first N-1 crossovers.",
+          "static_only": true
         },
         {
           "id": "slope",
@@ -3868,7 +3868,8 @@ export const DEVICE_CATALOG: DevicesCatalog = {
             "36 dB/oct",
             "48 dB/oct"
           ],
-          "description": "Butterworth/Linkwitz-Riley slope of every split."
+          "description": "Butterworth/Linkwitz-Riley slope of every split.",
+          "static_only": true
         },
         {
           "id": "phase_mode",
@@ -3885,7 +3886,8 @@ export const DEVICE_CATALOG: DevicesCatalog = {
             "Dynamic",
             "Linear"
           ],
-          "description": "Minimum: IIR split, zero latency. Dynamic: IIR plus a program-dependent alignment allpass. Linear: FFT split, linear phase, 1024 frames of latency at 48 kHz."
+          "description": "Minimum: IIR split, zero latency. Dynamic: IIR plus a program-dependent alignment allpass. Linear: FFT split, linear phase, 1024 frames of latency at 48 kHz.",
+          "static_only": true
         },
         {
           "id": "crossover_1",
@@ -3963,7 +3965,7 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "default": 0.0,
           "curve": "linear",
           "steps": null,
-          "description": "Compander pivot; the gain law is zero at threshold."
+          "description": "Upper threshold for gain reduction. Knee rounds the transition."
         },
         {
           "id": "band1_range",
@@ -3985,7 +3987,29 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "default": 1.0,
           "curve": "log",
           "steps": null,
-          "description": "Gain-law slope below and above threshold; 1:1 is neutral."
+          "description": "Downward compression ratio. Set Upward Ratio separately to lift quiet signals."
+        },
+        {
+          "id": "band1_threshold_below",
+          "name": "Band 1 Lower Threshold",
+          "unit": "dB",
+          "min": -60.0,
+          "max": 0.0,
+          "default": -60.0,
+          "curve": "linear",
+          "steps": null,
+          "description": "Start lifting quiet signals below this level, capped at the upper threshold."
+        },
+        {
+          "id": "band1_ratio_below",
+          "name": "Band 1 Upward Ratio",
+          "unit": "ratio",
+          "min": 1.0,
+          "max": 20.0,
+          "default": 1.0,
+          "curve": "log",
+          "steps": null,
+          "description": "Use a positive range and a ratio above 1 to lift quiet signals."
         },
         {
           "id": "band1_attack",
@@ -4126,6 +4150,28 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "steps": null
         },
         {
+          "id": "band2_threshold_below",
+          "name": "Band 2 Lower Threshold",
+          "unit": "dB",
+          "min": -60.0,
+          "max": 0.0,
+          "default": -60.0,
+          "curve": "linear",
+          "steps": null,
+          "description": "Start lifting quiet signals below this level, capped at the upper threshold."
+        },
+        {
+          "id": "band2_ratio_below",
+          "name": "Band 2 Upward Ratio",
+          "unit": "ratio",
+          "min": 1.0,
+          "max": 20.0,
+          "default": 1.0,
+          "curve": "log",
+          "steps": null,
+          "description": "Use a positive range and a ratio above 1 to lift quiet signals."
+        },
+        {
           "id": "band2_attack",
           "name": "Band 2 Attack",
           "unit": "ms",
@@ -4257,6 +4303,28 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "steps": null
         },
         {
+          "id": "band3_threshold_below",
+          "name": "Band 3 Lower Threshold",
+          "unit": "dB",
+          "min": -60.0,
+          "max": 0.0,
+          "default": -60.0,
+          "curve": "linear",
+          "steps": null,
+          "description": "Start lifting quiet signals below this level, capped at the upper threshold."
+        },
+        {
+          "id": "band3_ratio_below",
+          "name": "Band 3 Upward Ratio",
+          "unit": "ratio",
+          "min": 1.0,
+          "max": 20.0,
+          "default": 1.0,
+          "curve": "log",
+          "steps": null,
+          "description": "Use a positive range and a ratio above 1 to lift quiet signals."
+        },
+        {
           "id": "band3_attack",
           "name": "Band 3 Attack",
           "unit": "ms",
@@ -4386,6 +4454,28 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "default": 1.0,
           "curve": "log",
           "steps": null
+        },
+        {
+          "id": "band4_threshold_below",
+          "name": "Band 4 Lower Threshold",
+          "unit": "dB",
+          "min": -60.0,
+          "max": 0.0,
+          "default": -60.0,
+          "curve": "linear",
+          "steps": null,
+          "description": "Start lifting quiet signals below this level, capped at the upper threshold."
+        },
+        {
+          "id": "band4_ratio_below",
+          "name": "Band 4 Upward Ratio",
+          "unit": "ratio",
+          "min": 1.0,
+          "max": 20.0,
+          "default": 1.0,
+          "curve": "log",
+          "steps": null,
+          "description": "Use a positive range and a ratio above 1 to lift quiet signals."
         },
         {
           "id": "band4_attack",
@@ -4568,7 +4658,8 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "default": 1.0,
           "curve": "linear",
           "steps": 2,
-          "kind": "bool"
+          "kind": "bool",
+          "static_only": true
         },
         {
           "id": "oversampling",
@@ -5853,7 +5944,7 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "default": 50.0,
           "curve": "linear",
           "steps": null,
-          "description": "Level of the synthesised air band; zero is exact silence."
+          "description": "Level of the wet-only air band. Use a parallel return to keep the dry signal. Zero gives silence."
         },
         {
           "id": "drive",
@@ -6191,7 +6282,8 @@ export const DEVICE_CATALOG: DevicesCatalog = {
             "Full Range",
             "Low Latency"
           ],
-          "description": "Full Range detects 80 Hz and reports 40 ms; Low Latency starts at 120 Hz and reports 20 ms."
+          "description": "Full Range detects 80 Hz and reports 40 ms; Low Latency starts at 120 Hz and reports 20 ms.",
+          "static_only": true
         },
         {
           "id": "enabled",

@@ -95,10 +95,15 @@ impl WaveSliceMap {
         };
         let mut text = format!("<group> loop_mode={mode}\n");
         for slice in &self.slices {
+            if slice.start_frame >= slice.end_frame {
+                return Err(format!("WAVE slice for key {} has no frames", slice.key));
+            }
             writeln!(
                 text,
                 "<region> sample={quote}{sample_reference}{quote} key={} offset={} end={}",
-                slice.key, slice.start_frame, slice.end_frame
+                slice.key,
+                slice.start_frame,
+                slice.end_frame - 1
             )
             .expect("writing to a string");
         }
@@ -178,6 +183,8 @@ mod tests {
             ]
         );
         let sfz = map.to_sfz(sample_name, SlicePlayback::OneShot).unwrap();
+        assert!(sfz.contains("key=70 offset=0 end=3\n"));
+        assert!(sfz.contains("key=71 offset=4 end=7\n"));
         let patch = patch_from_sfz_text(&sfz, &[root]);
         assert!(patch.diagnostics.is_empty(), "{:?}", patch.diagnostics);
         assert_eq!(patch.regions.len(), 2);

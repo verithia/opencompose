@@ -87,6 +87,20 @@ fn matching_target_placements(
 }
 
 impl RangeRows {
+    fn new(indices: Vec<usize>, projected: bool, cacheable: bool) -> Self {
+        Self {
+            indices,
+            projected,
+            cacheable,
+            owners: Vec::new(),
+            names: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn master(track_count: usize) -> Self {
+        Self::new((0..track_count).collect(), false, true)
+    }
+
     pub(super) fn lower(
         project: &Project,
         request: &RangeRequest,
@@ -145,13 +159,8 @@ impl RangeRows {
         } else {
             None
         };
-        let mut rows = Self {
-            projected: targeted_selection.is_some() || indices.len() != project.tracks.len(),
-            cacheable: targeted_selection.is_none() && !dry,
-            indices,
-            owners: Vec::new(),
-            names: BTreeMap::new(),
-        };
+        let projected = targeted_selection.is_some() || indices.len() != project.tracks.len();
+        let mut rows = Self::new(indices, projected, targeted_selection.is_none() && !dry);
         let mut score = if let Some((placements, target)) = targeted_selection {
             let selection = oc_engine::authored_routes::selection_preview(
                 project,
