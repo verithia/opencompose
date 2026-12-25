@@ -239,6 +239,9 @@ without a reusable result can then ask the prepared graph for input windows.
    The renderer restores the voices crossing each boundary and joins the
    samples in chronological order. SoundFont playback keeps its original
    controller clock and width witness when retaining a shorter buffer.
+   The player checks any required suffix in its fixed scratch block.
+   It records the first unequal stereo frame without allocating an output
+   buffer for the suffix or charging it against the retained PCM budget.
 4. Feed the existing block scheduler at the earliest required input. Delay
    lines continue through silence, and each insert runs only over its own
    execution interval. A bounded spool charges its resident reservation to

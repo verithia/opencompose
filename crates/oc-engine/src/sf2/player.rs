@@ -1277,6 +1277,15 @@ mod tests {
             first_stereo,
             crate::graph::SourceWidth::first_difference(&reference)
         );
+        // A silent prefix needs the future stereo evidence but none of
+        // the future samples in its retained allocation.
+        let (head, width) = build()
+            .try_render_window_with_cancel(&events, 0.5, 0..800, None)
+            .unwrap();
+        assert_eq!(head.len(), 1600);
+        assert!(head.capacity() < reference.len());
+        assert!(head.iter().all(|&v| v == 0.0));
+        assert_eq!(width, first_stereo);
         assert!(first_stereo.is_some_and(|frame| frame < span.start));
         assert!(actual.iter().any(|sample| sample.abs() > 0.01));
         assert!(

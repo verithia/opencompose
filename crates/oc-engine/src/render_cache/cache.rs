@@ -1423,12 +1423,12 @@ impl RenderCache {
                         suffix,
                         total_samples,
                         sample_rate,
-                        &mut source_memory,
                     );
-                    complete.push(proof);
+                    complete.push(proof.is_some());
                     let window = batch
                         .and_then(|program| program.window(i))
-                        .map(|window| window.range.clone());
+                        .map(|window| window.range.clone())
+                        .or(proof);
                     let job = crate::render_parallel::TrackRenderJob {
                         track_index: i,
                         events,
@@ -1454,7 +1454,7 @@ impl RenderCache {
 
             for ((&lane, pcm), complete) in soundfont_tracks.iter().zip(rendered).zip(complete) {
                 let mut buf = pcm.samples;
-                let mono = if let Some(window) = batch.and_then(|program| program.window(lane)) {
+                if let Some(window) = batch.and_then(|program| program.window(lane)) {
                     let spill::DryHistory::SoundFont(witness) = &window.history else {
                         return Err("Unexpected SoundFont source window".into());
                     };
@@ -1466,11 +1466,15 @@ impl RenderCache {
                     witness
                         .set(width)
                         .map_err(|_| "Duplicate SoundFont width evidence")?;
+                }
+                // The worker inspects both channels beyond a retained prefix.
+                // A stereo event there rules out a whole-lane mono proof.
+                let mono = if complete {
                     pcm.first_stereo.is_none()
                 } else {
-                    (complete || prove_mono) && SourceWidth::of_buffer(&buf) == SourceWidth::Mono
+                    prove_mono && SourceWidth::of_buffer(&buf) == SourceWidth::Mono
                 };
-                if (complete || prove_mono) && mono {
+                if mono {
                     lane_symmetry[lane] = oc_audio::ChannelSymmetry::DualMono;
                 }
                 buf.truncate(total_samples * 2);
