@@ -587,6 +587,37 @@ fn retained_placement_passes_still_use_the_document_expansion_budget() {
 }
 
 #[test]
+fn placement_trim_scales_every_instrument_port_once_before_faders() {
+    let project = parse(
+        r#"@preset p | source: clap, plugin: "instrument"
+@clip a
+  - x | preset: p, vol: -3dB
+    A4 q
+  - x.out2 | vol: -1dB
+@track row
+  clip: a [0 - 1], trim: 50%, x2
+  clip: a [2 - 3], trim: 0dB"#,
+    )
+    .unwrap();
+    let checked = project.checked_for_lowering().unwrap();
+    let (cold, cache) = checked.playback_reusing(&LoweringCache::default());
+    let score = cold.unwrap();
+    assert_eq!(score, checked.playback_reusing(&cache).0.unwrap());
+    assert_eq!(score, project.lower_with_contributions().unwrap().score);
+    let [first, second] = score.tracks.as_slice() else {
+        panic!("one performance per placement")
+    };
+    assert_eq!(first.mix.volume_db, -3.0);
+    assert_eq!(first.effects.len(), 1);
+    assert_eq!(first.effects[0].effect_type, EffectType::Gain);
+    assert_eq!(first.effects[0].params[0].1, ParamValue::Number(0.5));
+    assert_eq!(first.mix.sends[0].amount, 0.5);
+    assert!(second.effects.is_empty());
+    assert_eq!(second.mix.volume_db, -3.0);
+    assert_eq!(second.mix.sends[0].amount, 1.0);
+}
+
+#[test]
 fn cached_instruments_keep_schedule_errors_ahead_of_placement_processing_gaps() {
     let mut project = parse(concat!(
         "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
@@ -594,7 +625,7 @@ fn cached_instruments_keep_schedule_errors_ahead_of_placement_processing_gaps() 
         "@clip processed\n  - v | preset: p\n    E4 q\n",
         "@clip later\n  - v | preset: p\n    G4 q\n",
         "@track row\n  clip: retained [0 - 1], x2\n",
-        "  clip: processed [2 - 3], trim: 0dB, mute\n",
+        "  clip: processed [2 - 3], fade_in: 0.1s, mute\n",
         "  clip: later [3 - 4], mute",
     ))
     .unwrap();

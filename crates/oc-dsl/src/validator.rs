@@ -5969,7 +5969,7 @@ fn resolved_destination_identity(
 }
 
 /// A form the parser and formatter keep, but the current engine cannot play yet.
-fn address_playback_gap(address: &Address) -> Option<(PlaybackGap, String)> {
+pub(crate) fn address_playback_gap(address: &Address) -> Option<(PlaybackGap, String)> {
     if let Some(selector) = address.output_selector()
         && !selector.is_main_port()
     {

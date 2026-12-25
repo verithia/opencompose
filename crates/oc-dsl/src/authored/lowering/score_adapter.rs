@@ -4,6 +4,8 @@ use super::*;
 use crate::{ast::ParamValue, controller::BendInterval};
 use contributions::{ExportScore, NoteOrigin, PassId, Performance, Source};
 
+mod control_links;
+
 fn detector_targets<'a>(mix: &'a OutputMix, targets: &mut BTreeMap<(&'a str, &'a str), bool>) {
     if let AuthoredRoutes::Explicit(routes) = &mix.routes {
         for route in routes {
@@ -387,9 +389,6 @@ impl CheckedProject<'_> {
             if let Some(s) = project.controls.sources.first() {
                 return Err(gap(&s.name, PlaybackGap::ClipControlTap));
             }
-            if let Some(l) = project.controls.links.first() {
-                return Err(gap(&l.name, PlaybackGap::UnsupportedControlLinkTarget));
-            }
             if let Some(owner) = plan.placement_processing_gap {
                 return Err(gap(owner, PlaybackGap::PlacementProcessing));
             }
@@ -484,6 +483,14 @@ impl CheckedProject<'_> {
                 contributions,
             )?
         };
+        if purpose != ScorePurpose::Midi {
+            control_links::project(
+                &project.controls.links,
+                &nodes,
+                &mut output,
+                &mut plan.budget,
+            )?;
+        }
         lanes::project(
             project,
             &mut plan,

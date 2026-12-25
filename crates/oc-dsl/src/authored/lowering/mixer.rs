@@ -556,6 +556,10 @@ pub(super) fn project(
         let selected = catalog
             .selected_outputs(c, instance.id.instrument, instance.preset.id)
             .map_err(|_| gap(instance.label(), PlaybackGap::OutputSelector))?;
+        // A placement owns the performance, not the preset or its fader.
+        // Apply the same source trim before the per-port inserts. Extra
+        // ports bypass the main buffer and have their own internal edge.
+        let trim = amount(instance.placement.trim)?;
         let mut main = None;
         let mut connected_extra = false;
         for selected in selected {
@@ -607,10 +611,9 @@ pub(super) fn project(
                 Target::Bus(index),
                 Link::Internal,
             );
-            track
-                .mix
-                .sends
-                .push(send(mixer.buses[index].name.clone(), Some(source)));
+            let mut port_feed = send(mixer.buses[index].name.clone(), Some(source));
+            port_feed.amount = trim;
+            track.mix.sends.push(port_feed);
         }
         let main_mix = main.as_ref().map(|main| main.mix.unwrap_or(&default_mix));
         if let Some(map) = mixer.contributions.as_deref_mut() {
@@ -634,6 +637,17 @@ pub(super) fn project(
                 main.selector.canonical_text(),
                 PlaybackGap::OutputSelector,
             ));
+        }
+        if trim != 1.0 {
+            plan.budget.charge(1)?;
+            plan.budget.payload("factor".len())?;
+            track.effects.push(score::Effect {
+                label: None,
+                effect_type: EffectType::Gain,
+                params: vec![("factor".into(), ParamValue::Number(trim))],
+                bypass: false,
+                sidechain_source: None,
+            });
         }
         let chain = effects(
             catalog

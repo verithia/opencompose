@@ -27,7 +27,7 @@ import { i18n, type I18nKey } from "../stores/i18n";
 const CURVES: AutomationCurve[] = ["linear", "stairs", "half_sine", "smooth", "exponential"];
 const MAX_SMOOTHING_MS = 60_000;
 
-const DEFAULT_LFO: Required<LaneLfo> = {
+const DEFAULT_LFO: Required<Omit<LaneLfo, "phase_cycles">> = {
   speed: { unit: "hz", hz: 1 },
   mult: 1,
   pulse_width: 0.5,
@@ -82,7 +82,7 @@ function formatValue(value: ParamValue): string {
 }
 
 /** Stored cycle controls with defaults for a lane that never set them. */
-function laneLfo(lane: AutomationLane): Required<LaneLfo> {
+function laneLfo(lane: AutomationLane): Required<Omit<LaneLfo, "phase_cycles">> {
   const lfo = lane.lfo ?? {};
   return {
     speed: lfo.speed ?? DEFAULT_LFO.speed,
@@ -181,7 +181,7 @@ function LaneRow(props: {
     `${automationLaneLabel(props.lane)} — ${i18n.t(`timeline.automation.kind.${automationTargetKind(props.lane)}` as I18nKey)}`;
 
   function commit(patch: Partial<LaneLfo>) {
-    void store.setAutomationLfo(props.target, props.lane.param, { ...lfo(), ...patch }, props.laneIndex);
+    void store.setAutomationLfo(props.target, props.lane.param, { ...props.lane.lfo, ...lfo(), ...patch }, props.laneIndex);
   }
 
   function commitNumber(field: "mult" | "pulse_width" | "skew" | "tension" | "amount", raw: string) {

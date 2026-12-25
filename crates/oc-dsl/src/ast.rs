@@ -3273,6 +3273,9 @@ impl LfoSpeed {
 pub struct LaneLfo {
     #[serde(default = "default_lfo_speed")]
     pub speed: LfoSpeed,
+    /// Initial phase as a fraction of one cycle, in [0, 1).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub phase_cycles: f64,
     /// Cycles of the shape per speed cycle.
     #[serde(default = "default_lfo_mult")]
     pub mult: f64,
@@ -3317,6 +3320,7 @@ impl Default for LaneLfo {
     fn default() -> Self {
         Self {
             speed: default_lfo_speed(),
+            phase_cycles: 0.0,
             mult: default_lfo_mult(),
             pulse_width: default_lfo_pulse_width(),
             skew: 0.0,

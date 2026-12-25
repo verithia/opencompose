@@ -494,7 +494,6 @@ fn overlap_reports_both_writers_and_lfo_settings_never_disappear() {
         matches!(doc.lower(),Err(LowerError::Overlap{first,second,..}) if first==p[0].id&&second==p[1].id)
     );
     for (option, expected) in [
-        ("phase: 90deg", PlaybackGap::LfoPhase),
         ("clock: free", PlaybackGap::LfoClock),
         ("retrigger: note", PlaybackGap::LfoRetrigger),
         ("random: occurrence, seed: 42", PlaybackGap::LfoRandom),

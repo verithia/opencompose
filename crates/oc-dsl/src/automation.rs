@@ -274,6 +274,9 @@ pub fn validate_lane_lfo(lfo: &LaneLfo) -> Result<(), String> {
             }
         }
     }
+    if !(0.0..1.0).contains(&lfo.phase_cycles) {
+        return Err("LFO phase must be at least zero and less than one cycle".into());
+    }
     if !lfo.mult.is_finite() || lfo.mult <= 0.0 || lfo.mult > MAX_LFO_MULT {
         return Err(format!("LFO cycles must be within 0..={MAX_LFO_MULT}"));
     }
@@ -678,6 +681,7 @@ struct LfoShape {
     cycle_quarters: Option<f64>,
     /// Cycles per second when the rate is absolute.
     hz: Option<f64>,
+    phase_cycles: f64,
     mult: f64,
     pulse_width: f64,
     skew: f64,
@@ -685,7 +689,7 @@ struct LfoShape {
     amount: f64,
     /// Midpoint of the authored values; `amount` scales around it.
     center: f64,
-    /// Position of the first point, which is phase 0.
+    /// Position from which elapsed cycles are counted.
     origin_sample: u64,
     origin_quarter: f64,
 }
@@ -1062,11 +1066,15 @@ impl LaneCurve {
         })
     }
 
-    /// LFO value for a cycle count: the shape at that phase, scaled around the
-    /// shape's midpoint by the lane's amount.
+    /// LFO value for an elapsed cycle count. The initial phase selects the
+    /// starting position in the shape and the amount scales around its midpoint.
     pub fn lfo_value(&self, cycles: f64) -> Option<f64> {
         let lfo = self.lfo.as_ref()?;
-        let phase = warped_phase(cycles.max(0.0), lfo.skew, lfo.pulse_width);
+        let phase = warped_phase(
+            cycles.max(0.0) + lfo.phase_cycles,
+            lfo.skew,
+            lfo.pulse_width,
+        );
         let value = point_value(&self.points, phase, lfo.tension)?;
         let value = lfo.center + (value - lfo.center) * lfo.amount;
         Some(
@@ -1397,6 +1405,7 @@ fn lfo_parts(
         Some(LfoShape {
             cycle_quarters,
             hz,
+            phase_cycles: lfo.phase_cycles,
             mult: lfo.mult,
             pulse_width: lfo.pulse_width,
             skew: lfo.skew,

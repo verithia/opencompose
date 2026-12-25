@@ -127,7 +127,7 @@ At 120 quarters per minute a quarter lasts half a second. Both clips below there
   @0 0.5
   @0.5 1
   @1 0.5
-@clip sync | automation: bus(sound).fx1.factor, mode: lfo, period: q
+@clip sync | automation: bus(sound).fx1.factor, mode: lfo, period: q, phase: 90deg
   @0 0.5
   @0.5 1
   @1 0.5
@@ -138,7 +138,7 @@ At 120 quarters per minute a quarter lasts half a second. Both clips below there
 
 | Option | How to choose |
 |---|---|
-| `phase:` | `90deg` and `0.25cycles` start a quarter cycle in. Formatting writes degrees |
+| `phase:` | `90deg` and `0.25cycles` start a quarter cycle in at the start of the placement. The phase wraps each cycle and continues across placement repeats. Formatting writes degrees. |
 | `clock:` | `free` or `transport` selects the time source |
 | `retrigger:` | `off`, `note` or `transport` selects the restart event independently of the clock. A repeat alone adds no restart |
 | `random:` | Use `fixed` or `occurrence` together with a `seed:`, or omit both |
@@ -149,17 +149,35 @@ At 120 quarters per minute a quarter lasts half a second. Both clips below there
   @1 1
 ```
 
-The last example shows stored settings. For playback omit phase, clock, retrigger, random policy and seed. LFO playback also rejects `hold` and placement offsets.
+The last example shows settings you can save. For playback omit `clock`,
+`retrigger`, `random`, and `seed`. LFO playback also rejects `hold` and
+placement offsets.
 
 ## Control links {#control-links}
 
-A control source taps an instrument output. A link reads a named source or a MIDI controller such as `cc(1, 2)` and maps it to one or more targets. The following example stores a rising signal that turns down the room return. Playback preparation rejects control taps and links. For an audible ducking effect use a [sidechain](mixer-routing.md).
+Use a MIDI CC control link to drive an automatable parameter on a built-in
+bus insert. This project maps CC 74 on MIDI channel 1 to the first crossover
+of a four-band compressor. The link maps the formula's normalized result
+across the crossover's range in Hz. Until you send the controller value, live
+playback uses the authored value. Offline renders also use the authored value.
 
 ```ocp
-@control_source env | from: clip(beat).kit.out(kick), attack: 5ms, release: 120ms
-@control_link duck | from: env
-  -> target: bus(room).vol, formula: inverse, amount: 60%, smoothing: 20ms
+@project "Crossover sweep"
+@preset voice | source: builtin, plugin: "builtin.open_synth"
+@bus routed
+  effects:
+    - multiband: band_count=four_bands
+@track Lead
+  @clip line [0 - 1q]
+    - lead | preset: voice, routes: [routed]
+      C4 q
+@control_link sweep | from: cc(74, 1)
+  -> target: bus(routed).fx1.crossover_1, formula: linear, smoothing: 20ms
 ```
+
+You can save declared control sources, other link targets and link amounts.
+Playback preparation reports those forms as unsupported. For signal-driven
+ducking, use a [sidechain](mixer-routing.md).
 
 ### Formulas
 

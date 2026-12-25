@@ -5771,6 +5771,13 @@ fn parse_automation(pair: Pair, env: &ParseEnv) -> Result<AutomationLane, ParseE
                     lfo.speed = speed;
                 }
             }
+            Rule::automation_phase => {
+                lfo.phase_cycles = inner
+                    .into_inner()
+                    .next()
+                    .map(parse_number)
+                    .unwrap_or(lfo.phase_cycles);
+            }
             Rule::automation_mult => {
                 lfo.mult = inner
                     .into_inner()

@@ -515,6 +515,135 @@ mod tests {
     }
 
     #[test]
+    fn authored_midi_cc_moves_four_band_crossovers_with_score_parity() {
+        for (band, frequency) in [(1, 2_000.0), (2, 7_000.0), (3, 15_000.0)] {
+            let param = format!("crossover_{band}");
+            let bus = format!(
+                "@bus routed\n  effects:\n    - multiband: band_count=four_bands, band{band}_solo=true\n\
+                 @control_link sweep | from: cc(74, 1)\n  -> target: bus(routed).fx1.{param}, formula: linear\n"
+            );
+            let score_link = oc_dsl::parse(&format!("@project\n{bus}")).unwrap();
+            oc_dsl::validate(&score_link).unwrap();
+            let score = oc_dsl::authored::parse(&format!(
+                "@project\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n\
+                 @track Source\n  @clip tone [0 - 1q]\n    - voice | preset: p, routes: [routed]\n      C4 q\n{bus}"
+            ))
+            .unwrap()
+            .lower()
+            .unwrap();
+            let render = |project: &Project, controller_value| {
+                let cc = Arc::new(MidiControlInput::default());
+                let mut graph = AudioGraph::try_from_project_with_live_inputs(
+                    project,
+                    RATE,
+                    &[],
+                    None,
+                    GraphLiveInputs {
+                        midi_cc: Some(Arc::clone(&cc)),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let block_frames = 128;
+                graph.prepare(block_frames).unwrap();
+                let transport =
+                    PluginTransport::from_project(0, RATE, &project.properties).unwrap();
+                let mut inputs = [vec![0.0; block_frames * 2]];
+                let mut output = vec![0.0; block_frames * 2];
+                if let Some(value) = controller_value {
+                    cc.publish(0, 74, value);
+                }
+                let aux = HashMap::new();
+                for block in 0..32 {
+                    let start = block * block_frames;
+                    for (index, frame) in inputs[0].chunks_exact_mut(2).enumerate() {
+                        let phase = std::f64::consts::TAU * frequency * (start + index) as f64
+                            / f64::from(RATE);
+                        frame.fill((phase.sin() * 0.1) as f32);
+                    }
+                    graph
+                        .process_into(
+                            &mut inputs,
+                            Some(transport.at_sample(start as u64)),
+                            &aux,
+                            &mut output,
+                        )
+                        .unwrap();
+                }
+                let value = graph.bus_chains["routed"].chain.effects[0]
+                    .get_param(&param)
+                    .unwrap();
+                (value, output)
+            };
+            let mut reference = score.clone();
+            reference.properties.control_links = score_link.properties.control_links;
+            let authored = render(&score, None);
+            let controlled = render(&score, Some(127));
+            assert_eq!(controlled, render(&reference, Some(127)));
+            let parameter = oc_dsp::schema::find_device("multiband")
+                .unwrap()
+                .param(&param)
+                .unwrap();
+            reference.properties.control_links[0].targets[0].value_mapping =
+                Some(oc_dsl::ast::AutomationValueMapping {
+                    offset: parameter.min,
+                    scale: parameter.max - parameter.min,
+                    ..Default::default()
+                });
+            assert_eq!(controlled, render(&reference, Some(127)));
+            assert!(
+                controlled.0 > authored.0,
+                "band {band}: {} -> {}",
+                authored.0,
+                controlled.0
+            );
+            assert!(
+                controlled
+                    .1
+                    .iter()
+                    .zip(&authored.1)
+                    .any(|(before, after)| (before - after).abs() > 0.001)
+            );
+        }
+    }
+
+    #[test]
+    fn midi_cc_default_mapping_uses_a_builtin_bus_thresholds_decibel_range() {
+        let source = SOURCE
+            .replace("lane(feeder, \"fx1.factor\")", "cc(74, 2)")
+            .replace(
+                "@bus return\n  routes: [master]\n  effects:\n    - gain: factor=1",
+                "@bus return\n  routes: [master]\n  effects:\n    - compression: threshold=-24dB",
+            )
+            .replace("bus(return).fx1.factor", "bus(return).fx1.threshold");
+        let project = oc_dsl::parse(&source).unwrap();
+        oc_dsl::validate(&project).unwrap();
+        let input = Arc::new(MidiControlInput::default());
+        let mut graph = AudioGraph::try_from_project_with_live_inputs(
+            &project,
+            RATE,
+            &[],
+            None,
+            GraphLiveInputs {
+                midi_cc: Some(Arc::clone(&input)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        render(&mut graph, &project, 0, 16, 1);
+        assert_eq!(
+            graph.bus_chains["return"].chain.effects[0].get_param("threshold"),
+            Some(-24.0)
+        );
+        input.publish(1, 74, 127);
+        render(&mut graph, &project, 16, 16, 1);
+        assert_eq!(
+            graph.bus_chains["return"].chain.effects[0].get_param("threshold"),
+            Some(-60.0)
+        );
+    }
+
+    #[test]
     fn source_owned_preset_effects_preserve_inherited_macro_links_during_a_mixer_patch() {
         let source = SOURCE
             .replace(

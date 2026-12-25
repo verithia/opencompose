@@ -1046,6 +1046,7 @@ fn lane_mode_toggle_changes_only_the_mode() {
             numerator: 1,
             denominator: 8,
         },
+        phase_cycles: 0.25,
         mult: 2.0,
         pulse_width: 0.25,
         skew: -0.5,
@@ -1124,6 +1125,7 @@ fn lane_lfo_edits_validate_cycles_and_keep_the_previous_value_on_error() {
     .unwrap();
     let good = ast::LaneLfo {
         speed: ast::LfoSpeed::Hz { hz: 2.0 },
+        phase_cycles: 0.75,
         mult: 2.0,
         pulse_width: 0.25,
         skew: -0.5,
@@ -1139,6 +1141,9 @@ fn lane_lfo_edits_validate_cycles_and_keep_the_previous_value_on_error() {
     );
 
     let mut bad = good;
+    bad.phase_cycles = 1.0;
+    assert!(apply_lane_lfo(&mut project, "track:0", "gain.factor", None, bad).is_err());
+    bad = good;
     bad.pulse_width = 1.0;
     assert!(apply_lane_lfo(&mut project, "track:0", "gain.factor", None, bad).is_err());
     bad = good;

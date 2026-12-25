@@ -1703,6 +1703,9 @@ fn serialize_lane_lfo(lfo: &LaneLfo, out: &mut String) {
             out.push_str(&format!(" speed={numerator}/{denominator}"));
         }
     }
+    if lfo.phase_cycles != 0.0 {
+        out.push_str(&format!(" phase={}cycles", format_number(lfo.phase_cycles)));
+    }
     if lfo.mult != 1.0 {
         out.push_str(&format!(" mult={}", format_number(lfo.mult)));
     }

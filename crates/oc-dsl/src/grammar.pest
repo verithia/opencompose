@@ -1083,6 +1083,7 @@ automation_attr = _{
     automation_smoothing |
     automation_mode |
     automation_speed |
+    automation_phase |
     automation_mult |
     automation_pw |
     automation_skew |
@@ -1111,6 +1112,8 @@ automation_mode = { "mode=" ~ lane_mode_name }
 lane_mode_name = { "envelope" | "lfo" | "recorded" }
 
 automation_speed = { "speed=" ~ lfo_speed }
+
+automation_phase = ${ "phase=" ~ number ~ "cycles" ~ unit_end }
 
 lfo_speed = _{ lfo_speed_hz | lfo_speed_note }
 

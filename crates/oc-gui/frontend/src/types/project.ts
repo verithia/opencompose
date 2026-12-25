@@ -710,6 +710,8 @@ export type LfoSpeed =
 /** One cycle of a lane's waveform; read only in `mode: "lfo"`. */
 export interface LaneLfo {
   speed?: LfoSpeed;
+  /** Initial phase in cycles, in [0, 1). */
+  phase_cycles?: number;
   /** Cycles of the shape per speed cycle. */
   mult?: number;
   /** Fraction of the cycle the shape's first half occupies; 0.5 is neutral. */
