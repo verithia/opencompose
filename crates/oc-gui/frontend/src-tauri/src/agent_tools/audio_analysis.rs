@@ -17,6 +17,15 @@ pub struct MonoFoldWindow {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+/// Native-channel stereo measurement window.
+pub struct StereoEvidenceWindow {
+    #[schemars(description = "File start in seconds (default 0)")]
+    pub start: Option<f64>,
+    #[schemars(description = "Passage duration greater than 0 and at most 4 seconds")]
+    pub duration: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 /// Direct sample peak and RMS measurement window.
 pub struct LevelWindow {
     #[schemars(description = "File start in seconds (default 0)")]
@@ -71,21 +80,24 @@ macro_rules! inline_window_schema {
     };
 }
 inline_window_schema!(InlineMonoFoldWindow, MonoFoldWindow);
+inline_window_schema!(InlineStereoEvidenceWindow, StereoEvidenceWindow);
 inline_window_schema!(InlineLevelWindow, LevelWindow);
 inline_window_schema!(InlineTransientWindow, TransientWindow);
 inline_window_schema!(InlineBeatGridWindow, BeatGridWindow);
 
 typed_arguments! {
-    /// Analyze audio levels, spectrum and silence for a WAV or decoded media file. Read measurement_validity (oc.audio_measurement_validity.v1) for levels, spectrum and mono fold. Check valid, value, reasons and band coverage before drawing conclusions. A missing or floor-limited value may have a bound. Zero is evidence only when valid.
+    /// Analyze audio levels, spectrum and silence for a WAV or decoded media file. Read measurement_validity (oc.audio_measurement_validity.v1) for levels, spectrum and mono fold. Check valid, value, reasons and band coverage before drawing conclusions. A missing or floor-limited value may have a bound. Zero is evidence only when valid. Use stereo_evidence for signed stereo measurements in a bounded native-rate passage.
     pub struct AnalyzeArgs => AudioAnalyze {
         #[schemars(description = "Absolute audio file path, e.g. from render_range or a conversation reference") ]
         pub path: String,
         #[schemars(with = "Option<i64>")]
         #[schemars(description = "Number of spectral peaks to return in levels mode (0-64, default 8)") ]
         pub top_peaks: Option<usize>,
-        #[schemars(description = "Measure octave-band loss against the stereo channel mean without normalization. Choose only one of mono_fold, level_window, beat_grid and transients.", with = "Option<InlineMonoFoldWindow>")]
+        #[schemars(description = "Measure octave-band loss against the stereo channel mean without normalization. Choose only one of stereo_evidence, mono_fold, level_window, beat_grid and transients.", with = "Option<InlineMonoFoldWindow>")]
         pub mono_fold: Option<MonoFoldWindow>,
-        #[schemars(description = "Read sample peak and RMS directly on a file window. Choose only one of mono_fold, level_window, beat_grid and transients.", with = "Option<InlineLevelWindow>")]
+        #[schemars(description = "Measure signed channel balance, phase, smoothed coherence, mid/side and mono-fold loss in a native-rate passage. Choose only one of stereo_evidence, mono_fold, level_window, beat_grid and transients.", with = "Option<InlineStereoEvidenceWindow>")]
+        pub stereo_evidence: Option<StereoEvidenceWindow>,
+        #[schemars(description = "Read sample peak and RMS directly on a file window. Choose only one of stereo_evidence, mono_fold, level_window, beat_grid and transients.", with = "Option<InlineLevelWindow>")]
         pub level_window: Option<LevelWindow>,
         #[schemars(description = "Optional attack evidence mode. The passage must fit within the file.", with = "Option<InlineTransientWindow>")]
         pub transients: Option<TransientWindow>,
@@ -164,7 +176,7 @@ impl Request {
 /// Execute a decoded audio-analysis request.
 fn execute(request: Request, cancel: Option<&AtomicBool>) -> Result<Value, String> {
     match request {
-        Request::Analyze(args) => crate::agent_api::audio_analyze_request(args),
+        Request::Analyze(args) => crate::agent_api::audio_analyze_request(args, cancel),
         Request::Notes(args) => crate::agent_api::analyze_notes_request(args),
         Request::Compare(args) => crate::agent_api::audio_compare_cancellable_request(args, cancel),
     }
@@ -233,7 +245,7 @@ mod tests {
     fn typed_audio_analysis_decodes_nested_windows_and_external_nulls_once() {
         let request = Request::decode(ToolId::AudioAnalyze, &json!({
             "path":"source.wav", "top_peaks":null, "mono_fold":null,
-            "beat_grid":null, "level_window":null,
+            "beat_grid":null, "level_window":null, "stereo_evidence":null,
             "transients":{"start":null,"duration":0.25,"min_gap_ms":null,"limit":null,"extension":true},
             "extension":true,
         })).unwrap();
@@ -242,6 +254,7 @@ mod tests {
         };
         assert_eq!(args.path, "source.wav");
         assert!(args.top_peaks.is_none());
+        assert!(args.stereo_evidence.is_none());
         let window = args.transients.unwrap();
         assert_eq!(window.duration, 0.25);
         assert!(window.start.is_none());
@@ -355,6 +368,77 @@ mod tests {
             .unwrap_err(),
             "Choose one of mono_fold, level_window, beat_grid or transients"
         );
+    }
+
+    #[test]
+    fn audio_analyze_stereo_evidence_reports_a_native_passage_on_opt_in() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("stereo-evidence.wav");
+        let rate = 44_100;
+        let samples: Vec<_> = (0..rate)
+            .flat_map(|frame| {
+                let time = f64::from(frame) / f64::from(rate);
+                let sample = (std::f64::consts::TAU * 14_000.0 * time).sin() as f32 * 0.4;
+                [sample, sample * 0.25]
+            })
+            .collect();
+        oc_engine::wav::write_stereo_f32_wav(&path, &samples, rate).unwrap();
+        let call = json!({"path": path, "stereo_evidence": {"start": 0.1, "duration": 0.8}});
+        let result = dispatch(ToolId::AudioAnalyze, &call).unwrap();
+        assert_eq!(crate::agent_api::audio_analyze_tool(&call).unwrap(), result);
+        let evidence = &result["stereo_evidence"];
+        assert_eq!(
+            evidence["schema"],
+            oc_engine::analysis::stereo_evidence::SCHEMA
+        );
+        assert_eq!(evidence["source"]["sample_rate_hz"], rate);
+        assert_eq!(evidence["source"]["channel_origin"], "pcm_input");
+        assert_eq!(
+            evidence["passage"],
+            json!({"start_frame": 4410, "end_frame_exclusive": 39690})
+        );
+        let bands = &evidence["frames"][0]["measurements"];
+        let ild = bands["high_12_16_khz"]["ild_db"]["value"].as_f64().unwrap();
+        assert!((ild - 12.0412).abs() < 0.05, "{ild}");
+        assert_eq!(
+            bands["octave_16_khz"]["ild_db"],
+            json!({"valid": false, "reason": "partial_band", "value": null})
+        );
+        assert!(result.get("octave").is_none());
+        let legacy = dispatch(ToolId::AudioAnalyze, &json!({ "path": path })).unwrap();
+        assert!(legacy.get("stereo_evidence").is_none());
+        assert_eq!(legacy["channels"], 2);
+        assert!(legacy["measurement_validity"].is_object());
+    }
+
+    #[test]
+    fn audio_analyze_stereo_evidence_rejects_invalid_windows_and_cancellation_before_io() {
+        let error = dispatch(ToolId::AudioAnalyze, &json!({
+            "path": "absent.wav", "stereo_evidence": {"duration": 1}, "mono_fold": {"duration": 1}
+        })).unwrap_err();
+        assert_eq!(
+            error,
+            "Choose only one audio analysis window when using stereo_evidence"
+        );
+        for duration in [0.0, 4.001] {
+            let error = dispatch(
+                ToolId::AudioAnalyze,
+                &json!({
+                    "path": "absent.wav", "stereo_evidence": {"duration": duration}
+                }),
+            )
+            .unwrap_err();
+            assert!(error.contains("at most 4 seconds"), "{error}");
+        }
+        let error = dispatch_cancellable(
+            ToolId::AudioAnalyze,
+            &json!({
+                "path": "absent.wav", "stereo_evidence": {"duration": 1}
+            }),
+            Some(&AtomicBool::new(true)),
+        )
+        .unwrap_err();
+        assert_eq!(error, "Stereo evidence cancelled");
     }
 
     #[test]

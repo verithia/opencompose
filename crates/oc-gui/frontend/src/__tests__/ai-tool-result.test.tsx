@@ -41,6 +41,36 @@ afterEach(() => {
 });
 
 describe("rich tool results", () => {
+  it("shows signed stereo evidence and leaves unsupported bands blank", () => {
+    const report = {
+      schema: "oc.audio_stereo_evidence.v1",
+      source: { sample_rate_hz: 44100, source_channels: 2, channel_content: "stereo_pair" },
+      bands: {
+        high_12_16_khz: { nominal_hz: [12000, 16000], coverage: 1 },
+        octave_16_khz: { nominal_hz: [11313.7, 22627.4], coverage: 0.95 },
+      },
+      frames: [{ center_s: 0.4, measurements: {
+        high_12_16_khz: { ild_db: exact(-12.0412), phase: exact({ sin: -1, cos: 0 }), mono_fold_loss_db: { ...unavailable("below_floor"), lower_bound_db: 60 } },
+        octave_16_khz: { ild_db: unavailable("partial_band") },
+      } }],
+    };
+    const view = mount("audio_analyze", { stereo_evidence: report });
+    expect(view.getByText("44100 Hz")).toBeTruthy();
+    const full = view.getByText("12000–16000").closest("tr")?.textContent;
+    expect(full).toContain("-12.04");
+    expect(full).toContain("-90°");
+    expect(full).toContain("≥ 60");
+    const partial = view.getByText("11313.7–22627.4").closest("tr")?.textContent;
+    expect(partial).toContain("0.95");
+    expect(partial).toContain("—");
+    expect(partial).not.toContain("-12.04");
+    const preview = mount("audio_analyze", {
+      result_truncated: true,
+      stereo_evidence_preview: { ...report, frames: undefined, example_frame: report.frames[0] },
+    });
+    expect(preview.container.querySelector("table")?.textContent).toContain("-12.04");
+  });
+
   it("shows each comparison passage in its own source time", () => {
     const view = mount("audio_compare", {
       reference: { path: "song.wav" }, candidate: { path: "take.wav" },

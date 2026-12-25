@@ -815,6 +815,49 @@ function MonoFoldView(props: { value: RecordValue }) {
   );
 }
 
+function StereoEvidenceView(props: { report: RecordValue }) {
+  const source = () => record(props.report.source);
+  const rows = createMemo(() => {
+    const frames = rowsOf(props.report.frames) ?? [record(props.report.example_frame) ?? {}];
+    const bands = record(props.report.bands);
+    return frames.flatMap((frame) => Object.entries(record(frame.measurements) ?? {}).map(([key, value]) => {
+      const coverage = record(bands?.[key]);
+      const metrics = record(value);
+      const phase = record(metrics?.phase);
+      const orientation = phase?.valid === true ? record(phase.value) : null;
+      const sin = number(orientation?.sin);
+      const cos = number(orientation?.cos);
+      const reading = (key: string) => {
+        const recordValue = record(metrics?.[key]);
+        const lower = number(recordValue?.lower_bound_db);
+        const upper = number(recordValue?.upper_bound_db);
+        return measuredNumber(recordValue) ?? (lower !== null ? `≥ ${formatNumber(lower)}` : upper !== null ? `≤ ${formatNumber(upper)}` : null);
+      };
+      return {
+        center_s: number(frame.center_s),
+        band_hz: Array.isArray(coverage?.nominal_hz) ? coverage.nominal_hz.map(cell).join("–") : label(key),
+        coverage: number(coverage?.coverage),
+        ild_db: reading("ild_db"),
+        coherence: measuredNumber(metrics?.coherence),
+        phase: sin === null || cos === null ? null : `${formatNumber(Math.atan2(sin, cos) * 180 / Math.PI)}°`,
+        mid_dbfs: reading("mid_dbfs"),
+        side_dbfs: reading("side_dbfs"),
+        mono_fold_loss_db: reading("mono_fold_loss_db"),
+      };
+    }));
+  });
+  return (
+    <>
+      <Stats items={[
+        { label: label("sample_rate_hz"), value: readingText(number(source()?.sample_rate_hz), "Hz") },
+        { label: label("source_channels"), value: cell(source()?.source_channels) },
+        { label: label("channel_content"), value: label(string(source()?.channel_content)) },
+      ]} />
+      <DataTable rows={rows()} />
+    </>
+  );
+}
+
 function AnalysisView(props: { value: RecordValue }) {
   const level = createMemo(() => record(props.value.level) ?? {});
   const stereo = createMemo(() => record(props.value.stereo) ?? {});
@@ -1447,6 +1490,9 @@ function TruncatedResult(props: { tool: string; value: RecordValue; args?: strin
               { label: label("dirty"), value: yesNo(!!props.value.dirty) },
             ]} />
             <div class="ai-tool-warning">{i18n.t("ai.tool.truncated")}</div>
+            <Show when={record(props.value.stereo_evidence_preview)}>
+              {(report) => <StereoEvidenceView report={report()} />}
+            </Show>
             <Show when={string(props.value.preview)}>
               <details class="ai-tool-nested" open>
                 <summary>{label("preview")}</summary>
@@ -1535,20 +1581,24 @@ function GenericTool(props: { name: string; value: RecordValue; args?: string })
     case "render_range":
     case "render_offline": return <AudioResult value={props.value} />;
     case "render_stems": return <StemsView value={props.value} />;
-    case "audio_analyze": return <Show when={record(props.value.transients)} fallback={
-      <Show when={record(props.value.beat_grid)} fallback={
-        <Show when={record(props.value.level_window)} fallback={
-          <Show when={record(props.value.mono_fold)} fallback={<AnalysisView value={props.value} />}>
-            <MonoFoldView value={props.value} />
+    case "audio_analyze": return <Show when={record(props.value.stereo_evidence)} fallback={
+      <Show when={record(props.value.transients)} fallback={
+        <Show when={record(props.value.beat_grid)} fallback={
+          <Show when={record(props.value.level_window)} fallback={
+            <Show when={record(props.value.mono_fold)} fallback={<AnalysisView value={props.value} />}>
+              <MonoFoldView value={props.value} />
+            </Show>
+          }>
+            {(window) => <LevelWindowView value={props.value} window={window()} />}
           </Show>
         }>
-          {(window) => <LevelWindowView value={props.value} window={window()} />}
+          {(grid) => <BeatEvidenceView path={string(props.value.path)} grid={grid()} />}
         </Show>
       }>
-        {(grid) => <BeatEvidenceView path={string(props.value.path)} grid={grid()} />}
+        {(evidence) => <TransientEvidenceView path={string(props.value.path)} evidence={evidence()} />}
       </Show>
     }>
-      {(evidence) => <TransientEvidenceView path={string(props.value.path)} evidence={evidence()} />}
+      {(report) => <StereoEvidenceView report={report()} />}
     </Show>;
     case "audio_compare": return <CompareView value={props.value} />;
     case "analyze_notes": return <NotesView value={props.value} />;

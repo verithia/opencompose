@@ -97,6 +97,11 @@ To pick files from another folder yourself, use
 undefined), true peak, ten octave bands, spectral peaks, stereo correlation and
 mid/side ratio, silent regions and sounding sections.
 
+For time-local stereo measurements, pass `stereo_evidence: {start: 0, duration: 1}`
+and use the full-rate source file. The signed level difference is positive when
+the left channel dominates. Check coverage, channel provenance and reading
+validity before interpreting phase, coherence or mono-fold loss. [Offline audio measurements](../agent-surface.md#offline-audio-measurements)
+
 `audio_compare` returns level and per-octave deltas, third-octave, MFCC, and
 LSD shape terms, maximum sample difference, correlation and alignment lag,
 banded-DTW summary, pitch diagnostics, and onset/event-rate metrics.

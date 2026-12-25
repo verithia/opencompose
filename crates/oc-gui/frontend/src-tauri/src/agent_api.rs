@@ -2079,11 +2079,31 @@ pub fn audio_analyze_tool(args: &Value) -> Result<Value, String> {
 
 pub(crate) fn audio_analyze_request(
     args: crate::agent_tools::audio_analysis::AnalyzeArgs,
+    flag: Option<&AtomicBool>,
 ) -> Result<Value, String> {
     let path = args.path;
     let beat_grid = args.beat_grid;
     let transients = args.transients;
     let level_window = args.level_window;
+    if let Some(window) = args.stereo_evidence {
+        use oc_engine::analysis::stereo_evidence::{StereoPassage, analyze_file};
+        if args.mono_fold.is_some()
+            || level_window.is_some()
+            || beat_grid.is_some()
+            || transients.is_some()
+        {
+            return Err("Choose only one audio analysis window when using stereo_evidence".into());
+        }
+        let evidence = analyze_file(
+            std::path::Path::new(&path),
+            StereoPassage {
+                start_s: window.start.unwrap_or_default(),
+                duration_s: window.duration,
+            },
+            &|| flag.is_some_and(|flag| flag.load(Ordering::Acquire)),
+        )?;
+        return Ok(json!({ "path": path, "stereo_evidence": evidence }));
+    }
     if let Some(window) = args.mono_fold {
         if beat_grid.is_some() || transients.is_some() || level_window.is_some() {
             return Err("Choose one of mono_fold, level_window, beat_grid or transients".into());
@@ -9736,17 +9756,21 @@ providers:
         }
         let bytes = oc_engine::wav::pcm_wav_bytes(&samples, rate, 1).unwrap();
         let path = oc_test_support::temp_file("oc-analyze", "beat-grid.wav", &bytes);
-        let report = audio_analyze_request(AnalyzeArgs {
-            path: path.to_string_lossy().into_owned(),
-            top_peaks: None,
-            mono_fold: None,
-            level_window: None,
-            transients: None,
-            beat_grid: Some(BeatGridWindow {
-                start: Some(0.0),
-                duration: 8.0,
-            }),
-        })
+        let report = audio_analyze_request(
+            AnalyzeArgs {
+                path: path.to_string_lossy().into_owned(),
+                top_peaks: None,
+                stereo_evidence: None,
+                mono_fold: None,
+                level_window: None,
+                transients: None,
+                beat_grid: Some(BeatGridWindow {
+                    start: Some(0.0),
+                    duration: 8.0,
+                }),
+            },
+            None,
+        )
         .unwrap();
         assert!(
             report.get("beat_grid").is_some_and(Value::is_object),
@@ -9774,17 +9798,21 @@ providers:
         }
         let bytes = oc_engine::wav::pcm_wav_bytes(&samples, rate, 2).unwrap();
         let path = oc_test_support::temp_file("oc-analyze", "mono-fold.wav", &bytes);
-        let report = audio_analyze_request(AnalyzeArgs {
-            path: path.to_string_lossy().into_owned(),
-            top_peaks: None,
-            mono_fold: Some(MonoFoldWindow {
-                start: Some(0.0),
-                duration: 1.0,
-            }),
-            level_window: None,
-            transients: None,
-            beat_grid: None,
-        })
+        let report = audio_analyze_request(
+            AnalyzeArgs {
+                path: path.to_string_lossy().into_owned(),
+                top_peaks: None,
+                stereo_evidence: None,
+                mono_fold: Some(MonoFoldWindow {
+                    start: Some(0.0),
+                    duration: 1.0,
+                }),
+                level_window: None,
+                transients: None,
+                beat_grid: None,
+            },
+            None,
+        )
         .unwrap();
         let fold = &report["mono_fold"];
         assert!(
@@ -9819,19 +9847,23 @@ providers:
         }
         let bytes = oc_engine::wav::pcm_wav_bytes(&samples, rate, 1).unwrap();
         let path = oc_test_support::temp_file("oc-analyze", "transients.wav", &bytes);
-        let report = audio_analyze_request(AnalyzeArgs {
-            path: path.to_string_lossy().into_owned(),
-            top_peaks: None,
-            mono_fold: None,
-            level_window: None,
-            transients: Some(TransientWindow {
-                start: Some(0.0),
-                duration: 2.0,
-                min_gap_ms: Some(5.0),
-                limit: Some(8),
-            }),
-            beat_grid: None,
-        })
+        let report = audio_analyze_request(
+            AnalyzeArgs {
+                path: path.to_string_lossy().into_owned(),
+                top_peaks: None,
+                stereo_evidence: None,
+                mono_fold: None,
+                level_window: None,
+                transients: Some(TransientWindow {
+                    start: Some(0.0),
+                    duration: 2.0,
+                    min_gap_ms: Some(5.0),
+                    limit: Some(8),
+                }),
+                beat_grid: None,
+            },
+            None,
+        )
         .unwrap();
         let transients = &report["transients"];
         assert!(transients["start_s"].as_f64().is_some(), "{report}");

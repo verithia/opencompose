@@ -117,7 +117,7 @@ fn decode_window(
         || cancel.check().map_err(Into::into),
         |event| {
             match event {
-                audio_clip::PassageEvent::Start { rate, frames } => {
+                audio_clip::PassageEvent::Start { rate, frames, .. } => {
                     admit_pcm(
                         ComparisonShape {
                             sample_rate: rate,
@@ -190,7 +190,7 @@ impl AudioBuffer {
     }
 }
 
-fn require_complete_passage(
+pub(super) fn require_complete_passage(
     actual: usize,
     requested: usize,
     source_frames: Option<usize>,

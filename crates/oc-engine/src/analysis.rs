@@ -13,6 +13,7 @@ mod comparison_inputs;
 mod export;
 /// Typed support for offline audio measurements.
 pub mod measurement_validity;
+pub mod stereo_evidence;
 use body_fft::BodyFft;
 use comparison_budget::{
     ComparisonShape, check_comparison_input, check_listening_pair_budget, comparison_plan,
@@ -200,16 +201,26 @@ pub fn source_window_frames(
 
 /// A caller's stop signal for offline comparison input and analysis.
 #[derive(Clone, Copy, Default)]
-pub struct ComparisonCancellation<'a>(Option<&'a dyn Fn() -> bool>);
+pub struct ComparisonCancellation<'a> {
+    cancelled: Option<&'a dyn Fn() -> bool>,
+    message: &'static str,
+}
 
 impl<'a> ComparisonCancellation<'a> {
     pub fn new(cancelled: &'a dyn Fn() -> bool) -> Self {
-        Self(Some(cancelled))
+        Self::with_message(cancelled, "Audio comparison cancelled")
+    }
+
+    fn with_message(cancelled: &'a dyn Fn() -> bool, message: &'static str) -> Self {
+        Self {
+            cancelled: Some(cancelled),
+            message,
+        }
     }
 
     pub fn check(self) -> Result<(), &'static str> {
-        if self.0.is_some_and(|cancelled| cancelled()) {
-            return Err("Audio comparison cancelled");
+        if self.cancelled.is_some_and(|cancelled| cancelled()) {
+            return Err(self.message);
         }
         Ok(())
     }
@@ -464,30 +475,64 @@ fn hann_window(n_fft: usize) -> Vec<f64> {
         .collect()
 }
 
+/// The offline spectra share the taper and mean-square normalization.
+struct WindowSpectrum {
+    window: Vec<f64>,
+    window_energy: f64,
+    fft: std::sync::Arc<dyn rustfft::Fft<f64>>,
+    fft_scratch: Vec<Complex<f64>>,
+}
+
+impl WindowSpectrum {
+    fn new(n_fft: usize) -> Self {
+        let window = hann_window(n_fft);
+        let window_energy = window.iter().map(|value| value * value).sum::<f64>();
+        let fft = FftPlanner::<f64>::new().plan_fft_forward(n_fft);
+        let fft_scratch = vec![Complex::default(); fft.get_inplace_scratch_len()];
+        Self {
+            window,
+            window_energy,
+            fft,
+            fft_scratch,
+        }
+    }
+
+    fn transform(&mut self, samples: &[f64], output: &mut [Complex<f64>]) {
+        for ((value, &sample), &weight) in output.iter_mut().zip(samples).zip(&self.window) {
+            *value = Complex::new(sample * weight, 0.0);
+        }
+        self.fft.process_with_scratch(output, &mut self.fft_scratch);
+    }
+
+    fn normalization(&self, channels: usize) -> f64 {
+        1.0 / (self.window_energy * self.window.len() as f64 * channels as f64)
+    }
+
+    fn one_sided_weight(&self, bin: usize) -> f64 {
+        if bin == 0 || bin == self.window.len() / 2 {
+            1.0
+        } else {
+            2.0
+        }
+    }
+}
+
 struct FramePower {
     n_fft: usize,
     hop: usize,
-    window: Vec<f64>,
-    window_energy: f64,
+    spectrum: WindowSpectrum,
     scratch: Vec<Complex<f64>>,
     power: Vec<f64>,
-    fft: std::sync::Arc<dyn rustfft::Fft<f64>>,
 }
 
 impl FramePower {
     fn new(n_fft: usize, hop: usize) -> Self {
-        let window = hann_window(n_fft);
-        let window_energy = window.iter().map(|value| value * value).sum::<f64>();
-        let mut planner = FftPlanner::<f64>::new();
-        let fft = planner.plan_fft_forward(n_fft);
         Self {
             n_fft,
             hop,
-            window,
-            window_energy,
-            scratch: vec![Complex::new(0.0, 0.0); n_fft],
+            spectrum: WindowSpectrum::new(n_fft),
+            scratch: vec![Complex::default(); n_fft],
             power: vec![0.0; n_fft / 2 + 1],
-            fft,
         }
     }
 
@@ -497,28 +542,20 @@ impl FramePower {
 
     /// Mean-square-scaled power spectrum of one frame, averaged over channels.
     fn power(&mut self, buffer: &AudioBuffer, frame: usize) -> &[f64] {
-        let bins = self.n_fft / 2 + 1;
-        self.power.iter_mut().for_each(|value| *value = 0.0);
-        let channels = buffer.channel_count().max(1) as f64;
+        self.power.fill(0.0);
+        let offset = frame * self.hop;
         for channel in &buffer.channels {
-            let offset = frame * self.hop;
-            for (index, slot) in self.scratch.iter_mut().enumerate() {
-                *slot = Complex::new(channel[offset + index] * self.window[index], 0.0);
-            }
-            self.fft.process(&mut self.scratch);
+            self.spectrum
+                .transform(&channel[offset..offset + self.n_fft], &mut self.scratch);
             for (bin, slot) in self.power.iter_mut().enumerate() {
-                let mut value = self.scratch[bin].norm_sqr();
-                if bin != 0 && bin != self.n_fft / 2 {
-                    value *= 2.0;
-                }
-                *slot += value;
+                *slot += self.scratch[bin].norm_sqr() * self.spectrum.one_sided_weight(bin);
             }
         }
-        let scale = 1.0 / (self.window_energy * self.n_fft as f64 * channels);
+        let scale = self.spectrum.normalization(buffer.channel_count().max(1));
         for value in &mut self.power {
             *value *= scale;
         }
-        &self.power[..bins]
+        &self.power
     }
 }
 
