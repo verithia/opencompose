@@ -289,6 +289,73 @@ fn prepared_default_wavetable_matches_dynamic_readout_through_warp_and_mip_fades
 }
 
 #[test]
+fn padded_polyphase_matches_periodic_tap_arithmetic() {
+    fn periodic_read(data: &[f64], phase: f64) -> f64 {
+        let len = data.len();
+        let position = wrap_unit(phase) * len as f64;
+        let mut sample = position as usize;
+        if sample >= len {
+            sample -= len;
+        }
+        let row = (position - sample as f64) * POLYPHASE_ROWS as f64;
+        let index = row as usize;
+        let mix = row - index as f64;
+        let rows = &polyphase_kernel().rows;
+        let base = &rows[index % POLYPHASE_ROWS];
+        let next = &rows[(index + 1) % POLYPHASE_ROWS];
+        let mut sum = 0.0;
+        for tap in 0..POLYPHASE_TAPS {
+            let coefficient = base[tap] + (next[tap] - base[tap]) * mix;
+            let index = (sample as isize + tap as isize - POLYPHASE_CENTER as isize)
+                .rem_euclid(len as isize) as usize;
+            sum += coefficient * data[index];
+        }
+        sum
+    }
+
+    for frame_size in [32, 63, 2048] {
+        let mut first: Vec<f64> = (0..frame_size).map(|i| (i as f64 * 0.71).sin()).collect();
+        let mut second: Vec<f64> = (0..frame_size).map(|i| (i as f64 * 0.89).cos()).collect();
+        let table = CustomWavetable {
+            samples: Arc::new([first.clone(), second.clone()].concat()),
+            frame_count: 2,
+            frame_size,
+            imported_readout: true,
+            mips: Default::default(),
+        };
+        let mips = table.prepare_mips();
+        for (level, data) in mips.levels.iter().enumerate() {
+            let len = first.len();
+            assert_eq!(data.len(), 2 * (len + POLYPHASE_TAPS - 1));
+            for phase in [
+                0.0,
+                1.0,
+                -f64::EPSILON / 4.0,
+                1.0 - f64::EPSILON,
+                1.0 + 1e-12,
+            ]
+            .into_iter()
+            .chain((0..300).map(|i| i as f64 / 300.0))
+            {
+                let a = periodic_read(&first, phase);
+                let b = periodic_read(&second, phase);
+                for (position, expected) in [(0.0, a), (0.37, a + (b - a) * 0.37), (1.0, b)] {
+                    let frames = table.position_frames(position);
+                    assert_eq!(
+                        table.read_level(mips, level, phase, frames, 0).to_bits(),
+                        expected.to_bits()
+                    );
+                }
+            }
+            if len > 1 {
+                first = decimate_half_band(&first, len);
+                second = decimate_half_band(&second, len);
+            }
+        }
+    }
+}
+
+#[test]
 fn prepared_shape_responses_follow_the_fractional_delay_fir() {
     let table = default_shapes_table();
     let chain = table.prepare_mips();
@@ -1865,6 +1932,44 @@ fn mono_legato_reuses_voice_and_returns_to_last_held_note() {
     assert_ne!(synth.voices[0].amplitude_stage, EnvStage::Release);
     synth.note_off(0, 60);
     assert_eq!(synth.voices[0].amplitude_stage, EnvStage::Release);
+}
+
+#[test]
+fn glide_reuses_exact_phase_step_and_refreshes_on_rate_or_parameter_changes() {
+    let mut synth = OpenSynth::new(SynthPatch {
+        monophonic: true,
+        legato: true,
+        glide_time: 0.1,
+        ..Default::default()
+    });
+    synth.note_on(0, 60, 100);
+    synth.next_stereo(48_000);
+    synth.note_on(0, 72, 100);
+    let mut pitch = 60.0_f64;
+    let operations = crate::test_alloc::operations(|| {
+        for (sample_rate, edit) in [
+            (48_000, None),
+            (44_100, None),
+            (44_100, Some(0.23)),
+            (96_000, Some(0.04)),
+        ] {
+            if let Some(time) = edit {
+                synth.set_param("voice.glide", time);
+            }
+            for _ in 0..64 {
+                let step = 1.0 - (-1.0 / (synth.patch.glide_time * f64::from(sample_rate))).exp();
+                pitch += (72.0 - pitch) * step;
+                assert!(
+                    synth
+                        .next_stereo(sample_rate)
+                        .iter()
+                        .all(|sample| sample.is_finite())
+                );
+                assert_eq!(synth.voices[0].pitch_note.to_bits(), pitch.to_bits());
+            }
+        }
+    });
+    assert_eq!(operations, 0);
 }
 
 #[test]
@@ -5277,6 +5382,85 @@ fn static_filter_coefficients_cache_and_dynamic_controls_refresh() {
     synth.set_param("mod.1.destination", 0.0);
     synth.set_param("mod.1.amount", 0.25);
     assert!(synth.filter_modulated);
+}
+
+#[test]
+fn filter_refresh_uses_current_expression_and_continuous_route_slew() {
+    let mut patch = SynthPatch {
+        filter_envelope_amount: 1.7,
+        filter_keytrack: 0.3,
+        filter2_enabled: true,
+        filter2_model: FilterModel::Svf4,
+        ..Default::default()
+    };
+    let amount = 0.15;
+    let slew = 0.020;
+    patch.macros[0] = 0.61;
+    patch.mod_routes[0] = ModRoute {
+        source: ModSource::Macro1,
+        destination: ModDestination::FilterCutoff,
+        amount,
+        bipolar: false,
+        curve: 0.0,
+        slew_up: slew,
+        ..ModRoute::default()
+    };
+    let mut synth = OpenSynth::new(patch);
+    let sample_rate = 48_000;
+    let sr = f64::from(sample_rate);
+    let mut route_state = 0.0;
+    let mut last_cutoff = [0; 2];
+    synth.note_on(0, 69, 100);
+    for frame in 0..85 {
+        if frame == 13 {
+            synth.set_channel_pressure(0, 31);
+            synth.set_note_expression(0, 69, "brightness", 0.65);
+        }
+        synth.next_stereo(sample_rate);
+        let voice = &synth.voices[0];
+        let patch = &synth.patch;
+        route_state = slew_step(
+            route_state,
+            patch.macros[0] * (amount * 11.4),
+            slew_coefficient(slew, sr),
+            1.0,
+        );
+        assert_eq!(voice.route_slew[0].to_bits(), route_state.to_bits());
+        if matches!(frame, 0 | 13 | 45 | 77) {
+            let cutoff = patch.filter_envelope_amount * voice.filter_level
+                + (voice.note_expression.brightness.unwrap_or(0.5) - 0.5) * 4.0
+                + voice.note_expression.pressure.max(voice.channel_pressure) * 1.5
+                + route_state;
+            let keytrack = (f64::from(voice.note) - patch.filter_keytrack_origin) / 12.0
+                * patch.filter_keytrack;
+            let ratio = 2f64.powf(cutoff + keytrack);
+            last_cutoff = [
+                (
+                    patch.filter_model,
+                    patch.filter_cutoff,
+                    patch.filter_resonance,
+                ),
+                (
+                    patch.filter2_model,
+                    patch.filter2_cutoff,
+                    patch.filter2_resonance,
+                ),
+            ]
+            .map(|(model, cutoff, resonance)| {
+                let cutoff = FILTER_RUNTIME_BOUNDS.clamp(cutoff * ratio, sr);
+                FilterCoefficients::new(model, cutoff, resonance, sr)
+                    .g
+                    .to_bits()
+            });
+        }
+        assert_eq!(
+            [
+                voice.filter_coefficients.g.to_bits(),
+                voice.filter2_coefficients.g.to_bits()
+            ],
+            last_cutoff
+        );
+    }
 }
 
 #[test]

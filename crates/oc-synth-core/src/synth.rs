@@ -2616,8 +2616,7 @@ pub struct CustomWavetable {
 
 #[derive(Debug)]
 struct MipChain {
-    /// Imported tables and single-cycle banks are tightly packed. Each
-    /// default-bank frame also holds the cyclic guard of its readout tier.
+    /// Each frame holds the cyclic guard of its readout kernel.
     levels: Vec<Vec<f64>>,
     responses: Vec<ShapeResponses>,
 }
@@ -3168,7 +3167,7 @@ impl ReadoutTable {
     }
 }
 
-/// Pad each built-in frame once so a whole readout window is contiguous
+/// Pad each frame once so a whole readout window is contiguous
 /// even for levels shorter than the kernel. Decimate before padding.
 fn pad_readout_frames(data: &[f64], len: usize, taps: usize) -> Vec<f64> {
     debug_assert!(len > 0 && data.len().is_multiple_of(len));
@@ -3212,12 +3211,19 @@ fn readout_table(level: usize, bin: usize) -> &'static ReadoutTable {
 
 /// 16-tap fractional-delay bank, 512 rows with linear interpolation between rows.
 /// -6 dB at 0.73 of the table Nyquist (measured first cut); Kaiser beta 3 keeps the transition monotone.
-fn polyphase_kernel() -> &'static [[f64; POLYPHASE_TAPS]; POLYPHASE_ROWS] {
-    static KERNEL: OnceLock<[[f64; POLYPHASE_TAPS]; POLYPHASE_ROWS]> = OnceLock::new();
+struct PolyphaseKernel {
+    rows: Box<[[f64; POLYPHASE_TAPS]]>,
+    delta: Box<[[f64; POLYPHASE_TAPS]]>,
+}
+
+fn polyphase_kernel() -> &'static PolyphaseKernel {
+    static KERNEL: OnceLock<PolyphaseKernel> = OnceLock::new();
     KERNEL.get_or_init(|| {
         let cutoff = 0.365;
         let beta = 3.0;
-        let mut rows = [[0.0; POLYPHASE_TAPS]; POLYPHASE_ROWS];
+        // Build both shared banks directly on the heap. Preparation can
+        // run on a render worker with a small stack.
+        let mut rows = vec![[0.0; POLYPHASE_TAPS]; POLYPHASE_ROWS].into_boxed_slice();
         for (row, coefficients) in rows.iter_mut().enumerate() {
             let delay = POLYPHASE_CENTER as f64 + row as f64 / POLYPHASE_ROWS as f64;
             let mut sum = 0.0;
@@ -3230,7 +3236,13 @@ fn polyphase_kernel() -> &'static [[f64; POLYPHASE_TAPS]; POLYPHASE_ROWS] {
                 *coefficient /= sum;
             }
         }
-        rows
+        let delta = (0..POLYPHASE_ROWS)
+            .map(|row| {
+                let next = (row + 1) & (POLYPHASE_ROWS - 1);
+                std::array::from_fn(|tap| rows[next][tap] - rows[row][tap])
+            })
+            .collect();
+        PolyphaseKernel { rows, delta }
     })
 }
 
@@ -3252,8 +3264,14 @@ fn decimate_half_band(previous: &[f64], previous_len: usize) -> Vec<f64> {
     data
 }
 
-/// 16-tap polyphase read of one periodic block at `phase` in `[0, 1)`.
-fn read_polyphase(data: &[f64], level_len: usize, phase: f64) -> f64 {
+/// Read cyclically padded frames with the same fractional-delay coefficients.
+fn read_polyphase(
+    first: &[f64],
+    second: Option<&[f64]>,
+    level_len: usize,
+    phase: f64,
+    frame_mix: f64,
+) -> f64 {
     let phase_position = wrap_unit(phase) * level_len as f64;
     // Non-negative, so truncating the cast equals `floor` without its cost.
     let mut first_sample = phase_position as usize;
@@ -3264,37 +3282,32 @@ fn read_polyphase(data: &[f64], level_len: usize, phase: f64) -> f64 {
     let row = fraction * POLYPHASE_ROWS as f64;
     let row_index = row as usize;
     let row_mix = row - row_index as f64;
-    let first_row = &polyphase_kernel()[row_index & (POLYPHASE_ROWS - 1)];
-    let second_row = &polyphase_kernel()[(row_index + 1) & (POLYPHASE_ROWS - 1)];
-    let mut sum = 0.0;
-    // The window is [-CENTER, level_len + TAPS - CENTER): one wrap covers it when
-    // a level is at least one window wide, narrower levels keep the general modulo.
-    if level_len >= POLYPHASE_TAPS {
-        let base = first_sample as isize - POLYPHASE_CENTER as isize;
-        for index in 0..POLYPHASE_TAPS {
-            let coefficient = first_row[index] + (second_row[index] - first_row[index]) * row_mix;
-            let mut sample = base + index as isize;
-            if sample < 0 {
-                sample += level_len as isize;
-            } else if sample >= level_len as isize {
-                sample -= level_len as isize;
-            }
-            sum += coefficient * data[sample as usize];
+    let kernel = polyphase_kernel();
+    let row_index = row_index & (POLYPHASE_ROWS - 1);
+    let base = &kernel.rows[row_index];
+    let delta = &kernel.delta[row_index];
+    let first = &first[first_sample..][..POLYPHASE_TAPS];
+    let mut current = 0.0;
+    if let Some(second) = second {
+        let second = &second[first_sample..][..POLYPHASE_TAPS];
+        let mut next = 0.0;
+        for tap in 0..POLYPHASE_TAPS {
+            let coefficient = base[tap] + delta[tap] * row_mix;
+            current += coefficient * first[tap];
+            next += coefficient * second[tap];
         }
+        current + (next - current) * frame_mix
     } else {
-        for index in 0..POLYPHASE_TAPS {
-            let coefficient = first_row[index] + (second_row[index] - first_row[index]) * row_mix;
-            let sample = ((first_sample + index) as isize - POLYPHASE_CENTER as isize)
-                .rem_euclid(level_len as isize) as usize;
-            sum += coefficient * data[sample];
+        for tap in 0..POLYPHASE_TAPS {
+            current += (base[tap] + delta[tap] * row_mix) * first[tap];
         }
+        current
     }
-    sum
 }
 
 impl MipChain {
-    /// Build the full pyramid from one periodic table by repeated decimation.
-    fn single_table(table: Vec<f64>) -> Self {
+    /// Build a single-frame pyramid with the sub oscillator's readout layout.
+    fn single_polyphase_table(table: Vec<f64>) -> Self {
         let mut levels = vec![table];
         for _ in 1..MIP_LEVEL_LIMIT {
             let previous = levels.last().expect("the base level always exists");
@@ -3303,6 +3316,9 @@ impl MipChain {
             }
             let next = decimate_half_band(previous, previous.len());
             levels.push(next);
+        }
+        for data in &mut levels {
+            *data = pad_readout_frames(data, data.len(), POLYPHASE_TAPS);
         }
         Self {
             levels,
@@ -3361,10 +3377,8 @@ impl CustomWavetable {
             }
             levels.push(data);
         }
-        if !self.imported_readout {
-            for (level, data) in levels.iter_mut().enumerate() {
-                *data = pad_readout_frames(data, self.frame_size >> level, readout_taps(level));
-            }
+        for (level, data) in levels.iter_mut().enumerate() {
+            *data = pad_readout_frames(data, self.frame_size >> level, self.taps_at(level));
         }
         MipChain {
             levels,
@@ -3449,22 +3463,11 @@ impl CustomWavetable {
         }
         let level_len = self.frame_size >> level;
         let data = &mips.levels[level];
-        let stride = if self.imported_readout {
-            level_len
-        } else {
-            level_len + readout_taps(level) - 1
-        };
+        let stride = level_len + self.taps_at(level) - 1;
         let first_block = &data[frames.first * stride..];
         let second_block = frames.second.map(|frame| &data[frame * stride..]);
         if self.imported_readout {
-            let first = read_polyphase(first_block, level_len, phase);
-            return match second_block {
-                Some(second) => {
-                    let second = read_polyphase(second, level_len, phase);
-                    first + (second - first) * frames.mix
-                }
-                None => first,
-            };
+            return read_polyphase(first_block, second_block, level_len, phase, frames.mix);
         }
         // Both position frames read the same fractional delay, so the blended
         // coefficient row is built once here instead of once per frame.
@@ -3475,6 +3478,14 @@ impl CustomWavetable {
             phase,
             frames.mix,
         )
+    }
+
+    fn taps_at(&self, level: usize) -> usize {
+        if self.imported_readout {
+            POLYPHASE_TAPS
+        } else {
+            readout_taps(level)
+        }
     }
 
     pub fn load(path: &str) -> Result<Self, String> {
@@ -4960,6 +4971,7 @@ pub struct OpenSynth {
     render_sample_rate: u32,
     inv_sample_rate: f64,
     noise_hp_coeff: f64,
+    glide_coefficient: f64,
     /// Frames rendered so far; note-on and note-off stamp it for damping.
     rendered_frames: u64,
     /// LFO 1, LFO 2..10 and step accumulator advances.
@@ -5640,6 +5652,7 @@ impl OpenSynth {
             render_sample_rate: 0,
             inv_sample_rate: 0.0,
             noise_hp_coeff: 0.0,
+            glide_coefficient: 0.0,
             rendered_frames: 0,
             modulator_increments: [0; 11],
             modulator_increments_sample_rate: 0,
@@ -6447,6 +6460,7 @@ impl OpenSynth {
         self.render_sample_rate = 0;
         self.inv_sample_rate = 0.0;
         self.noise_hp_coeff = 0.0;
+        self.glide_coefficient = 0.0;
         self.modulator_increments_sample_rate = 0;
         self.modulator_increments.fill(0);
         if let Some(player) = &mut self.sample_player {
@@ -6742,6 +6756,9 @@ impl OpenSynth {
         }
         if is_envelope_duration_param(name) {
             self.invalidate_envelope_steps();
+        }
+        if name == "voice.glide" {
+            self.render_sample_rate = 0;
         }
         self.modulator_increments_sample_rate = 0;
         if matches!(
@@ -7730,6 +7747,7 @@ impl OpenSynth {
             self.render_sample_rate = sample_rate;
             self.inv_sample_rate = 1.0 / sr;
             self.noise_hp_coeff = 1.0 - (-std::f64::consts::TAU * NOISE_HP_HZ / sr).exp();
+            self.glide_coefficient = 1.0 - (-1.0 / (self.patch.glide_time * sr)).exp();
         }
         let inv_sr = self.inv_sample_rate;
         let noise_hp_coeff = self.noise_hp_coeff;
@@ -7767,6 +7785,8 @@ impl OpenSynth {
         if !FIXED && let Some(player) = &mut self.sample_player {
             sample_owner_count = player.next_owned_stereo(sample_rate, &mut self.sample_scratch);
         }
+        let prepare_filter2 =
+            !FIXED && (self.patch.filter2_enabled || self.prepare_disabled_filter2);
         let mut expired = false;
         for voice in &mut self.voices {
             if !voice.tick_envelopes::<FIXED>(&self.envelope_steps, &self.envelope_curves) {
@@ -7784,10 +7804,24 @@ impl OpenSynth {
             if let Some(master) = self.mpe_master[usize::from(voice.channel.min(15))] {
                 bend += self.pitch_bend[usize::from(master)] * DEFAULT_BEND_RANGE_SEMITONES;
             }
+            let filter_model_changed = voice.filter_coefficients.model != self.patch.filter_model;
+            let filter2_model_changed =
+                prepare_filter2 && voice.filter2_coefficients.model != self.patch.filter2_model;
+            let refresh_filter = filter_model_changed
+                || filter2_model_changed
+                || !voice.filter_coefficients_valid
+                || voice.filter_sample_rate != sample_rate
+                || (self.filter_modulated && voice.filter_coefficient_age == 0);
             let expressive_pressure = voice.note_expression.pressure.max(voice.channel_pressure);
-            let mut cutoff_octaves = self.patch.filter_envelope_amount * voice.filter_level
-                + (voice.note_expression.brightness.unwrap_or(0.5) - 0.5) * 4.0
-                + expressive_pressure * 1.5;
+            // The starting cutoff only contributes on coefficient refreshes.
+            // Keep it before the matrix additions to preserve their rounding.
+            let mut cutoff_octaves = if refresh_filter {
+                self.patch.filter_envelope_amount * voice.filter_level
+                    + (voice.note_expression.brightness.unwrap_or(0.5) - 0.5) * 4.0
+                    + expressive_pressure * 1.5
+            } else {
+                0.0
+            };
             let mut pitch_semitones = bend + lfo_pitch + voice.note_expression.tuning;
             let mut controls = self.voice_controls;
             // Source-oscillator offsets, indexed by oscillator A/B/C.
@@ -7971,8 +8005,7 @@ impl OpenSynth {
             if self.patch.glide_time <= 0.0 {
                 voice.pitch_note = target_note;
             } else if voice.pitch_note != target_note {
-                let smoothing = 1.0 - (-1.0 / (self.patch.glide_time * sr)).exp();
-                voice.pitch_note += (target_note - voice.pitch_note) * smoothing;
+                voice.pitch_note += (target_note - voice.pitch_note) * self.glide_coefficient;
             }
             let global_tuning = self.patch.tuning_transpose + self.patch.tuning_fine_cents / 100.0;
             let base = if self.pitch_modulated || voice.pitch_note != target_note {
@@ -8416,13 +8449,6 @@ impl OpenSynth {
             } else {
                 None
             };
-            let keytrack_octaves = (voice.note as f64 - self.patch.filter_keytrack_origin) / 12.0
-                * self.patch.filter_keytrack;
-            let filter_model_changed = voice.filter_coefficients.model != self.patch.filter_model;
-            let prepare_filter2 =
-                !FIXED && (self.patch.filter2_enabled || self.prepare_disabled_filter2);
-            let filter2_model_changed =
-                prepare_filter2 && voice.filter2_coefficients.model != self.patch.filter2_model;
             if filter_model_changed {
                 voice.filter = Default::default();
                 voice.filter_ladder = Default::default();
@@ -8435,12 +8461,10 @@ impl OpenSynth {
             }
             // Explicit changes take effect on the next frame. Continuous
             // modulation shares a 32-frame refresh cadence across the filters.
-            if filter_model_changed
-                || filter2_model_changed
-                || !voice.filter_coefficients_valid
-                || voice.filter_sample_rate != sample_rate
-                || (self.filter_modulated && voice.filter_coefficient_age == 0)
-            {
+            if refresh_filter {
+                let keytrack_octaves = (voice.note as f64 - self.patch.filter_keytrack_origin)
+                    / 12.0
+                    * self.patch.filter_keytrack;
                 let octaves = cutoff_octaves + keytrack_octaves;
                 let cutoff =
                     FILTER_RUNTIME_BOUNDS.clamp(self.patch.filter_cutoff * 2f64.powf(octaves), sr);

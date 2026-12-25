@@ -181,8 +181,9 @@ fn warp_stage_attribution_probe() {
 fn readout_cost_probe() {
     let volume = 20_000_000u64;
     let block: Vec<f64> = default_shapes_table().samples[..256].to_vec();
+    let padded = pad_readout_frames(&block, block.len(), POLYPHASE_TAPS);
     bench("named-table read, 16 taps", volume, |phase| {
-        read_polyphase(&block, block.len(), phase)
+        read_polyphase(&padded, None, block.len(), phase, 0.0)
     });
     let second: Vec<f64> = default_shapes_table().samples[256..512].to_vec();
     for (tier, &taps) in READOUT_TAPS.iter().enumerate() {

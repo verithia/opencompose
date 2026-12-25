@@ -91,7 +91,7 @@ impl SubTables {
     fn new() -> Self {
         Self {
             mips: std::array::from_fn(|index| {
-                MipChain::single_table(build_table(SubShape::from_index(index)))
+                MipChain::single_polyphase_table(build_table(SubShape::from_index(index)))
             }),
         }
     }
@@ -128,7 +128,7 @@ pub(super) struct SubMipState {
 fn read_level(tables: &SubTables, shape: SubShape, level: usize, phase: f64) -> f64 {
     let levels = &tables.mips[shape as usize].levels;
     let level = level.min(levels.len() - 1);
-    super::read_polyphase(&levels[level], SUB_TABLE_SIZE >> level, phase)
+    super::read_polyphase(&levels[level], None, SUB_TABLE_SIZE >> level, phase, 0.0)
 }
 
 /// Read one sub sample with the mip law above and the 64-sample crossfade.
@@ -166,7 +166,8 @@ mod tests {
     use super::*;
 
     fn table(shape: SubShape) -> Vec<f64> {
-        tables().mips[shape as usize].levels[0].clone()
+        let center = super::super::POLYPHASE_CENTER;
+        tables().mips[shape as usize].levels[0][center..][..SUB_TABLE_SIZE].to_vec()
     }
 
     #[test]

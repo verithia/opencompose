@@ -39,9 +39,10 @@ code), `oc-synth-fx` (the rack after the voice sum) and `oc-device-schema`
 
 For continuous wavetable reads between two frames, the oscillator computes
 each interpolation coefficient once for both frames. It keeps independent
-sums in the same order as the scalar read. Built-in tables receive a cyclic extension
-after decimation so reads across a frame boundary stay contiguous. Imported
-tables retain their original polyphase reader and delay compensation.
+sums in the same order as the scalar read. Built-in, imported and sub oscillator
+tables receive a cyclic extension after decimation so reads across a frame
+boundary stay contiguous. The 16-tap reader shares coefficient differences
+across voices and preserves the imported table's delay compensation.
 At a fixed position in the built-in bank, the synth prepares both frame windows
 for each mip level. Warps and pitch-dependent fades reuse these windows.
 
@@ -65,7 +66,9 @@ An immutable offline note program can omit unused LFOs after checking the
 voice and rack routes. Live processing and parameter events keep the clocks
 available for later edits.
 
-Filter setup computes coefficients for the selected model. An immutable
+Glide reuses its smoothing coefficient until the time or sample rate
+changes. Filter setup computes cutoff and key tracking when refreshing
+coefficients for the selected model. An immutable
 offline program prepares only the enabled filters. Live playback keeps the
 second filter's coefficients ready for an enable event.
 
