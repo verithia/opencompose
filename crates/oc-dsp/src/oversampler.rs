@@ -83,17 +83,10 @@ impl Oversampler4x {
     {
         self.input[self.input_pos] = frame;
         self.input[self.input_pos + HISTORY] = frame;
-        let window = &self.input[self.input_pos + 1..][..HISTORY];
-        // Each branch adds its taps in the order the four separate loops did, so
-        // this pass changes no sum.
-        let mut branches = [[0.0; 2]; PHASES];
-        for (frame, coefficients) in window[1..].iter().rev().zip(&self.up) {
-            let [left, right] = *frame;
-            for (sum, &coefficient) in branches.iter_mut().zip(coefficients) {
-                sum[0] += coefficient * left;
-                sum[1] += coefficient * right;
-            }
-        }
+        let window: &[[f64; 2]; HISTORY] = self.input[self.input_pos + 1..][..HISTORY]
+            .try_into()
+            .unwrap();
+        let mut branches = interpolate(window[1..].try_into().unwrap(), &self.up);
         let [left, right] = window[0];
         branches[0][0] += self.up_oldest * left;
         branches[0][1] += self.up_oldest * right;
@@ -140,6 +133,50 @@ impl Oversampler4x {
         self.input_pos = 0;
         self.shaped_pos = 0;
     }
+}
+
+// Preserve each lane's tap order. Pairing the channels lets NEON keep both
+// accumulators live without extracting individual products from tap vectors.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+fn interpolate(
+    frames: &[[f64; 2]; SHARED_TAPS],
+    coefficients: &[[f64; PHASES]; SHARED_TAPS],
+) -> [[f64; 2]; PHASES] {
+    use core::arch::aarch64::{vaddq_f64, vdupq_n_f64, vld1q_f64, vmulq_n_f64, vst1q_f64};
+
+    // SAFETY: NEON is enabled for the target. Every load and store addresses
+    // an entire stereo pair.
+    unsafe {
+        let mut sums = [vdupq_n_f64(0.0); PHASES];
+        for (frame, coefficients) in frames.iter().rev().zip(coefficients) {
+            let frame = vld1q_f64(frame.as_ptr());
+            for (sum, &coefficient) in sums.iter_mut().zip(coefficients) {
+                *sum = vaddq_f64(*sum, vmulq_n_f64(frame, coefficient));
+            }
+        }
+        let mut branches = [[0.0; 2]; PHASES];
+        for (branch, sum) in branches.iter_mut().zip(sums) {
+            vst1q_f64(branch.as_mut_ptr(), sum);
+        }
+        branches
+    }
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+#[inline]
+fn interpolate(
+    frames: &[[f64; 2]; SHARED_TAPS],
+    coefficients: &[[f64; PHASES]; SHARED_TAPS],
+) -> [[f64; 2]; PHASES] {
+    let mut sums = [[0.0; 2]; PHASES];
+    for (&[left, right], coefficients) in frames.iter().rev().zip(coefficients) {
+        for (sum, &coefficient) in sums.iter_mut().zip(coefficients) {
+            sum[0] += coefficient * left;
+            sum[1] += coefficient * right;
+        }
+    }
+    sums
 }
 
 /// Two-channel FIR dot product over a mirrored window: tap `i` reads
@@ -260,6 +297,43 @@ mod tests {
             (frame[0] * 1.7).tanh() + 0.05 * frame[0] * frame[1],
             (frame[1] * 2.3).tanh() - 0.02 * frame[0],
         ]
+    }
+
+    #[test]
+    fn interpolation_preserves_scalar_sums_for_asymmetric_stereo() {
+        let oversampler = Oversampler4x::new();
+        let samples = [
+            -0.0,
+            f64::from_bits(1),
+            f64::from(f32::MAX),
+            -0.75,
+            0.3125,
+            -f64::from(f32::MAX),
+        ];
+        for offset in 0..samples.len() {
+            let frames = std::array::from_fn(|tap| {
+                [
+                    samples[(offset + tap) % samples.len()],
+                    samples[(offset + tap * 3 + 1) % samples.len()],
+                ]
+            });
+            let expected: [[f64; 2]; PHASES] = std::array::from_fn(|phase| {
+                std::array::from_fn(|channel| {
+                    frames
+                        .iter()
+                        .rev()
+                        .zip(&oversampler.up)
+                        .fold(0.0, |sum, (frame, coeff)| {
+                            sum + coeff[phase] * frame[channel]
+                        })
+                })
+            });
+            let actual = interpolate(&frames, &oversampler.up);
+            assert_eq!(
+                actual.map(|frame| frame.map(f64::to_bits)),
+                expected.map(|frame| frame.map(f64::to_bits))
+            );
+        }
     }
 
     #[test]

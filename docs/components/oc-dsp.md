@@ -17,8 +17,10 @@ cost through the `perf-tests` feature.
 
 The 4× oversampler keeps all four phases of a stereo frame together in a
 mirrored history. Interpolation and decimation retain the same summation
-order across wraparound. Stereo delay and compressor taps resolve their
-offsets once per processing block. The compressor shares conversions only
+order across wraparound. On AArch64 with NEON, each interpolation accumulator
+pairs the left and right channels. Both lanes add taps in scalar order with
+separate multiply and add operations. Stereo delay and compressor taps resolve
+their offsets once per processing block. The compressor shares conversions only
 when the computed channel levels agree and evaluates the full curve near
 the knee.
 
