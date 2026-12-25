@@ -521,7 +521,7 @@ it("imports a local sample only on menu activation and dismisses a menu when the
   }));
 });
 
-it("previews and stops the resource's audible placement through the private transport", async () => {
+it("previews and stops a placed clip definition through the private transport", async () => {
   const regular = invokeMock.getMockImplementation()!;
   invokeMock.mockImplementation(async (command, args) => {
     if (command === "preview_authored" || command === "stop_audition") return;
@@ -539,7 +539,7 @@ it("previews and stops the resource's audible placement through the private tran
     expect(previewItem.querySelector(".context-menu-hint")?.textContent).toBe("Plays Dawn");
     fireEvent.click(previewItem);
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("preview_authored", {
-      selection: { kind: "placement", id: 10 },
+      selection: { kind: "clip", id: 3 },
       base: { document_start: 1, revision: 1, content_epoch: 1, save_epoch: 1 }, startPaused: true,
     }));
     await waitFor(() => expect(calls("resume_audition")).toBe(1));
@@ -556,7 +556,7 @@ it("previews and stops the resource's audible placement through the private tran
   }
 });
 
-it("previews an audible shared use while reveal keeps the muted preferred placement", async () => {
+it("previews the shared clip while reveal keeps the muted preferred placement", async () => {
   const mutedRow = { ...row([placed(10, dawn)]), muted: true };
   const preferred = { ...placed(12, dawn, 2), muted: true };
   opened = snapshot(1, [mutedRow, {
@@ -579,7 +579,7 @@ it("previews an audible shared use while reveal keeps the muted preferred placem
     fireEvent.contextMenu(clip);
     fireEvent.click(screen.getByRole("menuitem", { name: /^Preview clip/ }));
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("preview_authored", {
-      selection: { kind: "placement", id: 13 },
+      selection: { kind: "clip", id: 3 },
       base: { document_start: 1, revision: 1, content_epoch: 1, save_epoch: 1 },
       startPaused: true,
     }));
@@ -590,27 +590,28 @@ it("previews an audible shared use while reveal keeps the muted preferred placem
   } finally { await store.stopAudition(); }
 });
 
-it("offers standalone preview only for unplaced audible definitions", async () => {
+it("offers preview for muted and unplaced clip definitions and excludes automation", async () => {
   const fade = { id: 5, name: "Fade", content: { Automation: { target: { MasterMix: { control: "Vol" } } } } };
   const spare = { ...dawn, id: 6, name: "Spare" };
   const muted = { ...placed(10, dawn), muted: true };
   opened = snapshot(1, [row([muted, placed(11, wind), placed(13, fade)])],
     [dawn, wind, fade, spare]);
   await store.initProject();
+  const preview = vi.spyOn(store, "previewAuthored").mockImplementation(() => undefined);
+  onTestFinished(() => preview.mockRestore());
   render(() => <><ResourcesToggle /><ResourcesDock /><ContextMenuLayer /></>);
   fireEvent.click(screen.getByRole("button", { name: "Resources" }));
-  for (const name of [/^Dawn,/, /^Fade,/]) {
-    fireEvent.contextMenu(screen.getByRole("button", { name }));
-    expect(screen.getByRole("menu")).toBeVisible();
-    expect(screen.queryByRole("menuitem", { name: /preview/i })).toBeNull();
-    closeContextMenu();
+  for (const [name, id] of [["Dawn", 3], ["Spare", 6]] as const) {
+    fireEvent.contextMenu(screen.getByRole("button", { name: new RegExp("^" + name + ",") }));
+    const previewItem = screen.getByRole("menuitem", { name: /^Preview clip/ });
+    expect(previewItem).toBeEnabled();
+    expect(previewItem.querySelector(".context-menu-hint")?.textContent).toBe("Plays " + name);
+    fireEvent.click(previewItem);
+    expect(preview).toHaveBeenLastCalledWith({ kind: "clip", id }, 0, name);
   }
-  expect(calls("preview_authored")).toBe(0);
-  fireEvent.contextMenu(screen.getByRole("button", { name: /^Spare,/ }));
-  const sparePreview = screen.getByRole("menuitem", { name: /^Preview clip/ });
-  expect(sparePreview).toBeEnabled();
-  expect(sparePreview.querySelector(".context-menu-hint")?.textContent).toBe("Plays Spare");
-  expect(store.clipPreviewTarget(6)?.target).toEqual({ kind: "clip", id: 6 });
+  fireEvent.contextMenu(screen.getByRole("button", { name: /^Fade,/ }));
+  expect(screen.getByRole("menu")).toBeVisible();
+  expect(screen.queryByRole("menuitem", { name: /preview/i })).toBeNull();
   closeContextMenu();
 });
 

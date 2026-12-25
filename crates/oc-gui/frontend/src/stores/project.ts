@@ -257,20 +257,13 @@ const recentPlacements = initialize(() =>
   createMemo(() => new Map(recentClipUses().map(use => [use.clipId, use.placement]))),
 );
 
-/** A placement auditions only itself. A reusable resource prefers an audible
- * occurrence. Only unplaced definitions need a private preview row. */
-function clipPreviewTarget(clipId: number, placement?: number) {
-  const uses = authoredClipUses();
-  const candidate = placement === undefined ? preferredClipUse(clipId) : uses.byPlacement.get(placement);
-  const audible = (use: NonNullable<typeof candidate>) => use.item.clipId === clipId && !use.row.muted &&
-    !use.item.muted && use.item.kind !== "automation" && Number.isFinite(use.item.start);
-  const use = candidate && audible(candidate) ? candidate :
-    placement === undefined ? uses.byClip.get(clipId)?.find(audible) : undefined;
-  if (use) return { target: { kind: "placement", id: use.item.id } as const, start: use.item.start, label: use.item.label };
-  if (placement !== undefined || uses.byClip.count(clipId)) return;
+/** Audition the clip's content from its own start. Inline clips are indexed with their placement. */
+function clipPreviewTarget(clipId: number) {
   const clip = authoredClipDefinitions().get(clipId);
-  if (clip && clip.kind !== "automation")
-    return { target: { kind: "clip", id: clipId } as const, start: 0, label: clip.name };
+  const inline = clip ? undefined : authoredClipUses().byClip.first(clipId)?.item;
+  const label = clip?.name ?? inline?.clipName;
+  if ((clip?.kind ?? inline?.kind) !== "automation" && label !== undefined)
+    return { target: { kind: "clip", id: clipId } as const, start: 0, label };
 }
 
 /** A reusable clip inherits color from its most recently selected occurrence. */
@@ -1555,6 +1548,30 @@ function previewAuthored(selection: api.AuthoredPreviewSelection, origin: number
 function authoredPreviewAction(selection: api.AuthoredPreviewSelection) {
   const base = documentBase(documentRevision());
   return base ? activeAuthoredPreview(selection, base) : null;
+}
+
+const [clipAuditionFocus, setFocusedClipAudition] = createSignal<{ owner: symbol; clipId: number; generation: number }>();
+let auditionFocusUpdate = Promise.resolve();
+let auditionFocusSequence = 0;
+
+function setClipAuditionFocus(owner: symbol, clipId: number | null) {
+  if (clipId === null && clipAuditionFocus()?.owner !== owner) return;
+  const generation = documentIdentity().generation;
+  setFocusedClipAudition(clipId === null ? undefined : { owner, clipId, generation });
+  const sequence = ++auditionFocusSequence;
+  // Send only the latest queued focus, and wait for the previous command to apply
+  // so that clearing a closed editor cannot overtake a newly mounted one.
+  auditionFocusUpdate = auditionFocusUpdate.then(async () => {
+    if (sequence !== auditionFocusSequence || generation !== documentIdentity().generation) return;
+    const base = replacementBase(documentRevision());
+    if (base) await api.setClipAuditionFocus(clipId, base);
+  }).catch(() => undefined);
+}
+
+function focusedClipPreview() {
+  const focus = clipAuditionFocus();
+  if (focus?.generation === documentIdentity().generation && !loadingDocument())
+    return clipPreviewTarget(focus.clipId);
 }
 
 async function setClipTrackSolo(track: number, enabled: boolean) {
@@ -3063,6 +3080,8 @@ export const store = {
   recentClipUses,
   preferredClipUse,
   clipPreviewTarget,
+  focusedClipPreview,
+  setClipAuditionFocus,
   openedClips,
   activeOpenedClip,
   selectedClipPart,

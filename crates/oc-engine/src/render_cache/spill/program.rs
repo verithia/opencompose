@@ -31,6 +31,12 @@ pub(in crate::render_cache) enum DryHistory {
     /// so polyphonic partition costs cannot bound its replay.
     MonoPhrase,
     Sequential,
+    /// A note-only native instrument that needs its original phase or voice
+    /// history. The renderer skips idle clock spans and retains only the
+    /// requested interval.
+    SequentialNotes {
+        first_note: u64,
+    },
     /// The worker sees the original stereo width even after cropping.
     SoundFont(OnceLock<SourceWidth>),
 }
@@ -50,11 +56,13 @@ pub(in crate::render_cache) struct Program<'a> {
     pub(in crate::render_cache) proofs: &'a SourceProofPlan,
     pub(in crate::render_cache) synth_assets: Option<&'a source_horizon::SynthAssets>,
     pub(in crate::render_cache) prefix_end: Option<u64>,
-    pub(in crate::render_cache) pool: Mutex<oc_synth::sampler::SamplePool>,
+    pub(in crate::render_cache) pool: Arc<Mutex<oc_synth::sampler::SamplePool>>,
     /// Only independent dry programs may return compact, non-origin PCM.
     pub(in crate::render_cache) source_windows: Option<Vec<Option<DryWindow>>>,
     /// Resident spool capacity charged to each batch, in stereo frames.
     pub(in crate::render_cache) spool_frames: usize,
+    /// Oscillator work shared by all batches of one speculative render.
+    pub(in crate::render_cache) eager_work_budget: Option<Mutex<f64>>,
     by_lane: Vec<Vec<MidiEvent>>,
     direct: Vec<Option<usize>>,
     chains: Vec<EffectChain>,
@@ -89,7 +97,8 @@ impl<'a> Program<'a> {
             prefix_end: None,
             source_windows: None,
             spool_frames: 0,
-            pool: Mutex::default(),
+            eager_work_budget: None,
+            pool: Arc::default(),
             chains: inputs.chains,
             performance: inputs.performance,
         }
@@ -105,6 +114,14 @@ impl<'a> Program<'a> {
 
     pub(in crate::render_cache) fn with_prefix_end(mut self, end: Option<u64>) -> Self {
         self.prefix_end = end;
+        self
+    }
+
+    pub(in crate::render_cache) fn with_sample_pool(
+        mut self,
+        pool: Arc<Mutex<oc_synth::sampler::SamplePool>>,
+    ) -> Self {
+        self.pool = pool;
         self
     }
 

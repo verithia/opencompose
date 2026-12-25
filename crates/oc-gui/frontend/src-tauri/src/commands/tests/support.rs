@@ -18,7 +18,7 @@ pub(crate) fn state_with_project(source: &str, dir: &std::path::Path) -> crate::
 pub(crate) fn test_state() -> AppStateInner {
     let state = crate::state::AppState::new();
     state.inner.lock().unwrap().project = default_project();
-    state.inner.into_inner().unwrap()
+    state.into_test_inner()
 }
 
 pub(crate) fn default_project() -> ast::Project {

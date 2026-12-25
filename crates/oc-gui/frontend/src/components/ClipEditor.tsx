@@ -7,7 +7,7 @@ import { isSecondaryClick } from "../stores/gesture";
 import { clipEditTarget, type ClipScope } from "../stores/projectApi";
 import { store } from "../stores/project";
 import { terminalEditing } from "../stores/externalProjectChanges";
-import { hasClipDraft, hasSampleDraft } from "../stores/documentAdmission";
+import { hasClipDraft, hasSampleDraft, workspaceEpoch } from "../stores/documentAdmission";
 import { clipContentInfo, clipInfo, level, port, positionLabel, routes, type Sample } from "../utils/clipInfo";
 import { clipEffectName, effectChainLookup, effectPortNeedsProof, indexEffectPorts, isNamedPort, outputs, portKey, type NamedPort, type Output, type Part, type Preset, type Score } from "../utils/clipMusic";
 import { projectClock } from "../utils/projectClock";
@@ -53,7 +53,7 @@ function navigate(event: KeyboardEvent & { currentTarget: HTMLElement }) {
   target.click();
 }
 
-export function ClipEditor() {
+export function ClipEditor(props: { visible?: boolean }) {
   const rollScroll = new Map<string, { left: number; top: number }>();
   createEffect(on(() => store.documentIdentity().generation, () => rollScroll.clear(), { defer: true }));
   createEffect(on([() => store.documentIdentity().generation, () => store.documentLoadPending],
@@ -79,13 +79,20 @@ export function ClipEditor() {
     const clip = definition();
     return item() ?? (clip && store.preferredClipUse(clip.id)?.item);
   });
-  const previewUse = createMemo(() => {
+  const preview = createMemo(() => {
     const id = clipId();
-    return id === undefined ? undefined : store.clipPreviewTarget(id, item()?.id);
+    return id === undefined ? undefined : store.clipPreviewTarget(id);
   });
+  const auditionOwner = Symbol();
+  const focusedAuditionClipId = createMemo(() => props.visible === false ? null : preview()?.target.id ?? null);
+  createEffect(on([focusedAuditionClipId, () => store.documentIdentity().generation, workspaceEpoch, () => store.documentLoadPending],
+    ([id, , , pending]) => {
+      if (!pending) store.setClipAuditionFocus(auditionOwner, id);
+    }));
+  onCleanup(() => store.setClipAuditionFocus(auditionOwner, null));
   const previewAction = () => {
-    const use = previewUse();
-    return use && store.authoredPreviewAction(use.target);
+    const target = preview()?.target;
+    return target && store.authoredPreviewAction(target);
   };
   const previewLabel = () => t(previewAction() === "pause" ? "tooltip.previewPause"
     : previewAction() === "resume" ? "tooltip.previewResume" : "menu.clip.preview");
@@ -335,12 +342,12 @@ export function ClipEditor() {
     <div class="ce-heading">
       <div class="ce-identity">
         <Show when={hasContent()} fallback={<span>{t("clipEditor.empty")}</span>}>
-          <Show when={previewUse()}>{use =>
+          <Show when={preview()}>{selection =>
             <button type="button" title={previewLabel()} aria-label={previewLabel()} aria-pressed={previewAction() === "pause"}
               disabled={!!store.documentLoadPending || store.documentDecisionActive()}
               onClick={e => {
                 e.currentTarget.blur();
-                const { target, start, label } = use();
+                const { target, start, label } = selection();
                 void store.previewAuthored(target, start, label);
               }}>{previewAction() === "pause" ? "Ⅱ" : "▶"}</button>
           }</Show>

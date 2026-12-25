@@ -579,6 +579,15 @@ struct SharedBanks {
 }
 
 impl SharedBanks {
+    #[cfg(feature = "plugin-host")]
+    fn peek(&self, key: &Path) -> Option<(FileStamp, Arc<SoundFont>)> {
+        if let Some((cached, font)) = self.entries.get(key) {
+            return Some((*cached, Arc::clone(font)));
+        }
+        let (cached, weak) = self.held.get(key)?;
+        Some((*cached, weak.upgrade()?))
+    }
+
     fn get(&mut self, key: &Path, identity: &FileStamp) -> Option<Arc<SoundFont>> {
         if let Some((cached, font)) = self.entries.get(key) {
             return (cached == identity).then(|| Arc::clone(font));
@@ -701,13 +710,26 @@ impl SoundFont {
         Ok(font)
     }
 
-    /// Reuse a completed full-bank entry without waiting behind another load.
-    /// This only probes file identity and the cache; it never reads sample data
-    /// or takes the global lock while another bank is being decoded.
     #[cfg(test)]
     fn ready_shared(path: &Path) -> Option<Arc<Self>> {
         let bank = BankFile::open(path).ok()?;
         Self::ready_shared_identity(&bank.key, &bank.stamp?, bank.epoch)
+    }
+
+    /// Borrow a full bank without changing cache residency or waiting for a load.
+    #[cfg(feature = "plugin-host")]
+    pub(crate) fn try_ready_shared(
+        path: &Path,
+        sample_limit: usize,
+    ) -> Option<(Arc<Self>, FileStamp)> {
+        let epoch = bank_cache_epoch();
+        let key = cache_key(path);
+        let (stamp, font) = shared_banks().try_lock().ok()?.peek(&key)?;
+        if FileStamp::read_path_metadata(path).ok()? != stamp || bank_cache_epoch() != epoch {
+            return None;
+        }
+        font.check_preparation_limit(sample_limit).ok()?;
+        Some((font, stamp))
     }
 
     fn ready_shared_identity(key: &Path, identity: &FileStamp, epoch: u64) -> Option<Arc<Self>> {

@@ -102,6 +102,28 @@ pub(super) fn plan(
             continue;
         }
         let events = program.lane(lane);
+        if program.eager_work_budget.is_some()
+            && let Some(windows) = &mut result.windows
+            && preset.is_none_or(|preset| {
+                matches!(preset.source.as_deref(), None | Some("soundfont"))
+                    || matches!(
+                        preset.plugin.as_deref(),
+                        Some(oc_synth::synth::PLUGIN_ID | "builtin.test_tone")
+                    )
+            })
+            && !events
+                .iter()
+                .take_while(|event| event.time_samples < frames as u64)
+                .any(instrument_event)
+        {
+            // The source pass will never open this instrument. Keep its
+            // graph slot while charging the empty PCM it actually uses.
+            windows[lane] = Some(DryWindow {
+                range: 0..0,
+                history: DryHistory::Sequential,
+            });
+            continue;
+        }
         // Use the same direct-lane, insert and media proof for both kinds
         // of compact source. No additional track or preset lookup pass.
         if let (Some(needs), Some(windows)) = (demand, &mut result.windows)
@@ -127,9 +149,20 @@ pub(super) fn plan(
             });
             continue;
         }
-        let Some(preset) = preset.filter(|p| crate::loudness::can_prepare_in_parallel(p)) else {
+        let Some(preset) = preset else {
             continue;
         };
+        let reusable = crate::loudness::can_prepare_in_parallel(preset);
+        let bounded_native = program.eager_work_budget.is_some()
+            && preset.source.as_deref() == Some("builtin")
+            && preset.plugin.as_deref() == Some(oc_synth::synth::PLUGIN_ID)
+            && preset.file.is_none()
+            && preset.patch.is_none();
+        // A pinned trim skips calibration. It can still use a bounded dry
+        // replay, while repeat sharing keeps its existing calibration proof.
+        if !reusable && !bounded_native {
+            continue;
+        }
         let Some(notes) = OpenSynth::shiftable_note_program(events) else {
             continue;
         };
@@ -166,9 +199,18 @@ pub(super) fn plan(
                         }
                     }
                 }
+                _ if program.eager_work_budget.is_some() => {
+                    DryHistory::SequentialNotes { first_note: start }
+                }
                 _ => DryHistory::Sequential,
             };
-            let span = bounds.map_or(0..frames as u64, |b| b.span);
+            let span = bounds
+                .map(|bound| bound.span)
+                .or_else(|| {
+                    program.eager_work_budget.as_ref()?;
+                    patch.note_program_replay_span(events, graph.sample_rate)
+                })
+                .unwrap_or(0..frames as u64);
             let overlap = need.start.max(span.start)..need.end.min(span.end);
             let range = if overlap.is_empty() {
                 0..0
@@ -177,7 +219,7 @@ pub(super) fn plan(
             };
             windows[lane] = Some(DryWindow { range, history });
         }
-        if has_gain {
+        if has_gain || !reusable {
             continue;
         }
         let setup = &events[..events.len() - notes.len()];

@@ -9227,6 +9227,46 @@ pub fn try_render_track_with_pending_trim(
     )
 }
 
+/// Advance the original instrument from the start while retaining a dry
+/// interval. The caller admits the elapsed replay and captured PCM separately.
+pub fn try_render_track_window_with_history(
+    events: &[&MidiEvent],
+    window: std::ops::Range<usize>,
+    sample_rate: u32,
+    patch: SynthPatch,
+    tempo: f64,
+    clock: Option<&oc_dsl::timing::ProjectClock>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Vec<f32>, String> {
+    render_track_with_constructor(
+        events,
+        RenderSpan {
+            start: 0,
+            capture: window,
+        },
+        sample_rate,
+        tempo,
+        clock,
+        cancel,
+        None,
+        || OpenSynth::try_new_with_tempo(patch, tempo).map_err(|error| error.to_string()),
+    )
+}
+
+struct RenderSpan {
+    start: usize,
+    capture: std::ops::Range<usize>,
+}
+
+impl From<std::ops::Range<usize>> for RenderSpan {
+    fn from(capture: std::ops::Range<usize>) -> Self {
+        Self {
+            start: capture.start,
+            capture,
+        }
+    }
+}
+
 /// The delayed path only accepts a fixed, nonnegative master. Zero input
 /// left by an idle jump therefore converts to the same positive zero.
 fn finish_trim_prefix(
@@ -9263,7 +9303,7 @@ fn finish_trim_prefix(
 #[allow(clippy::too_many_arguments)]
 fn render_track_with_constructor(
     events: &[&MidiEvent],
-    window: std::ops::Range<usize>,
+    span: impl Into<RenderSpan>,
     sample_rate: u32,
     tempo: f64,
     clock: Option<&oc_dsl::timing::ProjectClock>,
@@ -9274,8 +9314,15 @@ fn render_track_with_constructor(
     if sample_rate == 0 || !valid_tempo(tempo) {
         return Err("invalid native render clock".into());
     }
+    let RenderSpan {
+        start: process_start,
+        capture: window,
+    } = span.into();
+    if process_start > window.start || window.start > window.end {
+        return Err("invalid native render window".into());
+    }
     let total_samples = window.len();
-    if total_samples > (sample_rate as usize).saturating_mul(600)
+    if window.end - process_start > (sample_rate as usize).saturating_mul(600)
         || total_samples.checked_mul(2).is_none()
     {
         return Err("native render exceeds ten-minute allocation limit".into());
@@ -9314,7 +9361,7 @@ fn render_track_with_constructor(
     let mut prefix = Vec::new();
     let mut prefix_start = 0;
     let mut event_index = 0;
-    let mut frame = window.start;
+    let mut frame = process_start;
     let mut clock_boundary = frame;
     while frame < window.end {
         // A relaxed load per sample costs less than one voice, and keeps the
@@ -9350,6 +9397,11 @@ fn render_track_with_constructor(
         while event_index < events.len() && events[event_index].time_samples <= frame as u64 {
             synth.send_midi(&events[event_index].event)?;
             event_index += 1;
+        }
+        if frame < window.start {
+            synth.next_stereo(sample_rate);
+            frame += 1;
+            continue;
         }
         let output_frame = frame - window.start;
         if let Some(resolve_trim) = pending_trim {

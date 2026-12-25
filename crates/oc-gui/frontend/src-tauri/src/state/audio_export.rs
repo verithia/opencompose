@@ -32,6 +32,7 @@ pub(crate) struct AudioExport {
     owner: Arc<Mutex<AudioExports>>,
     id: u64,
     flag: Arc<AtomicBool>,
+    _foreground: oc_engine::eager::EagerForeground,
 }
 
 #[derive(Debug)]
@@ -97,6 +98,7 @@ impl AppState {
             owner: Arc::clone(&self.audio_exports),
             id: reservation.id,
             flag: Arc::clone(&reservation.flag),
+            _foreground: self.eager.foreground(),
         });
         exports.preparing = Some(reservation);
         Ok(export)

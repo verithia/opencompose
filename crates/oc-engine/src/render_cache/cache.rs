@@ -84,6 +84,7 @@ struct PreparedInputs {
     state_files: VstStateFiles,
     synth_assets: source_horizon::SynthAssets,
     master: Option<Box<master::MasterIdentity>>,
+    sample_pool: Arc<Mutex<oc_synth::sampler::SamplePool>>,
 }
 
 impl RenderCache {
@@ -140,6 +141,12 @@ impl RenderCache {
         let root = self.resource_root.clone();
         let clips = clips_by_track(project);
         let mut media = ClipMediaVersions::new(root.as_deref());
+        let eager_media = self.eager_media.clone();
+        let empty_stamps = NativeStateStamps::new();
+        if self.eager_audition {
+            media =
+                media.with_ready_stamps(eager_media.as_ref().map_or(&empty_stamps, |m| &m.stamps));
+        }
         for (index, track) in project.tracks.iter().enumerate() {
             let fingerprint = fingerprint_with_media(
                 project,
@@ -196,6 +203,12 @@ impl RenderCache {
         }
         let prefix = matches!(pass.scope, RenderScope::Prefix { .. });
         let mut inputs = PreparedInputs::default();
+        if self.eager_audition {
+            inputs.sample_pool = self.eager_media.as_ref().map_or_else(
+                || Arc::new(Mutex::new(oc_synth::sampler::SamplePool::ready_kit_pool())),
+                |media| Arc::clone(&media.kits),
+            );
+        }
         let result = self.render_scoped_inner(
             project,
             soundfont_path,
@@ -208,6 +221,9 @@ impl RenderCache {
             self.discard_cached_pcm();
         } else {
             self.vst_state_files = inputs.state_files;
+            if !matches!(result, Ok(RenderedMaster::Reused)) {
+                self.remember_ready_media(project, sample_rate, &inputs.sample_pool);
+            }
             if prefix || matches!(result, Ok(RenderedMaster::Cached | RenderedMaster::Reused)) {
                 self.master_identity = inputs.master;
             }
@@ -319,7 +335,7 @@ impl RenderCache {
         };
         // The outer full pass prepared the request owners. Reapplying their
         // state between batches would reset prior MIDI and controller history.
-        if batch.is_none() {
+        if batch.is_none() && !self.eager_audition {
             super::clap_prepare::prepare_clap_render_owners(
                 lane_project,
                 plugin_instances,
@@ -345,7 +361,12 @@ impl RenderCache {
         // The outer spill pass validated the same lanes and owns their
         // dependencies. A PCM batch has no independently reusable output.
         let mut sampler_files = None;
-        if batch.is_none() {
+        if batch.is_none() && self.eager_audition {
+            self.native_state_stamps = self
+                .eager_media
+                .as_ref()
+                .map_or_else(NativeStateStamps::new, |media| media.stamps.clone());
+        } else if batch.is_none() {
             let (stamps, files) = self.native_resources(
                 project,
                 lane_project,
@@ -584,6 +605,21 @@ impl RenderCache {
                 self.spill_retain_window = Some((start as usize)..(end as usize));
                 self.audition_plan = Some(plan);
             }
+            if self.eager_audition {
+                let Some(plan) = &self.audition_plan else {
+                    log::debug!("Eager audition refused by graph demand admission");
+                    return Err(ScopedRenderError::UnprovenPrefix);
+                };
+                let output_frames = end - audition.expect("admitted eager audition start");
+                let history_frames = (plan.end - plan.start).saturating_sub(output_frames);
+                let limit = u64::from(sample_rate) * window::EAGER_HISTORY_SECONDS;
+                if history_frames > limit {
+                    log::debug!(
+                        "Eager audition refused by graph replay limit ({history_frames} > {limit} frames)"
+                    );
+                    return Err(ScopedRenderError::UnprovenPrefix);
+                }
+            }
             if self.audition_plan.is_none() && !spill::exact_prefix(project) {
                 return Err(ScopedRenderError::UnprovenPrefix);
             }
@@ -637,7 +673,12 @@ impl RenderCache {
                 };
                 RenderScope::Window(&prefix_request)
             }
-        } else if matches!(scope, RenderScope::Prefix { terminal: true, .. }) {
+        } else if matches!(scope, RenderScope::Prefix { terminal: true, .. })
+            || self.eager_audition && matches!(scope, RenderScope::Prefix { .. })
+        {
+            if self.eager_audition {
+                log::debug!("Eager audition refused by native prefix admission");
+            }
             return Err(ScopedRenderError::UnprovenPrefix);
         } else if let RenderScope::TrackTaps(taps) = scope {
             let graph = self.graph_for(project, sample_rate, None)?;
@@ -820,6 +861,8 @@ impl RenderCache {
                     synth: Some(source_horizon::SynthHorizonContext {
                         assets: &mut inputs.synth_assets,
                         active_lanes: &active_lanes,
+                        kit_pool: (self.capture_foreground_media.is_some() || self.eager_audition)
+                            .then_some(inputs.sample_pool.as_ref()),
                     }),
                 },
             )?;
@@ -911,7 +954,11 @@ impl RenderCache {
             }
             extra_frames.push(extra);
         }
-        let mut source_memory = PcmBudget::default();
+        let mut source_memory = if self.eager_audition {
+            self.mix_pcm_budget
+        } else {
+            PcmBudget::default()
+        };
         let synth_assets = batch
             .and_then(|program| program.synth_assets)
             .unwrap_or(&inputs.synth_assets);
@@ -971,7 +1018,12 @@ impl RenderCache {
                     num_tracks,
                 )
                 .with_synth_assets(&inputs.synth_assets)
+                .with_sample_pool(Arc::clone(&inputs.sample_pool))
                 .with_prefix_end(prefix_end.filter(|_| requested_taps.is_none()));
+                if self.eager_audition {
+                    let limit = u64::from(sample_rate) * window::EAGER_HISTORY_SECONDS * 64;
+                    program.eager_work_budget = Some(std::sync::Mutex::new(limit as f64));
+                }
                 let mut mix = None;
                 let batches = if requested_taps.is_some() {
                     let mut batches = spill::batches::plan_with_budget(
@@ -1001,6 +1053,19 @@ impl RenderCache {
                         self.audition_plan.as_ref().map(|p| p.tracks.as_slice()),
                         cancel.as_ref(),
                     )?;
+                    if self.eager_audition
+                        && !prepared.admits_eager_sources(
+                            project,
+                            &program,
+                            sample_rate,
+                            total_frames,
+                            self.spill_retain_window
+                                .as_ref()
+                                .map_or(0, |w| w.len() as u64),
+                        )
+                    {
+                        return Err(ScopedRenderError::UnprovenPrefix);
+                    }
                     let costs: Vec<_> = track_frames
                         .iter()
                         .enumerate()
@@ -1245,14 +1310,9 @@ impl RenderCache {
             let has_audio_clips = audio
                 .get(track.name.as_str())
                 .is_some_and(|clips| clips.iter().any(|clip| !clip.muted));
-            let has_musical_events = events_by_track[i].iter().any(|event| {
-                matches!(
-                    event.event,
-                    MidiMessage::NoteOn { .. }
-                        | MidiMessage::NoteOff { .. }
-                        | MidiMessage::NativeVoice(_)
-                )
-            });
+            let has_musical_events = events_by_track[i]
+                .iter()
+                .any(|event| instrument_event(event));
             if !(has_musical_events
                 || performance[i].is_some()
                 || has_audio_clips
@@ -1335,6 +1395,9 @@ impl RenderCache {
                 .as_ref()
                 .and_then(|name| lane_project.presets.iter().find(|p| &p.name == name));
             let declared = preset.and_then(|p| p.file.as_deref());
+            if self.eager_audition && declared.is_some() {
+                return Err(ScopedRenderError::UnprovenPrefix);
+            }
             let path = if let Some(file) = declared {
                 let path = Path::new(file);
                 if path.is_absolute() {
@@ -1357,7 +1420,7 @@ impl RenderCache {
             }
             // A declared file that is not there is a project defect, not an I/O
             // accident: name the track, the preset and the path it wanted.
-            if !path.is_file() {
+            if !self.eager_audition && !path.is_file() {
                 return Err(match declared {
                     Some(file) => {
                         // A relative declaration only tells the reader where to
@@ -1387,7 +1450,16 @@ impl RenderCache {
             if crate::render_cancel::stopped(cancel.as_ref()) {
                 return Err(ScopedRenderError::Cancelled);
             }
-            let pool = RenderPool::with_options(font_path, sample_rate, worker_options);
+            let pool = if self.eager_audition {
+                let font = self
+                    .eager_media
+                    .as_ref()
+                    .and_then(|media| media.soundfont(&font_path))
+                    .ok_or(ScopedRenderError::UnprovenPrefix)?;
+                RenderPool::with_ready_font(font, sample_rate, worker_options)
+            } else {
+                RenderPool::with_options(font_path, sample_rate, worker_options)
+            };
             let mut complete = Vec::with_capacity(soundfont_tracks.len());
             let jobs: Vec<_> = soundfont_tracks
                 .iter()
@@ -1438,6 +1510,13 @@ impl RenderCache {
                         suffix,
                         total_samples,
                         sample_rate,
+                        if self.eager_audition
+                            && batch.and_then(|program| program.window(i)).is_some()
+                        {
+                            window::eager_soundfont_suffix_frames(sample_rate) as usize
+                        } else {
+                            total_samples
+                        },
                     );
                     complete.push(proof.is_some());
                     let window = batch
@@ -2031,19 +2110,43 @@ impl RenderCache {
                         });
                     // Only the normalization owner can authorize independent
                     // preparation. Asset-backed and hosted probes stay serial.
-                    let trim_preset = preset
-                        .filter(|preset| crate::loudness::can_prepare_in_parallel(preset))
-                        .cloned();
-                    if trim_preset.is_none()
-                        && let Some(preset) = preset
-                    {
-                        crate::loudness::append_trim(
-                            &mut params,
-                            preset,
-                            self.resource_root.as_deref(),
-                        );
-                    }
-                    BuiltinTrackJob {
+                    let trim_preset = if self.eager_audition {
+                        if let Some(preset) = preset
+                            && preset.plugin.as_deref() == Some(oc_synth::synth::PLUGIN_ID)
+                            && !params
+                                .iter()
+                                .any(|(name, _)| name == crate::loudness::TRIM_PARAM)
+                        {
+                            let trim = self
+                                .eager_trims
+                                .as_ref()
+                                .and_then(|trims| trims.get(preset))
+                                .or_else(|| crate::loudness::ready_native_trim(preset))
+                                .ok_or(ScopedRenderError::UnprovenPrefix)?;
+                            if trim != 0.0 {
+                                params.push((
+                                    crate::loudness::TRIM_PARAM.into(),
+                                    ParamValue::Number(trim),
+                                ));
+                            }
+                        }
+                        None
+                    } else {
+                        let parallel = preset
+                            .filter(|preset| crate::loudness::can_prepare_in_parallel(preset))
+                            .cloned();
+                        if parallel.is_none()
+                            && let Some(preset) = preset
+                        {
+                            crate::loudness::append_trim(
+                                &mut params,
+                                preset,
+                                self.resource_root.as_deref(),
+                            );
+                        }
+                        parallel
+                    };
+                    Ok(BuiltinTrackJob {
                         synth_base: synth_assets.cached(&params),
                         full_program: source_proof_plan.program(i),
                         index: i,
@@ -2056,15 +2159,18 @@ impl RenderCache {
                         trim_preset,
                         events: events_by_track[i].iter().map(|e| (*e).clone()).collect(),
                         performance: performance[i].clone(),
-                    }
+                    })
                 })
-                .collect();
+                .collect::<Result<_, ScopedRenderError>>()?;
             let source_start = std::time::Instant::now();
             let rendered = render_builtin_tracks_parallel(
                 jobs,
                 BuiltinRenderContext {
                     source_windows: batch.and_then(|program| program.source_windows.as_deref()),
-                    sample_pool: batch.map(|program| &program.pool),
+                    sample_pool: batch.map(|program| program.pool.as_ref()).or_else(|| {
+                        (self.capture_foreground_media.is_some() || self.eager_audition)
+                            .then_some(inputs.sample_pool.as_ref())
+                    }),
                     total_samples,
                     start_sample: scope.window().map_or(0, |scope| scope.start_sample),
                     sample_rate,
@@ -2073,6 +2179,7 @@ impl RenderCache {
                     clock: &clock,
                     cancel: cancel.as_ref(),
                     worker_options,
+                    eager_work_budget: batch.and_then(|program| program.eager_work_budget.as_ref()),
                 },
             )?;
             crate::stage_log::push("builtin synth tracks", source_start);
@@ -2084,6 +2191,7 @@ impl RenderCache {
             for result in rendered {
                 lane_buffers[result.index] = Some(result.audio);
                 lane_latencies[result.index] = result.latency;
+                lane_symmetry[result.index] = result.symmetry;
             }
             progress_done = (progress_done + builtin_tracks.len()).min(progress_total);
             self.report_progress(
@@ -2240,12 +2348,22 @@ impl RenderCache {
                 let clips: &[&oc_dsl::ast::AudioClip] = audio
                     .get(project.tracks[i].name.as_str())
                     .map_or(&[], Vec::as_slice);
+                if self.eager_audition && !clips.is_empty() {
+                    return Err(ScopedRenderError::UnprovenPrefix);
+                }
                 if self.track_buffers[i].is_none() {
-                    self.track_buffers[i] = Some(if sparse && i != 0 && clips.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![0.0; total_samples * 2]
+                    let compact = batch.is_some_and(|program| {
+                        program
+                            .single_lane(i)
+                            .and_then(|lane| program.window(lane))
+                            .is_some_and(|window| window.range.is_empty())
                     });
+                    self.track_buffers[i] =
+                        Some(if clips.is_empty() && (compact || (sparse && i != 0)) {
+                            Vec::new()
+                        } else {
+                            vec![0.0; total_samples * 2]
+                        });
                     self.track_source_latencies[i] = 0;
                 }
                 let mut clip_buffer = None;
@@ -2907,6 +3025,7 @@ impl RenderCache {
         plugin_instances: &mut HashMap<String, ClapInstance>,
         request: RangeRenderRequest,
     ) -> Result<RangeRenderOutput, String> {
+        drop(self.take_ready_foreground_media());
         self.range_pass(
             project,
             soundfont_path,
@@ -2928,14 +3047,20 @@ impl RenderCache {
         plugin_instances: &mut HashMap<String, ClapInstance>,
         request: RangeRenderRequest,
     ) -> Result<RangeRenderOutput, String> {
-        self.range_pass(
+        self.ready_foreground_media = None;
+        let rendered = self.range_pass(
             project,
             soundfont_path,
             sample_rate,
             plugin_instances,
             request,
             true,
-        )
+        );
+        self.capture_foreground_media = None;
+        if rendered.is_err() {
+            self.ready_foreground_media = None;
+        }
+        rendered
     }
 
     fn range_pass(
@@ -2949,6 +3074,15 @@ impl RenderCache {
     ) -> Result<RangeRenderOutput, String> {
         self.admit_project_version(project)?;
         let frames = validate_range(project, &request)?;
+        if self.eager_audition
+            && (!audition
+                || request.tracks.is_some()
+                || request.stems
+                || self.stem_capture.is_some()
+                || !plugin_instances.is_empty())
+        {
+            return Err("request is ineligible for bounded audition preparation".into());
+        }
         let pass = RangeRenderPass {
             audition,
             request: &request,
@@ -3046,6 +3180,9 @@ impl RenderCache {
                     return Err(error);
                 }
             }
+        }
+        if self.eager_audition {
+            return Err("audition has no bounded preparation path".into());
         }
         let master = match self.render_scoped_master(
             project,

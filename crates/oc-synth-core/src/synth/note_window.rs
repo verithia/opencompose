@@ -30,6 +30,26 @@ impl SynthPatch {
         events: &[MidiEvent],
         sample_rate: u32,
     ) -> Option<NoteProgramBounds> {
+        self.dry_note_bounds(events, sample_rate, true)
+    }
+
+    /// Bound the audible lifetime when replay keeps the original note order.
+    /// A note-off releases every matching voice, including repeated attacks.
+    pub fn note_program_replay_span(
+        &self,
+        events: &[MidiEvent],
+        sample_rate: u32,
+    ) -> Option<Range<u64>> {
+        self.dry_note_bounds(events, sample_rate, false)
+            .map(|bounds| bounds.span)
+    }
+
+    fn dry_note_bounds(
+        &self,
+        events: &[MidiEvent],
+        sample_rate: u32,
+        require_disjoint_gates: bool,
+    ) -> Option<NoteProgramBounds> {
         if sample_rate == 0 || !self.has_dry_note_sources() {
             return None;
         }
@@ -53,10 +73,14 @@ impl SynthPatch {
             };
             let key = 1_u128 << note;
             let held = &mut held[usize::from(channel)];
-            if (*held & key != 0) == on {
+            if require_disjoint_gates && (*held & key != 0) == on {
                 return None;
             }
-            *held ^= key;
+            if on {
+                *held |= key;
+            } else {
+                *held &= !key;
+            }
         }
         if held.into_iter().any(|keys| keys != 0) {
             return None;
@@ -421,6 +445,40 @@ mod tests {
             event: MidiMessage::NoteOff { channel: 0, note },
             ..self::note(time_samples, note, 0)
         }
+    }
+
+    #[test]
+    fn note_replay_bounds_repeated_attacks_without_certifying_independent_voices() {
+        let patch = SynthPatch {
+            release: 0.05,
+            ..Default::default()
+        };
+        let events = [
+            note(2_000, 60, 90),
+            note(2_050, 60, 95),
+            off(2_080, 60),
+            off(2_100, 60),
+        ];
+        assert!(patch.note_program_bounds(&events, 8_000).is_none());
+        let span = patch.note_program_replay_span(&events, 8_000).unwrap();
+        assert_eq!(span.start, 2_000);
+        let samples = render_track_with_patch(
+            &events.iter().collect::<Vec<_>>(),
+            span.end as usize + 500,
+            8_000,
+            patch,
+            120.0,
+        );
+        assert!(
+            samples[span.start as usize * 2..span.end as usize * 2]
+                .iter()
+                .any(|sample| *sample != 0.0)
+        );
+        assert!(
+            samples[span.end as usize * 2..]
+                .iter()
+                .all(|sample| *sample == 0.0)
+        );
     }
 
     #[test]

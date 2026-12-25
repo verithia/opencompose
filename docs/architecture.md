@@ -54,7 +54,13 @@ The desktop requests an explicit process exit only after approval.
 
 For ordinary playback, the lowering cache keeps inline clip positions with each immutable row. It can also reuse placement timing when the clock and every referenced definition still match. An edit to a shared definition invalidates the rows that use it. The scheduler still assembles active performances and charges expansion limits in document order, since earlier rows may have changed the remaining budget. Preview and contribution mapping build their own schedules.
 
-Clip preview starts with the authored route plan. Project the selected placements and their detector dependencies onto the original clock before lowering. Keep a detector's feed while removing its unrelated audible outputs. A shared definition that needs incompatible masks must be rejected. The desktop publishes a prepared stream only while the document, request and output device still match.
+Timeline previews project the selected placement or track and its detector
+dependencies onto the original clock before lowering. They keep a detector's
+feed while removing its unrelated audible outputs. A shared definition that
+needs incompatible masks is rejected. A clip preview lowers one pass at
+quarter zero, with the project's clock and the routes that the clip can feed.
+The desktop publishes a prepared stream only while the document, request and
+output device still match.
 
 Sample edits keep two clocks. A crop, warp anchor or gain point refers to the original recording. Validate anchors against the original frame count before projecting them onto a cropped or reversed slice. Placement time controls which part of that result plays. Use the shared media preparation path for live and offline audio. A vocal bake also depends on the resolved harmony plan and the tuned lead samples.
 

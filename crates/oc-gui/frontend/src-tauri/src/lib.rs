@@ -138,7 +138,11 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
         .manage(startup::StartupProject(std::sync::Mutex::new(path)))
         .manage({
             let state = AppState::new();
-            state.lock_inner().audio.set_automatic_preload(mode.is_desktop());
+            {
+                let mut inner = state.lock_inner();
+                inner.audio.set_automatic_preload(mode.is_desktop());
+                inner.eager.configure(mode.is_desktop());
+            }
             state
         })
         .manage(ai_service::Requests::default())
@@ -239,6 +243,7 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
                 let mut inner = state.lock_inner();
                 if inner.audio.soundfont_path.is_none() {
                     inner.audio.soundfont_path = Some(path.clone());
+                    inner.eager.resources_changed();
                 }
                 log::info!("soundfont: bundled GM bank at {}", path.display());
             }
@@ -726,6 +731,7 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             commands::resume_track_preview,
             commands::preview_block,
             commands::preview_authored,
+            commands::set_clip_audition_focus,
             commands::render_offline,
             commands::audio_file_preview,
             commands::preview_audio_clip_source,
@@ -854,7 +860,9 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             // Editor cleanup can enqueue native retirement. Give the executor
             // ownership before its final drain and stop editor helper children.
             if let Some(state) = handle.try_state::<AppState>() {
-                state.lock_inner().close_editor_helpers();
+                let mut inner = state.lock_inner();
+                inner.eager.close();
+                inner.close_editor_helpers();
             }
             clap_runtime::ClapRuntime::shutdown(handle);
             project_persist::flush_on_exit(handle);

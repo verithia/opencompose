@@ -77,6 +77,8 @@ pub mod control_link;
 pub mod derived_cache;
 /// Engine DSP building blocks.
 pub mod dsp;
+#[cfg(feature = "plugin-host")]
+pub mod eager;
 /// Audio file encoding.
 pub mod encode;
 /// Track, bus and master mixing graph.

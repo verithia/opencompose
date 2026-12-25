@@ -2,7 +2,7 @@
 //! Used by both project publication and the media cache.
 
 use serde::{Deserialize, Serialize};
-use std::{fs::File, io};
+use std::{fs::File, io, path::Path};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
 pub enum FileIdentity {
@@ -14,15 +14,8 @@ pub enum FileIdentity {
 pub fn identity_of(file: &File) -> io::Result<Option<FileIdentity>> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
         let meta = file.metadata()?;
-        if meta.ino() == 0 {
-            return Ok(None);
-        }
-        Ok(Some(FileIdentity::Unix {
-            dev: meta.dev(),
-            ino: meta.ino(),
-        }))
+        Ok(unix_identity(&meta))
     }
     #[cfg(windows)]
     {
@@ -69,6 +62,15 @@ pub fn identity_of(file: &File) -> io::Result<Option<FileIdentity>> {
     }
 }
 
+#[cfg(unix)]
+fn unix_identity(metadata: &std::fs::Metadata) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.ino() != 0).then(|| FileIdentity::Unix {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    })
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
 pub struct FileStamp {
     pub identity: FileIdentity,
@@ -78,15 +80,65 @@ pub struct FileStamp {
 }
 
 impl FileStamp {
+    /// Revalidate the identity of an already admitted path without reading its
+    /// contents or opening it for data access.
+    pub fn read_path_metadata(path: &Path) -> io::Result<Self> {
+        let metadata = std::fs::metadata(path)?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "input must be a regular file",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            Self::from_unix_metadata(&metadata)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+            // The file ID and change clock require a handle on Windows.
+            let file = std::fs::OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .open(path)?;
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "input must be a regular file",
+                ));
+            }
+            Self::read(&file)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err(io::Error::other("cannot verify the file identity"))
+        }
+    }
+
+    #[cfg(unix)]
+    fn from_unix_metadata(metadata: &std::fs::Metadata) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let identity = unix_identity(metadata)
+            .ok_or_else(|| io::Error::other("cannot verify the file identity"))?;
+        Ok(Self {
+            identity,
+            length: metadata.len(),
+            modified: metadata.modified()?,
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+
+    #[cfg(unix)]
+    pub fn read(file: &File) -> io::Result<Self> {
+        Self::from_unix_metadata(&file.metadata()?)
+    }
+
+    #[cfg(not(unix))]
     pub fn read(file: &File) -> io::Result<Self> {
         let identity = identity_of(file)?
             .ok_or_else(|| io::Error::other("cannot verify the file identity"))?;
         let metadata = file.metadata()?;
-        #[cfg(unix)]
-        let changed = {
-            use std::os::unix::fs::MetadataExt;
-            (metadata.ctime(), metadata.ctime_nsec())
-        };
         #[cfg(windows)]
         let changed = {
             use std::os::windows::io::AsRawHandle;
@@ -119,5 +171,26 @@ impl FileStamp {
             modified: metadata.modified()?,
             changed,
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_stamp_matches_the_observed_file_until_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("media");
+        std::fs::write(&path, b"first").unwrap();
+        let source = File::open(&path).unwrap();
+        let admitted = FileStamp::read(&source).unwrap();
+        assert_eq!(FileStamp::read_path_metadata(&path).unwrap(), admitted);
+
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&replacement, b"other").unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        assert_ne!(FileStamp::read_path_metadata(&path).unwrap(), admitted);
+        assert!(FileStamp::read_path_metadata(dir.path()).is_err());
     }
 }

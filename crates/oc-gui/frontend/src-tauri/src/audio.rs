@@ -75,6 +75,13 @@ pub(crate) struct DrumPadPreview<'a> {
     pub velocity: u8,
 }
 
+pub(crate) struct AuditionWorker {
+    pub(crate) thread: RenderThreadHandle,
+    pub(crate) start_frame: u64,
+    pub(crate) end_frame: Option<u64>,
+    pub(crate) primed: bool,
+}
+
 /// A builtin synth audition already streaming on a private render thread.
 pub(crate) struct PreparedAuditionStream {
     thread: RenderThreadHandle,
@@ -119,6 +126,7 @@ pub(crate) struct InheritedSynthAudition {
 
 pub struct AudioState {
     pub soundfont_path: Option<PathBuf>,
+    pub(crate) eager_auditions: Option<Arc<crate::state::eager_audition::EagerAuthority>>,
     automatic_preload: bool,
     idle_trims: idle_trim::Worker,
     /// Resolved rate of the current output device; every render thread uses it.
@@ -591,6 +599,7 @@ impl AudioState {
         Self {
             soundfont_path: find_default_soundfont(),
             automatic_preload: true,
+            eager_auditions: None,
             idle_trims: idle_trim::Worker::default(),
             sample_rate,
             audio_io,
@@ -1115,6 +1124,9 @@ impl AudioState {
         self.load_queued = false;
         self.pending_start = None;
         self.sample_rate = rate;
+        if let Some(eager) = &self.eager_auditions {
+            eager.resources_changed();
+        }
         let had_input = self.input_slot.is_open();
         self.input_slot.close();
         if had_input {
@@ -1165,6 +1177,11 @@ impl AudioState {
     fn set_playback_state(&mut self, state: PlaybackState) {
         if state == PlaybackState::Playing {
             self.idle_trims.retire();
+        }
+        if let Some(eager) = &self.eager_auditions {
+            eager
+                .worker
+                .set_transport_active(state == PlaybackState::Playing);
         }
         self.playback_state = state;
         self.monitor_gate
@@ -3651,26 +3668,55 @@ impl AudioState {
         start_frame: u64,
         end_frame: Option<u64>,
     ) -> Result<PreparedAuditionStream, String> {
-        #[cfg(not(test))]
-        let _ = simulated_output;
         let thread = RenderThreadHandle::spawn(spec.sample_rate);
-        let playback = Arc::clone(&thread.playback);
-        // The preview starts its own worker: the press is when this command ran,
-        // and everything the worker builds is inside the measured latency.
-        playback.first_block.begin_at(started_ns, path);
-        thread.send(RenderCommand::ProjectChanged {
-            // Every audition caller hands over a prepared project, so its media
-            // paths are already absolute.
+        // Include all work after the foreground press, including project load.
+        thread.playback.first_block.begin_at(started_ns, path);
+        thread.try_send(RenderCommand::ProjectChanged {
             root: None,
             project: Box::new(project),
             soundfont_path,
             warm: false,
-        });
-        thread.send(RenderCommand::Play {
+        })?;
+        Self::attach_audition_worker(
+            io,
+            spec,
+            simulated_output,
+            started_ns,
+            path,
+            AuditionWorker {
+                thread,
+                start_frame,
+                end_frame,
+                primed: false,
+            },
+        )
+    }
+
+    pub(crate) fn attach_audition_worker(
+        io: &Arc<AudioIo>,
+        spec: &StreamSpec,
+        simulated_output: bool,
+        started_ns: u64,
+        path: StartPath,
+        worker: AuditionWorker,
+    ) -> Result<PreparedAuditionStream, String> {
+        #[cfg(not(test))]
+        let _ = simulated_output;
+        let AuditionWorker {
+            thread,
             start_frame,
-            resume: false,
             end_frame,
-        });
+            primed,
+        } = worker;
+        let playback = Arc::clone(&thread.playback);
+        if primed {
+            playback.first_block.begin_at(started_ns, path);
+        }
+        thread.try_send(RenderCommand::Play {
+            start_frame,
+            resume: primed,
+            end_frame,
+        })?;
         playback.active.store(true, Ordering::Release);
         // A prepared stream cannot sound before its generation is committed.
         playback.output_suspended.store(true, Ordering::Release);

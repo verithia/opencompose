@@ -347,7 +347,7 @@ pub fn render_to_wav_per_track(
         return Err("Per-track offline output gain must be finite and non-positive".into());
     }
     let mut audio =
-        render_to_buffer_per_track_raw(project, soundfont_path, spec.sample_rate, None)?;
+        render_to_buffer_per_track_raw(project, soundfont_path, spec.sample_rate, None, None)?;
     let output_gain = 10.0_f32.powf(output_gain_db / 20.0);
     for sample in &mut audio {
         *sample *= output_gain;
@@ -646,17 +646,23 @@ pub fn render_to_buffer_per_track(
     soundfont_path: &Path,
     sample_rate: u32,
 ) -> Result<Vec<f32>, String> {
-    render_to_buffer_per_track_at(project, soundfont_path, sample_rate, None)
+    render_to_buffer_per_track_with_cancel(project, soundfont_path, sample_rate, None, None)
 }
 
-pub(crate) fn render_to_buffer_per_track_at(
+pub(crate) fn render_to_buffer_per_track_with_cancel(
     project: &Project,
     soundfont_path: &Path,
     sample_rate: u32,
     resource_root: Option<&Path>,
+    cancel: Option<&crate::render_cancel::CancelToken>,
 ) -> Result<Vec<f32>, String> {
-    let mut audio =
-        render_to_buffer_per_track_raw(project, soundfont_path, sample_rate, resource_root)?;
+    let mut audio = render_to_buffer_per_track_raw(
+        project,
+        soundfont_path,
+        sample_rate,
+        resource_root,
+        cancel,
+    )?;
     normalise_for_export(project, &mut audio, sample_rate)?;
     Ok(audio)
 }
@@ -666,7 +672,11 @@ fn render_to_buffer_per_track_raw(
     soundfont_path: &Path,
     sample_rate: u32,
     resource_root: Option<&Path>,
+    cancel: Option<&crate::render_cancel::CancelToken>,
 ) -> Result<Vec<f32>, String> {
+    if crate::render_cancel::stopped(cancel) {
+        return Err(crate::render_cancel::cancelled());
+    }
     let resolved = oc_dsl::preset::resolve_cow(project)?;
     let expanded = oc_dsl::arrangement::expand(&resolved)?;
     let project = &expanded;
@@ -742,6 +752,9 @@ fn render_to_buffer_per_track_raw(
     let render_samples = render_frames * 2;
     let mut track_buffers = Vec::with_capacity(project.tracks.len());
     for track_index in 0..project.tracks.len() {
+        if crate::render_cancel::stopped(cancel) {
+            return Err(crate::render_cancel::cancelled());
+        }
         let track_events: Vec<_> = events
             .iter()
             .filter(|event| event.track_index == track_index)
@@ -777,7 +790,7 @@ fn render_to_buffer_per_track_raw(
                 project.properties.tempo,
                 resource_root,
                 Some(&clock),
-                None,
+                cancel,
             )?;
             track_buffers.push(buffer);
             continue;
@@ -814,7 +827,7 @@ fn render_to_buffer_per_track_raw(
         buffer.resize(render_samples, 0.0);
         track_buffers.push(buffer);
     }
-    crate::processing_failure::graph(&graph, None).map_err(|error| error.to_string())?;
+    crate::processing_failure::graph(&graph, cancel).map_err(|error| error.to_string())?;
     let transport = (!project.properties.tempo_map.is_empty()
         || !project.properties.time_sig_map.is_empty())
     .then(|| crate::render_cache::project_transport(project, 0, sample_rate));
@@ -838,7 +851,7 @@ fn render_to_buffer_per_track_raw(
         bus.chain.end_processing();
     }
     graph.master_chain.end_processing();
-    crate::processing_failure::graph(&graph, None).map_err(|error| error.to_string())?;
+    crate::processing_failure::graph(&graph, cancel).map_err(|error| error.to_string())?;
     let mut mixed = mix_result?;
     mixed.copy_within(master_shift.., 0);
     mixed.truncate(total_frames * 2);

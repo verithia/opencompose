@@ -742,7 +742,7 @@ mod tests {
 
     fn destination_fixture() -> (PathBuf, AppStateInner) {
         let (root, state) = state_fixture();
-        (root, state.inner.into_inner().unwrap())
+        (root, state.into_test_inner())
     }
 
     fn write_stem(path: &Path, frames: usize, sign: f32) {

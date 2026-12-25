@@ -385,6 +385,61 @@ check covers SFZ edits and resolved region paths. The cache charges the
 project description and sampler metadata against the 128 MiB retention
 limit. Only requests within the retained interval can hit that prefix.
 
+### Idle audition windows
+
+Each session keeps its latest pending intent and one prepared master. The
+worker waits 350 ms for edits or cursor changes to settle. A cursor asks for
+up to 250 ms of audio before it and 750 ms after it. A selected interval
+requests its actual frames up to four seconds. The mixer derives any extra
+source history and lookahead from the graph. Playback, a foreground render,
+a newer intent or document close cancels speculative work.
+
+Only one speculative job can run across sessions, with at most two render
+workers. The job checks a 96 MiB PCM budget and a separate 64 MiB estimate
+for processor state and latency. The process can retain eight windows of up
+to 8 MiB each, including the score description, and four snapshots of
+foreground media. Each snapshot can pin up to 8 MiB of kit PCM and 8 MiB
+of clip PCM. These limits apply to the named allocations. To assess overall
+memory usage, measure peak RSS as described in
+[Performance targets](../performance-targets.md#prepared-listening-windows).
+
+A ready bank, kit sample or clip is borrowed from existing media. Missing
+media, a transform that needs new processing, third-party plug-ins and
+unproven state or width all leave the normal foreground renderer in charge.
+The worker never opens a plug-in editor or creates a user-visible artifact.
+
+A focused clip in the desktop editor shares this idle queue. It can park
+one private streaming producer across the process, without an audio device.
+The stream accepts up to eight native source lanes, eight presets and eight
+buses. OpenSynth must have an explicit trim or a completed calibration.
+The normal opening ramp fills at least 4,096 frames or reaches the clip end.
+A foreground preview consumes that ring and continues from the same DSP
+state. Changing the definition, document or output retires the producer.
+Stopping or draining the preview can queue one more preparation.
+
+Master preparation keeps a bounded stereo window. You can check readiness
+with `RenderCache::has_cached_audition_range` or read the samples with
+`RenderCache::probe_audition_range`. A miss leaves the resident window
+available. These operations run outside the real-time audio path.
+
+A prepared window retains the source deadlines from the same graph demand
+that renders its mix. It can survive plain note edits after a contributing
+source's deadline when the source's channel law is proven stable. This
+includes absolute notes in the playback score produced by authored clip
+lowering. The mixer configuration and clock qualify the deadlines, which
+include history and latency for sends, returns and key inputs. Terminal
+windows require the same project witness for the source horizon and tails.
+Resolved media stamps include file identity and change time.
+
+Background rendering admits the graph span, source replay and PCM before
+allocating render buffers. It uses a separate scratch cache and stops when
+the window would require a full render or a full-program width pass. Exact
+range rendering qualifies its own inputs and rejects audition-only PCM.
+When a dry native source requires continuous history, it advances the
+original instrument and stores only the needed frames. A ready SoundFont
+lane can observe a bounded suffix to establish its channel width without
+retaining audio from that suffix.
+
 Each offline batch shares the pass's immutable sample pool. The renderer
 drops the pool map between instruments if its decoded storage exceeds
 256 MiB. Active voices hold their own references. A kit loads all velocity

@@ -10,6 +10,7 @@ use super::cache::ScopedRenderError;
 use super::*;
 
 pub(in crate::render_cache) mod bounded;
+mod dependencies;
 pub(in crate::render_cache) mod mono_proof;
 pub(in crate::render_cache) mod sampler;
 pub(super) mod width;
@@ -453,9 +454,15 @@ impl RenderCache {
             authored_content_end_sample(project, sample_rate, pass.request.end_sample)?;
         let terminal = pass.request.end_sample >= content_end;
         let plugin_free = plugin_instances.is_empty();
-        let direct = plugin_free && direct_clips(project);
+        let direct = !self.eager_audition && plugin_free && direct_clips(project);
+        if self.eager_audition
+            && (!master::native_master(timeline, false) || !self.can_spool_mix(timeline))
+        {
+            log::debug!("Eager audition refused by native spool eligibility");
+            return Ok(None);
+        }
         // A complete render from zero still builds the reusable master.
-        if terminal && (pass.request.start_sample == 0 || !plugin_free) {
+        if terminal && !self.eager_audition && (pass.request.start_sample == 0 || !plugin_free) {
             return Ok(None);
         }
         let (start, end) = if direct {
@@ -468,7 +475,8 @@ impl RenderCache {
         } else {
             (0, pass.request.end_sample)
         };
-        let audition = pass.audition && plugin_free && pass.request.start_sample > 0;
+        let audition =
+            pass.audition && plugin_free && (self.eager_audition || pass.request.start_sample > 0);
         let mut candidate = !direct && plugin_free;
         if let Some(BoundedRange::Sampler(mut prefix)) = self.bounded_range.take()
             && candidate
@@ -483,7 +491,8 @@ impl RenderCache {
             // A failed width or residency proof cannot improve on replay.
             candidate = false;
         }
-        let sampler = candidate
+        let sampler = !self.eager_audition
+            && candidate
             && (!terminal || pass.request.end_sample <= sampler::MAX_FRAMES as u64)
             && sampler::eligible(project, sample_rate);
         // At the authored boundary a native origin mix can prove that its
@@ -593,6 +602,12 @@ impl RenderCache {
                 .filter(|&index| !cold_track_width_is_final(&scratch, project, index))
                 .collect();
             if !ambiguous.is_empty() {
+                if self.eager_audition {
+                    log::debug!(
+                        "Eager audition refused by source width admission for tracks {ambiguous:?}"
+                    );
+                    return Ok(None);
+                }
                 let widths = self.resolve_mono_widths(
                     project,
                     soundfont_path,
@@ -612,6 +627,9 @@ impl RenderCache {
             self.counters.source_renders += scratch.counters.source_renders;
         }
         let origin = scratch.spilled_window_start.unwrap_or(start);
+        if let Some(media) = scratch.ready_foreground_media.take() {
+            self.ready_foreground_media = Some(media);
+        }
         let output = RangeRenderOutput {
             audio: slice_stereo_range(
                 &master,
@@ -659,6 +677,9 @@ impl RenderCache {
             {
                 if crate::render_cancel::stopped(self.cancel.as_ref()) {
                     return Err(crate::render_cancel::cancelled());
+                }
+                if self.eager_audition {
+                    log::debug!("Eager audition refused by PCM admission");
                 }
                 Ok(None)
             }
@@ -711,6 +732,17 @@ impl RenderCache {
         scratch.set_pattern_previews(false);
         scratch.set_post_fx_snapshot_budget(0);
         scratch.mix_pcm_budget = self.mix_pcm_budget;
+        scratch.eager_audition = self.eager_audition;
+        scratch.eager_media.clone_from(&self.eager_media);
+        if matches!(
+            purpose,
+            ScratchPurpose::Prefix { .. } | ScratchPurpose::DirectClips { .. }
+        ) {
+            scratch
+                .capture_foreground_media
+                .clone_from(&self.capture_foreground_media);
+        }
+        scratch.eager_trims.clone_from(&self.eager_trims);
         // Taps stop before routing. Direct clips publish width separately.
         // Both can transfer source buffers to the graph.
         scratch.consume_source_buffers = matches!(
@@ -758,16 +790,17 @@ impl RenderCache {
                 // bounded master cache so earlier, repeated, and overlapping
                 // requests are instant hits. A terminal audition is still
                 // a partial render even if it includes the last authored note.
-                let retain_start = if usize::try_from(end).ok().is_some_and(|frames| {
-                    let mut check = self.mix_pcm_budget;
-                    frames
-                        .checked_mul(2 * size_of::<f32>())
-                        .is_some_and(|bytes| bytes <= bounded::PREFIX_MASTER_BUDGET)
-                        && check.stereo(frames, 1).is_ok()
-                        && check
-                            .stereo(crate::render_memory::BLOCK_FRAMES, selected.len() + 2)
-                            .is_ok()
-                }) {
+                let retain_start = if !self.eager_audition
+                    && usize::try_from(end).ok().is_some_and(|frames| {
+                        let mut check = self.mix_pcm_budget;
+                        frames
+                            .checked_mul(2 * size_of::<f32>())
+                            .is_some_and(|bytes| bytes <= bounded::PREFIX_MASTER_BUDGET)
+                            && check.stereo(frames, 1).is_ok()
+                            && check
+                                .stereo(crate::render_memory::BLOCK_FRAMES, selected.len() + 2)
+                                .is_ok()
+                    }) {
                     0
                 } else {
                     start
@@ -900,6 +933,13 @@ fn is_silent(buffer: &[f32]) -> bool {
 /// Cold windows render a guard past the window end so the master chain's
 /// latency cannot pull future source into the window.
 const COLD_WINDOW_GUARD_SECONDS: f64 = 1.0;
+pub(super) const EAGER_HISTORY_SECONDS: u64 = 12;
+
+/// The compact SoundFont worker can measure the remaining dry lane without
+/// retaining the suffix PCM. Charge its additional replay during admission.
+pub(super) fn eager_soundfont_suffix_frames(rate: u32) -> u64 {
+    u64::from(rate) * 18
+}
 
 #[cfg(test)]
 mod worker_snapshot_tests {
@@ -1278,9 +1318,16 @@ mod worker_snapshot_tests {
 
     #[test]
     fn a_cold_full_range_releases_oversized_source_preparation_to_the_full_pass() {
-        let project = four_tone_tracks(
-            "  @phrase early [1:1 - 2:1]\n    C4 w\n  @phrase late [271:1 - 272:1]\n    E4 w\n",
+        let mut score = String::from(
+            "@project\n  tempo: 120\n@kit drums\n  pad kick | note: C2\n  pad snare | note: D2, pan: 50%\n",
         );
+        for track in 0..4 {
+            score.push_str(&format!(
+                "@track drums{track} | instrument: drumkit, preset: drums\n  @phrase early [1:1 - 2:1]\n    C2 w\n  @phrase late [271:1 - 272:1]\n    D2 w\n",
+            ));
+        }
+        // The centre kick alone cannot prove the width once the panned snare plays.
+        let project = oc_dsl::parse(&score).unwrap();
         let sample_rate = 48_000;
         let frames = 500 * sample_rate;
         let request = RangeRenderRequest {

@@ -50,6 +50,19 @@ pub struct MediaKey {
 }
 
 impl MediaKey {
+    fn from_stamp(path: PathBuf, version: oc_audio::bounded_file::FileStamp) -> Self {
+        let since_epoch = version
+            .modified
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO);
+        Self {
+            path,
+            mtime: (since_epoch.as_secs(), since_epoch.subsec_nanos()),
+            size: version.length,
+            version: Some(version),
+        }
+    }
+
     /// Stable string used to derive the on-disk file name.
     pub fn stamp(&self) -> String {
         format!(
@@ -84,16 +97,7 @@ pub fn media_key(path: &Path) -> Result<MediaKey, String> {
         .map_err(|e| audio_clip::source_io("open", &absolute, e))?;
     let version = oc_audio::bounded_file::FileStamp::read(&file)
         .map_err(|e| audio_clip::source_io("identify", &absolute, e))?;
-    let since_epoch = version
-        .modified
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO);
-    Ok(MediaKey {
-        path: absolute,
-        mtime: (since_epoch.as_secs(), since_epoch.subsec_nanos()),
-        size: version.length,
-        version: Some(version),
-    })
+    Ok(MediaKey::from_stamp(absolute, version))
 }
 
 fn source_window(
@@ -1097,6 +1101,41 @@ static SHARED: OnceLock<MediaCache> = OnceLock::new();
 pub(crate) fn ready_decoded(path: &Path) -> Option<Arc<MediaEntry>> {
     let cache = SHARED.get()?;
     cache.memory_hit(&media_key(path).ok()?)
+}
+
+/// Borrow resident project-rate PCM from a foreground cache entry without
+/// decoding, converting, loading a spool or waiting behind another request.
+#[cfg(feature = "plugin-host")]
+pub(crate) fn try_ready_clip_pcm(
+    path: &Path,
+    observed: oc_audio::bounded_file::FileStamp,
+    rate: u32,
+    quality: ResampleQuality,
+    clip: &oc_dsl::ast::AudioClip,
+) -> Option<(MediaKey, ClipPcm)> {
+    let cache = SHARED.get()?;
+    let absolute = path.canonicalize().ok()?;
+    if oc_audio::bounded_file::FileStamp::read_path_metadata(path).ok()? != observed {
+        return None;
+    }
+    let key = MediaKey::from_stamp(absolute, observed);
+    let entry = cache.inner.try_lock().ok()?.entries.get(&key).cloned()?;
+    crate::stretch::validate_source_anchors(clip, entry.sample_rate, entry.frames()).ok()?;
+    let (window, _) =
+        source_window(entry.sample_rate, entry.frames(), clip.source_slice, rate).ok()?;
+    let pcm = if entry.sample_rate == rate {
+        match window {
+            Some(window) => ClipPcm::Selected(Arc::new(entry.pcm.clone()), window),
+            None => entry.pcm.clone(),
+        }
+    } else {
+        entry
+            .resampled
+            .try_lock()
+            .ok()?
+            .peek((rate, quality, window))?
+    };
+    pcm.is_resident().then_some((key, pcm))
 }
 
 /// Process-wide cache used by the render path and the GUI peaks command.

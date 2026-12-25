@@ -120,6 +120,7 @@ fn parallel_builtin_tracks_are_deterministic_and_faster() {
             clock: &clock,
             cancel: None,
             worker_options: crate::render_parallel::RenderWorkerOptions::default(),
+            eager_work_budget: None,
         },
     )
     .expect("parallel render");

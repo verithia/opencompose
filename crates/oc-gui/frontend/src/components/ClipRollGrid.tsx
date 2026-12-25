@@ -15,7 +15,8 @@ type PlacementEnd = { id: number; end: number; min: number; trim: (end: number, 
 
 export function createClipRollGrid(elements: () => { viewport: HTMLElement; grid: HTMLElement },
   clock: () => ProjectClock, origin: () => number, length: () => number,
-  placement: () => PlacementEnd | undefined = () => undefined) {
+  placement: () => PlacementEnd | undefined = () => undefined,
+  clipId: () => number | undefined = () => undefined) {
   const [windowSize, setWindowSize] = createSignal({ width: 0, left: 0, right: 0 });
   const [usableWidth, setUsableWidth] = createSignal(0);
   let cancel: (() => void) | undefined;
@@ -66,9 +67,15 @@ export function createClipRollGrid(elements: () => { viewport: HTMLElement; grid
   }
   const seeking = store.scrubPosition;
   const [trimming, setTrimming] = createSignal<number>();
-  const cursor = () => seeking() ?? store.auditionArrangementBeats() ??
-    (store.authoredSelection()?.kind === "clip" && store.authoredSelection()?.id === store.activeOpenedClip() ? origin() + (store.auditionLocalBeats() ?? 0) :
-      store.transport().playing ? store.smoothPositionBeats() : store.transport().position_beats);
+  const cursor = () => {
+    const seek = seeking();
+    if (seek !== null) return seek;
+    const selection = store.authoredSelection();
+    if (selection?.kind === "clip" && selection.id === clipId())
+      return origin() + (store.auditionLocalBeats() ?? 0);
+    return store.auditionArrangementBeats() ??
+      (store.transport().playing ? store.smoothPositionBeats() : store.transport().position_beats);
+  };
   const visible = (q: number) => q >= origin() && q <= origin() + length();
   // Scrubbing previews only the head. The transport seeks once on release,
   // so a drag never renders or plays anything on the way.

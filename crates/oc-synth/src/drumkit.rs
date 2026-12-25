@@ -33,6 +33,7 @@ pub const STEAL_FADE_SECONDS: f64 = 0.008;
 pub const ATTACK_SECONDS: f64 = 0.0005;
 /// Voices below this VCA level are considered finished.
 const SILENCE_FLOOR: f64 = 1.0e-5;
+const RENDER_CHECK_FRAMES: usize = 128;
 /// A synthesised voice ends once its closed-form envelope is this quiet (-80 dB).
 const SYNTH_ENV_FLOOR: f64 = 1.0e-4;
 
@@ -454,6 +455,16 @@ impl SampleDurations {
         params: &[(String, ParamValue)],
         root: Option<&Path>,
     ) -> Option<f64> {
+        self.tail_seconds_with(params, root, |path, _| sample_duration_seconds(path))
+    }
+
+    /// Use the render request's sample owner for compressed or already ready media.
+    pub fn tail_seconds_with(
+        &mut self,
+        params: &[(String, ParamValue)],
+        root: Option<&Path>,
+        mut duration: impl FnMut(&Path, bool) -> Option<f64>,
+    ) -> Option<f64> {
         let kit = kit_from_params(params, root).ok()?;
         let mut longest: f64 = 0.0;
         for pad in &kit.pads {
@@ -462,11 +473,11 @@ impl SampleDurations {
                 if layer.sample.as_os_str().is_empty() {
                     continue;
                 }
-                let duration = self
+                let seconds = self
                     .0
                     .entry(layer.sample.clone())
-                    .or_insert_with(|| sample_duration_seconds(&layer.sample));
-                if let Some(seconds) = *duration {
+                    .or_insert_with(|| duration(&layer.sample, pad.reverse));
+                if let Some(seconds) = *seconds {
                     sample_tail = sample_tail.max(seconds / pad.tune_ratio() + pad.release);
                 }
             }
@@ -672,6 +683,7 @@ impl DrumKit {
                 } else {
                     match pool.kit_layer(&layer.sample, pad.reverse) {
                         Ok(sample) => Some(sample),
+                        Err(error) if pool.is_ready_only() => return Err(error),
                         Err(error) => {
                             if missing.insert(layer.sample.clone()) {
                                 let warning = format!(
@@ -1026,45 +1038,55 @@ impl DrumKit {
     }
 
     /// Advance between MIDI events without reading or mixing sample PCM.
-    fn advance_discarded(&mut self, frames: usize) {
-        for voice in self.voices.iter_mut().filter(|voice| voice.active) {
+    fn advance_discarded(
+        &mut self,
+        frames: usize,
+        before_render: &mut impl FnMut(usize) -> Result<(), String>,
+    ) -> Result<(), String> {
+        'voices: for voice in self.voices.iter_mut().filter(|voice| voice.active) {
             let pad = &self.pads[voice.pad];
-            if voice.kind.is_some() {
-                // The oscillator, filter and noise state can influence the
-                // first audible frame, so keep the exact synth recurrence.
-                for _ in 0..frames {
-                    if !voice.advance_synth(pad) {
-                        break;
-                    }
-                    voice.render_synth(f64::from(self.sample_rate));
+            let sample_end = if voice.kind.is_some() {
+                None
+            } else {
+                let Some(sample) = pad.layers[voice.layer].sample.as_deref() else {
+                    voice.active = false;
+                    continue;
+                };
+                let end = sample.frame_count() as f64;
+                // The step's rounding error is bounded while position is below
+                // the decoded length. Leave one frame to observe EOF, with no
+                // need to retain the envelope or cursor of a finished voice.
+                let rounding = (end + voice.increment) * f64::EPSILON;
+                let min_step = (voice.increment - rounding).next_down();
+                let steps = (frames.saturating_sub(1) as u64).min(1 << 53) as f64;
+                if (steps * min_step).next_down() >= (end - voice.position).next_up() {
+                    voice.active = false;
+                    continue;
                 }
-                continue;
-            }
-            let Some(sample) = pad.layers[voice.layer].sample.as_deref() else {
-                voice.active = false;
-                continue;
+                Some(end)
             };
-            let end = sample.frame_count() as f64;
-            // The step's rounding error is bounded while position is below
-            // the decoded length. Leave one frame to observe EOF, with no
-            // need to retain the envelope or cursor of a finished voice.
-            let rounding = (end + voice.increment) * f64::EPSILON;
-            let min_step = (voice.increment - rounding).next_down();
-            let steps = (frames.saturating_sub(1) as u64).min(1 << 53) as f64;
-            if (steps * min_step).next_down() >= (end - voice.position).next_up() {
-                voice.active = false;
-                continue;
-            }
-            // Surviving voices keep exactly the additions and envelope
-            // updates that determine interpolation and later choke/steal.
-            for _ in 0..frames {
-                voice.advance(pad, end);
-                if !voice.active {
-                    break;
+            for start in (0..frames).step_by(RENDER_CHECK_FRAMES) {
+                let count = (frames - start).min(RENDER_CHECK_FRAMES);
+                before_render(count)?;
+                for _ in 0..count {
+                    // Exact recurrence keeps interpolation, oscillator state and
+                    // envelopes consistent with the first audible frame.
+                    if let Some(end) = sample_end {
+                        voice.advance(pad, end);
+                        if !voice.active {
+                            continue 'voices;
+                        }
+                        voice.position += voice.increment;
+                    } else {
+                        if !voice.advance_synth(pad) {
+                            continue 'voices;
+                        }
+                        voice.render_synth(f64::from(self.sample_rate));
+                    }
                 }
-                voice.position += voice.increment;
             }
         }
+        Ok(())
     }
 
     fn set_sample_rate(&mut self, sample_rate: u32) {
@@ -1553,6 +1575,36 @@ pub fn try_render_range_spans_in<F>(
     root: Option<&Path>,
     context: &oc_audio::ChannelSymmetryContext<'_>,
     pool: &mut SamplePool,
+    on_span: F,
+) -> Result<(Vec<String>, oc_audio::ChannelSymmetry), String>
+where
+    F: FnMut(usize, &[f32]) -> Result<(), String>,
+{
+    try_render_range_spans_controlled_in(
+        params,
+        events,
+        frames,
+        sample_rate,
+        root,
+        context,
+        pool,
+        |_| Ok(()),
+        on_span,
+    )
+}
+
+/// Admit the next block of active voice frames before advancing or mixing it.
+/// Zero-frame calls let the producer check cancellation when the kit is silent.
+#[allow(clippy::too_many_arguments)]
+pub fn try_render_range_spans_controlled_in<F>(
+    params: &[(String, ParamValue)],
+    events: &[&crate::MidiEvent],
+    frames: Range<usize>,
+    sample_rate: u32,
+    root: Option<&Path>,
+    context: &oc_audio::ChannelSymmetryContext<'_>,
+    pool: &mut SamplePool,
+    mut before_render: impl FnMut(usize) -> Result<(), String>,
     mut on_span: F,
 ) -> Result<(Vec<String>, oc_audio::ChannelSymmetry), String>
 where
@@ -1561,6 +1613,7 @@ where
     if sample_rate == 0 || frames.start > frames.end || frames.end.checked_mul(2).is_none() {
         return Err("invalid drum-kit render size".into());
     }
+    before_render(0)?;
     let (mut kit, symmetry) =
         DrumKit::prepare_events(params, events, sample_rate, root, context, pool)?;
     let warnings = kit.warnings().to_vec();
@@ -1572,6 +1625,7 @@ where
     let mut event_index = 0usize;
     let mut frame = 0usize;
     while frame < frames.end {
+        before_render(0)?;
         while event_index < events.len() && events[event_index].time_samples <= frame as u64 {
             kit.send_midi(&events[event_index].event);
             event_index += 1;
@@ -1581,7 +1635,7 @@ where
         });
         if frame < frames.start {
             let seek_end = next.min(frames.start);
-            kit.advance_discarded(seek_end - frame);
+            kit.advance_discarded(seek_end - frame, &mut before_render)?;
             frame = seek_end;
             continue;
         }
@@ -1590,7 +1644,9 @@ where
             let span_end = next.min(frame + CHUNK_FRAMES);
             let mut pos = span_start;
             while pos < span_end && kit.is_active() {
-                let end = span_end.min(pos + 128);
+                let end = span_end.min(pos + RENDER_CHECK_FRAMES);
+                let voices = kit.voices.iter().filter(|voice| voice.active).count();
+                before_render((end - pos) * voices)?;
                 let lo = (pos - span_start) * 2;
                 let hi = (end - span_start) * 2;
                 chunk[lo..hi].fill(0.0);
@@ -2348,6 +2404,33 @@ mod tests {
         assert_eq!(range_proof, proof);
         assert!(peak(&ranged[..100]) > 0.01);
         assert_eq!(&ranged[..], &full[frames.start * 2..frames.end * 2]);
+    }
+
+    #[test]
+    fn kit_range_checks_replay_budget_before_the_audible_window() {
+        let params = one_pad("kick", 36);
+        let event = note_event(0, 36, 110);
+        let mut pool = SamplePool::default();
+        let mut checked = 0;
+        let result = try_render_range_spans_controlled_in(
+            &params,
+            &[&event],
+            4_000..4_100,
+            8_000,
+            None,
+            &oc_audio::ChannelSymmetryContext::default(),
+            &mut pool,
+            |frames| {
+                if frames == 0 {
+                    return Ok(());
+                }
+                checked = frames;
+                Err("test replay limit".into())
+            },
+            |_, _| panic!("refused replay must not reach the output window"),
+        );
+        assert_eq!(result.unwrap_err(), "test replay limit");
+        assert_eq!(checked, RENDER_CHECK_FRAMES);
     }
 
     #[test]

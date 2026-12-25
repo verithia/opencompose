@@ -113,6 +113,7 @@ fn synth_tail(
 pub(super) struct SynthHorizonContext<'a> {
     pub(super) assets: &'a mut SynthAssets,
     pub(super) active_lanes: &'a [bool],
+    pub(super) kit_pool: Option<&'a Mutex<oc_synth::sampler::SamplePool>>,
 }
 
 pub(super) struct InstrumentTailProbes<'a> {
@@ -241,7 +242,16 @@ pub(super) fn instrument_tails_by_lane(
                 let params =
                     crate::preset::builtin_track_params_untrimmed(project, Some(preset), track);
                 let seconds = if preset.plugin.as_deref() == Some(oc_synth::drumkit::PLUGIN_ID) {
-                    kit_durations.tail_seconds(&params, resource_root)
+                    if let Some(pool) = probes.synth.as_ref().and_then(|ctx| ctx.kit_pool) {
+                        let mut pool = pool.lock().unwrap_or_else(|error| error.into_inner());
+                        kit_durations.tail_seconds_with(&params, resource_root, |path, reverse| {
+                            let duration = pool.kit_sample_duration(path, reverse);
+                            super::builtin::finish_sample_preparation(&mut pool);
+                            duration
+                        })
+                    } else {
+                        kit_durations.tail_seconds(&params, resource_root)
+                    }
                 } else {
                     oc_synth::sampler::params_tail_seconds(&params, resource_root)
                 };

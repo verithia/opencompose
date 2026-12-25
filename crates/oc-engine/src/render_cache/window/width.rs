@@ -212,6 +212,10 @@ pub(super) fn cold_track_width_is_final(
     index: usize,
 ) -> bool {
     scratch.full_mix_widths.get(index).copied() == Some(SourceWidth::Stereo)
+        || project
+            .tracks
+            .get(index)
+            .is_some_and(|track| track.mix.stereo_balance)
         || (scratch.full_mix_widths.get(index).copied() == Some(SourceWidth::Mono)
             && scratch.track_channel_symmetry.get(index)
                 == Some(&oc_audio::ChannelSymmetry::DualMono))

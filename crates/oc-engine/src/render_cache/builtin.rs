@@ -364,6 +364,7 @@ pub(super) struct BuiltinRenderContext<'a> {
     pub clock: &'a oc_dsl::timing::ProjectClock,
     pub cancel: Option<&'a crate::render_cancel::CancelToken>,
     pub worker_options: crate::render_parallel::RenderWorkerOptions,
+    pub eager_work_budget: Option<&'a Mutex<f64>>,
 }
 
 /// Render independent built-in tracks in parallel, preserving track order.
@@ -384,6 +385,7 @@ pub(super) fn render_builtin_tracks_parallel(
         clock,
         cancel,
         worker_options,
+        eager_work_budget,
     } = context;
     if jobs.is_empty() {
         return Ok(Vec::new());
@@ -405,6 +407,27 @@ pub(super) fn render_builtin_tracks_parallel(
         worker_options.workers(),
         sample_rate,
     );
+    if let Some(budget) = eager_work_budget {
+        let mut remaining = budget.lock().unwrap_or_else(|error| error.into_inner());
+        let work = tasks.iter().map(|task| task.work).sum::<f64>();
+        if work > *remaining {
+            log::debug!(
+                "Eager audition refused by oscillator replay limit ({work:.0} estimated frames > {:.0} remaining across {} tasks)",
+                *remaining,
+                tasks.len()
+            );
+            for task in &tasks {
+                log::trace!(
+                    "Eager source lane {} needs {:.0} oscillator frames for {:?}",
+                    jobs[task.job].index,
+                    task.work,
+                    task.window.as_ref().map(|window| &window.range)
+                );
+            }
+            return Err("audition source replay exceeds the preparation budget".into());
+        }
+        *remaining -= work;
+    }
     let worker_limit = worker_options.workers();
     let next = AtomicUsize::new(0);
     let results: Vec<BuiltinRender> = (0..tasks.len()).map(|_| Mutex::new(None)).collect();
@@ -740,6 +763,18 @@ fn render_builtin_project_with_symmetry(
             )? {
                 return Ok(output(buffer, latency, symmetry));
             }
+            if matches!(window.history, DryHistory::SequentialNotes { .. }) {
+                let buffer = oc_synth::synth::try_render_track_window_with_history(
+                    events,
+                    window.range.clone(),
+                    sample_rate,
+                    patch,
+                    tempo,
+                    clock,
+                    cancel_flag,
+                )?;
+                return Ok(output(buffer, latency, symmetry));
+            }
             // This batch reserved only the retained PCM. Never allocate an
             // origin-length fallback if preparation disagrees with admission.
             if window.recoverable() {
@@ -770,19 +805,15 @@ fn render_builtin_project_with_symmetry(
     {
         return Err("native voice events require builtin.open_synth".into());
     }
-    Ok(output(
-        try_render_track_via_builtin(
-            plugin_id,
-            params,
-            events,
-            total_samples,
-            sample_rate,
-            tempo,
-            cancel,
-        )?,
-        0,
-        Unknown,
-    ))
+    try_render_track_via_builtin(
+        plugin_id,
+        params,
+        events,
+        total_samples,
+        sample_rate,
+        tempo,
+        cancel,
+    )
 }
 
 fn prepare_synth_patch(
@@ -817,6 +848,7 @@ pub(super) fn render_track_via_builtin(
         tempo,
         cancel,
     )
+    .map(|rendered| rendered.audio)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -828,7 +860,14 @@ fn try_render_track_via_builtin(
     sample_rate: u32,
     tempo: f64,
     cancel: Option<&crate::render_cancel::CancelToken>,
-) -> Result<Vec<f32>, String> {
+) -> Result<BuiltinTrackOutput, String> {
+    use oc_audio::ChannelSymmetry::{DualMono, Unknown};
+    let output = |audio, symmetry| BuiltinTrackOutput {
+        index: 0,
+        audio,
+        latency: 0,
+        symmetry,
+    };
     if crate::render_cancel::stopped(cancel) {
         return Err(crate::render_cancel::cancelled());
     }
@@ -839,7 +878,8 @@ fn try_render_track_via_builtin(
             total_samples,
             sample_rate,
             None,
-        );
+        )
+        .map(|audio| output(audio, Unknown));
     }
     if plugin_id == oc_synth::drumkit::PLUGIN_ID {
         let (buffer, warnings) = oc_synth::drumkit::try_render_track_with_warnings(
@@ -852,7 +892,7 @@ fn try_render_track_via_builtin(
         for warning in warnings {
             crate::render_warnings::push(warning);
         }
-        return Ok(buffer);
+        return Ok(output(buffer, Unknown));
     }
     if plugin_id == oc_synth::synth::PLUGIN_ID {
         let patch = oc_synth::synth::load_project_patch(
@@ -867,7 +907,8 @@ fn try_render_track_via_builtin(
             tempo,
             None,
             cancel.map(crate::render_cancel::CancelToken::atomic),
-        );
+        )
+        .map(|audio| output(audio, Unknown));
     }
     use oc_host::builtin::create_builtin;
 
@@ -886,6 +927,11 @@ fn try_render_track_via_builtin(
             plugin.set_param(name, v);
         }
     }
+    let symmetry = if plugin.preserves_channel_equality() {
+        DualMono
+    } else {
+        Unknown
+    };
 
     let mut buffer = vec![0.0f32; total_samples * 2];
     let mut active = false;
@@ -925,7 +971,7 @@ fn try_render_track_via_builtin(
         pos = end;
     }
 
-    Ok(buffer)
+    Ok(output(buffer, symmetry))
 }
 
 /// Render a track through a built-in plugin.
@@ -1123,6 +1169,7 @@ fn audition_partitions_restore_live_voices_before_crossing_the_next_chord() {
                 worker_options: crate::render_parallel::RenderWorkerOptions::new(
                     workers.try_into().unwrap(),
                 ),
+                eager_work_budget: None,
             },
         )
         .unwrap()

@@ -1183,6 +1183,304 @@ fn audition_range_repeats_byte_identically() {
 }
 
 #[test]
+fn an_authored_seek_supersedes_active_preparation_and_edits_requalify_listening() {
+    use crate::commands::{AuditionChannel, RangeRequest, audition_range_for_agent};
+    use crate::state::{UndoEdit, UndoScope, clip_document::Candidate};
+    use oc_audio::audio_io::{FakeBackend, OutputDevice};
+
+    const SOURCE: &str = r#"@project "Listening"
+  tempo: 120
+@preset lead | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 440, amplitude: 0.25}
+@clip melody
+  - lead | preset: lead
+    A4 q
+@track melody_row
+  clip: melody [0q - 1q]
+  clip: melody [10q - 11q]
+  clip: melody [18q - 19q]
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(FakeBackend::new(
+        vec![OutputDevice {
+            key: "audition-test".into(),
+            name: "Audition test device".into(),
+            is_default: true,
+            channels: 2,
+            sample_rates: vec![8_000, 16_000],
+            default_rate: 16_000,
+            buffer_frames: None,
+        }],
+        Some("audition-test".into()),
+    ));
+    let state = Arc::new(AppState::with_audio_backend(backend));
+    let (started, starting) = mpsc::sync_channel(1);
+    let (resume, suspended) = mpsc::sync_channel(1);
+    let suspended = std::sync::Mutex::new(suspended);
+    {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        inner.audio.sample_rate = 16_000;
+        inner.eager.configure(false);
+        crate::commands::install_clip_project(
+            &mut inner,
+            dir.path().join("Listening.ocp"),
+            Candidate::parse(SOURCE.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+        inner.eager.capture_hook = Some(Arc::new(move || {
+            started.send(()).unwrap();
+            let _ = suspended
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10));
+        }));
+    }
+    assert_eq!(state.eager.stats().queued, 0, "headless open is passive");
+
+    crate::commands::transport::seek_inner(0.0, &state).unwrap();
+    starting.recv_timeout(Duration::from_secs(10)).unwrap();
+    state.lock_inner().eager.capture_hook = None;
+    let second = crate::commands::transport::seek_inner(10.0, &state).unwrap();
+    resume.send(()).unwrap();
+    assert_eq!(second.position_seconds, 5.0);
+
+    let wait_for_publish = |count| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while state.eager.stats().published < count {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no eager master after settled intent: {:?}",
+                state.eager.stats()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait_for_publish(1);
+    assert_eq!(state.eager.stats().cancelled, 1);
+
+    let request = RangeRequest {
+        start_s: Some(5.125),
+        end_s: Some(5.375),
+        float_wav: true,
+        ..Default::default()
+    };
+    let listen = |request: &RangeRequest| {
+        let result = audition_range_for_agent(
+            None,
+            request.clone(),
+            AuditionChannel::Mono,
+            16_000,
+            &state,
+            false,
+        )
+        .unwrap();
+        let path = std::path::Path::new(&result.path);
+        std::fs::remove_file(path).unwrap();
+        let _ = std::fs::remove_file(crate::render_grid::sidecar_path(path));
+        result
+    };
+    let lowering = oc_dsl::probe::scope();
+    let warm = listen(&request);
+    assert_eq!(
+        lowering.counts().lowerings,
+        0,
+        "prepared authored master reuses its lowering"
+    );
+    drop(lowering);
+    assert!(warm.cache_hit);
+    assert_eq!(warm.tracks, [0]);
+    assert_eq!(state.eager.stats().hits, 1);
+    let request = RangeRequest {
+        start_s: Some(5.0),
+        end_s: Some(9.0),
+        ..request
+    };
+    let cold = listen(&request);
+    assert_eq!(
+        state.eager.stats().hits,
+        1,
+        "the cursor window only partially covers the request"
+    );
+    wait_for_publish(2);
+    let warm = listen(&request);
+    assert_eq!(warm.audio.base64, cold.audio.base64);
+    assert_eq!(
+        state.eager.stats().hits,
+        2,
+        "the same four-second request is now prepared"
+    );
+    let exact = audition(
+        &state,
+        Some(dir.path().join("exact.wav").display().to_string()),
+        request.clone(),
+    )
+    .unwrap();
+    assert_eq!(exact.audio.base64, warm.audio.base64);
+    assert_eq!(
+        state.eager.stats().hits,
+        2,
+        "named output keeps the exact path"
+    );
+
+    // Foreground priority holds the next preparation until after this request.
+    let export = state.claim_audio_export(None).unwrap();
+    {
+        let mut inner = state.lock_inner();
+        let next = Candidate::parse_edit(
+            inner
+                .dsl_source
+                .replace("amplitude: 0.25", "amplitude: 0.05"),
+            &inner.authored.as_ref().unwrap().project,
+        )
+        .unwrap();
+        let revision = inner.revision;
+        inner
+            .commit_clip(
+                next,
+                UndoEdit::new("Change amplitude", UndoScope::Project),
+                revision,
+                None,
+            )
+            .unwrap();
+    }
+    let after = listen(&request);
+    assert_ne!(after.audio.base64, warm.audio.base64);
+    assert_eq!(state.eager.stats().hits, 2);
+    drop(export);
+
+    wait_for_publish(3);
+    let rewarmed = listen(&request);
+    assert_eq!(rewarmed.audio.base64, after.audio.base64);
+    assert_eq!(state.eager.stats().hits, 3);
+
+    check_eager_clip_stream_handoff(&state, &dir.path().join("Replacement.ocp"), SOURCE);
+}
+
+fn check_eager_clip_stream_handoff(state: &AppState, replacement: &std::path::Path, source: &str) {
+    use crate::commands::DocumentBase;
+    use crate::commands::transport::{AuthoredPreview, preview_authored_inner};
+    use crate::state::clip_document::Candidate;
+    use oc_audio::audio_io::AudioSelection;
+    use std::sync::atomic::Ordering::Acquire;
+    use std::time::Instant;
+
+    let (base, clip) = {
+        let inner = state.lock_inner();
+        (
+            DocumentBase::capture(&inner),
+            inner.authored.as_ref().unwrap().project.clips[0].id,
+        )
+    };
+    let await_clip = |before: oc_engine::eager::EagerStats| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let stats = state.eager.stats();
+            if stats.streams_prepared > before.streams_prepared {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline && stats.refused == before.refused,
+                "the clip did not prepare: {stats:?}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let mut inner = state.lock_inner();
+        let output = inner.audio.authored_preview_output();
+        assert!(inner.audio.audition_render.is_none());
+        assert_eq!(inner.audio.heard_audition_blocks(), 0);
+        let worker = inner.eager.take_clip(clip, &output).expect("prepared clip");
+        assert!(worker.primed);
+        let playback = Arc::clone(&worker.thread.playback);
+        assert!(playback.ready.load(Acquire));
+        assert!(playback.output_suspended.load(Acquire));
+        assert!(!playback.active.load(Acquire));
+        assert_eq!(playback.timeline_frames(), 0);
+        inner.eager.store_clip(output, worker);
+        playback
+    };
+
+    let before = state.eager.stats();
+    state.lock_inner().eager.focus_clip(Some(clip));
+    let parked = await_clip(before);
+    let generation = parked.seek_generation.load(Acquire);
+    preview_authored_inner(AuthoredPreview::Clip(clip), base, false, state).unwrap();
+    {
+        let inner = state.lock_inner();
+        let playing = &inner.audio.audition_render.as_ref().unwrap().playback;
+        assert!(Arc::ptr_eq(&parked, playing));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state.lock_inner().audio.heard_audition_peak() < 0.01 {
+        assert!(Instant::now() < deadline, "the prepared clip never sounded");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(parked.seek_generation.load(Acquire), generation);
+    state.lock_inner().retire_authored_audition();
+    drop(parked);
+
+    let before = state.eager.stats();
+    {
+        let mut inner = state.lock_inner();
+        inner.eager.preview_finished();
+        inner.eager.preview_finished();
+    }
+    assert_eq!(state.eager.stats().queued, before.queued + 1);
+    let previous_output = Arc::downgrade(&await_clip(before));
+    let before = state.eager.stats();
+    {
+        let mut inner = state.lock_inner();
+        let old = inner.audio.authored_preview_output();
+        let rate = if old.0.sample_rate == 16_000 {
+            8_000
+        } else {
+            16_000
+        };
+        inner.change_audio_output(|audio| {
+            audio.set_audio_io(AudioSelection {
+                sample_rate: Some(rate),
+                ..AudioSelection::default()
+            })
+        });
+        let output = inner.audio.authored_preview_output();
+        assert_ne!(old, output);
+        assert!(base.matches(&inner));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while previous_output.strong_count() > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the old output kept its prepared clip"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let previous_document = Arc::downgrade(&await_clip(before));
+    {
+        let mut inner = state.lock_inner();
+        crate::commands::install_clip_project(
+            &mut inner,
+            replacement.to_path_buf(),
+            Candidate::parse(source.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+        let output = inner.audio.authored_preview_output();
+        assert!(!base.matches(&inner));
+        assert!(inner.eager.take_clip(clip, &output).is_none());
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while previous_document.strong_count() > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the replaced document kept its prepared clip"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
 fn audition_range_refuses_the_same_windows_as_render_range() {
     let state = render_state();
     let dir = output_dir("audition-refused");
@@ -3059,4 +3357,92 @@ fn audio_requests_never_adopt_a_replacement_project_directory() {
     assert!(output.exists());
     assert!(capture_offline_snapshot(&state, None, &Default::default()).is_ok());
     crate::commands::plugin_host::prepare_clap_playback(&state).unwrap();
+}
+
+/// Exercise the full client path, including authored row selection, the
+/// application cache, encoding, scratch publication and the agent attachment.
+#[test]
+#[ignore = "release timing probe for the mixed reference arrangement"]
+fn prepared_master_listening_cost() {
+    use crate::commands::{AuditionChannel, RangeRequest, audition_range_for_agent};
+    use crate::state::clip_document::Candidate;
+    use std::time::Instant;
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+    let fixtures = root.join("crates/oc-engine/tests/fixtures");
+    let source = std::fs::read_to_string(root.join("benchmarks/session-20tracks.ocp"))
+        .unwrap()
+        .replace(
+            "../crates/oc-engine/tests/fixtures/sampler/tone.flac",
+            "tone.flac",
+        );
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        fixtures.join("sampler/tone.flac"),
+        dir.path().join("tone.flac"),
+    )
+    .unwrap();
+    let state = AppState::new();
+    {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        inner.audio.sample_rate = 48_000;
+        inner.audio.soundfont_path =
+            Some(fixtures.join("minimal-test.sf2").canonicalize().unwrap());
+        inner.eager.configure(false);
+        crate::commands::install_clip_project(
+            &mut inner,
+            dir.path().join("Reference.ocp"),
+            Candidate::parse(source).unwrap(),
+            true,
+        )
+        .unwrap();
+    }
+    let listen = |start: f64| {
+        let now = Instant::now();
+        let result = audition_range_for_agent(
+            None,
+            RangeRequest {
+                start_s: Some(start),
+                end_s: Some(start + 0.25),
+                ..Default::default()
+            },
+            AuditionChannel::Mono,
+            16_000,
+            &state,
+            false,
+        )
+        .unwrap();
+        let elapsed = now.elapsed();
+        let path = std::path::Path::new(&result.path);
+        std::fs::remove_file(path).unwrap();
+        let _ = std::fs::remove_file(crate::render_grid::sidecar_path(path));
+        assert_eq!(result.tracks.len(), 20);
+        assert!(!result.audio.base64.is_empty());
+        elapsed
+    };
+    // This explicit foreground request makes the kit and bank available.
+    eprintln!("First master request {:?}", listen(0.0));
+    let mut worst = Duration::ZERO;
+    for start in [0.0, 54.0, 27.0, 8.0] {
+        let now = Instant::now();
+        let before = state.eager.stats();
+        if start > 0.0 {
+            crate::commands::transport::seek_inner(start * 2.0, &state).unwrap();
+        }
+        while state.eager.stats().published == before.published {
+            let stats = state.eager.stats();
+            assert!(
+                now.elapsed() < Duration::from_secs(30) && stats.refused == before.refused,
+                "{start}s failed to prepare {stats:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let preparation = now.elapsed();
+        let elapsed = listen(start);
+        assert_eq!(state.eager.stats().hits, before.hits + 1);
+        worst = worst.max(elapsed);
+        eprintln!("{start}s preparation {preparation:?}, listening {elapsed:?}");
+    }
+    eprintln!("Slowest prepared listening command {worst:?}");
 }
