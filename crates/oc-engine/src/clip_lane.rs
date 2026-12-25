@@ -52,7 +52,7 @@ impl ClipLane {
     }
 
     /// A muted clip's lane: it keeps its index and name but mixes nothing.
-    fn muted(clip: &AudioClip, track: usize) -> Self {
+    pub(crate) fn muted(clip: &AudioClip, track: usize) -> Self {
         Self {
             audio: PlacementMix {
                 name: clip.name.clone(),
@@ -295,6 +295,11 @@ impl Drop for PendingClips {
 }
 
 impl ClipLanes {
+    #[cfg(feature = "plugin-host")]
+    pub(crate) fn from_resident_lane(lane: ClipLane) -> Self {
+        Self::with_lanes(vec![lane], None, None)
+    }
+
     /// Resolve and preload every clip through the shared media caches.
     pub fn load(project: &Project, sample_rate: u32, root: Option<&Path>) -> Result<Self, String> {
         Self::load_with_caches(
@@ -631,7 +636,7 @@ impl ClipLanes {
         Ok(demand == NO_CLIP_DEMAND)
     }
 
-    fn destination(project: &Project, clip: &AudioClip) -> Result<usize, String> {
+    pub(crate) fn destination(project: &Project, clip: &AudioClip) -> Result<usize, String> {
         project
             .tracks
             .iter()

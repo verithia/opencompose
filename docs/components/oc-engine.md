@@ -417,6 +417,21 @@ A foreground preview consumes that ring and continues from the same DSP
 state. Changing the definition, document or output retires the producer.
 Stopping or draining the preview can queue one more preparation.
 
+A sample definition may supply one local WAV or FLAC from the project's
+pinned directory. The idle worker limits the file to 4 MiB, 384,000 native
+frames and 240,000 project-rate frames. It reuses the resident media cache
+by file identity and version. A cold read uses the authorized file handle
+and the same packet decoder, slice, resampler and playback plan as playback.
+A prepared producer receives those lanes directly. A changed source, a
+link outside the project, an unsupported transform or a budget miss leaves
+preparation to the foreground path. Editor focus never requests a new grant.
+
+For an absolute source outside the project, a foreground render of this
+document must already have captured the decoded audio. The idle worker
+borrows a resident, unprocessed slice only when its project root, source
+version, sample rate and any resampling quality match. A process-wide
+cache hit alone cannot authorize a new file.
+
 Master preparation keeps a bounded stereo window. You can check readiness
 with `RenderCache::has_cached_audition_range` or read the samples with
 `RenderCache::probe_audition_range`. A miss leaves the resident window

@@ -1585,6 +1585,14 @@ struct RenderState {
     correlation: Correlation,
 }
 
+/// A parked definition already owns the decoded PCM. Loading from its path
+/// again would both duplicate work and race replacement of the file.
+enum ClipLoad {
+    Immediate,
+    Progressive(u64),
+    Prepared(Box<ClipLanes>),
+}
+
 impl RenderState {
     fn new(sample_rate: u32) -> Self {
         Self {
@@ -1794,7 +1802,8 @@ impl RenderState {
             return Ok(());
         }
         let previous_root = std::mem::replace(&mut self.root, root);
-        let result = self.replace_project(project, soundfont_path, Some(cursor), None);
+        let result =
+            self.replace_project(project, soundfont_path, ClipLoad::Progressive(cursor), None);
         if result.is_err() {
             self.root = previous_root;
         }
@@ -1802,7 +1811,12 @@ impl RenderState {
     }
 
     fn load_project(&mut self, project: &Project, soundfont_path: PathBuf) -> Result<(), String> {
-        self.replace_project(Cow::Borrowed(project), soundfont_path, None, None)
+        self.replace_project(
+            Cow::Borrowed(project),
+            soundfont_path,
+            ClipLoad::Immediate,
+            None,
+        )
     }
 
     /// Rebuild internal state from a new project.
@@ -1810,7 +1824,7 @@ impl RenderState {
         &mut self,
         project: Cow<'_, Project>,
         soundfont_path: PathBuf,
-        progressive_cursor: Option<u64>,
+        clips: ClipLoad,
         preview_timing: Option<track_preview::PreviewTiming>,
     ) -> Result<(), String> {
         // Build a replacement completely before publishing it. No partial track
@@ -1846,13 +1860,9 @@ impl RenderState {
             .spectrum_target
             .clone_from(&self.spectrum_target);
         let chain_latency = self.chain_latency_frames.load(Ordering::Acquire);
-        if let Err(error) = replacement.build_project(
-            &project,
-            soundfont_path,
-            progressive_cursor,
-            self,
-            &mut reuse,
-        ) {
+        if let Err(error) =
+            replacement.build_project(&project, soundfont_path, clips, self, &mut reuse)
+        {
             self.meter_hub = replacement.meter_hub.take();
             self.block_workers = replacement.block_workers.take();
             self.meter_input_peaks = std::mem::take(&mut replacement.meter_input_peaks);
@@ -1884,7 +1894,7 @@ impl RenderState {
         &mut self,
         project: &Project,
         soundfont_path: PathBuf,
-        progressive_cursor: Option<u64>,
+        clips: ClipLoad,
         previous: &mut Self,
         reuse: &mut source_reuse::SourceReuse,
     ) -> Result<(), String> {
@@ -1897,7 +1907,12 @@ impl RenderState {
         }
         #[cfg(test)]
         let phase = std::time::Instant::now();
-        let worker_options = crate::gui_settings::load().worker_options();
+        let worker_options = if matches!(clips, ClipLoad::Prepared(_)) {
+            // Speculation runs a single bounded producer, even on large hosts.
+            oc_engine::render_parallel::RenderWorkerOptions::new(std::num::NonZeroUsize::MIN)
+        } else {
+            crate::gui_settings::load().worker_options()
+        };
         self.worker_options = worker_options;
         let preset_definitions = &project.presets;
         let resolved = oc_dsl::preset::resolve_cow(project)?;
@@ -2049,18 +2064,28 @@ impl RenderState {
             .max(self.sample_rate as u64)
             .max(declared_frames);
 
-        if let Some(cursor) = progressive_cursor {
-            self.clip_lanes = ClipLanes::load_progressively_for_tracks(
-                project,
-                self.sample_rate,
-                self.root.as_deref(),
-                cursor,
-                self.preview_timing
-                    .as_ref()
-                    .map(track_preview::PreviewTiming::track_mask),
-            )?;
-            self.clip_media = self.clip_lanes.identities();
-        }
+        let immediate = matches!(clips, ClipLoad::Immediate);
+        let progressive_cursor = match clips {
+            ClipLoad::Immediate => None,
+            ClipLoad::Prepared(lanes) => {
+                self.clip_lanes = *lanes;
+                self.clip_media = self.clip_lanes.identities();
+                None
+            }
+            ClipLoad::Progressive(cursor) => {
+                self.clip_lanes = ClipLanes::load_progressively_for_tracks(
+                    project,
+                    self.sample_rate,
+                    self.root.as_deref(),
+                    cursor,
+                    self.preview_timing
+                        .as_ref()
+                        .map(track_preview::PreviewTiming::track_mask),
+                )?;
+                self.clip_media = self.clip_lanes.identities();
+                Some(cursor)
+            }
+        };
 
         // Split events by track (store indices for efficiency)
         self.events_by_track = vec![Vec::new(); source_project.tracks.len()];
@@ -2382,7 +2407,7 @@ impl RenderState {
         #[cfg(test)]
         let phase = std::time::Instant::now();
 
-        if progressive_cursor.is_none() {
+        if immediate {
             self.clip_lanes = ClipLanes::load(project, self.sample_rate, self.root.as_deref())?;
             self.clip_media = self.clip_lanes.identities();
         }
@@ -4547,14 +4572,22 @@ fn render_loop(
                     state.clear_seek_history(&playback.first_block);
                     let loaded = state
                         .refresh_clip_gains(*project, &soundfont_path, root.as_deref())
-                        .and_then(|remaining| match remaining {
-                            None => Ok(()),
-                            Some(project) => state.load_project_from(
-                                Cow::Owned(project),
-                                soundfont_path,
-                                root,
-                                prepare_from,
-                            ),
+                        .and_then(|remaining| {
+                            match (remaining, prime.as_mut().and_then(|p| p.lanes.take())) {
+                                (None, _) => Ok(()),
+                                (Some(project), Some(lanes)) => state.replace_project(
+                                    Cow::Owned(project),
+                                    soundfont_path,
+                                    ClipLoad::Prepared(lanes),
+                                    None,
+                                ),
+                                (Some(project), None) => state.load_project_from(
+                                    Cow::Owned(project),
+                                    soundfont_path,
+                                    root,
+                                    prepare_from,
+                                ),
+                            }
                         });
                     if let Err(error) = loaded {
                         log::error!("[render_thread] Project load failed: {error}");

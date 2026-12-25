@@ -17,13 +17,8 @@ use crate::render_parallel::RenderWorkerOptions;
 
 mod admit;
 pub(crate) use admit::bounded_score_witness;
-
-/// Qualify a disposable streaming clip and pin any ready automatic OpenSynth
-/// trims on its private score. A miss leaves the score untouched. Speculative
-/// streaming uses only self-contained native sources and completed trims.
-pub fn prepare_clip_stream(project: &mut Project, sample_rate: u32) -> bool {
-    admit::clip_stream(project, sample_rate, crate::loudness::ready_native_trim)
-}
+mod clip_stream;
+pub use clip_stream::{ClipMediaWitness, ClipResourceRoot, PreparedClipStream};
 #[cfg(test)]
 mod tests;
 

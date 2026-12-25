@@ -10,6 +10,7 @@ static RESERVED: AtomicBool = AtomicBool::new(false);
 
 pub(super) struct Prime {
     first: SyncSender<()>,
+    pub(super) lanes: Option<Box<ClipLanes>>,
 }
 
 impl Drop for Prime {
@@ -40,6 +41,7 @@ impl RenderThreadHandle {
     /// thread until promotion or exit, even after an asynchronous shutdown.
     pub(crate) fn prime_clip(
         project: Project,
+        lanes: ClipLanes,
         sample_rate: u32,
         end_frame: u64,
         cancel: &CancelToken,
@@ -53,7 +55,15 @@ impl RenderThreadHandle {
             return None;
         }
         let (first, ready) = std::sync::mpsc::sync_channel(1);
-        let thread = Self::spawn_worker(sample_rate, None, None, Startup::Clip(Prime { first }));
+        let thread = Self::spawn_worker(
+            sample_rate,
+            None,
+            None,
+            Startup::Clip(Prime {
+                first,
+                lanes: Some(Box::new(lanes)),
+            }),
+        );
         thread
             .try_send(RenderCommand::ProjectChanged {
                 root: None,

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, Weak};
 use crate::audio::AuditionWorker;
 use oc_dsl::authored::ClipId;
 use oc_dsl::timing::ProjectClock;
-use oc_engine::eager::{EagerAuditions, EagerInput, EagerTarget};
+use oc_engine::eager::{ClipMediaWitness, EagerAuditions, EagerInput, EagerTarget};
 
 use super::AppStateInner;
 use crate::audio::PlaybackState;
@@ -17,6 +17,7 @@ struct PrimedClip {
     revision: u64,
     output: Output,
     worker: AuditionWorker,
+    media: ClipMediaWitness,
 }
 
 // Bound reparsing and lowering before the worker allocates an offline graph.
@@ -242,21 +243,31 @@ impl EagerDocument {
         self.enabled && self.focus == Some(id) && self.revision() == revision
     }
 
-    pub(crate) fn store_clip(&mut self, output: Output, worker: AuditionWorker) {
+    pub(crate) fn store_clip(
+        &mut self,
+        output: Output,
+        worker: AuditionWorker,
+        media: ClipMediaWitness,
+    ) {
         *self.authority.primed.lock().unwrap() = Some(PrimedClip {
             revision: self.revision(),
             output,
             worker,
+            media,
         });
     }
 
-    pub(crate) fn take_clip(&mut self, id: ClipId, output: &Output) -> Option<AuditionWorker> {
+    pub(crate) fn take_clip(
+        &mut self,
+        id: ClipId,
+        output: &Output,
+    ) -> Option<(AuditionWorker, ClipMediaWitness)> {
         if self.focus != Some(id) {
             return None;
         }
         let ready = self.authority.primed.lock().unwrap().take()?;
         (self.clip_is_current(id, ready.revision) && ready.output == *output)
-            .then_some(ready.worker)
+            .then_some((ready.worker, ready.media))
     }
 
     pub(crate) fn pause(&mut self) {

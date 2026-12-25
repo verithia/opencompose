@@ -50,7 +50,7 @@ pub struct MediaKey {
 }
 
 impl MediaKey {
-    fn from_stamp(path: PathBuf, version: oc_audio::bounded_file::FileStamp) -> Self {
+    pub(crate) fn from_stamp(path: PathBuf, version: oc_audio::bounded_file::FileStamp) -> Self {
         let since_epoch = version
             .modified
             .duration_since(UNIX_EPOCH)
@@ -61,6 +61,15 @@ impl MediaKey {
             size: version.length,
             version: Some(version),
         }
+    }
+
+    /// Match a previously admitted source without opening it for data access.
+    #[cfg(feature = "plugin-host")]
+    pub(crate) fn matches_path(&self, path: &Path) -> bool {
+        self.version.is_some_and(|stamp| {
+            path.canonicalize().ok().as_ref() == Some(&self.path)
+                && oc_audio::bounded_file::FileStamp::read_path_metadata(path).ok() == Some(stamp)
+        })
     }
 
     /// Stable string used to derive the on-disk file name.
@@ -100,7 +109,7 @@ pub fn media_key(path: &Path) -> Result<MediaKey, String> {
     Ok(MediaKey::from_stamp(absolute, version))
 }
 
-fn source_window(
+pub(crate) fn source_window(
     native_rate: u32,
     native_frames: usize,
     slice: Option<oc_dsl::ast::AudioSourceSlice>,
@@ -412,6 +421,55 @@ impl MediaCache {
         )?)
     }
 
+    /// Reuse only native resident PCM for a qualified eager source. On a
+    /// cold miss the caller supplies the bounded decode from its own handle.
+    /// The memory index is free during reads, decoding and peak construction.
+    #[cfg(feature = "plugin-host")]
+    pub(crate) fn eager_decoded(
+        &self,
+        key: &MediaKey,
+        max_frames: usize,
+        decode: impl FnOnce() -> Option<audio_clip::DecodedAudio>,
+    ) -> Option<audio_clip::DecodedAudio> {
+        let generation = self.generation.current();
+        let gate = self.decode_gates.for_key(key);
+        let _gate = gate.try_lock().ok()?;
+        let cached = self.inner.try_lock().ok()?.entries.get(key).cloned();
+        if let Some(entry) = cached {
+            if let ClipPcm::Resident(samples) = &entry.pcm
+                && (1..=max_frames).contains(&entry.frames())
+                && (8_000..=192_000).contains(&entry.sample_rate)
+                && samples.iter().all(|sample| sample.is_finite())
+            {
+                return Some(audio_clip::DecodedAudio {
+                    sample_rate: entry.sample_rate,
+                    samples: Arc::clone(samples),
+                });
+            }
+            return None;
+        }
+        let decoded = decode()?;
+        let peaks = PeakPyramid::build(&decoded.samples, decoded.sample_rate).ok()?;
+        let entry = Arc::new(MediaEntry::new(
+            key.clone(),
+            decoded.sample_rate,
+            ClipPcm::Resident(Arc::clone(&decoded.samples)),
+            peaks,
+        ));
+        if entry.native_bytes() <= self.memory_cap
+            && let Some(_commit) = self.generation.accept(generation)
+        {
+            let mut inner = self.lock_inner();
+            inner.stats.decodes += 1;
+            inner.stats.decoded_frames += entry.frames() as u64;
+            *inner.decodes_by_path.entry(key.path.clone()).or_insert(0) += 1;
+            if !inner.entries.contains_key(key) {
+                self.insert_locked(&mut inner, key.clone(), entry);
+            }
+        }
+        Some(decoded)
+    }
+
     fn decode_at_generation(
         &self,
         path: &Path,
@@ -713,6 +771,10 @@ impl MediaCache {
 
     fn insert(&self, key: MediaKey, entry: Arc<MediaEntry>) {
         let mut inner = self.lock_inner();
+        self.insert_locked(&mut inner, key, entry);
+    }
+
+    fn insert_locked(&self, inner: &mut Inner, key: MediaKey, entry: Arc<MediaEntry>) {
         #[cfg(any(feature = "plugin-host", test))]
         inner.validated.remove(&key);
         inner.entries.insert(key.clone(), entry);
@@ -720,7 +782,7 @@ impl MediaCache {
             inner.lru.remove(index);
         }
         inner.lru.push_back(key);
-        self.evict_memory(&mut inner);
+        self.evict_memory(inner);
     }
 
     fn evict_memory(&self, inner: &mut Inner) {
@@ -1106,13 +1168,20 @@ pub(crate) fn ready_decoded(path: &Path) -> Option<Arc<MediaEntry>> {
 /// Borrow resident project-rate PCM from a foreground cache entry without
 /// decoding, converting, loading a spool or waiting behind another request.
 #[cfg(feature = "plugin-host")]
+pub(crate) struct ReadyClipPcm {
+    pub(crate) media: MediaKey,
+    pub(crate) pcm: ClipPcm,
+    pub(crate) native_rate: u32,
+}
+
+#[cfg(feature = "plugin-host")]
 pub(crate) fn try_ready_clip_pcm(
     path: &Path,
     observed: oc_audio::bounded_file::FileStamp,
     rate: u32,
     quality: ResampleQuality,
     clip: &oc_dsl::ast::AudioClip,
-) -> Option<(MediaKey, ClipPcm)> {
+) -> Option<ReadyClipPcm> {
     let cache = SHARED.get()?;
     let absolute = path.canonicalize().ok()?;
     if oc_audio::bounded_file::FileStamp::read_path_metadata(path).ok()? != observed {
@@ -1135,7 +1204,11 @@ pub(crate) fn try_ready_clip_pcm(
             .ok()?
             .peek((rate, quality, window))?
     };
-    pcm.is_resident().then_some((key, pcm))
+    pcm.is_resident().then_some(ReadyClipPcm {
+        media: key,
+        pcm,
+        native_rate: entry.sample_rate,
+    })
 }
 
 /// Process-wide cache used by the render path and the GUI peaks command.

@@ -143,15 +143,27 @@ impl ProjectMedia {
         Ok(root)
     }
 
+    /// Recheck the saved authority only for sources read through that directory.
+    /// Previously captured absolute media carries its own source identity.
+    pub(crate) fn matches_clip(&self, witness: &oc_engine::eager::ClipMediaWitness) -> bool {
+        (!witness.requires_project_root() || self.clip_resource_root().is_some())
+            && witness.is_current()
+    }
+
+    pub(crate) fn clip_resource_root(&self) -> Option<oc_engine::eager::ClipResourceRoot<'_>> {
+        let path = self.path.as_deref()?;
+        Some(oc_engine::eager::ClipResourceRoot {
+            path: nonempty_root(path.parent()?),
+            directory: self.origin.as_ref()?.pinned_resource_directory(path)?,
+        })
+    }
+
     /// Speculation may use an already pinned folder. Recovering a file-only
     /// grant belongs to an explicit playback or render request.
     pub(crate) fn eager_root(&self) -> Option<Option<&Path>> {
         match self.path.as_deref() {
             None => Some(None),
-            Some(path) if self.origin.as_ref()?.names_resource_directory(path) => {
-                Some(Some(nonempty_root(path.parent()?)))
-            }
-            Some(_) => None,
+            Some(_) => self.clip_resource_root().map(|root| Some(root.path)),
         }
     }
 }

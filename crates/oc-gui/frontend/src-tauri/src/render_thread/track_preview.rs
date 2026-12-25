@@ -49,7 +49,12 @@ impl RenderState {
             source_latencies: vec![0; project.tracks.len()],
         });
         let previous_root = std::mem::replace(&mut self.root, root);
-        let result = self.replace_project(project, soundfont_path, Some(start_frame), Some(timing));
+        let result = self.replace_project(
+            project,
+            soundfont_path,
+            super::ClipLoad::Progressive(start_frame),
+            Some(timing),
+        );
         if result.is_err() {
             self.root = previous_root;
         }

@@ -211,7 +211,14 @@ pub(super) fn clip_stream(
             .presets
             .iter()
             .any(|preset| preset.source.as_deref() != Some("builtin"))
-        || !oc_dsl::media::declarations(project).is_empty()
+        || oc_dsl::media::declarations(project)
+            .iter()
+            .any(|declaration| {
+                !matches!(
+                    declaration.subject.owner,
+                    oc_dsl::source_map::SourceOwner::AudioClip(_)
+                )
+            })
     {
         return false;
     }
@@ -221,7 +228,12 @@ pub(super) fn clip_stream(
     };
     let trim_param = crate::loudness::TRIM_PARAM;
     let mut needs_trim = [false; MAX_CLIP_STREAM_PRESETS];
-    for lane in &lanes.tracks().tracks {
+    for (lane, &owner) in lanes.tracks().tracks.iter().zip(&lanes.targets) {
+        if lane.preset.is_none()
+            && crate::render_cache::is_direct_audio_clip_track(&project.tracks[owner])
+        {
+            continue;
+        }
         let Some(index) = project
             .presets
             .iter()
@@ -486,17 +498,29 @@ mod tests {
         )
         .unwrap();
         project.tracks[0].preset = None;
-        assert!(super::super::prepare_clip_stream(&mut project, 8_000));
+        assert!(clip_stream(
+            &mut project,
+            8_000,
+            crate::loudness::ready_native_trim
+        ));
 
         let mut implicit = project.clone();
         implicit.patterns[0].preset = None;
-        assert!(!super::super::prepare_clip_stream(&mut implicit, 8_000));
+        assert!(!clip_stream(
+            &mut implicit,
+            8_000,
+            crate::loudness::ready_native_trim
+        ));
 
         let placement = project.tracks[0].pattern_clips().next().unwrap().clone();
         for _ in 0..MAX_CLIP_STREAM_LANES {
             project.tracks[0].push_pattern_clip(placement.clone());
         }
-        assert!(!super::super::prepare_clip_stream(&mut project, 8_000));
+        assert!(!clip_stream(
+            &mut project,
+            8_000,
+            crate::loudness::ready_native_trim
+        ));
     }
 
     #[test]
@@ -511,12 +535,20 @@ mod tests {
 "#,
         )
         .unwrap();
-        assert!(super::super::prepare_clip_stream(&mut project, 8_000));
+        assert!(clip_stream(
+            &mut project,
+            8_000,
+            crate::loudness::ready_native_trim
+        ));
         project.presets[0].params.push((
             "layer.kick.0.sample".into(),
             ParamValue::String("kick.wav".into()),
         ));
-        assert!(!super::super::prepare_clip_stream(&mut project, 8_000));
+        assert!(!clip_stream(
+            &mut project,
+            8_000,
+            crate::loudness::ready_native_trim
+        ));
     }
 
     #[test]
@@ -542,7 +574,11 @@ mod tests {
         let trim_param = crate::loudness::TRIM_PARAM;
         project.tracks[1].engine_params = Some(vec![(trim_param.into(), ParamValue::Number(2.0))]);
         assert!(clip_stream(&mut project, 8_000, ready_trim));
-        assert!(super::super::prepare_clip_stream(&mut project, 8_000));
+        assert!(clip_stream(
+            &mut project,
+            8_000,
+            crate::loudness::ready_native_trim
+        ));
         assert_eq!(project.presets[1].params, original.presets[1].params);
         for (index, expected_trim) in [(0, -3.0_f64), (1, 2.0_f64)] {
             let params = crate::preset::builtin_track_params_at(

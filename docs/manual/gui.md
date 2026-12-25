@@ -289,6 +289,12 @@ To hear the range on the timeline, right-click the audio placement and choose
 **Preview this placement**. To hear the clip from its start, open the Clip
 Editor and choose **Preview clip**. **Space** pauses and resumes the preview.
 
+The editor can prepare short WAV and FLAC samples from the project folder
+while idle. Samples stored elsewhere can reuse audio already rendered in
+this project. Muting a track affects its timeline placements. You can still
+preview the sample itself. If you replace the file, the next preview checks
+the new source before playing.
+
 To change speed or pitch, double-click the clip or choose **Speed and pitch…**
 from its menu:
 

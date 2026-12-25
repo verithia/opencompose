@@ -38,7 +38,8 @@ pub(super) struct PreviewWindow {
 pub(super) fn project_window(
     input: &Project,
     selection: super::AuthoredPreview,
-    media: Option<&ProjectMedia>,
+    root: Option<&std::path::Path>,
+    saved: bool,
     cancel: &CancelToken,
     sample_rate: u32,
 ) -> Result<PreviewWindow, String> {
@@ -58,11 +59,11 @@ pub(super) fn project_window(
         input,
         track.as_slice(),
         placement.as_slice(),
-        media.and_then(ProjectMedia::root),
+        root,
         Some(cancel),
     )
     .map_err(|error| match error {
-        oc_engine::clip_preview::Error::ResourceRoot if media.is_some_and(|m| m.path.is_some()) => {
+        oc_engine::clip_preview::Error::ResourceRoot if saved => {
             ProjectMedia::MISSING_FOLDER.to_owned()
         }
         other => other.to_string(),
@@ -104,7 +105,7 @@ pub(crate) fn schedule_clip_preview(
             && !inner.audio.audition_blocks_recording()
             && inner.audio.playback_state != crate::audio::PlaybackState::Playing
     };
-    let (project, output) = {
+    let (project, output, media, worker) = {
         let inner = state.try_lock().map_err(|_| Busy)?;
         if !current(&inner) {
             return Err(Snapshot);
@@ -112,6 +113,8 @@ pub(crate) fn schedule_clip_preview(
         (
             inner.authored.as_ref().ok_or(Snapshot)?.project.clone(),
             inner.audio.authored_preview_output(),
+            ProjectMedia::capture(&inner),
+            inner.eager.worker.clone(),
         )
     };
     let rate = output.0.sample_rate;
@@ -122,22 +125,27 @@ pub(crate) fn schedule_clip_preview(
     {
         return Err(Score);
     }
-    // No folder authority is acquired by editor focus. Clips with external
-    // media still use the foreground streaming path when pressed.
-    let mut preview = project_window(
+    // Only an explicit press may request access to a missing folder.
+    let root = media.clip_resource_root();
+    let preview = project_window(
         &project,
         super::AuthoredPreview::Clip(id),
-        None,
+        root.as_ref().map(|r| r.path),
+        media.path.is_some(),
         cancel,
         rate,
     )
     .map_err(|_| Score)?;
-    if preview.start != 0 || !oc_engine::eager::prepare_clip_stream(&mut preview.score, rate) {
+    if preview.start != 0 {
         return Err(Score);
     }
-    let score =
-        oc_engine::block_source::prepare_project(&preview.score, None).map_err(|_| Score)?;
-    let thread = RenderThreadHandle::prime_clip(score, rate, preview.end, cancel).ok_or(Render)?;
+    let prepared = worker.prepare_clip_stream(preview.score, rate, root, cancel)?;
+    let thread =
+        RenderThreadHandle::prime_clip(prepared.project, prepared.lanes, rate, preview.end, cancel)
+            .ok_or(Render)?;
+    if !media.matches_clip(&prepared.media) {
+        return Err(EagerRefusal::Media);
+    }
     let mut inner = state.try_lock().map_err(|_| Busy)?;
     if !current(&inner) || inner.audio.authored_preview_output() != output {
         return Err(Snapshot);
@@ -150,6 +158,7 @@ pub(crate) fn schedule_clip_preview(
             end_frame: Some(preview.end),
             primed: true,
         },
+        prepared.media,
     );
     Ok(())
 }

@@ -89,6 +89,26 @@ impl BoundedRegularFile {
         Self::check(open_regular_no_follow(path)?, limit)
     }
 
+    /// Open under a directory authority already pinned by the caller. Only
+    /// normal relative path components are allowed.
+    pub fn open_beneath_directory(
+        root: &Path,
+        directory: &File,
+        relative: &Path,
+        limit: usize,
+    ) -> Result<Self, ReadError> {
+        if !root.is_absolute()
+            || relative.as_os_str().is_empty()
+            || relative.components().count() > 32
+            || !relative
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err(ReadError::Invalid("invalid local media path".into()));
+        }
+        Self::check(beneath::open(root, directory, relative)?, limit)
+    }
+
     fn check(file: File, limit: usize) -> Result<Self, ReadError> {
         let metadata = file.metadata()?;
         if metadata.len() >= checked_read_limit(limit)? {
@@ -135,6 +155,8 @@ impl BoundedRegularFile {
         Ok((bytes, self.file))
     }
 }
+
+mod beneath;
 
 /// Open a regular file without following a final symlink. Unix checks the
 /// opened handle after a nonblocking open, so a special file cannot stall it.
