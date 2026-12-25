@@ -323,6 +323,14 @@ impl Compressor {
         (slope * gain).clamp(0.0, self.range_db)
     }
 
+    fn target_gr_db(&self, key: f64, below_knee: f64) -> f64 {
+        if key <= below_knee {
+            0.0
+        } else {
+            self.static_gr_db(linear_to_db(key))
+        }
+    }
+
     fn latency_frames(&self) -> usize {
         if self.reserve_lookahead {
             return self.delay_l.len() - 1;
@@ -363,6 +371,19 @@ impl Compressor {
         let hold_seconds = self.hold_ms * 0.001;
         let rms_target = self.rms_target_blend();
         let detector_fade_step = dt / DETECTOR_FADE_S;
+        // Only bypass the logarithm well inside the zero-gain-reduction
+        // region. Leave the knee and its boundary to the exact dB curve.
+        let below_knee = db_to_linear(self.threshold_db - self.knee_db * 0.5 - 1.0);
+        let attack_step = 1.0 - self.attack_coeff;
+        let mut detector_pos = (self.delay_pos + ring_len - detector_delay) % ring_len;
+        let mut audio_pos = (self.delay_pos + ring_len - audio_delay) % ring_len;
+        let advance = |position| {
+            if position + 1 == ring_len {
+                0
+            } else {
+                position + 1
+            }
+        };
         let len = buffer.len();
         let mut i = 0;
         self.detector_started |= len != 0;
@@ -405,7 +426,6 @@ impl Compressor {
             self.delay_l[self.delay_pos] = buffer[i];
             self.delay_r[self.delay_pos] = buffer[i + 1];
 
-            let detector_pos = (self.delay_pos + ring_len - detector_delay) % ring_len;
             let raw_l = (self.key_l[detector_pos] as f64).abs();
             let raw_r = (self.key_r[detector_pos] as f64).abs();
             for (channel, raw) in [raw_l, raw_r].into_iter().enumerate() {
@@ -446,13 +466,19 @@ impl Compressor {
             let key_l = level_l + link * (peak - level_l);
             let key_r = level_r + link * (peak - level_r);
 
-            let audio_pos = (self.delay_pos + ring_len - audio_delay) % ring_len;
             let dry_l = self.delay_l[audio_pos] as f64;
             let dry_r = self.delay_r[audio_pos] as f64;
 
+            let target_l = self.target_gr_db(key_l, below_knee);
+            // Even the fully linked expression can round differently on
+            // each channel. Share the curve only for equal computed keys.
+            let target_r = if key_l == key_r {
+                target_l
+            } else {
+                self.target_gr_db(key_r, below_knee)
+            };
             let mut gr = [0.0_f64; 2];
-            for (channel, key) in [key_l, key_r].into_iter().enumerate() {
-                let target = self.static_gr_db(linear_to_db(key));
+            for (channel, target) in [target_l, target_r].into_iter().enumerate() {
                 let current = self.fast[channel] + self.slow[channel];
                 if target > 0.005 {
                     self.sustain_ms[channel] = (self.sustain_ms[channel] + dt * 1000.0).min(2000.0);
@@ -460,7 +486,7 @@ impl Compressor {
                     self.sustain_ms[channel] = 0.0;
                 }
                 if target > current {
-                    let next = current + (target - current) * (1.0 - self.attack_coeff);
+                    let next = current + (target - current) * attack_step;
                     self.fast[channel] = next * FAST_SHARE;
                     self.slow[channel] = next * (1.0 - FAST_SHARE);
                     self.hold_remaining[channel] = hold_seconds;
@@ -481,17 +507,19 @@ impl Compressor {
             self.last_gr_db = gr[0].max(gr[1]);
 
             let gain_l = db_to_linear(-gr[0]) * makeup_lin;
-            let gain_r = db_to_linear(-gr[1]) * makeup_lin;
+            let gain_r = if gr[0] == gr[1] {
+                gain_l
+            } else {
+                db_to_linear(-gr[1]) * makeup_lin
+            };
             let wet_l = dry_l * (1.0 + self.mix * (gain_l - 1.0));
             let wet_r = dry_r * (1.0 + self.mix * (gain_r - 1.0));
             buffer[i] = wet_l as f32;
             buffer[i + 1] = wet_r as f32;
 
-            self.delay_pos = if self.delay_pos + 1 == ring_len {
-                0
-            } else {
-                self.delay_pos + 1
-            };
+            self.delay_pos = advance(self.delay_pos);
+            detector_pos = advance(detector_pos);
+            audio_pos = advance(audio_pos);
             i += 2;
         }
     }
@@ -1091,6 +1119,32 @@ mod tests {
         c.set_param("release_plain", 0.4);
         c.set_param("knee", 0.0);
         c
+    }
+
+    #[test]
+    fn quiet_detector_shortcut_preserves_the_exact_knee_curve() {
+        let mut c = Compressor::new(SR);
+        for threshold in [-60.0, -17.0, 0.0] {
+            c.set_param("threshold", threshold);
+            for knee in [0.0, 1e-7, 6.0, 72.0] {
+                c.set_param("knee", knee);
+                let below_knee = db_to_linear(c.threshold_db - c.knee_db * 0.5 - 1.0);
+                let keys = [
+                    0.0,
+                    below_knee.next_down(),
+                    below_knee,
+                    below_knee.next_up(),
+                ];
+                let levels = (-2000..=100).map(|i| db_to_linear(f64::from(i) * 0.1));
+                for key in keys.into_iter().chain(levels) {
+                    let expected = c.static_gr_db(linear_to_db(key));
+                    assert_eq!(
+                        c.target_gr_db(key, below_knee).to_bits(),
+                        expected.to_bits()
+                    );
+                }
+            }
+        }
     }
 
     /// Sine starting at a crest so the detector sees the full step at sample 0.

@@ -90,12 +90,14 @@ impl StereoDelay {
         }
     }
 
-    fn tap(buffer: &[f32], write_pos: usize, whole: usize, fraction: f32) -> f32 {
-        let length = buffer.len();
-        let index = (write_pos + length - whole) % length;
+    fn tap(buffer: &[f32], index: usize, fraction: f32) -> f32 {
         let near = buffer[index];
         if fraction != 0.0 {
-            let far = buffer[if index == 0 { length - 1 } else { index - 1 }];
+            let far = buffer[if index == 0 {
+                buffer.len() - 1
+            } else {
+                index - 1
+            }];
             near + (far - near) * fraction
         } else {
             near
@@ -200,12 +202,23 @@ impl StereoDelay {
         let (left, right) = self.tap_lengths(transport);
         let (whole_l, fraction_l) = self.read_position(left);
         let (whole_r, fraction_r) = self.read_position(right);
+        // Tap offsets are fixed for the block. Resolve them once, then advance
+        // each read head with the write head through the same ring.
+        let mut read_l = (self.write_pos + max_len - whole_l) % max_len;
+        let mut read_r = (self.write_pos + max_len - whole_r) % max_len;
+        let advance = |position| {
+            if position + 1 == max_len {
+                0
+            } else {
+                position + 1
+            }
+        };
 
         for frame in buffer.chunks_exact_mut(2) {
             let in_l = frame[0];
             let in_r = frame[1];
-            let del_l = Self::tap(&self.buf_l, self.write_pos, whole_l, fraction_l);
-            let del_r = Self::tap(&self.buf_r, self.write_pos, whole_r, fraction_r);
+            let del_l = Self::tap(&self.buf_l, read_l, fraction_l);
+            let del_r = Self::tap(&self.buf_r, read_r, fraction_r);
 
             let (input_l, input_r) = if self.routing == DelayRouting::Mono {
                 let mono = in_l * 0.5 + in_r * 0.5;
@@ -237,7 +250,9 @@ impl StereoDelay {
             frame[0] = in_l * dry + output_l * wet;
             frame[1] = in_r * dry + output_r * wet;
 
-            self.write_pos = (self.write_pos + 1) % max_len;
+            self.write_pos = advance(self.write_pos);
+            read_l = advance(read_l);
+            read_r = advance(read_r);
         }
     }
 }

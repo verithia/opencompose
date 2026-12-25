@@ -91,6 +91,47 @@ fn delay_tempo_and_reset_reuse_storage_with_fractional_taps() {
 }
 
 #[test]
+fn changing_fractional_taps_match_history_across_ring_wraps() {
+    let mut delay = StereoDelay::new(RATE);
+    delay.set_param("interpolate", 1.0);
+    delay.set_param("mix", 1.0);
+    delay.set_param("feedback", 0.0);
+    let original: Vec<f32> = (0..9_000)
+        .map(|i| ((i * 31 % 127) + 1) as f32 / 128.0)
+        .collect();
+    let mut output = original.clone();
+    let block_frames = 113;
+    for (block, samples) in output.chunks_mut(block_frames * 2).enumerate() {
+        let (left, right) = if block.is_multiple_of(2) {
+            ((2, 0.5_f32), (16, 0.75_f32))
+        } else {
+            ((17, 0.25_f32), (1, 0.0_f32))
+        };
+        delay.set_param("time_l", f64::from(left.0) + f64::from(left.1));
+        delay.set_param("time_r", f64::from(right.0) + f64::from(right.1));
+        assert_eq!(
+            oc_test_support::operations(|| delay.process(samples, RATE)),
+            0
+        );
+        for (frame, values) in samples.as_chunks::<2>().0.iter().enumerate() {
+            let at = block * block_frames + frame;
+            for (channel, (whole, fraction)) in [left, right].into_iter().enumerate() {
+                let sample_at = |age| {
+                    at.checked_sub(age)
+                        .map_or(0.0, |i| original[i * 2 + channel])
+                };
+                let near = sample_at(whole as usize);
+                let far = sample_at(whole as usize + 1);
+                assert_eq!(
+                    values[channel].to_bits(),
+                    (near + (far - near) * fraction).to_bits()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn delay_feedback_filter_changes_repeats_and_clears_on_reset() {
     const SR: u32 = 8_000;
     const TAP: usize = 400;
