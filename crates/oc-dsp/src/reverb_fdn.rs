@@ -689,7 +689,70 @@ impl DelayLine {
     fn read_delay(&self, delay: usize) -> f32 {
         let len = self.buffer.len();
         let delay = delay.min(len - 1);
-        self.buffer[(self.pos + len - 1 - delay) % len]
+        let index = self.pos + len - 1 - delay;
+        self.buffer[if index < len { index } else { index - len }]
+    }
+}
+
+struct EarlyReflections {
+    history: Vec<[f32; 2]>,
+    pos: usize,
+    taps: [(usize, [f32; 2]); ER_TAPS.len()],
+}
+
+impl EarlyReflections {
+    fn new(sample_rate: f64) -> Self {
+        let max_delay = ER_TAPS
+            .iter()
+            .map(|&(delay_ms, _, _)| Self::delay(delay_ms as f64, sample_rate))
+            .max()
+            .unwrap_or(0);
+        Self {
+            history: vec![[0.0; 2]; 2 * (max_delay + 1)],
+            pos: 0,
+            taps: [(0, [0.0; 2]); ER_TAPS.len()],
+        }
+    }
+
+    fn delay(ms: f64, sample_rate: f64) -> usize {
+        (((ms * 0.001 * sample_rate).round() as i64) - 1).max(1) as usize
+    }
+
+    fn configure(&mut self, shift_ms: f64, sample_rate: f64, gain_scale: f32) {
+        let max_delay = self.history.len() / 2 - 1;
+        for (&(delay_ms, left, right), tap) in ER_TAPS.iter().zip(&mut self.taps) {
+            let shifted_ms = (delay_ms as f64 - shift_ms).max(0.1);
+            let delay = Self::delay(shifted_ms, sample_rate);
+            *tap = (
+                max_delay.saturating_sub(delay),
+                [left * gain_scale, right * gain_scale],
+            );
+        }
+    }
+
+    fn process(&mut self, input: [f32; 2]) -> [f32; 2] {
+        let len = self.history.len() / 2;
+        let newest = self.pos + len;
+        self.history[self.pos] = input;
+        self.history[newest] = input;
+        // Mirroring the ring keeps every tap in one contiguous stereo window.
+        let window = &self.history[self.pos + 1..=newest];
+        self.pos += 1;
+        if self.pos == len {
+            self.pos = 0;
+        }
+        let mut sum = [0.0; 2];
+        for &(offset, [left, right]) in &self.taps {
+            let frame = window[offset];
+            sum[0] += frame[0] * left;
+            sum[1] += frame[1] * right;
+        }
+        sum
+    }
+
+    fn clear(&mut self) {
+        self.history.fill([0.0; 2]);
+        self.pos = 0;
     }
 }
 
@@ -862,10 +925,9 @@ impl<const N: usize> Tank<N> {
         for value in &mut feedback {
             *value *= self.scale;
         }
+        let injection = input * self.input_gain;
         for (line, &feedback) in self.lines.iter_mut().zip(feedback.iter()) {
-            // Input injection follows the per-line decay gain; the exponent is
-            // calibrated to the measured short-Space RT60.
-            let value = input * self.input_gain * line.gain.powf(0.8) + feedback;
+            let value = injection * line.input_gain + feedback;
             line.line.write(if value.abs() < DENORMAL_FLOOR {
                 0.0
             } else {
@@ -1037,8 +1099,7 @@ pub struct ReverbFdn {
     tank16: [Tank<FDN_LINES>; 2],
     tank2: [Tank<TANK_LINES>; 2],
     diffuser: [[Allpass; 6]; 2],
-    early: [DelayLine; 2],
-    er_taps: [(u32, f32, f32); 256],
+    early: EarlyReflections,
     er_gain: f32,
     er_level: f64,
     er_pole: f32,
@@ -1087,14 +1148,7 @@ impl ReverbFdn {
         let seed = seed.max(1);
         let rate = sample_rate as f64;
         let predelay_len = (MAX_PREDELAY_MS * 0.001 * rate).round() as usize + 1;
-        let early_len = (0.2 * rate) as usize + 1;
         let er_pole_value = er_pole(rate);
-        let er_gain_scale = (1.0 - er_pole(48_000.0)) / (1.0 - er_pole_value);
-        let er_taps = std::array::from_fn(|index| {
-            let (delay_ms, gain_l, gain_r) = ER_TAPS[index];
-            let delay = (((delay_ms as f64 * 0.001 * rate).round() as i64) - 1).max(1) as u32;
-            (delay, gain_l * er_gain_scale, gain_r * er_gain_scale)
-        });
         let mut effect = Self {
             sample_rate,
             tank16: [
@@ -1113,8 +1167,7 @@ impl ReverbFdn {
                     Allpass::new(DIFFUSER_MS[1][index], sample_rate, DIFFUSER_GAIN)
                 }),
             ],
-            early: [DelayLine::new(early_len), DelayLine::new(early_len)],
-            er_taps,
+            early: EarlyReflections::new(rate),
             er_gain: 1.0,
             er_level: 1.0,
             er_pole: er_pole_value,
@@ -1265,11 +1318,7 @@ impl ReverbFdn {
         let shift_ms = ER_DISTANCE_SHIFT_MS * ((distance - 0.5) / 0.25).clamp(0.0, 1.0);
         let rate = self.sample_rate as f64;
         let er_gain_scale = ((1.0 - er_pole(48_000.0) as f64) / (1.0 - self.er_pole as f64)) as f32;
-        for (&(delay_ms, gain_l, gain_r), tap) in ER_TAPS.iter().zip(self.er_taps.iter_mut()) {
-            let shifted = (delay_ms as f64 - shift_ms).max(0.1);
-            let delay = (((shifted * 0.001 * rate).round() as i64) - 1).max(1) as u32;
-            *tap = (delay, gain_l * er_gain_scale, gain_r * er_gain_scale);
-        }
+        self.early.configure(shift_ms, rate, er_gain_scale);
     }
 
     fn recompute_character(&mut self) {
@@ -1347,14 +1396,7 @@ impl AudioEffect for ReverbFdn {
             let delayed_l = self.predelay[0].read_delay(predelay);
             let delayed_r = self.predelay[1].read_delay(predelay);
 
-            self.early[0].write(delayed_l);
-            self.early[1].write(delayed_r);
-            let mut early_l = 0.0f32;
-            let mut early_r = 0.0f32;
-            for &(delay, gain_l, gain_r) in &self.er_taps {
-                early_l += self.early[0].read_delay(delay as usize) * gain_l;
-                early_r += self.early[1].read_delay(delay as usize) * gain_r;
-            }
+            let [early_l, early_r] = self.early.process([delayed_l, delayed_r]);
             self.er_state[0] = (1.0 - pole) * early_l + pole * self.er_state[0];
             self.er_state[1] = (1.0 - pole) * early_r + pole * self.er_state[1];
             let early_l = self.er_state[0] * er_gain;
@@ -1558,11 +1600,10 @@ impl AudioEffect for ReverbFdn {
                 stage.line.buffer.fill(0.0);
                 stage.line.pos = 0;
             }
-            self.early[channel].buffer.fill(0.0);
-            self.early[channel].pos = 0;
             self.predelay[channel].buffer.fill(0.0);
             self.predelay[channel].pos = 0;
         }
+        self.early.clear();
         self.er_state = [0.0; 2];
         self.tank_damp = [[0.0; 2]; 2];
         for stage in self.stage1.iter_mut().chain(self.stage2.iter_mut()) {
@@ -1972,12 +2013,15 @@ mod tests {
     #[test]
     fn feedback_gain_uses_the_per_line_delay_and_band_t60() {
         let mut effect = ReverbFdn::new(48_000);
-        effect.set_param("space", 50.0);
-        for channel in 0..2 {
-            for line in &effect.tank16[channel].lines {
-                let delay = line.line.buffer.len() as f64 / 48_000.0;
-                let expected = 10.0f64.powf(-3.0 * delay / effect.t60_seconds()).powi(1) as f32;
-                assert!((line.gain - expected).abs() < 1e-6);
+        for space in [15.0, 50.0, 90.0] {
+            effect.set_param("space", space);
+            for (main, auxiliary) in effect.tank16.iter().zip(&effect.tank2) {
+                for line in main.lines.iter().chain(&auxiliary.lines) {
+                    let delay = line.line.buffer.len() as f64 / 48_000.0;
+                    let expected = 10.0f64.powf(-3.0 * delay / effect.t60_seconds()) as f32;
+                    assert!((line.gain - expected).abs() < 1e-6);
+                    assert_eq!(line.input_gain, line.gain.powf(0.8));
+                }
             }
         }
     }
@@ -2000,6 +2044,41 @@ mod tests {
                 (response - target).abs() < 3.0,
                 "band {band}: eq {response:.2} dB vs target {target:.2} dB"
             );
+        }
+    }
+
+    #[test]
+    fn early_reflection_history_matches_direct_tap_reads() {
+        let rate = 8_000.0;
+        let gain_scale = 1.125;
+        let mut early = EarlyReflections::new(rate);
+        let ring_len = early.history.len() / 2;
+        let retune_at = ring_len + 7;
+        let input = noise(ring_len * 2 + 32);
+
+        for _ in 0..2 {
+            early.configure(0.0, rate, gain_scale);
+            let mut shift_ms = 0.0;
+            for (index, stereo) in input.chunks_exact(2).enumerate() {
+                if index == retune_at {
+                    shift_ms = ER_DISTANCE_SHIFT_MS;
+                    early.configure(shift_ms, rate, gain_scale);
+                }
+                let output = early.process([stereo[0], stereo[1]]);
+                let mut expected = [0.0; 2];
+                for (delay, left, right) in ER_TAPS {
+                    let shifted_ms = (f64::from(delay) - shift_ms).max(0.1);
+                    let delay = (((shifted_ms * 0.001 * rate).round() as i64) - 1).max(1);
+                    let frame = index
+                        .checked_sub(delay as usize)
+                        .map(|i| [input[i * 2], input[i * 2 + 1]])
+                        .unwrap_or([0.0; 2]);
+                    expected[0] += frame[0] * (left * gain_scale);
+                    expected[1] += frame[1] * (right * gain_scale);
+                }
+                assert_eq!(output.map(f32::to_bits), expected.map(f32::to_bits));
+            }
+            early.clear();
         }
     }
 

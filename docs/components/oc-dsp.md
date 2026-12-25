@@ -30,6 +30,11 @@ least one sample behind the input. Flanger sweeps forward from its minimum
 delay through the full Depth setting. With multiple voices, Spread scales
 the delay and sweep for each voice.
 
+FDN Reverb stores early reflections in a mirrored stereo ring. The longest
+tap sets the history length. Distance changes update read offsets without
+discarding the earlier signal. The delay tanks update their input gains
+along with the feedback coefficients when the decay changes.
+
 Legacy Reverb applies predelay before splitting the input into early
 reflections and the late field. Both histories advance at zero predelay or
 zero early level, so changes use the current timeline. Comb modulation
