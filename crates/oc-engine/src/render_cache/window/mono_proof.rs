@@ -341,15 +341,21 @@ mod tests {
             },
         };
         for rate in [8_000, 44_100, 48_000] {
-            for frames in [1, 101, 1000, 8191] {
+            // At one second the complete two-second release fits the work
+            // budget. Inspecting it must still retain only the requested PCM.
+            let boundary = rate as usize;
+            for frames in [1, 101, 1000, 8191, boundary - 1, boundary, boundary + 1] {
                 for future in [None, Some(&[][..])] {
-                    let (seconds, proof) =
+                    let (seconds, retained) =
                         soundfont_span(&mut vec![event.clone()], future, frames, rate);
-                    assert!(proof.is_none());
-                    assert_eq!(
-                        crate::sf2::Sf2Renderer::offline_frames(seconds, rate).unwrap(),
-                        frames as u64
-                    );
+                    let rendered = crate::sf2::Sf2Renderer::offline_frames(seconds, rate).unwrap();
+                    if future.is_some() && frames >= boundary {
+                        assert_eq!(rendered, 2 * u64::from(rate));
+                        assert_eq!(retained, Some(0..frames));
+                    } else {
+                        assert_eq!(rendered, frames as u64);
+                        assert!(retained.is_none());
+                    }
                 }
             }
         }
