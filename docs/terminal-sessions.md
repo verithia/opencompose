@@ -308,8 +308,9 @@ bounded WAV clip as base64, the original time range, the truncation flag
 and the full render path when available. `full_render_format` describes the
 engine render before archiving, `source_render_format` describes the retained
 file, and `inline_audio_format` describes the listening page. Each reports
-sample rate, channels, frame count and time span in project seconds. WAV
-archive copies use 44.1 kHz. Frame count and duration can be unavailable for
+sample rate, channels, frame count and time span in project seconds. Ordinary
+WAV archive copies use 44.1 kHz. Retained synchronized renders keep the native
+float WAV and project clock. Frame count and duration can be unavailable for
 compressed media without a reported extent. `full_render_frames` counts
 engine frames at `full_render_format.sample_rate`. You can retrieve an artifact
 again after reopening the conversation. Copy material you need to keep
@@ -332,6 +333,23 @@ rate for both passages and reports `comparison_sample_rate`. Set
 `allow_mismatch: false` to require equal rates and frame counts. Whole-file
 comparisons are strict by default. Retrieve listening clips separately with
 `artifact` or `audition_clip_source`. Use WAV archive settings for note analysis.
+
+For project-clock comparison, render the window with `render_range`,
+`stems: true`, `float_wav: true`, `retain_audio: true`, and the full graph.
+Use `source_render` for the mix or the `source_render` entries in
+`retained_sources` for visible rows. Pass two of these references to
+`audio_compare` with `alignment: "project_clock"`. The result reports each
+artifact's native frame span, revision, and capture context, along with a
+measured lag and zero applied shift. If `retention_limited` is true, shorten
+the render window to retain more of the available source audio. Up to 16 rows
+are eligible for retention per capture. The WAV and clock metadata share the
+session archive budget. The workspace export remains available independently.
+
+Compare sources from the same open document revision. Opening the project again
+creates a fresh document identity even if the DSL bytes match. To verify an
+edit and undo across a reopen, keep both receipts, match the owner IDs and
+frame spans in the manifests, and compare the WAV digests. A cross-revision
+pair is rejected in project-clock mode.
 
 For offline measurements, use `source_render_format` and the actual retained
 file's time span to check available bandwidth, channels and frames. The

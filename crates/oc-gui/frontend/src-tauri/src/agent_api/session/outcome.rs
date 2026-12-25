@@ -145,10 +145,14 @@ pub(super) fn archive_preview(result: &Value) -> Value {
     let fields = object
         .iter()
         .filter_map(|(key, value)| {
-            if matches!(key.as_str(), "path" | "source_render") {
+            if matches!(key.as_str(), "path" | "source_render" | "manifest_path") {
                 return None;
             }
-            let value = if key == "audio" {
+            let value = if matches!(key.as_str(), "stems" | "retained_sources")
+                && let Some(rows) = value.as_array()
+            {
+                Value::Array(rows.iter().map(archive_preview).collect())
+            } else if key == "audio" {
                 value
                     .as_object()
                     .map(|audio| {

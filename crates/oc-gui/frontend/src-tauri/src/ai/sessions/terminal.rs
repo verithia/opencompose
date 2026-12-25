@@ -8,6 +8,51 @@ use crate::ai::host_notice::{ExternalCallEntry, ExternalSource, HostNotice, noti
 use serde_json::{Value, json};
 use std::path::Path;
 
+fn open_workspace_audio(
+    workspace: &Path,
+    candidate: &Path,
+) -> Result<(std::path::PathBuf, std::fs::File), String> {
+    use crate::project_ownership::{open_directory_handle, still_names_directory};
+
+    let workspace_handle = open_directory_handle(workspace).ok_or("Workspace is unavailable")?;
+    let canonical_ws = workspace
+        .canonicalize()
+        .map_err(|_| "Workspace is unavailable".to_owned())?;
+    if candidate
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err("Use a reference audio path inside the project workspace".into());
+    }
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        canonical_ws.join(candidate)
+    };
+    let canonical = joined
+        .canonicalize()
+        .map_err(|_| "Reference audio file was not found".to_owned())?;
+    if !canonical.starts_with(&canonical_ws) || !canonical.is_file() {
+        return Err(
+            "Reference audio path must be a regular file inside the project workspace".into(),
+        );
+    }
+    let parent = canonical
+        .parent()
+        .ok_or("Reference audio parent is unavailable")?;
+    let parent_handle =
+        open_directory_handle(parent).ok_or("Reference audio parent is unavailable")?;
+    let input = oc_audio::bounded_file::open_regular_no_follow(&canonical)
+        .map_err(|_| "Could not open reference audio")?;
+    if !still_names_directory(workspace, &workspace_handle)
+        || !still_names_directory(parent, &parent_handle)
+        || canonical.canonicalize().ok().as_ref() != Some(&canonical)
+    {
+        return Err("Reference audio path changed while opening".into());
+    }
+    Ok((canonical, input))
+}
+
 /// Maximum acknowledged external history IDs retained in `SessionMeta` before
 /// the next panel turn advances `history_mark` and clears them.
 const MAX_ACKNOWLEDGED_HISTORY_IDS: usize = 256;
@@ -214,48 +259,9 @@ impl Store {
         workspace: &Path,
         raw_path: &str,
     ) -> Result<Value, String> {
-        use crate::project_ownership::{open_directory_handle, still_names_directory};
-
         let _lock = self.mutation_lock()?;
         let (dir, mut meta) = self.find(session)?;
-        let workspace_handle =
-            open_directory_handle(workspace).ok_or("Workspace is unavailable")?;
-        let canonical_ws = workspace
-            .canonicalize()
-            .map_err(|_| "Workspace is unavailable".to_owned())?;
-        let candidate = Path::new(raw_path);
-        if candidate
-            .components()
-            .any(|part| part == std::path::Component::ParentDir)
-        {
-            return Err("Use a reference audio path inside the project workspace".into());
-        }
-        let joined = if candidate.is_absolute() {
-            candidate.to_path_buf()
-        } else {
-            canonical_ws.join(candidate)
-        };
-        let canonical = joined
-            .canonicalize()
-            .map_err(|_| "Reference audio file was not found".to_owned())?;
-        if !canonical.starts_with(&canonical_ws) || !canonical.is_file() {
-            return Err(
-                "Reference audio path must be a regular file inside the project workspace".into(),
-            );
-        }
-        let parent = canonical
-            .parent()
-            .ok_or("Reference audio parent is unavailable")?;
-        let parent_handle =
-            open_directory_handle(parent).ok_or("Reference audio parent is unavailable")?;
-        let input = oc_audio::bounded_file::open_regular_no_follow(&canonical)
-            .map_err(|_| "Could not open reference audio")?;
-        if !still_names_directory(workspace, &workspace_handle)
-            || !still_names_directory(parent, &parent_handle)
-            || canonical.canonicalize().ok().as_ref() != Some(&canonical)
-        {
-            return Err("Reference audio path changed while opening".into());
-        }
+        let (canonical, input) = open_workspace_audio(workspace, Path::new(raw_path))?;
         let mut sweep = super::audition_archive::ArchiveSweep::new(&self.root);
         let (retained, span) = sweep.attach_reference(&canonical, input)?;
         let sample_rate = span.sample_rate;
@@ -287,6 +293,102 @@ impl Store {
             "channels": span.channels,
             "source_render_format": span,
         }))
+    }
+
+    /// Accept only the manifest fingerprint produced by this dispatch. The
+    /// workspace is mutable, so no path or clock supplied by a caller suffices.
+    pub(crate) fn retain_render_set(
+        &self,
+        session: &str,
+        workspace: &Path,
+        mix: &Path,
+        manifest_sha256: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Value, String> {
+        use crate::render_clock::{self, RenderTap};
+        use std::sync::atomic::Ordering;
+        // Bound the receipt and history independently of the WAV budget.
+        const SOURCE_LIMIT: usize = 16;
+        let manifest_path = render_clock::manifest_path(mix);
+        let parent = mix.parent().ok_or("Missing capture directory")?;
+        if !parent.starts_with(workspace) || parent.canonicalize().ok().as_deref() != Some(parent) {
+            return Err("Capture directory changed".into());
+        }
+        let manifest = render_clock::read_manifest(&manifest_path, manifest_sha256)?;
+        let (masters, rows): (Vec<_>, Vec<_>) = manifest
+            .artifacts
+            .iter()
+            .filter(|entry| entry.file.is_some())
+            .partition(|entry| entry.source.tap == RenderTap::MasterOutput);
+        let [master] = masters.as_slice() else {
+            return Err("Missing unique master capture".into());
+        };
+        let _lock = self.mutation_lock()?;
+        let (dir, mut meta) = self.find(session)?;
+        let mut sweep = super::audition_archive::ArchiveSweep::new(&self.root);
+        let mut notices = Vec::new();
+        let mut sources = Vec::new();
+        let mut result = json!({});
+        let mut limited = rows.len() > SOURCE_LIMIT;
+        let mut total = 0u64;
+        for entry in std::iter::once(*master).chain(rows.into_iter().take(SOURCE_LIMIT)) {
+            if cancel.load(Ordering::Acquire) {
+                return Err("Cancelled".into());
+            }
+            let name = entry.file.as_deref().ok_or("Missing capture file")?;
+            if Path::new(name).file_name() != Some(std::ffi::OsStr::new(name)) {
+                return Err("Invalid capture file".into());
+            }
+            let path = parent.join(name);
+            let is_mix = entry.source.tap == RenderTap::MasterOutput;
+            if is_mix != (path == mix) {
+                return Err("Capture does not match the requested mix".into());
+            }
+            let clock = manifest.clock_for(entry).ok_or("Missing capture digest")?;
+            total = total.saturating_add(clock.encoded_bytes);
+            if !is_mix && total > super::audition_archive::AUDITION_ARCHIVE_BUDGET {
+                limited = true;
+                break;
+            }
+            let (canonical, input) = open_workspace_audio(workspace, &path)?;
+            if canonical != path {
+                return Err("Capture path changed".into());
+            }
+            let retained = match sweep.retain_capture(input, &clock) {
+                Ok(path) => path,
+                Err(_) if !is_mix => {
+                    limited = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
+            let row = json!({
+                "role":"user", "message_meta":message_meta(MessageKind::HostNotice),
+                "content": format!("Retained synchronized render '{name}'."),
+                "source_render":retained,
+            });
+            notices.push(saved_message(&row).ok_or("Invalid render notice")?);
+            if is_mix {
+                result["source_render"] = json!(retained);
+                result["source_render_format"] = json!(retained_format(
+                    &retained,
+                    clock.context.realized.start_frame as f64
+                        / f64::from(clock.context.sample_rate)
+                ));
+            } else {
+                sources.push(json!({"track_index":entry.source.track_index,
+                    "owner_id":entry.source.owner_id,"source_render":retained}));
+            }
+        }
+        let (mut view, _) = read_view(&dir)?;
+        view.extend_from_slice(&notices);
+        let written = self.append(&dir, &[turn_record(&now(), notices)])?;
+        meta.tokens = written.kept_tokens(&view);
+        meta.updated = self.recency_stamp();
+        write_meta(&dir, &meta)?;
+        result["retained_sources"] = Value::Array(sources);
+        result["retention_limited"] = json!(limited);
+        Ok(result)
     }
 
     /// Resolve only a retained descriptor. A receipt cannot turn an arbitrary

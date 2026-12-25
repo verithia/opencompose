@@ -73,6 +73,7 @@ preset_source                            Factory patch declaration in a tool res
 project_access_denied                    Terminal session startup error code
 project_access_timeout                   Terminal session startup error code
 project_bound                            Host notice kind, not an agent tool
+project_clock                            Synchronized comparison result field and alignment mode
 project_data                             Rust module, not an agent tool
 project_extent                           Rust module, not an agent tool
 project_instrument_tail_samples          Internal rendering helper, not an agent tool

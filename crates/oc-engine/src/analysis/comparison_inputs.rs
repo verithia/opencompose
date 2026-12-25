@@ -1,12 +1,14 @@
 //! Pair admission for offline A/B analysis and matched listening.
 
+use std::fs::File;
 use std::io::{Read, Seek};
 use std::path::Path;
 
 use super::{
-    AudioBuffer, CompareOptions, ComparisonCancellation, ComparisonShape, PreparedComparisonWav,
-    check_comparison_budget, check_comparison_input, check_listening_pair_budget,
-    prepare_comparison_wav,
+    AudioBuffer, CompareOptions, ComparisonAlignment, ComparisonCancellation, ComparisonShape,
+    PreparedComparisonWav, check_comparison_budget, check_comparison_input,
+    check_listening_pair_budget, comparison_plan, prepare_comparison_wav,
+    prepare_comparison_wav_reader,
 };
 use crate::audio_clip;
 
@@ -35,6 +37,90 @@ pub struct ComparisonInput {
 pub struct ComparisonPair {
     pub reference: ComparisonInput,
     pub candidate: ComparisonInput,
+}
+
+/// A render artifact opened by the caller, with its verified native geometry.
+pub struct ProjectClockWav<'a> {
+    pub path: &'a Path,
+    pub file: File,
+    pub sample_rate: u32,
+    pub frames: usize,
+    pub channels: u16,
+}
+
+/// Admit a verified span before reading the render artifacts to check their digests.
+pub fn check_project_clock_comparison_budget(
+    sample_rate: u32,
+    frames: usize,
+    channels: u16,
+    stems: bool,
+) -> Result<(), String> {
+    let shape = ComparisonShape {
+        sample_rate,
+        frames,
+        channels: usize::from(channels),
+    };
+    comparison_plan(
+        shape,
+        shape,
+        CompareOptions {
+            stems,
+            allow_mismatch: false,
+        },
+        ComparisonAlignment::ProjectClock,
+    )
+    .map(|_| ())
+}
+
+fn stage_project_clock_wav(
+    input: ProjectClockWav<'_>,
+) -> Result<PreparedComparisonWav<'_, impl Read + Seek>, String> {
+    let reader = crate::wav::open_file_reader(input.file)
+        .map_err(|error| format!("{}: {error}", input.path.display()))?;
+    let spec = reader.spec();
+    if spec.sample_format != hound::SampleFormat::Float || spec.bits_per_sample != 32 {
+        return Err("project-clock comparison requires a 32-bit float WAV".into());
+    }
+    if spec.sample_rate != input.sample_rate
+        || spec.channels != input.channels
+        || reader.duration() as usize != input.frames
+    {
+        return Err("project-clock WAV does not match its declared native geometry".into());
+    }
+    prepare_comparison_wav_reader(input.path, reader, None)
+}
+
+/// Read two complete native spans, bounding both inputs before decoding PCM.
+pub fn read_project_clock_pair_cancellable(
+    reference: ProjectClockWav<'_>,
+    candidate: ProjectClockWav<'_>,
+    stems: bool,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<ComparisonPair, String> {
+    let reference_error = |error: String| format!("comparison reference failed: {error}");
+    let candidate_error = |error: String| format!("comparison candidate failed: {error}");
+    cancel.check()?;
+    let reference = stage_project_clock_wav(reference).map_err(reference_error)?;
+    cancel.check()?;
+    let candidate = stage_project_clock_wav(candidate).map_err(candidate_error)?;
+    comparison_plan(
+        reference.shape(),
+        candidate.shape(),
+        CompareOptions {
+            stems,
+            allow_mismatch: false,
+        },
+        ComparisonAlignment::ProjectClock,
+    )
+    .map_err(|error| format!("comparison failed: {error}"))?;
+    Ok(ComparisonPair {
+        reference: Pending::Wav(reference)
+            .finish(cancel)
+            .map_err(reference_error)?,
+        candidate: Pending::Wav(candidate)
+            .finish(cancel)
+            .map_err(candidate_error)?,
+    })
 }
 
 enum Pending<'a, R> {

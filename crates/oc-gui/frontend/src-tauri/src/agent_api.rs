@@ -48,6 +48,7 @@ mod audition_media;
 mod dispatch_policy;
 mod edit_publication;
 mod mutation_reply;
+mod project_clock_comparison;
 use dispatch_policy::{DispatchOptions, InstallPolicy};
 pub(crate) use edit_publication::describe_edit;
 use edit_publication::{changes_baseline, published_revision, reviewed_score_write, tool_changes};
@@ -1702,6 +1703,10 @@ impl ToolError {
         }
     }
 
+    pub(crate) fn kind(&self) -> Option<&'static str> {
+        self.kind
+    }
+
     /// A refusal caused by another process holding a resource answers 409.
     fn status(&self) -> u16 {
         match self.kind {
@@ -2285,19 +2290,23 @@ pub fn audio_compare_tool(args: &Value) -> Result<Value, String> {
 pub(crate) fn audio_compare_request(
     args: crate::agent_tools::audio_analysis::CompareArgs,
 ) -> Result<Value, String> {
-    audio_compare_cancellable_request(args, None)
+    audio_compare_cancellable_request(args, None).map_err(Into::into)
 }
 
 pub(crate) fn audio_compare_cancellable_request(
     args: crate::agent_tools::audio_analysis::CompareArgs,
     flag: Option<&AtomicBool>,
-) -> Result<Value, String> {
+) -> Result<Value, ToolError> {
     use oc_engine::analysis::{
-        ComparisonCancellation, ComparisonMode, ComparisonWindow, read_comparison_pair_cancellable,
+        ComparisonAlignment, ComparisonCancellation, ComparisonMode, ComparisonWindow,
+        read_comparison_pair_cancellable,
     };
     let stopped = || flag.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
     let cancel = ComparisonCancellation::new(&stopped);
     cancel.check()?;
+    if args.alignment == Some(ComparisonAlignment::ProjectClock) {
+        return project_clock_comparison::compare(args, flag, cancel);
+    }
     let reference = args.reference;
     let candidate = args.candidate;
     let options = oc_engine::analysis::CompareOptions {
@@ -4766,7 +4775,6 @@ fn dispatch_builtin_tool(
         ToolId::SeparateStems => separate_stems_tool(args).map_err(ToolError::from),
         ToolId::AudioCompare => {
             crate::agent_tools::audio_analysis::dispatch_cancellable(id, args, cancel)
-                .map_err(ToolError::from)
         }
         ToolId::AudioDevices => {
             let _ = crate::agent_tools::misc::AudioDevicesArgs::decode(args)
@@ -9899,6 +9907,7 @@ providers:
         let report = audio_compare_request(CompareArgs {
             reference: reference.to_string_lossy().into_owned(),
             candidate: candidate.to_string_lossy().into_owned(),
+            alignment: None,
             reference_start: None,
             candidate_start: None,
             duration: Some(1.0),

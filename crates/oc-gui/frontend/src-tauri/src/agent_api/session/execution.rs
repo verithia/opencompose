@@ -691,21 +691,40 @@ impl Client<'_> {
                     && delivery.value["ok"] != false
                     && !cancel.load(Ordering::Acquire)
                 {
-                    let retained = self
-                        .check_workspace(binding)
-                        .ok()
-                        .and(resolved.to_str())
-                        .and_then(|path| {
-                            self.host
-                                .store
-                                .attach_reference_audio(&binding.session, &binding.workspace, path)
+                    let retained = self.check_workspace(binding).ok().and_then(|_| {
+                        let store = &self.host.store;
+                        if let Some(digest) = delivery.value["manifest_sha256"].as_str() {
+                            store
+                                .retain_render_set(
+                                    &binding.session,
+                                    &binding.workspace,
+                                    &resolved,
+                                    digest,
+                                    cancel,
+                                )
                                 .ok()
-                        });
+                        } else {
+                            store
+                                .attach_reference_audio(
+                                    &binding.session,
+                                    &binding.workspace,
+                                    resolved.to_str()?,
+                                )
+                                .ok()
+                        }
+                    });
                     delivery.value["source_render_unavailable"] = json!(retained.is_none());
-                    if let Some(retained) = retained {
-                        delivery.value["source_render"] = retained["source_render"].clone();
-                        delivery.value["source_render_format"] =
-                            retained["source_render_format"].clone();
+                    if let Some(mut retained) = retained {
+                        for key in [
+                            "source_render",
+                            "source_render_format",
+                            "retained_sources",
+                            "retention_limited",
+                        ] {
+                            if let Some(field) = retained.get_mut(key) {
+                                delivery.value[key] = field.take();
+                            }
+                        }
                     }
                 }
                 Ok(delivery)
@@ -751,7 +770,13 @@ impl Client<'_> {
                 }
                 crate::agent_tools::audio_analysis::dispatch_cancellable(id, &scoped, Some(cancel))
                     .map(Dispatched::from)
-                    .map_err(|error| DispatchFailure::tool("analysis", None, error))
+                    .map_err(|error| {
+                        DispatchFailure::tool(
+                            "analysis",
+                            error.kind().map(str::to_owned),
+                            error.to_string(),
+                        )
+                    })
             }
             _ => (self.dispatch)(id, args, owner),
         }

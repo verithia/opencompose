@@ -22,6 +22,7 @@ struct Output {
     target: PathBuf,
     backup: Option<PathBuf>,
     published: bool,
+    grid: bool,
 }
 
 impl RangeFiles {
@@ -72,6 +73,14 @@ impl RangeFiles {
     }
 
     pub(super) fn stage(&mut self, target: &Path) -> PathBuf {
+        self.stage_file(target, true)
+    }
+
+    pub(super) fn stage_metadata(&mut self, target: &Path) -> PathBuf {
+        self.stage_file(target, false)
+    }
+
+    fn stage_file(&mut self, target: &Path, grid: bool) -> PathBuf {
         let staged = self
             .directory
             .path()
@@ -81,6 +90,7 @@ impl RangeFiles {
             target: target.to_owned(),
             backup: None,
             published: false,
+            grid,
         });
         staged
     }
@@ -96,7 +106,7 @@ impl RangeFiles {
         }
         // Grids are best effort, as for an ordinary render. No grid moves
         // until every audio file has succeeded.
-        for file in &self.files {
+        for file in self.files.iter().filter(|file| file.grid) {
             let _ = move_into_place(&sidecar_path(&file.staged), &sidecar_path(&file.target));
         }
         Ok(())
@@ -425,6 +435,178 @@ mod tests {
     }
 
     #[test]
+    fn synchronized_range_manifest_qualifies_full_graph_wavs_and_row_attribution() {
+        use crate::render_clock::{self, AttributionLimit, RenderTap, RenderValidity};
+
+        let source = r#"@project
+  tempo: 120
+@preset tone | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 220, amplitude: 0.22}
+@preset key | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 110, amplitude: 0.5}
+@bus sum
+  effects:
+    - duck | compression: threshold=-40dB, ratio=10:1, attack=0.1ms, release=50ms, knee=0dB, makeup=0dB, mix=100%
+    - delay: time_l=150ms, time_r=180ms, feedback=35%, mix=30%
+@track child
+  @clip sustained [0 - 1q]
+    - lead | preset: tone, routes: [sum]
+      A4 q
+    - bass | preset: tone, routes: [sum]
+      D3 q
+@track detector
+  @clip trigger [0 - 1q]
+    - kick | preset: key, routes: [bus(sum).fx(duck).sidechain1: 100%]
+      D3 q
+@track absent
+@track muted | mute
+  @clip muted_note [0 - 1q]
+    - voice | preset: tone
+      C4 q
+@track outside
+  @clip outside_note [2q - 3q]
+    - voice | preset: tone
+      E4 q
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let render = |name: &str, source: &str| {
+            let state = clip_state_from(source);
+            state.lock_inner().audio.sample_rate = 48_000;
+            let request = RangeRequest {
+                start_s: Some(0.05),
+                end_s: Some(0.75),
+                stems: true,
+                float_wav: true,
+                ..Default::default()
+            };
+            let path = dir.path().join(name);
+            let captured = stage_window(
+                Some(path.display().to_string()),
+                request,
+                None,
+                &state,
+                None,
+            )
+            .unwrap()
+            .publish(false)
+            .unwrap()
+            .rendered;
+            let manifest = render_clock::read_manifest(
+                Path::new(captured.manifest_path.as_ref().unwrap()),
+                captured.manifest_sha256.as_ref().unwrap(),
+            )
+            .unwrap();
+            (path, manifest, captured.manifest_sha256.unwrap())
+        };
+        let (path, manifest, digest) = render("capture.wav", source);
+        assert_eq!(manifest.context.requested.start_frame, 2400);
+        assert_eq!(manifest.context.requested.end_frame_exclusive, 36000);
+        assert_eq!(manifest.context.realized, manifest.context.requested);
+        assert_eq!(manifest.context.sample_rate, 48_000);
+        assert_eq!(manifest.context.warmup_frames, 2400);
+        assert!(manifest.context.timing.tail_frames > 0);
+        let [mix, child, detector, absent, muted, silent] = manifest.artifacts.as_slice() else {
+            panic!("expected a mix and all five authored row identities");
+        };
+        assert_eq!(mix.source.tap, RenderTap::MasterOutput);
+        assert_eq!(child.source.track_index, Some(0));
+        assert_ne!(child.source.owner_id, detector.source.owner_id);
+        assert_eq!(child.source.outputs.len(), 2);
+        assert_ne!(
+            child.source.outputs[0].instrument_id,
+            child.source.outputs[1].instrument_id
+        );
+        assert!(
+            child
+                .source
+                .attribution_limits
+                .contains(&AttributionLimit::BusOrSend)
+        );
+        assert!(
+            child
+                .source
+                .attribution_limits
+                .contains(&AttributionLimit::MultipleOutputs)
+        );
+        assert!(
+            detector
+                .source
+                .attribution_limits
+                .contains(&AttributionLimit::DetectorFeed)
+        );
+        assert_eq!(absent.source.validity, RenderValidity::Absent);
+        assert_eq!(muted.source.validity, RenderValidity::Muted);
+        assert_eq!(silent.source.validity, RenderValidity::Silent);
+        assert!(absent.file.is_none() && muted.file.is_none());
+        for artifact in &manifest.artifacts {
+            assert!(!artifact.source.mix_sum_member);
+            let Some(file) = artifact.file.as_ref() else {
+                continue;
+            };
+            let wav = dir.path().join(file);
+            let clock = render_clock::read(&wav).unwrap();
+            assert_eq!(clock, manifest.clock_for(artifact).unwrap());
+            render_clock::open_verified(&wav, &clock, None).unwrap();
+            let reader = hound::WavReader::open(wav).unwrap();
+            assert_eq!(reader.spec().sample_format, hound::SampleFormat::Float);
+            assert_eq!(reader.spec().sample_rate, 48_000);
+            assert_eq!(reader.spec().channels, 2);
+            assert_eq!(reader.duration(), 33_600);
+        }
+        // Retention must carry the same evidence through the session boundary.
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::ai::sessions::Store::new(root.path().join("sessions"));
+        let session = || store.create(None, None, Some("Capture"), None).unwrap().id;
+        let id = session();
+        let workspace = dir.path().canonicalize().unwrap();
+        let retain = |hash: &str| {
+            store.retain_render_set(
+                &id,
+                &workspace,
+                &workspace.join("capture.wav"),
+                hash,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+        };
+        assert!(retain(&"0".repeat(64)).is_err());
+        let result = retain(&digest).unwrap();
+        assert_eq!(result["retention_limited"], false);
+        let retained = result["retained_sources"].as_array().unwrap();
+        assert_eq!(retained.len(), 3);
+        let other_session = session();
+        for (row, entry) in retained.iter().zip([child, detector, silent]) {
+            let key = row["source_render"].as_str().unwrap();
+            let saved = store.terminal_render(&id, key).unwrap();
+            assert!(store.terminal_render(&other_session, key).is_err());
+            let clock = render_clock::read(&saved).unwrap();
+            assert_eq!(clock, manifest.clock_for(entry).unwrap());
+            render_clock::open_verified(&saved, &clock, None).unwrap();
+        }
+        let without_key =
+            source.replace("      D3 q\n@track absent", "      rest q\n@track absent");
+        let (other, _, _) = render("key-suppressed.wav", &without_key);
+        let read = |path| {
+            hound::WavReader::open(path)
+                .unwrap()
+                .into_samples::<f32>()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let energy = |samples: &[f32]| samples.iter().map(|value| value * value).sum::<f32>();
+        let mix = read(&path);
+        let no_detector = read(&other);
+        assert!(energy(&mix[10_000..30_000]) < 0.5 * energy(&no_detector[10_000..30_000]));
+        // The note ends at .5 s and the captured range starts at .05 s.
+        assert!(energy(&mix[48_000..57_600]) > 1e-6);
+
+        let clock = render_clock::read(&path).unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&path, bytes).unwrap();
+        assert!(render_clock::open_verified(&path, &clock, None).is_err());
+    }
+
+    #[test]
     fn range_publication_rechecks_revision_and_epoch_after_encoding() {
         for rollback in [false, true] {
             let dir = tempfile::tempdir().unwrap();
@@ -433,6 +615,7 @@ mod tests {
             fs::write(&mix, b"old mix").unwrap();
             let request = RangeRequest {
                 stems: true,
+                float_wav: true,
                 ..excerpt()
             };
             let staged =
@@ -448,10 +631,15 @@ mod tests {
                 crate::project_data::content_sha256(&files.files[0].staged)
             );
             let mut targets = Vec::new();
+            assert!(staged.rendered.manifest_path.is_some());
+            assert!(staged.rendered.manifest_sha256.is_some());
             for file in &files.files {
                 assert!(file.staged.is_file());
-                assert!(sidecar_path(&file.staged).is_file());
-                targets.extend([file.target.clone(), sidecar_path(&file.target)]);
+                targets.push(file.target.clone());
+                if file.grid {
+                    assert!(sidecar_path(&file.staged).is_file());
+                    targets.push(sidecar_path(&file.target));
+                }
             }
             assert_eq!(fs::read(&mix).unwrap(), b"old mix");
             for target in &targets {

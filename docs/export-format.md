@@ -314,6 +314,12 @@ therefore never carries the same dry signal twice, and a receiving session can
 rebuild the mix from the marked stems without doubling a group and its
 children.
 
+The synchronized [`render_range`](agent-loop.md#synchronized-range-capture)
+manifest describes visible-row analysis taps. They can overlap a bus path or
+carry a detector signal. For a reconstructable pre-master, use the complete
+`mix_sum_member=true` set in `stems.json`. The aggregate pre-master tap itself
+has `mix_sum_member=false`.
+
 ## The export dialog
 
 Open the audio export dialog with the waveform button in the toolbar,

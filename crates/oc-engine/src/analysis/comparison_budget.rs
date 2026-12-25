@@ -1,8 +1,8 @@
 //! Joint admission for the offline comparison pipeline.
 
 use super::{
-    ALIGN_BANDS, ALIGN_FFT, ALIGN_HOP, AudioBuffer, CompareOptions, DTW_HOP, DTW_N_FFT, METER_RATE,
-    alignment_lag_frames, complete_frames,
+    ALIGN_BANDS, ALIGN_FFT, ALIGN_HOP, AudioBuffer, CompareOptions, ComparisonAlignment, DTW_HOP,
+    DTW_N_FFT, METER_RATE, alignment_lag_frames, complete_frames, project_clock_lag,
 };
 
 const MIB: usize = 1024 * 1024;
@@ -85,8 +85,19 @@ pub(super) fn comparison_plan(
     reference: ComparisonShape,
     candidate: ComparisonShape,
     options: CompareOptions,
+    alignment: ComparisonAlignment,
 ) -> Result<ComparisonPlan, String> {
     let decoded = decoded_bytes(reference, candidate)?;
+    if alignment == ComparisonAlignment::ProjectClock
+        && (reference.sample_rate != candidate.sample_rate
+            || reference.frames != candidate.frames
+            || reference.channels != candidate.channels)
+    {
+        return Err(
+            "project-clock comparison requires equal native rates, frame counts and channel counts"
+                .into(),
+        );
+    }
     if !options.allow_mismatch {
         if reference.sample_rate != candidate.sample_rate {
             return Err(format!(
@@ -136,25 +147,28 @@ pub(super) fn comparison_plan(
         .filter(|&samples| samples <= MAX_METER_SAMPLES)
         .ok_or("comparison exceeds the loudness sample budget; select a shorter excerpt")?;
 
-    // Alignment can only shorten the overlap. The DTW frame count and band
-    // width are monotonic in that length.
-    let features = complete_frames(overlap, DTW_N_FFT, DTW_HOP);
-    if features >= 2 {
-        let duration = overlap as f64 / f64::from(reference.sample_rate);
-        let band = dtw_band_frames(
-            dtw_band_seconds(duration, options.stems),
-            reference.sample_rate,
-        );
-        dtw_layout(features, features, band)?;
-    }
-    let mel_frames = complete_frames(overlap, ALIGN_FFT, ALIGN_HOP);
-    if mel_frames >= 8 {
-        let lags = alignment_lag_frames(reference.sample_rate, options.stems).min(mel_frames - 8);
-        mel_frames
-            .checked_mul(2 * lags + 1)
-            .and_then(|frames| frames.checked_mul(ALIGN_BANDS))
-            .filter(|&cells| cells <= MAX_ALIGNMENT_BAND_FRAMES)
-            .ok_or("comparison exceeds the alignment work budget; select a shorter excerpt")?;
+    if alignment == ComparisonAlignment::Reference {
+        // Alignment can only shorten the overlap. The DTW frame count and band
+        // width are monotonic in that length.
+        let features = complete_frames(overlap, DTW_N_FFT, DTW_HOP);
+        if features >= 2 {
+            let duration = overlap as f64 / f64::from(reference.sample_rate);
+            let band = dtw_band_frames(
+                dtw_band_seconds(duration, options.stems),
+                reference.sample_rate,
+            );
+            dtw_layout(features, features, band)?;
+        }
+        let mel_frames = complete_frames(overlap, ALIGN_FFT, ALIGN_HOP);
+        if mel_frames >= 8 {
+            let lags =
+                alignment_lag_frames(reference.sample_rate, options.stems).min(mel_frames - 8);
+            mel_frames
+                .checked_mul(2 * lags + 1)
+                .and_then(|frames| frames.checked_mul(ALIGN_BANDS))
+                .filter(|&cells| cells <= MAX_ALIGNMENT_BAND_FRAMES)
+                .ok_or("comparison exceeds the alignment work budget; select a shorter excerpt")?;
+        }
     }
 
     // The overlap retains a copy of each cropped channel. Reserve scratch
@@ -169,10 +183,17 @@ pub(super) fn comparison_plan(
             .checked_add(1)?
             .checked_add(overlap.div_ceil(envelope_hop).checked_mul(4)?)?
             .checked_mul(size_of::<f64>())?;
-        decoded
+        let metrics = decoded
             .checked_add(resampled)?
             .checked_add(crop)?
-            .checked_add(scratch.max(super::body_fft::working_bytes(overlap)?))
+            .checked_add(scratch.max(super::body_fft::working_bytes(overlap)?))?;
+        if alignment == ComparisonAlignment::ProjectClock {
+            let lag_scratch =
+                project_clock_lag::working_bytes(reference.sample_rate, overlap, options.stems)?;
+            Some(metrics.max(decoded.checked_add(lag_scratch)?))
+        } else {
+            Some(metrics)
+        }
     };
     working_bytes()
         .filter(|&bytes| bytes <= MAX_PCM_WORKING_BYTES)
@@ -411,9 +432,14 @@ mod tests {
             frames: 1024,
         };
         assert_eq!(
-            comparison_plan(slow, slow, CompareOptions::default())
-                .err()
-                .as_deref(),
+            comparison_plan(
+                slow,
+                slow,
+                CompareOptions::default(),
+                ComparisonAlignment::Reference
+            )
+            .err()
+            .as_deref(),
             Some("comparison exceeds the loudness sample budget; select a shorter excerpt"),
         );
 
@@ -423,7 +449,15 @@ mod tests {
                 channels: 2,
                 frames: 30 * sample_rate as usize,
             };
-            assert!(comparison_plan(standard, standard, CompareOptions::default()).is_ok());
+            assert!(
+                comparison_plan(
+                    standard,
+                    standard,
+                    CompareOptions::default(),
+                    ComparisonAlignment::Reference
+                )
+                .is_ok()
+            );
         }
     }
 

@@ -108,6 +108,11 @@ banded-DTW summary, pitch diagnostics, and onset/event-rate metrics.
 Whole-file comparisons require equal sample rates and frame counts by default.
 Pass `allow_mismatch: true` to allow conversion and compare the aligned overlap.
 
+To measure timing without shifting the waveform, capture a full-graph
+`render_range` with `stems: true` and `float_wav: true`. Compare two of its
+WAVs with `alignment: "project_clock"`. The result reports the measured lag,
+zero applied shift, source identities, and the exact shared frame span.
+
 In the panel, read the comparison score together with the percentage of its
 weight that the available measurements cover. Short passages can have a
 measured RMS difference with unavailable octave comparisons. Open **Raw JSON**

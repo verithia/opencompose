@@ -2,6 +2,70 @@
 
 use super::super::*;
 
+#[test]
+fn synchronized_range_tracks_use_the_compensated_master_clock() {
+    let project = oc_dsl::parse(
+        r#"@project
+  tempo: 120
+@preset tone | source: builtin, plugin: "builtin.open_synth"
+  params: {osc.a.waveform: 0, osc.a.unison: 1, osc.b.level: 0, osc.c.level: 0, amp.attack: 0.005s, amp.sustain: 1, amp.release: 0.005s}
+@track first | preset: tone, instrument: synth/lead_square
+  effects:
+    - limiter: lookahead=10ms
+  performance: { @1 ch0 note_on 60 90; @2 ch0 note_off 60 0; }
+@track second | preset: tone, instrument: synth/lead_square
+  performance: { @1 ch0 note_on 60 90; @2 ch0 note_off 60 0; }
+"#,
+    )
+    .unwrap();
+    let sample_rate = 48_000;
+    let request = RangeRenderRequest {
+        start_sample: 0,
+        end_sample: 32_768,
+        tracks: None,
+        stems: true,
+    };
+    let render = || {
+        RenderCache::new()
+            .render_synchronized_range(
+                &project,
+                Path::new("unused.sf2"),
+                sample_rate,
+                &mut HashMap::new(),
+                request.clone(),
+            )
+            .unwrap()
+    };
+    let (range, timing, track_timing) = render();
+    assert_eq!(timing.graph_start_frame, 0);
+    assert_eq!(timing.master_insert_latency_frames, 0);
+    assert!(timing.pre_master_alignment_frames > 0);
+    assert_eq!(
+        track_timing[0].tap_trim_frames,
+        timing.pre_master_alignment_frames
+    );
+    assert_eq!(
+        track_timing[1].max_outgoing_route_delay_frames,
+        timing.pre_master_alignment_frames
+    );
+    assert_eq!(track_timing[1].tap_trim_frames, 0);
+    assert_eq!(range.audio.len(), 32_768 * 2);
+    assert!(range.audio.iter().any(|sample| sample.abs() > 0.01));
+    for ((a, b), mix) in range.stems[0]
+        .2
+        .iter()
+        .zip(&range.stems[1].2)
+        .zip(&range.audio)
+    {
+        assert!((a + b - mix).abs() <= 1e-6);
+    }
+    let (rerender, again, tracks_again) = render();
+    assert_eq!(again, timing);
+    assert_eq!(tracks_again, track_timing);
+    assert_eq!(rerender.audio, range.audio);
+    assert_eq!(rerender.stems, range.stems);
+}
+
 fn range_project() -> Project {
     oc_dsl::parse(
         r#"@ocp "0.1.0"

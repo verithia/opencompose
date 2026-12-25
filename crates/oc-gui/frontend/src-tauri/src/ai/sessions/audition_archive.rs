@@ -228,6 +228,18 @@ fn read_dirs(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+// A synchronized WAV and its adjacent clock share one session reference.
+fn archive_token(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let wav = name.strip_suffix(".wav.clock.json");
+    wav.or_else(|| path.file_stem()?.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
 /// Delete every file in `dir` whose content hash no conversation names.
 pub(super) fn sweep(dir: &Path, referenced: &std::collections::HashSet<String>, removed: &mut u64) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -235,11 +247,7 @@ pub(super) fn sweep(dir: &Path, referenced: &std::collections::HashSet<String>, 
         if !path.is_file() {
             continue;
         }
-        let stem = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+        let stem = archive_token(&path);
         if referenced.contains(&stem) {
             continue;
         }
@@ -351,6 +359,36 @@ impl<'a> ArchiveSweep<'a> {
                 )
         });
         self.render_file(source, settings, expected)
+    }
+
+    /// Keep the exact float bytes. Equal audio produced by different owners or
+    /// revisions must not share a clock, even when both WAVs are silent.
+    pub(super) fn retain_capture(
+        &mut self,
+        mut input: std::fs::File,
+        clock: &crate::render_clock::ArtifactClock,
+    ) -> Result<PathBuf, String> {
+        let metadata = serde_json::to_vec(clock).map_err(|error| error.to_string())?;
+        let token = format!("{:x}", Sha256::digest(&metadata));
+        let dir = render_dir(self.root);
+        private_fs::ensure_dir(&dir).map_err(|error| error.to_string())?;
+        let path = dir.join(format!("{token}.wav"));
+        let sidecar = crate::render_clock::sidecar_path(&path);
+        let length = clock.encoded_bytes;
+        self.protected.insert(token);
+        self.room(length.saturating_add(metadata.len() as u64))?;
+        private_fs::write_atomic_with(&path, |output| {
+            if read_render_bytes(&mut input, output, length)? != clock.output_sha256 {
+                return Err(std::io::Error::other("Render changed during retention"));
+            }
+            Ok(())
+        })
+        .map_err(|error| error.to_string())?;
+        if let Err(error) = private_fs::write_atomic(&sidecar, &metadata) {
+            let _ = std::fs::remove_file(&path);
+            return Err(error.to_string());
+        }
+        Ok(path)
     }
 
     /// Import a workspace-contained reference audio file into the session's
@@ -808,11 +846,17 @@ fn make_room(
             if !path.is_file() {
                 continue;
             }
-            let stem = path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
+            // Evict clock metadata with its WAV. Orphaned metadata can
+            // still be collected after an interrupted publication.
+            if let Some(wav) = path
+                .file_name()
+                .and_then(|f| f.to_str())
+                .and_then(|name| name.strip_suffix(".clock.json"))
+                && dir.join(wav).is_file()
+            {
+                continue;
+            }
+            let stem = archive_token(&path);
             if protected.contains(&stem) {
                 continue;
             }
@@ -848,6 +892,20 @@ fn make_room(
         }
         if std::fs::remove_file(root.join(&dir).join(&file)).is_ok() {
             used = used.saturating_sub(bytes);
+            if file.ends_with(".wav") {
+                let sidecar = crate::render_clock::sidecar_path(&root.join(&dir).join(&file));
+                if let Ok(meta) = sidecar.symlink_metadata()
+                    && meta.is_file()
+                    && std::fs::remove_file(&sidecar).is_ok()
+                {
+                    used = used.saturating_sub(meta.len());
+                    evicted.push(EvictedAudition {
+                        dir: dir.clone(),
+                        file: format!("{file}.clock.json"),
+                        bytes: meta.len(),
+                    });
+                }
+            }
             evicted.push(EvictedAudition { dir, file, bytes });
         }
     }

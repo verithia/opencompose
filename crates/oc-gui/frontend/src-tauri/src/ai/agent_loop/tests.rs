@@ -276,7 +276,7 @@ impl Host for Fake {
                 Some(flag.as_ref()),
             )
             .map(Dispatched::from)
-            .map_err(|error| json!({"error": error}));
+            .map_err(|error| json!({"error": error.to_string()}));
         }
         let previous = world.revision;
         let before = world.dsl.clone();

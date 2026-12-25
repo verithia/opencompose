@@ -16,6 +16,9 @@ use oc_dsl::{
 use oc_engine::render_cache::RangeRenderOutput;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
+mod clock;
+use clock::RowClock;
+
 pub(super) struct RangeRows {
     indices: Vec<usize>,
     projected: bool,
@@ -23,6 +26,7 @@ pub(super) struct RangeRows {
     // One entry per physical source, excluding detector-only inputs.
     owners: Vec<Option<usize>>,
     names: BTreeMap<usize, String>,
+    clock: Option<RowClock>,
 }
 
 /// Collect placements matching a targeted clip/placement/instrument/output
@@ -94,6 +98,7 @@ impl RangeRows {
             cacheable,
             owners: Vec::new(),
             names: BTreeMap::new(),
+            clock: None,
         }
     }
 
@@ -107,6 +112,7 @@ impl RangeRows {
         filter: Option<&RangeFilter>,
         sample_rate: u32,
         root: Option<&Path>,
+        synchronized: bool,
         full_facts: impl FnOnce() -> Result<Arc<Capabilities>, String>,
     ) -> Result<(Score, Self), String> {
         let exclude_tracks = filter.and_then(|f| f.exclude_tracks.as_ref());
@@ -215,6 +221,9 @@ impl RangeRows {
                 .lower_with_contributions_and_capabilities(full_facts()?.as_ref())
                 .map_err(|error| error.to_string())?;
             rows.index_sources(project, &export.contributions)?;
+            if synchronized {
+                rows.clock = Some(RowClock::new(project, &export.contributions, &rows.owners)?);
+            }
             export.score
         } else {
             project
@@ -278,6 +287,13 @@ impl RangeRows {
         Ok(())
     }
 
+    pub(super) fn clock_sources(
+        &self,
+        timing: &[oc_engine::render_cache::RangeTrackTiming],
+    ) -> Option<Vec<crate::render_clock::RenderSource>> {
+        self.clock.as_ref().map(|clock| clock.sources(timing))
+    }
+
     pub(super) fn publish(self, output: &mut RangeRenderOutput) -> Result<(), String> {
         output.tracks = self.indices;
         let mut grouped = BTreeMap::<usize, Vec<f32>>::new();
@@ -288,6 +304,13 @@ impl RangeRows {
                 }
                 continue;
             };
+            if self
+                .clock
+                .as_ref()
+                .is_some_and(|clock| !clock.captures(slot))
+            {
+                continue;
+            }
             match grouped.entry(index) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert(samples);
@@ -332,11 +355,16 @@ mod tests {
             pre_roll: None,
             float_wav: true,
         };
-        let (score, _rows) =
-            RangeRows::lower(project, &request, filter.as_ref(), rate, None, || {
-                Ok(Arc::new(Capabilities::default()))
-            })
-            .expect("range rows lowering should succeed");
+        let (score, _rows) = RangeRows::lower(
+            project,
+            &request,
+            filter.as_ref(),
+            rate,
+            None,
+            false,
+            || Ok(Arc::new(Capabilities::default())),
+        )
+        .expect("range rows lowering should succeed");
         let mut cache = RenderCache::new();
         cache
             .render_range(
