@@ -132,6 +132,13 @@ through idle gaps. This lets a voice resume at the correct phase without
 copying its audio to a later placement. Retriggered or stateful LFOs and
 insert racks still require the ordinary renderer.
 
+For a fixed mono patch without clock modulation, a new attack after all
+keys lift resets the oscillators and filters. With legato disabled every
+attack resets them. The lifetime pass preserves the pitch of a releasing
+voice by advancing the same glide calculation as ordinary playback.
+The synth runs the connected phrase from the last reset in MIDI order,
+including key returns, releases and events at the same sample.
+
 You can use `SynthPatch::note_program_span` to rule out a dry source once all its
 paired notes and releases have ended. This check also applies when pitch depends
 on an LFO and the source requires ordinary rendering inside its active span.

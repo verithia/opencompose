@@ -831,7 +831,11 @@ impl RenderCache {
                 // returned only its live window.
                 let mut track =
                     TrackPcm::append_at(&mut spool, &mut file_frame, origin, samples, cancel)?;
-                if let Some(DryHistory::SoundFont(width)) = compact.map(|w| &w.history) {
+                // With track automation the dry stereo witness precedes gain.
+                // Keep the measured post-gain width, just as for a sliced prefix.
+                if expanded.tracks[index].gain_automation.is_empty()
+                    && let Some(DryHistory::SoundFont(width)) = compact.map(|w| &w.history)
+                {
                     track.width = *width.get().ok_or("Missing SoundFont width evidence")?;
                 }
                 let symmetry = scratch

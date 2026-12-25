@@ -85,8 +85,12 @@ pub(super) fn plan(
             .as_ref()
             .and_then(|name| presets.get(name))
             .copied();
-        if !graph.track_chains[index].effects.is_empty()
-            || !track.gain_automation.is_empty()
+        // A spillable track can have a transport-driven gain envelope after
+        // its dry source. Such a lane can be cropped but its post-gain PCM
+        // cannot stand in for another placement.
+        let has_gain = !track.gain_automation.is_empty();
+        if !track.effects.is_empty()
+            || (!has_gain && !graph.track_chains[index].effects.is_empty())
             || !track.clips.is_empty()
             || routed_audio.contains_key(track.name.as_str())
             || track.instrument.is_midi_only()
@@ -110,7 +114,13 @@ pub(super) fn plan(
             && first.time_samples < frames as u64
         {
             let end = needs[index].end.min(frames as u64);
-            let start = needs[index].start.max(first.time_samples).min(end);
+            // Keep the original gain-processing origin and block boundaries.
+            let start = if has_gain {
+                needs[index].start
+            } else {
+                needs[index].start.max(first.time_samples)
+            }
+            .min(end);
             windows[lane] = Some(DryWindow {
                 range: start as usize..end as usize,
                 history: DryHistory::SoundFont(OnceLock::new()),
@@ -146,7 +156,7 @@ pub(super) fn plan(
         if let (Some(input), Some(windows), Some(patch)) = (demand, &mut result.windows, &patch) {
             let need = &input[index];
             let span = patch.note_program_span(events, graph.sample_rate);
-            let independent = span.is_some() && !patch.monophonic && patch.can_shift_fresh_notes();
+            let independent = span.is_some() && patch.can_shift_fresh_notes();
             let span = span.unwrap_or(0..frames as u64);
             let overlap = need.start.max(span.start)..need.end.min(span.end);
             let range = if overlap.is_empty() {
@@ -156,12 +166,17 @@ pub(super) fn plan(
             };
             windows[lane] = Some(DryWindow {
                 range,
-                history: if independent {
-                    DryHistory::Independent
-                } else {
+                history: if !independent {
                     DryHistory::Sequential
+                } else if patch.monophonic {
+                    DryHistory::MonoPhrase
+                } else {
+                    DryHistory::Independent
                 },
             });
+        }
+        if has_gain {
+            continue;
         }
         let setup = &events[..events.len() - notes.len()];
         let key = crate::loudness::normalization_identity(preset);
@@ -203,7 +218,7 @@ pub(super) fn plan(
             let Some(owner) = windows[candidate.lane].as_mut() else {
                 continue;
             };
-            let independent = owner.independent() && copy.independent();
+            let independent = owner.recoverable() && copy.recoverable();
             let last_note_end =
                 independent.then(|| candidate.notes.last().unwrap().time_samples as usize);
             if !share_window(&mut owner.range, &copy.range, delta as usize, last_note_end) {
@@ -306,7 +321,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_soundfont_reservation_keeps_aux_and_fallback_budgets() {
+    fn compact_reservation_keeps_aux_and_sequential_replay_budgets() {
         let score = oc_dsl::parse("@project\n@track keys | instrument: keys/piano\n").unwrap();
         let mut prepared = program::Fixture::new(&score, 8_000);
         let mut program = prepared.program();
@@ -321,6 +336,129 @@ mod tests {
         assert_eq!(program.retained_frames(0, 1_000, 2_000), 320);
         assert_eq!(program.retained_frames(0, 1_000, 3_000), 3_000);
         assert_eq!(program.retained_frames(0, 1_000, 0), 0);
+        for (history, expected) in [
+            (DryHistory::Independent, 320),
+            (DryHistory::MonoPhrase, 320),
+            (DryHistory::Sequential, 1920),
+        ] {
+            program.source_windows.as_mut().unwrap()[lane]
+                .as_mut()
+                .unwrap()
+                .history = history;
+            assert_eq!(program.retained_frames(0, 1_000, 2_000), expected);
+            assert_eq!(program.retained_frames(0, 1_000, 3_000), 3_000);
+        }
+    }
+
+    #[test]
+    fn mono_repeat_across_a_seek_keeps_disjoint_dry_windows() {
+        let score = fixture("voice.mono: true, voice.legato: true, voice.glide: 0.06s");
+        let mut prepared = program::Fixture::new(&score, 8000);
+        let program = prepared.program();
+        let cache = RenderCache::new();
+        let graph = cache.graph_for(&score, 8000, None).unwrap();
+        let demand = [7600..8400, 7600..8400, 7600..8400];
+        let repeats = plan(&program, &score, &graph, 21003, Some(&demand), None).unwrap();
+        let windows = repeats.windows.unwrap();
+        for (track, expected) in [(0, 7600..8400), (1, 8000..8400)] {
+            assert!(!repeats.borrowed[track]);
+            let lane = program.single_lane(track).unwrap();
+            let window = windows[lane].as_ref().unwrap();
+            assert!(matches!(window.history, DryHistory::MonoPhrase));
+            assert_eq!(window.range, expected);
+        }
+    }
+
+    #[test]
+    fn automated_sources_charge_only_demand_and_render_at_the_absolute_clock() {
+        let score = oc_dsl::authored::parse(
+            r#"@project
+  tempo: 120
+@preset bass | source: builtin, plugin: "builtin.open_synth"
+  params: {voice.mono: true, voice.glide: 0.07s, voice.legato: true, amp.release: 0.3s}
+@preset piano | source: soundfont
+  program: 0
+@clip line
+  - low | preset: bass, ch: 1
+    @0q C3 q
+    @1q G3 q
+    @2q C3 q
+    @3q D3 q
+  - high | preset: piano, ch: 2
+    @0q C4 q
+    @3q G4 q
+@clip fade | automation: clip(line).high.mix.vol
+  @0q 20%
+  @8q 80%
+@track keys
+  clip: line [0q - 4q]
+  clip: line [4q - 8q]
+  clip: fade [0q - 8q]
+"#,
+        )
+        .unwrap()
+        .lower()
+        .unwrap();
+        let rate = 8_000;
+        let font = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal-test.sf2");
+        let full = RenderCache::new()
+            .render_full(&score, &font, rate, &mut HashMap::new())
+            .unwrap();
+        let mut cache = RenderCache::new();
+        let graph = cache.graph_for(&score, rate, None).unwrap();
+        let mut fixture = program::Fixture::new(&score, rate);
+        let mut program = fixture.program();
+        let range = 15_881..16_963;
+        let demand = vec![range.clone(); score.tracks.len()];
+        let frames = range.end as usize;
+        let repeats = plan(&program, &score, &graph, frames, Some(&demand), None).unwrap();
+        program.source_windows = repeats.windows;
+        let mut budget =
+            PcmBudget::with_limit(2 * (range.end - range.start) as usize * size_of::<[f32; 2]>());
+        assert!(budget.stereo(frames, 1).is_err());
+        let automated = score
+            .tracks
+            .iter()
+            .position(|track| !track.gain_automation.is_empty())
+            .unwrap();
+        assert!(matches!(
+            program
+                .window(program.single_lane(automated).unwrap())
+                .unwrap()
+                .history,
+            DryHistory::SoundFont(_)
+        ));
+        for track in 0..score.tracks.len() {
+            let mut lane_budget = budget;
+            lane_budget
+                .stereo(program.retained_frames(track, frames, 2 * frames), 1)
+                .unwrap();
+        }
+        let result = cache
+            .render_audition_range(
+                &score,
+                &font,
+                rate,
+                &mut HashMap::new(),
+                crate::render_cache::RangeRenderRequest {
+                    start_sample: range.start,
+                    end_sample: range.end,
+                    tracks: None,
+                    stems: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(result.audition_start, Some(range.start));
+        let reference = &full[range.start as usize * 2..frames * 2];
+        assert!(reference.iter().any(|sample| sample.abs() > 0.001));
+        assert_eq!(result.audio.len(), reference.len());
+        assert!(
+            result
+                .audio
+                .iter()
+                .zip(reference)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
     }
 
     #[test]

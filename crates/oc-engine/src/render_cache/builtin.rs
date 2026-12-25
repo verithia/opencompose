@@ -118,7 +118,7 @@ fn job_cost(job: &BuiltinTrackJob, start: usize, frames: usize, sample_rate: u32
 
 struct Task {
     job: usize,
-    window: Option<std::ops::Range<usize>>,
+    window: Option<DryWindow>,
     work: f64,
 }
 
@@ -275,7 +275,10 @@ impl NoteWork {
             let (end, _) = self.at(range.end);
             tasks.push(Task {
                 job,
-                window: Some(range),
+                window: Some(DryWindow {
+                    range,
+                    history: DryHistory::Independent,
+                }),
                 work: (end - start + replay) as f64 * lanes as f64,
             });
         }
@@ -318,7 +321,7 @@ fn tasks(
         } else {
             tasks.push(Task {
                 job: index,
-                window: window.map(|w| w.range.clone()),
+                window: window.cloned(),
                 work: cost,
             });
         }
@@ -370,7 +373,7 @@ pub(super) fn render_builtin_tracks_parallel(
             let span = source_windows.and_then(|lanes| lanes[job.index].as_ref());
             let end = span.map_or(total_samples, |s| s.range.end);
             let start = span
-                .filter(|w| w.independent() || w.range.is_empty())
+                .filter(|w| matches!(w.history, DryHistory::Independent) || w.range.is_empty())
                 .map_or(0, |w| w.range.start);
             job_cost(job, start, end, sample_rate)
         })
@@ -442,7 +445,7 @@ pub(super) fn render_builtin_tracks_parallel(
                         // latency and channel symmetry. They never apply gain.
                         let dry_synth = job.performance.is_none()
                             && job.plugin_id == oc_synth::synth::PLUGIN_ID;
-                        let silent = dry_synth && task.window.as_ref().is_some_and(|range| range.is_empty());
+                        let silent = dry_synth && task.window.as_ref().is_some_and(|window| window.range.is_empty());
                         let pending = job.trim_preset.as_ref().filter(|preset| {
                             dry_synth && !silent
                                 && !job.params.iter().any(|(k, _)| k == crate::loudness::TRIM_PARAM)
@@ -612,7 +615,7 @@ fn render_builtin_project_with_symmetry(
     sample_pool: Option<&Mutex<oc_synth::sampler::SamplePool>>,
     synth_base: Option<&SynthPatch>,
     pending_trim: Option<&PresetDef>,
-    synth_window: Option<&std::ops::Range<usize>>,
+    synth_window: Option<&DryWindow>,
 ) -> Result<BuiltinTrackOutput, String> {
     let output = |audio, latency, symmetry| BuiltinTrackOutput {
         index: 0,
@@ -698,29 +701,34 @@ fn render_builtin_project_with_symmetry(
         });
         let latency = patch.fx_latency_samples(sample_rate) as u32;
         let finish_trim = pending_trim.map(|preset| move || crate::loudness::trim_db(preset));
-        if synth_window.is_some_and(|window| window.is_empty()) {
+        if synth_window.is_some_and(|window| window.range.is_empty()) {
             return Ok(output(Vec::new(), latency, symmetry));
         }
         let cancel_flag = cancel.map(crate::render_cancel::CancelToken::atomic);
         let finish_trim = finish_trim
             .as_ref()
             .map(|finish| finish as &dyn Fn() -> f64);
-        if let Some(window) = synth_window
-            && let Some(buffer) = oc_synth::synth::try_render_note_window(
+        if let Some(window) = synth_window {
+            if let Some(buffer) = oc_synth::synth::try_render_note_window(
                 events,
-                window.clone(),
+                window.range.clone(),
                 &patch,
                 sample_rate,
                 tempo,
                 cancel_flag,
                 finish_trim,
-            )?
-        {
-            return Ok(output(buffer, latency, symmetry));
+            )? {
+                return Ok(output(buffer, latency, symmetry));
+            }
+            // This batch reserved only the retained PCM. Never allocate an
+            // origin-length fallback if preparation disagrees with admission.
+            if window.recoverable() {
+                return Err("Independent synth window requires continuous history".into());
+            }
         }
         let mut buffer = oc_synth::synth::try_render_track_with_pending_trim(
             events,
-            synth_window.map_or(total_samples, |window| window.end),
+            synth_window.map_or(total_samples, |window| window.range.end),
             sample_rate,
             patch,
             tempo,
@@ -729,7 +737,7 @@ fn render_builtin_project_with_symmetry(
             finish_trim,
         )?;
         if let Some(window) = synth_window {
-            buffer.drain(..window.start * 2);
+            buffer.drain(..window.range.start * 2);
         }
         if crate::render_cancel::stopped(cancel) {
             return Err(crate::render_cancel::cancelled());
@@ -1035,7 +1043,10 @@ fn audition_partitions_restore_live_voices_before_crossing_the_next_chord() {
     let overlapping = jobs(&[(0, 40_000, 60), (20_000, 46_000, 64)]);
     let unsplit = tasks(&overlapping, Some(&windows), &[1.0], 3, rate);
     assert_eq!(unsplit.len(), 1);
-    assert_eq!(unsplit[0].window, Some(range.clone()));
+    assert_eq!(
+        unsplit[0].window.as_ref().map(|w| w.range.clone()),
+        Some(range.clone())
+    );
 
     let notes = [(0, 17_000, 60), (12_000, 26_000, 64), (30_000, 45_000, 68)];
     let mut large = jobs(&notes);
@@ -1043,12 +1054,24 @@ fn audition_partitions_restore_live_voices_before_crossing_the_next_chord() {
     large[0].events.resize(NoteWork::MAX_EDGES + 1, event);
     let intact = tasks(&large, Some(&windows), &[1.0], 3, rate);
     assert_eq!(intact.len(), 1);
-    assert_eq!(intact[0].window, Some(range.clone()));
+    assert_eq!(
+        intact[0].window.as_ref().map(|w| w.range.clone()),
+        Some(range.clone())
+    );
     let split = tasks(&jobs(&notes), Some(&windows), &[1.0], 3, rate);
     assert_eq!(split.len(), 3);
-    assert_eq!(split[0].window, Some(range.start..18_000));
-    assert_eq!(split[1].window, Some(18_000..27_000));
-    assert_eq!(split[2].window, Some(27_000..range.end));
+    assert_eq!(
+        split[0].window.as_ref().map(|w| w.range.clone()),
+        Some(range.start..18_000)
+    );
+    assert_eq!(
+        split[1].window.as_ref().map(|w| w.range.clone()),
+        Some(18_000..27_000)
+    );
+    assert_eq!(
+        split[2].window.as_ref().map(|w| w.range.clone()),
+        Some(27_000..range.end)
+    );
     let render = |workers: usize, compact: bool| {
         render_builtin_tracks_parallel(
             jobs(&notes),

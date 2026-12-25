@@ -23,14 +23,20 @@ pub(in crate::render_cache) struct DryWindow {
 #[derive(Clone)]
 pub(in crate::render_cache) enum DryHistory {
     Independent,
+    /// Recoverable at a phrase boundary. A linked phrase may span many gates,
+    /// so polyphonic partition costs cannot bound its replay.
+    MonoPhrase,
     Sequential,
     /// The worker sees the original stereo width even after cropping.
     SoundFont(OnceLock<SourceWidth>),
 }
 
 impl DryWindow {
-    pub(in crate::render_cache) fn independent(&self) -> bool {
-        matches!(self.history, DryHistory::Independent)
+    pub(in crate::render_cache) fn recoverable(&self) -> bool {
+        matches!(
+            self.history,
+            DryHistory::Independent | DryHistory::MonoPhrase
+        )
     }
 }
 
@@ -114,10 +120,10 @@ impl<'a> Program<'a> {
         self.source_windows.as_ref()?[lane].as_ref()
     }
 
-    /// A direct SoundFont lane retains only its output window, even while
-    /// chasing prior events for its clock and channel width. Use that same
-    /// bound for batch formation and allocation. A source that can decline
-    /// compact synthesis still needs its complete fallback reservation.
+    /// Planning and execution use the same reservation. Independent synth and
+    /// SoundFont lanes retain only the requested frames. Sequential sources
+    /// can fall back to replay up to the input deadline. Keep both the source
+    /// and its destination charged even when the buffers can move in place.
     pub(in crate::render_cache) fn retained_frames(
         &self,
         track: usize,
@@ -126,12 +132,13 @@ impl<'a> Program<'a> {
     ) -> usize {
         if cost == full.saturating_mul(2)
             && let Some(lane) = self.single_lane(track)
-            && let Some(DryWindow {
-                range,
-                history: DryHistory::SoundFont(_),
-            }) = self.window(lane)
+            && let Some(window) = self.window(lane)
         {
-            return 2 * range.len().min(full);
+            let frames = match window.history {
+                DryHistory::Sequential if !window.range.is_empty() => window.range.end,
+                _ => window.range.len(),
+            };
+            return 2 * frames.min(full);
         }
         cost
     }

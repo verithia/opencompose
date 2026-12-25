@@ -255,12 +255,20 @@ without a reusable result can then ask the prepared graph for input windows.
    the larger partition workload with the cost of leaving the job intact.
    It counts the attacks that would run twice. It bounds its planning
    scratch to one lane of up to 8,192 messages. Larger lanes stay intact.
-   A monophonic program with paired keys ends after the final release.
-   The engine can discard later silence while preserving sequential glide
-   and legato inside the program.
+   For a dry mono synth the scheduler keeps a connected phrase together.
+   A glide can cross a note boundary, so the polyphonic split estimate does
+   not apply. Disjoint requests at the end and start of repeated phrases
+   stay separate. Each advances pitch and gate state up to the attack that
+   can restart the oscillators.
+   Both admission and execution charge recoverable dry windows by their
+   retained length. A sequential source reserves its prefix through the
+   input deadline. An auxiliary output keeps its full reservation.
    The renderer restores the voices crossing each boundary and joins the
    samples in chronological order. SoundFont playback keeps its original
    controller clock and width witness when retaining a shorter buffer.
+   Gain automation runs at the absolute source position after the crop.
+   Automated placements do not borrow another placement’s post-gain audio.
+   Their pan width comes from the retained post-gain samples.
    The player checks any required suffix in its fixed scratch block.
    It records the first unequal stereo frame without allocating an output
    buffer for the suffix or charging it against the retained PCM budget.

@@ -41,8 +41,8 @@ impl SynthPatch {
         if held.into_iter().any(|keys| keys != 0) {
             return None;
         }
-        // An empty mono key stack releases the last voice too. Glide and
-        // legato still require sequential rendering inside this span.
+        // An empty mono key stack releases the last voice too. Its glide
+        // pitch can still reach an attack inside the release tail.
         let release = self.release_frame_bound(sample_rate)?;
         Some(first.time_samples..last.time_samples.checked_add(release)?)
     }
@@ -71,13 +71,13 @@ impl SynthPatch {
     }
 }
 
-/// Render an exact stereo slice of a fixed-tempo dry polyphonic note program.
+/// Render an exact stereo slice of a fixed-tempo dry note program.
 ///
 /// Event times and the half-open window use absolute sample positions. The
 /// patch carries the output trim, or `pending_trim` resolves it during the
 /// render. A lifetime pass runs the normal note allocator and amplitude
-/// envelope. Only voices still active at the
-/// start of the window replay their oscillator and filter history.
+/// envelope. Polyphonic voices replay only surviving attacks. Mono voices
+/// keep their glide pitch and replay the final connected phrase.
 ///
 /// `Ok(None)` declines programs that need a continuous instrument history.
 pub fn try_render_note_window(
@@ -94,7 +94,7 @@ pub fn try_render_note_window(
     // envelope is finite and nonnegative. Public typed patches can bypass the
     // parameter loader, so check those controls here as well.
     let amplitude = AMPLITUDE_FRACTION.min..=AMPLITUDE_FRACTION.max;
-    if patch.monophonic
+    if (patch.monophonic && !patch.can_shift_fresh_notes())
         || !patch.has_dry_note_sources()
         || patch.sub_contiguous_phase
         || !amplitude.contains(&patch.sustain)
@@ -148,6 +148,33 @@ fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), String> {
     Ok(())
 }
 
+// After the last key lifts, the next attack resets oscillator, filter and
+// envelope state, even with legato enabled. A glide can still inherit pitch
+// from a releasing voice. Keep all events at the boundary in their MIDI order.
+fn mono_restart(prefix: &[&MidiEvent], legato: bool) -> u64 {
+    let mut keys = [0_u128; 16];
+    let mut restart = u64::MAX;
+    for event in prefix {
+        match event.event {
+            MidiMessage::NoteOn {
+                channel,
+                note,
+                velocity: 1..,
+            } => {
+                if !legato || keys.iter().all(|&held| held == 0) {
+                    restart = event.time_samples;
+                }
+                keys[usize::from(channel)] |= 1 << note;
+            }
+            MidiMessage::NoteOff { channel, note } | MidiMessage::NoteOn { channel, note, .. } => {
+                keys[usize::from(channel)] &= !(1 << note);
+            }
+            _ => {}
+        }
+    }
+    restart
+}
+
 impl OpenSynth {
     // A freely running triangle reads only its phase. Voices can be rebuilt
     // on that clock even when they cannot be copied to another placement.
@@ -174,6 +201,12 @@ impl OpenSynth {
         sample_rate: u32,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), String> {
+        let mono = self.patch.monophonic;
+        let restart = if mono {
+            mono_restart(prefix, self.patch.legato)
+        } else {
+            u64::MAX
+        };
         let mut remaining = prefix;
         while let Some(first) = remaining.first() {
             let time = first.time_samples;
@@ -188,7 +221,14 @@ impl OpenSynth {
             let next = remaining
                 .first()
                 .map_or(start, |event| event.time_samples as usize);
-            self.advance_voice_lifetimes(next - time as usize, sample_rate, cancel)?;
+            if time >= restart {
+                self.replay_active_frames(time as usize..next, sample_rate, cancel)?;
+            } else {
+                self.advance_voice_lifetimes(next - time as usize, sample_rate, cancel)?;
+            }
+        }
+        if mono {
+            return Ok(());
         }
 
         let age_at_start = self.age;
@@ -283,6 +323,22 @@ impl OpenSynth {
                     }
                 }
             }
+            // A mono retrigger inherits only the previous pitch. Preserve the
+            // exact recurrence (including rounding) without running the VCOs.
+            if self.patch.monophonic && expired.is_none() {
+                let glide = self.patch.glide_time;
+                let coefficient = super::Voice::glide_coefficient(glide, f64::from(sample_rate));
+                for frame in 0..frames {
+                    if frame.is_multiple_of(IDLE_POLL_FRAMES) {
+                        check_cancel(cancel)?;
+                    }
+                    let old = voice.pitch_note;
+                    voice.advance_pitch(glide, coefficient);
+                    if voice.pitch_note == old {
+                        break;
+                    }
+                }
+            }
             if let Some(expired) = expired {
                 elapsed = elapsed.max(expired);
                 let voice = self.voices.remove(index);
@@ -305,6 +361,11 @@ impl OpenSynth {
         for _ in frames {
             check_cancel(cancel)?;
             self.next_stereo_before_master(sample_rate);
+            // Mono can fall silent in the last release. The ordinary renderer
+            // leaves the voice age unchanged through the remaining gap.
+            if self.patch.monophonic && self.voices.is_empty() {
+                break;
+            }
         }
         Ok(())
     }
@@ -394,18 +455,69 @@ mod tests {
         let span = patch.note_program_span(&events, rate).unwrap();
         assert_eq!(span.start, 900);
         let input = events.iter().collect::<Vec<_>>();
-        assert!(
-            try_render_note_window(&input, 1900..2400, &patch, rate, 120.0, None, None)
-                .unwrap()
-                .is_none()
-        );
+        let slice = try_render_note_window(&input, 1900..2400, &patch, rate, 120.0, None, None)
+            .unwrap()
+            .unwrap();
         let full = render_track_with_patch(&input, span.end as usize + 500, rate, patch, 120.0);
+        assert_eq!(slice, full[3800..4800]);
         assert!(
             full[7800..span.end as usize * 2]
                 .iter()
                 .any(|x| x.abs() > 0.001)
         );
         assert!(full[span.end as usize * 2..].iter().all(|x| *x == 0.0));
+    }
+
+    #[test]
+    fn mono_windows_retain_glide_through_restarts_and_legato_key_returns() {
+        let events = [
+            note(102, 40, 101),
+            off(802, 40),
+            note(802, 55, 94),
+            note(1651, 65, 92),
+            off(2104, 65),
+            off(2930, 55),
+            note(3100, 37, 113),
+            note(3340, 67, 92),
+            note(3404, 67, 0),
+            off(3960, 37),
+            note(8200, 51, 105),
+            off(9800, 51),
+        ];
+        let input: Vec<_> = events.iter().collect();
+        for legato in [false, true] {
+            for glide_time in [0.0, 0.081] {
+                let patch = SynthPatch {
+                    monophonic: true,
+                    legato,
+                    glide_time,
+                    release: 0.195,
+                    amp_damping: 0.7,
+                    noise_level: 0.2,
+                    unison_voices: 2,
+                    oscillator_random_phase: 0.9,
+                    detune_cents: 7.0,
+                    filter_model: FilterModel::Ladder,
+                    ..Default::default()
+                };
+                let full = render_track_with_patch(&input, 12_000, 8000, patch.clone(), 120.0);
+                for start in [
+                    0, 12, 802, 803, 1800, 2240, 3000, 3101, 3405, 4096, 8100, 8700,
+                ] {
+                    let end = start + 3000;
+                    let part =
+                        try_render_note_window(&input, start..end, &patch, 8000, 120.0, None, None)
+                            .unwrap()
+                            .unwrap();
+                    assert!(
+                        part.iter()
+                            .zip(&full[start * 2..end * 2])
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "start={start}, glide={glide_time}, legato={legato}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -545,6 +657,7 @@ mod tests {
         for patch in [
             SynthPatch {
                 monophonic: true,
+                lfo_pitch_cents: 15.0,
                 ..base.clone()
             },
             SynthPatch {

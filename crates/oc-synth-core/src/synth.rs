@@ -4069,6 +4069,20 @@ impl Voice {
         voice
     }
 
+    fn glide_coefficient(time: f64, sample_rate: f64) -> f64 {
+        1.0 - (-1.0 / (time * sample_rate)).exp()
+    }
+
+    #[inline]
+    fn advance_pitch(&mut self, glide_time: f64, coefficient: f64) {
+        let target = f64::from(self.note);
+        if glide_time <= 0.0 {
+            self.pitch_note = target;
+        } else if self.pitch_note != target {
+            self.pitch_note += (target - self.pitch_note) * coefficient;
+        }
+    }
+
     fn select_held_note(&mut self, held: HeldNote, channel: ChannelExpression, damping: f64) {
         self.channel = held.channel;
         self.note = held.note;
@@ -7763,7 +7777,7 @@ impl OpenSynth {
             self.render_sample_rate = sample_rate;
             self.inv_sample_rate = 1.0 / sr;
             self.noise_hp_coeff = 1.0 - (-std::f64::consts::TAU * NOISE_HP_HZ / sr).exp();
-            self.glide_coefficient = 1.0 - (-1.0 / (self.patch.glide_time * sr)).exp();
+            self.glide_coefficient = Voice::glide_coefficient(self.patch.glide_time, sr);
         }
         let inv_sr = self.inv_sample_rate;
         let noise_hp_coeff = self.noise_hp_coeff;
@@ -8033,11 +8047,7 @@ impl OpenSynth {
                 &self.warp_c_base
             };
             let target_note = voice.note as f64;
-            if self.patch.glide_time <= 0.0 {
-                voice.pitch_note = target_note;
-            } else if voice.pitch_note != target_note {
-                voice.pitch_note += (target_note - voice.pitch_note) * self.glide_coefficient;
-            }
+            voice.advance_pitch(self.patch.glide_time, self.glide_coefficient);
             let global_tuning = self.patch.tuning_transpose + self.patch.tuning_fine_cents / 100.0;
             let base = if self.pitch_modulated || voice.pitch_note != target_note {
                 voice.frequency_hz = self.patch.tuning_reference_hz
