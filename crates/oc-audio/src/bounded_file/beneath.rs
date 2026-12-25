@@ -48,7 +48,7 @@ pub(super) fn open(root: &Path, pinned: &File, relative: &Path) -> io::Result<Fi
 #[cfg(windows)]
 pub(super) fn open(root: &Path, pinned: &File, relative: &Path) -> io::Result<File> {
     use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::AsRawHandle;
     use std::path::{Component, Prefix};
