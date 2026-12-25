@@ -582,31 +582,60 @@ impl Voice {
         self.set_pan(self.zone_pan + self.channel_pan + self.mod_pan);
     }
 
-    /// Render one frame into an interleaved stereo accumulator.
-    pub fn render_frame(
+    /// Controller changes split blocks. Between them the LFOs can advance
+    /// by elapsed frames when no signal reads them. The modulation envelope
+    /// still runs its timed stages so a later controller can expose it.
+    pub(super) fn render_block(
         &mut self,
         bank: &SampleBank,
         zone: &Zone,
         channel_gain: f32,
         output: &mut [f32],
+        sends: Option<(&mut [f32], &mut [f32])>,
     ) {
-        self.render_frame_into(bank, zone, channel_gain, output, None);
+        let depths = &self.modulation;
+        if self.filter.is_none()
+            && depths.vibrato_cents == 0.0
+            && depths.mod_lfo_pitch_cents == 0.0
+            && depths.mod_env_pitch_cents == 0.0
+            && depths.mod_lfo_volume_cb == 0.0
+        {
+            self.render_frames::<false>(bank, zone, channel_gain, output, sends);
+        } else {
+            self.render_frames::<true>(bank, zone, channel_gain, output, sends);
+        }
     }
 
-    /// Render one frame and add the same contribution, scaled by the voice's
-    /// sends, into the player's chorus and reverb buses.
-    pub fn render_frame_with_sends(
+    fn render_frames<const MODULATED: bool>(
         &mut self,
         bank: &SampleBank,
         zone: &Zone,
         channel_gain: f32,
         output: &mut [f32],
-        sends: (&mut [f32], &mut [f32]),
+        sends: Option<(&mut [f32], &mut [f32])>,
     ) {
-        self.render_frame_into(bank, zone, channel_gain, output, Some(sends));
+        let mut buses = sends
+            .map(|(chorus, reverb)| chorus.chunks_exact_mut(2).zip(reverb.chunks_exact_mut(2)));
+        for frame in output.chunks_exact_mut(2) {
+            self.render_frame_into::<MODULATED>(
+                bank,
+                zone,
+                channel_gain,
+                frame,
+                buses.as_mut().and_then(Iterator::next),
+            );
+            if self.finished {
+                return;
+            }
+        }
+        if !MODULATED {
+            self.vibrato.advance(output.len() / 2);
+            self.mod_lfo.advance(output.len() / 2);
+        }
     }
 
-    fn render_frame_into(
+    #[inline]
+    fn render_frame_into<const MODULATED: bool>(
         &mut self,
         bank: &SampleBank,
         zone: &Zone,
@@ -637,32 +666,38 @@ impl Voice {
             return;
         }
         let mut sample = bank.read(self.position);
-        // One evaluation of each modulation source per sample: a table read for
-        // the two LFOs, a stage step for the envelope.
-        let vibrato = self.vibrato.tick();
-        let modulation_lfo = self.mod_lfo.tick();
-        let modulation_env = self.mod_env.tick();
-        let pitch_cents = (self.modulation.vibrato_cents * vibrato
-            + self.modulation.mod_lfo_pitch_cents * modulation_lfo
-            + self.modulation.mod_env_pitch_cents * modulation_env)
-            .clamp(-MAX_PITCH_MODULATION_CENTS, MAX_PITCH_MODULATION_CENTS);
-        if let Some(filter) = &mut self.filter {
-            // Sum the cutoff's sources in cents, clamp to the legal range, then
-            // let the biquad's own refresh policy decide when to redesign.
-            let cutoff_cents = (self.filter_base_cents
-                + self.modulation.filter_offset_cents
-                + self.modulation.mod_lfo_filter_cents * modulation_lfo
-                + self.modulation.mod_env_filter_cents * modulation_env)
-                .clamp(MIN_FILTER_FC_CENTS, MAX_FILTER_FC_CENTS);
-            filter.update(cutoff_cents);
-            sample = filter.filter.process_sample(0, f64::from(sample)) as f32;
-        }
+        let (pitch_cents, modulation_lfo) = if MODULATED {
+            let vibrato = self.vibrato.tick();
+            let modulation_lfo = self.mod_lfo.tick();
+            let modulation_env = self.mod_env.tick();
+            let pitch_cents = (self.modulation.vibrato_cents * vibrato
+                + self.modulation.mod_lfo_pitch_cents * modulation_lfo
+                + self.modulation.mod_env_pitch_cents * modulation_env)
+                .clamp(-MAX_PITCH_MODULATION_CENTS, MAX_PITCH_MODULATION_CENTS);
+            if let Some(filter) = &mut self.filter {
+                // Sum the cutoff's sources in cents, clamp to the legal range, then
+                // let the biquad's own refresh policy decide when to redesign.
+                let cutoff_cents = (self.filter_base_cents
+                    + self.modulation.filter_offset_cents
+                    + self.modulation.mod_lfo_filter_cents * modulation_lfo
+                    + self.modulation.mod_env_filter_cents * modulation_env)
+                    .clamp(MIN_FILTER_FC_CENTS, MAX_FILTER_FC_CENTS);
+                filter.update(cutoff_cents);
+                sample = filter.filter.process_sample(0, f64::from(sample)) as f32;
+            }
+            (pitch_cents, modulation_lfo)
+        } else {
+            if self.mod_env.samples_left > 0 {
+                self.mod_env.tick();
+            }
+            (0.0, 0.0)
+        };
         let mut gain = level * self.gain * self.gain_scale * self.layer_gain * channel_gain;
         // A record's attenuation is already in centibels and is exactly unity
         // when the zone declares none.
         gain *= self.mod_attenuation;
         let volume_cb = self.modulation.mod_lfo_volume_cb;
-        if volume_cb != 0.0 {
+        if MODULATED && volume_cb != 0.0 {
             // The generator is centibels of attenuation; the LFO is bipolar, so
             // its peak lifts the level and its trough lowers it.
             gain *= centibels_to_gain(-volume_cb * modulation_lfo);
@@ -777,6 +812,44 @@ mod tests {
             0,
             Modulation::default(),
         )
+    }
+
+    #[test]
+    fn silent_modulation_clocks_match_continuous_play_when_depth_changes() {
+        let mut z = zone(0.0, 0.001, 0.0, 0.01);
+        z.end = 4096;
+        z.mod_env = shape(60.0, 0.004, 0.007, 0.02);
+        z.vibrato_delay = 0.002;
+        z.mod_lfo_delay = 0.003;
+        z.vibrato_hz = 91.0;
+        z.mod_lfo_hz = 73.0;
+        let bank = SampleBank::Points16((0..4096).map(|i| (i * 137) as i16).collect());
+        let mut actual = start(&z, 60);
+        let mut reference = start(&z, 60);
+        for (frames, active) in [
+            (17, false),
+            (104, false),
+            (193, true),
+            (932, false),
+            (127, true),
+        ] {
+            let mut m = Modulation::default();
+            if active {
+                m.vibrato_cents = 150.0;
+                m.mod_lfo_pitch_cents = 40.0;
+                m.mod_lfo_volume_cb = 100.0;
+                m.mod_env_pitch_cents = 250.0;
+            }
+            actual.set_modulation(m);
+            reference.set_modulation(m);
+            let mut a = vec![0.0; frames * 2];
+            let mut b = a.clone();
+            actual.render_block(&bank, &z, 1.0, &mut a, None);
+            reference.render_frames::<true>(&bank, &z, 1.0, &mut b, None);
+            assert!(a.iter().any(|sample| *sample != 0.0));
+            assert_eq!(a, b);
+            assert_eq!(actual.position, reference.position);
+        }
     }
 
     #[test]

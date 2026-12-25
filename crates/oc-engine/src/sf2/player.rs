@@ -908,7 +908,7 @@ impl Sf2Renderer {
         output.fill(0.0);
         let block_start = self.position;
         let block_frames = (output.len() / 2) as u64;
-        let gains: [f32; 16] = self.channels.map(|channel| channel.gain() * MASTER_GAIN);
+        let gains: [f32; 16] = std::array::from_fn(|i| self.channels[i].gain() * MASTER_GAIN);
         if !self.sends.is_active() {
             let font = &self.font;
             for voice in &mut self.voices {
@@ -925,12 +925,7 @@ impl Sf2Renderer {
                 };
                 let gain = gains[usize::from(voice.channel)];
                 voice.set_frame_base(block_start);
-                for frame in output.chunks_exact_mut(2) {
-                    voice.render_frame(&font.sample_bank, zone, gain, frame);
-                    if voice.finished {
-                        break;
-                    }
-                }
+                voice.render_block(&font.sample_bank, zone, gain, output, None);
             }
             self.voices.retain(|voice| !voice.finished);
             self.apply_output(output);
@@ -958,21 +953,13 @@ impl Sf2Renderer {
                 };
                 let gain = gains[usize::from(voice.channel)];
                 voice.set_frame_base(block_start + chunk_offset);
-                let buses = chorus_bus
-                    .chunks_exact_mut(2)
-                    .zip(reverb_bus.chunks_exact_mut(2));
-                for (frame, (chorus, reverb)) in chunk.chunks_exact_mut(2).zip(buses) {
-                    voice.render_frame_with_sends(
-                        &font.sample_bank,
-                        zone,
-                        gain,
-                        frame,
-                        (chorus, reverb),
-                    );
-                    if voice.finished {
-                        break;
-                    }
-                }
+                voice.render_block(
+                    &font.sample_bank,
+                    zone,
+                    gain,
+                    chunk,
+                    Some((chorus_bus, reverb_bus)),
+                );
             }
             self.sends.finish(chunk);
             self.apply_output(chunk);

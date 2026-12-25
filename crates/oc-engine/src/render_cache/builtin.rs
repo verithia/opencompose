@@ -382,7 +382,7 @@ pub(super) fn render_builtin_tracks_parallel(
         worker_options.workers(),
         sample_rate,
     );
-    let workers = worker_options.workers().min(tasks.len()).max(1);
+    let worker_limit = worker_options.workers();
     let next = AtomicUsize::new(0);
     let results: Vec<BuiltinRender> = (0..tasks.len()).map(|_| Mutex::new(None)).collect();
     let mut order: Vec<_> = (0..tasks.len()).collect();
@@ -390,7 +390,7 @@ pub(super) fn render_builtin_tracks_parallel(
     // The largest jobs often share one patch. Schedule distinct cold probes
     // first on these same workers, so a repeated clip cannot park the entire
     // first wave on one OnceLock. Results still publish in lane order.
-    let mut trims = if workers > 1 {
+    let mut trims = if worker_limit > 1 {
         let mut presets = Vec::with_capacity(jobs.len());
         for (job, &cost) in jobs.iter().zip(&costs) {
             if let Some(preset) = job.trim_preset.as_ref()
@@ -404,7 +404,9 @@ pub(super) fn render_builtin_tracks_parallel(
     } else {
         Default::default()
     };
-    let probes = trims.concurrent_probes(workers);
+    let probes = trims.concurrent_probes(worker_limit);
+    // A single long voice can run alongside its own calibration.
+    let workers = worker_limit.min(tasks.len() + probes.presets.len());
     // Share decoded drum-kit WAV layers across placements in this pass so
     // repeated kits decode each sample once rather than per placement.
     let local_pool = Mutex::default();
@@ -417,36 +419,38 @@ pub(super) fn render_builtin_tracks_parallel(
                         break;
                     }
                     let slot = next.fetch_add(1, Ordering::Relaxed);
-                    if let Some(probe) = probes.get(slot) {
+                    if let Some(probe) = probes.presets.get(slot) {
                         crate::loudness::trim_db(probe);
                         if trims.can_overlap_repeats() {
                             trims.prepare(cancel);
                         }
                         continue;
                     }
-                    let Some(&index) = order.get(slot - probes.len()) else {
+                    let Some(&index) = order.get(slot - probes.presets.len()) else {
                         break;
                     };
                     let task = &tasks[index];
                     let job = &jobs[task.job];
                     let started = std::time::Instant::now();
                     let rendered = (|| -> Result<BuiltinTrackOutput, String> {
-                        // These are the same preset references admitted by
-                        // TrimQueue. The voice and probe meet in the shared
-                        // calibration cache before the output soft clip.
+                        if let Some(preset) = &job.trim_preset
+                            && !crate::loudness::can_prepare_in_parallel(preset)
+                        {
+                            return Err("Preset normalization requires serial preparation".into());
+                        }
+                        // Empty dry windows still validate the patch and report
+                        // latency and channel symmetry. They never apply gain.
+                        let dry_synth = job.performance.is_none()
+                            && job.plugin_id == oc_synth::synth::PLUGIN_ID;
+                        let silent = dry_synth && task.window.as_ref().is_some_and(|range| range.is_empty());
                         let pending = job.trim_preset.as_ref().filter(|preset| {
-                            probes.iter().any(|probe| std::ptr::eq(*probe, *preset))
-                                && job.performance.is_none()
-                                && job.plugin_id == oc_synth::synth::PLUGIN_ID
+                            dry_synth && !silent
                                 && !job.params.iter().any(|(k, _)| k == crate::loudness::TRIM_PARAM)
-                                && crate::loudness::ready_native_trim(preset).is_none()
+                                && probes.pending(preset)
                         });
                         let params = match &job.trim_preset {
-                            Some(_) if pending.is_some() => std::borrow::Cow::Borrowed(&job.params),
+                            Some(_) if silent || pending.is_some() => std::borrow::Cow::Borrowed(&job.params),
                             Some(preset) => {
-                                if !crate::loudness::can_prepare_in_parallel(preset) {
-                                    return Err("Preset normalization requires serial preparation".into());
-                                }
                                 let mut params = job.params.clone();
                                 crate::loudness::append_trim(&mut params, preset, resource_root);
                                 std::borrow::Cow::Owned(params)

@@ -184,6 +184,29 @@ fn worker_normalization_matches_authoritative_parameters_and_exact_pcm() {
         events: events.clone(),
         performance: None,
     };
+    // A graph-pruned lane must not render the probe merely to return no PCM.
+    let empty = [Some(spill::DryWindow {
+        range: 0..0,
+        history: spill::DryHistory::Independent,
+    })];
+    let silent = render_builtin_tracks_parallel(
+        vec![job.clone()],
+        BuiltinRenderContext {
+            source_windows: Some(&empty),
+            sample_pool: None,
+            total_samples: 1600,
+            start_sample: 0,
+            sample_rate: 8000,
+            tempo: 120.0,
+            resource_root: None,
+            clock: &clock,
+            cancel: None,
+            worker_options: crate::render_parallel::RenderWorkerOptions::new(2.try_into().unwrap()),
+        },
+    )
+    .unwrap();
+    assert!(silent[0].audio.is_empty());
+    assert!(crate::loudness::ready_native_trim(preset).is_none());
     let mut other = job.clone();
     other.index = 1;
     other.trim_preset = None;

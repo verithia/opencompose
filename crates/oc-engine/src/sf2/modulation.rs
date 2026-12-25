@@ -848,6 +848,16 @@ impl Lfo {
         }
     }
 
+    /// Advance through a span whose controller depth is zero. Phase wraps
+    /// modulo 2^32, including when the span crosses the delayed onset.
+    pub(super) fn advance(&mut self, frames: usize) {
+        let delayed = frames.min(self.delay_left as usize);
+        self.delay_left -= delayed as u32;
+        self.phase = self
+            .phase
+            .wrapping_add(self.step.wrapping_mul((frames - delayed) as u32));
+    }
+
     /// Sine in [-1, 1] for the current sample, advancing the LFO.
     pub fn tick(&mut self) -> f32 {
         if self.delay_left > 0 {

@@ -153,6 +153,16 @@ bounded worker pool as the instruments. At most half the workers can start
 a probe ahead of its voice. The synth can defer applying that calibration
 until the final gain stage. Both paths use the same preset cache.
 
+Cloned presets share the same calibration by content, including effect
+settings. A dry source with an empty interval still checks the patch and
+reports its latency and channel layout without running a loudness probe.
+
+The SoundFont player splits blocks at controller events. For an unfiltered
+voice with no pitch or volume modulation, it advances both LFO clocks by the
+block length and keeps the modulation envelope running until it reaches a
+steady stage. A controller that opens a modulation route mid-note therefore
+hears the same phase as continuous playback.
+
 Track gain runs before the engine measures pan width over the complete signal.
 A single linear gain lane can resolve both anchors once per block through
 `LaneCurve::linear_envelope_block`. Blocks across jumps, clip boundaries,
