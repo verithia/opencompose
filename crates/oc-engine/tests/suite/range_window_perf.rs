@@ -11,7 +11,8 @@
 //! `OCP_RANGE_PROJECT` overrides the project, `OCP_SF2` the SoundFont and
 //! `OCP_RANGE_REPEAT` the number of timed runs (default 3). Every scenario uses
 //! a fresh render cache, and the load average is printed beside each run.
-//! `OCP_RANGE_AUDITION_START` selects one audition offset in seconds. See
+//! `OCP_RANGE_AUDITION_START` selects one audition offset in seconds and
+//! `OCP_RANGE_AUDITION_MS` sets the audition duration. See
 //! `docs/performance-targets.md` for the cold calibration protocol and gate.
 #![cfg(feature = "perf-tests")]
 
@@ -135,9 +136,29 @@ fn benchmark_score(path: &Path) -> oc_dsl::ast::Project {
 }
 
 const MIX_RATE: u32 = 48_000;
-const MIX_SECONDS: u32 = 10;
+const DEFAULT_MIX_DURATION: Duration = Duration::from_secs(10);
+const MIN_AUDITION_MS: u64 = 1;
+const COLD_SPEED_TARGET: u32 = 10;
 const AUDITION_PEAK_LIMIT: f64 = 1e-3;
 const AUDITION_RMS_LIMIT: f64 = 1e-4;
+
+fn audition_duration() -> Duration {
+    const OPTION: &str = "OCP_RANGE_AUDITION_MS";
+    let value = match std::env::var(OPTION) {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => return DEFAULT_MIX_DURATION,
+        Err(error) => panic!("read {OPTION}: {error}"),
+    };
+    let max = DEFAULT_MIX_DURATION.as_millis() as u64;
+    let millis = value
+        .parse::<u64>()
+        .ok()
+        .filter(|millis| (MIN_AUDITION_MS..=max).contains(millis))
+        .unwrap_or_else(|| {
+            panic!("{OPTION} must be a whole number of milliseconds in {MIN_AUDITION_MS}..={max}")
+        });
+    Duration::from_millis(millis)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MixWindow {
@@ -153,7 +174,14 @@ struct MeasuredWindow {
 
 /// Includes project loading, fresh-cache preparation, the complete mix graph
 /// and file publication. The shared reference is rendered after the timings.
-fn cold_mix_windows(mode: MixWindow, starts: &[u32], runs: usize) -> Vec<MeasuredWindow> {
+fn cold_mix_windows(
+    mode: MixWindow,
+    duration: Duration,
+    starts: &[u32],
+    runs: usize,
+) -> Vec<MeasuredWindow> {
+    let duration_ms = duration.as_millis() as u64;
+    let frames = u64::from(MIX_RATE) * duration_ms / 1_000;
     let path = project_path();
     let font = soundfont_path();
     let directory = tempfile::tempdir().expect("guarded range benchmark outputs");
@@ -169,7 +197,7 @@ fn cold_mix_windows(mode: MixWindow, starts: &[u32], runs: usize) -> Vec<Measure
                 MixWindow::Exact => "exact full mix",
                 MixWindow::Audition => "full-mix audition",
             };
-            let label = format!("{kind} {start}s run {}", run + 1);
+            let label = format!("{kind} {duration_ms}ms at {start}s run {}", run + 1);
             let ((project, output, _cache), elapsed) = timed(&label, || {
                 let project = benchmark_score(&path);
                 let mut cache = RenderCache::new();
@@ -177,7 +205,7 @@ fn cold_mix_windows(mode: MixWindow, starts: &[u32], runs: usize) -> Vec<Measure
                 let start_sample = u64::from(start) * u64::from(MIX_RATE);
                 let request = RangeRenderRequest {
                     start_sample,
-                    end_sample: start_sample + u64::from(MIX_RATE * MIX_SECONDS),
+                    end_sample: start_sample + frames,
                     tracks: None,
                     stems: false,
                 };
@@ -206,11 +234,11 @@ fn cold_mix_windows(mode: MixWindow, starts: &[u32], runs: usize) -> Vec<Measure
             elapsed_runs.push(elapsed);
             println!(
                 "      {:.2}x; bounded mixer start {:?} frames",
-                f64::from(MIX_SECONDS) / elapsed.as_secs_f64(),
+                duration.as_secs_f64() / elapsed.as_secs_f64(),
                 output.audition_start,
             );
             assert!(!output.cache_hit, "every sample starts with a fresh cache");
-            assert_eq!(output.frames, (MIX_RATE * MIX_SECONDS) as usize);
+            assert_eq!(output.frames, frames as usize);
             assert_eq!(output.audio.len(), output.frames * 2);
             assert!(output.audio.iter().all(|value| value.is_finite()));
             assert!(output.audio.iter().any(|value| value.abs() > 1e-5));
@@ -249,7 +277,7 @@ fn cold_mix_windows(mode: MixWindow, starts: &[u32], runs: usize) -> Vec<Measure
         &reference_project.expect("a measured project"),
         MIX_RATE,
     );
-    check_mix_windows(mode, &windows, &reference);
+    check_mix_windows(mode, duration, &windows, &reference);
     windows
 }
 
@@ -265,7 +293,12 @@ fn assert_same_pcm(window: &[f32], full: &[f32], start: u32) {
     );
 }
 
-fn check_mix_windows(mode: MixWindow, windows: &[MeasuredWindow], full: &[f32]) {
+fn check_mix_windows(
+    mode: MixWindow,
+    duration: Duration,
+    windows: &[MeasuredWindow],
+    full: &[f32],
+) {
     let mut worst_peak = (0.0_f64, 0_u32);
     let mut worst_rms = (0.0_f64, 0_u32);
     for window in windows {
@@ -293,12 +326,13 @@ fn check_mix_windows(mode: MixWindow, windows: &[MeasuredWindow], full: &[f32]) 
             let median = median(window.elapsed_runs.clone());
             let slowest = slowest_run(&window.elapsed_runs);
             println!(
-                "audition at {}s: peak {peak:.3e}, RMS {rms:.3e}, fastest {:.3}s, median {:.3}s, slowest {:.3}s ({:.2}x)",
+                "{}ms audition at {}s: peak {peak:.3e}, RMS {rms:.3e}, fastest {:.3}ms, median {:.3}ms, slowest {:.3}ms ({:.2}x)",
+                duration.as_millis(),
                 window.start,
-                fastest.as_secs_f64(),
-                median.as_secs_f64(),
-                slowest.as_secs_f64(),
-                f64::from(MIX_SECONDS) / slowest.as_secs_f64(),
+                fastest.as_secs_f64() * 1_000.0,
+                median.as_secs_f64() * 1_000.0,
+                slowest.as_secs_f64() * 1_000.0,
+                duration.as_secs_f64() / slowest.as_secs_f64(),
             );
             if peak > worst_peak.0 {
                 worst_peak = (peak, window.start);
@@ -328,27 +362,37 @@ fn slowest_run(elapsed_runs: &[Duration]) -> Duration {
         .expect("at least one run")
 }
 
-fn check_cold_budget(start: u32, elapsed_runs: &[Duration]) {
+fn check_cold_budget(duration: Duration, start: u32, elapsed_runs: &[Duration]) {
     let elapsed = slowest_run(elapsed_runs);
+    let budget = duration / COLD_SPEED_TARGET;
     assert!(
-        elapsed <= Duration::from_secs(1),
-        "cold 10-second window at {start}s takes {:.3}s; the 1-second budget is missed",
-        elapsed.as_secs_f64(),
+        elapsed <= budget,
+        "cold {}ms window at {start}s takes {:.3} ms; the {:.3} ms budget is missed",
+        duration.as_millis(),
+        elapsed.as_secs_f64() * 1_000.0,
+        budget.as_secs_f64() * 1_000.0,
     );
 }
 
 #[test]
-#[should_panic(expected = "the 1-second budget is missed")]
+#[should_panic(expected = "the 1000.000 ms budget is missed")]
 fn cold_audition_budget_rejects_one_slow_run() {
     let elapsed_runs = [800, 1_100, 900].map(Duration::from_millis);
-    check_cold_budget(27, &elapsed_runs);
+    check_cold_budget(DEFAULT_MIX_DURATION, 27, &elapsed_runs);
+}
+
+#[test]
+#[should_panic(expected = "the 25.000 ms budget is missed")]
+fn cold_short_audition_budget_rejects_one_slow_run() {
+    let elapsed_runs = [20, 26, 25].map(Duration::from_millis);
+    check_cold_budget(Duration::from_millis(250), 27, &elapsed_runs);
 }
 
 #[test]
 fn cold_full_mix_ten_second_budget() {
-    let windows = cold_mix_windows(MixWindow::Exact, &[0], repeat());
+    let windows = cold_mix_windows(MixWindow::Exact, DEFAULT_MIX_DURATION, &[0], repeat());
     let window = &windows[0];
-    check_cold_budget(window.start, &window.elapsed_runs);
+    check_cold_budget(DEFAULT_MIX_DURATION, window.start, &window.elapsed_runs);
 }
 
 /// Exercise the complete cold path and PCM comparison without interpreting
@@ -356,11 +400,12 @@ fn cold_full_mix_ten_second_budget() {
 #[cfg(debug_assertions)]
 #[test]
 fn cold_full_mix_matches_the_reference() {
-    cold_mix_windows(MixWindow::Exact, &[0], 1);
+    cold_mix_windows(MixWindow::Exact, DEFAULT_MIX_DURATION, &[0], 1);
 }
 
 #[test]
 fn cold_full_mix_audition() {
+    let duration = audition_duration();
     let start = std::env::var("OCP_RANGE_AUDITION_START").ok().map(|value| {
         value
             .parse::<u32>()
@@ -389,10 +434,10 @@ fn cold_full_mix_audition() {
         || vec![0, 9, 16, 27, 33, 40, 42, 54, 55, 64, 65],
         |start| vec![start],
     );
-    let windows = cold_mix_windows(MixWindow::Audition, &starts, runs);
+    let windows = cold_mix_windows(MixWindow::Audition, duration, &starts, runs);
     if gate {
         let window = &windows[0];
-        check_cold_budget(window.start, &window.elapsed_runs);
+        check_cold_budget(duration, window.start, &window.elapsed_runs);
     }
 }
 

@@ -118,6 +118,27 @@ repeat, as in the three-repeat sweep below.
 )
 ```
 
+For a short audition, set `OCP_RANGE_AUDITION_MS` to a whole number from 1
+through 10000. Leave it unset for the ten-second default. The same harness
+checks the requested PCM length, signal and residual limits at either duration.
+The speed gate gives each run one tenth of the requested duration, so a
+250 ms audition must finish within 25 ms.
+
+For a 250 ms cold sample at 27 seconds, use a fresh process and an empty trim
+directory as in the ten-second sweep.
+
+```sh
+(
+  trim_cache=$(mktemp -d) || exit 1
+  trap 'rm -rf "$trim_cache"' EXIT
+  OCP_PRESET_TRIM_CACHE_DIR="$trim_cache" OCP_RANGE_AUDITION_START=27 \
+    OCP_RANGE_AUDITION_MS=250 OCP_RANGE_AUDITION_SPEED_GATE=1 \
+    OCP_RANGE_REPEAT=1 OCP_RENDER_THREADS=4 taskpolicy -t 0 \
+    cargo test --release -p oc-engine --features perf-tests --test all \
+    synth::range_window_perf::cold_full_mix_audition -- --exact --nocapture
+)
+```
+
 ## Protocol
 
 ```sh
@@ -151,7 +172,7 @@ Rules:
 - **Whole-project export benchmark only.** The harness repeats the render
   (`OCP_BENCH_REPEAT`, default 3) and prints every run's ratio next to the load
   average it was taken at. For that benchmark the median decides. For cold
-  ten-second windows, the slowest individual request decides.
+  windows, the slowest individual request decides.
 - **Quote the tier and the load with every number** — `10.4x (tier 0, load 3.8)`
   is evidence; a bare ratio is not. Compare code against another binary in an
   interleaved A/B taken in the same window, never against a ratio recorded on a
