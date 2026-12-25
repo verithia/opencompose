@@ -38,10 +38,10 @@ fn missing_spectral_source_reports_the_same_error_in_streaming_and_offline() {
 #[test]
 fn source_midi_defaults_do_not_bake_in_graph_fader_or_pan() {
     let project = oc_dsl::parse("@project\n@track t | instrument: synth/lead_square\n  mix: | vol: -9dB, pan: -0.5\n  @phrase p [1:1 - 2:1]\n    @0 C4 q v=90\n").unwrap();
-    let source = super::note_source_project(&project);
     assert_eq!(project.tracks[0].mix.volume_db, -9.0);
     assert_ne!(project.tracks[0].mix.pan, 0.0);
-    let events = crate::interpret::try_interpret(&source, &Default::default()).unwrap();
+    let events =
+        crate::interpret::try_interpret_source_at(&project, &Default::default(), None).unwrap();
     for controller in [7, 10] {
         let values: Vec<_> = events
             .iter()

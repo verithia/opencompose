@@ -522,8 +522,8 @@ impl RenderCache {
         } else {
             let performance =
                 prepare_performance_tracks(lane_project, sample_rate, plugin_instances)?;
-            let events = interpret::try_interpret_render_at(
-                &note_source_project(lane_project),
+            let events = interpret::try_interpret_source_at(
+                lane_project,
                 &settings,
                 self.resource_root.as_deref(),
             )?;
@@ -1537,7 +1537,16 @@ impl RenderCache {
         // width pass has had the opportunity to finish on the short buffers.
         for (lane, buffer) in lane_buffers.iter_mut().enumerate() {
             let Some(buf) = buffer else { continue };
-            if batch.and_then(|program| program.window(lane)).is_some() {
+            let track = targets[lane];
+            if let RenderScope::SourceBatch { program, graph, .. } = &scope
+                && (program.window(lane).is_some()
+                    || (program.single_lane(track) == Some(lane)
+                        && source_chains[lane].effects.is_empty()
+                        && graph.track_chains[track].effects.is_empty()
+                        && !audio.contains_key(project.tracks[track].name.as_str())))
+            {
+                // A sparse consumer already supplies zero beyond a dry lane.
+                // Inserts, other lanes and clips still need their padded input.
                 continue;
             }
             buf.try_reserve_exact(total_samples * 2 - buf.len())
@@ -3024,6 +3033,7 @@ impl RenderCache {
         if !self.has_master_audio() {
             match self.try_cold_full_window(
                 project,
+                timeline,
                 soundfont_path,
                 sample_rate,
                 plugin_instances,

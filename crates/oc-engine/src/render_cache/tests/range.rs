@@ -294,6 +294,42 @@ fn late_audition_replays_repeated_source_tails_and_reuses_only_for_listening() {
 }
 
 #[test]
+fn master_pipeline_drains_the_discarded_prefix_before_retaining_a_partial_block() {
+    let rate = 8_000;
+    let project = repeated_audition_project(
+        "delay: time_l=750ms, time_r=750ms, feedback=0%, mix=100%\n    - delay: time_l=750ms, time_r=750ms, feedback=0%, mix=100%",
+    );
+    let full = render_full(&project, rate);
+    // The dry attack at 9 s reaches the master at 10.5 s. Both delays
+    // together need more than one block of discarded source history.
+    let start = 84_073;
+    for len in [507, 25_431] {
+        let expected = &full[start * 2..(start + len) * 2];
+        assert!(expected.iter().any(|s| s.abs() > 0.001));
+        for workers in [1usize, 2, 4] {
+            let mut cache = RenderCache::new();
+            cache.set_worker_options(crate::render_parallel::RenderWorkerOptions::new(
+                workers.try_into().unwrap(),
+            ));
+            let output = cache
+                .render_audition_range(
+                    &project,
+                    Path::new("unused.sf2"),
+                    rate,
+                    &mut HashMap::new(),
+                    window_request(start as u64, (start + len) as u64, None),
+                )
+                .unwrap();
+            assert!(
+                output.audition_start.unwrap() + (crate::render_memory::BLOCK_FRAMES as u64)
+                    < start as u64
+            );
+            assert!(output.audio == expected);
+        }
+    }
+}
+
+#[test]
 fn audition_across_the_last_placement_drains_the_delay_and_pads_only_after_the_mix() {
     let rate = 8_000;
     let project =

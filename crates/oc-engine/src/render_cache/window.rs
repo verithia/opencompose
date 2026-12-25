@@ -299,6 +299,7 @@ impl RenderCache {
             sample_rate,
             plugins,
             ScratchRenderPass {
+                timeline: None,
                 purpose: ScratchPurpose::TrackTaps(TrackTaps {
                     tracks,
                     start: frames.start,
@@ -361,6 +362,7 @@ impl RenderCache {
             sample_rate,
             plugin_instances,
             ScratchRenderPass {
+                timeline: None,
                 purpose: ScratchPurpose::Audio,
                 selected: &render_selection,
                 stems: request.stems,
@@ -386,6 +388,7 @@ impl RenderCache {
                 sample_rate,
                 plugin_instances,
                 ScratchRenderPass {
+                    timeline: None,
                     purpose: ScratchPurpose::Audio,
                     selected: &render_selection,
                     stems: request.stems,
@@ -435,6 +438,7 @@ impl RenderCache {
     pub(super) fn try_cold_full_window(
         &mut self,
         project: &Project,
+        timeline: &Project,
         soundfont_path: &Path,
         sample_rate: u32,
         plugin_instances: &mut HashMap<String, ClapInstance>,
@@ -534,6 +538,7 @@ impl RenderCache {
             sample_rate,
             plugin_instances,
             ScratchRenderPass {
+                timeline: Some(timeline),
                 purpose: if direct {
                     ScratchPurpose::DirectClips { start }
                 } else if sampler {
@@ -672,6 +677,7 @@ impl RenderCache {
         pass: ScratchRenderPass<'_>,
     ) -> Result<(RenderCache, Vec<f32>), ScopedRenderError> {
         let ScratchRenderPass {
+            timeline,
             purpose,
             selected,
             stems,
@@ -792,7 +798,7 @@ impl RenderCache {
             sample_rate,
             plugin_instances,
             RenderPass {
-                timeline: None,
+                timeline,
                 scope,
                 target: RenderTarget::Scratch,
                 workers,
@@ -935,6 +941,7 @@ mod worker_snapshot_tests {
                     8000,
                     &mut plugins,
                     ScratchRenderPass {
+                        timeline: None,
                         purpose: ScratchPurpose::Audio,
                         selected: &[23],
                         stems: false,
@@ -980,6 +987,7 @@ mod worker_snapshot_tests {
                     12_000,
                     &mut HashMap::new(),
                     ScratchRenderPass {
+                        timeline: None,
                         purpose: ScratchPurpose::Audio,
                         selected: &[0],
                         stems: false,
@@ -1003,6 +1011,7 @@ mod worker_snapshot_tests {
             12_000,
             &mut HashMap::new(),
             ScratchRenderPass {
+                timeline: None,
                 purpose: ScratchPurpose::Audio,
                 selected: &[0],
                 stems: false,
@@ -1079,6 +1088,7 @@ mod worker_snapshot_tests {
                 rate,
                 &mut plugins,
                 ScratchRenderPass {
+                    timeline: None,
                     purpose: ScratchPurpose::Prefix {
                         audition: false,
                         start: 0,
@@ -1114,6 +1124,51 @@ mod worker_snapshot_tests {
             ));
         }
         oc_dsl::parse(&score).unwrap()
+    }
+
+    #[test]
+    fn cold_scratch_reuses_the_resolved_timeline() {
+        let project = oc_dsl::parse(
+            "@project\n@preset tone | source: builtin, plugin: \"builtin.test_tone\"\n@preset child\n  extends: tone\n@track t | preset: child, instrument: synth/lead\n  @phrase early [1:1 - 2:1]\n    C4 w\n",
+        )
+        .unwrap();
+        let timeline = render_timeline(&project).unwrap();
+        let render = |timeline| {
+            let work = oc_dsl::probe::Scope::new();
+            let (_, pcm) = RenderCache::new()
+                .render_selection_scratch(
+                    &project,
+                    Path::new(""),
+                    8000,
+                    &mut HashMap::new(),
+                    ScratchRenderPass {
+                        timeline,
+                        purpose: ScratchPurpose::Audio,
+                        selected: &[0],
+                        stems: false,
+                        window_end: Some(8000),
+                        control_only: &[],
+                        workers: crate::render_parallel::RenderWorkerOptions::from_pin(
+                            Some("1"),
+                            || 1,
+                        ),
+                    },
+                )
+                .unwrap();
+            (pcm, work.work(oc_dsl::probe::Stage::PresetResolution))
+        };
+        let (unprepared, unprepared_passes) = render(None);
+        let (prepared, prepared_passes) = render(Some(timeline.as_ref()));
+        assert!(prepared.iter().any(|sample| *sample != 0.0));
+        assert!(
+            prepared
+                .iter()
+                .map(|v| v.to_bits())
+                .eq(unprepared.iter().map(|v| v.to_bits()))
+        );
+        if oc_dsl::probe::ENABLED {
+            assert_eq!(unprepared_passes, prepared_passes + 1);
+        }
     }
 
     #[test]
@@ -1187,6 +1242,7 @@ mod worker_snapshot_tests {
                 rate,
                 &mut plugins,
                 ScratchRenderPass {
+                    timeline: None,
                     purpose: ScratchPurpose::Audio,
                     selected: &selected,
                     stems: false,
@@ -1242,6 +1298,7 @@ mod worker_snapshot_tests {
             sample_rate,
             &mut HashMap::new(),
             ScratchRenderPass {
+                timeline: None,
                 purpose: ScratchPurpose::Audio,
                 selected: &selected,
                 stems: false,
@@ -1253,6 +1310,7 @@ mod worker_snapshot_tests {
         assert!(matches!(scratch, Err(ScopedRenderError::PcmBudget(_))));
 
         let prefix = cache.try_cold_full_window(
+            &project,
             &project,
             Path::new(""),
             sample_rate,

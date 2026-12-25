@@ -126,6 +126,7 @@ impl RenderCache {
             sample_rate,
             plugin_instances,
             ScratchRenderPass {
+                timeline: None,
                 purpose: ScratchPurpose::TrackWidths {
                     reference: prefix,
                     inputs,
@@ -279,6 +280,7 @@ mod tests {
                 48_000,
                 &mut HashMap::new(),
                 ScratchRenderPass {
+                    timeline: None,
                     purpose: ScratchPurpose::Audio,
                     selected: &selected,
                     stems: false,
@@ -384,6 +386,7 @@ mod tests {
         };
         let output = cache
             .try_cold_full_window(
+                &project,
                 &project,
                 Path::new("unused.sf2"),
                 8_000,
@@ -535,6 +538,7 @@ mod tests {
                 8_000,
                 &mut HashMap::new(),
                 ScratchRenderPass {
+                    timeline: None,
                     purpose: ScratchPurpose::TrackWidths {
                         reference: &reference,
                         inputs: &inputs,
@@ -571,6 +575,7 @@ mod tests {
             8_000,
             &mut HashMap::new(),
             ScratchRenderPass {
+                timeline: None,
                 purpose: ScratchPurpose::TrackWidths {
                     reference: &reference,
                     inputs: &inputs,

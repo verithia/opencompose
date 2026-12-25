@@ -199,10 +199,21 @@ impl InstrumentProfile {
         sample_rate: u32,
         resources: &mut profile_resources::ProfileResources,
     ) -> Self {
+        // Manifest and tuning-root lookup precede application, but all three
+        // passes use the same recognized keys in their authored order.
+        let params: Vec<_> = params
+            .iter()
+            .filter_map(|(name, value)| {
+                let name = normalize_key(name);
+                ProfileKeys::new(&name)
+                    .is_recognized()
+                    .then_some((name, value))
+            })
+            .collect();
         let mut profile = params
             .iter()
             .find_map(|(name, value)| {
-                if !is_profile_manifest_key(&normalize_key(name)) {
+                if !ProfileKeys::new(name).contains(ProfileKeyKind::Manifest) {
                     return None;
                 }
                 let ParamValue::String(path) = value else {
@@ -215,17 +226,16 @@ impl InstrumentProfile {
         let scala_root_note = params
             .iter()
             .find_map(|(name, value)| {
-                ProfileKeys::new(&normalize_key(name))
+                ProfileKeys::new(name)
                     .contains(ProfileKeyKind::ScalaRoot)
                     .then(|| param_value_as_midi_note(value))
                     .flatten()
             })
             .unwrap_or(60);
 
-        for (name, value) in params {
-            let normalized = normalize_key(name);
-            let keys = ProfileKeys::new(&normalized);
-            if !keys.is_recognized() || keys.contains(ProfileKeyKind::Manifest) {
+        for (name, value) in &params {
+            let keys = ProfileKeys::new(name);
+            if keys.contains(ProfileKeyKind::Manifest) {
                 continue;
             }
 
@@ -992,10 +1002,6 @@ pub(crate) fn normalize_key(value: &str) -> String {
         .collect()
 }
 
-fn is_profile_manifest_key(normalized: &str) -> bool {
-    ProfileKeys::new(normalized).contains(ProfileKeyKind::Manifest)
-}
-
 fn json_manifest_params(
     value: serde_json::Value,
 ) -> Result<Vec<(String, ParamValue)>, ProfileManifestError> {
@@ -1604,11 +1610,13 @@ C#4: 7.25 cents
 
         let profile = InstrumentProfile::from_preset_params(
             &[
+                ("osc.a.pan".to_string(), ParamValue::Number(-0.5)),
+                ("profile-path".to_string(), ParamValue::Number(0.0)),
                 (
                     "profile_manifest".to_string(),
                     ParamValue::String(path.to_string_lossy().to_string()),
                 ),
-                ("cc_dynamics".to_string(), ParamValue::Number(2.0)),
+                ("CC-Dynamics".to_string(), ParamValue::Number(2.0)),
             ],
             44_100,
         );

@@ -656,16 +656,19 @@ impl BusPlan {
             *live.get_mut() = false;
         }
     }
+
+    fn jobs(&self, workers: &BlockWorkers) -> usize {
+        workers.parallelism().min(self.width).min(self.order.len())
+    }
+
+    fn work(&self, run: &impl Fn(usize)) {
+        self.queue
+            .work(&self.order, |node| self.dependents_of(node), run);
+    }
+
     fn dispatch(&self, workers: &mut BlockWorkers, run: impl Fn(usize) + Sync) {
-        let jobs = workers.parallelism().min(self.width).min(self.order.len());
-        if jobs == 0 {
-            return;
-        }
         // A failed chain unwinds the render thread as it would serially.
-        if let Err(error) = workers.dispatch(jobs, &|_| {
-            self.queue
-                .work(&self.order, |node| self.dependents_of(node), &run);
-        }) {
+        if let Err(error) = workers.dispatch(self.jobs(workers), &|_| self.work(&run)) {
             panic!("graph block: {error}");
         }
     }
@@ -1102,7 +1105,7 @@ impl AudioGraph {
         &mut self,
         tracks: &mut [Vec<f32>],
         transport: Option<&PluginTransport>,
-        output: BlockOutput<'_>,
+        mut output: BlockOutput<'_>,
         workers: &mut BlockWorkers,
         input: TrackInput<'_>,
     ) -> Result<bool, PreparationError> {
@@ -1152,6 +1155,13 @@ impl AudioGraph {
         {
             return Ok(false);
         }
+        #[cfg(feature = "plugin-host")]
+        if let BlockOutput::Append(_, _, Some(_)) = &output {
+            self.master_chain
+                .boundary
+                .admit(samples, transport)
+                .map_err(PreparationError::ChainProcessing)?;
+        }
         let mut prepared = self.prepared.take().unwrap();
         let mut parallel = prepared.parallel.take().expect("checked above");
         let plan = parallel.flow.as_mut().expect("checked above");
@@ -1178,6 +1188,7 @@ impl AudioGraph {
             },
             workers,
             &mut prepared,
+            &mut output,
         );
         plan.unbind();
         prepared.parallel = Some(parallel);
@@ -1225,6 +1236,7 @@ impl AudioGraph {
         input: FlowInput<'_>,
         workers: &mut BlockWorkers,
         prepared: &mut PreparedGraph,
+        _output: &mut BlockOutput<'_>,
     ) {
         let FlowInput {
             post_insert,
@@ -1341,7 +1353,34 @@ impl AudioGraph {
                     }
                 }
             };
-            plan.dispatch(workers, run);
+            #[cfg(feature = "plugin-host")]
+            let pipelined = if let BlockOutput::Append(_, pcm, Some(batch)) = _output
+                && batch.has_pending()
+            {
+                // These master cells depend only on completed blocks. Their
+                // input lives in the retained output, separate from this mix.
+                let jobs = plan.jobs(workers);
+                batch
+                    .advance(
+                        &mut self.master_chain,
+                        pcm,
+                        self.sample_rate,
+                        workers,
+                        master::ConcurrentFlow {
+                            jobs,
+                            run: &|| plan.work(&run),
+                        },
+                    )
+                    .unwrap_or_else(|error| panic!("graph block: {error}"));
+                true
+            } else {
+                false
+            };
+            #[cfg(not(feature = "plugin-host"))]
+            let pipelined = false;
+            if !pipelined {
+                plan.dispatch(workers, run);
+            }
         }
         plan.scratch = scratch;
         plan.pre_fader = pre_fader;

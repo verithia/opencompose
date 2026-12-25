@@ -98,7 +98,7 @@ impl<'a> Program<'a> {
         self
     }
 
-    pub(super) fn single_lane(&self, track: usize) -> Option<usize> {
+    pub(in crate::render_cache) fn single_lane(&self, track: usize) -> Option<usize> {
         self.direct[track]
     }
 
@@ -179,12 +179,7 @@ impl<'a> Fixture<'a> {
             sample_rate,
             ..Default::default()
         };
-        let events = interpret::try_interpret_render_at(
-            &note_source_project(lanes.tracks()),
-            &settings,
-            None,
-        )
-        .unwrap();
+        let events = interpret::try_interpret_source_at(lanes.tracks(), &settings, None).unwrap();
         let proofs = SourceProofPlan::new(lanes.tracks(), vec![None; lanes.targets.len()], None);
         let chains = lanes
             .tracks()

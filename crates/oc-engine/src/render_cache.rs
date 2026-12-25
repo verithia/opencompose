@@ -252,6 +252,7 @@ enum RenderScope<'a> {
         frames: u64,
         program: &'a spill::Program<'a>,
         inputs: spill::Inputs,
+        graph: &'a AudioGraph,
     },
     /// A time window of the timeline from silence; previews only.
     Window(&'a RangeRenderRequest),
@@ -412,6 +413,7 @@ enum ScratchPurpose<'a> {
 }
 
 struct ScratchRenderPass<'a> {
+    timeline: Option<&'a Project>,
     purpose: ScratchPurpose<'a>,
     selected: &'a [usize],
     stems: bool,

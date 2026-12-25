@@ -126,6 +126,12 @@ connected through a common track. A group that cannot fit on its own fails admis
 whole-span mixer exceeds its budget, the engine stages the prepared tracks
 directly. Both paths release the source buffers and retain the stereo result.
 
+For a cold whole-mix range the scratch renderer borrows the resolved timeline.
+It interprets the dry lanes with neutral volume and pan. The mixer applies
+those controls once. A single SoundFont lane without source or track inserts
+or other audio on the track can end early. The sparse reader supplies
+silence for the rest of the block, including downstream send and key input.
+
 Each batch inherits the guarded end of a prefix render. SoundFont lanes can
 check the remaining events for stereo width without retaining their later
 audio. A width check can finish on complete dual-mono player buffers
@@ -299,12 +305,18 @@ would exceed the budget, it keeps the admitted serial routing pass.
 When a scheduled offline pass keeps its output, consecutive master inserts
 may share the existing workers across up to 64 blocks. Each job waits for
 the preceding insert on its block and for its own preceding block. Jobs on
-the same diagonal have disjoint state and samples. The batch stores only
-transport snapshots and offsets. A cancellation is checked at every diagonal.
-The pass drains earlier blocks before a synchronous fallback. A window
-renders its leading crop immediately in scratch space, including the master
-latency. Subsequent blocks can enter the same pipeline once the retained
-master owns their samples. Live controls, side inputs, metering and hosted
+the same diagonal have disjoint state and samples. Each new track and
+bus block runs alongside one ready diagonal from the preceding blocks on
+the same pool. The batch stores transport snapshots and offsets into the
+output. Cancellation is checked at every block and every remaining diagonal.
+
+When you audition a range, the renderer keeps at most one batch of discarded
+history in scratch space. It charges this against the PCM budget and uses a
+single synchronous block if the extra space is unavailable. It drains the
+pipeline before a synchronous fallback and at the boundary between scratch
+and retained output. The first partial block contributes only its requested
+suffix. The drain timer covers the remaining diagonals and master fader.
+Overlapped inserts are included in the block mix time. Live controls, side inputs, metering and hosted
 processors keep their immediate processing order.
 
 A selection, width proof, stem capture or auxiliary-output pass can require

@@ -527,6 +527,7 @@ impl RenderCache {
         expanded: &Project,
         soundfont: &Path,
         plan: &mut Plan<'_>,
+        graph: &AudioGraph,
         batch: &[usize],
     ) -> Result<(), String> {
         let inputs = plan.program.take_batch(batch);
@@ -540,6 +541,7 @@ impl RenderCache {
                 scope: RenderScope::SourceBatch {
                     program: &plan.program,
                     inputs,
+                    graph,
                     tracks: batch,
                     frames: plan.frames,
                 },
@@ -565,7 +567,8 @@ impl RenderCache {
         let mut scratch = self.source_scratch(expanded)?;
         let mut sum = vec![0.0; taps.frames * 2];
         for batch in std::mem::take(&mut plan.batches) {
-            scratch.render_source_batch(requested, expanded, soundfont, &mut plan, &batch)?;
+            scratch
+                .render_source_batch(requested, expanded, soundfont, &mut plan, graph, &batch)?;
             for index in batch {
                 let mut samples = scratch.track_buffers[index]
                     .take()
@@ -802,7 +805,8 @@ impl RenderCache {
             if batch.is_empty() {
                 continue;
             }
-            scratch.render_source_batch(requested, expanded, soundfont, &mut plan, &batch)?;
+            scratch
+                .render_source_batch(requested, expanded, soundfont, &mut plan, &graph, &batch)?;
             let spool_start = std::time::Instant::now();
             for index in batch {
                 let mut samples = scratch.track_buffers[index]
@@ -1008,14 +1012,6 @@ impl RenderCache {
         graph
             .prepare(block_frames)
             .map_err(|error| error.to_string())?;
-        // Render blocks that need a crop immediately. The existing block
-        // boundaries preserve the master state at the first retained block.
-        let retained_blocks = loop_end.div_ceil(block_frames) - retain_start.div_ceil(block_frames);
-        let mut master_batch = if schedule && retained_blocks > 1 {
-            graph.offline_master_batch()
-        } else {
-            None
-        };
         let feeds = source_feed_ranges(project, &mut graph, tracks, capture.as_ref());
         let first = if let Some(plan) = &self.audition_plan {
             graph.seek_audition(plan.start);
@@ -1024,6 +1020,11 @@ impl RenderCache {
         } else {
             0
         };
+        // The discarded prefix and retained output have separate storage.
+        // Drain at their seam, so neither the master clock nor its fader
+        // skips the prefix. A tight budget keeps the single-block crop.
+        let mut master_batch = schedule.then(|| graph.offline_master_batch()).flatten();
+        let prefix = retain_start.saturating_sub(first);
         let mix_start = std::time::Instant::now();
         let mut buffers = vec![Vec::new(); tracks.len()];
         let mut master = Vec::new();
@@ -1031,7 +1032,17 @@ impl RenderCache {
             .try_reserve_exact(retained_master_frames * 2)
             .map_err(|_| "Cannot allocate render mix")?;
         let mut block_scratch = Vec::new();
-        if schedule && retain_start > 0 {
+        let batch_prefix = master_batch.as_ref().is_some_and(|batch| {
+            if prefix <= block_frames {
+                return false;
+            }
+            let frames = batch.capacity_frames(prefix, block_frames);
+            let mut budget = memory;
+            budget.stereo(frames - block_frames, 1).is_ok()
+                && super::cache::permits_offline_flow(&graph, budget, block_frames)
+                && block_scratch.try_reserve_exact(frames * 2).is_ok()
+        });
+        if schedule && prefix > 0 && !batch_prefix {
             block_scratch
                 .try_reserve_exact(block_frames * 2)
                 .map_err(|_| "Cannot allocate block scratch")?;
@@ -1058,6 +1069,8 @@ impl RenderCache {
                     // schedule can safely fall back to the staged graph.
                     let (dest, batch) = if keep_from == start {
                         (&mut master, master_batch.as_mut())
+                    } else if batch_prefix {
+                        (&mut block_scratch, master_batch.as_mut())
                     } else {
                         block_scratch.clear();
                         (&mut block_scratch, None)
@@ -1076,10 +1089,17 @@ impl RenderCache {
                     .map_err(|error| error.to_string())?;
                     // On a declined block, drain its predecessors before the
                     // synchronous fallback advances the same master state.
+                    let prefix_block = keep_from != start;
                     if let Some(batch) = master_batch.as_mut()
-                        && (!schedule || end == loop_end || batch.full())
+                        && (!schedule
+                            || end == loop_end
+                            || batch.full()
+                            || (prefix_block && end >= retain_start))
                     {
-                        batch.finish(&mut graph, &mut master, workers, cancel)?;
+                        batch.finish(&mut graph, dest, workers, cancel)?;
+                        if prefix_block && end <= retain_start {
+                            dest.clear();
+                        }
                     }
                 }
                 #[cfg(test)]
@@ -1095,8 +1115,8 @@ impl RenderCache {
                         &aux,
                         pool.as_mut(),
                     ))
-                } else if keep_from != start {
-                    Some(block_scratch.as_slice())
+                } else if keep_from != start && keep_from < end {
+                    Some(&block_scratch[block_scratch.len() - samples..])
                 } else {
                     None
                 };
@@ -1355,8 +1375,8 @@ mod tests {
 "#,
         )
         .unwrap();
-        let frames = BLOCK_FRAMES * 7;
-        let window = BLOCK_FRAMES + 5..BLOCK_FRAMES * 5 + 7;
+        let frames = BLOCK_FRAMES * 9;
+        let window = BLOCK_FRAMES + 5..BLOCK_FRAMES * 7 + 7;
         let mut signal = vec![0.0; frames * 2];
         for frame in (0..frames).step_by(17) {
             signal[frame * 2..frame * 2 + 2].copy_from_slice(&[0.75, -0.5]);
@@ -1416,11 +1436,15 @@ mod tests {
         assert_eq!(
             *frames_at_progress.lock().unwrap(),
             [
-                BLOCK_FRAMES,
+                // The first crop is pending. The next block drains both.
+                0,
                 BLOCK_FRAMES * 2,
                 BLOCK_FRAMES * 2,
                 BLOCK_FRAMES * 2,
                 BLOCK_FRAMES * 2,
+                // Each new block advances the three-insert pipeline.
+                BLOCK_FRAMES * 3,
+                BLOCK_FRAMES * 4,
                 window.end + layout.master_latency,
             ]
         );
@@ -1500,6 +1524,80 @@ mod tests {
         )
         .unwrap();
         score.tracks[0].gain_automation = std::mem::take(&mut gain.tracks[0].gain_automation);
+    }
+
+    #[test]
+    fn short_soundfont_batch_leaves_dry_padding_to_the_spool() {
+        let score = oc_dsl::parse(
+            r#"@project
+  tempo: 120
+@preset piano | source: soundfont
+  program: 0
+@track dry | preset: piano, instrument: keys/piano
+  @phrase early [1:1 - 2:1]
+    C4 q
+@track envelope | preset: piano, instrument: keys/piano
+  gain_automation: linear [1:1 - 3:1] {1:1=0.2, 2:3=0.8}
+  @phrase early [1:1 - 2:1]
+    C4 q
+"#,
+        )
+        .unwrap();
+        let rate = 8_000;
+        let seconds = 6;
+        let frames = (rate * seconds) as usize;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let font = root.join("tests/fixtures/minimal-test.sf2");
+        let mut reference = cache(root, &score);
+        reference.set_minimum_duration(f64::from(seconds)).unwrap();
+        let expected_mix = reference
+            .render_full(&score, &font, rate, &mut HashMap::new())
+            .unwrap();
+        let mut renderer = cache(root, &score);
+        let graph = renderer.graph_for(&score, rate, None).unwrap();
+        let mut program = program::Fixture::new(&score, rate);
+        renderer
+            .render_source_batch(
+                &score,
+                &score,
+                &font,
+                &mut Plan {
+                    mix: None,
+                    program: program.program(),
+                    frames: frames as u64,
+                    batches: Vec::new(),
+                    plugins: &mut HashMap::new(),
+                    workers: Default::default(),
+                },
+                &graph,
+                &[0, 1],
+            )
+            .unwrap();
+        let dry = renderer.track_buffers[0].as_deref().unwrap();
+        assert!(dry.iter().any(|&sample| sample != 0.0));
+        assert!(dry.len() < frames * 2);
+        assert_eq!(
+            renderer.track_buffers[1].as_ref().unwrap().len(),
+            frames * 2
+        );
+
+        let mut program = program::Fixture::new(&score, rate);
+        let spilled = renderer
+            .render_spilled_mix(
+                &score,
+                &score,
+                &font,
+                Plan {
+                    mix: None,
+                    program: program.program(),
+                    frames: frames as u64,
+                    batches: vec![vec![0, 1]],
+                    plugins: &mut HashMap::new(),
+                    workers: Default::default(),
+                },
+            )
+            .unwrap();
+        assert!(bits(&spilled).eq(bits(&expected_mix)));
     }
 
     #[test]

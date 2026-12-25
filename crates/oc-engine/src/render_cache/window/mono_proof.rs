@@ -423,6 +423,7 @@ mod tests {
                 8000,
                 &mut HashMap::new(),
                 ScratchRenderPass {
+                    timeline: None,
                     purpose: ScratchPurpose::Audio,
                     selected: &selected,
                     stems: false,
