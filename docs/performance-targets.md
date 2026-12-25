@@ -40,7 +40,7 @@ by the same script with `OCP_BENCH_PROJECT`, but they are not the gate.
 ### Cold ten-second window
 
 The range gate requests the first ten seconds of the complete reference mix
-with a fresh cache on every run. Its one-second budget includes project loading,
+with a fresh cache on every run. All runs must pass. The one-second budget includes project loading,
 source and effect preparation, processing, encoding and file publication. It
 checks the returned PCM against the same interval of a full render; returning
 silence, bypassing effects or timing an already rendered slice cannot pass.
@@ -80,6 +80,7 @@ encoding and file publication. The test compares every offset with one full
 render after timing. At zero it checks exact sample bits. Across the sweep
 it reports the worst peak and RMS sample differences and enforces limits of
 0.001 peak and 0.0001 RMS on the interleaved float PCM.
+The timing summary reports the fastest, median and slowest run at each offset.
 
 ```sh
 OCP_RENDER_THREADS=4 OCP_RANGE_REPEAT=1 taskpolicy -t 0 \
@@ -92,19 +93,24 @@ caches. Use a separate process and a distinct empty trim directory at each
 offset to measure cold calibration and enforce the 10× speed target. The gate
 requires an optimized build, one `OCP_RANGE_AUDITION_START` in seconds and
 `OCP_RANGE_REPEAT=1`. Use `--exact` to isolate the selected test in the new
-process. Repeat with new directories for additional cold measurements.
+process. The slowest individual repeat across all offsets decides the gate.
+Every cold run must finish in one second or less. Report the fastest and
+median durations for context. Use fresh directories and processes for each
+repeat, as in the three-repeat sweep below.
 
 ```sh
 (
   failed=0
-  for start in 0 9 16 27 33 40 54; do
-    trim_cache=$(mktemp -d) || exit 1
-    if ! OCP_PRESET_TRIM_CACHE_DIR="$trim_cache" OCP_RANGE_AUDITION_START="$start" \
-      OCP_RANGE_AUDITION_SPEED_GATE=1 OCP_RANGE_REPEAT=1 OCP_RENDER_THREADS=4 \
-      taskpolicy -t 0 cargo test --release -p oc-engine --features perf-tests \
-      --test all synth::range_window_perf::cold_full_mix_audition -- --exact --nocapture; then
-      failed=1
-    fi
+  for run in 1 2 3; do
+    for start in 0 9 16 27 33 40 54; do
+      trim_cache=$(mktemp -d) || exit 1
+      if ! OCP_PRESET_TRIM_CACHE_DIR="$trim_cache" OCP_RANGE_AUDITION_START="$start" \
+        OCP_RANGE_AUDITION_SPEED_GATE=1 OCP_RANGE_REPEAT=1 OCP_RENDER_THREADS=4 \
+        taskpolicy -t 0 cargo test --release -p oc-engine --features perf-tests \
+        --test all synth::range_window_perf::cold_full_mix_audition -- --exact --nocapture; then
+        failed=1
+      fi
+    done
   done
   exit "$failed"
 )
@@ -140,10 +146,10 @@ Rules:
   with the profile named, and never against these targets.
 - **Throughput = rendered seconds ÷ wall seconds**, measured around the render
   call (process start and parse excluded where the tool reports them).
-- **Three runs, the median decides.** The harness repeats the render
+- **Whole-project export benchmark only.** The harness repeats the render
   (`OCP_BENCH_REPEAT`, default 3) and prints every run's ratio next to the load
-  average it was taken at; the median is what passes or fails the target. A
-  single run on a shared machine is a sample, not a measurement.
+  average it was taken at. For that benchmark the median decides. For cold
+  ten-second windows, the slowest individual request decides.
 - **Quote the tier and the load with every number** — `10.4x (tier 0, load 3.8)`
   is evidence; a bare ratio is not. Compare code against another binary in an
   interleaved A/B taken in the same window, never against a ratio recorded on a

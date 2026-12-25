@@ -235,7 +235,13 @@ without a reusable result can then ask the prepared graph for input windows.
    a trailing release after the last note-off. Independent note programs can
    split at note boundaries on the existing worker queue. The work estimate
    includes attacks for voices sounding across the start of a window and
-   excludes notes whose releases ended before it.
+   excludes notes whose releases ended before it. The scheduler compares
+   the larger partition workload with the cost of leaving the job intact.
+   It counts the attacks that would run twice. It bounds its planning
+   scratch to one lane of up to 8,192 messages. Larger lanes stay intact.
+   A monophonic program with paired keys ends after the final release.
+   The engine can discard later silence while preserving sequential glide
+   and legato inside the program.
    The renderer restores the voices crossing each boundary and joins the
    samples in chronological order. SoundFont playback keeps its original
    controller clock and width witness when retaining a shorter buffer.

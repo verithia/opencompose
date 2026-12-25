@@ -56,6 +56,16 @@ pub(super) struct BuiltinTrackOutput {
 
 type BuiltinRender = Mutex<Option<Result<BuiltinTrackOutput, String>>>;
 
+impl BuiltinTrackJob {
+    fn work_shape(&self, sample_rate: u32) -> (usize, u64) {
+        if self.plugin_id != oc_synth::synth::PLUGIN_ID {
+            return (1, 0);
+        }
+        let (lanes, release) = SynthPatch::oscillator_work_shape(&self.params);
+        (lanes, (release * f64::from(sample_rate)) as u64)
+    }
+}
+
 /// Rank jobs by oscillator work, including the attacks that must be replayed
 /// for voices still sounding at the start of an independent window. For
 /// continuous programs use the entire prefix, counting equal-key overlaps.
@@ -66,12 +76,7 @@ fn job_cost(job: &BuiltinTrackJob, start: usize, frames: usize, sample_rate: u32
     if job.performance.is_some() {
         return f64::MAX;
     }
-    let (lanes, release) = if job.plugin_id == oc_synth::synth::PLUGIN_ID {
-        SynthPatch::oscillator_work_shape(&job.params)
-    } else {
-        (1, 0.0)
-    };
-    let release = (release * f64::from(sample_rate)) as u64;
+    let (lanes, release) = job.work_shape(sample_rate);
     let mut held = HashMap::new();
     let end = frames as u64;
     let mut voice_samples = 0_u64;
@@ -117,15 +122,175 @@ struct Task {
     work: f64,
 }
 
-/// Distribute long dry programs across the same bounded worker queue. Do
-/// not create another pool, or split a stateful processor. The estimated
-/// oscillator share decides the partition count. Splits at note onsets
-/// avoid reconstructing the newly started chord on both workers.
+/// A dry note boundary and its accumulated oscillator work in voice frames.
+struct NoteWorkPoint {
+    frame: usize,
+    integral: u128,
+    active: u128,
+    replay: u128,
+}
+
+struct NoteWork(Vec<NoteWorkPoint>);
+
+impl NoteWork {
+    // The optional split planner holds one event edge and at most one work
+    // point per message, for one job at a time. Larger programs stay intact.
+    const MAX_EDGES: usize = 8192;
+
+    fn new(job: &BuiltinTrackJob, end: usize, release: u64) -> Self {
+        // Independent admission already excludes overlapping equal keys. The
+        // cost model retains released voices for the nominal envelope duration.
+        let mut held = HashMap::new();
+        let mut edges = Vec::with_capacity(job.events.len());
+        for event in job
+            .events
+            .iter()
+            .take_while(|e| e.time_samples < end as u64)
+        {
+            let frame = event.time_samples as usize;
+            match event.event {
+                MidiMessage::NoteOn {
+                    channel,
+                    note,
+                    velocity: 1..,
+                } => {
+                    held.insert((channel, note), frame);
+                    edges.push((frame, true, frame));
+                }
+                MidiMessage::NoteOff { channel, note }
+                | MidiMessage::NoteOn { channel, note, .. } => {
+                    if let Some(attack) = held.remove(&(channel, note)) {
+                        let expiry = event.time_samples.saturating_add(release).min(end as u64);
+                        edges.push((expiry as usize, false, attack));
+                    }
+                }
+                _ => {}
+            }
+        }
+        edges.sort_unstable_by_key(|&(frame, _, _)| frame);
+        let mut points = Vec::with_capacity(edges.len());
+        let mut integral = 0;
+        let mut active = 0_u128;
+        let mut attacks = 0_u128;
+        let mut previous = 0;
+        for group in edges.chunk_by(|a, b| a.0 == b.0) {
+            let frame = group[0].0;
+            integral += active * (frame - previous) as u128;
+            let mut starts = 0;
+            let mut ends = 0;
+            let mut ended_attacks = 0;
+            for &(_, on, attack) in group {
+                if on {
+                    starts += 1;
+                } else {
+                    ends += 1;
+                    ended_attacks += attack as u128;
+                }
+            }
+            active = active + starts - ends;
+            attacks = attacks + starts * frame as u128 - ended_attacks;
+            points.push(NoteWorkPoint {
+                frame,
+                integral,
+                active,
+                replay: active * frame as u128 - attacks,
+            });
+            previous = frame;
+        }
+        Self(points)
+    }
+
+    fn at(&self, frame: usize) -> (u128, u128) {
+        let after = self.0.partition_point(|point| point.frame <= frame);
+        self.0[..after].last().map_or((0, 0), |point| {
+            let elapsed = point.active * (frame - point.frame) as u128;
+            (point.integral + elapsed, point.replay + elapsed)
+        })
+    }
+
+    fn split(&self, range: &std::ops::Range<usize>) -> Option<usize> {
+        let minimum = crate::render_memory::BLOCK_FRAMES;
+        if range.len() < minimum * 2 {
+            return None;
+        }
+        let (start, replay) = self.at(range.start);
+        let (end, _) = self.at(range.end);
+        let work = end - start + replay;
+        let first = self
+            .0
+            .partition_point(|point| point.frame < range.start + minimum);
+        let past = self
+            .0
+            .partition_point(|point| point.frame <= range.end - minimum);
+        let candidates = &self.0[first..past];
+        let mut best = None;
+        // Probe boundaries near a fixed grid in voice work. Dense note
+        // programs cannot turn each recursive split into another full scan.
+        for step in 1..16 {
+            let target = start + (end - start) * step / 16;
+            let after = candidates.partition_point(|point| point.integral < target);
+            for point in
+                candidates[after.saturating_sub(1)..(after + 1).min(candidates.len())].iter()
+            {
+                let left = point.integral - start + replay;
+                let right = end - point.integral + point.replay;
+                let largest = left.max(right);
+                // Require a meaningful reduction in the critical path and
+                // bound the extra synthesis that crosses the partition.
+                if left != 0
+                    && right != 0
+                    && largest * 8 <= work * 7
+                    && point.replay * 2 <= work
+                    && best.is_none_or(|(peak, extra, _)| (largest, point.replay) < (peak, extra))
+                {
+                    best = Some((largest, point.replay, point.frame));
+                }
+            }
+        }
+        best.map(|(_, _, frame)| frame)
+    }
+
+    fn partition(
+        &self,
+        range: std::ops::Range<usize>,
+        parts: usize,
+        job: usize,
+        lanes: usize,
+        tasks: &mut Vec<Task>,
+    ) {
+        if parts > 1
+            && let Some(split) = self.split(&range)
+        {
+            let (start, initial_replay) = self.at(range.start);
+            let (cut, next_replay) = self.at(split);
+            let (end, _) = self.at(range.end);
+            let left = cut - start + initial_replay;
+            let right = end - cut + next_replay;
+            let left_share = left as f64 / (left + right) as f64;
+            let left_parts = ((parts as f64 * left_share).round() as usize).clamp(1, parts - 1);
+            self.partition(range.start..split, left_parts, job, lanes, tasks);
+            self.partition(split..range.end, parts - left_parts, job, lanes, tasks);
+        } else {
+            let (start, replay) = self.at(range.start);
+            let (end, _) = self.at(range.end);
+            tasks.push(Task {
+                job,
+                window: Some(range),
+                work: (end - start + replay) as f64 * lanes as f64,
+            });
+        }
+    }
+}
+
+/// Distribute independently recoverable dry programs across the bounded queue.
+/// The original job estimate limits each lane's share. Note work selects useful
+/// cuts and ranks the resulting tasks, including survivor replay at each cut.
 fn tasks(
     jobs: &[BuiltinTrackJob],
     windows: Option<&[Option<DryWindow>]>,
     costs: &[f64],
     workers: usize,
+    sample_rate: u32,
 ) -> Vec<Task> {
     let mut tasks = Vec::with_capacity(jobs.len());
     let total = costs.iter().sum::<f64>();
@@ -139,31 +304,17 @@ fn tasks(
             history: DryHistory::Independent,
         }) = window
             && parts > 1
-            && range.len() / parts >= crate::render_memory::BLOCK_FRAMES
+            && job.events.len() <= NoteWork::MAX_EDGES
+            && range.len() >= crate::render_memory::BLOCK_FRAMES * 2
         {
-            let mut start = range.start;
-            let step = range.len() / parts;
-            for part in 1..=parts {
-                let target = range.start + step * part;
-                let end = if part == parts {
-                    range.end
-                } else {
-                    let after = job
-                        .events
-                        .partition_point(|event| event.time_samples < target as u64);
-                    job.events[after..]
-                        .iter()
-                        .take_while(|e| e.time_samples < (target + step / 2) as u64)
-                        .find(|e| matches!(e.event, MidiMessage::NoteOn { .. }))
-                        .map_or(target, |e| e.time_samples as usize)
-                };
-                tasks.push(Task {
-                    job: index,
-                    window: Some(start..end),
-                    work: cost * (end - start) as f64 / range.len() as f64,
-                });
-                start = end;
-            }
+            let (lanes, release) = job.work_shape(sample_rate);
+            NoteWork::new(job, range.end, release).partition(
+                range.clone(),
+                parts.min(range.len() / crate::render_memory::BLOCK_FRAMES),
+                index,
+                lanes,
+                &mut tasks,
+            );
         } else {
             tasks.push(Task {
                 job: index,
@@ -224,7 +375,13 @@ pub(super) fn render_builtin_tracks_parallel(
             job_cost(job, start, end, sample_rate)
         })
         .collect();
-    let tasks = tasks(&jobs, source_windows, &costs, worker_options.workers());
+    let tasks = tasks(
+        &jobs,
+        source_windows,
+        &costs,
+        worker_options.workers(),
+        sample_rate,
+    );
     let workers = worker_options.workers().min(tasks.len()).max(1);
     let next = AtomicUsize::new(0);
     let results: Vec<BuiltinRender> = (0..tasks.len()).map(|_| Mutex::new(None)).collect();
@@ -829,10 +986,9 @@ fn audition_partitions_restore_live_voices_before_crossing_the_next_chord() {
     let rate = 8_000;
     let clock_project = oc_dsl::parse("@project\n  tempo: 120\n").unwrap();
     let clock = oc_dsl::timing::ProjectClock::new(&clock_project.properties).unwrap();
-    let jobs = || {
-        let notes = [(0, 40000, 60), (17005, 42004, 64), (32003, 45001, 68)];
+    let jobs = |notes: &[(u64, u64, u8)]| {
         let mut events = Vec::new();
-        for (start, end, note) in notes {
+        for &(start, end, note) in notes {
             for (time_samples, event) in [
                 (
                     start,
@@ -857,7 +1013,10 @@ fn audition_partitions_restore_live_voices_before_crossing_the_next_chord() {
             index: 0,
             plugin_id: oc_synth::synth::PLUGIN_ID.into(),
             preset_name: String::new(),
-            params: vec![("noise.level".into(), ParamValue::Number(0.2))],
+            params: vec![
+                ("noise.level".into(), ParamValue::Number(0.2)),
+                ("amp.release".into(), ParamValue::Number(0.125)),
+            ],
             trim_preset: None,
             events,
             full_program: None,
@@ -869,12 +1028,26 @@ fn audition_partitions_restore_live_voices_before_crossing_the_next_chord() {
         range: range.clone(),
         history: DryHistory::Independent,
     })];
-    let split = tasks(&jobs(), Some(&windows), &[1.0], 3);
+    let overlapping = jobs(&[(0, 40_000, 60), (20_000, 46_000, 64)]);
+    let unsplit = tasks(&overlapping, Some(&windows), &[1.0], 3, rate);
+    assert_eq!(unsplit.len(), 1);
+    assert_eq!(unsplit[0].window, Some(range.clone()));
+
+    let notes = [(0, 17_000, 60), (12_000, 26_000, 64), (30_000, 45_000, 68)];
+    let mut large = jobs(&notes);
+    let event = large[0].events.last().unwrap().clone();
+    large[0].events.resize(NoteWork::MAX_EDGES + 1, event);
+    let intact = tasks(&large, Some(&windows), &[1.0], 3, rate);
+    assert_eq!(intact.len(), 1);
+    assert_eq!(intact[0].window, Some(range.clone()));
+    let split = tasks(&jobs(&notes), Some(&windows), &[1.0], 3, rate);
     assert_eq!(split.len(), 3);
-    assert_eq!(split[0].window, Some(range.start..17_005));
+    assert_eq!(split[0].window, Some(range.start..18_000));
+    assert_eq!(split[1].window, Some(18_000..27_000));
+    assert_eq!(split[2].window, Some(27_000..range.end));
     let render = |workers: usize, compact: bool| {
         render_builtin_tracks_parallel(
-            jobs(),
+            jobs(&notes),
             BuiltinRenderContext {
                 source_windows: compact.then_some(windows.as_slice()),
                 sample_pool: None,

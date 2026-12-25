@@ -147,7 +147,7 @@ enum MixWindow {
 
 struct MeasuredWindow {
     start: u32,
-    elapsed: Duration,
+    elapsed_runs: Vec<Duration>,
     audio: Vec<f32>,
 }
 
@@ -230,7 +230,7 @@ fn cold_mix_windows(mode: MixWindow, starts: &[u32], runs: usize) -> Vec<Measure
         }
         windows.push(MeasuredWindow {
             start,
-            elapsed: median(elapsed_runs),
+            elapsed_runs,
             audio: first_audio.expect("at least one render per window"),
         });
     }
@@ -282,11 +282,16 @@ fn check_mix_windows(mode: MixWindow, windows: &[MeasuredWindow], full: &[f32]) 
                 squared += difference * difference;
             }
             let rms = (squared / window.audio.len() as f64).sqrt();
+            let fastest = window.elapsed_runs.iter().min().expect("at least one run");
+            let median = median(window.elapsed_runs.clone());
+            let slowest = slowest_run(&window.elapsed_runs);
             println!(
-                "audition at {}s: peak {peak:.3e}, RMS {rms:.3e}, median {:.3}s ({:.2}x)",
+                "audition at {}s: peak {peak:.3e}, RMS {rms:.3e}, fastest {:.3}s, median {:.3}s, slowest {:.3}s ({:.2}x)",
                 window.start,
-                window.elapsed.as_secs_f64(),
-                f64::from(MIX_SECONDS) / window.elapsed.as_secs_f64(),
+                fastest.as_secs_f64(),
+                median.as_secs_f64(),
+                slowest.as_secs_f64(),
+                f64::from(MIX_SECONDS) / slowest.as_secs_f64(),
             );
             if peak > worst_peak.0 {
                 worst_peak = (peak, window.start);
@@ -308,19 +313,35 @@ fn check_mix_windows(mode: MixWindow, windows: &[MeasuredWindow], full: &[f32]) 
     }
 }
 
-fn check_cold_budget(window: &MeasuredWindow) {
+fn slowest_run(elapsed_runs: &[Duration]) -> Duration {
+    elapsed_runs
+        .iter()
+        .copied()
+        .max()
+        .expect("at least one run")
+}
+
+fn check_cold_budget(start: u32, elapsed_runs: &[Duration]) {
+    let elapsed = slowest_run(elapsed_runs);
     assert!(
-        window.elapsed <= Duration::from_secs(1),
-        "cold 10-second window at {}s takes {:.3}s; the 1-second budget is missed",
-        window.start,
-        window.elapsed.as_secs_f64(),
+        elapsed <= Duration::from_secs(1),
+        "cold 10-second window at {start}s takes {:.3}s; the 1-second budget is missed",
+        elapsed.as_secs_f64(),
     );
+}
+
+#[test]
+#[should_panic(expected = "the 1-second budget is missed")]
+fn cold_audition_budget_rejects_one_slow_run() {
+    let elapsed_runs = [800, 1_100, 900].map(Duration::from_millis);
+    check_cold_budget(27, &elapsed_runs);
 }
 
 #[test]
 fn cold_full_mix_ten_second_budget() {
     let windows = cold_mix_windows(MixWindow::Exact, &[0], repeat());
-    check_cold_budget(&windows[0]);
+    let window = &windows[0];
+    check_cold_budget(window.start, &window.elapsed_runs);
 }
 
 /// Exercise the complete cold path and PCM comparison without interpreting
@@ -360,7 +381,8 @@ fn cold_full_mix_audition() {
     let starts = start.map_or_else(|| vec![0, 9, 16, 27, 33, 40, 54], |start| vec![start]);
     let windows = cold_mix_windows(MixWindow::Audition, &starts, runs);
     if gate {
-        check_cold_budget(&windows[0]);
+        let window = &windows[0];
+        check_cold_budget(window.start, &window.elapsed_runs);
     }
 }
 
