@@ -24,11 +24,11 @@ use oc_audio::{
     AudioEffect, AudioProcessContext, AudioProcessInput, PluginTransport, PreparedParameterHandle,
     PreparedParameterOutcome,
 };
-use oc_dsl::ast::{AutomationLane, Effect, LinkFormula, ProjectProperties};
+use oc_dsl::ast::{AutomationLane, AutomationValueMapping, Effect, LinkFormula, ProjectProperties};
 use oc_dsl::automation::{LaneCurve, PreparedMapping, smooth_step};
 use oc_dsl::timing::{ProjectClock, SampleTempo};
 use oc_dsp::schema::effect_slot::SlotControl;
-use oc_dsp::schema::{DeviceSchema, DspBinding};
+use oc_dsp::schema::{DeviceSchema, DspBinding, ParamUnit};
 use std::sync::Arc;
 
 mod mapped_bounds;
@@ -128,6 +128,26 @@ fn binding(device: Option<&DeviceSchema>, parameter: &str) -> DspBinding {
         .and_then(|d| d.param(parameter))
         .map(|p| p.binding)
         .unwrap_or_default()
+}
+
+fn midi_value_mapping(
+    device: Option<&DeviceSchema>,
+    parameter: &str,
+) -> Option<AutomationValueMapping> {
+    let spec = device?.param(parameter)?;
+    // The formula can write fractions and legacy unitless controls directly.
+    // Physical controls read the formula across their catalog range.
+    if matches!(spec.unit, ParamUnit::None | ParamUnit::Fraction)
+        && spec.min <= 0.0
+        && spec.max >= 1.0
+    {
+        return None;
+    }
+    Some(AutomationValueMapping {
+        offset: spec.min,
+        scale: spec.max - spec.min,
+        ..Default::default()
+    })
 }
 
 impl ParamLane {
@@ -307,8 +327,13 @@ impl CompiledAutomation {
             } else {
                 (link.formula.apply(first), link.formula.apply(last))
             };
-            let mapping = link
-                .value_mapping
+            let value_mapping = if midi && slot_control.is_none() {
+                link.value_mapping
+                    .or_else(|| midi_value_mapping(device, parameter))
+            } else {
+                link.value_mapping
+            };
+            let mapping = value_mapping
                 .map(|mapping| PreparedMapping::new(mapping, a.min(b), a.max(b)))
                 .transpose()?;
             if slot_control == Some(SlotControl::Enabled) {

@@ -87,7 +87,7 @@ VST3 和 CLAP 保存的地址包含控件名称与原生编号（如 `clip(chord
   @0 0.5
   @0.5 1
   @1 0.5
-@clip sync | automation: bus(sound).fx1.factor, mode: lfo, period: q
+@clip sync | automation: bus(sound).fx1.factor, mode: lfo, period: q, phase: 90deg
   @0 0.5
   @0.5 1
   @1 0.5
@@ -98,7 +98,7 @@ VST3 和 CLAP 保存的地址包含控件名称与原生编号（如 `clip(chord
 
 | 选项 | 选择方法 |
 |---|---|
-| `phase:` | `90deg` 和 `0.25cycles` 均从四分之一周期处开始，格式化时写度数 |
+| `phase:` | `90deg` 和 `0.25cycles` 均使放置从四分之一周期处开始。相位在每个周期回绕，放置重复时连续推进。格式化时写度数。 |
 | `clock:` | `free` 或 `transport` 选择时钟来源 |
 | `retrigger:` | `off`、`note` 或 `transport` 独立于时钟决定重启事件。重复本身不触发重启 |
 | `random:` | `fixed` 或 `occurrence` 必须与 `seed:` 一起写，也可以同时省略 |
@@ -109,17 +109,27 @@ VST3 和 CLAP 保存的地址包含控件名称与原生编号（如 `clip(chord
   @1 1
 ```
 
-最后一个例子展示可保存的设置。播放时请省略相位、时钟、重触发、随机策略和种子。LFO 播放也会拒绝 `hold` 和放置偏移。
+最后一个例子展示可保存的设置。播放时请省略 `clock`、`retrigger`、`random` 和 `seed`。LFO 播放也会拒绝 `hold` 和放置偏移。
 
 ## 控制联动 {#control-links}
 
-控制源从乐器输出取样。联动读取命名源或 `cc(1, 2)` 这样的 MIDI 控制器，映射到一个或多个目标。下例保存一条随信号上升而降低房间返回电平的联动。准备播放时会拒绝控制取样点和联动。要听到闪避效果，可用[侧链](mixer-routing.md)。
+使用 MIDI CC 联动可以控制内置总线插入效果中支持自动化的参数。下例将 MIDI 通道 1 的 CC 74 映射到四频段压缩器的第一个分频点。联动将公式输出的归一化数值转换到分频点的 Hz 范围。在发送控制器数值前，实时播放使用工程中设定的参数值。离线渲染也使用工程中的参数值。
 
 ```ocp
-@control_source env | from: clip(beat).kit.out(kick), attack: 5ms, release: 120ms
-@control_link duck | from: env
-  -> target: bus(room).vol, formula: inverse, amount: 60%, smoothing: 20ms
+@project "Crossover sweep"
+@preset voice | source: builtin, plugin: "builtin.open_synth"
+@bus routed
+  effects:
+    - multiband: band_count=four_bands
+@track Lead
+  @clip line [0 - 1q]
+    - lead | preset: voice, routes: [routed]
+      C4 q
+@control_link sweep | from: cc(74, 1)
+  -> target: bus(routed).fx1.crossover_1, formula: linear, smoothing: 20ms
 ```
+
+可以保存已声明的控制源、其他联动目标和联动幅度。准备播放时会报告这些形式暂不受支持。需要由信号驱动的闪避效果时，可用[侧链](mixer-routing.md)。
 
 ### 公式 {#formulas}
 

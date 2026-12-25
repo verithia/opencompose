@@ -235,7 +235,8 @@ impl ScheduleTiming {
             && (placement.fades.fade_in.is_some()
                 || placement.fades.fade_out.is_some()
                 || placement.fades.crossfade.is_some()
-                || placement.trim.is_some()
+                || (placement.trim.is_some()
+                    && matches!(clip.content, ClipContent::Automation(_)))
                 || placement.stereo_offset.is_some());
         Ok(Self {
             start,

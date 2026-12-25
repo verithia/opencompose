@@ -367,13 +367,12 @@ fn multiband_crossover_frequencies_accept_authored_automation() {
             assert!(validate(&document).is_empty(), "{source}");
             oc_dsl::validate(&document.project.lower().unwrap()).unwrap();
         }
-        // Control links are authored and saved, but the score adapter does
-        // not yet lower them for audio. Exercise their document contract.
         let source = format!(
             "@bus routed\n  effects:\n    - multiband: band_count=four_bands\n@control_link sweep | from: cc(74, 1)\n  -> target: bus(routed).fx1.{control}, formula: linear"
         );
         let document = parse_document(&source).unwrap();
         assert!(validate(&document).is_empty(), "{source}");
+        oc_dsl::validate(&document.project.lower().unwrap()).unwrap();
         assert_eq!(
             parse(&serialize(&document.project)).unwrap(),
             document.project

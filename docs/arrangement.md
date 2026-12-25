@@ -41,6 +41,8 @@ If the last instrument placement ends with a rest, playback and whole-project ex
 
 ## Split and trim without losing the source
 
+On an instrument placement, `trim: -6dB` scales each selected output before its inserts and fader. It affects every repeat of this placement and leaves other uses of the clip unchanged. The range is silence through 400% linear gain. Unity adds no processing. Instrument fades, crossfades and stereo offsets still require a playback check.
+
 Suppose `walk` lasts 4q and its placement lasts 9q. The arrangement plays two full passes and one quarter of a third. To edit the second pass separately, split at 4q. The left use ends after 4q and the right starts from the same source position for 5q in total.
 
 ```ocp
@@ -108,11 +110,12 @@ processing they reach. Placement trims and repeats, track and placement mutes,
 arrangement automation, and sidechain signals from other clips apply to
 timeline playback. Automation clips have no preview action.
 
-Projects with control sources or control links cannot yet play or export the
-full arrangement, though the editor preserves those declarations when you save.
-You can still audition a clip or track if none of the controls affect its
-audible or sidechain paths. To audition more of the project, remove the sources
-and links in a separate copy.
+A MIDI CC link to a built-in bus insert can control the arrangement during
+live playback. An offline export uses the authored parameter values. The
+editor preserves declared control sources and other link targets when you
+save, and reports unsupported controls when you play or export. You can
+audition a clip or track when its audible and sidechain paths are independent
+of those controls.
 
 ### Following and previewing
 

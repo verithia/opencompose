@@ -469,7 +469,6 @@ fn prepare(
     if let Some(settings) = c.lfo {
         let unsupported = || gap(c.target.canonical_text(), PlaybackGap::LfoSettings);
         for (present, field) in [
-            (settings.phase_degrees.is_some(), PlaybackGap::LfoPhase),
             (settings.random.is_some(), PlaybackGap::LfoRandom),
             (settings.retrigger.is_some(), PlaybackGap::LfoRetrigger),
             (settings.clock.is_some(), PlaybackGap::LfoClock),
@@ -479,6 +478,11 @@ fn prepare(
             if present {
                 return Err(gap(c.target.canonical_text(), field));
             }
+        }
+        if let Some(phase) = settings.phase_degrees {
+            // Exact wrapping preserves the remainder of a large authored angle.
+            let turn = 360 * 10_i128.pow(phase.scale());
+            lfo.phase_cycles = (phase.mantissa().rem_euclid(turn) as f64 / turn as f64).fract();
         }
         lfo.speed = match settings.speed {
             LfoSpeed::Hertz(hz) => score::LfoSpeed::Hz { hz },
@@ -832,6 +836,80 @@ fn gain(output: &mut score::Project, owner: Owner, lane: AutomationLane) -> Resu
         preserve_discontinuities: false,
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod lfo_tests {
+    use crate::ast::Project;
+    use crate::automation::value_at;
+    use crate::timing::ProjectClock;
+
+    fn phased_lane(speed: &str, phase: &str) -> Project {
+        crate::authored::parse(&format!(
+            r#"@project
+  tempo: 120
+    @2:1 60
+@bus b
+  effects:
+    - gain: factor=1
+@clip wobble | automation: bus(b).fx1.factor, mode: lfo, {speed}{phase}
+  @0 0.5
+  @1 1
+@track modulation
+  clip: wobble [2 - 5.25], x2
+"#
+        ))
+        .unwrap()
+        .lower()
+        .unwrap()
+    }
+
+    #[test]
+    fn authored_lfo_phase_preserves_gate_and_cycle_through_tempo_and_repeat_edges() {
+        for (speed, after_tempo_change) in [("period: q", 0.75), ("rate: 2Hz", 0.875)] {
+            let score = phased_lane(speed, ", phase: 90deg");
+            let lanes = &score.buses[0].automation;
+            assert_eq!(lanes.len(), 1);
+            let lane = &lanes[0];
+            let clock = ProjectClock::new(&score.properties).unwrap();
+            let value = |quarter| {
+                value_at(lane, &clock, 48_000, quarter, |value| {
+                    Ok(value.as_f64().unwrap())
+                })
+                .unwrap()
+            };
+            assert_eq!(value(1.75), None);
+            assert_eq!(value(2.0), Some(0.625));
+            assert_eq!(value(2.25), Some(0.75));
+            assert_eq!(value(2.75), Some(0.5));
+            assert_eq!(value(4.25), Some(after_tempo_change));
+            assert_eq!(value(5.25), Some(after_tempo_change));
+            assert_eq!(value(8.5), None);
+        }
+    }
+
+    #[test]
+    fn authored_lfo_phase_wraps_exact_angles_and_survives_score_round_trip() {
+        for (setting, cycles) in [
+            ("", 0.0),
+            (", phase: 0.25cycles", 0.25),
+            (", phase: -90deg", 0.75),
+            (", phase: 360000000000000000000000000090deg", 0.25),
+            (", phase: 1cycles", 0.0),
+        ] {
+            let score = phased_lane("period: q", setting);
+            let lane = &score.buses[0].automation[0];
+            assert_eq!(lane.lfo.phase_cycles, cycles);
+            let text = crate::serialize(&score);
+            assert_eq!(text.contains(" phase="), cycles != 0.0);
+            let reparsed = crate::parse(&text).unwrap();
+            assert_eq!(reparsed.buses[0].automation[0].lfo.phase_cycles, cycles);
+            let json = serde_json::to_value(lane.lfo).unwrap();
+            assert_eq!(json.get("phase_cycles").is_some(), cycles != 0.0);
+            let json_round_trip: crate::ast::LaneLfo = serde_json::from_value(json).unwrap();
+            assert_eq!(json_round_trip, lane.lfo);
+        }
+    }
 }
 
 #[cfg(test)]

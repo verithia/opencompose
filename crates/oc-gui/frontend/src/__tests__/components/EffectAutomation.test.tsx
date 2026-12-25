@@ -26,6 +26,7 @@ const LFO_LANE: AutomationLane = {
   mode: "lfo",
   lfo: {
     speed: { unit: "hz", hz: 2 },
+    phase_cycles: 0.25,
     mult: 2,
     pulse_width: 0.25,
     skew: -0.5,
@@ -286,6 +287,7 @@ describe("lane LFO mode", () => {
     expect(args?.laneParam).toBe("fx1.threshold");
     expect(args?.lfo).toEqual({
       speed: { unit: "hz", hz: 4 },
+      phase_cycles: 0.25,
       mult: 2,
       pulse_width: 0.25,
       skew: -0.5,
