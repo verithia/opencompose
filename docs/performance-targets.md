@@ -139,6 +139,42 @@ directory as in the ten-second sweep.
 )
 ```
 
+### Prepared listening windows
+
+Measure the idle worker separately from the cold sweep. Use the same score,
+cursor, sample rate and render options for both measurements. Keep a continuous
+render as the PCM reference. A foreground request on an empty cache still has
+the cold target above.
+
+1. In a fresh session, seek repeatedly, then stop at the test position. Record
+   the time from the last seek through publication, including the idle delay.
+   Sample `EagerAuditions::stats` to distinguish a published window, a cancelled
+   job and an admission refusal. Report background CPU time and peak resident
+   memory alongside wall time.
+2. Request 250 ms of the master at that position. Verify that the eager hit
+   count increases. Time both the engine read and the complete listening
+   command, including encoding. Compare its PCM before encoding with the same
+   range from the continuous render, using the cold sweep's error limits.
+3. Change a note beyond a proven source deadline, then edit an audible input
+   or a sidechain key. Verify reuse in the first case and a miss in the second.
+   Repeat after replacing a referenced sample and after switching documents.
+4. Seek while a job runs, then start playback or export. Verify that the
+   foreground can proceed without joining the worker, stale work cannot
+   publish, and the exact export matches a run with no preparation.
+
+Report the slowest request in each group, the number of misses and the cost of
+preparation. Count a fallback as a foreground render even if a different cache
+serves it. The warm result cannot satisfy a cold performance gate.
+
+The release probe exercises the desktop and agent listening command without
+opening an audio device. It issues a first request to load the media, then
+checks for a real hit at each subsequent position.
+
+```sh
+OCP_RENDER_THREADS=4 cargo test --locked --release -p oc-gui --lib -- \
+    prepared_master_listening_cost --ignored --nocapture
+```
+
 ## Protocol
 
 ```sh

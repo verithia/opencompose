@@ -100,6 +100,11 @@ impl AudioEffect for TestTone {
     fn reset(&mut self) {
         self.phase = 0.0;
     }
+
+    fn preserves_channel_equality(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "Test Tone"
     }

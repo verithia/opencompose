@@ -47,6 +47,7 @@ pub(crate) use audio_export::{AudioExport, ExportAdmission};
 mod automation_history;
 pub(crate) use automation_history::ScoreAutomationEdit;
 pub(crate) mod clip_document;
+pub(crate) mod eager_audition;
 mod history_journal;
 mod undo_gestures;
 pub(crate) use history_journal::HistoryPageRead;
@@ -1174,7 +1175,7 @@ pub struct AppState {
     pub(crate) project_flush: Mutex<()>,
     pub(crate) transport_pause_intent: Arc<AtomicBool>,
     pub(crate) audition_pause_intent: Arc<AtomicBool>,
-    pub inner: Mutex<AppStateInner>,
+    pub inner: Arc<Mutex<AppStateInner>>,
     published: std::sync::Condvar,
     /// Coalesces rapid patch clicks so only the newest one mutates the project.
     pub patch_load: PatchLoadGate,
@@ -1184,6 +1185,7 @@ pub struct AppState {
     pub ab: crate::ab_audition::AbController,
     /// Serialises agent range renders without blocking the editor or UI render.
     pub range_render_lock: Mutex<()>,
+    pub(crate) eager: Arc<oc_engine::eager::EagerAuditions>,
     /// Serialises plugin instantiation so two loads do not race for the same module.
     pub plugin_load_lock: Mutex<()>,
     /// Full render reused by `render_range`; keyed by content epoch and rate.
@@ -1295,6 +1297,14 @@ impl AppStateInner {
 }
 
 impl AppState {
+    #[cfg(test)]
+    pub(crate) fn into_test_inner(self) -> AppStateInner {
+        Arc::into_inner(self.inner)
+            .expect("test owns the only application state handle")
+            .into_inner()
+            .unwrap()
+    }
+
     /// Lock the inner state, recovering from mutex poisoning.
     pub fn lock_inner(&self) -> MutexGuard<'_, AppStateInner> {
         let inner = self.inner.lock().unwrap_or_else(|e| {
@@ -1667,6 +1677,7 @@ pub struct AppStateInner {
     pub midi_live: MidiLive,
     /// Shared with the audition cache; every revision bump invalidates it.
     audition: Arc<crate::audition::AuditionController>,
+    pub(crate) eager: eager_audition::EagerDocument,
 }
 
 /// The conversation the panel has open, and the lock that keeps another
@@ -1861,6 +1872,9 @@ impl AppState {
         audio.transport_pause_intent = Arc::clone(&state.transport_pause_intent);
         {
             let mut inner = state.lock_inner();
+            audio
+                .eager_auditions
+                .clone_from(&inner.audio.eager_auditions);
             audio.set_mpe_config(inner.midi_live.view().mpe);
             inner.audio = audio;
         }
@@ -1878,6 +1892,9 @@ impl AppState {
         presets.register_clap_plugins(&plugins);
 
         let mut audio = AudioState::new();
+        let eager = Arc::new(oc_engine::eager::EagerAuditions::default());
+        let eager_authority = Arc::new(eager_audition::EagerAuthority::new(Arc::clone(&eager)));
+        audio.eager_auditions = Some(Arc::clone(&eager_authority));
         // Tests must never open the operator's audio device.
         #[cfg(test)]
         audio.enable_simulated_output();
@@ -1893,6 +1910,7 @@ impl AppState {
             preview_focus: crate::preview_focus::PreviewFocus::default(),
             patch_load: PatchLoadGate::default(),
             range_render_lock: Mutex::new(()),
+            eager: Arc::clone(&eager),
             plugin_load_lock: Mutex::new(()),
             range_cache: Mutex::new(None),
             range_cache_hold: Mutex::new(None),
@@ -1902,65 +1920,68 @@ impl AppState {
             audition: Arc::clone(&audition),
             ab: crate::ab_audition::AbController::new(),
             published: std::sync::Condvar::new(),
-            inner: Mutex::new(AppStateInner {
-                terminal_writer: None,
-                authored: None,
-                route_facts: None,
-                saved_clip: Default::default(),
-                project,
-                dsl_source: dsl_source.into(),
-                score_edit_reply: Default::default(),
-                score_automation_source: None,
-                snapshot_clock: Default::default(),
-                file_path: None,
-                document_start: 0,
-                save_epoch: 0,
-                project_file: None,
-                project_origin: None,
-                save_targets: HashMap::new(),
-                pending_flush: Default::default(),
-                project_lock: None,
-                session_lock: None,
-                session_id: crate::autosave::new_session_id(),
-                workspace: None,
-                workspace_epoch: 0,
-                workspace_forget_epoch: 0,
-                dirty: false,
-                discard_pending: false,
-                discard_epoch: 0,
-                exit_ready: false,
-                autosave_at: None,
-                autosave_digest: 0,
-                revision: 0,
-                content_epoch: 0,
-                render_generation: 0,
-                transaction: None,
-                audio,
-                transport_clock: None,
-                presets,
-                plugin_instances: HashMap::new(),
-                plugin_gui_hints: HashMap::new(),
-                vst3_plugin_instances: HashMap::new(),
-                vst2_plugin_instances: HashMap::new(),
-                lv2_plugin_instances: HashMap::new(),
-                #[cfg(target_os = "macos")]
-                au_plugin_instances: HashMap::new(),
-                vst3_editor_sessions: HashMap::new(),
-                vst3_editor_keepalives: HashMap::new(),
-                plugin_automation_gestures: HashMap::new(),
-                plugin_param_cache: ParamCache::default(),
-                effect_write_gestures: HashMap::new(),
-                mixer_touch: None,
-                open_clap_editors: HashSet::new(),
-                editor_helpers: HashMap::new(),
-                insert_editor_serial: None,
-                insert_editor: None,
-                scanned_plugins: plugins,
-                undo: UndoStack::new(),
-                history_move: None,
-                preview: None,
-                midi_live,
-                audition,
+            inner: Arc::new_cyclic(|weak| {
+                Mutex::new(AppStateInner {
+                    terminal_writer: None,
+                    authored: None,
+                    route_facts: None,
+                    saved_clip: Default::default(),
+                    project,
+                    dsl_source: dsl_source.into(),
+                    score_edit_reply: Default::default(),
+                    score_automation_source: None,
+                    snapshot_clock: Default::default(),
+                    file_path: None,
+                    document_start: 0,
+                    save_epoch: 0,
+                    project_file: None,
+                    project_origin: None,
+                    save_targets: HashMap::new(),
+                    pending_flush: Default::default(),
+                    project_lock: None,
+                    session_lock: None,
+                    session_id: crate::autosave::new_session_id(),
+                    workspace: None,
+                    workspace_epoch: 0,
+                    workspace_forget_epoch: 0,
+                    dirty: false,
+                    discard_pending: false,
+                    discard_epoch: 0,
+                    exit_ready: false,
+                    autosave_at: None,
+                    autosave_digest: 0,
+                    revision: 0,
+                    content_epoch: 0,
+                    render_generation: 0,
+                    transaction: None,
+                    audio,
+                    transport_clock: None,
+                    presets,
+                    plugin_instances: HashMap::new(),
+                    plugin_gui_hints: HashMap::new(),
+                    vst3_plugin_instances: HashMap::new(),
+                    vst2_plugin_instances: HashMap::new(),
+                    lv2_plugin_instances: HashMap::new(),
+                    #[cfg(target_os = "macos")]
+                    au_plugin_instances: HashMap::new(),
+                    vst3_editor_sessions: HashMap::new(),
+                    vst3_editor_keepalives: HashMap::new(),
+                    plugin_automation_gestures: HashMap::new(),
+                    plugin_param_cache: ParamCache::default(),
+                    effect_write_gestures: HashMap::new(),
+                    mixer_touch: None,
+                    open_clap_editors: HashSet::new(),
+                    editor_helpers: HashMap::new(),
+                    insert_editor_serial: None,
+                    insert_editor: None,
+                    scanned_plugins: plugins,
+                    undo: UndoStack::new(),
+                    history_move: None,
+                    preview: None,
+                    midi_live,
+                    audition,
+                    eager: eager_audition::EagerDocument::new(weak.clone(), eager_authority),
+                })
             }),
         }
     }
@@ -2043,6 +2064,18 @@ impl AppStateInner {
     /// A mutation is also a new answer on the quit prompt: a discard covers the
     /// document it was given for, not the one this edit makes.
     pub fn bump_revision(&mut self) {
+        self.bump_document_revision();
+        if self.transaction.is_none() && !self.previewing() {
+            self.eager.edited();
+        }
+    }
+
+    pub(crate) fn bump_replacement_revision(&mut self) {
+        self.bump_document_revision();
+        self.eager.replaced();
+    }
+
+    fn bump_document_revision(&mut self) {
         self.transport_clock = None;
         self.retire_authored_audition();
         // Once a publication installs this score, a pending touch's saved
@@ -2251,6 +2284,7 @@ impl AppStateInner {
         if self.transaction.is_some() {
             return Err("a project transaction is already active".into());
         }
+        self.eager.worker.cancel();
         let base_stamp = crate::commands::DocumentBase::capture(self);
         let project = crate::commands::shared::published_score(self, &self.project).clone();
         self.transaction = Some(ProjectTransaction {
@@ -2354,6 +2388,7 @@ impl AppStateInner {
             }
             // The published state is a new content key, not the batch's last edit.
             self.content_epoch = self.content_epoch.wrapping_add(1);
+            self.eager.edited();
         }
         for media in &mut handoff_media {
             media.retain();
@@ -2394,7 +2429,7 @@ impl AppStateInner {
             .map(std::path::Path::to_path_buf);
         self.refresh_document_audio(None);
         if transaction.changed {
-            self.bump_revision();
+            self.bump_document_revision();
             // The restored project is the pre-batch state, so its render fits again.
             self.content_epoch = transaction.base_stamp.content_epoch;
         }
@@ -2629,7 +2664,7 @@ mod tests {
 
     fn test_inner() -> AppStateInner {
         let state = AppState::new();
-        state.inner.into_inner().unwrap()
+        state.into_test_inner()
     }
 
     fn edit_tempo(inner: &mut AppStateInner, tempo: f64) {

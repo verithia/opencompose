@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use tauri::{Manager, State};
 
 use crate::audio::{self, AudioConfig, AudioDeviceInfo, PlayDispatch, TransportSnapshot};
+use crate::state::eager_audition::AuditionPosition;
 use crate::state::{AppState, AppStateInner};
 
 use super::clip_reply::{EditReply, Patch};
@@ -838,6 +839,7 @@ fn play_with_take_policy(
     state: &AppState,
     starting_take: bool,
 ) -> Result<TransportSnapshot, String> {
+    let _foreground = state.eager.foreground();
     {
         let inner = state.lock_inner();
         if !starting_take {
@@ -859,6 +861,7 @@ fn play_with_take_policy(
     }
     state.transport_pause_intent.store(false, Ordering::Release);
     state.audition.cancel_all();
+    inner.eager.pause();
     let mut warnings = collect_plugin_render_warnings(&prepared.project);
     warnings.extend(prepared.warnings);
     let project = &prepared.project;
@@ -890,6 +893,7 @@ pub(super) fn pause_inner(state: &AppState) -> Result<TransportSnapshot, String>
     state.transport_pause_intent.store(true, Ordering::Release);
 
     inner.audio.pause();
+    inner.eager.pause();
     let snapshot = document_transport_snapshot(&mut inner)?;
     Ok(with_record(snapshot, &inner))
 }
@@ -908,7 +912,9 @@ pub fn transport_stop(state: State<AppState>) -> Result<TransportSnapshot, Strin
 /// The transport stops even when a take could not be committed: the recording
 /// state is cleared first, so every later Stop is an ordinary one.
 pub(crate) fn stop_inner(state: &AppState) -> Result<TransportSnapshot, String> {
+    let _foreground = state.eager.foreground();
     let mut inner = state.lock_inner();
+    inner.eager.pause();
     state.audition.cancel_all();
     state.audition_pause_intent.store(false, Ordering::Release);
 
@@ -1059,6 +1065,9 @@ pub(super) fn seek_inner(beat: f64, state: &AppState) -> Result<TransportSnapsho
     }
     audio.seek(beat, clock)?;
     let snapshot = audio.transport_snapshot(clock)?;
+    inner
+        .eager
+        .listen(AuditionPosition::Quarter(snapshot.position_beats));
     Ok(with_record(snapshot, &inner))
 }
 
@@ -1069,11 +1078,20 @@ pub fn set_loop_region(
     start_beats: Option<f64>,
     end_beats: Option<f64>,
     enabled: bool,
+    prepare_audition: Option<bool>,
     state: State<AppState>,
 ) -> Result<audio::LoopState, String> {
     let mut inner = state.lock_inner();
     let (audio, clock) = document_transport(&mut inner)?;
-    audio.set_loop_region(start_beats, end_beats, enabled, clock)
+    let region = audio.set_loop_region(start_beats, end_beats, enabled, clock)?;
+    match (region.start_beats, region.end_beats) {
+        (Some(start), Some(end)) if prepare_audition == Some(true) => {
+            inner.eager.select(start, end)
+        }
+        (None, None) => inner.eager.clear_selection(),
+        _ => {}
+    }
+    Ok(region)
 }
 
 /// Set or clear the punch range, in beats. A take keeps only the notes whose

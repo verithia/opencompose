@@ -193,8 +193,11 @@ export async function nativePlaybackBlocker(): Promise<NativeAudioBlocker | null
 }
 
 export const getTransportState = () => scoreEditTransport("get_transport_state");
-export const setLoopRegion = (startBeats: number | null, endBeats: number | null, enabled: boolean) =>
-  invoke<LoopState>("set_loop_region", { startBeats, endBeats, enabled });
+export const setLoopRegion = (
+  startBeats: number | null, endBeats: number | null, enabled: boolean, prepareAudition = false,
+) => invoke<LoopState>("set_loop_region", {
+  startBeats, endBeats, enabled, ...(prepareAudition ? { prepareAudition } : {}),
+});
 export const setPunchRegion = (
   startBeats: number | null,
   endBeats: number | null,

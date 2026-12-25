@@ -48,6 +48,15 @@ impl Variant {
 pub(super) struct Variants(VecDeque<(Key, Variant)>);
 
 impl Variants {
+    #[cfg(feature = "plugin-host")]
+    pub(super) fn peek(&self, key: Key) -> Option<ClipPcm> {
+        self.0
+            .iter()
+            .find(|(candidate, _)| *candidate == key)?
+            .1
+            .acquire()
+    }
+
     pub(super) fn get(&mut self, key: Key) -> Option<ClipPcm> {
         let index = self.0.iter().position(|(candidate, _)| *candidate == key)?;
         let (_, variant) = self.0.remove(index)?;

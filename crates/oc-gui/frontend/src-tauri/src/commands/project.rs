@@ -708,6 +708,7 @@ pub(crate) fn begin_project_load(state: &AppState) -> u64 {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     *epoch = epoch.wrapping_add(1);
+    state.eager.cancel();
     *epoch
 }
 
@@ -1189,7 +1190,11 @@ fn install_document_with(
     inner.audio.retire_owned_effect_touches();
     inner.project = project;
     inner.dsl_source = dsl_source;
-    inner.bump_revision();
+    if matches!(preload, DocumentPreload::Ordinary) {
+        inner.bump_revision();
+    } else {
+        inner.bump_replacement_revision();
+    }
     inner.audio.resource_root = inner
         .file_path
         .as_deref()
@@ -1647,6 +1652,9 @@ fn publish_locked(
     }
     inner.file_path = Some(request.save_path.clone());
     inner.audio.project_media = Some(super::shared::ProjectMedia::capture(inner));
+    if request.changes_path() || collected {
+        inner.eager.resources_changed();
+    }
     inner.project_file = request.published_fingerprint.clone();
     if request.is_authored() {
         inner.saved_clip.record(

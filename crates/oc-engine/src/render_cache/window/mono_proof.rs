@@ -10,13 +10,14 @@ use oc_audio::{ChannelSymmetry, ChannelSymmetryContext, MidiInputMessage};
 /// can also classify the exact output of a short complete lane before cropping.
 /// A returned interval requires the worker to check both channels throughout
 /// the complete lane but retain only that interval. The release and suffix
-/// run through the player's fixed scratch block. Limit the additional work
-/// to one prefix and decline native performance events.
+/// run through the player's fixed scratch block. The caller admits the
+/// additional work and native performance events remain ineligible.
 pub(in crate::render_cache) fn soundfont_span(
     events: &mut Vec<MidiEvent>,
     suffix: Option<&[&MidiEvent]>,
     frames: usize,
     rate: u32,
+    suffix_frames: usize,
 ) -> (f64, Option<std::ops::Range<usize>>) {
     let duration = |last: u64| last as f64 / f64::from(rate) + 2.0;
     let prefix = events
@@ -29,7 +30,7 @@ pub(in crate::render_cache) fn soundfont_span(
         let seconds = duration(last);
         if let Ok(total) = crate::sf2::Sf2Renderer::offline_frames(seconds, rate)
             && let Ok(total) = usize::try_from(total)
-            && total.saturating_sub(frames) <= frames
+            && total.saturating_sub(frames) <= suffix_frames
             && !future
                 .iter()
                 .any(|event| matches!(event.event, MidiMessage::NativeVoice(_)))
@@ -322,7 +323,7 @@ mod tests {
         ] {
             let mut events = vec![event(0)];
             let (duration, retained) =
-                soundfont_span(&mut events, Some(&[&event(end)]), prefix, 8000);
+                soundfont_span(&mut events, Some(&[&event(end)]), prefix, 8000, prefix);
             assert_eq!(retained, complete.then_some(0..prefix));
             assert_eq!(events.len(), 1 + usize::from(complete));
             assert_eq!(duration, if complete { 4.0 } else { 2.0 });
@@ -347,7 +348,7 @@ mod tests {
             for frames in [1, 101, 1000, 8191, boundary - 1, boundary, boundary + 1] {
                 for future in [None, Some(&[][..])] {
                     let (seconds, retained) =
-                        soundfont_span(&mut vec![event.clone()], future, frames, rate);
+                        soundfont_span(&mut vec![event.clone()], future, frames, rate, frames);
                     let rendered = crate::sf2::Sf2Renderer::offline_frames(seconds, rate).unwrap();
                     if future.is_some() && frames >= boundary {
                         assert_eq!(rendered, 2 * u64::from(rate));

@@ -1,4 +1,56 @@
 #[test]
+fn continuous_window_retains_the_exact_active_tail_after_idle_advance() {
+    let events = [
+        (36_000, 60, 100),
+        (36_800, 67, 112),
+        (37_500, 60, 0),
+        (38_000, 67, 0),
+    ]
+    .map(|(time_samples, note, velocity)| MidiEvent {
+        time_samples,
+        event: MidiMessage::NoteOn {
+            channel: 0,
+            note,
+            velocity,
+        },
+        track_index: 0,
+    });
+    let events = events.iter().collect::<Vec<_>>();
+    let patch = SynthPatch {
+        noise_level: 0.12,
+        lfo_pitch_cents: 36.0,
+        lfo_rate: 5.0,
+        monophonic: true,
+        legato: true,
+        glide_time: 0.08,
+        release: 0.24,
+        ..Default::default()
+    };
+    assert!(!patch.can_shift_fresh_notes());
+    let window = 37_000..40_000;
+    let full = render_track_with_patch(&events, window.end, 8_000, patch.clone(), 120.0);
+    let cropped = try_render_track_window_with_history(
+        &events,
+        window.clone(),
+        8_000,
+        patch,
+        120.0,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(cropped.iter().any(|sample| sample.abs() > 0.001));
+    assert!(
+        cropped
+            .iter()
+            .map(|sample| sample.to_bits())
+            .eq(full[window.start * 2..window.end * 2]
+                .iter()
+                .map(|sample| sample.to_bits()))
+    );
+}
+
+#[test]
 fn fresh_note_render_is_bit_exact_after_eliding_leading_silence() {
     fn on(note: u8, velocity: u8) -> MidiMessage {
         MidiMessage::NoteOn {

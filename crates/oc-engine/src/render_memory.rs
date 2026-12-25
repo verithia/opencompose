@@ -3,6 +3,17 @@
 pub(crate) const BLOCK_FRAMES: usize = 8192;
 pub(crate) const MAX_OFFLINE_PCM_BYTES: usize = 1024 * 1024 * 1024;
 
+/// Limit a typed timeline witness by formatting length without allocating text.
+/// The length bounds admission but does not establish equality.
+pub(crate) struct MetadataBudget(pub(crate) usize);
+
+impl std::fmt::Write for MetadataBudget {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.0 = self.0.checked_sub(text.len()).ok_or(std::fmt::Error)?;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct PcmBudget {
     used: usize,

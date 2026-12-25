@@ -1149,6 +1149,15 @@ impl ClipPcm {
         }
     }
 
+    #[cfg(feature = "plugin-host")]
+    pub(crate) fn backing_resident_bytes(&self) -> usize {
+        match self {
+            Self::Resident(samples) => samples.capacity() * size_of::<f32>(),
+            Self::Selected(source, _) => source.backing_resident_bytes(),
+            _ => 0,
+        }
+    }
+
     pub(crate) fn window(&self, frames: std::ops::Range<usize>) -> Result<Vec<f32>, String> {
         let mut output = Vec::with_capacity(frames.len() * 2);
         self.visit(frames.start, frames.len(), |_, samples| {

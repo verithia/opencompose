@@ -119,6 +119,7 @@ pub(crate) struct InheritedSynthAudition {
 
 pub struct AudioState {
     pub soundfont_path: Option<PathBuf>,
+    pub(crate) eager_auditions: Option<Arc<crate::state::eager_audition::EagerAuthority>>,
     automatic_preload: bool,
     idle_trims: idle_trim::Worker,
     /// Resolved rate of the current output device; every render thread uses it.
@@ -591,6 +592,7 @@ impl AudioState {
         Self {
             soundfont_path: find_default_soundfont(),
             automatic_preload: true,
+            eager_auditions: None,
             idle_trims: idle_trim::Worker::default(),
             sample_rate,
             audio_io,
@@ -1115,6 +1117,9 @@ impl AudioState {
         self.load_queued = false;
         self.pending_start = None;
         self.sample_rate = rate;
+        if let Some(eager) = &self.eager_auditions {
+            eager.resources_changed();
+        }
         let had_input = self.input_slot.is_open();
         self.input_slot.close();
         if had_input {
@@ -1165,6 +1170,11 @@ impl AudioState {
     fn set_playback_state(&mut self, state: PlaybackState) {
         if state == PlaybackState::Playing {
             self.idle_trims.retire();
+        }
+        if let Some(eager) = &self.eager_auditions {
+            eager
+                .worker
+                .set_transport_active(state == PlaybackState::Playing);
         }
         self.playback_state = state;
         self.monitor_gate

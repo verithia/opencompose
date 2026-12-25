@@ -18,6 +18,8 @@ mod hosted_tests;
 
 const SPOOL_WRITE_FRAMES: usize = 1 << 17;
 const DISK_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const EAGER_KIT_VOICE_SECONDS: usize = 240;
+const EAGER_CLIP_SECONDS: u64 = 256;
 
 pub(crate) fn disk_pool() -> &'static ScratchDisk {
     static DISK: OnceLock<ScratchDisk> = OnceLock::new();
@@ -45,6 +47,80 @@ impl PreparedMix {
 
     pub(super) fn borrows_pcm(&self, track: usize) -> bool {
         self.repeats.borrowed[track]
+    }
+
+    pub(super) fn admits_eager_sources(
+        &self,
+        project: &Project,
+        program: &Program<'_>,
+        rate: u32,
+        frames: u64,
+        requested_frames: u64,
+    ) -> bool {
+        let sf_suffix = window::eager_soundfont_suffix_frames(rate);
+        let rate = u64::from(rate);
+        let max_sequential = rate * window::EAGER_HISTORY_SECONDS;
+        let mut replay_budget = max_sequential * 64;
+        for (lane, &track) in program.targets.iter().enumerate() {
+            if self.borrows_pcm(track)
+                || is_direct_audio_clip_track(&project.tracks[track])
+                || (program.single_lane(track).is_some()
+                    && is_direct_drumkit_track(project, &project.tracks[track]))
+            {
+                continue;
+            }
+            let replay = match program.window(lane) {
+                Some(window) if matches!(&window.history, DryHistory::SoundFont(_)) => {
+                    // The SF player skips silence until the first attack. Its
+                    // optional complete-width witness uses the same extra
+                    // replay ceiling as the player admission.
+                    let events = program.lane(lane);
+                    let first = events.iter().find_map(|event| {
+                        matches!(event.event, MidiMessage::NoteOn { velocity: 1.., .. })
+                            .then_some(event.time_samples)
+                    });
+                    let end = events
+                        .last()
+                        .map_or(0, |last| last.time_samples)
+                        .saturating_add(rate * 2)
+                        .min(frames.saturating_add(sf_suffix));
+                    end.saturating_sub(first.unwrap_or(end))
+                }
+                Some(window) if window.range.is_empty() || window.recoverable() => 0,
+                Some(window) if matches!(&window.history, DryHistory::SequentialNotes { .. }) => {
+                    let DryHistory::SequentialNotes { first_note } = window.history else {
+                        unreachable!("matched sequential native notes");
+                    };
+                    // Absolute placement time includes the leading silence
+                    // that the synth advances in idle blocks. Charge the
+                    // active replay and reserve a fraction of the clock span.
+                    (window.range.end as u64)
+                        .saturating_sub(first_note)
+                        .saturating_add(first_note.div_ceil(64))
+                }
+                window => {
+                    let replay = window.map_or(frames, |window| window.range.end as u64);
+                    // The per-source ceiling limits reconstruction before the
+                    // requested output. Charge both to the aggregate budget.
+                    let history = replay.saturating_sub(requested_frames);
+                    if history > max_sequential {
+                        log::debug!(
+                            "Eager audition refused by sequential source replay limit for track {track}, lane {lane} ({history} > {max_sequential} history frames)"
+                        );
+                        return false;
+                    }
+                    replay
+                }
+            };
+            let Some(remaining) = replay_budget.checked_sub(replay) else {
+                log::debug!(
+                    "Eager audition refused by aggregate source replay limit for track {track}, lane {lane}"
+                );
+                return false;
+            };
+            replay_budget = remaining;
+        }
+        true
     }
 }
 
@@ -465,7 +541,7 @@ impl TrackPcm {
 /// A pure audio-clip track with no instrument, phrases, effects, or track gain
 /// automation can be spooled over its exact overlapping clip span instead of
 /// allocating a full-timeline zero-filled track buffer.
-pub(super) fn is_direct_audio_clip_track(track: &oc_dsl::ast::Track) -> bool {
+pub(crate) fn is_direct_audio_clip_track(track: &oc_dsl::ast::Track) -> bool {
     track.preset.is_none()
         && track.phrases.is_empty()
         && track.patterns.is_empty()
@@ -512,6 +588,12 @@ impl RenderCache {
         scratch.set_resource_root(self.resource_root.clone());
         scratch.set_pre_roll_seconds(self.pre_roll_seconds)?;
         scratch.cancel = self.cancel.clone();
+        scratch.eager_audition = self.eager_audition;
+        scratch.eager_media.clone_from(&self.eager_media);
+        scratch.eager_trims.clone_from(&self.eager_trims);
+        if self.eager_audition {
+            scratch.mix_pcm_budget = self.mix_pcm_budget;
+        }
         self.refresh_clip_fingerprints(expanded, self.sample_rate);
         scratch.sample_rate = self.sample_rate;
         scratch
@@ -650,6 +732,7 @@ impl RenderCache {
         let sparse_start = std::time::Instant::now();
         // Spool pure audio-clip tracks over their exact overlapping clip span
         // without allocating whole-timeline zero buffers or splitting batches.
+        let mut remaining_clip_frames = u64::from(self.sample_rate) * EAGER_CLIP_SECONDS;
         for (index, track_def) in expanded.tracks.iter().enumerate() {
             if !is_direct_audio_clip_track(track_def) {
                 continue;
@@ -664,6 +747,7 @@ impl RenderCache {
             let mut min_start = frames;
             let mut max_end = 0usize;
             let mut has_future = false;
+            let mut proven_mono = self.eager_audition;
             for clip in track_def.clips.iter().filter_map(|c| c.as_audio()) {
                 if clip.muted {
                     continue;
@@ -676,8 +760,15 @@ impl RenderCache {
                     has_future = true;
                 }
                 if c_start < input.end && c_end > input.start {
-                    min_start = min_start.min(c_start.max(input.start) as usize);
-                    max_end = max_end.max(c_end.min(input.end) as usize);
+                    let start = c_start.max(input.start);
+                    let end = c_end.min(input.end);
+                    if self.eager_audition {
+                        remaining_clip_frames = remaining_clip_frames
+                            .checked_sub(end - start)
+                            .ok_or("Eager audition exceeds the audio-clip replay budget")?;
+                    }
+                    min_start = min_start.min(start as usize);
+                    max_end = max_end.max(end as usize);
                 }
             }
             let track = if min_start < max_end {
@@ -687,21 +778,38 @@ impl RenderCache {
                 direct_budget.stereo(span_frames, 1)?;
                 let mut span_buf = vec![0.0f32; span_frames * 2];
                 for clip in track_def.clips.iter().filter_map(|c| c.as_audio()) {
-                    crate::audio_clip::mix_into_track_window(
-                        &mut span_buf,
-                        min_start as u64,
-                        expanded,
-                        clip,
-                        self.sample_rate,
-                        self.resource_root.as_deref(),
-                    )?;
+                    if self.eager_audition {
+                        if render_cancel::stopped(cancel) {
+                            return Err(render_cancel::cancelled());
+                        }
+                        let media = self
+                            .eager_media
+                            .as_ref()
+                            .ok_or("Audio media is not prepared")?;
+                        proven_mono &= media.mix_clip(
+                            (min_start as u64, &mut span_buf),
+                            expanded,
+                            clip,
+                            self.sample_rate,
+                            cancel,
+                        )?;
+                    } else {
+                        crate::audio_clip::mix_into_track_window(
+                            &mut span_buf,
+                            min_start as u64,
+                            expanded,
+                            clip,
+                            self.sample_rate,
+                            self.resource_root.as_deref(),
+                        )?;
+                    }
                 }
                 TrackPcm::append_at(&mut spool, &mut file_frame, min_start, &span_buf, cancel)?
             } else {
                 TrackPcm::empty()
             };
             self.track_source_latencies[index] = 0;
-            if !has_future && track.width == SourceWidth::Mono {
+            if (!has_future || proven_mono) && track.width == SourceWidth::Mono {
                 self.track_channel_symmetry[index] = oc_audio::ChannelSymmetry::DualMono;
             }
             tracks[index] = Some(track);
@@ -726,6 +834,19 @@ impl RenderCache {
             .collect();
         if !kit_indices.is_empty() {
             let mut kit_pool = plan.program.pool.lock().unwrap_or_else(|e| e.into_inner());
+            let eager = self.eager_audition;
+            let mut remaining_voice_frames = (self.sample_rate as usize) * EAGER_KIT_VOICE_SECONDS;
+            let mut before_render = |voice_frames: usize| {
+                if render_cancel::stopped(cancel) {
+                    return Err(render_cancel::cancelled());
+                }
+                if eager {
+                    remaining_voice_frames = remaining_voice_frames
+                        .checked_sub(voice_frames)
+                        .ok_or("Eager audition exceeds the direct drum-kit voice budget")?;
+                }
+                Ok(())
+            };
             for index in kit_indices {
                 if render_cancel::stopped(cancel) {
                     return Err(render_cancel::cancelled());
@@ -754,7 +875,7 @@ impl RenderCache {
                 let mut spans = Vec::new();
                 let mut width = SourceWidth::Mono;
                 let mut render_with_context = |context: &oc_audio::ChannelSymmetryContext<'_>| {
-                    oc_synth::drumkit::try_render_range_spans_in(
+                    oc_synth::drumkit::try_render_range_spans_controlled_in(
                         &params,
                         &window_events,
                         window.clone(),
@@ -762,6 +883,7 @@ impl RenderCache {
                         self.resource_root.as_deref(),
                         context,
                         &mut kit_pool,
+                        &mut before_render,
                         |span_start, pcm| {
                             if render_cancel::stopped(cancel) {
                                 return Err(render_cancel::cancelled());
@@ -871,6 +993,14 @@ impl RenderCache {
             .into_iter()
             .collect::<Option<Vec<_>>>()
             .ok_or("Incomplete render source batch")?;
+        if self.eager_audition
+            && self
+                .track_source_latencies
+                .iter()
+                .any(|&latency| latency != 0)
+        {
+            return Err("Eager audition source latency differs from the admitted graph".into());
+        }
         graph
             .finish_source_latencies(&self.track_source_latencies)
             .map_err(|error| error.to_string())?;
@@ -1156,7 +1286,7 @@ impl RenderCache {
         }
         crate::stage_log::push("block mix", mix_start);
         crate::processing_failure::graph(&graph, cancel).map_err(|error| error.to_string())?;
-        if !native_states_current(&self.native_state_stamps) {
+        if !self.render_states_current(&self.native_state_stamps) {
             return Err("Render source files changed during the spill pass".into());
         }
         // The scratch mix can prove its pan law even after releasing source

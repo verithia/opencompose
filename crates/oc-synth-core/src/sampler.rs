@@ -28,9 +28,12 @@
 //! `effect`/`master` sections, or embedded audio. Imported
 //! granular/spectral oscillators are intentionally not mapped.
 
+use oc_audio::bounded_file::{FileStamp, open_regular_no_follow};
 use oc_dsl::ast::ParamValue;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -468,27 +471,36 @@ fn decode_limited(
     policy: DecodeChannelPolicy,
     budget: &mut DecodeBudget<'_>,
 ) -> Result<DecodedSample, String> {
-    match path
+    let file = File::open(path)
+        .map_err(|error| format!("could not open sample '{}': {error}", path.display()))?;
+    decode_file(file, path, policy, budget)
+}
+
+fn decode_file(
+    mut file: File,
+    path: &Path,
+    policy: DecodeChannelPolicy,
+    budget: &mut DecodeBudget<'_>,
+) -> Result<DecodedSample, String> {
+    let extension = path
         .extension()
         .and_then(std::ffi::OsStr::to_str)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("wav" | "wave") => decode_wav(path, policy, budget),
-        Some("flac") => decode_flac(path, policy, budget),
+        .map(str::to_ascii_lowercase);
+    let flac = match extension.as_deref() {
+        Some("wav" | "wave") => false,
+        Some("flac") => true,
         // Extensionless and unusual names: sniff the first four magic bytes.
-        _ if std::fs::File::open(path)
-            .and_then(|mut file| {
-                use std::io::Read;
-                let mut magic = [0u8; 4];
-                file.read_exact(&mut magic).map(|_| magic)
-            })
-            .map(|magic| &magic == b"fLaC")
-            .unwrap_or(false) =>
-        {
-            decode_flac(path, policy, budget)
+        _ => {
+            let mut magic = [0; 4];
+            let flac = file.read_exact(&mut magic).is_ok() && &magic == b"fLaC";
+            file.rewind().map_err(|error| error.to_string())?;
+            flac
         }
-        _ => decode_wav(path, policy, budget),
+    };
+    if flac {
+        decode_flac(file, path, policy, budget)
+    } else {
+        decode_wav(file, path, policy, budget)
     }
 }
 
@@ -542,11 +554,12 @@ fn push_decoded(
 }
 
 fn decode_wav(
+    file: File,
     path: &Path,
     policy: DecodeChannelPolicy,
     budget: &mut DecodeBudget<'_>,
 ) -> Result<DecodedSample, String> {
-    let mut reader = oc_audio::wav::open_reader(path)
+    let mut reader = oc_audio::wav::open_file_reader(file)
         .map_err(|error| format!("could not open WAV '{}': {error}", path.display()))?;
     let spec = reader.spec();
     if spec.channels == 0 {
@@ -596,11 +609,12 @@ fn decode_wav(
 }
 
 fn decode_flac(
+    file: File,
     path: &Path,
     policy: DecodeChannelPolicy,
     budget: &mut DecodeBudget<'_>,
 ) -> Result<DecodedSample, String> {
-    let mut reader = claxon::FlacReader::open(path)
+    let mut reader = claxon::FlacReader::new(file)
         .map_err(|error| format!("could not open FLAC '{}': {error}", path.display()))?;
     let info = reader.streaminfo();
     if info.channels == 0 || info.bits_per_sample == 0 || info.bits_per_sample > 32 {
@@ -1644,6 +1658,8 @@ pub struct SamplePool {
     resident_bytes: usize,
     decoded: HashMap<PathBuf, Arc<DecodedSample>>,
     reversed: HashMap<PathBuf, Arc<DecodedSample>>,
+    kit_stamps: HashMap<(PathBuf, bool), FileStamp>,
+    ready_only: bool,
 }
 
 impl SamplePool {
@@ -1658,12 +1674,30 @@ impl SamplePool {
         if let Some(sample) = map.get(path) {
             return Ok(Arc::clone(sample));
         }
-        let mut sample = decode_sample(path)?;
+        if self.ready_only {
+            return Err(format!("Kit sample '{}' is not prepared", path.display()));
+        }
+        let canonical = path.canonicalize().map_err(|error| error.to_string())?;
+        let file = open_regular_no_follow(&canonical).map_err(|error| error.to_string())?;
+        // A clone preserves the file identity while the decoder owns its reader.
+        let input = file.try_clone().map_err(|error| error.to_string())?;
+        let stamp = FileStamp::read(&file).ok();
+        let mut sample = decode_file(
+            input,
+            path,
+            DecodeChannelPolicy::LegacyStereo,
+            &mut DecodeBudget::new(usize::MAX, &|| false),
+        )?;
         if reverse {
             sample.reverse_in_place();
         }
         sample.check_stereo(&|| false);
         let sample = Arc::new(sample);
+        if let Some(stamp) =
+            stamp.filter(|stamp| FileStamp::read(&file).as_ref().ok() == Some(stamp))
+        {
+            self.kit_stamps.insert((path.to_owned(), reverse), stamp);
+        }
         self.resident_bytes += sample.resident_bytes();
         map.insert(path.to_owned(), Arc::clone(&sample));
         Ok(sample)
@@ -1672,6 +1706,75 @@ impl SamplePool {
     /// Decoded storage retained across all patches sharing the pool.
     pub fn resident_bytes(&self) -> usize {
         self.resident_bytes
+    }
+
+    /// A private pool that cannot read samples from disk on a miss.
+    pub fn ready_kit_pool() -> Self {
+        Self {
+            ready_only: true,
+            ..Self::default()
+        }
+    }
+
+    /// Try to borrow all verified kit samples for a bounded foreground handoff.
+    /// PCM is shared, while each render owns its lookup maps and voice state.
+    pub fn snapshot_kit_samples(&self, max_bytes: usize, max_entries: usize) -> Option<Self> {
+        if self.kit_stamps.is_empty() || self.kit_stamps.len() > max_entries {
+            return None;
+        }
+        let mut ready = Self::ready_kit_pool();
+        for (path, reverse) in self.kit_stamps.keys() {
+            ready.share_kit_layer(self, path, *reverse, max_bytes)?;
+        }
+        Some(ready)
+    }
+
+    /// Share a particular orientation and return the identity captured by its decoder.
+    pub fn share_kit_layer(
+        &mut self,
+        source: &Self,
+        path: &Path,
+        reverse: bool,
+        max_bytes: usize,
+    ) -> Option<FileStamp> {
+        let key = (path.to_owned(), reverse);
+        if let Some(stamp) = self.kit_stamps.get(&key) {
+            return Some(*stamp);
+        }
+        let stamp = *source.kit_stamps.get(&key)?;
+        let (source, target) = if reverse {
+            (&source.reversed, &mut self.reversed)
+        } else {
+            (&source.decoded, &mut self.decoded)
+        };
+        let sample = source.get(path)?;
+        let bytes = self.resident_bytes.checked_add(sample.resident_bytes())?;
+        if bytes > max_bytes {
+            return None;
+        }
+        target.insert(path.to_owned(), Arc::clone(sample));
+        self.kit_stamps.insert(key, stamp);
+        self.resident_bytes = bytes;
+        Some(stamp)
+    }
+
+    /// A read-only render must propagate a missing asset instead of substituting a silent layer.
+    pub fn is_ready_only(&self) -> bool {
+        self.ready_only
+    }
+
+    /// Use shared decoded frames for compressed kit tails. WAV geometry is
+    /// sufficient in a foreground pass and does not require an early decode.
+    pub fn kit_sample_duration(&mut self, path: &Path, reverse: bool) -> Option<f64> {
+        if !self.ready_only
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+        {
+            return packed_pcm::duration(path);
+        }
+        let sample = self.kit_layer(path, reverse).ok()?;
+        Some(sample.frame_count() as f64 / f64::from(sample.rate()))
     }
 }
 

@@ -149,7 +149,7 @@ impl BlockSources for SamplerBlock<'_, '_> {
 pub(in crate::render_cache) struct SamplerPrefix {
     project: Project,
     root: Option<PathBuf>,
-    stamps: HashMap<PathBuf, (u64, std::time::SystemTime)>,
+    stamps: NativeStateStamps,
     sources: HashMap<PathBuf, String>,
     lanes: Vec<Lane>,
     // AudioEffect is Send. Keep RenderCache Sync without sharing live DSP.

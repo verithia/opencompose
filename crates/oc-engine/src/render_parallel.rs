@@ -22,6 +22,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crate::interpret::MidiEvent;
+#[cfg(feature = "plugin-host")]
+use crate::sf2::SoundFont;
 use crate::sf2::{DynamicRamp, Sf2Renderer};
 
 /// A rendering task for one track.
@@ -71,9 +73,16 @@ impl Ord for QueueEntry {
 
 /// Parallel render pool — a fresh SoundFont renderer for every track job.
 pub struct RenderPool {
-    soundfont: PathBuf,
+    soundfont: RenderFont,
     sample_rate: u32,
     worker_options: RenderWorkerOptions,
+}
+
+#[derive(Clone)]
+enum RenderFont {
+    File(PathBuf),
+    #[cfg(feature = "plugin-host")]
+    Ready(Arc<SoundFont>),
 }
 
 /// An immutable worker-count snapshot for one render request. Explicit GUI
@@ -141,7 +150,20 @@ impl RenderPool {
         worker_options: RenderWorkerOptions,
     ) -> Self {
         Self {
-            soundfont,
+            soundfont: RenderFont::File(soundfont),
+            sample_rate,
+            worker_options,
+        }
+    }
+
+    #[cfg(feature = "plugin-host")]
+    pub(crate) fn with_ready_font(
+        soundfont: Arc<SoundFont>,
+        sample_rate: u32,
+        worker_options: RenderWorkerOptions,
+    ) -> Self {
+        Self {
+            soundfont: RenderFont::Ready(soundfont),
             sample_rate,
             worker_options,
         }
@@ -256,12 +278,18 @@ impl RenderPool {
                             // its internal clock into unrelated tracks, making
                             // output depend on worker scheduling. A fresh instance
                             // is bounded to one per active worker, not all jobs.
-                            let mut renderer = match Sf2Renderer::new(sr, &sf) {
-                                Ok(r) => r,
-                                Err(e) => {
-                                    init_errors.lock().unwrap().push(e);
-                                    return;
+                            let mut renderer = match sf.as_ref() {
+                                #[cfg(feature = "plugin-host")]
+                                RenderFont::Ready(font) => {
+                                    Sf2Renderer::from_font(Arc::clone(font), sr)
                                 }
+                                RenderFont::File(path) => match Sf2Renderer::new(sr, path) {
+                                    Ok(renderer) => renderer,
+                                    Err(error) => {
+                                        init_errors.lock().unwrap().push(error);
+                                        return;
+                                    }
+                                },
                             };
                             renderer.enable_drum_channel();
                             renderer.set_output(entry.job.output_gain_db, entry.job.output_pan);

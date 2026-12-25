@@ -208,14 +208,16 @@ describe("session loop region", () => {
   it("shows the dragged region as a band and arms Loop on confirmation", async () => {
     const { container } = render(() => <><Timeline /><ContextMenuLayer /></>);
     const strip = container.querySelector<HTMLElement>("[data-loop-strip]")!;
+    const priorCommits = invokeMock.mock.calls.filter(([cmd]) => cmd === "set_loop_region").length;
 
     fireEvent.pointerDown(strip, { button: 0, pointerId: 1, clientX: 0 });
     fireEvent.pointerMove(document, { pointerId: 1, clientX: 96 });
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "set_loop_region")).toHaveLength(priorCommits);
     fireEvent.pointerUp(document, { pointerId: 1, clientX: 96 });
 
     await vi.waitFor(() => {
       const drawn = invokeMock.mock.calls.filter(([cmd]) => cmd === "set_loop_region").at(-1);
-      expect(drawn?.[1]).toEqual({ startBeats: 0, endBeats: 4, enabled: false });
+      expect(drawn?.[1]).toEqual({ startBeats: 0, endBeats: 4, enabled: false, prepareAudition: true });
     });
     const band = container.querySelector<HTMLElement>("[data-loop-band]");
     expect(band, "the region is visible as soon as it exists").toBeTruthy();

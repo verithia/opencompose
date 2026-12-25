@@ -261,17 +261,16 @@ impl RenderCache {
                     stamps.insert(media.clone(), native_state_stamp(&media)?);
                 }
             }
-            for (_, value) in params.iter().filter(|(name, _)| {
-                matches!(
-                    name.as_str(),
-                    "open_synth_state_file"
-                        | "wavetable.file"
-                        | "sampler.sfz_file"
-                        | "sampler.sample_file"
-                )
-            }) {
+            for (name, value) in &params {
+                let resource = match name.as_str() {
+                    "open_synth_state_file" => "OpenSynth state",
+                    "wavetable.file" => "wavetable",
+                    "sampler.sfz_file" => "sampler patch",
+                    "sampler.sample_file" => "sampler audio",
+                    _ => continue,
+                };
                 let oc_dsl::ast::ParamValue::String(value) = value else {
-                    return Err("native synth resource must be a path string".into());
+                    return Err(format!("{resource} must be a path string").into());
                 };
                 let path = Path::new(value);
                 let resolved = if path.is_absolute() {
@@ -279,10 +278,14 @@ impl RenderCache {
                 } else {
                     self.resource_root
                         .as_ref()
-                        .ok_or("relative OpenSynth state requires project resource root")?
+                        .ok_or_else(|| {
+                            format!("relative {resource} requires project resource root")
+                        })?
                         .join(path)
                 };
-                stamps.insert(resolved.clone(), native_state_stamp(&resolved)?);
+                let stamp = native_state_stamp(&resolved)
+                    .map_err(|error| format!("{resource}: {error}"))?;
+                stamps.insert(resolved, stamp);
             }
             if preset.and_then(|p| p.plugin.as_deref()) == Some(oc_synth::drumkit::PLUGIN_ID) {
                 for (_, value) in params

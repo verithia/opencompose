@@ -21,8 +21,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::dsp::AudioEffect;
 use crate::graph::{AudioGraph, SourceWidth};
@@ -60,6 +60,8 @@ mod builtin;
 mod cache;
 mod clap_prepare;
 mod direct_audio;
+mod eager_media;
+pub(crate) use eager_media::{EagerMedia, ForegroundMedia};
 mod event_sink;
 #[cfg(target_os = "macos")]
 pub(crate) use event_sink::vst3_performance_event;
@@ -77,6 +79,7 @@ pub(crate) use vst2_runtime::queue_translated_score;
 mod source_horizon;
 mod spill;
 pub(crate) use spill::disk_pool as render_disk_pool;
+pub(crate) use spill::is_direct_audio_clip_track;
 mod vst2_batch;
 mod vst2_group;
 mod vst2_prepare;
@@ -463,6 +466,11 @@ pub struct RenderCache {
     stem_capture: Option<crate::graph::StemCapture>,
     consume_source_buffers: bool,
     mix_pcm_budget: crate::render_memory::PcmBudget,
+    eager_audition: bool,
+    eager_media: Option<Arc<EagerMedia>>,
+    pub(crate) capture_foreground_media: Option<crate::eager::MediaCapture>,
+    ready_foreground_media: Option<crate::eager::CapturedMedia>,
+    eager_trims: Option<Arc<crate::loudness::EagerTrims>>,
     pub(crate) stem_block_sink: Option<StemBlockSink>,
     /// Directory used to resolve relative external plugin-state resources.
     /// CLI/GUI callers should bind this to the containing project directory.
@@ -581,6 +589,11 @@ impl RenderCache {
             stem_capture: None,
             consume_source_buffers: false,
             mix_pcm_budget: crate::render_memory::PcmBudget::default(),
+            eager_audition: false,
+            eager_media: None,
+            capture_foreground_media: None,
+            ready_foreground_media: None,
+            eager_trims: None,
             stem_block_sink: None,
             resource_root: None,
             pre_roll_seconds: 0.0,
@@ -668,6 +681,11 @@ impl RenderCache {
     pub fn clear_render_controls(&mut self) {
         self.cancel = None;
         self.progress = None;
+        self.eager_trims = None;
+    }
+
+    pub(crate) fn set_eager_trims(&mut self, trims: crate::loudness::EagerTrims) {
+        self.eager_trims = Some(Arc::new(trims));
     }
 
     /// Report completed source tracks as a fraction of the project.
@@ -887,6 +905,7 @@ impl RenderCache {
     pub fn set_resource_root(&mut self, root: Option<PathBuf>) {
         if self.resource_root != root {
             self.resource_root = root;
+            self.ready_foreground_media = None;
             self.mark_all_dirty();
         }
     }
@@ -962,7 +981,7 @@ impl RenderCache {
     pub fn is_dirty(&self) -> bool {
         self.mix_dirty
             || self.track_dirty.iter().any(|&d| d)
-            || !native_states_current(&self.native_state_stamps)
+            || !self.render_states_current(&self.native_state_stamps)
     }
 
     /// Get the cached master buffer (may be stale if dirty).

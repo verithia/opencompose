@@ -1552,7 +1552,7 @@ fn a_history_update_compares_held_levels_the_journal_keeps_outside_the_window() 
 fn a_merged_gesture_describes_its_whole_run() {
     let mut stack = crate::state::UndoStack::new();
     let state = AppState::new();
-    let mut project = state.inner.into_inner().unwrap().project;
+    let mut project = state.into_test_inner().project;
     let start = project.properties.tempo;
     stack.begin_gesture(UndoScope::Transport);
     for (step, tempo) in [110.0, 125.0, 140.0].into_iter().enumerate() {

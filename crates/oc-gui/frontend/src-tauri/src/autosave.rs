@@ -1278,7 +1278,7 @@ mod tests {
 
     fn inner_for(project: &Project, source: &str, path: &Path) -> crate::state::AppStateInner {
         let state = AppState::new();
-        let mut inner = state.inner.into_inner().unwrap();
+        let mut inner = state.into_test_inner();
         inner.project = project.clone();
         inner.dsl_source = source.to_string().into();
         inner.file_path = Some(path.to_path_buf());
