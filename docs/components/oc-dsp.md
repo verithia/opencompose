@@ -167,7 +167,9 @@ Retuning must preserve latency, flush no audible history and allocate nothing.
 
 The limiter, export checks and decoded audio analysis use the same
 `TruePeakDetector`. The detector and the output guard traverse each stereo
-tap once and accumulate the interpolation phases side by side. Independent
+tap once and accumulate the interpolation phases side by side. Each writes
+its incoming frame into both halves of a fixed ring so the entire filter
+window stays contiguous through wraparound. Independent
 channel pairs start with empty history. Offline analysis drains the final
 interpolation window with silence and keeps decoded samples at full precision.
 The limiter detector and its output guard use separate preallocated rolling

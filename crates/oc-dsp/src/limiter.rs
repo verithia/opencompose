@@ -101,9 +101,8 @@ fn prepared_coefficients(phases: usize) -> &'static [f64] {
     TABLES[phases - 1].get_or_init(|| true_peak_coefficients_for(phases))
 }
 
-fn interpolated_peaks<const TAPS: usize, const PHASES: usize>(
-    history: &[[f64; 2]; TAPS],
-    position: usize,
+fn interpolated_peaks<const PHASES: usize>(
+    history: &[[f64; 2]],
     table: &[[f64; PHASES]],
     peaks: &mut [f64; 2],
 ) {
@@ -111,8 +110,7 @@ fn interpolated_peaks<const TAPS: usize, const PHASES: usize>(
     let mut right = [0.0_f64; PHASES];
     // Read each stereo tap once and keep the independent phase sums
     // adjacent for vectorization.
-    for (tap, coefficients) in table.iter().enumerate() {
-        let frame = history[(position + TAPS - tap) % TAPS];
+    for (frame, coefficients) in history.iter().rev().zip(table) {
         for phase in 0..PHASES {
             left[phase] += frame[0] * coefficients[phase];
             right[phase] += frame[1] * coefficients[phase];
@@ -128,7 +126,7 @@ fn interpolated_peaks<const TAPS: usize, const PHASES: usize>(
 pub struct TruePeakDetector {
     phases: usize,
     coeffs: &'static [f64],
-    history: [[f64; 2]; TRUE_PEAK_TAPS],
+    history: [[f64; 2]; 2 * TRUE_PEAK_TAPS],
     position: usize,
 }
 
@@ -153,7 +151,7 @@ impl TruePeakDetector {
         Self {
             phases: coeffs.len() / TRUE_PEAK_TAPS,
             coeffs,
-            history: [[0.0; 2]; TRUE_PEAK_TAPS],
+            history: [[0.0; 2]; 2 * TRUE_PEAK_TAPS],
             position: 0,
         }
     }
@@ -165,37 +163,28 @@ impl TruePeakDetector {
 
     /// Preserve the precision of decoded buffers as well as the render tap.
     pub fn peak_stereo_f64(&mut self, left: f64, right: f64) -> (f64, f64) {
-        self.history[self.position] = [left, right];
+        // Mirror the ring so every FIR walks one contiguous window, newest first.
+        let frame = [left, right];
+        self.history[self.position] = frame;
+        self.history[self.position + TRUE_PEAK_TAPS] = frame;
+        let history = &self.history[self.position + 1..][..TRUE_PEAK_TAPS];
         let mut peaks = [left.abs(), right.abs()];
         // The standard oversampling factors share the output guard's tap
         // traversal. Each phase still accumulates its taps in source order.
         match self.phases {
-            4 => interpolated_peaks(
-                &self.history,
-                self.position,
-                self.coeffs.as_chunks::<4>().0,
-                &mut peaks,
-            ),
-            8 => interpolated_peaks(
-                &self.history,
-                self.position,
-                self.coeffs.as_chunks::<8>().0,
-                &mut peaks,
-            ),
-            16 => interpolated_peaks(
-                &self.history,
-                self.position,
-                self.coeffs.as_chunks::<16>().0,
-                &mut peaks,
-            ),
+            4 => interpolated_peaks(history, self.coeffs.as_chunks::<4>().0, &mut peaks),
+            8 => interpolated_peaks(history, self.coeffs.as_chunks::<8>().0, &mut peaks),
+            16 => interpolated_peaks(history, self.coeffs.as_chunks::<16>().0, &mut peaks),
             _ => {
                 for phase in 0..self.phases {
                     let (mut l, mut r) = (0.0, 0.0);
-                    for tap in 0..TRUE_PEAK_TAPS {
-                        let index = (self.position + TRUE_PEAK_TAPS - tap) % TRUE_PEAK_TAPS;
-                        let coefficient = self.coeffs[tap * self.phases + phase];
-                        l += self.history[index][0] * coefficient;
-                        r += self.history[index][1] * coefficient;
+                    for (frame, coefficients) in history
+                        .iter()
+                        .rev()
+                        .zip(self.coeffs.chunks_exact(self.phases))
+                    {
+                        l += frame[0] * coefficients[phase];
+                        r += frame[1] * coefficients[phase];
                     }
                     peaks[0] = peaks[0].max(l.abs());
                     peaks[1] = peaks[1].max(r.abs());
@@ -219,7 +208,7 @@ impl TruePeakDetector {
 
     /// Clear the sample history and phase position.
     pub fn reset(&mut self) {
-        self.history = [[0.0; 2]; TRUE_PEAK_TAPS];
+        self.history.fill([0.0; 2]);
         self.position = 0;
     }
 }
@@ -538,7 +527,7 @@ fn output_peak_kernels() -> &'static [OutputPeakKernel; 2] {
 
 struct OutputPeakGuard {
     kernels: &'static [OutputPeakKernel; 2],
-    history: [[f64; 2]; OUTPUT_PEAK_TAPS],
+    history: [[f64; 2]; 2 * OUTPUT_PEAK_TAPS],
     program_gains: [[f64; 2]; OUTPUT_PEAK_TAPS],
     sample_max: PeakWindow,
     position: usize,
@@ -551,7 +540,7 @@ impl OutputPeakGuard {
     fn new(sample_rate: u32) -> Self {
         Self {
             kernels: output_peak_kernels(),
-            history: [[0.0; 2]; OUTPUT_PEAK_TAPS],
+            history: [[0.0; 2]; 2 * OUTPUT_PEAK_TAPS],
             program_gains: [[1.0; 2]; OUTPUT_PEAK_TAPS],
             sample_max: PeakWindow::with_capacity(OUTPUT_PEAK_TAPS),
             position: 0,
@@ -578,6 +567,8 @@ impl OutputPeakGuard {
         link: f64,
     ) -> ([f64; 2], f64) {
         self.history[self.position] = input;
+        self.history[self.position + OUTPUT_PEAK_TAPS] = input;
+        let history = &self.history[self.position + 1..][..OUTPUT_PEAK_TAPS];
         self.program_gains[self.position] = program_gains;
         let mut peaks = input.map(f64::abs);
         let trigger = ceiling * OUTPUT_PEAK_TRIGGER;
@@ -590,26 +581,16 @@ impl OutputPeakGuard {
         for kernel in self.kernels {
             if max_sample * kernel.max_weight > trigger {
                 let mut interpolated = [0.0; 2];
-                interpolated_peaks(
-                    &self.history,
-                    self.position,
-                    &kernel.coarse,
-                    &mut interpolated,
-                );
+                interpolated_peaks(history, &kernel.coarse, &mut interpolated);
                 if interpolated[0].max(interpolated[1]) + max_sample * kernel.max_delta > trigger {
-                    interpolated_peaks(
-                        &self.history,
-                        self.position,
-                        &kernel.fine,
-                        &mut interpolated,
-                    );
+                    interpolated_peaks(history, &kernel.fine, &mut interpolated);
                 }
                 peaks[0] = peaks[0].max(interpolated[0]);
                 peaks[1] = peaks[1].max(interpolated[1]);
             }
         }
         self.position = (self.position + 1) % OUTPUT_PEAK_TAPS;
-        let frame = self.history[self.position];
+        let frame = history[0];
         let release = self.release_coeff;
         let gain = |detector: &mut Detector, incoming| {
             let incoming = if incoming > trigger {
@@ -619,7 +600,12 @@ impl OutputPeakGuard {
             };
             let peak = detector.held_peak(incoming, OUTPUT_PEAK_DELAY);
             detector.envelope = peak.max(release * detector.envelope + (1.0 - release) * peak);
-            (ceiling / detector.envelope).min(1.0)
+            // The peak and its envelope are nonnegative. Unity gain needs no divide.
+            if detector.envelope > ceiling {
+                ceiling / detector.envelope
+            } else {
+                1.0
+            }
         };
         let linked = gain(&mut self.linked, peaks[0].max(peaks[1]));
         let mut gains = [linked; 2];
@@ -2260,6 +2246,45 @@ mod tests {
                         (expected[0], expected[1])
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn quiet_output_guard_preserves_delay_gain_and_release_across_ring_wraps() {
+        let mut guard = OutputPeakGuard::new(48_000);
+        let mut inputs = Vec::new();
+        let mut gains = Vec::new();
+        for pass in 0..2 {
+            guard.clear();
+            inputs.clear();
+            gains.clear();
+            let mut envelope = 0.0_f64;
+            for n in 0..3 * OUTPUT_PEAK_TAPS {
+                let angle = (n + pass) as f64 * 0.26;
+                let input = [angle.sin() * 0.02, angle.cos() * 0.03];
+                let program_gains = [0.85 + angle.sin() * 0.04, 0.95 + angle.cos() * 0.03];
+                inputs.push(input);
+                gains.push(program_gains);
+
+                let first = n.saturating_sub(OUTPUT_PEAK_DELAY);
+                let peak = inputs[first..=n]
+                    .iter()
+                    .flatten()
+                    .map(|sample| sample.abs())
+                    .fold(0.0, f64::max);
+                let release = guard.release_coeff;
+                envelope = peak.max(release * envelope + (1.0 - release) * peak);
+                let (frame, applied) = guard.limit(input, program_gains, 0.8, 1.0);
+                let (expected, previous_gain) = n
+                    .checked_sub(OUTPUT_PEAK_DELAY)
+                    .map_or(([0.0; 2], [1.0; 2]), |index| (inputs[index], gains[index]));
+                assert_eq!(frame.map(f64::to_bits), expected.map(f64::to_bits));
+                assert_eq!(
+                    applied.to_bits(),
+                    previous_gain[0].min(previous_gain[1]).to_bits()
+                );
+                assert_eq!(guard.linked.envelope.to_bits(), envelope.to_bits());
             }
         }
     }
