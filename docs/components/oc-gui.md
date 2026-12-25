@@ -633,9 +633,13 @@ previews retain their arrangement projection, including required detector feeds.
 
 While idle, the desktop can prepare the focused editor clip's first output
 block in a bounded built-in graph. The clip ID, document revision and output
-settings must still match when you start the preview. Media loading, hosted
-plugins and any preparation miss use the foreground preview path. The
-background worker opens neither an audio output stream nor a plugin instance.
+settings must still match when you start the preview. A sample clip can
+bring its prepared audio lanes from an already authorized project folder.
+The worker checks the source version before publishing. The preview command
+checks it outside the app lock before and after opening the device. The
+stream stays suspended until both checks pass. Hosted
+plugins, unavailable media and preparation misses use the foreground path.
+The background worker opens neither an audio output stream nor a plugin instance.
 
 ### Reusing timeline rows
 

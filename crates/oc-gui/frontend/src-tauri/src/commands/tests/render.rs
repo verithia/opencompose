@@ -1373,7 +1373,7 @@ fn check_eager_clip_stream_handoff(state: &AppState, replacement: &std::path::Pa
             inner.authored.as_ref().unwrap().project.clips[0].id,
         )
     };
-    let await_clip = |before: oc_engine::eager::EagerStats| {
+    let await_clip = |clip, before: oc_engine::eager::EagerStats| {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let stats = state.eager.stats();
@@ -1390,20 +1390,20 @@ fn check_eager_clip_stream_handoff(state: &AppState, replacement: &std::path::Pa
         let output = inner.audio.authored_preview_output();
         assert!(inner.audio.audition_render.is_none());
         assert_eq!(inner.audio.heard_audition_blocks(), 0);
-        let worker = inner.eager.take_clip(clip, &output).expect("prepared clip");
+        let (worker, media) = inner.eager.take_clip(clip, &output).expect("prepared clip");
         assert!(worker.primed);
         let playback = Arc::clone(&worker.thread.playback);
         assert!(playback.ready.load(Acquire));
         assert!(playback.output_suspended.load(Acquire));
         assert!(!playback.active.load(Acquire));
         assert_eq!(playback.timeline_frames(), 0);
-        inner.eager.store_clip(output, worker);
+        inner.eager.store_clip(output, worker, media);
         playback
     };
 
     let before = state.eager.stats();
     state.lock_inner().eager.focus_clip(Some(clip));
-    let parked = await_clip(before);
+    let parked = await_clip(clip, before);
     let generation = parked.seek_generation.load(Acquire);
     preview_authored_inner(AuthoredPreview::Clip(clip), base, false, state).unwrap();
     {
@@ -1427,7 +1427,7 @@ fn check_eager_clip_stream_handoff(state: &AppState, replacement: &std::path::Pa
         inner.eager.preview_finished();
     }
     assert_eq!(state.eager.stats().queued, before.queued + 1);
-    let previous_output = Arc::downgrade(&await_clip(before));
+    let previous_output = Arc::downgrade(&await_clip(clip, before));
     let before = state.eager.stats();
     {
         let mut inner = state.lock_inner();
@@ -1456,7 +1456,7 @@ fn check_eager_clip_stream_handoff(state: &AppState, replacement: &std::path::Pa
         thread::sleep(Duration::from_millis(5));
     }
 
-    let previous_document = Arc::downgrade(&await_clip(before));
+    let previous_document = Arc::downgrade(&await_clip(clip, before));
     {
         let mut inner = state.lock_inner();
         crate::commands::install_clip_project(
@@ -1477,6 +1477,70 @@ fn check_eager_clip_stream_handoff(state: &AppState, replacement: &std::path::Pa
             "the replaced document kept its prepared clip"
         );
         thread::sleep(Duration::from_millis(5));
+    }
+
+    // A muted placement doesn't mute a preview of its source definition.
+    let path = replacement.with_file_name("hit.wav");
+    let write_hit = |level: i16| {
+        let temp = path.with_extension("new");
+        let mut wav = hound::WavWriter::create(
+            &temp,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 8_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for i in 0..8_000 {
+            wav.write_sample(if i % 32 < 16 { level } else { -level })
+                .unwrap();
+        }
+        wav.finalize().unwrap();
+        std::fs::rename(&temp, &path).unwrap();
+    };
+    write_hit(2_000);
+    let mut before = state.eager.stats();
+    let (base, clip) = {
+        let mut inner = state.lock_inner();
+        crate::commands::install_clip_project(
+            &mut inner,
+            replacement.with_file_name("Sample.ocp"),
+            Candidate::parse("@project\n@clip hit | sample: \"hit.wav\"\n@track quiet | mute\n  clip: hit [4q - 6q]\n".into()).unwrap(),
+            true,
+        ).unwrap();
+        let clip = inner.authored.as_ref().unwrap().project.clips[0].id;
+        inner.eager.focus_clip(Some(clip));
+        (DocumentBase::capture(&inner), clip)
+    };
+    for replace in [false, true] {
+        let parked = await_clip(clip, before);
+        if replace {
+            write_hit(20_000);
+        }
+        preview_authored_inner(AuthoredPreview::Clip(clip), base, false, state).unwrap();
+        let playing = Arc::clone(
+            &state
+                .lock_inner()
+                .audio
+                .audition_render
+                .as_ref()
+                .unwrap()
+                .playback,
+        );
+        assert_eq!(Arc::ptr_eq(&parked, &playing), !replace);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.lock_inner().audio.heard_audition_peak() < if replace { 0.2 } else { 0.01 } {
+            assert!(Instant::now() < deadline, "expected the current sample");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let mut inner = state.lock_inner();
+        inner.retire_authored_audition();
+        before = state.eager.stats();
+        if !replace {
+            inner.eager.preview_finished();
+        }
     }
 }
 

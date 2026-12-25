@@ -22,9 +22,10 @@ const MAX_CLIP_SOURCES: usize = 64;
 type ClipSourceKey = (PathBuf, Option<AudioSourceSlice>);
 
 #[derive(Clone)]
-struct ClipSource {
-    media: MediaKey,
-    pcm: ClipPcm,
+pub(crate) struct ClipSource {
+    pub(crate) media: MediaKey,
+    pub(crate) pcm: ClipPcm,
+    native_rate: u32,
     mono: bool,
 }
 
@@ -35,6 +36,26 @@ pub(crate) struct ForegroundMedia {
     clips: HashMap<ClipSourceKey, ClipSource>,
     rate: u32,
     quality: ResampleQuality,
+}
+
+impl ForegroundMedia {
+    /// Look up the exact source admitted by the foreground render, including
+    /// the slice, conversion rate, quality and project root.
+    pub(crate) fn clip_source(
+        &self,
+        path: &Path,
+        clip: &AudioClip,
+        root: Option<&Path>,
+        rate: u32,
+        quality: ResampleQuality,
+    ) -> Option<&ClipSource> {
+        if self.root.as_deref() != root || self.rate != rate {
+            return None;
+        }
+        let source = self.clips.get(&(path.to_owned(), clip.source_slice))?;
+        // A native-rate source never passes through a resampling kernel.
+        (source.native_rate == rate || self.quality == quality).then_some(source)
+    }
 }
 
 pub(crate) struct EagerMedia {
@@ -126,16 +147,17 @@ impl EagerMedia {
             .flat_map(|track| track.audio_clips())
             .filter(|clip| !clip.muted)
         {
-            let source = foreground.filter(|source| {
-                source.root.as_deref() == root
-                    && source.rate == rate
-                    && source.quality == crate::resample::render_quality(project)
-            })?;
             let path = crate::audio_clip::resolve_path(&clip.file, root).ok()?;
+            let asset = foreground?.clip_source(
+                &path,
+                clip,
+                root,
+                rate,
+                crate::resample::render_quality(project),
+            )?;
             let key = (path, clip.source_slice);
-            let asset = source.clips.get(&key)?;
             let stamp = asset.media.version?;
-            if key.0.canonicalize().ok()? != asset.media.path {
+            if !asset.media.matches_path(&key.0) {
                 return None;
             }
             if let Some(previous) = stamps.get(&key.0) {
@@ -143,9 +165,6 @@ impl EagerMedia {
                     return None;
                 }
             } else {
-                if FileStamp::read_path_metadata(&key.0).ok()? != stamp {
-                    return None;
-                }
                 stamps.insert(key.0.clone(), stamp);
             }
             if !crate::stretch::resolve(project, clip, rate, asset.pcm.frames())
@@ -272,8 +291,11 @@ impl RenderCache {
             let Some(stamp) = self.native_state_stamps.get(&path) else {
                 continue;
             };
-            let Some((media, pcm)) =
-                crate::media_cache::try_ready_clip_pcm(&path, *stamp, rate, quality, clip)
+            let Some(crate::media_cache::ReadyClipPcm {
+                media,
+                pcm,
+                native_rate,
+            }) = crate::media_cache::try_ready_clip_pcm(&path, *stamp, rate, quality, clip)
             else {
                 continue;
             };
@@ -292,7 +314,15 @@ impl RenderCache {
             {
                 continue;
             }
-            clips.insert((path, clip.source_slice), ClipSource { media, pcm, mono });
+            clips.insert(
+                (path, clip.source_slice),
+                ClipSource {
+                    media,
+                    pcm,
+                    native_rate,
+                    mono,
+                },
+            );
         }
         (kits.is_some() || !clips.is_empty()).then_some(ForegroundMedia {
             root: self.resource_root.clone(),
@@ -522,6 +552,91 @@ mod tests {
             !eager
                 .has_cached_audition_range(&project, bank, RATE, &window)
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn absolute_clip_stream_reuses_only_the_document_foreground_capture() {
+        let _slot_tests = crate::eager::MEDIA_TESTS.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hit.flac");
+        fs::write(
+            &path,
+            include_bytes!("../../tests/fixtures/sampler/tone.flac"),
+        )
+        .unwrap();
+        let mut project = oc_dsl::parse(
+            "@project\n  tempo: 120\n@audio_clip hit [1:1 - 2:1] | track: tape\n  file: \"hit.flac\"\n@track tape | instrument: audio/clip\n",
+        )
+        .unwrap();
+        project.audio_clip_mut(0).unwrap().file = path.to_str().unwrap().into();
+        let pcm = crate::media_cache::shared().decoded(&path).unwrap();
+        let rate = pcm.sample_rate();
+        let bank = Path::new("unused.sf2");
+        let window = RangeRenderRequest {
+            start_sample: 0,
+            end_sample: 4096,
+            tracks: None,
+            stems: false,
+        };
+        let service = crate::eager::EagerAuditions::default();
+        let cancel = crate::render_cancel::CancelToken::new();
+        service.set_revision(1);
+        assert!(matches!(
+            service.prepare_clip_stream(project.clone(), rate, None, &cancel),
+            Err(crate::eager::EagerRefusal::Media)
+        ));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut prepared = loop {
+            let mut cache = RenderCache::new();
+            service.capture_ready_media(1, &mut cache);
+            cache
+                .render_audition_range(&project, bank, rate, &mut HashMap::new(), window.clone())
+                .unwrap();
+            service.remember_ready_media(&mut cache);
+            if let Ok(prepared) = service.prepare_clip_stream(project.clone(), rate, None, &cancel)
+            {
+                break prepared;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "foreground clip was never captured"
+            );
+            std::thread::yield_now();
+        };
+        assert!(!prepared.media.requires_project_root());
+        assert!(prepared.media.is_current());
+        let mut tracks = vec![vec![0.0; 8192]];
+        assert!(prepared.lanes.ready_for(0, 4096).unwrap());
+        prepared.lanes.mix_prepared(0, &mut tracks).unwrap();
+        let expected = pcm.read_window(0..4096).unwrap();
+        assert!(expected.iter().any(|sample| sample.abs() > 0.001));
+        assert_eq!(tracks[0], expected);
+
+        let mut sliced = project.clone();
+        sliced.audio_clip_mut(0).unwrap().source_slice = Some(AudioSourceSlice {
+            range: None,
+            reverse: true,
+        });
+        assert!(
+            service
+                .prepare_clip_stream(sliced, rate, None, &cancel)
+                .is_err()
+        );
+        assert!(
+            service
+                .prepare_clip_stream(project.clone(), 8_000, None, &cancel)
+                .is_err()
+        );
+        let replacement = dir.path().join("replacement.flac");
+        fs::copy(&path, &replacement).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        assert!(!prepared.media.is_current());
+        assert!(
+            service
+                .prepare_clip_stream(project, rate, None, &cancel)
+                .is_err()
         );
     }
 }

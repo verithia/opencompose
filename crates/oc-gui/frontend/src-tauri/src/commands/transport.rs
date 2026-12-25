@@ -670,12 +670,8 @@ pub(super) fn preview_authored_inner(
     let started = std::time::Instant::now();
     let started_ns = crate::first_block::now_ns();
     let _foreground = state.eager.foreground();
-    enum PreviewInput {
-        Primed(audio::AuditionWorker),
-        Document(Box<oc_dsl::authored::Project>),
-    }
     let previous_output;
-    let (input, media, output, io, generation, cancel, epoch) = {
+    let (primed, media, output, io, generation, cancel, epoch) = {
         let mut inner = state.lock_inner();
         if !base.matches(&inner) || inner.transaction.is_some() {
             return Err(STALE.into());
@@ -714,20 +710,16 @@ pub(super) fn preview_authored_inner(
         .ok_or(STALE)?
         .to_owned();
         let output = inner.audio.authored_preview_output();
-        let input = if let AuthoredPreview::Clip(id) = selection
-            && inner.can_prepare_audition()
-            && let Some(worker) = inner.eager.take_clip(id, &output)
-        {
-            PreviewInput::Primed(worker)
-        } else {
-            PreviewInput::Document(Box::new(
-                inner.authored.as_ref().ok_or(STALE)?.project.clone(),
-            ))
+        let primed = match selection {
+            AuthoredPreview::Clip(id) if inner.can_prepare_audition() => {
+                inner.eager.take_clip(id, &output)
+            }
+            _ => None,
         };
         previous_output = inner.audio.detach_audition_output();
         let (generation, cancel) = inner.begin_authored_audition(&label, start_paused)?;
         (
-            input,
+            primed,
             super::shared::ProjectMedia::capture(&inner),
             output,
             inner.audio.audio_io.clone(),
@@ -745,15 +737,35 @@ pub(super) fn preview_authored_inner(
         #[cfg(not(test))]
         let simulated = false;
         let path = crate::first_block::StartPath::ClipPreview;
-        let stream = match input {
-            PreviewInput::Primed(worker) => audio::AudioState::attach_audition_worker(
+        // An editor revision cannot detect an in-place edit by a sample editor.
+        // Check the file off the app lock, and snapshot the score on a miss only.
+        let primed = if let Some((worker, witness)) = primed
+            && media.matches_clip(&witness)
+        {
+            let stream = audio::AudioState::attach_audition_worker(
                 &io, spec, simulated, started_ns, path, worker,
-            )?,
-            PreviewInput::Document(project) => {
+            )?;
+            // Device negotiation can block. The ring remains suspended while
+            // we verify that the file did not change during that interval.
+            media.matches_clip(&witness).then_some(stream)
+        } else {
+            None
+        };
+        let stream = match primed {
+            Some(stream) => stream,
+            None => {
+                let project = {
+                    let inner = state.lock_inner();
+                    if !current() || !base.matches(&inner) || inner.transaction.is_some() {
+                        return Err(STALE.into());
+                    }
+                    inner.authored.as_ref().ok_or(STALE)?.project.clone()
+                };
                 let preview = clip_focus::project_window(
                     &project,
                     selection,
-                    Some(&media),
+                    media.root(),
+                    media.path.is_some(),
                     &cancel,
                     spec.sample_rate,
                 )?;
