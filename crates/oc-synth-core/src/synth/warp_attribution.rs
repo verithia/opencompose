@@ -42,12 +42,14 @@ fn warp_stage_attribution_probe() {
             phase.rem_euclid(1.0)
         }
     });
+    let bend_map = warp_mod::PhaseWarp::new(WarpMode::BendPos, bend);
     bench("phase_warp BendPos", volume, |phase| {
-        let (warped, slope) = warp_mod::phase_warp(WarpMode::BendPos, bend, phase);
+        let (warped, slope) = bend_map.apply(phase);
         warped + slope
     });
+    let sym_map = warp_mod::PhaseWarp::new(WarpMode::AsymPos, sym);
     bench("phase_warp AsymPos", volume, |phase| {
-        let (warped, slope) = warp_mod::phase_warp(WarpMode::AsymPos, sym, phase);
+        let (warped, slope) = sym_map.apply(phase);
         warped + slope
     });
     bench("bend denominator", volume, |phase| {
@@ -169,7 +171,7 @@ fn warp_stage_attribution_probe() {
     bench("advance_sync_window, no sync", volume, |phase| {
         let mut window = phase;
         let mut oscillator_phase = phase;
-        advance_sync_window(warp, increment, &mut window, &mut oscillator_phase).0
+        advance_sync_window(&warp, increment, &mut window, &mut oscillator_phase).0
             + oscillator_phase
     });
 }

@@ -112,6 +112,12 @@ active samples. Each cycle of a Chaos LFO advances its map by 32 steps.
 The fractional step carries across block and tempo boundaries. Offline
 rendering polls cancellation at least once per 16,384 skipped frames.
 
+An offline patch with fixed controls advances auxiliary envelopes only
+when a voice or rack route reads them. A static rack still processes the
+voice sum. Live controls and parameter events keep the full modulation
+state. Each oscillator prepares its phase map when the warp settings
+change and shares that map across the unison voices.
+
 ## Dry note windows
 
 For a fixed-tempo polyphonic program with a dry patch, you can use

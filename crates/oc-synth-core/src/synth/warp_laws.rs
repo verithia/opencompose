@@ -74,6 +74,38 @@ fn phase_warp(mode: WarpMode, amount: f64, phase: f64) -> (f64, f64) {
     }
 }
 
+#[test]
+fn prepared_phase_map_matches_warp_position_and_slope_bit_for_bit() {
+    for mode in WarpMode::ALL
+        .into_iter()
+        .filter(|mode| mode.is_phase_warp())
+    {
+        for knob in [0.0, 0.0001, 0.37, 0.5, 0.9999, 1.0] {
+            let amount = warp_mod::amount_curve(mode, knob);
+            let map = warp_mod::PhaseWarp::new(mode, amount);
+            let edge = amount.clamp(0.0, 1.0);
+            let phases = [0.0, 0.5, 1.0_f64.next_down(), edge, edge * 0.5];
+            for phase in phases
+                .into_iter()
+                .chain((1..1024).map(|i| f64::from(i) / 1024.0))
+            {
+                let (position, slope) = map.apply(phase);
+                let (expected_position, expected_slope) = phase_warp(mode, amount, phase);
+                assert_eq!(
+                    position.to_bits(),
+                    expected_position.to_bits(),
+                    "{mode:?} {knob} {phase}"
+                );
+                assert_eq!(
+                    slope.to_bits(),
+                    expected_slope.to_bits(),
+                    "{mode:?} {knob} {phase}"
+                );
+            }
+        }
+    }
+}
+
 /// Original `oscillator_sample_with_warp` body, calling the unchanged helpers.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]

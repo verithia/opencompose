@@ -272,7 +272,7 @@ fn prepared_default_wavetable_matches_dynamic_readout_through_warp_and_mip_fades
                             input_dt,
                             0.5,
                             read,
-                            warp,
+                            &warp,
                             0.0,
                             state,
                         )
@@ -6106,6 +6106,79 @@ fn per_oscillator_unison_is_independent_and_deterministic() {
     mono_synth.note_on(0, 60, 100);
     let mono_render: Vec<_> = (0..1024).map(|_| mono_synth.next_stereo(48_000)).collect();
     assert_ne!(first, mono_render);
+}
+
+#[test]
+fn fixed_offline_voices_keep_fx_and_routed_envelopes_sample_exact() {
+    const RATE: u32 = 48_000;
+    for (voice_route, fx_route) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut distortion = SynthFx::new(SynthFxType::Distortion);
+        distortion.set_param("mix", 0.45);
+        distortion.set_param("drive", 0.6);
+        let mut patch = SynthPatch {
+            oscillator_a_waveform: Waveform::Wavetable,
+            oscillator_a_warp_mode: WarpMode::AsymPos,
+            oscillator_a_warp_amount: 0.4,
+            fx: vec![distortion],
+            env3_attack: 0.011,
+            env4_attack: 0.023,
+            release: 0.015,
+            ..Default::default()
+        };
+        if voice_route {
+            patch.mod_routes.push(ModRoute {
+                source: ModSource::Velocity,
+                auxiliary: Some(ModSource::Env3),
+                destination: ModDestination::WarpAmountA,
+                amount: 0.25,
+                ..Default::default()
+            });
+        }
+        if fx_route {
+            patch.fx_mod_routes.push(FxModRoute {
+                source: ModSource::Env4,
+                fx_index: 0,
+                parameter: FxParam::Wet,
+                amount: 0.25,
+                bipolar: false,
+            });
+        }
+        let mut live = OpenSynth::new(patch.clone());
+        let mut offline = OpenSynth::new(patch);
+        offline.prepare_fixed_render();
+        assert!(offline.fx_chain.is_active());
+        assert_eq!(offline.fixed_oscillators, !(voice_route || fx_route));
+        assert_eq!(
+            offline.aux_envelopes,
+            0b001 | (u8::from(voice_route) << 1) | (u8::from(fx_route) << 2)
+        );
+        live.prepare_live_parameters(RATE);
+        offline.prepare_live_parameters(RATE);
+        let mut audible = false;
+        let allocations = crate::test_alloc::operations(|| {
+            for note in [55, 67] {
+                live.reset();
+                offline.reset();
+                live.note_on(0, note, 95);
+                offline.note_on(0, note, 95);
+                for frame in 0..2300 {
+                    if frame == 1300 {
+                        live.note_off(0, note);
+                        offline.note_off(0, note);
+                    }
+                    let sample = offline.next_stereo(RATE);
+                    audible |= sample.iter().any(|value| value.abs() > 1e-4);
+                    assert_eq!(
+                        sample.map(f32::to_bits),
+                        live.next_stereo(RATE).map(f32::to_bits),
+                        "voice route {voice_route}, FX route {fx_route}, frame {frame}",
+                    );
+                }
+            }
+        });
+        assert!(audible);
+        assert_eq!(allocations, 0);
+    }
 }
 
 #[test]

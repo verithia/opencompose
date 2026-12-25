@@ -4188,16 +4188,21 @@ impl Voice {
         &mut self,
         steps: &EnvelopeSteps,
         curves: &[EnvelopeCurve; 4],
+        aux_envelopes: u8,
     ) -> bool {
+        let use_env3 = !FIXED && aux_envelopes & 0b010 != 0;
+        let use_env4 = !FIXED && aux_envelopes & 0b100 != 0;
         if self.amplitude_stage == EnvStage::Sustain
             && self.filter_stage == EnvStage::Sustain
-            && (FIXED
-                || (self.env3_stage == EnvStage::Sustain && self.env4_stage == EnvStage::Sustain))
+            && (!use_env3 || self.env3_stage == EnvStage::Sustain)
+            && (!use_env4 || self.env4_stage == EnvStage::Sustain)
         {
             self.amplitude_level = steps.amplitude.sustain;
             self.filter_level = steps.filter.sustain;
-            if !FIXED {
+            if use_env3 {
                 self.env3_level = steps.env3.sustain;
+            }
+            if use_env4 {
                 self.env4_level = steps.env4.sustain;
             }
             return true;
@@ -4220,12 +4225,8 @@ impl Voice {
         {
             self.active_aux_envelopes &= !0b001;
         }
-        // Auxiliary envelopes only feed the modulation matrix. A fixed offline
-        // patch without routes cannot acquire new destinations mid-note.
-        if FIXED {
-            return active;
-        }
-        if self.active_aux_envelopes & 0b010 != 0
+        if use_env3
+            && self.active_aux_envelopes & 0b010 != 0
             && !tick_envelope(
                 &mut self.env3_stage,
                 &mut self.env3_level,
@@ -4237,7 +4238,8 @@ impl Voice {
         {
             self.active_aux_envelopes &= !0b010;
         }
-        if self.active_aux_envelopes & 0b100 != 0
+        if use_env4
+            && self.active_aux_envelopes & 0b100 != 0
             && !tick_envelope(
                 &mut self.env4_stage,
                 &mut self.env4_level,
@@ -4962,6 +4964,8 @@ pub struct OpenSynth {
     fx_mod_countdown: u32,
     /// Bit i is set when any active route uses `MOD_SOURCE_TABLE[i]`.
     active_source_mask: u32,
+    /// Auxiliary envelope lanes that can contribute to a fixed offline program.
+    aux_envelopes: u8,
     /// Amplitude, filter, Env3 and Env4 curves.
     envelope_curves: [EnvelopeCurve; 4],
     /// Precomputed envelope phase advances for `envelope_steps_sample_rate`.
@@ -5646,6 +5650,7 @@ impl OpenSynth {
             fx_mod_source_mask: 0,
             fx_mod_countdown: 0,
             active_source_mask: 0,
+            aux_envelopes: 0b111,
             envelope_curves: std::array::from_fn(|_| EnvelopeCurve::default()),
             envelope_steps: EnvelopeSteps::default(),
             envelope_steps_sample_rate: 0,
@@ -7605,13 +7610,17 @@ impl OpenSynth {
     fn prepare_fixed_render(&mut self) {
         self.lfo_lanes = self.used_lfo_lanes();
         self.prepare_disabled_filter2 = false;
+        let sources = self.active_source_mask | self.fx_mod_source_mask;
+        // Keep both primary and auxiliary route sources, including the rack's.
+        self.aux_envelopes = 0b001
+            | (u8::from(sources & (1 << ModSource::Env3 as u32) != 0) << 1)
+            | (u8::from(sources & (1 << ModSource::Env4 as u32) != 0) << 2);
         // Only a fixed offline patch can prove that these optional paths
         // stay disconnected for the complete lifetime of its voices.
         self.fixed_oscillators = self.route_group_count == 0
             && self.compiled_fx_mod_route_count == 0
             && self.sample_player.is_none()
             && self.arpeggiators.is_none()
-            && !self.fx_chain.is_active()
             && self.patch.source_filter_routes.is_none()
             && self
                 .patch
@@ -7709,10 +7718,17 @@ impl OpenSynth {
     }
 
     fn next_stereo_before_master(&mut self, sample_rate: u32) -> [f64; 2] {
-        if self.fixed_oscillators {
+        let frame = if self.fixed_oscillators {
             self.voice_frame::<true>(sample_rate)
         } else {
             self.voice_frame::<false>(sample_rate)
+        };
+        // Rack processing also applies when the voice topology is fixed.
+        if self.fx_chain.is_active() {
+            self.fx_chain
+                .process(frame[0], frame[1], f64::from(sample_rate))
+        } else {
+            frame
         }
     }
 
@@ -7787,9 +7803,18 @@ impl OpenSynth {
         }
         let prepare_filter2 =
             !FIXED && (self.patch.filter2_enabled || self.prepare_disabled_filter2);
+        let waveforms = self.patch.waveforms();
+        let has_source_oscillator = !FIXED
+            && waveforms
+                .iter()
+                .any(|waveform| matches!(waveform, Waveform::Granular | Waveform::Spectral));
         let mut expired = false;
         for voice in &mut self.voices {
-            if !voice.tick_envelopes::<FIXED>(&self.envelope_steps, &self.envelope_curves) {
+            if !voice.tick_envelopes::<FIXED>(
+                &self.envelope_steps,
+                &self.envelope_curves,
+                self.aux_envelopes,
+            ) {
                 expired = true;
                 continue;
             }
@@ -7965,41 +7990,47 @@ impl OpenSynth {
                 warp_c,
                 warp2_c,
             } = controls;
+            let dynamic_warp_a;
             let warp_a_params = if !FIXED && self.warp_a_modulated {
-                WarpParams::new(
+                dynamic_warp_a = WarpParams::new(
                     self.patch.oscillator_a_warp_mode,
                     warp_a,
                     self.patch.oscillator_a_warp_var,
                     self.patch.oscillator_a_warp2_mode,
                     warp2_a,
                     self.patch.oscillator_a_warp2_var,
-                )
+                );
+                &dynamic_warp_a
             } else {
-                self.warp_a_base
+                &self.warp_a_base
             };
+            let dynamic_warp_b;
             let warp_b_params = if !FIXED && self.warp_b_modulated {
-                WarpParams::new(
+                dynamic_warp_b = WarpParams::new(
                     self.patch.oscillator_b_warp_mode,
                     warp_b,
                     self.patch.oscillator_b_warp_var,
                     self.patch.oscillator_b_warp2_mode,
                     warp2_b,
                     self.patch.oscillator_b_warp2_var,
-                )
+                );
+                &dynamic_warp_b
             } else {
-                self.warp_b_base
+                &self.warp_b_base
             };
+            let dynamic_warp_c;
             let warp_c_params = if !FIXED && self.warp_c_modulated {
-                WarpParams::new(
+                dynamic_warp_c = WarpParams::new(
                     self.patch.oscillator_c_warp_mode,
                     warp_c,
                     self.patch.oscillator_c_warp_var,
                     self.patch.oscillator_c_warp2_mode,
                     warp2_c,
                     self.patch.oscillator_c_warp2_var,
-                )
+                );
+                &dynamic_warp_c
             } else {
-                self.warp_c_base
+                &self.warp_c_base
             };
             let target_note = voice.note as f64;
             if self.patch.glide_time <= 0.0 {
@@ -8039,11 +8070,10 @@ impl OpenSynth {
             let increment_c = base * self.oscillator_c_ratio * inv_sr;
             // Source oscillators bypass the wavetable path and render through
             // their own engine. Only audible slots are evaluated.
-            let waveforms = self.patch.waveforms();
             let mut source_out = [[0.0f64; 2]; 3];
             let mut source_mono = [0.0f64; 3];
             let mut source_active = [false; 3];
-            if !FIXED {
+            if has_source_oscillator {
                 for slot in 0..3 {
                     let audible = match slot {
                         0 => oscillator_a_level > 0.0 || ring_mod_level > 0.0,
@@ -8250,23 +8280,20 @@ impl OpenSynth {
                     let detuned = base * oscillator_b_ratio * self.unison_b_ratios[unison] * inv_sr;
                     let increment = (detuned * warp_b_params.sync_factor).min(1.0);
                     let step = increment * inv_oversampling;
+                    let oscillator_phase = if unison == 0 {
+                        &mut voice.phases[PHASE_B]
+                    } else {
+                        &mut voice.phases_b[unison - 1]
+                    };
                     let (window, restarted) = advance_sync_window(
                         warp_b_params,
                         detuned,
                         &mut voice.warp_window[1][unison],
-                        if unison == 0 {
-                            &mut voice.phases[PHASE_B]
-                        } else {
-                            &mut voice.phases_b[unison - 1]
-                        },
+                        oscillator_phase,
                     );
                     let mut sample = 0.0;
                     for _ in 0..oversampling {
-                        let phase = if unison == 0 {
-                            voice.phases[PHASE_B]
-                        } else {
-                            voice.phases_b[unison - 1]
-                        };
+                        let phase = *oscillator_phase;
                         sample += sample_with_warp(
                             self.patch.oscillator_b_waveform,
                             phase,
@@ -8282,11 +8309,7 @@ impl OpenSynth {
                         if next >= 1.0 {
                             next -= 1.0;
                         }
-                        if unison == 0 {
-                            voice.phases[PHASE_B] = next;
-                        } else {
-                            voice.phases_b[unison - 1] = next;
-                        }
+                        *oscillator_phase = next;
                     }
                     sample *= inv_oversampling;
                     sample *= self.unison_b_weights[unison];
@@ -8345,23 +8368,20 @@ impl OpenSynth {
                         base * self.oscillator_c_ratio * self.unison_c_ratios[unison] * inv_sr;
                     let increment = (detuned * warp_c_params.sync_factor).min(1.0);
                     let step = increment * inv_oversampling;
+                    let oscillator_phase = if unison == 0 {
+                        &mut voice.phases[PHASE_C]
+                    } else {
+                        &mut voice.phases_c[unison - 1]
+                    };
                     let (window, restarted) = advance_sync_window(
                         warp_c_params,
                         detuned,
                         &mut voice.warp_window[2][unison],
-                        if unison == 0 {
-                            &mut voice.phases[PHASE_C]
-                        } else {
-                            &mut voice.phases_c[unison - 1]
-                        },
+                        oscillator_phase,
                     );
                     let mut sample = 0.0;
                     for _ in 0..oversampling {
-                        let phase = if unison == 0 {
-                            voice.phases[PHASE_C]
-                        } else {
-                            voice.phases_c[unison - 1]
-                        };
+                        let phase = *oscillator_phase;
                         sample += sample_with_warp(
                             self.patch.oscillator_c_waveform,
                             phase,
@@ -8377,11 +8397,7 @@ impl OpenSynth {
                         if next >= 1.0 {
                             next -= 1.0;
                         }
-                        if unison == 0 {
-                            voice.phases[PHASE_C] = next;
-                        } else {
-                            voice.phases_c[unison - 1] = next;
-                        }
+                        *oscillator_phase = next;
                     }
                     sample *= inv_oversampling;
                     sample *= self.unison_c_weights[unison];
@@ -8731,9 +8747,6 @@ impl OpenSynth {
         }
         if sample_owner_count > 0 {
             self.prune_sample_owners();
-        }
-        if !FIXED && self.fx_chain.is_active() {
-            [left, right] = self.fx_chain.process(left, right, sr);
         }
         [left, right]
     }
@@ -9595,6 +9608,7 @@ struct WarpSlot {
     mode: WarpMode,
     amount: f64,
     var: f64,
+    phase: warp_mod::PhaseWarp,
     /// Stage bits resolved once, so the sample loop never classifies the mode.
     flags: u8,
 }
@@ -9631,9 +9645,11 @@ impl WarpSlot {
         if mode.is_rm_gain() {
             flags |= WARP_RM_GAIN;
         }
+        let amount = warp_mod::amount_curve(mode, amount);
         Self {
             mode,
-            amount: warp_mod::amount_curve(mode, amount),
+            amount,
+            phase: warp_mod::PhaseWarp::new(mode, amount),
             var: if var.is_finite() {
                 var.clamp(UNIT_FRACTION.min, UNIT_FRACTION.max)
             } else {
@@ -9644,7 +9660,7 @@ impl WarpSlot {
     }
 
     #[inline]
-    fn has(self, flag: u8) -> bool {
+    fn has(&self, flag: u8) -> bool {
         self.flags & flag != 0
     }
 }
@@ -9654,6 +9670,7 @@ impl WarpSlot {
 struct WarpParams {
     slot1: WarpSlot,
     slot2: WarpSlot,
+    flags: u8,
     sync_factor: f64,
     pwm_amount: Option<f64>,
 }
@@ -9679,26 +9696,27 @@ impl WarpParams {
         Self {
             slot1,
             slot2,
+            flags: slot1.flags | slot2.flags,
             sync_factor,
             pwm_amount: pwm_slot_amount([slot1, slot2]),
         }
     }
 
-    fn bypass(self) -> bool {
+    fn bypass(&self) -> bool {
         // Every mode outside the warp-stage sets is a readout no-op, so an
         // empty flag union is exactly the old `is_bypass()` pair.
-        (self.slot1.flags | self.slot2.flags) == 0
+        self.flags == 0
     }
 
-    fn has_sync(self) -> bool {
-        (self.slot1.flags | self.slot2.flags) & WARP_SYNC != 0
+    fn has_sync(&self) -> bool {
+        self.flags & WARP_SYNC != 0
     }
 }
 
 /// Advance the sync window by the unwarped increment and restart the
 /// oscillator when the window wraps. The flag reports that restart.
 fn advance_sync_window(
-    warp: WarpParams,
+    warp: &WarpParams,
     increment: f64,
     window: &mut f64,
     phase: &mut f64,
@@ -9748,7 +9766,7 @@ fn oscillator_sample_with_warp(
         output_dt,
         pulse_width,
         OscillatorReadout::new(wavetable_position, custom_wavetable, None),
-        warp,
+        &warp,
         window,
         mip,
     )
@@ -9765,7 +9783,7 @@ fn sample_with_warp(
     output_dt: f64,
     pulse_width: f64,
     wavetable: OscillatorReadout<'_>,
-    warp: WarpParams,
+    warp: &WarpParams,
     window: f64,
     mip: &mut MipState,
 ) -> f64 {
@@ -9813,20 +9831,20 @@ fn apply_warp(
     output_dt: f64,
     pulse_width: f64,
     wavetable: OscillatorReadout<'_>,
-    warp: WarpParams,
+    warp: &WarpParams,
     window: f64,
     mip: &mut MipState,
 ) -> f64 {
     // Callers pass a phase already in [0, 1); avoid an `fmod` per sample.
     debug_assert!((0.0..=1.0).contains(&phase));
     let phase = if phase.is_finite() { phase } else { 0.0 };
-    let flags = warp.slot1.flags | warp.slot2.flags;
+    let flags = warp.flags;
     if let Some(read) = wavetable.prepared
         && waveform == Waveform::Wavetable
     {
         if flags == WARP_EVENODD {
             let [mut output, other] = read.sample_half_cycles(mip, wrap_unit(phase), output_dt);
-            for slot in [warp.slot1, warp.slot2] {
+            for slot in [&warp.slot1, &warp.slot2] {
                 if slot.has(WARP_EVENODD) {
                     output += (other + other) * (slot.amount - 0.5);
                 }
@@ -9834,8 +9852,7 @@ fn apply_warp(
             return output;
         }
         if flags == WARP_PHASE && warp.pwm_amount.is_none() && warp.slot2.flags == 0 {
-            let slot = warp.slot1;
-            let (warped, slope) = warp_mod::phase_warp(slot.mode, slot.amount, wrap_unit(phase));
+            let (warped, slope) = warp.slot1.phase.apply(wrap_unit(phase));
             return read.sample(mip, warped, output_dt * readout_slope(slope));
         }
     }
@@ -9848,9 +9865,9 @@ fn apply_warp(
     let mut warped = wrap_unit(phase - readout_delay);
     let mut slope = 1.0;
     let mut gain = 1.0;
-    for slot in [warp.slot2, warp.slot1] {
+    for slot in [&warp.slot2, &warp.slot1] {
         if slot.has(WARP_PHASE) {
-            let (next, local) = warp_mod::phase_warp(slot.mode, slot.amount, warped);
+            let (next, local) = slot.phase.apply(warped);
             warped = next;
             slope *= local;
         }
@@ -9858,7 +9875,7 @@ fn apply_warp(
             gain *= warp_mod::flip_sign(warped, slot.amount);
         }
     }
-    for slot in [warp.slot1, warp.slot2] {
+    for slot in [&warp.slot1, &warp.slot2] {
         if slot.has(WARP_SELFPD) {
             let mut scratch = *mip;
             let source = read_warped(
@@ -9900,7 +9917,7 @@ fn apply_warp(
     if flags & (WARP_EVENODD | WARP_DIST | WARP_SYNC | WARP_RM_GAIN) == 0 {
         return output * gain;
     }
-    for slot in [warp.slot1, warp.slot2] {
+    for slot in [&warp.slot1, &warp.slot2] {
         if slot.has(WARP_EVENODD) {
             let mut scratch = *mip;
             let second = read_warped(
@@ -9916,12 +9933,12 @@ fn apply_warp(
             output += (second + second) * (slot.amount - 0.5);
         }
     }
-    for slot in [warp.slot1, warp.slot2] {
+    for slot in [&warp.slot1, &warp.slot2] {
         if slot.has(WARP_DIST) {
             output = warp_mod::shaper(output, slot.amount, slot.mode.dist_id());
         }
     }
-    for slot in [warp.slot1, warp.slot2] {
+    for slot in [&warp.slot1, &warp.slot2] {
         if slot.has(WARP_SYNC) {
             gain *= warp_mod::sync_window(window, slot.var);
         }
