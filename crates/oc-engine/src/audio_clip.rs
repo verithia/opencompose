@@ -195,6 +195,7 @@ fn decode_selected_passage(
         start,
         duration,
         lead_frames,
+        DecodeChannels::Stereo,
         || Ok(()),
         |event| {
             if let PassageEvent::Samples(block) = event {
@@ -225,7 +226,11 @@ pub(crate) struct PassageExtent {
 }
 
 pub(crate) enum PassageEvent<'a> {
-    Start { rate: u32, frames: usize },
+    Start {
+        rate: u32,
+        frames: usize,
+        channels: usize,
+    },
     Samples(&'a [f32]),
 }
 
@@ -238,7 +243,36 @@ pub(crate) fn visit_passage(
     checkpoint: impl Fn() -> Result<(), ClipPreparationError>,
     emit: impl FnMut(PassageEvent<'_>) -> Result<(), ClipPreparationError>,
 ) -> Result<PassageExtent, String> {
-    visit_selected_passage(path, start, duration, 0, checkpoint, emit).map(|(extent, _)| extent)
+    visit_selected_passage(
+        path,
+        start,
+        duration,
+        0,
+        DecodeChannels::Stereo,
+        checkpoint,
+        emit,
+    )
+    .map(|(extent, _)| extent)
+}
+
+/// Visit a bounded passage without upmixing mono or downmixing wider layouts.
+pub(crate) fn visit_native_passage(
+    path: &Path,
+    start: f64,
+    duration: f64,
+    checkpoint: impl Fn() -> Result<(), ClipPreparationError>,
+    emit: impl FnMut(PassageEvent<'_>) -> Result<(), ClipPreparationError>,
+) -> Result<PassageExtent, String> {
+    visit_selected_passage(
+        path,
+        start,
+        duration,
+        0,
+        DecodeChannels::NativeMonoStereo,
+        checkpoint,
+        emit,
+    )
+    .map(|(extent, _)| extent)
 }
 
 fn visit_selected_passage(
@@ -246,6 +280,7 @@ fn visit_selected_passage(
     start: f64,
     duration: f64,
     lead_frames: usize,
+    layout: DecodeChannels,
     checkpoint: impl Fn() -> Result<(), ClipPreparationError>,
     mut emit: impl FnMut(PassageEvent<'_>) -> Result<(), ClipPreparationError>,
 ) -> Result<(PassageExtent, PacketDecode), String> {
@@ -259,42 +294,65 @@ fn visit_selected_passage(
     }
     let mut selection = None;
     let mut selected_frames = 0;
-    let progress = decode_until(path, checkpoint, |block, rate, offset| {
-        let first_packet = selection.is_none();
-        let (first_rate, first, count, lead) = *selection.get_or_insert_with(|| {
-            let first = (start * f64::from(rate)).round() as usize;
-            let count = ((duration * f64::from(rate)).round() as usize).max(1);
-            let from = first.saturating_sub(lead_frames);
-            (rate, from, count, first - from)
-        });
-        if rate != first_rate || count > MAX_PASSAGE_FRAMES {
-            return Err("Audio passage changes sample rate or exceeds the sample budget".into());
-        }
-        let requested = count
-            .checked_add(lead)
-            .ok_or("Audio passage length overflow")?;
-        if first_packet {
-            emit(PassageEvent::Start {
+    checkpoint()?;
+    let progress = decode_reader_in_layout(
+        PacketReader::open(path)?,
+        DecodeLimit::Clip,
+        layout,
+        checkpoint,
+        |packet| {
+            let DecodedPacket {
+                samples,
                 rate,
-                frames: requested,
-            })?;
-        }
-        let end = first
-            .checked_add(requested)
-            .ok_or("Audio passage frame range overflow")?;
-        let packet_end = offset
-            .checked_add(block.len() / 2)
-            .ok_or("Audio passage packet range overflow")?;
-        let from = first.max(offset);
-        let to = end.min(packet_end);
-        if from < to {
-            emit(PassageEvent::Samples(
-                &block[2 * (from - offset)..2 * (to - offset)],
-            ))?;
-            selected_frames += to - from;
-        }
-        Ok(packet_end <= end)
-    })?;
+                offset,
+                channels,
+            } = packet;
+            let first_packet = selection.is_none();
+            let (first_rate, first, count, lead) = *selection.get_or_insert_with(|| {
+                let first = (start * f64::from(rate)).round() as usize;
+                let count = (duration * f64::from(rate)).round() as usize;
+                let count = match layout {
+                    DecodeChannels::Stereo => count.max(1),
+                    DecodeChannels::NativeMonoStereo => count,
+                };
+                let from = first.saturating_sub(lead_frames);
+                (rate, from, count, first - from)
+            });
+            if count == 0 {
+                return Err("Audio passage is too short or exceeds the sample budget".into());
+            }
+            if rate != first_rate || count > MAX_PASSAGE_FRAMES {
+                return Err(
+                    "Audio passage changes sample rate or exceeds the sample budget".into(),
+                );
+            }
+            let requested = count
+                .checked_add(lead)
+                .ok_or("Audio passage length overflow")?;
+            if first_packet {
+                emit(PassageEvent::Start {
+                    rate,
+                    frames: requested,
+                    channels,
+                })?;
+            }
+            let end = first
+                .checked_add(requested)
+                .ok_or("Audio passage frame range overflow")?;
+            let packet_end = offset
+                .checked_add(samples.len() / channels)
+                .ok_or("Audio passage packet range overflow")?;
+            let from = first.max(offset);
+            let to = end.min(packet_end);
+            if from < to {
+                emit(PassageEvent::Samples(
+                    &samples[channels * (from - offset)..channels * (to - offset)],
+                ))?;
+                selected_frames += to - from;
+            }
+            Ok(packet_end <= end)
+        },
+    )?;
     let (_, first_frame, count, lead) = selection.ok_or("No audio frames decoded")?;
     if selected_frames == 0 {
         return Err("Audio passage starts at or beyond the end of the file".into());
@@ -584,15 +642,45 @@ fn decode_until(
     )
 }
 
+#[derive(Clone, Copy)]
+enum DecodeChannels {
+    Stereo,
+    NativeMonoStereo,
+}
+
+struct DecodedPacket<'a> {
+    samples: &'a [f32],
+    rate: u32,
+    offset: usize,
+    channels: usize,
+}
+
 fn decode_reader(
-    mut reader: PacketReader,
+    reader: PacketReader,
     limit: DecodeLimit,
     checkpoint: impl Fn() -> Result<(), ClipPreparationError>,
     mut emit: impl FnMut(&[f32], u32, usize) -> Result<bool, ClipPreparationError>,
 ) -> Result<PacketDecode, ClipPreparationError> {
+    decode_reader_in_layout(
+        reader,
+        limit,
+        DecodeChannels::Stereo,
+        checkpoint,
+        |packet| emit(packet.samples, packet.rate, packet.offset),
+    )
+}
+
+fn decode_reader_in_layout(
+    mut reader: PacketReader,
+    limit: DecodeLimit,
+    layout: DecodeChannels,
+    checkpoint: impl Fn() -> Result<(), ClipPreparationError>,
+    mut emit: impl FnMut(DecodedPacket<'_>) -> Result<bool, ClipPreparationError>,
+) -> Result<PacketDecode, ClipPreparationError> {
     let codec_params = reader.decoder.codec_params().clone();
     let mut sample_rate = codec_params.sample_rate.unwrap_or(0);
     let mut stereo = Vec::new();
+    let mut native_spec = None;
     let mut frames = 0_u64;
     let reached_eof = loop {
         let Some(packet) = reader.next(&checkpoint)? else {
@@ -610,16 +698,41 @@ fn decode_reader(
         if spec.rate == 0 || spec.channels.is_empty() {
             return Err("decoded stream has no sample rate or channels".into());
         }
+        if matches!(layout, DecodeChannels::NativeMonoStereo) {
+            if spec.rate > crate::encode::MAX_SAMPLE_RATE
+                || (spec.channels.count() != 1
+                    && spec.channels != (Channels::FRONT_LEFT | Channels::FRONT_RIGHT))
+            {
+                return Err(
+                    "Native analysis needs a supported rate and mono or left/right stereo".into(),
+                );
+            }
+            if *native_spec.get_or_insert((spec.rate, spec.channels)) != (spec.rate, spec.channels)
+            {
+                return Err("Native analysis stream changes sample rate or channel layout".into());
+            }
+        }
         sample_rate = spec.rate;
         let mut buffer = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
         buffer.copy_interleaved_ref(decoded);
-        stereo.clear();
-        downmix(&mut stereo, buffer.samples(), spec.channels)?;
-        let offset = frames;
-        frames += (stereo.len() / 2) as u64;
+        let (samples, channels) = match layout {
+            DecodeChannels::Stereo => {
+                stereo.clear();
+                downmix(&mut stereo, buffer.samples(), spec.channels)?;
+                (stereo.as_slice(), 2)
+            }
+            DecodeChannels::NativeMonoStereo => (buffer.samples(), spec.channels.count()),
+        };
+        let offset = frames as usize;
+        frames += (samples.len() / channels) as u64;
         limit.check(frames, sample_rate)?;
         checkpoint()?;
-        if !emit(&stereo, sample_rate, offset as usize)? {
+        if !emit(DecodedPacket {
+            samples,
+            channels,
+            rate: sample_rate,
+            offset,
+        })? {
             break false;
         }
     };

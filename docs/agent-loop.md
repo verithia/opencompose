@@ -600,7 +600,7 @@ after averaging left and right, without any gain matching. Each band reports
 both levels and the loss in dB. A mono reading at the reported floor makes the
 loss a lower bound. A stereo reading at the floor makes loss undefined.
 The passage must fit in the file and span 0.5–30 seconds. Use only one of
-`mono_fold`, `level_window`, `beat_grid` and `transients` per call.
+`mono_fold`, `level_window`, `beat_grid`, `transients` and `stereo_evidence` per call.
 
 Use `measurement_validity.metrics.mono_fold.bands` for coverage across all
 requested bands, including those outside the full-band table below. Its
@@ -617,6 +617,50 @@ The mono-fold payload contains:
 | `bands[].stereo_dbfs`, `bands[].mono_dbfs` | Stereo and mono-fold band power |
 | `bands[].loss_db` | Stereo minus mono power, or null when stereo is at the floor |
 | `bands[].mono_at_floor` | True when the mono reading is at the floor, so the loss is a lower bound |
+
+For signed stereo measurements, call
+`audio_analyze({path, stereo_evidence: {start: 0.1, duration: 1}})`.
+Use a native-rate source file or the full-rate stereo file from `render_range`.
+Check the rate and channel count on the retained artifact if you use
+`source_render`. The default inline audition is a 16 kHz mono listening copy.
+The passage must fit in the source and last up to four seconds.
+
+The `stereo_evidence` payload uses `oc.audio_stereo_evidence.v1`. It reports
+native source rate, PCM channel count, channel origin and the realized half-open
+range in file frames. A native mono file has one source channel. `dual_mono`
+means the two supplied PCM channels are identical and nonzero in the excerpt.
+`stereo_pair` means the two supplied PCM channels differ. The provenance of any
+upstream conversion and its effect on bandwidth may be unknown.
+
+The stereo readings use the same symmetric Hann transform for both channels
+and a hop of half an FFT window. The bin spacing is at most 3 Hz. Each row
+pools three adjacent FFT windows with equal weight. `group_start_hop_frames`
+is the distance between group starts. `center_frame` is halfway between the
+first and last sample of the group span, in source frames. `center_s` uses the
+source rate. A final group can have fewer complete windows than requested.
+Check `context_complete` for smoothing support and `unmeasured_tail_frames`
+for source samples beyond the last unpadded transform.
+
+| Reading | Meaning |
+|---|---|
+| `ild_db` | 10 log₁₀(left power / right power), positive when left dominates |
+| `phase` | Sine and cosine of the angle of pooled `L × conj(R)`. A positive angle indicates a left phase lead. |
+| `coherence` | Magnitude-squared coherence from pooled auto- and cross-powers across the group's time windows and selected bins |
+| `mid_dbfs`, `side_dbfs` | Power in `(L+R)/2` and `(L−R)/2`, in dBFS |
+| `mono_fold_loss_db` | Mean channel power in dBFS minus mid power in dBFS. When the mid reaches the floor, the report gives a lower bound. |
+
+Check `valid`, `value`, `reason` and any bounds for each reading. Phase requires
+both channels above the power floor and coherence of at least `0.25`.
+Coherence and phase require all three windows. The phase of a wide band is a
+pooled angle and can vary with the distribution of energy across its bins.
+
+`bands` gives the nominal and observed edges and fractional coverage for each
+named band. Compare the common 25–120 Hz and 12–16 kHz bands across 44.1 and
+48 kHz. The nominal 16 kHz octave extends to about 22.63 kHz, so the 44.1 kHz
+report marks the readings `partial_band` and the 48 kHz report has full
+geometric coverage. A full band can still lack enough frames or energy to
+measure. Broadband spans the supplied file's Nyquist range. Reported bandwidth
+is null when the supplied file does not establish the recorded bandwidth.
 
 For attack timing in a source or processed render, call
 `audio_analyze({path, transients: {start: 0, duration: 2, min_gap_ms: 5}})`.

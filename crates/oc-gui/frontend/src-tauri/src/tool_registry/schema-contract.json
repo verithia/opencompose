@@ -3328,10 +3328,10 @@
     "name": "audio_reference_attach"
   },
   {
-    "description": "Analyze audio levels, spectrum and silence. Peaks and levels are not notes; for note events (start, end, midi, name, cents, confidence) call `analyze_notes`, and use `audition_range` to hear a project render. Set beat_grid for pulse evidence only: tempo candidates and observed attack anchors in a 4–30 second passage. Confirm meter and downbeat before editing. Use transients instead to measure attacks in a bounded source or rendered file passage. Results are in file seconds. Use level_window for raw sample peak and RMS on a short window, such as the last 40 ms before a hit. Use mono_fold for unlevelled octave-band loss when stereo is folded to (L+R)/2. Read measurement_validity (oc.audio_measurement_validity.v1) for levels, spectrum and mono fold. Check valid, value, reasons and band coverage before drawing conclusions. A missing or floor-limited value may have a bound. Zero is evidence only when valid.",
+    "description": "Analyze audio levels, spectrum and silence. Peaks and levels are not notes; for note events (start, end, midi, name, cents, confidence) call `analyze_notes`, and use `audition_range` to hear a project render. Set beat_grid for pulse evidence only: tempo candidates and observed attack anchors in a 4–30 second passage. Confirm meter and downbeat before editing. Use transients instead to measure attacks in a bounded source or rendered file passage. Results are in file seconds. Use level_window for raw sample peak and RMS on a short window, such as the last 40 ms before a hit. Use mono_fold for unlevelled octave-band loss when stereo is folded to (L+R)/2. Use stereo_evidence for native-rate signed channel balance, phase, coherence, mid/side power and mono-fold loss on a passage up to 4 seconds. Read measurement_validity (oc.audio_measurement_validity.v1) for levels, spectrum and mono fold. Check valid, value, reasons and band coverage before drawing conclusions. A missing or floor-limited value may have a bound. Zero is evidence only when valid.",
     "inputSchema": {
       "additionalProperties": false,
-      "description": "Analyze audio levels, spectrum and silence for a WAV or decoded media file. Read measurement_validity (oc.audio_measurement_validity.v1) for levels, spectrum and mono fold. Check valid, value, reasons and band coverage before drawing conclusions. A missing or floor-limited value may have a bound. Zero is evidence only when valid.",
+      "description": "Analyze audio levels, spectrum and silence for a WAV or decoded media file. Read measurement_validity (oc.audio_measurement_validity.v1) for levels, spectrum and mono fold. Check valid, value, reasons and band coverage before drawing conclusions. A missing or floor-limited value may have a bound. Zero is evidence only when valid. Use stereo_evidence for signed stereo measurements in a bounded native-rate passage.",
       "properties": {
         "beat_grid": {
           "additionalProperties": false,
@@ -3353,7 +3353,7 @@
         },
         "level_window": {
           "additionalProperties": false,
-          "description": "Read sample peak and RMS directly on a file window. Choose only one of mono_fold, level_window, beat_grid and transients.",
+          "description": "Read sample peak and RMS directly on a file window. Choose only one of stereo_evidence, mono_fold, level_window, beat_grid and transients.",
           "properties": {
             "duration": {
               "description": "Passage duration greater than 0 and at most 30 seconds",
@@ -3371,7 +3371,7 @@
         },
         "mono_fold": {
           "additionalProperties": false,
-          "description": "Measure octave-band loss against the stereo channel mean without normalization. Choose only one of mono_fold, level_window, beat_grid and transients.",
+          "description": "Measure octave-band loss against the stereo channel mean without normalization. Choose only one of stereo_evidence, mono_fold, level_window, beat_grid and transients.",
           "properties": {
             "duration": {
               "description": "Passage duration from 0.5 to 30 seconds",
@@ -3390,6 +3390,24 @@
         "path": {
           "description": "Absolute audio file path, e.g. from render_range or a conversation reference",
           "type": "string"
+        },
+        "stereo_evidence": {
+          "additionalProperties": false,
+          "description": "Measure signed channel balance, phase, smoothed coherence, mid/side and mono-fold loss in a native-rate passage. Choose only one of stereo_evidence, mono_fold, level_window, beat_grid and transients.",
+          "properties": {
+            "duration": {
+              "description": "Passage duration greater than 0 and at most 4 seconds",
+              "type": "number"
+            },
+            "start": {
+              "description": "File start in seconds (default 0)",
+              "type": "number"
+            }
+          },
+          "required": [
+            "duration"
+          ],
+          "type": "object"
         },
         "top_peaks": {
           "description": "Number of spectral peaks to return in levels mode (0-64, default 8)",

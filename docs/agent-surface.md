@@ -61,6 +61,14 @@ When the panel abbreviates a large report for the provider, the bounded
 the score summary. To inspect the full band rows and score components,
 read the raw tool result or page it with `read_toolcall`.
 
+Call `audio_analyze` with `stereo_evidence: {start: 0, duration: 1}` for signed
+stereo measurements on a passage up to four seconds. Read the
+`oc.audio_stereo_evidence.v1` report in `stereo_evidence`. It provides the
+native channel provenance, source-frame spans, band coverage and per-window
+readings for level difference, phase, coherence, mid/side power and mono-fold
+loss. The panel's `stereo_evidence_preview` includes band coverage and one
+example frame when the report requires paging. [Stereo measurement definitions](agent-loop.md#2-audio_analyze--numbers-instead-of-guesses)
+
 ## The catalog
 
 <!-- tool-registry: mcp=131 panel=103 -->

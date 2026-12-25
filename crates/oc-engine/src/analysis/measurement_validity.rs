@@ -21,6 +21,7 @@ pub enum Reason {
     OutOfBand,
     PartialBand,
     MissingChannel,
+    LowCoherence,
     Unavailable,
 }
 
@@ -350,10 +351,12 @@ impl BandAnalysis<BandDelta> {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChannelOrigin {
     PcmInput,
+    DecodedNative,
+    DecodedMonoDuplicated,
     DecodedToStereo,
 }
 

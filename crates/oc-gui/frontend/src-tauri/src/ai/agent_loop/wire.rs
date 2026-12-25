@@ -296,6 +296,8 @@ pub fn bounded(result: &Value, failed: bool, call_id: &str) -> (String, bool) {
                 .map(|warning| warning.chars().take(160).collect::<String>())
                 .collect::<Vec<_>>()
         );
+    } else if let Some(stereo) = stereo_evidence_preview(result) {
+        summary["stereo_evidence_preview"] = stereo;
     } else {
         summary["preview"] = json!(
             text.chars()
@@ -331,6 +333,28 @@ pub fn bounded(result: &Value, failed: bool, call_id: &str) -> (String, bool) {
         }
     }
     (summary.to_string(), true)
+}
+
+fn stereo_evidence_preview(result: &Value) -> Option<Value> {
+    let report = &result["stereo_evidence"];
+    if report["schema"] != oc_engine::analysis::stereo_evidence::SCHEMA {
+        return None;
+    }
+    let frames = report["frames"].as_array()?;
+    let example = frames
+        .iter()
+        .find(|frame| frame["context_complete"] == true)
+        .or_else(|| frames.first());
+    Some(json!({
+        "schema": report["schema"],
+        "source": report["source"],
+        "passage": report["passage"],
+        "window": report["window"],
+        "phase_convention": report["phase_convention"],
+        "bands": report["bands"],
+        "frame_count": frames.len(),
+        "example_frame": example,
+    }))
 }
 
 /// Keep the status and scalar evidence available when detailed band rows
@@ -949,6 +973,32 @@ mod tests {
         assert!(text.chars().count() <= MAX_READ_CHARS);
         let (small, keep) = bounded(&json!({"ok": true}), false, "c");
         assert_eq!((small.as_str(), keep), (r#"{"ok":true}"#, false));
+    }
+
+    #[test]
+    fn stereo_evidence_preview_keeps_one_complete_frame_and_band_support() {
+        let complete = json!({"center_frame": 16383.5, "context_complete": true, "measurements": {
+            "broadband": {"ild_db": {"valid": true, "value": -12.0412}}
+        }});
+        let mut frames = vec![json!({"context_complete": false})];
+        frames.extend(std::iter::repeat_n(complete.clone(), 96));
+        let result = json!({"stereo_evidence": {
+            "schema": oc_engine::analysis::stereo_evidence::SCHEMA,
+            "source": {"sample_rate_hz": 44100},
+            "bands": {"octave_16_khz": {"observed_hz": [11313.708, 22050], "coverage": 0.95}},
+            "frames": frames
+        }});
+        let (text, keep) = bounded(&result, false, "stereo-call");
+        assert!(keep);
+        assert!(text.chars().count() <= MAX_SENT_CHARS);
+        let summary: Value = serde_json::from_str(&text).unwrap();
+        let preview = &summary["stereo_evidence_preview"];
+        assert_eq!(preview["source"]["sample_rate_hz"], 44100);
+        assert_eq!(preview["frame_count"], 97);
+        assert_eq!(preview["example_frame"], complete);
+        assert_eq!(preview["bands"], result["stereo_evidence"]["bands"]);
+        assert!(preview.get("frames").is_none());
+        assert_eq!(summary["tool_call_id"], "stereo-call");
     }
 
     #[test]
