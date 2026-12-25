@@ -1111,6 +1111,7 @@ impl AudioState {
             .map(|cursor| match cursor {
                 ParkedCursor::Seek(frame) => ParkedCursor::Seek(rescale(frame)),
                 ParkedCursor::EditEnd(frame) => ParkedCursor::EditEnd(rescale(frame)),
+                ParkedCursor::PlayedOut(frame) => ParkedCursor::PlayedOut(rescale(frame)),
             });
         self.pending_play_end_frame = self.pending_play_end_frame.map(rescale);
         self.track_preview = self
@@ -1422,6 +1423,14 @@ impl AudioState {
         &mut self,
         clock: &oc_dsl::timing::ProjectClock,
     ) -> Result<TransportSnapshot, String> {
+        self.transport_snapshot_with_audition(clock, None)
+    }
+
+    pub(crate) fn transport_snapshot_with_audition(
+        &mut self,
+        clock: &oc_dsl::timing::ProjectClock,
+        mut audition: Option<crate::audition::AuditionSnapshot>,
+    ) -> Result<TransportSnapshot, String> {
         self.reap_idle_monitor_failure();
         let _ = self.reap_live_synth_failure();
         self.reap_audition_failure();
@@ -1434,7 +1443,14 @@ impl AudioState {
         self.retime_loop(clock);
         let (warming, prepared, total_frames) = self.warm_flags();
         let track_preview_rebuild = self.track_preview_needs_rebuild();
-        let audition_active = self.audition_active();
+        // The output callback can consume the last frame during this poll.
+        // Both fields must describe the same observation of completion.
+        let audition_active = if let Some(progress) = &mut audition {
+            self.fill_audition_snapshot(progress);
+            self.audition_active_at(progress.finished)
+        } else {
+            self.audition_active()
+        };
         let first_block = self.first_block_snapshot();
         // Streaming mode: read from render thread's shared state. A warm thread
         // reports progress before the first play; legacy previews keep priority.
@@ -1509,7 +1525,7 @@ impl AudioState {
                 warming,
                 prepared,
                 build: self.current_build(),
-                audition: None,
+                audition,
                 audition_active,
                 native_monitoring: false,
                 live_synth_sounding: false,
@@ -1565,7 +1581,7 @@ impl AudioState {
                 warming,
                 prepared,
                 build: self.current_build(),
-                audition: None,
+                audition,
                 audition_active,
                 native_monitoring: false,
                 live_synth_sounding: false,
@@ -1602,7 +1618,7 @@ impl AudioState {
                 warming,
                 prepared,
                 build: self.current_build(),
-                audition: None,
+                audition,
                 audition_active,
                 native_monitoring: false,
                 live_synth_sounding: false,
@@ -1628,7 +1644,7 @@ impl AudioState {
                 warming,
                 prepared,
                 build: self.current_build(),
-                audition: None,
+                audition,
                 audition_active,
                 native_monitoring: false,
                 live_synth_sounding: false,
@@ -1924,6 +1940,7 @@ impl AudioState {
             {
                 (0, false)
             }
+            Some(ParkedCursor::PlayedOut(_)) => (0, false),
             Some(cursor) => (cursor.frame(), false),
             None if played_out => (0, false),
             None => (
@@ -2052,9 +2069,19 @@ impl AudioState {
 
     fn update_mixer(&mut self, project: &Project) {
         self.track_preview = None;
-        if self.render_dirty && self.render_thread.is_some() {
+        // No worker can accept a patch until the first load. Avoid resolving
+        // a project and its assets only to discard the result.
+        let Some(rt) = self.render_thread.as_ref() else {
+            return;
+        };
+        if self.render_dirty {
             // An outstanding full load also carries this mixer edit.
             self.preload_project(project);
+            return;
+        }
+        if self.should_defer_idle_load(project) {
+            // Unmuting can build a source the worker had pruned.
+            self.defer_idle_load();
             return;
         }
         let Ok(prepared) =
@@ -2062,9 +2089,6 @@ impl AudioState {
         else {
             self.mark_dirty();
             return;
-        };
-        let Some(rt) = self.render_thread.as_ref() else {
-            return; // the first load will carry this mixer state
         };
         // A chain document still waiting predates this mixer edit; the mixer
         // document carries it, so the patch that follows installs the newest.
@@ -2098,6 +2122,11 @@ impl AudioState {
         }
         if self.render_dirty {
             self.preload_project(project);
+            return;
+        }
+        if self.should_defer_idle_load(project) {
+            // Patching a chain can instantiate a new insert or rebuild the graph.
+            self.defer_idle_load();
             return;
         }
         let Ok(prepared) =
@@ -2380,21 +2409,20 @@ impl AudioState {
 
     /// Whether either audition path still has audio to play.
     pub fn audition_active(&self) -> bool {
-        if self.audition_paused {
+        self.audition_active_at(self.private_audition_finished())
+    }
+
+    fn audition_active_at(&self, finished: bool) -> bool {
+        // The render gate stays open while the output ring drains.
+        if finished || self.audition_paused {
             return false;
         }
         if let Some(playback) = &self.audition_playback {
-            let frames = playback.cursor.load(Ordering::Acquire) / 2;
-            return playback.playing.load(Ordering::Acquire)
-                && frames < playback.active_buffer().len() as u64 / 2;
+            return playback.playing.load(Ordering::Acquire);
         }
-        if let Some(render) = &self.audition_render {
-            // The render gate stays open to drain the ring at the end of a
-            // run. Only the consumed output position confirms completion.
-            return render.playback.active.load(Ordering::Acquire)
-                && !self.private_audition_finished();
-        }
-        false
+        self.audition_render
+            .as_ref()
+            .is_some_and(|render| render.playback.active.load(Ordering::Acquire))
     }
 
     fn private_audition_finished(&self) -> bool {
@@ -2961,6 +2989,31 @@ impl AudioState {
         self.pending_chain = None;
     }
 
+    fn should_defer_idle_load(&self, project: &Project) -> bool {
+        self.playback_state != PlaybackState::Playing
+            && oc_engine::block_source::declares_hosted_plugins(project)
+    }
+
+    fn defer_idle_load(&mut self) {
+        // An earlier worker load can still finish. Keep its position and build
+        // report out of the new document and require a load on the next Play.
+        if self.parked_cursor.is_none()
+            && let Some(render) = self.render_thread.as_ref()
+        {
+            let frame = self.timeline_cursor_frame();
+            let playback = &render.playback;
+            let cursor =
+                if self.pending_cursor_frame(playback).is_none() && playback.has_played_out() {
+                    ParkedCursor::PlayedOut(frame)
+                } else {
+                    ParkedCursor::Seek(frame)
+                };
+            self.parked_cursor = Some(cursor);
+        }
+        self.mark_stream_dirty();
+        self.build_floor = crate::build_progress::retire();
+    }
+
     fn invalidate_render_cache(&mut self) {
         if let Some(ref mut cache) = self.render_cache {
             cache.mark_all_dirty();
@@ -3161,16 +3214,24 @@ impl AudioState {
         // clock the transport wraps on.
         self.retime_loop_on(&project.properties);
         let mut playback = self.project_for_playback(project);
+        // A plug-in entry point can ask for authorization even without an
+        // editor. Idle warm-up may measure safe built-in trims, but Play or a
+        // preview must request the hosted playback graph explicitly.
+        if self.should_defer_idle_load(&playback) {
+            if opened && self.can_warm_idle_trims() {
+                self.warm_idle_trims(idle_trim::Batch::opened(&playback));
+            }
+            self.defer_idle_load();
+            return;
+        }
         // CLAP instrument state is captured from the editor-side instances by
         // Play, outside the document lock. Stopped or paused, the next Play
         // loads the edit with a fresh capture. While playing, the edit is heard
         // now, with the state the playing instruments were started with.
-        let live_clap = live_clap::hosts_clap(&playback);
+        let live_clap =
+            self.playback_state == PlaybackState::Playing && live_clap::hosts_clap(&playback);
         if live_clap {
-            if self.playback_state != PlaybackState::Playing || self.render_thread.is_none() {
-                if opened && self.can_warm_idle_trims() {
-                    self.warm_idle_trims(idle_trim::Batch::opened(&playback));
-                }
+            if self.render_thread.is_none() {
                 return;
             }
             live_clap::carry_clap_states(playback.to_mut(), &self.clap_states);
@@ -4595,11 +4656,7 @@ fn supports_resolved_block_sources(project: &Project) -> bool {
                                     | oc_synth::sampler::PLUGIN_ID
                                     | oc_synth::drumkit::PLUGIN_ID
                             )
-                        ) || matches!(
-                            p.source.as_deref(),
-                            Some("clap" | "vst3" | "vst2" | "au" | "lv2")
-                        ) || (p.source.as_deref() == Some("sample")
-                            && p.plugin.as_deref() == Some("sfizz"))
+                        ) || oc_engine::block_source::hosts_plugin(Some(p))
                             || (p
                                 .source
                                 .as_deref()

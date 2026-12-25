@@ -492,30 +492,6 @@ fn first_press_does_not_scan_plugins_for_a_plugin_free_project() {
 }
 
 #[test]
-fn plugin_projects_request_background_plugin_warm_up() {
-    let plain = oc_dsl::parse("@project \"Plain\"\n").unwrap();
-    assert!(plugin_lookup_requests(&plain).is_empty());
-    assert!(!project_needs_plugin_inventory(&plain));
-
-    let vst3 = oc_dsl::parse(
-        "@project \"Vst\"\n@preset bass\n  source: vst3\n  plugin: \"vst3:halcyon_2\"\n",
-    )
-    .unwrap();
-    assert_eq!(
-        plugin_lookup_requests(&vst3),
-        vec![("vst3:halcyon_2".to_string(), oc_host::PluginFormat::Vst3)]
-    );
-    // A single VST3 id resolves per bundle; the full inventory is not needed.
-    assert!(!project_needs_plugin_inventory(&vst3));
-
-    let clap = oc_dsl::parse(
-        "@project \"Clap\"\n@preset lead\n  source: clap\n  plugin: \"com.example.synth\"\n",
-    )
-    .unwrap();
-    assert!(project_needs_plugin_inventory(&clap));
-}
-
-#[test]
 #[ignore = "requires OCP_TEST_CLAP pointing to local Dexed; no editor/audio device opened"]
 fn project_replacement_does_not_reuse_same_named_clap_preset() {
     use oc_host::clap_instance::ClapInstance;
@@ -2265,14 +2241,6 @@ fn render_preflight_resolves_qualified_inserts_and_ignores_bypassed_ones() {
     .unwrap();
     let warnings = collect_plugin_render_warnings(&project);
     assert!(warnings.is_empty(), "{warnings:?}");
-    assert_eq!(
-        plugin_lookup_requests(&project),
-        vec![(
-            "test.fixture.vst2.gain".to_string(),
-            oc_host::PluginFormat::Vst2
-        )]
-    );
-    assert!(!project_needs_plugin_inventory(&project));
 }
 
 #[test]

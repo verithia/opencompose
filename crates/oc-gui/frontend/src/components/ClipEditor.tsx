@@ -1,6 +1,6 @@
 import { ClipAutomationEditor } from "./ClipAutomationEditor";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show } from "solid-js";
-import { pluginFormatLabel } from "../devices/labels";
+import { builtinInstrumentLabel, presetSourceLabel } from "../stores/presetNames";
 import { i18n } from "../stores/i18n";
 import { panelStore } from "../stores/panels";
 import { isSecondaryClick } from "../stores/gesture";
@@ -30,10 +30,8 @@ function sourceName(preset?: Preset) {
   if (preset?.source.Kit) return t("preset.drumkit");
   const device = preset?.source.Device;
   if (!device) return "";
-  const format = device.kind === "Builtin" ? t("preset.builtin") : device.kind === "Sample" ? t("preset.sample")
-    : device.kind === "Soundfont" ? "SoundFont" : pluginFormatLabel(device.kind);
-  const source = device.plugin ?? device.file;
-  const name = source === "builtin.open_synth" ? "OpenSynth" : source === "builtin.drumkit" ? t("preset.drumkit") : source;
+  const format = presetSourceLabel(device.kind);
+  const name = device.plugin ? builtinInstrumentLabel(device.plugin) ?? device.plugin : device.file;
   return [format, name, device.program == null ? "" : "#" + device.program].filter(Boolean).join(" · ");
 }
 

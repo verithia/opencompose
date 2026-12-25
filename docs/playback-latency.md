@@ -89,10 +89,9 @@ even when nothing structural changed.
   `status` while the transport pauses instead of spinning. A `Play` resume flag
   lets the worker keep the intact lookahead instead of seeking (and reloading)
   when only cursor drift separates the UI and worker positions.
-- VST3 projects preload in the background. A stopped or paused CLAP project
-  with live editor state defers its load to `play()`, which captures that
-  state. An edit to a playing CLAP project reloads from the cursor with the
-  state its instruments were started with.
+- On stop or pause, the next explicit playback request prepares hosted
+  instruments and inserts. CLAP captures editor state on Play. An edit during
+  playback reloads from the cursor with the state the instruments started with.
 
 ### Repeated placements during preparation
 
@@ -364,26 +363,26 @@ byte-identical, 4,248,432 bytes, primary
 
 ## Warm-up on project open
 
-Opening a project starts the warm-up, because a press that finds nothing built
-pays for all of it: the plugin lookup (60–81 ms on a cold inventory), the
-instrument instantiation and graph (308–771 ms for 4 × VST3), the first chunk
-(10–12 ms), and then the device itself. Staging rendered audio in the worker is
-not enough on its own. A press that still has to start the audio stream,
-handshake with a fresh callback and copy staged chunks into an empty ring waits
-for hardware, and a simulated sink prices none of that: it reports 2.7–4.4 ms
-for a press the app does not deliver. The warm-up therefore covers four things:
+The GUI prepares eligible built-in graphs ahead of Play. Starting the output
+stream, receiving the first device callback and filling the ring all take time
+that a simulated sink cannot measure.
 
-- **The device is open.** `open_streaming_output` and the CoreAudio start run at
-  open, not inside the press.
-- **The ring holds audio.** The opening chunks are written into the ring, not
-  into a staging queue that the press copies behind an invalidation and a
-  generation ack.
-- **Plugin lookup is memoized,** so neither the press nor a later build rescans
-  the inventory.
-- **Preset→VST3 state is parsed once per file version,** not for every instance
-  and every build (the 60–125 ms "preset parse" line in the breakdown above).
+While playback is stopped or paused, `AudioState` consults
+`oc_engine::block_source::declares_hosted_plugins` before dispatching a graph
+build or a mixer or chain patch that could trigger a rebuild. It checks source
+and insert declarations, including bypassed slots that automation could enable.
+A single declaration defers the graph, even if its preset is unused. Resolving
+a plug-in to find out whether it is needed can itself start a scan or show
+an authorization dialog. A hosted open still permits bounded preparation of
+eligible built-in trims. The previous worker's cursor and build report cannot
+stand in for an unprepared edit.
 
-### What the preload does
+The next explicit Play prepares the current project at the retained cursor.
+Active playback keeps its existing reload rules. This boundary applies to
+automatic preparation. It does not prevent a user-requested preview, editor,
+scan or export from running third-party code.
+
+### What the built-in preload does
 
 1. `preload_project` starts the streaming output **before** dispatching the warm
    build. The callback runs but `active` is false, so it outputs silence; nothing
@@ -399,10 +398,7 @@ for a press the app does not deliver. The warm-up therefore covers four things:
    increments `play_applied`: no seek, no invalidation, no render, no device
    start. A seek or a stopped transport still goes through the normal invalidate
    path.
-4. `find_plugin_info` memoizes resolved bundles per normalized id + format;
-   `clear_resolved_plugin_cache()` runs on an explicit rescan. The parsed
-   Preset→VST3 state is cached per file version (path + mtime + length).
-5. `TransportSnapshot` reports `warming`/`prepared`; the frontend keeps its
+4. `TransportSnapshot` reports `warming`/`prepared`; the frontend keeps its
    loading chip up while `warming || starting` and clears it when the worker has
    audio. A press during the build returns immediately and the chip stays.
 
@@ -670,54 +666,32 @@ The gate render is independent of the audition: `ocp render
 opensynth.ocp --sample-rate 48000` hashes
 `97ea098eaca5473ac1a90c345808e6b000caa9744811cbb251621eb045c492a4`.
 
-## The first press does not scan plugins
+## Plug-in discovery on the first press
 
-The `transport_play` command runs two steps before it reaches the audio state:
-it collects plugin render warnings and calls `ensure_clap_instances_loaded`.
-`oc_host::cached_plugins()` runs the one-time crash-isolated scan of every
-installed CLAP/VST3 bundle, which costs 0.7–1.1 s on a host with 9 built-ins
-and 24 isolated third-party plugins. A press that triggers that scan pays the
-whole inventory, and the audio harness does not see it, because the scan is not
-in the audio path the harness times. The press path therefore keeps the scan
-out of reach:
+A built-in-only project skips inventory discovery. Opening a score no longer
+starts a speculative lookup on a cold cache. Explicit Play prepares CLAP state
+and collects plug-in warnings outside the document lock, then checks the
+document identity and playback request before publishing the result. Pause
+or Stop cancels a pending start even while discovery is in progress. A mixer
+edit after natural completion keeps the cursor at the end and the next Play
+restarts at zero. Explicitly seeking to that same frame preserves the seek.
 
-- `ensure_clap_instances_loaded` collects the CLAP presets first and returns
-  before touching the inventory when there are none. A plugin-free
-  (VST3/builtin/SoundFont) project never triggers a scan from the press path.
-- `open_file` starts a background `warm_transport_plugins` for projects that
-  reference plugins. It resolves exactly the CLAP/VST3 ids the press will look
-  up and initializes the full inventory only when the press needs it (plugin
-  effects or CLAP instance lookup), overlapping the audio warm-up and never
-  holding the app lock. A press that arrives before it finishes performs the
-  lookup itself.
-- `oc_host::warm_plugin_inventory()` exposes the one-time scan so the UI layer
-  can move it off the press path.
+A miss may require an isolated scan or a bundle lookup. Some native plug-ins
+require a main-thread entry point during activation, even without an editor.
 
-### Measured
+Measure cold discovery, graph construction and the first audible device block
+separately. A warm transport benchmark cannot cover first activation. In
+particular, measurements taken after an eager inventory scan do not predict a
+cold hosted start. `find_plugin_info` caches resolved bundles by normalized ID
+and format until a rescan. Parsed VST3 preset state is cached by file version.
 
-`cargo test -p oc-gui --lib commands::tests::host::review_cold_first_press_latency -- --ignored --exact --nocapture`
-in a cold process with the built scan helper:
-
-| Project | press: warnings | press: CLAP prep | press: `AudioState::play` |
-|---|---|---|---|
-| `examples/opensynth_showcase.ocp` (builtin only) | 0.03 ms | **0.00 ms** | 0.11 ms |
-| `compare.ocp` (4 × VST3) | 0.04 ms | **0.00 ms** | 0.13 ms |
-
-Combined with the audio harness (`press1_first_audible_ms` 1–9 ms in the
-simulated sink), the first press pays only the audio path.
-
-Budget: once the project's warm-up reports ready, press → first sample is
-≤ 20 ms for a plugin-free project and ≤ 50 ms for a VST3 project. A press issued
-while the load warm-up is still running is bounded by the remaining build: 4 ms
-per builtin lane (see §First block on every start path; 15 ms end to end for a
-three-lane project), and ≈0.3–0.7 s for four VST3 instances. CLAP projects
-construct their instances on the press (the documented state-capture
-ordering), with the inventory already warm.
-
-The regression test is
-`commands::tests::first_press_does_not_scan_plugins_for_a_plugin_free_project`:
-it runs the press-path plugin preparation and asserts `scanned_plugins` stays
-empty.
+Regression coverage in `oc-gui` includes
+`commands::tests::core::first_press_does_not_scan_plugins_for_a_plugin_free_project`,
+`audio::tests::idle_open_defers_hosted_instruments`,
+`audio::tests::idle_open_defers_hosted_inserts_on_every_chain`,
+`audio::tests::paused_hosted_edit_replaces_the_warm_graph_on_explicit_play`,
+`audio::tests::deferred_hosted_mixer_edit_preserves_completion_and_explicit_end_seek`
+and `commands::transport::play_tests::pause_and_stop_cancel_a_play_waiting_on_plugin_resolution`.
 
 Reproduce the benchmark:
 

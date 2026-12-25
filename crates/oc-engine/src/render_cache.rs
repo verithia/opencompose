@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::block_source::is_sfizz_sample_preset;
 use crate::dsp::AudioEffect;
 use crate::graph::{AudioGraph, SourceWidth};
 use crate::interpret::{self, InterpretSettings, MidiEvent, MidiMessage};

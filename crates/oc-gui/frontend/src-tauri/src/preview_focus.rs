@@ -7,7 +7,7 @@ use tauri::{Emitter, State, WebviewWindow};
 use crate::state::AppState;
 
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(2);
-const START_CANCELED: &str = "Playback was canceled while waiting for the audio preview.";
+const START_CANCELED: &str = "Playback start was canceled.";
 
 #[derive(Clone)]
 struct Lease {
@@ -74,6 +74,13 @@ impl PreviewFocus {
 
     pub(crate) fn start_epoch(&self) -> u64 {
         self.lock().cancel_epoch
+    }
+
+    pub(crate) fn check_start_epoch(&self, epoch: u64) -> Result<(), String> {
+        if self.start_epoch() != epoch {
+            return Err(START_CANCELED.into());
+        }
+        Ok(())
     }
 
     pub(crate) fn start_native<R: tauri::Runtime>(

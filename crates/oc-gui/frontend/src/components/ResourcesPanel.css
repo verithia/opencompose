@@ -81,6 +81,24 @@
 
 .resources-results { flex: 1; min-height: 0; overflow: auto; }
 
+.resources-page[data-category="clips"] { height: 100%; }
+.resource-clip-list {
+  --resource-row: max(30px, calc((var(--font-size-sm) + var(--font-size-xs)) * 1.2 + 8px));
+  height: 100%;
+  position: relative;
+  overflow: auto;
+  overflow-anchor: none;
+}
+.resource-clip-rows { position: relative; height: calc(var(--row-count) * var(--resource-row)); }
+.resource-clip-probe, .resource-clip-row {
+  position: absolute;
+  inset-inline: 0;
+  top: calc(var(--row-index, 0) * var(--resource-row));
+  height: var(--resource-row);
+}
+.resource-clip-probe { visibility: hidden; pointer-events: none; }
+.resource-clip-row > button { height: 100%; }
+
 .resources-results p,
 .new-clip-dialog p {
   margin: 8px 10px;

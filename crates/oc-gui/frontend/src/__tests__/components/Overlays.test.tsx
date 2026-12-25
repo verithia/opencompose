@@ -133,6 +133,25 @@ describe("Tooltip primitive", () => {
     expect(tooltip?.id).toBe(describedBy);
   });
 
+  it("dismisses a focused tooltip when its anchor's container scrolls", () => {
+    const { getByRole } = render(() => <>
+      <section aria-label="Clip list"><TooltipHost content="Focused" /></section>
+      <section aria-label="Other list" />
+      <TooltipLayer />
+    </>);
+    const button = getByRole("button", { name: "Hover me" });
+    button.focus();
+    const tooltip = screen.getByRole("tooltip");
+
+    fireEvent.scroll(tooltip);
+    fireEvent.scroll(getByRole("region", { name: "Other list" }));
+    expect(tooltip).toBeInTheDocument();
+
+    fireEvent.scroll(getByRole("region", { name: "Clip list" }));
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    expect(button).toHaveFocus();
+  });
+
   it("renders structured title and key/value rows", () => {
     vi.useFakeTimers();
     const content: TooltipContent = {

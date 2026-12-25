@@ -1,4 +1,4 @@
-//! Plugin discovery warm-up, instance loading, parameters, gestures, state, and editors.
+//! Plugin instance loading, parameters, gestures, state, and editors.
 
 mod owned_gestures;
 pub use owned_gestures::*;
@@ -24,81 +24,6 @@ use super::synth::apply_preset_params;
 // ============================================================================
 // Plugin auto-loading
 // ============================================================================
-
-/// Plugin lookups the render paths resolve for this project.
-pub(crate) fn plugin_lookup_requests(
-    project: &ast::Project,
-) -> Vec<(String, oc_host::PluginFormat)> {
-    let mut requests = Vec::new();
-    for preset in &project.presets {
-        let format = match preset.source.as_deref() {
-            Some("clap") => oc_host::PluginFormat::Clap,
-            Some("vst3") => oc_host::PluginFormat::Vst3,
-            Some("lv2") => oc_host::PluginFormat::Lv2,
-            Some("vst2") => oc_host::PluginFormat::Vst2,
-            _ => continue,
-        };
-        let Some(plugin) = preset.plugin.as_deref() else {
-            continue;
-        };
-        if plugin.starts_with("builtin.") {
-            continue;
-        }
-        requests.push((plugin.to_string(), format));
-    }
-    requests.extend(effect_plugin_refs(project).filter_map(|reference| {
-        let (format, selector) = oc_host::effect_plugin_selector(reference);
-        // AudioUnit selectors resolve through the OS registry.
-        let format = format.filter(|format| *format != oc_host::PluginFormat::Au)?;
-        Some((selector.to_string(), format))
-    }));
-    requests
-}
-
-fn effect_plugin_refs(project: &ast::Project) -> impl Iterator<Item = &str> {
-    project
-        .tracks
-        .iter()
-        .flat_map(|track| &track.effects)
-        .chain(project.buses.iter().flat_map(|bus| &bus.effects))
-        .chain(project.master.iter().flat_map(|master| &master.effects))
-        .filter_map(|effect| match &effect.effect_type {
-            ast::EffectType::Plugin(reference) if !effect.bypass => Some(reference.as_str()),
-            _ => None,
-        })
-}
-
-/// Whether the press path needs the full inventory rather than one lookup:
-/// unqualified effects and CLAP instrument instances consult the inventory.
-pub(crate) fn project_needs_plugin_inventory(project: &ast::Project) -> bool {
-    effect_plugin_refs(project)
-        .any(|reference| oc_host::effect_plugin_selector(reference).0.is_none())
-        || project.presets.iter().any(|preset| {
-            preset.source.as_deref() == Some("clap")
-                && preset
-                    .plugin
-                    .as_deref()
-                    .is_some_and(|plugin| !plugin.starts_with("builtin."))
-        })
-}
-
-/// Resolve this project's plugin references off the UI thread, so the first
-/// transport press does not scan the inventory or each bundle itself.
-pub(crate) fn warm_transport_plugins(project: &ast::Project) {
-    let requests = plugin_lookup_requests(project);
-    let inventory = project_needs_plugin_inventory(project);
-    if requests.is_empty() && !inventory {
-        return;
-    }
-    std::thread::spawn(move || {
-        if inventory {
-            oc_host::warm_plugin_inventory();
-        }
-        for (plugin, format) in requests {
-            let _ = oc_host::find_plugin_info(&plugin, format);
-        }
-    });
-}
 
 /// Ensure all CLAP presets in the project have loaded plugin instances.
 /// Called before rendering so tracks actually play through their plugins.

@@ -3,7 +3,7 @@ import { store } from "../stores/project";
 import { ownedParameterSurface } from "../stores/ownedParameterGesture";
 import type { AutomationWriteSurface } from "../stores/automationWrite";
 import { panelStore } from "../stores/panels";
-import { presetCategoryLabel, presetProgramLabel } from "../stores/presetNames";
+import { builtinInstrumentLabel, presetCategoryLabel, presetProgramLabel } from "../stores/presetNames";
 import type { PresetCopyKey } from "../stores/locales/presetCopy";
 import { i18n } from "../stores/i18n";
 import { TextPromptDialog } from "./TextPromptDialog";
@@ -41,11 +41,7 @@ export function instrumentLabel(preset: Pick<PresetDef, "source" | "plugin" | "p
       .join(" ");
   if (plugin.startsWith("builtin.")) {
     const name = id.replace(/^builtin[._]/, "");
-    const known: Record<string, string> = {
-      open_synth: "OpenSynth",
-      drumkit: i18n.t("preset.drumkit"),
-    };
-    return known[name] ?? pretty(name);
+    return builtinInstrumentLabel(plugin) ?? pretty(name);
   }
   if (["vst3", "vst2", "clap", "lv2"].includes(preset.source ?? "")) return id ? pretty(id) : (preset.source ?? "").toUpperCase();
   if (preset.source === "soundfont") return preset.program != null ? `SoundFont #${preset.program}` : "SoundFont";

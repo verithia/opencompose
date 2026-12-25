@@ -275,6 +275,15 @@ export function ClipRoutes(props: Props) {
       const name = () => sendName(send);
       const remove = () => t("mixer.removeSend", { target: name() });
       const fixed = send.scope?.kind === "placement";
+      const compactName = () => !send.name && !fixed && send.destination !== "Master" && "Bus" in send.destination
+        ? send.destination.Bus : name();
+      // Numbered routes can share both a prefix and a port label. Keep
+      // their last number group visible even when the port label is long.
+      const numberStart = createMemo(() => {
+        let start: number | undefined;
+        for (const group of compactName().matchAll(/\p{Nd}+(?:[_.-]\p{Nd}+)*/gu)) start = group.index;
+        return start;
+      });
       return <div class="cr-send" {...routeMenu({ send, index: at })}>
         <div class="cr-route-target" title={sendText(send)} data-fixed={fixed || undefined}>
           <button type="button" data-route={at()} aria-label={t("routing.targetLabel") + " · " + name()}
@@ -282,7 +291,14 @@ export function ClipRoutes(props: Props) {
             disabled={blocked() || fixed} onClick={event => {
               if (!isSecondaryClick(event)) open(event.currentTarget, at());
             }}>
-            <span>{name()}</span><span class="cr-send-details"> · {sendDetails(send)}</span>
+            <span class="cr-route-name">{name()}</span>
+            <span class="cr-route-compact" aria-hidden="true">
+              <bdi>{compactName().slice(0, numberStart())}</bdi>
+              <Show when={numberStart() !== undefined}>
+                <bdi class="cr-route-suffix">{compactName().slice(numberStart())}</bdi>
+              </Show>
+            </span>
+            <span class="cr-send-details"> · {sendDetails(send)}</span>
           </button>
         </div>
         <ClipLevel label={t("mixer.sendLevel", { target: name() })} level={send.level} focus={String(at())}

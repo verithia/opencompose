@@ -5,6 +5,7 @@ import { OpenedClips } from "../../components/OpenedClips";
 import { ParameterKnob } from "../../components/ParameterKnob";
 import { ResourcesDock, ResourcesToggle } from "../../components/ResourcesPanel";
 import { Toolbar } from "../../components/Toolbar";
+import { TooltipLayer } from "../../components/Tooltip";
 import { CLIP_CONTROLS } from "../../data/clipControls.gen";
 import { localSampleAdd } from "../../stores/api";
 import {
@@ -21,6 +22,7 @@ import { panelStore } from "../../stores/panels";
 import { preferencesUi } from "../../stores/preferencesUi";
 import { store } from "../../stores/project";
 import { recordStore } from "../../stores/record";
+import type { AuthoredPresetRaw } from "../../utils/authoredAdapters";
 import { projectClock } from "../../utils/projectClock";
 import { expectInvoked, invokeMock, makeSnapshot, TRANSPORT_STOPPED } from "../setup";
 
@@ -33,8 +35,8 @@ const placed = (id: number, clip: Pick<typeof dawn, "id" | "name">, bar = 1) => 
 const row = (placements = [placed(10, dawn), placed(11, wind, 2)]) => ({ id: 9, name: "Keys", placements });
 function snapshot(revision: number, tracks: ReturnType<typeof row>[],
   clips: { id: number; name: string; content: object }[] = [dawn, wind],
-  buses: { name: string; mix: { gain: { Db: number } } }[] = []) {
-  const project = { tracks, clips, buses, presets: [] };
+  buses: { name: string; mix: { gain: { Db: number } } }[] = [], presets: AuthoredPresetRaw[] = []) {
+  const project = { tracks, clips, buses, presets };
   return { ...makeSnapshot(), revision, document_start: 1, save_epoch: 1, content_epoch: revision,
     authored: { project, playback_gap: null } };
 }
@@ -62,7 +64,9 @@ function placementReply(track: ReturnType<typeof row>, added: (typeof dawn)[] = 
 }
 
 let opened = snapshot(1, []);
-const localSample = { name: "Kick.wav", path: "/library/Kick.wav", relative: "Drums/Kick.wav", format: "WAV", duration_seconds: null };
+const localSample = {
+  name: "Kick.wav", path: "/library/Kick.wav", relative: "Drums/Kick.wav", format: "WAV", duration_seconds: null as number | null,
+};
 let catalogue = { folders: 1, items: [localSample] };
 const provider = (id: string, label: string, state: { available: boolean; requires_key: boolean; search: boolean }) =>
   ({ id, label, license: "CC0", kinds: [], download: true, default_search: true, reason: null, ...state });
@@ -166,23 +170,55 @@ it("keeps the originating track's color on a shared definition and honors author
 });
 
 it("distinguishes clip kinds, local samples, and providers while keeping their details searchable", async () => {
-  opened = snapshot(1, [row()], [dawn,
+  const lead = { ...dawn, content: { Instrument: { instruments: [{ id: 1, name: "Lead", preset: "Warm Piano", events: [] }] } } };
+  opened = snapshot(1, [row()], [lead,
     { id: 5, name: "Snare", content: { Sample: { sample: "Snare.wav" } } },
     { id: 6, name: "Fade", content: { Automation: { target: { MasterMix: { control: "Vol" } } } } },
   ]);
   await store.initProject();
-  render(() => <><ResourcesToggle /><ResourcesDock /></>);
+  catalogue = { folders: 1, items: [{ ...localSample, duration_seconds: 1.25 }] };
+  render(() => <><ResourcesToggle /><ResourcesDock /><TooltipLayer /></>);
   fireEvent.click(screen.getByRole("button", { name: "Resources" }));
   const panel = within(screen.getByRole("complementary", { name: "Resources" }));
   const search = panel.getByRole("searchbox");
+  const clip = panel.getByRole("button", { name: "Dawn, Instrument" });
+  const clipSample = panel.getByRole("button", { name: "Snare, Sample" });
+  const clipAutomation = panel.getByRole("button", { name: "Fade, Automation" });
   const glyph = (entry: HTMLElement, kind: string) => {
     const icon = entry.querySelector(`svg[data-clip-kind="${kind}"]`);
     expect(icon).toHaveAttribute("aria-hidden", "true");
     return icon?.querySelector("path")?.getAttribute("d");
   };
-  const keyboard = glyph(panel.getByRole("button", { name: "Dawn, Instrument" }), "notes");
-  const notes = glyph(panel.getByRole("button", { name: "Snare, Sample" }), "sample");
-  const automation = glyph(panel.getByRole("button", { name: "Fade, Automation" }), "automation");
+  const keyboard = glyph(clip, "notes");
+  const notes = glyph(clipSample, "sample");
+  const automation = glyph(clipAutomation, "automation");
+
+  const initialCalls = invokeMock.mock.calls.length;
+  vi.useFakeTimers();
+  try {
+    fireEvent.mouseEnter(clip);
+    vi.advanceTimersByTime(174);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    vi.advanceTimersByTime(1);
+    const card = screen.getByRole("tooltip");
+    expect(clip).toHaveAttribute("aria-describedby", card.id);
+    expect(clip).not.toHaveAttribute("title");
+    for (const value of ["Dawn", "Instrument", "4 quarter notes", "Keys", "Lead", "Warm Piano"]) {
+      expect(within(card).getByText(value)).toBeInTheDocument();
+    }
+    fireEvent.mouseLeave(clip);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+  clipSample.focus();
+  expect(screen.getByRole("tooltip")).toHaveTextContent("Snare.wav");
+  clipAutomation.focus();
+  expect(screen.getByRole("tooltip")).toHaveTextContent("Master level");
+  search.focus();
+  expect(screen.queryByRole("tooltip")).toBeNull();
+  expect(invokeMock).toHaveBeenCalledTimes(initialCalls);
+
   fireEvent.input(search, { target: { value: "automation" } });
   expect(panel.getByRole("button", { name: "Fade, Automation" })).toBeEnabled();
   expect(panel.queryByRole("button", { name: /Dawn/ })).toBeNull();
@@ -190,18 +226,42 @@ it("distinguishes clip kinds, local samples, and providers while keeping their d
   expect(search).toHaveValue("");
   const sample = await panel.findByRole("button", { name: /Kick\.wav, WAV/ });
   expect(glyph(sample, "sample")).toBe(notes);
-  expect(sample).toHaveAttribute("title", "Kick.wav · WAV · Drums/Kick.wav");
+  sample.focus();
+  expect(screen.getByRole("tooltip")).toHaveTextContent("/library/Kick.wav");
+  expect(screen.getByRole("tooltip")).toHaveTextContent("1.25 s");
   fireEvent.input(search, { target: { value: "cc0" } });
   fireEvent.click(panel.getByRole("button", { name: "Providers" }));
   const provider = (await panel.findByText("Open Library")).closest(".resource-list-row") as HTMLElement;
   const storeIcon = glyph(provider, "provider");
   expect(new Set([keyboard, notes, automation, storeIcon]).size).toBe(4);
-  expect(provider).toHaveAttribute("title", "Open Library · CC0");
+  provider.focus();
+  expect(screen.getByRole("tooltip")).toHaveTextContent("Open Library");
+  expect(screen.getByRole("tooltip")).toHaveTextContent("CC0");
+  expect(screen.getByRole("tooltip")).toHaveTextContent("Search this provider");
   expect(search).toHaveValue("");
   fireEvent.click(panel.getByRole("button", { name: "Clips" }));
   expect(search).toHaveValue("automation");
   expect(panel.queryByRole("button", { name: /Open Library/ })).toBeNull();
   expect(invokeMock.mock.calls.some(([command]) => command === "clip_create" || command === "local_sample_add")).toBe(false);
+});
+
+it("shows the preset source, program, file, and effect count on keyboard focus", async () => {
+  opened = snapshot(1, [row()], [dawn, wind], [], [{
+    id: 7, name: "Warm Piano", source: { Device: { kind: "Soundfont", program: 5, file: "Keys.sf2" } },
+    effects: [{ selector: "Main", chain: [{ device: "Gain" }] }],
+  }]);
+  await store.initProject();
+  render(() => <><ResourcesToggle /><ResourcesDock /><TooltipLayer /></>);
+  fireEvent.click(screen.getByRole("button", { name: "Resources" }));
+  fireEvent.click(screen.getByRole("button", { name: "Presets" }));
+  const preset = screen.getByRole("button", { name: /^Warm Piano/ });
+  const commands = invokeMock.mock.calls.length;
+  preset.focus();
+  const tooltip = within(screen.getByRole("tooltip"));
+  for (const value of ["Warm Piano", "Preset", "SoundFont", "5", "Keys.sf2", "Effect stages", "1"]) {
+    expect(tooltip.getByText(value)).toBeInTheDocument();
+  }
+  expect(invokeMock).toHaveBeenCalledTimes(commands);
 });
 
 it("opens on an empty new project and keeps a manually folded dock closed through edits and remounts", async () => {
@@ -778,12 +838,13 @@ it("retires a search menu if the provider now needs source settings", async () =
 });
 
 it("puts New clip as a labelled icon beside search and keeps one creation action in the dock", () => {
-  render(() => <><ResourcesToggle /><ResourcesDock /></>);
+  render(() => <><ResourcesToggle /><ResourcesDock /><TooltipLayer /></>);
   fireEvent.click(screen.getByRole("button", { name: "Resources" }));
   const panel = within(screen.getByRole("complementary", { name: "Resources" }));
   const create = panel.getByRole("button", { name: "New clip" });
   expect(panel.getAllByRole("button", { name: "New clip" })).toEqual([create]);
-  expect(create).toHaveAttribute("title", "New clip");
+  create.focus();
+  expect(screen.getByRole("tooltip")).toHaveTextContent("New clip");
   expect(create.textContent).toBe("");
   expect(create.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
   const search = panel.getByRole("searchbox");
@@ -792,22 +853,25 @@ it("puts New clip as a labelled icon beside search and keeps one creation action
   fireEvent.click(create);
   expect(newClipRequest()?.target.trackId).toBe(9);
   closeNewClip();
+  search.focus();
+  create.focus();
   i18n.setLocale("zh-Hans");
   expect(create).toHaveAccessibleName("新建乐段");
-  expect(create).toHaveAttribute("title", "新建乐段");
+  expect(screen.getByRole("tooltip")).toHaveTextContent("新建乐段");
 });
 
 it("builds the toggle's tooltip and shortcut from the command binding", () => {
   onTestFinished(() => { resetBinding("view.togglePianoRoll"); });
-  render(() => <ResourcesToggle />);
+  render(() => <><ResourcesToggle /><TooltipLayer /></>);
   const toggle = screen.getByRole("button", { name: "Resources" });
-  expect(toggle).toHaveAttribute("title", "Resources (R)");
+  toggle.focus();
+  expect(screen.getByRole("tooltip")).toHaveTextContent("Resources (R)");
   expect(toggle).toHaveAttribute("aria-keyshortcuts", "R");
   expect(setBinding("view.togglePianoRoll", parseBinding("Mod+Shift+J")!).ok).toBe(true);
-  expect(toggle).toHaveAttribute("title", "Resources (Cmd/Ctrl+Shift+J)");
+  expect(screen.getByRole("tooltip")).toHaveTextContent("Resources (Cmd/Ctrl+Shift+J)");
   expect(toggle).toHaveAttribute("aria-keyshortcuts", "Meta+Shift+J Control+Shift+J");
   i18n.setLocale("ja");
-  expect(toggle).toHaveAttribute("title", "リソース（Cmd/Ctrl+Shift+J）");
+  expect(screen.getByRole("tooltip")).toHaveTextContent("リソース（Cmd/Ctrl+Shift+J）");
 });
 
 it("reserves the recording shortcut and toolbar button through a pending take command", async () => {
@@ -820,7 +884,7 @@ it("reserves the recording shortcut and toolbar button through a pending take co
       return new Promise(done => { settle = record => done({ ...TRANSPORT_STOPPED(), record }); });
     return fallback(command, args);
   });
-  render(() => <Toolbar />);
+  render(() => <><Toolbar /><TooltipLayer /></>);
   const toggle = screen.getByRole("button", { name: "Resources" });
   const record = screen.getByRole("button", { name: "Record (R)" });
   const key = (repeat = false) => dispatchKeydown(new KeyboardEvent("keydown", { key: "r", repeat }));
@@ -828,7 +892,8 @@ it("reserves the recording shortcut and toolbar button through a pending take co
 
   recordStore.adoptRecord(armed);
   expect(toggle).not.toHaveAttribute("aria-keyshortcuts");
-  expect(toggle).toHaveAttribute("title", "Resources");
+  toggle.focus();
+  expect(screen.getByRole("tooltip").textContent).toBe("Resources");
   expect(key()).toBe(true);
   expect(record).toBeDisabled();
   expect(key()).toBe(true);
@@ -911,7 +976,7 @@ it("ranks a local sample first after any surface uses it", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Resources" }));
   fireEvent.click(screen.getByRole("button", { name: "Samples" }));
   const panel = within(screen.getByRole("region", { name: "Sound folders" }));
-  const order = () => panel.getAllByRole("button", { name: /\.wav, WAV/ }).map(row => row.getAttribute("title")?.split(" · ")[0]);
+  const order = () => panel.getAllByRole("button", { name: /\.wav, WAV/ }).map(row => row.getAttribute("aria-label")?.split(", ")[0]);
   await waitFor(() => expect(order()).toEqual(["Kick.wav", "Snare.wav", "Zap.wav"]));
   fireEvent.click(panel.getByRole("button", { name: /^Zap\.wav,/ }));
   fireEvent.click(panel.getByRole("button", { name: "Add to project" }));
@@ -974,4 +1039,38 @@ it("opens the placement the import returned when two tracks share a name", async
   fireEvent.click(dialog.getByRole("button", { name: "Place clip" }));
   await waitFor(() => expect(store.selectedPlacementId()).toBe(21));
   expect(store.authoredRows().map(entry => entry.name)).toEqual(["Keys", "Keys"]);
+});
+
+it("keeps large clip lists bounded, scrollable and local without losing a focused row", async () => {
+  const bank = Array.from({ length: 600 }, (_, i) => ({
+    ...dawn, id: i + 20, name: "Clip " + String(i).padStart(3, "0"),
+  }));
+  opened = snapshot(2, [row([])], bank);
+  await store.initProject();
+  render(() => <><ResourcesToggle /><ResourcesDock /></>);
+  invokeMock.mockClear();
+  if (!panelStore.resourcesOpen()) panelStore.toggleResources();
+  const panel = within(screen.getByRole("complementary", { name: "Resources" }));
+  const first = panel.getByText("Clip 000").closest("button")!;
+  const list = first.closest(".resource-clip-list")!;
+  first.focus();
+  const rows = () => list.querySelectorAll(".resource-list-row").length;
+  expect(rows()).toBeLessThan(32);
+  fireEvent.scroll(list, { target: { scrollTop: 36 * 500 } });
+  expect(panel.getByText("Clip 500")).toBeInTheDocument();
+  expect(rows()).toBeLessThan(32);
+  expect(first).toHaveFocus();
+  const next = panel.getByText("Clip 001").closest("button")!;
+  next.focus();
+  expect(next).toHaveFocus();
+  expect(first).toBeInTheDocument();
+  expect(panel.getByText("Clip 002")).toBeInTheDocument();
+  next.blur();
+  expect(first).not.toBeInTheDocument();
+  fireEvent.input(panel.getByRole("searchbox"), { target: { value: "599" } });
+  expect(list.scrollTop).toBe(0);
+  expect(rows()).toBe(1);
+  expect(panel.getByText("Clip 599")).toBeInTheDocument();
+  panelStore.toggleResources();
+  expect(invokeMock).not.toHaveBeenCalled();
 });

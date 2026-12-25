@@ -29,6 +29,7 @@
   text-align: start;
 }
 .cr-send [data-route] > span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cr-send [data-route] > .cr-route-compact { display: none; }
 .cr-send-details { color: var(--text-secondary); font-size: var(--font-size-xs); }
 .cr-output-level { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
 .ce-mix .cr-output-level strong { margin: 0; }
@@ -142,17 +143,33 @@
 .ce-outputs[data-compact] :is(.cr-output-level, .cr-heading) { justify-content: center; }
 .ce-outputs[data-compact] .cr-send {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   justify-items: center;
   gap: 0;
   padding-block: 3px;
   border-block-start: 1px solid var(--border);
 }
+.ce-outputs[data-compact] .cr-route-target { justify-self: stretch; }
 .clip-editor .ce-outputs[data-compact] .cr-send [data-route] {
   width: 100%;
   min-height: 22px;
   padding: 1px 3px;
   text-align: center;
 }
+.ce-outputs[data-compact] .cr-route-name { display: none; }
+.ce-outputs[data-compact] .cr-send [data-route] > .cr-route-compact {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  font-size: var(--font-size-xs);
+}
+.cr-route-compact > bdi {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-align: start;
+  text-overflow: ellipsis;
+}
+.cr-route-suffix { flex: none; max-inline-size: 100%; }
 .clip-editor .ce-outputs[data-compact] .cr-level .synth-param-button {
   flex-direction: column;
   gap: 2px;

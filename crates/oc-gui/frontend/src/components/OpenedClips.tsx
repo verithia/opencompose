@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSelector, createSignal, For, on, onCleanup, onMount, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSelector, createSignal, For, on, Show, untrack } from "solid-js";
 import { i18n } from "../stores/i18n";
 import { isSecondaryClick } from "../stores/gesture";
 import { store } from "../stores/project";
@@ -10,18 +10,12 @@ import type { ProjectClock } from "../utils/projectClock";
 import { useTooltip } from "./Tooltip";
 import { ClipKindIcon } from "./ClipKindIcon";
 import { useContextMenuTrigger } from "./ContextMenu";
+import { createRowWindow } from "./createRowWindow";
 import "./OpenedClips.css";
 
 const t = i18n.t;
-// CSS owns the row height so it follows the interface font; this is only
-// the estimate the window uses until the probe reports a measurement.
-const estimatedRowHeight = 23;
-const overscan = 4;
 
 export function OpenedClips(props: { clock: ProjectClock; reveal: (id: number) => void; showInEditor?: () => void }) {
-  const [scrollTop, setScrollTop] = createSignal(0);
-  const [height, setHeight] = createSignal(240);
-  const [rowHeight, setRowHeight] = createSignal(estimatedRowHeight);
   const [focusedId, setFocusedId] = createSignal<number>();
   let list!: HTMLDivElement;
   let probe!: HTMLDivElement;
@@ -31,48 +25,15 @@ export function OpenedClips(props: { clock: ProjectClock; reveal: (id: number) =
   const activeClip = store.activeOpenedClip;
   const selected = createSelector(activeClip);
   const canSwitch = createMemo(() => !store.clipEditBlocked());
-  const indices = createMemo(() => new Map(order().map((id, index) => [id, index])));
+  const tabStop = createMemo(() => {
+    const id = activeClip();
+    return id != null && opened().has(id) ? id : order()[0];
+  });
+  const { indices, visible, height, reveal, scrollTo, setScrollTop } = createRowWindow(
+    order, () => [tabStop(), focusedId()], () => list, () => probe, 23,
+  );
   const activeIndex = createMemo(() => indices().get(activeClip()!));
-  const tabStop = createMemo(() => activeIndex() === undefined ? order()[0] : activeClip());
-  const firstVisible = createMemo(() => Math.max(0, Math.floor(scrollTop() / rowHeight()) - overscan));
-  const afterVisible = createMemo(() => Math.ceil((scrollTop() + height()) / rowHeight()) + overscan);
-  const visible = createMemo(() => {
-    const rows = order();
-    const end = Math.min(rows.length, afterVisible());
-    const indicesToRender = new Set<number>();
-    for (let index = firstVisible(); index < end; index++) indicesToRender.add(index);
-    // A focused row and the tab target stay mounted while the viewport scrolls.
-    for (const id of [tabStop(), focusedId()]) {
-      const index = indices().get(id!);
-      if (index !== undefined) indicesToRender.add(index);
-    }
-    return [...indicesToRender].sort((a, b) => a - b).map(index => rows[index]);
-  });
 
-  function scrollTo(top: number) {
-    list.scrollTop = top;
-    setScrollTop(top);
-  }
-  function reveal(index: number, viewport: number) {
-    if (!viewport) return;
-    const row = untrack(rowHeight);
-    const top = index * row, bottom = top + row, from = untrack(scrollTop);
-    if (top < from) scrollTo(top);
-    else if (bottom > from + viewport) scrollTo(bottom - viewport);
-  }
-  onMount(() => {
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(entries => {
-      for (const entry of entries) {
-        const size = entry.contentRect.height;
-        if (entry.target === probe) { if (size > 0) setRowHeight(size); }
-        else setHeight(size);
-      }
-    });
-    observer.observe(list);
-    observer.observe(probe);
-    onCleanup(() => observer.disconnect());
-  });
   createEffect(on([activeIndex, height], ([index, viewport]) => {
     if (index !== undefined) reveal(index, viewport);
   }));

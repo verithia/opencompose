@@ -20,7 +20,6 @@ use crate::state::{UndoEdit, UndoScope};
 use oc_audio::bounded_file::ReadError;
 
 use super::patch::clone_track_preset;
-use super::plugin_host::warm_transport_plugins;
 use super::shared::{
     DocumentBase, ProjectSnapshot, project_root, resync_with_undo, run_blocking, snapshot,
 };
@@ -576,17 +575,9 @@ pub async fn open_file(
     )?;
     let load_epoch = begin_project_load(&app.state::<AppState>());
     let started = std::time::Instant::now();
-    // Reading, parsing and plugin resolution are all blocking work; the commit
-    // stays on the main thread so the document reaches the panel in one step.
+    // Read and parse off the main thread. Commit the document in one step.
     let read_path = PathBuf::from(&path);
-    let (project, text, lease) = run_open(move || {
-        let (project, text, lease) = read_score_project(&read_path)?;
-        // Start plugin resolution before the audio build so the first press
-        // finds it done; the scan is otherwise paid on the press path.
-        warm_transport_plugins(&project);
-        Ok((project, text, lease))
-    })
-    .await?;
+    let (project, text, lease) = run_open(move || read_score_project(&read_path)).await?;
     let parsed = started.elapsed();
     save_before_replacement(&app);
     let snapshot = dispatch_replacement(app.clone(), load_epoch, false, move |inner| {
@@ -600,7 +591,7 @@ pub async fn open_file(
         started.elapsed()
     );
     crate::agent_api::session::conversation_changed(&app);
-    // The document is on screen; the graph and the device open behind it.
+    // Warm eligible playback resources after publishing the document.
     warm_preload_later(&app, snapshot.revision);
     Ok(snapshot)
 }
@@ -846,7 +837,7 @@ async fn dispatch_replacement(
         .map_err(|e| ProjectError::other(format!("Project replacement channel error: {e}")))?
 }
 
-/// Build the graph and open the output device behind the open response.
+/// Warm eligible playback resources behind the open response.
 ///
 /// Paying this before the snapshot reaches the panel would cost eight hundred
 /// milliseconds for a file that parses in seventy. The document is on screen
@@ -860,7 +851,7 @@ pub(crate) fn warm_preload_later(app: &tauri::AppHandle, revision: u64) {
     });
 }
 
-/// Build the graph and open the output device, unless a newer document landed.
+/// Warm eligible playback resources unless a newer document landed.
 ///
 /// The revision is re-checked under the same lock the warm-up holds, so a
 /// second New or Open, or an edit, is never overwritten by work queued for an

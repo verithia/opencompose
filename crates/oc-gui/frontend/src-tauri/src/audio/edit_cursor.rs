@@ -18,18 +18,18 @@ use serde::{Deserialize, Serialize};
 use super::{AudioState, PlaybackState};
 use oc_dsl::ast::Project;
 
-/// A seek can name the exact frame an edit selects. Only the edit leaves
-/// a restart pending for ordinary playback.
+/// An explicit seek can name the same frame as a settled or completed pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ParkedCursor {
     Seek(u64),
     EditEnd(u64),
+    PlayedOut(u64),
 }
 
 impl ParkedCursor {
     pub(super) fn frame(self) -> u64 {
         match self {
-            Self::Seek(frame) | Self::EditEnd(frame) => frame,
+            Self::Seek(frame) | Self::EditEnd(frame) | Self::PlayedOut(frame) => frame,
         }
     }
 }
