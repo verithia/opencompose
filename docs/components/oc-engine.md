@@ -86,7 +86,9 @@ the prefix without copying taps. Blocks that overlap the window supply the
 master and track taps in the same pass, including bus sidechains. A
 synchronized request uses the graph's pre-master alignment for the mix and
 each track's own trim for its tap. The budget includes zero padding after
-the tail. The scratch pass never publishes a partial master or stem cache.
+the tail. An ordinary range can retain its exact stereo interval in the
+bounded cache. A synchronized capture has a distinct origin and cannot
+answer ordinary mix requests. Neither publishes a full-length cache.
 Hosted inserts, dependent track processing and explicit full diagnostics
 retain their original capture path and allocation checks.
 

@@ -7587,7 +7587,20 @@ providers:
         assert!(std::path::Path::new(&rendered.stems[0].path).exists());
         assert!(!rendered.cache_hit, "the first render has no warm cache");
 
-        // Bars resolve through the project clock and reuse the warm render.
+        // The exact mix is reusable inside the stem interval. An entire
+        // two-second bar also needs audio beyond the captured second.
+        let covered = commands::render_range(
+            dir.join("covered.wav").to_string_lossy().into_owned(),
+            commands::RangeRequest {
+                start_s: Some(0.25),
+                end_s: Some(0.75),
+                ..Default::default()
+            },
+            &state,
+        )
+        .unwrap();
+        assert!(covered.cache_hit, "a covered window must not re-render");
+        assert_eq!(covered.frames, 22_050);
         let bar_path = dir.join("bars.wav");
         let bar_args = json!({
             "path": bar_path.to_string_lossy(),
@@ -7608,7 +7621,7 @@ providers:
         assert_eq!(bar.start_s, 0.0);
         assert_eq!(bar.end_s, 2.0);
         assert_eq!(bar.frames, 2 * 44_100);
-        assert!(bar.cache_hit, "a second window must not re-render");
+        assert!(!bar.cache_hit, "the uncaptured second cannot be a hit");
 
         let analyze = crate::tool_registry::panel_tool("audio_analyze").unwrap();
         let analyze_args = json!({ "path": master.to_string_lossy() });

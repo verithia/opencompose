@@ -147,6 +147,26 @@ impl RenderCache {
         let window = scratch.stem_window.take().ok_or("Missing stem window")?;
         audio.resize(pass.frames * 2, 0.0);
         self.range_clock = scratch.range_clock.take();
+        // Only the ordinary clock can answer a later plain mix. Keep one
+        // exact interval under the existing prefix and dependency guards.
+        // A complete master, when present, already covers that interval.
+        let mut memory = self.mix_pcm_budget;
+        let subset = selected.len() != timeline.tracks.len();
+        if self.range_clock.is_none()
+            && !self.has_master_audio()
+            && audio.len() <= window::bounded::PREFIX_MASTER_BUDGET / size_of::<f32>()
+            && memory.stereo(pass.frames, window.tracks.len() + 2).is_ok()
+        {
+            scratch.master_buffer = Some(audio.clone());
+            self.remember_bounded_prefix(
+                project,
+                soundfont,
+                pass.request.start_sample..pass.request.end_sample,
+                false,
+                subset.then(|| selected.to_vec()),
+                scratch,
+            );
+        }
         Ok(RangeRenderOutput {
             audio,
             stems: window.tracks,
@@ -155,7 +175,7 @@ impl RenderCache {
             tracks: selected.to_vec(),
             cache_hit: false,
             audition_start: None,
-            window: (selected.len() != timeline.tracks.len()).then_some(RangeWindowPath::Cold),
+            window: subset.then_some(RangeWindowPath::Cold),
         })
     }
 }

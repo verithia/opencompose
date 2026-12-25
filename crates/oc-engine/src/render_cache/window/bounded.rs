@@ -7,7 +7,7 @@ use std::fmt::Write;
 const AUDIO_BUDGET: usize = 128 * 1024 * 1024;
 const PROJECT_TEXT_BUDGET: usize = 1024 * 1024;
 const MASTER_TEXT_BUDGET: usize = 4 * PROJECT_TEXT_BUDGET;
-pub(super) const PREFIX_MASTER_BUDGET: usize = AUDIO_BUDGET - MASTER_TEXT_BUDGET;
+pub(in crate::render_cache) const PREFIX_MASTER_BUDGET: usize = AUDIO_BUDGET - MASTER_TEXT_BUDGET;
 
 /// A cache owns at most one partial timeline. Both forms share every
 /// invalidation point, including capture changes and failed renders.

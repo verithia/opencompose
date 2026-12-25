@@ -133,3 +133,30 @@ fn synchronized_stem_window_keeps_sidechain_history_and_both_latency_origins() {
     }
     assert!(!cache.has_master_audio());
 }
+
+#[test]
+fn a_late_stem_window_reuses_only_its_covered_mix_on_the_same_clock() {
+    let project = sustained_project();
+    let mut cache = RenderCache::new();
+    let mut render = |start_sample, end_sample, stems| {
+        cache
+            .render_range(
+                &project,
+                Path::new("unused.sf2"),
+                8000,
+                &mut HashMap::new(),
+                RangeRenderRequest {
+                    start_sample,
+                    end_sample,
+                    stems,
+                    tracks: None,
+                },
+            )
+            .unwrap()
+    };
+    let capture = render(8205, 12401, true);
+    let hit = render(8208, 8408, false);
+    assert!(hit.cache_hit);
+    assert_eq!(hit.audio, capture.audio[6..406]);
+    assert!(!render(8204, 8408, false).cache_hit);
+}
