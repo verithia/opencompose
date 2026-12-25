@@ -484,13 +484,14 @@ impl RenderCache {
             && sampler::eligible(project, sample_rate);
         // At the authored boundary a native origin mix can prove that its
         // requested frames and master lookahead fit within the source horizon.
-        // A request into the tail still needs the complete mix or a sampler
-        // continuation that can prove the exact endpoint.
+        // Listening beyond the last placement can still use a bounded mix.
+        // It must use the ordinary source horizon and let the graph drain
+        // effects from silence, without extending instrument output.
         let terminal_prefix = terminal
             && candidate
             && !sampler
-            && end == content_end
-            && (spill::exact_prefix(project) || (audition && self.can_spool_mix(project)))
+            && ((end == content_end && spill::exact_prefix(project))
+                || (audition && usize::try_from(end).is_ok() && self.can_spool_mix(project)))
             && master::native_master(project, true);
         let sampler_only = terminal && !direct && !terminal_prefix;
         if sampler_only && !sampler {

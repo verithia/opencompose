@@ -570,7 +570,24 @@ impl RenderCache {
             let graph = self.graph_for(project, sample_rate, None)?;
             let latency = u64::from(graph.master_chain.latency_samples());
             let needed = end.saturating_add(latency);
-            if terminal {
+            // Source inserts run outside the mixer. Never assume an unknown
+            // processor starts from silence, or guess its latency from a tail.
+            if let Some(start) = audition
+                && cache_prefix
+                && self.can_spool_mix(project)
+                && self.spill_retain_window.is_some()
+                && source_chains.iter().all(|chain| chain.effects.is_empty())
+                && let Some(plan) = graph.audition_plan(start, end)
+                && plan.end == needed
+                && plan.end <= window.end_sample
+            {
+                self.spill_retain_window = Some((start as usize)..(end as usize));
+                self.audition_plan = Some(plan);
+            }
+            if self.audition_plan.is_none() && !spill::exact_prefix(project) {
+                return Err(ScopedRenderError::UnprovenPrefix);
+            }
+            if terminal && self.audition_plan.is_none() {
                 // The content boundary can include muted clips or authored
                 // rests. Check the played program's minimum horizon before
                 // truncating events or spending work on any source PCM.
@@ -606,30 +623,20 @@ impl RenderCache {
                     return Err(ScopedRenderError::UnprovenPrefix);
                 }
             }
-            // Source inserts run outside the mixer. Never assume an unknown
-            // processor starts from silence, or guess its latency from a tail.
-            if let Some(start) = audition
-                && cache_prefix
-                && self.can_spool_mix(project)
-                && self.spill_retain_window.is_some()
-                && source_chains.iter().all(|chain| chain.effects.is_empty())
-                && let Some(plan) = graph.audition_plan(start, end)
-                && plan.end == needed
-                && plan.end <= window.end_sample
-            {
-                self.spill_retain_window = Some((start as usize)..(end as usize));
-                self.audition_plan = Some(plan);
-            }
-            if self.audition_plan.is_none() && !spill::exact_prefix(project) {
-                return Err(ScopedRenderError::UnprovenPrefix);
-            }
-            prefix_request = RangeRenderRequest {
-                end_sample: needed.min(window.end_sample),
-                ..window.clone()
-            };
             self.prefix_width_inputs = Some(WidthInputs::new(&graph));
             prefix_graph = Some(graph);
-            RenderScope::Window(&prefix_request)
+            if terminal && self.audition_plan.is_some() {
+                // Only the mix is windowed. Use the same event admission,
+                // instrument tails and source horizon as an entire project.
+                // This is a scratch render, never a reusable full master.
+                RenderScope::Full
+            } else {
+                prefix_request = RangeRenderRequest {
+                    end_sample: needed.min(window.end_sample),
+                    ..window.clone()
+                };
+                RenderScope::Window(&prefix_request)
+            }
         } else if matches!(scope, RenderScope::Prefix { terminal: true, .. }) {
             return Err(ScopedRenderError::UnprovenPrefix);
         } else if let RenderScope::TrackTaps(taps) = scope {
@@ -676,7 +683,7 @@ impl RenderCache {
         let source_proof_plan = if let Some(program) = batch {
             program.proofs
         } else {
-            let mut programs = if scope.window().is_some() {
+            let mut programs = if scope.window().is_some() || self.audition_plan.is_some() {
                 super::window::mono_proof::source_programs(&all_events, num_lanes)
             } else {
                 vec![None; num_lanes]
@@ -831,6 +838,14 @@ impl RenderCache {
                     as u64)
                     .max(arrangement_end),
             })?
+        };
+        let (total_frames, prefix_end) = if let Some(plan) = &mut self.audition_plan {
+            // A terminal audition still needs the same width evidence as a
+            // prefix. Only the mixer can contribute beyond the source end.
+            let frames = plan.limit_sources(total_frames);
+            (frames, Some(frames))
+        } else {
+            (total_frames, prefix_end)
         };
         self.duration_seconds = total_frames as f64 / sample_rate as f64;
         let total_samples = usize::try_from(total_frames)

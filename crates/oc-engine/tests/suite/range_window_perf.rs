@@ -216,6 +216,13 @@ fn cold_mix_windows(mode: MixWindow, starts: &[u32], runs: usize) -> Vec<Measure
             assert!(output.audio.iter().any(|value| value.abs() > 1e-5));
             if start == 0 || mode == MixWindow::Exact {
                 assert_eq!(output.audition_start, None);
+            } else if start >= 9 {
+                assert!(
+                    output
+                        .audition_start
+                        .is_some_and(|s| s > 0 && s <= u64::from(start) * u64::from(MIX_RATE)),
+                    "reference audition at {start}s replayed the origin"
+                );
             }
             if let Some(first) = &first_audio {
                 if mode == MixWindow::Audition {
@@ -378,7 +385,10 @@ fn cold_full_mix_audition() {
     } else {
         println!("Audition renders share preset calibration within this process.");
     }
-    let starts = start.map_or_else(|| vec![0, 9, 16, 27, 33, 40, 54], |start| vec![start]);
+    let starts = start.map_or_else(
+        || vec![0, 9, 16, 27, 33, 40, 42, 54, 55, 64, 65],
+        |start| vec![start],
+    );
     let windows = cold_mix_windows(MixWindow::Audition, &starts, runs);
     if gate {
         let window = &windows[0];

@@ -294,6 +294,40 @@ fn late_audition_replays_repeated_source_tails_and_reuses_only_for_listening() {
 }
 
 #[test]
+fn audition_across_the_last_placement_drains_the_delay_and_pads_only_after_the_mix() {
+    let rate = 8_000;
+    let project =
+        repeated_audition_project("delay: time_l=700ms, time_r=800ms, feedback=0%, mix=100%");
+    let full = render_full(&project, rate);
+    let boundary = 19 * u64::from(rate);
+    let end = full.len() as u64 / 2 + 900;
+    let font = Path::new("unused.sf2");
+    for start in [boundary - 800, boundary + 160] {
+        let mut cache = RenderCache::new();
+        let request = window_request(start, end, None);
+        let mut expected = full[start as usize * 2..].to_vec();
+        assert!(expected[1600..].iter().any(|v| v.abs() > 0.001));
+        expected.resize((end - start) as usize * 2, 0.0);
+        for hit in [false, true] {
+            let output = cache
+                .render_audition_range(&project, font, rate, &mut HashMap::new(), request.clone())
+                .unwrap();
+            assert!(output.audition_start.is_some_and(|s| s > 0 && s < start));
+            assert_eq!(output.cache_hit, hit);
+            assert_eq!(output.audio.len(), expected.len());
+            assert!(output.audio == expected);
+            assert!(cache.master_buffer().is_none());
+        }
+        let exact = cache
+            .render_range(&project, font, rate, &mut HashMap::new(), request)
+            .unwrap();
+        assert!(!exact.cache_hit);
+        assert_eq!(exact.audition_start, None);
+        assert!(exact.audio == expected);
+    }
+}
+
+#[test]
 fn audition_aligns_a_held_note_track_automation_and_bus_modulation() {
     let rate = 8_000;
     let project = oc_dsl::authored::parse(

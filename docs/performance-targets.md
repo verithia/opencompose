@@ -74,7 +74,9 @@ render of the same selection before comparing timings.
 ### Cold ten-second audition
 
 The audition test requests ten seconds of the same native reference mix at
-0, 9, 16, 27, 33, 40 and 54 seconds. Each render uses a fresh render cache.
+0, 9, 16, 27, 33, 40, 42, 54, 55, 64 and 65 seconds. Each render uses a fresh
+render cache. The last three starts cross the end of the arrangement or begin
+in the effect tails. Check that these still use a bounded mixer window.
 Timing includes project loading, source and effect preparation, processing,
 encoding and file publication. The test compares every offset with one full
 render after timing. At zero it checks exact sample bits. Across the sweep
@@ -102,7 +104,7 @@ repeat, as in the three-repeat sweep below.
 (
   failed=0
   for run in 1 2 3; do
-    for start in 0 9 16 27 33 40 54; do
+    for start in 0 9 16 27 33 40 42 54 55 64 65; do
       trim_cache=$(mktemp -d) || exit 1
       if ! OCP_PRESET_TRIM_CACHE_DIR="$trim_cache" OCP_RANGE_AUDITION_START="$start" \
         OCP_RANGE_AUDITION_SPEED_GATE=1 OCP_RANGE_REPEAT=1 OCP_RENDER_THREADS=4 \

@@ -251,7 +251,12 @@ without a reusable result can then ask the prepared graph for input windows.
 4. Feed the existing block scheduler at the earliest required input. Delay
    lines continue through silence, and each insert runs only over its own
    execution interval. A bounded spool charges its resident reservation to
-   every source batch and the mixer. Larger inputs spill to scratch storage.
+   every source batch and the mixer.
+5. If a listening window crosses the last placement, compute the ordinary
+   offline source horizon including instrument releases. Intersect the dry
+   input windows with it. Keep the downstream bus and master windows so
+   delays, reverb and lookahead can finish. Pad past the actual mix end with
+   silence. This scratch result remains eligible only for listening. Larger inputs spill to scratch storage.
 
 `audition_start_s` reports the first mixer frame in seconds when this plan
 runs. Individual sources can still need earlier note history. Only retained

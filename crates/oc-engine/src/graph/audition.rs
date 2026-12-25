@@ -16,6 +16,19 @@ pub(crate) struct AuditionPlan {
     master_effects: Vec<Range<u64>>,
 }
 
+impl AuditionPlan {
+    /// Stop instrument output at the ordinary offline source horizon.
+    /// Bus and master feedback, alignment and lookahead drain independently.
+    pub(crate) fn limit_sources(&mut self, horizon: u64) -> u64 {
+        let frames = self.end.min(horizon);
+        for input in &mut self.tracks {
+            input.end = input.end.min(frames);
+            input.start = input.start.min(input.end);
+        }
+        frames
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Node {
     Master,
