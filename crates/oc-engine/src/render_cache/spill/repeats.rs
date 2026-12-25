@@ -146,7 +146,7 @@ pub(super) fn plan(
         if let (Some(input), Some(windows), Some(patch)) = (demand, &mut result.windows, &patch) {
             let need = &input[index];
             let span = patch.note_program_span(events, graph.sample_rate);
-            let independent = span.is_some() && patch.can_shift_fresh_notes();
+            let independent = span.is_some() && !patch.monophonic && patch.can_shift_fresh_notes();
             let span = span.unwrap_or(0..frames as u64);
             let overlap = need.start.max(span.start)..need.end.min(span.end);
             let range = if overlap.is_empty() {

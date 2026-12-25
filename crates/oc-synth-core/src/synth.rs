@@ -2619,6 +2619,7 @@ struct MipChain {
     /// Imported tables and single-cycle banks are tightly packed. Each
     /// default-bank frame also holds the cyclic guard of its readout tier.
     levels: Vec<Vec<f64>>,
+    responses: Vec<ShapeResponses>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -2684,7 +2685,85 @@ struct WavetableFrames {
     mix: f64,
 }
 
+// A fractional-delay kernel interpolates adjacent coefficient rows. For
+// the smaller levels of the shared bank we can convolve the row endpoints
+// once and interpolate their responses instead. Each sample owns its final
+// row because it need not coincide with row zero of the following sample.
+const FIRST_RESPONSE_LEVEL: usize = 4;
+
+#[derive(Debug)]
+struct ShapeResponses {
+    values: Box<[f64]>,
+    len: usize,
+}
+
+impl ShapeResponses {
+    fn new(level: usize, data: &[f64]) -> Self {
+        let len = WAVETABLE_SIZE >> level;
+        let mut values =
+            Vec::with_capacity(READOUT_BINS * DEFAULT_SHAPE_COUNT * len * (READOUT_ROWS + 1));
+        for bin in 0..READOUT_BINS {
+            let kernel = readout_table(level, bin);
+            match kernel.taps {
+                READOUT_SHORT_TAPS => {
+                    Self::fill::<READOUT_SHORT_TAPS>(&mut values, kernel, len, data)
+                }
+                READOUT_MID_TAPS => Self::fill::<READOUT_MID_TAPS>(&mut values, kernel, len, data),
+                _ => Self::fill::<READOUT_LONG_TAPS>(&mut values, kernel, len, data),
+            }
+        }
+        Self {
+            values: values.into_boxed_slice(),
+            len,
+        }
+    }
+
+    fn fill<const TAPS: usize>(
+        values: &mut Vec<f64>,
+        kernel: &ReadoutTable,
+        len: usize,
+        data: &[f64],
+    ) {
+        for frame in data.chunks_exact(len + TAPS - 1) {
+            for sample in 0..len {
+                for row in 0..=READOUT_ROWS {
+                    let point = ReadoutPoint {
+                        sample,
+                        row: row.min(READOUT_ROWS - 1),
+                        mix: if row == READOUT_ROWS { 1.0 } else { 0.0 },
+                    };
+                    values.push(kernel.read_points::<TAPS, 1>(frame, None, [point], 0.0)[0]);
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn read(&self, frames: WavetableFrames, bin: usize, phase: f64) -> f64 {
+        let pt = ReadoutPoint::new(self.len, phase);
+        let at = |frame: usize| {
+            let index = ((bin * DEFAULT_SHAPE_COUNT + frame) * self.len + pt.sample)
+                * (READOUT_ROWS + 1)
+                + pt.row;
+            let a = self.values[index];
+            a + (self.values[index + 1] - a) * pt.mix
+        };
+        let a = at(frames.first);
+        match frames.second {
+            Some(second) => a + (at(second) - a) * frames.mix,
+            None => a,
+        }
+    }
+}
+
+impl MipChain {
+    fn response(&self, level: usize) -> Option<&ShapeResponses> {
+        self.responses.get(level.checked_sub(FIRST_RESPONSE_LEVEL)?)
+    }
+}
+
 struct DefaultWavetableLevel {
+    response: Option<&'static ShapeResponses>,
     first: &'static [f64],
     second: Option<&'static [f64]>,
     len: usize,
@@ -2695,7 +2774,7 @@ struct DefaultWavetableLevel {
 /// Warps and pitch changes choose among these windows without rebuilding them.
 struct DefaultWavetableRead {
     position: f64,
-    mix: f64,
+    frames: WavetableFrames,
     table: &'static CustomWavetable,
     levels: [DefaultWavetableLevel; MIP_LEVEL_LIMIT],
 }
@@ -2708,7 +2787,7 @@ impl DefaultWavetableRead {
         let kernels = readout_tables();
         Self {
             position,
-            mix: frames.mix,
+            frames,
             table,
             levels: std::array::from_fn(|level| {
                 let len = WAVETABLE_SIZE >> level;
@@ -2716,6 +2795,7 @@ impl DefaultWavetableRead {
                 let stride = len + READOUT_TAPS[tier] - 1;
                 let data = &mips.levels[level];
                 DefaultWavetableLevel {
+                    response: mips.response(level),
                     first: &data[frames.first * stride..][..stride],
                     second: frames.second.map(|frame| &data[frame * stride..][..stride]),
                     len,
@@ -2733,14 +2813,25 @@ impl DefaultWavetableRead {
 
     #[inline]
     fn read(&self, mip: &mut MipState, phase: f64) -> f64 {
-        if mip.blend != 0 && mip.level == mip.previous {
+        if mip.blend != 0 && mip.level == mip.previous && self.levels[mip.level].response.is_none()
+        {
             let level = &self.levels[mip.level];
-            let [current, old] = level.read_bin_pair(mip.bin, mip.previous_bin, phase, self.mix);
+            let [current, old] =
+                level.read_bin_pair(mip.bin, mip.previous_bin, phase, self.frames.mix);
             return mip.fade(current, old);
         }
         mip.read(|level, bin| {
             let level = &self.levels[level];
-            level.kernels[bin].read_padded(level.first, level.second, level.len, phase, self.mix)
+            if let Some(response) = level.response {
+                return response.read(self.frames, bin, phase);
+            }
+            level.kernels[bin].read_padded(
+                level.first,
+                level.second,
+                level.len,
+                phase,
+                self.frames.mix,
+            )
         })
     }
 
@@ -2755,12 +2846,15 @@ impl DefaultWavetableRead {
         }
         if mip.blend == 0 {
             let level = &self.levels[mip.level];
+            if let Some(response) = level.response {
+                return [phase, opposite].map(|p| response.read(self.frames, mip.bin, p));
+            }
             return level.kernels[mip.bin].read_phase_pair(
                 level.first,
                 level.second,
                 level.len,
                 [phase, opposite],
-                self.mix,
+                self.frames.mix,
             );
         }
         let current = self.read(mip, phase);
@@ -3210,56 +3304,72 @@ impl MipChain {
             let next = decimate_half_band(previous, previous.len());
             levels.push(next);
         }
-        Self { levels }
+        Self {
+            levels,
+            responses: Vec::new(),
+        }
     }
 }
 
 impl CustomWavetable {
-    /// Build a table from frame-major samples and prepare its mips up front.
-    fn from_frames(samples: Vec<f64>, frame_size: usize, imported_readout: bool) -> Self {
-        let frame_count = samples.len() / frame_size;
+    fn shape_bank(samples: Vec<f64>) -> Self {
+        debug_assert_eq!(samples.len(), DEFAULT_SHAPE_COUNT * WAVETABLE_SIZE);
         let table = Self {
             samples: Arc::new(samples),
-            frame_size,
-            frame_count,
-            imported_readout,
+            frame_size: WAVETABLE_SIZE,
+            frame_count: DEFAULT_SHAPE_COUNT,
+            imported_readout: false,
             mips: Default::default(),
         };
-        table.prepare_mips();
+        table.mips.get_or_init(|| {
+            let mut chain = table.build_mips();
+            chain.responses = chain
+                .levels
+                .iter()
+                .enumerate()
+                .skip(FIRST_RESPONSE_LEVEL)
+                .map(|(level, data)| ShapeResponses::new(level, data))
+                .collect();
+            chain
+        });
         table
     }
 
     fn prepare_mips(&self) -> &MipChain {
-        self.mips.get_or_init(|| {
-            let max_level = if self.frame_size.is_power_of_two() {
-                (self.frame_size.trailing_zeros() as usize).min(MIP_LEVEL_LIMIT - 1)
-            } else {
-                0
-            };
-            let mut levels = Vec::with_capacity(max_level + 1);
-            levels.push(self.samples.as_ref().clone());
-            for level in 1..=max_level {
-                let previous_len = self.frame_size >> (level - 1);
-                let out_len = previous_len / 2;
-                if out_len == 0 {
-                    break;
-                }
-                let mut data = vec![0.0; self.frame_count * out_len];
-                for frame in 0..self.frame_count {
-                    let previous =
-                        &levels[level - 1][frame * previous_len..(frame + 1) * previous_len];
-                    let decimated = decimate_half_band(previous, previous_len);
-                    data[frame * out_len..(frame + 1) * out_len].copy_from_slice(&decimated);
-                }
-                levels.push(data);
+        self.mips.get_or_init(|| self.build_mips())
+    }
+
+    fn build_mips(&self) -> MipChain {
+        let max_level = if self.frame_size.is_power_of_two() {
+            (self.frame_size.trailing_zeros() as usize).min(MIP_LEVEL_LIMIT - 1)
+        } else {
+            0
+        };
+        let mut levels = Vec::with_capacity(max_level + 1);
+        levels.push(self.samples.as_ref().clone());
+        for level in 1..=max_level {
+            let previous_len = self.frame_size >> (level - 1);
+            let out_len = previous_len / 2;
+            if out_len == 0 {
+                break;
             }
-            if !self.imported_readout {
-                for (level, data) in levels.iter_mut().enumerate() {
-                    *data = pad_readout_frames(data, self.frame_size >> level, readout_taps(level));
-                }
+            let mut data = vec![0.0; self.frame_count * out_len];
+            for frame in 0..self.frame_count {
+                let previous = &levels[level - 1][frame * previous_len..(frame + 1) * previous_len];
+                let decimated = decimate_half_band(previous, previous_len);
+                data[frame * out_len..(frame + 1) * out_len].copy_from_slice(&decimated);
             }
-            MipChain { levels }
-        })
+            levels.push(data);
+        }
+        if !self.imported_readout {
+            for (level, data) in levels.iter_mut().enumerate() {
+                *data = pad_readout_frames(data, self.frame_size >> level, readout_taps(level));
+            }
+        }
+        MipChain {
+            levels,
+            responses: Vec::new(),
+        }
     }
 
     /// `log2` of table samples per output sample; NaN and non-positive rates
@@ -3334,6 +3444,9 @@ impl CustomWavetable {
         bin: usize,
     ) -> f64 {
         let level = level.min(mips.levels.len() - 1);
+        if let Some(response) = mips.response(level) {
+            return response.read(frames, bin, phase);
+        }
         let level_len = self.frame_size >> level;
         let data = &mips.levels[level];
         let stride = if self.imported_readout {
@@ -9657,6 +9770,14 @@ fn sample_with_warp(
     )
 }
 
+fn readout_slope(slope: f64) -> f64 {
+    if slope.is_finite() && slope > 0.0 {
+        slope
+    } else {
+        1.0
+    }
+}
+
 // Keep the multi-stage warp kernel shared by all oscillators. The basic
 // waveform read stays in the voice loop without duplicating each warp.
 #[inline(never)]
@@ -9676,17 +9797,23 @@ fn apply_warp(
     debug_assert!((0.0..=1.0).contains(&phase));
     let phase = if phase.is_finite() { phase } else { 0.0 };
     let flags = warp.slot1.flags | warp.slot2.flags;
-    if flags == WARP_EVENODD
+    if let Some(read) = wavetable.prepared
         && waveform == Waveform::Wavetable
-        && let Some(read) = wavetable.prepared
     {
-        let [mut output, other] = read.sample_half_cycles(mip, wrap_unit(phase), output_dt);
-        for slot in [warp.slot1, warp.slot2] {
-            if slot.has(WARP_EVENODD) {
-                output += (other + other) * (slot.amount - 0.5);
+        if flags == WARP_EVENODD {
+            let [mut output, other] = read.sample_half_cycles(mip, wrap_unit(phase), output_dt);
+            for slot in [warp.slot1, warp.slot2] {
+                if slot.has(WARP_EVENODD) {
+                    output += (other + other) * (slot.amount - 0.5);
+                }
             }
+            return output;
         }
-        return output;
+        if flags == WARP_PHASE && warp.pwm_amount.is_none() && warp.slot2.flags == 0 {
+            let slot = warp.slot1;
+            let (warped, slope) = warp_mod::phase_warp(slot.mode, slot.amount, wrap_unit(phase));
+            return read.sample(mip, warped, output_dt * readout_slope(slope));
+        }
     }
     // The readout kernel's group delay is a time shift: apply it before the
     // phase map so a folded map is not wrapped past the table edge.
@@ -9725,11 +9852,7 @@ fn apply_warp(
     }
     // Warped rates drive our (deliberate) band-limit selection; a hold or a
     // staircase has no local slope, so it keeps the unwarped rate.
-    let slope = if slope.is_finite() && slope > 0.0 {
-        slope
-    } else {
-        1.0
-    };
+    let slope = readout_slope(slope);
     let read_dt = output_dt * slope;
     let mut output = read_warped(
         waveform,
@@ -9859,7 +9982,7 @@ fn default_shapes_table() -> &'static CustomWavetable {
             }
             samples.extend(frame);
         }
-        CustomWavetable::from_frames(samples, WAVETABLE_SIZE, false)
+        CustomWavetable::shape_bank(samples)
     })
 }
 

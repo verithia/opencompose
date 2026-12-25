@@ -13,7 +13,7 @@ impl SynthPatch {
     /// Pitch and voice modulation can change the sound within the span.
     /// `None` leaves the source's full history on the ordinary render path.
     pub fn note_program_span(&self, events: &[MidiEvent], sample_rate: u32) -> Option<Range<u64>> {
-        if sample_rate == 0 || self.monophonic || !self.has_dry_note_sources() {
+        if sample_rate == 0 || !self.has_dry_note_sources() {
             return None;
         }
         let notes = OpenSynth::shiftable_note_program(events)?;
@@ -41,6 +41,8 @@ impl SynthPatch {
         if held.into_iter().any(|keys| keys != 0) {
             return None;
         }
+        // An empty mono key stack releases the last voice too. Glide and
+        // legato still require sequential rendering inside this span.
         let release = self.release_frame_bound(sample_rate)?;
         Some(first.time_samples..last.time_samples.checked_add(release)?)
     }
@@ -372,6 +374,38 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    #[test]
+    fn mono_glide_has_a_bounded_tail_but_keeps_its_attack_history() {
+        let patch = SynthPatch {
+            monophonic: true,
+            glide_time: 0.07,
+            release: 0.12,
+            ..Default::default()
+        };
+        let events = [
+            note(900, 48, 100),
+            note(1_500, 52, 96),
+            off(2_100, 52),
+            off(3_900, 48),
+        ];
+        let rate = 48_000;
+        let span = patch.note_program_span(&events, rate).unwrap();
+        assert_eq!(span.start, 900);
+        let input = events.iter().collect::<Vec<_>>();
+        assert!(
+            try_render_note_window(&input, 1900..2400, &patch, rate, 120.0, None, None)
+                .unwrap()
+                .is_none()
+        );
+        let full = render_track_with_patch(&input, span.end as usize + 500, rate, patch, 120.0);
+        assert!(
+            full[7800..span.end as usize * 2]
+                .iter()
+                .any(|x| x.abs() > 0.001)
+        );
+        assert!(full[span.end as usize * 2..].iter().all(|x| *x == 0.0));
     }
 
     #[test]

@@ -289,6 +289,37 @@ fn prepared_default_wavetable_matches_dynamic_readout_through_warp_and_mip_fades
 }
 
 #[test]
+fn prepared_shape_responses_follow_the_fractional_delay_fir() {
+    let table = default_shapes_table();
+    let chain = table.prepare_mips();
+    let bytes: usize = chain
+        .responses
+        .iter()
+        .map(|r| std::mem::size_of_val(r.values.as_ref()))
+        .sum();
+    assert!(bytes > 0 && bytes < 5 * 1024 * 1024);
+    for position in [0.0, 0.25, 0.503, 0.87, 1.0] {
+        let prepared = DefaultWavetableRead::new(position);
+        for level in &prepared.levels[FIRST_RESPONSE_LEVEL..] {
+            let response = level.response.unwrap();
+            for (bin, kernel) in level.kernels.iter().enumerate() {
+                for phase in [-1e-20, 0.0, 0.00017, 0.498, 0.9999999999, 1.0] {
+                    let direct = kernel.read_padded(
+                        level.first,
+                        level.second,
+                        level.len,
+                        phase,
+                        prepared.frames.mix,
+                    );
+                    let cached = response.read(prepared.frames, bin, phase);
+                    assert!((direct - cached).abs() < 4e-15);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn same_level_cutoff_fade_reads_each_kernel_bit_for_bit() {
     for position in [0.0, 0.58, 0.82, 1.0] {
         let prepared = DefaultWavetableRead::new(position);
@@ -305,12 +336,18 @@ fn same_level_cutoff_fade_reads_each_kernel_bit_for_bit() {
                 for (bin, old) in [(0, 7), (7, 0), (1, 2)] {
                     let expected = [bin, old].map(|kernel| {
                         level.kernels[kernel]
-                            .read_padded(level.first, level.second, level.len, phase, prepared.mix)
+                            .read_padded(
+                                level.first,
+                                level.second,
+                                level.len,
+                                phase,
+                                prepared.frames.mix,
+                            )
                             .to_bits()
                     });
                     assert_eq!(
                         level
-                            .read_bin_pair(bin, old, phase, prepared.mix)
+                            .read_bin_pair(bin, old, phase, prepared.frames.mix)
                             .map(f64::to_bits),
                         expected
                     );
@@ -338,7 +375,13 @@ fn half_cycle_readout_preserves_low_bits_of_independent_phases() {
                 }
                 let expected = phases.map(|phase| {
                     kernel
-                        .read_padded(level.first, level.second, level.len, phase, prepared.mix)
+                        .read_padded(
+                            level.first,
+                            level.second,
+                            level.len,
+                            phase,
+                            prepared.frames.mix,
+                        )
                         .to_bits()
                 });
                 let actual = kernel.read_phase_pair(
@@ -346,7 +389,7 @@ fn half_cycle_readout_preserves_low_bits_of_independent_phases() {
                     level.second,
                     level.len,
                     phases,
-                    prepared.mix,
+                    prepared.frames.mix,
                 );
                 assert_eq!(actual.map(f64::to_bits), expected);
             }

@@ -45,6 +45,13 @@ tables retain their original polyphase reader and delay compensation.
 At a fixed position in the built-in bank, the synth prepares both frame windows
 for each mip level. Warps and pitch-dependent fades reuse these windows.
 
+The built-in shape bank shares one table of prefiltered responses for levels
+with at most 128 samples per cycle. The same finite impulse response kernel
+evaluates both ends of each fractional delay interval during preparation.
+The oscillator then interpolates those values. This keeps the cutoff bins,
+phase resolution and pitch fades intact. The table takes less than 5 MiB
+across all instances. Larger levels and user tables run the filter directly.
+
 An oscillator resolves the combined sync factor and pulse-width correction
 when it prepares the two warp slots. Unison members reuse those values and
 retain separate phases. A voice without active modulation routes skips
