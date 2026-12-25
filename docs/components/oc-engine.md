@@ -78,6 +78,18 @@ grouping. Range renders with a bounded execution path use their actual window
 or prefix. One-shot stem export moves source PCM into the mixer and retains
 only the mix and requested taps.
 
+For a native track-stem range with independent sources, the source planner
+batches dry audio and shares proven repeats. A later note can determine
+the pan law, so a source may still need its full program. The block mixer
+advances from the origin through the compensated end. Workers can process
+the prefix without copying taps. Blocks that overlap the window supply the
+master and track taps in the same pass, including bus sidechains. A
+synchronized request uses the graph's pre-master alignment for the mix and
+each track's own trim for its tap. The budget includes zero padding after
+the tail. The scratch pass never publishes a partial master or stem cache.
+Hosted inserts, dependent track processing and explicit full diagnostics
+retain their original capture path and allocation checks.
+
 For a static clip-only window the decoder writes directly into the track
 buffer. The graph takes that buffer after width classification. The request
 reserves up to eight width probes of 8 MiB each against the source budget.

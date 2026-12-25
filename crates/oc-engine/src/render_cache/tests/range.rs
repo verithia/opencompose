@@ -2,6 +2,8 @@
 
 use super::super::*;
 
+mod stem_ranges;
+
 #[test]
 fn synchronized_range_tracks_use_the_compensated_master_clock() {
     let project = oc_dsl::parse(
