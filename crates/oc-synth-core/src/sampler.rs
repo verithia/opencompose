@@ -56,6 +56,10 @@ const MAX_DECODED_SAMPLES: usize = 64 * 1024 * 1024;
 /// Header lengths are untrusted; never reserve more than this up front.
 const MAX_DECODE_PREALLOC: usize = 64 * 1024;
 const DEFAULT_RELEASE_SECONDS: f64 = 0.05;
+/// Keep authored gain and playback ratios within usable DSP ranges.
+const MAX_SAMPLE_GAIN: f64 = 256.0;
+const MAX_SAMPLE_TUNE_CENTS: f64 = 19_200.0;
+const MAX_ENVELOPE_SECONDS: f64 = 86_400.0;
 
 // ============================================================================
 // Patch model (serializable; decoded PCM is built from it)
@@ -87,8 +91,10 @@ pub struct SampleRegion {
     pub hivel: u8,
     #[serde(default = "root_default")]
     pub pitch_keycenter: f64,
+    /// First frame in the loop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_start: Option<u64>,
+    /// Exclusive loop end. SFZ's inclusive endpoint is converted when parsed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_end: Option<u64>,
     #[serde(default)]
@@ -96,7 +102,7 @@ pub struct SampleRegion {
     /// First frame to play (SFZ `offset`); `None` starts at frame 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<u64>,
-    /// Playback end frame. `None` means the end of the decoded sample.
+    /// Exclusive playback end. `None` means the end of the decoded sample.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end: Option<u64>,
     #[serde(default)]
@@ -115,8 +121,10 @@ pub struct SampleRegion {
     /// largest `seq_position` in the note's zone set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq_length: Option<u32>,
+    /// Choke group triggered when this region starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<u32>,
+    /// Trigger group that stops voices already playing this region.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub off_by: Option<u32>,
     /// Unison voices for one zone; the sample oscillator's `kParamUnison`.
@@ -223,6 +231,53 @@ impl SamplerPatch {
             .iter()
             .map(|region| region.ampeg.release)
             .fold(0.0, f64::max)
+    }
+
+    fn validate_audio_controls(&self) -> Result<(), String> {
+        if !valid_sample_gain(self.gain) || !self.pan.is_finite() {
+            return Err("sampler patch gain or pan is outside its finite control range".into());
+        }
+        for region in &self.regions {
+            if !oc_device_schema::sampler::valid_release_shape(region.ampeg.release_shape) {
+                return Err("sampler release shape is outside its finite control range".into());
+            }
+            let envelope = region.ampeg;
+            let bounded = [
+                ("root note", region.pitch_keycenter, 0.0, 127.0),
+                (
+                    "tuning",
+                    region.tune_cents,
+                    -MAX_SAMPLE_TUNE_CENTS,
+                    MAX_SAMPLE_TUNE_CENTS,
+                ),
+                ("gain", region.gain, 0.0, MAX_SAMPLE_GAIN),
+                (
+                    "unison detune",
+                    region.unison_detune_cents,
+                    0.0,
+                    MAX_SAMPLE_TUNE_CENTS,
+                ),
+                ("attack", envelope.attack, 0.0, MAX_ENVELOPE_SECONDS),
+                ("decay", envelope.decay, 0.0, MAX_ENVELOPE_SECONDS),
+                ("sustain", envelope.sustain, 0.0, 1.0),
+                ("release", envelope.release, 0.0, MAX_ENVELOPE_SECONDS),
+            ];
+            if let Some((name, ..)) = bounded
+                .into_iter()
+                .find(|(_, value, min, max)| !(*min..=*max).contains(value))
+            {
+                return Err(format!(
+                    "sampler region {name} is outside its finite control range"
+                ));
+            }
+            if [region.pan, region.amp_veltrack, region.unison_width]
+                .into_iter()
+                .any(|value| !value.is_finite())
+            {
+                return Err("sampler region pan, velocity tracking or width must be finite".into());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -350,11 +405,35 @@ pub(crate) fn decode_sample_with_policy(
     decode_limited(path, policy, &mut DecodeBudget::new(usize::MAX, &|| false))
 }
 
+pub(crate) enum FrameLimitedDecodeError {
+    FrameLimit,
+    Decode(String),
+}
+
+/// Let a source engine apply its expansion limit before decoding PCM.
+pub(crate) fn decode_sample_with_frame_limit(
+    path: &Path,
+    frames: usize,
+    samples: usize,
+) -> Result<DecodedSample, FrameLimitedDecodeError> {
+    let mut budget = DecodeBudget::new(usize::MAX, &|| false);
+    budget.samples = samples;
+    budget.frame_limit = Some(frames);
+    decode_limited(path, DecodeChannelPolicy::LegacyStereo, &mut budget).map_err(|error| {
+        if budget.interrupted {
+            FrameLimitedDecodeError::FrameLimit
+        } else {
+            FrameLimitedDecodeError::Decode(error)
+        }
+    })
+}
+
 // Check capacity before growing any one decoded asset, not after a whole
 // multi-region patch has been read. Distinguish an interrupted load from a
 // malformed file, which the ordinary sampler is allowed to skip.
 struct DecodeBudget<'a> {
     samples: usize,
+    frame_limit: Option<usize>,
     stopped: &'a dyn Fn() -> bool,
     interrupted: bool,
 }
@@ -363,8 +442,15 @@ impl<'a> DecodeBudget<'a> {
     fn new(bytes: usize, stopped: &'a dyn Fn() -> bool) -> Self {
         Self {
             samples: bytes / size_of::<f32>(),
+            frame_limit: None,
             stopped,
             interrupted: false,
+        }
+    }
+
+    fn apply_frame_limit(&mut self, channels: usize) {
+        if let Some(frames) = self.frame_limit {
+            self.samples = self.samples.min(frames.saturating_mul(channels));
         }
     }
 
@@ -468,6 +554,7 @@ fn decode_wav(
     }
     let channels = spec.channels as usize;
     validate_decode_channels(channels, policy)?;
+    budget.apply_frame_limit(channels);
     let mut frames = Vec::new();
     let declared = reader.len() as usize;
     budget.check(declared)?;
@@ -524,6 +611,7 @@ fn decode_flac(
     }
     let channels = info.channels as usize;
     validate_decode_channels(channels, policy)?;
+    budget.apply_frame_limit(channels);
     let scale = 1.0 / (1i64 << (info.bits_per_sample - 1)) as f32;
     let mut frames = Vec::new();
     let declared = (info.samples.unwrap_or(0) as usize).saturating_mul(channels);
@@ -637,7 +725,7 @@ struct RawRegion {
     offset: Option<u64>,
     end: Option<u64>,
     tune: Option<f64>,
-    volume: Option<f64>,
+    gain: Option<f64>,
     amp_veltrack: Option<f64>,
     pan: Option<f64>,
     seq_position: Option<u32>,
@@ -677,7 +765,7 @@ impl RawRegion {
             offset,
             end,
             tune,
-            volume,
+            gain,
             amp_veltrack,
             pan,
             seq_position,
@@ -708,7 +796,18 @@ enum Section {
 ///
 /// `roots` are tried in order for relative sample paths. The first existing
 /// file wins. Missing paths and unsupported opcodes become diagnostics.
+/// An invalid numeric control returns its diagnostic in an empty patch.
 pub fn patch_from_sfz_text(text: &str, roots: &[PathBuf]) -> SamplerPatch {
+    try_patch_from_sfz_text(text, roots).unwrap_or_else(|error| SamplerPatch {
+        diagnostics: vec![error],
+        ..SamplerPatch::default()
+    })
+}
+
+fn try_patch_from_sfz_text(text: &str, roots: &[PathBuf]) -> Result<SamplerPatch, String> {
+    if text.len() > MAX_SFZ_BYTES {
+        return Err("SFZ text exceeds 4 MiB".into());
+    }
     let mut patch = SamplerPatch {
         sfz: Some(text.to_string()),
         ..SamplerPatch::default()
@@ -737,7 +836,7 @@ pub fn patch_from_sfz_text(text: &str, roots: &[PathBuf]) -> SamplerPatch {
                 Section::None => None,
             };
             match target {
-                Some(target) => apply_opcodes(line, target, &mut diagnostics, line_number),
+                Some(target) => apply_opcodes(line, target, &mut diagnostics, line_number)?,
                 None => diagnostics.push(format!(
                     "line {line_number}: opcodes outside a header ignored"
                 )),
@@ -763,17 +862,17 @@ pub fn patch_from_sfz_text(text: &str, roots: &[PathBuf]) -> SamplerPatch {
             "control" => {
                 // `<control>` only carries document defaults (sample paths).
                 control = RawRegion::default();
-                apply_opcodes(rest, &mut control, &mut diagnostics, line_number);
+                apply_opcodes(rest, &mut control, &mut diagnostics, line_number)?;
                 Section::Control
             }
             "global" => {
                 global = RawRegion::default();
-                apply_opcodes(rest, &mut global, &mut diagnostics, line_number);
+                apply_opcodes(rest, &mut global, &mut diagnostics, line_number)?;
                 Section::Global
             }
             "group" => {
                 group = RawRegion::default();
-                apply_opcodes(rest, &mut group, &mut diagnostics, line_number);
+                apply_opcodes(rest, &mut group, &mut diagnostics, line_number)?;
                 Section::Group
             }
             "region" => {
@@ -783,7 +882,7 @@ pub fn patch_from_sfz_text(text: &str, roots: &[PathBuf]) -> SamplerPatch {
                 region.sample = None;
                 region.sample_line = None;
                 region.region_line = line_number;
-                apply_opcodes(rest, &mut region, &mut diagnostics, line_number);
+                apply_opcodes(rest, &mut region, &mut diagnostics, line_number)?;
                 current = Some(region);
                 Section::Region
             }
@@ -805,22 +904,27 @@ pub fn patch_from_sfz_text(text: &str, roots: &[PathBuf]) -> SamplerPatch {
         );
     }
     patch.diagnostics.extend(diagnostics);
-    patch
+    Ok(patch)
 }
 
 /// Load a sidecar SFZ file. Relative sample paths resolve against the SFZ
 /// directory first, then `extra_roots`.
 pub fn patch_from_sfz_file(path: &Path, extra_roots: &[PathBuf]) -> Result<SamplerPatch, String> {
-    Ok(parse_sfz_file(path, &read_sfz(path)?, extra_roots))
+    parse_sfz_file(path, &read_sfz(path)?, extra_roots)
 }
 
-fn parse_sfz_file(path: &Path, text: &str, extra_roots: &[PathBuf]) -> SamplerPatch {
+fn parse_sfz_file(
+    path: &Path,
+    text: &str,
+    extra_roots: &[PathBuf],
+) -> Result<SamplerPatch, String> {
     let mut roots = Vec::with_capacity(extra_roots.len() + 1);
     if let Some(parent) = path.parent() {
         roots.push(parent.to_path_buf());
     }
     roots.extend(extra_roots.iter().cloned());
-    patch_from_sfz_text(text, &roots)
+    try_patch_from_sfz_text(text, &roots)
+        .map_err(|error| format!("SFZ '{}': {error}", path.display()))
 }
 
 fn read_sfz(path: &Path) -> Result<String, String> {
@@ -874,7 +978,6 @@ fn finish_region(
         ));
         return;
     }
-    let gain = raw.volume.map(|db| 10f64.powf(db / 20.0)).unwrap_or(1.0);
     let region = SampleRegion {
         sample,
         lokey,
@@ -893,7 +996,7 @@ fn finish_region(
         offset: raw.offset,
         end: raw.end,
         tune_cents: raw.tune.unwrap_or(0.0),
-        gain,
+        gain: raw.gain.unwrap_or(1.0),
         amp_veltrack: raw.amp_veltrack.unwrap_or(100.0).clamp(0.0, 100.0),
         pan: raw.pan.unwrap_or(0.0).clamp(-100.0, 100.0) / 100.0,
         seq_position: raw.seq_position,
@@ -906,7 +1009,7 @@ fn finish_region(
         ampeg: AmpEnvelope {
             attack: raw.ampeg_attack.unwrap_or(0.0).max(0.0),
             decay: raw.ampeg_decay.unwrap_or(0.0).max(0.0),
-            sustain: raw.ampeg_sustain.unwrap_or(1.0).clamp(0.0, 1.0),
+            sustain: raw.ampeg_sustain.unwrap_or(1.0),
             release: raw
                 .ampeg_release
                 .unwrap_or(DEFAULT_RELEASE_SECONDS)
@@ -944,7 +1047,7 @@ fn apply_opcodes(
     target: &mut RawRegion,
     diagnostics: &mut Vec<String>,
     line_number: usize,
-) {
+) -> Result<(), String> {
     let bytes = text.as_bytes();
     let mut index = 0usize;
     while index < bytes.len() {
@@ -961,7 +1064,11 @@ fn apply_opcodes(
             index += 1;
         }
         if key_start == index {
-            index += 1;
+            index += text[index..]
+                .chars()
+                .next()
+                .expect("remaining text")
+                .len_utf8();
             continue;
         }
         let key = text[key_start..index].to_ascii_lowercase();
@@ -1020,10 +1127,13 @@ fn apply_opcodes(
             }
             text[start..index].to_string()
         };
-        if let Err(message) = set_opcode(&key, &value, target, line_number) {
-            diagnostics.push(format!("line {line_number}: {message}"));
+        match set_opcode(&key, &value, target, line_number) {
+            Ok(Some(message)) => diagnostics.push(format!("line {line_number}: {message}")),
+            Ok(None) => {}
+            Err(message) => return Err(format!("line {line_number}: {key} {message}")),
         }
     }
+    Ok(())
 }
 
 fn set_opcode(
@@ -1031,28 +1141,36 @@ fn set_opcode(
     value: &str,
     region: &mut RawRegion,
     line_number: usize,
-) -> Result<(), String> {
-    let numeric = |value: &str| -> Result<f64, String> {
-        value
-            .trim()
-            .parse::<f64>()
-            .map_err(|_| format!("invalid number for '{key}': '{value}'"))
+) -> Result<Option<String>, String> {
+    let numeric = || finite_number(value);
+    let duration = || {
+        let seconds = numeric()?.max(0.0);
+        if seconds > MAX_ENVELOPE_SECONDS {
+            return Err(format!("exceeds {MAX_ENVELOPE_SECONDS} seconds"));
+        }
+        Ok(seconds)
     };
     match key {
         "sample" => {
             region.sample = Some(value.to_string());
             region.sample_line = Some(line_number);
         }
-        "key" => region.key = Some(note_value(value, key)?),
-        "lokey" => region.lokey = Some(note_value(value, key)?),
-        "hikey" => region.hikey = Some(note_value(value, key)?),
-        "lovel" => region.lovel = Some(velocity_value(value, key)?),
-        "hivel" => region.hivel = Some(velocity_value(value, key)?),
-        "pitch_keycenter" => region.pitch_keycenter = Some(note_number(value, key)?),
-        "loop_start" => region.loop_start = Some(frame_value(value, key)?),
-        "loop_end" => region.loop_end = Some(frame_value(value, key)?),
-        "offset" => region.offset = Some(frame_value(value, key)?),
-        "end" => region.end = Some(frame_value(value, key)?),
+        "key" => region.key = Some(note_value(value)?),
+        "lokey" => region.lokey = Some(note_value(value)?),
+        "hikey" => region.hikey = Some(note_value(value)?),
+        "lovel" => region.lovel = Some(velocity_value(value)?),
+        "hivel" => region.hivel = Some(velocity_value(value)?),
+        "pitch_keycenter" => {
+            let root = note_number(value)?;
+            if !(0.0..=127.0).contains(&root) {
+                return Err("must be within MIDI note range".into());
+            }
+            region.pitch_keycenter = Some(root);
+        }
+        "loop_start" => region.loop_start = Some(frame_value(value)?),
+        "loop_end" => region.loop_end = Some(exclusive_sfz_end(value)?),
+        "offset" => region.offset = Some(frame_value(value)?),
+        "end" => region.end = Some(exclusive_sfz_end(value)?),
         "loop_mode" => {
             region.loop_mode = Some(match value.trim().to_ascii_lowercase().as_str() {
                 "no_loop" => LoopMode::NoLoop,
@@ -1060,93 +1178,119 @@ fn set_opcode(
                 "loop_continuous" => LoopMode::LoopContinuous,
                 "loop_sustain" => LoopMode::LoopSustain,
                 "loop_pingpong" | "pingpong" => LoopMode::LoopPingPong,
-                other => return Err(format!("unsupported loop_mode '{other}'")),
+                other => return Ok(Some(format!("unsupported loop_mode '{other}'"))),
             })
         }
-        "tune" => region.tune = Some(numeric(value)?),
-        "volume" => region.volume = Some(numeric(value)?),
-        "amp_veltrack" => region.amp_veltrack = Some(numeric(value)?),
-        "pan" => region.pan = Some(numeric(value)?),
-        "seq_position" => region.seq_position = Some(frame_value(value, key)? as u32),
-        "seq_length" => region.seq_length = Some(frame_value(value, key)? as u32),
-        "group" => region.group = Some(frame_value(value, key)? as u32),
-        "off_by" => region.off_by = Some(frame_value(value, key)? as u32),
-        "ampeg_attack" => region.ampeg_attack = Some(numeric(value)?),
-        "ampeg_decay" => region.ampeg_decay = Some(numeric(value)?),
-        "ampeg_sustain" => region.ampeg_sustain = Some(numeric(value)?),
-        "ampeg_release" => region.ampeg_release = Some(numeric(value)?),
+        "tune" => {
+            let cents = numeric()?;
+            if cents.abs() > MAX_SAMPLE_TUNE_CENTS {
+                return Err(format!(
+                    "exceeds the {MAX_SAMPLE_TUNE_CENTS}-cent tuning limit"
+                ));
+            }
+            region.tune = Some(cents);
+        }
+        "volume" => {
+            let gain = 10f64.powf(numeric()? / 20.0);
+            if !valid_sample_gain(gain) {
+                return Err(format!(
+                    "exceeds the maximum linear gain of {MAX_SAMPLE_GAIN}"
+                ));
+            }
+            region.gain = Some(gain);
+        }
+        "amp_veltrack" => region.amp_veltrack = Some(numeric()?),
+        "pan" => region.pan = Some(numeric()?),
+        "seq_position" => region.seq_position = Some(integer_value(value)?),
+        "seq_length" => region.seq_length = Some(integer_value(value)?),
+        "group" => region.group = Some(integer_value(value)?),
+        "off_by" => region.off_by = Some(integer_value(value)?),
+        "ampeg_attack" => region.ampeg_attack = Some(duration()?),
+        "ampeg_decay" => region.ampeg_decay = Some(duration()?),
+        "ampeg_sustain" => region.ampeg_sustain = Some(numeric()?.clamp(0.0, 100.0) / 100.0),
+        "ampeg_release" => region.ampeg_release = Some(duration()?),
         "ampeg_release_shape" => {
-            let shape = numeric(value)?;
+            let shape = numeric()?;
             if !oc_device_schema::sampler::valid_release_shape(shape) {
-                return Err("ampeg_release_shape is outside its finite control range".into());
+                return Err("is outside its finite control range".into());
             }
             region.ampeg_release_shape = Some(shape);
         }
         "default_path" => region.default_path = Some(value.trim().to_string()),
-        _ => return Err(format!("unsupported opcode '{key}' ignored")),
+        _ => return Ok(Some(format!("unsupported opcode '{key}' ignored"))),
     }
-    Ok(())
+    Ok(None)
 }
 
-fn note_value(value: &str, key: &str) -> Result<u8, String> {
-    note_number(value, key).map(|note| note.round().clamp(0.0, 127.0) as u8)
-}
-
-fn velocity_value(value: &str, key: &str) -> Result<u8, String> {
+fn finite_number(value: &str) -> Result<f64, String> {
     value
         .trim()
         .parse::<f64>()
-        .map(|value| value.round().clamp(0.0, 127.0) as u8)
-        .map_err(|_| format!("invalid number for '{key}': '{value}'"))
+        .ok()
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| format!("requires a finite number, received '{value}'"))
 }
 
-fn frame_value(value: &str, key: &str) -> Result<u64, String> {
-    value
-        .trim()
-        .parse::<f64>()
-        .map(|value| value.max(0.0).round() as u64)
-        .map_err(|_| format!("invalid frame number for '{key}': '{value}'"))
+fn valid_sample_gain(gain: f64) -> bool {
+    (0.0..=MAX_SAMPLE_GAIN).contains(&gain)
+}
+
+fn note_value(value: &str) -> Result<u8, String> {
+    note_number(value).map(|note| note.round().clamp(0.0, 127.0) as u8)
+}
+
+fn velocity_value(value: &str) -> Result<u8, String> {
+    finite_number(value).map(|value| value.round().clamp(0.0, 127.0) as u8)
+}
+
+fn frame_value(value: &str) -> Result<u64, String> {
+    finite_number(value).map(|value| value.max(0.0).round() as u64)
+}
+
+// SFZ includes the end frame. Native regions use half-open frame ranges.
+fn exclusive_sfz_end(value: &str) -> Result<u64, String> {
+    let frame = finite_number(value)?;
+    if frame < 0.0 {
+        return Err("requires a nonnegative frame".into());
+    }
+    (frame.round() as u64)
+        .checked_add(1)
+        .ok_or_else(|| "is too large".into())
+}
+
+fn integer_value(value: &str) -> Result<u32, String> {
+    u32::try_from(frame_value(value)?).map_err(|_| "is outside the group or sequence range".into())
 }
 
 /// Parse either a MIDI number or a scientific note name (`C4`, `A#3`, `Bb2`).
-fn note_number(value: &str, key: &str) -> Result<f64, String> {
+fn note_number(value: &str) -> Result<f64, String> {
     let value = value.trim();
     if let Ok(number) = value.parse::<f64>() {
-        return Ok(number);
+        return if number.is_finite() {
+            Ok(number)
+        } else {
+            Err("requires a finite MIDI note".into())
+        };
     }
-    let bytes = value.as_bytes();
-    if bytes.is_empty() {
-        return Err(format!("invalid note for '{key}': '{value}'"));
-    }
-    let semitone = match bytes[0].to_ascii_uppercase() {
-        b'C' => 0,
-        b'D' => 2,
-        b'E' => 4,
-        b'F' => 5,
-        b'G' => 7,
-        b'A' => 9,
-        b'B' => 11,
-        _ => return Err(format!("invalid note for '{key}': '{value}'")),
+    let semitone = match value.as_bytes().first().map(u8::to_ascii_uppercase) {
+        Some(b'C') => 0,
+        Some(b'D') => 2,
+        Some(b'E') => 4,
+        Some(b'F') => 5,
+        Some(b'G') => 7,
+        Some(b'A') => 9,
+        Some(b'B') => 11,
+        _ => return Err(format!("has invalid note '{value}'")),
     };
-    let mut index = 1usize;
-    let mut accidental = 0i32;
-    if index < bytes.len() {
-        match bytes[index] {
-            b'#' => {
-                accidental = 1;
-                index += 1;
-            }
-            b'b' => {
-                accidental = -1;
-                index += 1;
-            }
-            _ => {}
-        }
-    }
-    let octave = value[index..]
+    let (accidental, octave) = match value.as_bytes().get(1) {
+        Some(b'#') => (1, &value[2..]),
+        Some(b'b') => (-1, &value[2..]),
+        _ => (0, &value[1..]),
+    };
+    let octave = octave
         .parse::<i32>()
-        .map_err(|_| format!("invalid note octave for '{key}': '{value}'"))?;
-    Ok(((octave + 1) * 12 + semitone + accidental) as f64)
+        .map_err(|_| format!("has invalid note octave '{value}'"))?;
+    Ok((f64::from(octave) + 1.0) * 12.0 + f64::from(semitone + accidental))
 }
 
 /// Resolve a region sample, trying the `<control> default_path` prefix first.
@@ -1267,21 +1411,21 @@ pub fn patch_from_params_in(
         extra_roots.push(resolve(extra));
     }
 
-    let mut patch = if let Some(text) = string("sampler.sfz_text") {
+    let mut patch = if let Some(text) = string(oc_device_schema::sampler::SFZ_TEXT) {
         let mut roots = Vec::new();
         if let Some(root) = root {
             roots.push(root.to_path_buf());
         }
         roots.extend(extra_roots.iter().cloned());
-        patch_from_sfz_text(text, &roots)
-    } else if let Some(file) = string("sampler.sfz_file") {
+        try_patch_from_sfz_text(text, &roots)?
+    } else if let Some(file) = string(oc_device_schema::sampler::SFZ_FILE) {
         let path = resolve(file);
         let text = match sources.entry(path.clone()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => entry.insert(read_sfz(&path)?),
         };
-        parse_sfz_file(&path, text, &extra_roots)
-    } else if let Some(file) = string("sampler.sample_file") {
+        parse_sfz_file(&path, text, &extra_roots)?
+    } else if let Some(file) = string(oc_device_schema::sampler::SAMPLE_FILE) {
         let sample = resolve(file);
         if !sample.exists() {
             return Err(format!(
@@ -1334,8 +1478,10 @@ pub fn patch_from_params_in(
                 .into(),
         );
     };
-    patch.gain = number("sampler.gain").unwrap_or(1.0).max(0.0);
-    patch.pan = number("sampler.pan").unwrap_or(0.0).clamp(-1.0, 1.0);
+    patch.gain = number("sampler.gain").unwrap_or(1.0);
+    patch.pan = number("sampler.pan").unwrap_or(0.0);
+    patch.validate_audio_controls()?;
+    patch.pan = patch.pan.clamp(-1.0, 1.0);
     Ok(patch)
 }
 
@@ -1417,7 +1563,6 @@ struct SampleVoice {
     env_stage: EnvStage,
     release_ramp: ReleaseRamp,
     key_down: bool,
-    group: Option<u32>,
     age: u64,
     finished: bool,
 }
@@ -1561,11 +1706,7 @@ impl Sampler {
         if stopped() {
             return Ok(None);
         }
-        if patch.regions.iter().any(|region| {
-            !oc_device_schema::sampler::valid_release_shape(region.ampeg.release_shape)
-        }) {
-            return Err("sampler release shape is outside its finite control range".into());
-        }
+        patch.validate_audio_controls()?;
         for diagnostic in &patch.diagnostics {
             log::warn!("builtin.sampler: {diagnostic}");
         }
@@ -1657,7 +1798,7 @@ impl Sampler {
                 seq_position: spec.seq_position,
                 seq_length: spec.seq_length,
                 unison: spec.unison.max(1),
-                unison_detune_cents: spec.unison_detune_cents.max(0.0),
+                unison_detune_cents: spec.unison_detune_cents,
                 unison_width: spec.unison_width.clamp(0.0, 1.0),
                 envelope: spec.ampeg,
             });
@@ -1668,7 +1809,7 @@ impl Sampler {
         Ok(Some(Self {
             regions,
             voices: Vec::with_capacity(MAX_VOICES),
-            gain: patch.gain.max(0.0),
+            gain: patch.gain,
             mono: patch.mono,
             velocity_curve: patch.velocity_curve,
             pan: patch.pan.clamp(-1.0, 1.0),
@@ -1738,6 +1879,7 @@ impl Sampler {
         };
         // Pass 2 applies the sequence predicate before starting voices so late
         // round-robin or unconditional layers are never dropped before stealing.
+        let onset_age = self.age;
         for index in 0..self.regions.len() {
             let region = &self.regions[index];
             if note < region.lokey || note > region.hikey {
@@ -1751,11 +1893,19 @@ impl Sampler {
             {
                 continue;
             }
-            self.start_voice(channel, note, velocity_gain, index, owner);
+            self.start_voice(channel, note, velocity_gain, index, owner, onset_age);
         }
     }
 
-    fn start_voice(&mut self, channel: u8, note: u8, velocity_gain: f64, index: usize, owner: u64) {
+    fn start_voice(
+        &mut self,
+        channel: u8,
+        note: u8,
+        velocity_gain: f64,
+        index: usize,
+        owner: u64,
+        onset_age: u64,
+    ) {
         let region = &self.regions[index];
         let velocity = match self.velocity_curve {
             VelocityCurve::Linear => 1.0 - (1.0 - velocity_gain) * (region.amp_veltrack / 100.0),
@@ -1764,16 +1914,20 @@ impl Sampler {
         let base_ratio =
             2f64.powf((f64::from(note) - region.root + region.tune_cents / 100.0) / 12.0);
         let envelope = region.envelope;
-        let group = region.group;
-        let off_by = region.off_by;
         let asset_rate = region.sample.rate;
         let start = region.start as f64;
         let voices = region.unison.clamp(1, MAX_UNISON_VOICES);
         let detune = region.unison_detune_cents;
         let width = region.unison_width;
-        if let Some(off_by) = off_by {
-            self.voices
-                .retain(|voice| voice.group != Some(off_by) || voice.finished);
+        if let Some(group) = region.group.filter(|group| *group != 0) {
+            let newest_age = self.age;
+            let started_at_onset = newest_age.wrapping_sub(onset_age);
+            // All layers of one note belong to the same onset. Only voices
+            // already sounding before it can be choked by this trigger group.
+            self.voices.retain(|voice| {
+                newest_age.wrapping_sub(voice.age) < started_at_onset
+                    || self.regions[voice.region].off_by != Some(group)
+            });
         }
         let unison_gain = sample_unison_voice_gain(voices);
         for voice_index in 0..voices {
@@ -1797,7 +1951,6 @@ impl Sampler {
                 env_stage: EnvStage::Attack,
                 release_ramp: ReleaseRamp::default(),
                 key_down: true,
-                group,
                 age: self.age,
                 finished: false,
             };
@@ -1806,6 +1959,9 @@ impl Sampler {
                 self.sample_rate,
                 self.pitch_bend[channel as usize],
             );
+            if region.looping(&voice) {
+                region.fold_loop_position(&mut voice);
+            }
             if self.voices.len() < MAX_VOICES {
                 self.voices.push(voice);
                 continue;
@@ -1825,10 +1981,18 @@ impl Sampler {
 
     /// Release a note on a channel.
     pub fn note_off(&mut self, channel: u8, note: u8) {
+        self.release_keys(channel, Some(note));
+    }
+
+    fn release_keys(&mut self, channel: u8, note: Option<u8>) {
         let channel = channel.min(15);
         let sustain = self.sustain[channel as usize];
+        let sample_rate = f64::from(self.sample_rate.max(1));
         for voice in &mut self.voices {
-            if voice.channel != channel || voice.note != note || !voice.key_down {
+            if voice.channel != channel
+                || note.is_some_and(|note| voice.note != note)
+                || !voice.key_down
+            {
                 continue;
             }
             let one_shot = self.regions[voice.region].loop_mode == LoopMode::OneShot;
@@ -1839,7 +2003,7 @@ impl Sampler {
             if sustain {
                 voice.key_down = false;
             } else {
-                voice.release(f64::from(self.sample_rate.max(1)));
+                voice.release(sample_rate);
             }
         }
     }
@@ -1887,15 +2051,9 @@ impl Sampler {
         self.age = 0;
     }
 
-    /// Release every voice on a channel.
+    /// Release every held key on a channel, respecting the sustain pedal.
     pub fn all_notes_off(&mut self, channel: u8) {
-        let channel = channel.min(15);
-        let sample_rate = f64::from(self.sample_rate.max(1));
-        for voice in &mut self.voices {
-            if voice.channel == channel {
-                voice.release(sample_rate);
-            }
-        }
+        self.release_keys(channel, None);
     }
 
     /// Stop every voice on a channel immediately.
@@ -1922,6 +2080,10 @@ impl Sampler {
             } => match controller {
                 64 => self.set_sustain(*channel, *value >= 64),
                 120 => self.all_sound_off(*channel),
+                121 => {
+                    self.set_sustain(*channel, false);
+                    self.set_pitch_bend(*channel, 0);
+                }
                 123 => self.all_notes_off(*channel),
                 _ => {}
             },
@@ -2039,13 +2201,49 @@ impl SampleVoice {
 }
 
 impl RuntimeRegion {
-    fn looping(&self, key_down: bool) -> bool {
+    fn looping(&self, voice: &SampleVoice) -> bool {
         self.loop_end > self.loop_start
             && match self.loop_mode {
                 LoopMode::NoLoop | LoopMode::OneShot => false,
                 LoopMode::LoopContinuous | LoopMode::LoopPingPong => true,
-                LoopMode::LoopSustain => key_down,
+                // A pedal-held note has released its physical key, but its
+                // envelope gate stays open until it enters release.
+                LoopMode::LoopSustain => voice.env_stage != EnvStage::Release,
             }
+    }
+
+    #[inline]
+    fn fold_loop_position(&self, voice: &mut SampleVoice) {
+        let start = self.loop_start as f64;
+        let end = self.loop_end as f64;
+        if self.loop_mode == LoopMode::LoopPingPong {
+            // The exclusive end is outside the loop. Reflect at the last
+            // included sample, keeping even multi-span steps inside the loop.
+            let last = end - 1.0;
+            if (voice.reverse && voice.position < start)
+                || (!voice.reverse && voice.position > last)
+            {
+                let span = last - start;
+                if span == 0.0 {
+                    voice.position = start;
+                    voice.reverse = false;
+                    return;
+                }
+                let period = 2.0 * span;
+                let offset = voice.position - start;
+                let phase = if voice.reverse { -offset } else { offset };
+                let folded = phase.rem_euclid(period);
+                voice.reverse = folded > span;
+                voice.position = start
+                    + if voice.reverse {
+                        period - folded
+                    } else {
+                        folded
+                    };
+            }
+        } else if voice.position >= end {
+            voice.position = start + (voice.position - end) % (end - start);
+        }
     }
 }
 
@@ -2063,56 +2261,56 @@ fn render_sample_voice(
         return None;
     }
     let region = &regions[voice.region];
-    let looping = region.looping(voice.key_down);
+    let looping = region.looping(voice);
     // Loop wrapping owns the endpoint while a loop is active. The decoded
     // sample end terminates only a non-looping or released sustain voice.
     if !looping && voice.position >= region.end as f64 {
         voice.finished = true;
         return None;
     }
-    if looping {
-        if region.loop_mode == LoopMode::LoopPingPong {
-            // Reflect at each edge instead of wrapping, so the scan keeps the
-            // edge sample and reverses without a click.
-            let start = region.loop_start as f64;
-            let end = region.loop_end as f64;
-            if voice.reverse && voice.position <= start {
-                voice.position = start + (start - voice.position);
-                voice.reverse = false;
-            } else if !voice.reverse && voice.position >= end {
-                voice.position = end - (voice.position - end);
-                voice.reverse = true;
-            }
-        } else if voice.position >= region.loop_end as f64 {
-            let loop_length = region.loop_end - region.loop_start;
-            let over = voice.position - region.loop_end as f64;
-            voice.position = region.loop_start as f64 + over % loop_length as f64;
-        }
-    }
-    let last_frame = if looping {
-        region.sample.frame_count().saturating_sub(1)
+    let (last_frame, loop_head) = if looping {
+        (
+            region.loop_end as usize - 1,
+            (region.loop_mode != LoopMode::LoopPingPong).then_some(region.loop_start as usize),
+        )
     } else {
         // A fractional read at a slice boundary must stay in the same slice.
-        region.end.saturating_sub(1) as usize
+        (region.end.saturating_sub(1) as usize, None)
     };
-    let sample = read_stereo_through(&region.sample, voice.position, last_frame);
+    let sample = read_stereo_through(&region.sample, voice.position, last_frame, loop_head);
     let step = voice.increment();
     voice.position += if voice.reverse { -step } else { step };
+    if looping {
+        region.fold_loop_position(voice);
+    }
     Some(VoiceMix::new(region, voice, gain, pan, mono).scale(sample, voice.env_level))
 }
 
 /// Linearly interpolate a decoded sample at `position`.
 pub fn read_stereo(sample: &DecodedSample, position: f64) -> (f64, f64) {
-    read_stereo_through(sample, position, sample.frame_count().saturating_sub(1))
+    read_stereo_through(
+        sample,
+        position,
+        sample.frame_count().saturating_sub(1),
+        None,
+    )
 }
 
-fn read_stereo_through(sample: &DecodedSample, position: f64, last: usize) -> (f64, f64) {
+fn read_stereo_through(
+    sample: &DecodedSample,
+    position: f64,
+    last: usize,
+    loop_head: Option<usize>,
+) -> (f64, f64) {
     let position = position.max(0.0);
     let frame = position.floor() as usize;
-    let next = frame + 1;
     let fraction = position - frame as f64;
     let frame = frame.min(last);
-    let next = next.min(last);
+    let next = if frame < last {
+        frame + 1
+    } else {
+        loop_head.unwrap_or(last)
+    };
     let left = voice_mix::interpolate(sample.at(frame, 0), sample.at(next, 0), fraction);
     if sample.channels <= 1 {
         (left, left)
@@ -2205,7 +2403,7 @@ impl Sampler {
                     continue;
                 }
                 let region = &self.regions[voice.region];
-                if !region.looping(voice.key_down)
+                if !region.looping(voice)
                     && !voice.reverse
                     && matches!(region.sample.channels, 1 | 2)
                 {
@@ -3316,25 +3514,287 @@ default_path=Upright Piano Samples/\n\
     }
 
     #[test]
-    fn off_by_chokes_the_tagged_group() {
+    fn off_by_chokes_prior_receivers_of_a_group_and_keeps_onset_layers() {
         let dir = TempDir::new("choke");
-        let path = dir.join("choke.wav");
-        write_tone(&path, 220.0, 44_100, 0.8);
-        let mut region = region(path, 0, 127);
-        region.group = Some(7);
-        region.loop_mode = LoopMode::LoopContinuous;
-        region.loop_start = Some(0);
-        region.loop_end = Some(44_000);
-        let mut choker = region.clone();
-        choker.off_by = Some(7);
-        let mut sampler = Sampler::from_patch(&patch_with_regions(vec![region, choker])).unwrap();
-        sampler.note_on(0, 60, 100);
-        for _ in 0..100 {
-            sampler.next_stereo(44_100);
+        write_loop_fixture(&dir.join("choke.wav"), &[0.125]);
+        let sfz = "<global> loop_mode=loop_continuous amp_veltrack=0\n\
+            <region> key=60 off_by=7 sample=choke.wav\n\
+            <region> key=62 off_by=7 sample=choke.wav\n\
+            <region> key=62 group=7 lovel=96 sample=choke.wav";
+        let patch = patch_from_sfz_text(sfz, std::slice::from_ref(&dir.0));
+        let mut native: SamplerPatch =
+            serde_json::from_slice(&serde_json::to_vec(&patch).unwrap()).unwrap();
+        native.sfz = None;
+        for patch in [&patch, &native] {
+            let mut sampler = Sampler::from_patch(patch).unwrap();
+            let operations = crate::test_alloc::operations(|| {
+                // The sequence comparison also holds when the voice-age counter wraps.
+                sampler.age = u64::MAX - 1;
+                sampler.note_on(1, 60, 100);
+                assert_eq!(sampler.next_stereo(8000), [0.125; 2]);
+                sampler.note_on(0, 62, 80);
+                assert_eq!(sampler.next_stereo(8000), [0.25; 2]);
+                sampler.note_on(0, 62, 100);
+                assert_eq!(sampler.next_stereo(8000), [0.25; 2]);
+                assert!(sampler.voices.iter().all(|voice| voice.note == 62));
+
+                // A receiver is never itself a choke trigger.
+                sampler.reset();
+                sampler.note_on(0, 62, 100);
+                sampler.note_on(1, 60, 100);
+                assert_eq!(sampler.next_stereo(8000), [0.375; 2]);
+            });
+            assert_eq!(operations, 0);
         }
-        sampler.note_on(0, 64, 100);
-        // After the second note-on the first voice is choked and one remains.
-        assert_eq!(sampler.voices.len(), 1);
+    }
+
+    fn write_loop_fixture(path: &Path, values: &[f32]) {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 8000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::create(path, spec).unwrap();
+        for &value in values {
+            writer.write_sample(value).unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+
+    #[test]
+    fn sfz_sustain_percent_is_converted_once_and_preserves_native_fractions() {
+        let dir = TempDir::new("sfz-sustain-percent");
+        write_loop_fixture(&dir.join("hold.wav"), &[0.5]);
+        let path = dir.join("hold.sfz");
+        for (percent, expected) in [(0.0, 0.0), (0.5, 0.005), (50.0, 0.5), (100.0, 1.0)] {
+            std::fs::write(&path, format!("<region> key=60 sample=hold.wav loop_mode=loop_continuous ampeg_sustain={percent}")).unwrap();
+            let sfz = patch_from_sfz_file(&path, &[]).unwrap();
+            assert_eq!(sfz.regions[0].ampeg.sustain, expected);
+            let native: SamplerPatch =
+                serde_json::from_slice(&serde_json::to_vec(&sfz).unwrap()).unwrap();
+            let mut explicit = region(dir.join("hold.wav"), 60, 60);
+            explicit.loop_mode = LoopMode::LoopContinuous;
+            explicit.ampeg.sustain = expected;
+            for patch in [sfz, native, patch_with_regions(vec![explicit])] {
+                let mut sampler = Sampler::from_patch(&patch).unwrap();
+                sampler.note_on(0, 60, 127);
+                assert_eq!(sampler.next_stereo(8000), [0.5; 2]);
+                assert_eq!(sampler.next_stereo(8000), [expected as f32 * 0.5; 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn fractional_loop_seams_stay_inside_sfz_and_native_loop_ranges() {
+        let dir = TempDir::new("loop-fraction");
+        let source = dir.join("loop.wav");
+        write_loop_fixture(&source, &[0.75, 0.75, 0.125, 0.375, 0.625, 0.875]);
+        let patch = patch_from_sfz_text(
+            "<region> key=60 sample=loop.wav loop_mode=loop_continuous offset=2 loop_start=2 loop_end=4 end=4",
+            std::slice::from_ref(&dir.0),
+        );
+        assert_eq!(patch.regions[0].loop_end, Some(5));
+        assert_eq!(patch.regions[0].end, Some(5));
+        let native: SamplerPatch =
+            serde_json::from_slice(&serde_json::to_vec(&patch).unwrap()).unwrap();
+        for patch in [patch, native] {
+            for (rate, expected) in [
+                (8000, [0.125, 0.375, 0.625, 0.125, 0.375, 0.625, 0.125]),
+                (16000, [0.125, 0.25, 0.375, 0.5, 0.625, 0.375, 0.125]),
+            ] {
+                let mut scalar = Sampler::from_patch(&patch).unwrap();
+                scalar.note_on(0, 60, 127);
+                assert_eq!(expected.map(|_| scalar.next_stereo(rate)[0]), expected);
+                let mut split = Sampler::from_patch(&patch).unwrap();
+                split.note_on(0, 60, 127);
+                let mut output = [0.0; 14];
+                split.render_event_window(&[], 0, &mut output[..10], rate);
+                split.render_event_window(&[], 5, &mut output[10..], rate);
+                for (actual, expected) in output.chunks_exact(2).zip(expected) {
+                    assert_eq!(actual, [expected; 2]);
+                }
+            }
+        }
+        let mut explicit = region(source, 60, 60);
+        explicit.offset = Some(2);
+        explicit.loop_start = Some(2);
+        explicit.loop_end = Some(4);
+        explicit.loop_mode = LoopMode::LoopContinuous;
+        let mut sampler = Sampler::from_patch(&patch_with_regions(vec![explicit])).unwrap();
+        sampler.note_on(0, 60, 127);
+        assert_eq!(
+            [(); 4].map(|_| sampler.next_stereo(8000)[0]),
+            [0.125, 0.375, 0.125, 0.375]
+        );
+    }
+
+    #[test]
+    fn sfz_end_includes_the_final_frame_and_native_end_stays_exclusive() {
+        let dir = TempDir::new("sfz-end");
+        let source = dir.join("slice.wav");
+        write_loop_fixture(&source, &[0.125, 0.375, 0.625, 0.875]);
+        for (end, expected) in [(0, [0.125, 0.0, 0.0, 0.0]), (2, [0.125, 0.375, 0.625, 0.0])] {
+            let patch = patch_from_sfz_text(
+                &format!("<region> key=60 sample=slice.wav end={end}"),
+                std::slice::from_ref(&dir.0),
+            );
+            assert_eq!(patch.regions[0].end, Some(end + 1));
+            let mut sampler = Sampler::from_patch(&patch).unwrap();
+            sampler.note_on(0, 60, 127);
+            assert_eq!(expected.map(|_| sampler.next_stereo(8000)[0]), expected);
+        }
+
+        let mut native = region(source, 60, 60);
+        native.end = Some(2);
+        let mut sampler = Sampler::from_patch(&patch_with_regions(vec![native])).unwrap();
+        sampler.note_on(0, 60, 127);
+        assert_eq!(
+            [(); 4].map(|_| sampler.next_stereo(8000)[0]),
+            [0.125, 0.375, 0.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn large_ping_pong_steps_fold_each_turn_and_keep_single_frame_loops() {
+        let dir = TempDir::new("large-ping-pong");
+        write_loop_fixture(
+            &dir.join("loop.wav"),
+            &[0.75, 0.75, 0.125, 0.375, 0.625, 0.875],
+        );
+        for (end, expected) in [(4, [0.125, 0.375, 0.625, 0.375]), (2, [0.125; 4])] {
+            let patch = patch_from_sfz_text(
+                &format!(
+                    "<region> key=60 sample=loop.wav loop_mode=loop_pingpong offset=2 loop_start=2 loop_end={end}"
+                ),
+                std::slice::from_ref(&dir.0),
+            );
+            let mut sampler = Sampler::from_patch(&patch).unwrap();
+            sampler.note_on(0, 60, 127);
+            for value in expected.into_iter().cycle().take(200) {
+                assert_eq!(sampler.next_stereo(1600), [value; 2]);
+                let voice = &sampler.voices[0];
+                assert!((2.0..=f64::from(end)).contains(&voice.position));
+            }
+        }
+    }
+
+    #[test]
+    fn pedal_holds_sustain_loops_until_release_or_reset_controllers() {
+        use crate::MidiMessage::{ControlChange, NoteOff, NoteOn};
+
+        let dir = TempDir::new("pedal-loop");
+        write_loop_fixture(&dir.join("hold.wav"), &[0.5; 4]);
+        write_loop_fixture(&dir.join("other.wav"), &[0.125; 4]);
+        let patch = patch_from_sfz_text(
+            "<global> loop_mode=loop_sustain\n<region> key=60 sample=hold.wav\n<region> key=61 sample=other.wav",
+            std::slice::from_ref(&dir.0),
+        );
+        let cc = |channel, controller, value| ControlChange {
+            channel,
+            controller,
+            value,
+        };
+        for (key_release, pedal_release) in [
+            (
+                NoteOff {
+                    channel: 0,
+                    note: 60,
+                },
+                cc(0, 64, 0),
+            ),
+            (cc(0, 123, 0), cc(0, 121, 0)),
+        ] {
+            let mut sampler = Sampler::from_patch(&patch).unwrap();
+            let operations = crate::test_alloc::operations(|| {
+                sampler.send_midi(&cc(0, 64, 127));
+                sampler.send_midi(&cc(1, 64, 127));
+                sampler.send_midi(&NoteOn {
+                    channel: 0,
+                    note: 60,
+                    velocity: 127,
+                });
+                sampler.send_midi(&NoteOn {
+                    channel: 1,
+                    note: 61,
+                    velocity: 127,
+                });
+                for _ in 0..5 {
+                    assert_eq!(sampler.next_stereo(8000), [0.625; 2]);
+                }
+                sampler.send_midi(&key_release);
+                sampler.send_midi(&NoteOff {
+                    channel: 1,
+                    note: 61,
+                });
+                for _ in 0..100 {
+                    assert_eq!(sampler.next_stereo(8000), [0.625; 2]);
+                }
+                sampler.send_midi(&pedal_release);
+                for _ in 0..8 {
+                    sampler.next_stereo(8000);
+                }
+                assert_eq!(sampler.next_stereo(8000), [0.125; 2]);
+                sampler.send_midi(&cc(1, 120, 0));
+                assert_eq!(sampler.next_stereo(8000), [0.0; 2]);
+            });
+            assert_eq!(operations, 0);
+        }
+    }
+
+    #[test]
+    fn sfz_rejects_invalid_audio_controls_with_an_opcode_and_line() {
+        let dir = TempDir::new("sfz-validation");
+        write_loop_fixture(&dir.join("good.wav"), &[0.25]);
+        let file = dir.join("invalid.sfz");
+        for (opcode, value) in [
+            ("volume", "NaN"),
+            ("volume", "inf"),
+            ("volume", "60"),
+            ("pan", "-inf"),
+            ("pitch_keycenter", "NaN"),
+            ("tune", "1e300"),
+            ("ampeg_sustain", "NaN"),
+            ("ampeg_decay", "inf"),
+            ("ampeg_release", "1e20"),
+            ("loop_end", "18446744073709551615"),
+            ("end", "18446744073709551615"),
+            ("end", "-1"),
+        ] {
+            let text = format!(
+                "<region> key=60 sample=good.wav\n<region> key=61 sample=good.wav\n{opcode}={value}\n"
+            );
+            std::fs::write(&file, &text).unwrap();
+            let sidecar = patch_from_sfz_file(&file, &[]).unwrap_err();
+            assert!(sidecar.contains(&format!("line 3: {opcode}")), "{sidecar}");
+            let params = [("sampler.sfz_text".into(), ParamValue::String(text.clone()))];
+            let inline = patch_from_params(&params, Some(&dir.0)).unwrap_err();
+            assert!(inline.starts_with(&format!("line 3: {opcode}")), "{inline}");
+            let embedded = patch_from_sfz_text(&text, std::slice::from_ref(&dir.0));
+            assert!(embedded.regions.is_empty());
+            assert_eq!(embedded.diagnostics, [inline]);
+        }
+
+        let playable = "<region> key=60 sample=good.wav volume=6";
+        let good = patch_from_sfz_text(playable, std::slice::from_ref(&dir.0));
+        let mut sampler = Sampler::from_patch(&good).unwrap();
+        sampler.note_on(0, 60, 127);
+        assert_eq!(
+            sampler.next_stereo(8000),
+            [(10f64.powf(0.3) * 0.25) as f32; 2]
+        );
+
+        let mut native = good;
+        native.regions.push(native.regions[0].clone());
+        native.regions[1].gain = MAX_SAMPLE_GAIN * 2.0;
+        let mut pool = SamplePool::default();
+        assert!(
+            Sampler::from_patch_in(&native, &mut pool)
+                .err()
+                .unwrap()
+                .contains("region gain")
+        );
+        assert_eq!(pool.resident_bytes(), 0);
     }
 
     /// Step WAV: 0.2 for the first half, 0.8 for the second.

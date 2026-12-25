@@ -5,25 +5,31 @@ pub(crate) mod polyphase;
 
 /// Taps in the base-rate decimator.
 const TAPS: usize = 65;
+const PHASES: usize = 4;
+/// Whole base-rate groups needed to hold the high-rate decimator window.
+const SHAPED_GROUPS: usize = TAPS.div_ceil(PHASES);
 /// Base-rate samples kept; the longest interpolation branch walks back this far.
 const HISTORY: usize = 17;
 /// Input taps of the longest polyphase branch.
-const PHASE_TAPS: usize = TAPS.div_ceil(4);
+const PHASE_TAPS: usize = TAPS.div_ceil(PHASES);
 /// Taps every interpolation branch carries; only phase 0 carries `PHASE_TAPS`.
 const SHARED_TAPS: usize = PHASE_TAPS - 1;
 /// Partial sums per channel in the decimator dot product.
 const DOWN_CHAINS: usize = 8;
 pub(crate) const LATENCY: usize = 16; // two 32-high-rate-sample FIR group delays / 4
+/// Oldest contributing input frame relative to the uncompensated wet output.
+pub(crate) const MAX_INPUT_LAG: usize = (2 * (TAPS - 1)) / 4;
 
 pub(crate) struct Oversampler4x {
     coefficients: [f64; TAPS],
-    /// Phase-major upsample branches, `4 * coefficients[phase + 4 * k]` so the
-    /// interpolation gain folds into the tap. Exact: 4 is a power of two.
-    up: [[f64; PHASE_TAPS]; 4],
+    /// Tap-major upsample branches, with each phase's interpolation gain
+    /// folded into its coefficient. Exact: the phase count is a power of two.
+    up: [[f64; PHASES]; SHARED_TAPS],
+    up_oldest: f64,
     /// History kept doubled as a mirror, so a tap walks back from the write head
     /// without a modulo and without a bounds check.
-    input: [[f64; 2 * HISTORY]; 2],
-    shaped: [[f64; 2 * TAPS]; 2],
+    input: [[f64; 2]; 2 * HISTORY],
+    shaped: [[[f64; 2]; PHASES]; 2 * SHAPED_GROUPS],
     input_pos: usize,
     shaped_pos: usize,
 }
@@ -45,18 +51,15 @@ impl Oversampler4x {
         for value in &mut coefficients {
             *value /= sum;
         }
-        let mut up = [[0.0; PHASE_TAPS]; 4];
-        for (phase, branch) in up.iter_mut().enumerate() {
-            let taps = (TAPS - phase).div_ceil(4);
-            for (k, coefficient) in branch.iter_mut().take(taps).enumerate() {
-                *coefficient = coefficients[phase + 4 * k] * 4.0;
-            }
-        }
+        let up = std::array::from_fn(|tap| {
+            std::array::from_fn(|phase| coefficients[phase + PHASES * tap] * PHASES as f64)
+        });
         Self {
             coefficients,
             up,
-            input: [[0.0; 2 * HISTORY]; 2],
-            shaped: [[0.0; 2 * TAPS]; 2],
+            up_oldest: coefficients[TAPS - 1] * PHASES as f64,
+            input: [[0.0; 2]; 2 * HISTORY],
+            shaped: [[[0.0; 2]; PHASES]; 2 * SHAPED_GROUPS],
             input_pos: 0,
             shaped_pos: 0,
         }
@@ -78,47 +81,28 @@ impl Oversampler4x {
     where
         F: FnMut([f64; 2]) -> [f64; 2],
     {
-        for (channel, &value) in frame.iter().enumerate() {
-            self.input[channel][self.input_pos] = value;
-            self.input[channel][self.input_pos + HISTORY] = value;
-        }
-        let head = self.input_pos + HISTORY;
-        // Each branch adds its taps in the order the four separate loops did, so
-        // this pass changes no sum.
-        let mut branches = [[0.0; 2]; 4];
-        for tap in 0..SHARED_TAPS {
-            let left = self.input[0][head - tap];
-            let right = self.input[1][head - tap];
-            for (branch, sum) in branches.iter_mut().enumerate() {
-                let coefficient = self.up[branch][tap];
-                sum[0] += coefficient * left;
-                sum[1] += coefficient * right;
-            }
-        }
-        let left = self.input[0][head - SHARED_TAPS];
-        let right = self.input[1][head - SHARED_TAPS];
-        branches[0][0] += self.up[0][SHARED_TAPS] * left;
-        branches[0][1] += self.up[0][SHARED_TAPS] * right;
+        self.input[self.input_pos] = frame;
+        self.input[self.input_pos + HISTORY] = frame;
+        let window: &[[f64; 2]; HISTORY] = self.input[self.input_pos + 1..][..HISTORY]
+            .try_into()
+            .unwrap();
+        let mut branches = interpolate(window[1..].try_into().unwrap(), &self.up);
+        let [left, right] = window[0];
+        branches[0][0] += self.up_oldest * left;
+        branches[0][1] += self.up_oldest * right;
 
-        let mut wet = [0.0; 2];
-        for (phase, branch) in branches.into_iter().enumerate() {
-            let shaped = shape(branch);
-            for (channel, &value) in shaped.iter().enumerate() {
-                self.shaped[channel][self.shaped_pos] = value;
-                self.shaped[channel][self.shaped_pos + TAPS] = value;
-            }
-            if phase == 0 {
-                wet = dot2::<CHAINS>(
-                    &self.coefficients,
-                    &self.shaped[0],
-                    &self.shaped[1],
-                    self.shaped_pos + TAPS,
-                );
-            }
-            self.shaped_pos += 1;
-            if self.shaped_pos == TAPS {
-                self.shaped_pos = 0;
-            }
+        // The mirrored window ends at phase zero. The three later phases of
+        // this group fit beyond that endpoint without overwriting any tap.
+        let shaped = branches.map(&mut shape);
+        let head = self.shaped_pos + SHAPED_GROUPS;
+        self.shaped[self.shaped_pos] = shaped;
+        self.shaped[head] = shaped;
+        let start = head * PHASES + 1 - TAPS;
+        let window = &self.shaped.as_flattened()[start..][..TAPS];
+        let wet = dot2::<CHAINS>(&self.coefficients, window);
+        self.shaped_pos += 1;
+        if self.shaped_pos == SHAPED_GROUPS {
+            self.shaped_pos = 0;
         }
         self.input_pos += 1;
         if self.input_pos == HISTORY {
@@ -127,40 +111,96 @@ impl Oversampler4x {
         wet
     }
 
+    /// Advance an all-zero block for a shaper that maps zero to positive zero.
+    /// Returns false with both cursors intact while either FIR has history.
+    pub(crate) fn advance_quiet(&mut self, frames: usize) -> bool {
+        if self.input[..HISTORY]
+            .iter()
+            .chain(self.shaped[..SHAPED_GROUPS].as_flattened())
+            .flatten()
+            .any(|sample| sample.to_bits() != 0)
+        {
+            return false;
+        }
+        self.input_pos = (self.input_pos + frames % HISTORY) % HISTORY;
+        self.shaped_pos = (self.shaped_pos + frames % SHAPED_GROUPS) % SHAPED_GROUPS;
+        true
+    }
+
     pub(crate) fn reset(&mut self) {
-        self.input = [[0.0; 2 * HISTORY]; 2];
-        self.shaped = [[0.0; 2 * TAPS]; 2];
+        self.input = [[0.0; 2]; 2 * HISTORY];
+        self.shaped = [[[0.0; 2]; PHASES]; 2 * SHAPED_GROUPS];
         self.input_pos = 0;
         self.shaped_pos = 0;
     }
+}
+
+// Preserve each lane's tap order. Pairing the channels lets NEON keep both
+// accumulators live without extracting individual products from tap vectors.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+fn interpolate(
+    frames: &[[f64; 2]; SHARED_TAPS],
+    coefficients: &[[f64; PHASES]; SHARED_TAPS],
+) -> [[f64; 2]; PHASES] {
+    use core::arch::aarch64::{vaddq_f64, vdupq_n_f64, vld1q_f64, vmulq_n_f64, vst1q_f64};
+
+    // SAFETY: NEON is enabled for the target. Every load and store addresses
+    // an entire stereo pair.
+    unsafe {
+        let mut sums = [vdupq_n_f64(0.0); PHASES];
+        for (frame, coefficients) in frames.iter().rev().zip(coefficients) {
+            let frame = vld1q_f64(frame.as_ptr());
+            for (sum, &coefficient) in sums.iter_mut().zip(coefficients) {
+                *sum = vaddq_f64(*sum, vmulq_n_f64(frame, coefficient));
+            }
+        }
+        let mut branches = [[0.0; 2]; PHASES];
+        for (branch, sum) in branches.iter_mut().zip(sums) {
+            vst1q_f64(branch.as_mut_ptr(), sum);
+        }
+        branches
+    }
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+#[inline]
+fn interpolate(
+    frames: &[[f64; 2]; SHARED_TAPS],
+    coefficients: &[[f64; PHASES]; SHARED_TAPS],
+) -> [[f64; 2]; PHASES] {
+    let mut sums = [[0.0; 2]; PHASES];
+    for (&[left, right], coefficients) in frames.iter().rev().zip(coefficients) {
+        for (sum, &coefficient) in sums.iter_mut().zip(coefficients) {
+            sum[0] += coefficient * left;
+            sum[1] += coefficient * right;
+        }
+    }
+    sums
 }
 
 /// Two-channel FIR dot product over a mirrored window: tap `i` reads
 /// `[start - i]`. `CHAINS` partial sums per channel break the dependent add
 /// chain; the reduction is a balanced tree, so `CHAINS` is a power of two.
 #[inline(always)]
-fn dot2<const CHAINS: usize>(
-    coefficients: &[f64],
-    left: &[f64],
-    right: &[f64],
-    start: usize,
-) -> [f64; 2] {
+fn dot2<const CHAINS: usize>(coefficients: &[f64], window: &[[f64; 2]]) -> [f64; 2] {
     debug_assert!(CHAINS.is_power_of_two());
     let taps = coefficients.len();
+    let start = taps - 1;
     let mut sums = [[0.0; 2]; CHAINS];
     let mut tap = 0;
     while tap + CHAINS <= taps {
         for (chain, sum) in sums.iter_mut().enumerate() {
             let coefficient = coefficients[tap + chain];
             let index = start - tap - chain;
-            sum[0] += coefficient * left[index];
-            sum[1] += coefficient * right[index];
+            sum[0] += coefficient * window[index][0];
+            sum[1] += coefficient * window[index][1];
         }
         tap += CHAINS;
     }
     while tap < taps {
-        sums[0][0] += coefficients[tap] * left[start - tap];
-        sums[0][1] += coefficients[tap] * right[start - tap];
+        sums[0][0] += coefficients[tap] * window[start - tap][0];
+        sums[0][1] += coefficients[tap] * window[start - tap][1];
         tap += 1;
     }
     let mut width = CHAINS;
@@ -199,7 +239,7 @@ mod tests {
             }
         }
 
-        fn process<F>(&mut self, frame: [f64; 2], mut shape: F) -> [f64; 2]
+        fn process<const CHAINS: usize, F>(&mut self, frame: [f64; 2], mut shape: F) -> [f64; 2]
         where
             F: FnMut([f64; 2]) -> [f64; 2],
         {
@@ -221,10 +261,20 @@ mod tests {
                 }
                 if phase == 0 {
                     for (channel, wet_channel) in wet.iter_mut().enumerate() {
+                        let mut sums = [0.0; CHAINS];
                         for tap in 0..TAPS {
-                            *wet_channel += self.coefficients[tap]
+                            sums[tap % CHAINS] += self.coefficients[tap]
                                 * self.shaped[channel][(self.shaped_pos + TAPS - tap) % TAPS];
                         }
+                        let mut width = CHAINS;
+                        while width > 1 {
+                            let half = width / 2;
+                            for chain in 0..half {
+                                sums[chain] += sums[chain + half];
+                            }
+                            width = half;
+                        }
+                        *wet_channel = sums[0];
                     }
                 }
                 self.shaped_pos = (self.shaped_pos + 1) % TAPS;
@@ -250,20 +300,95 @@ mod tests {
     }
 
     #[test]
+    fn interpolation_preserves_scalar_sums_for_asymmetric_stereo() {
+        let oversampler = Oversampler4x::new();
+        let samples = [
+            -0.0,
+            f64::from_bits(1),
+            f64::from(f32::MAX),
+            -0.75,
+            0.3125,
+            -f64::from(f32::MAX),
+        ];
+        for offset in 0..samples.len() {
+            let frames = std::array::from_fn(|tap| {
+                [
+                    samples[(offset + tap) % samples.len()],
+                    samples[(offset + tap * 3 + 1) % samples.len()],
+                ]
+            });
+            let expected: [[f64; 2]; PHASES] = std::array::from_fn(|phase| {
+                std::array::from_fn(|channel| {
+                    frames
+                        .iter()
+                        .rev()
+                        .zip(&oversampler.up)
+                        .fold(0.0, |sum, (frame, coeff)| {
+                            sum + coeff[phase] * frame[channel]
+                        })
+                })
+            });
+            let actual = interpolate(&frames, &oversampler.up);
+            assert_eq!(
+                actual.map(|frame| frame.map(f64::to_bits)),
+                expected.map(|frame| frame.map(f64::to_bits))
+            );
+        }
+    }
+
+    #[test]
     fn mirrored_rings_render_the_modulo_form_bit_for_bit() {
-        // One partial sum per channel keeps the sequential order the modulo form
-        // uses, so the mirrored rings and the single-pass interpolation must
-        // match it exactly.
+        // Compare the production reduction, including the last tap in chain
+        // zero, with the same sums read from a per-phase modulo ring.
         let mut actual = Oversampler4x::new();
         let mut reference = ModuloForm::new(actual.coefficients);
         for index in 0..4096 {
             let frame = frame_for(index);
-            let expected = reference.process(frame, shape);
-            let rendered = actual.process_with::<1, _>(frame, shape);
-            assert_eq!(expected, rendered, "frame {index} differs");
+            let expected = reference.process::<DOWN_CHAINS, _>(frame, shape);
+            let rendered = actual.process(frame, shape);
+            assert_eq!(
+                expected.map(f64::to_bits),
+                rendered.map(f64::to_bits),
+                "frame {index} differs"
+            );
             assert_eq!(reference.input_pos, actual.input_pos);
-            assert_eq!(reference.shaped_pos, actual.shaped_pos);
         }
+    }
+
+    #[test]
+    fn group_ring_advance_and_reset_match_processing_silence() {
+        let mut fast = Oversampler4x::new();
+        let mut reference = Oversampler4x::new();
+        let mut fresh = Oversampler4x::new();
+        assert_eq!(
+            oc_test_support::operations(|| {
+                for index in 0..41 {
+                    let frame = frame_for(index);
+                    assert_eq!(fast.process(frame, shape), reference.process(frame, shape));
+                }
+                assert!(!fast.advance_quiet(75));
+                for _ in 0..(MAX_INPUT_LAG + 2) {
+                    assert_eq!(
+                        fast.process([0.0; 2], shape),
+                        reference.process([0.0; 2], shape)
+                    );
+                }
+                assert!(fast.advance_quiet(75));
+                for _ in 0..75 {
+                    reference.process([0.0; 2], shape);
+                }
+                for index in 0..41 {
+                    let frame = frame_for(index);
+                    assert_eq!(fast.process(frame, shape), reference.process(frame, shape));
+                }
+                fast.reset();
+                for index in 0..41 {
+                    let frame = frame_for(index);
+                    assert_eq!(fast.process(frame, shape), fresh.process(frame, shape));
+                }
+            }),
+            0
+        );
     }
 
     #[test]
@@ -309,17 +434,6 @@ mod tests {
                         (position + HISTORY - tap / 4) % HISTORY
                     );
                 }
-            }
-        }
-        // The downsample window is [position + 1, position + TAPS] in the
-        // mirrored buffer; each read is the ring index shifted by one block, and
-        // the write path keeps both copies equal.
-        for position in 0..TAPS {
-            for tap in 0..TAPS {
-                let modulo = (position + TAPS - tap) % TAPS;
-                let mirrored = position + TAPS - tap;
-                assert!(mirrored < 2 * TAPS);
-                assert!(mirrored == modulo || mirrored - TAPS == modulo);
             }
         }
     }

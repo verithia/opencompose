@@ -142,6 +142,19 @@ target is "the same project sounds the same", not "the specification's letter":
 `SoundFont::sample_rate_of` scales the bank's rate against the output rate, so a
 44.1 kHz bank plays at the same pitch at 48 kHz.
 
+## Pitch wheel and note release
+
+The pitch wheel sets the same two-semitone bend range for new and sounding
+voices on a channel, including releasing voices. A bank's supported pitch
+wheel modulators receive the normalized wheel position and contribute to
+their own destinations.
+
+CC64 keeps released keys sounding and holds their sustain loops until you lift
+the pedal. CC121 restores the channel controllers to their power-up values
+and releases pedal-held notes. CC123 releases all keys on its channel through
+the same pedal rule. CC120 stops that channel's voices immediately. The
+player's shared chorus and reverb can still ring from their accumulated input.
+
 ## Dynamic layers
 
 The player can follow a CC11 expression ramp through the bank’s velocity layers. This describes the engine when it receives such a ramp. A note starting during a ramp blends the relevant layers in proportion to the current position, so the spectrum moves with the level. For authored clips, change the velocities of successive notes to select layers. A fader curve changes the output level alone.
@@ -154,10 +167,15 @@ Two details keep the documented level law intact:
 - The crossfade runs on the output frame, not on the note's progress, so a note
   that starts late in the swell enters at the layer the ramp is already at.
 
-A bank with one velocity layer for the note renders exactly as before: the
-crossfade needs at least two layer signatures, and a score without a ramp
-installs no ramps at all, so its bytes do not move. The layer ladder is capped
-at eight layers per note.
+A bank with one velocity layer uses hard selection. Bank preparation indexes
+key and velocity ranges and retains the zone order within each layer. The
+expanded zone records and their modulation data have a 256 MiB preparation
+budget per bank. The separate note index has a 64 MiB budget. Dispatch and rendering
+reuse the index, the voice pool and send buffers. The player visits the
+layers the note crosses over the remainder of its ramp.
+When the crossfade needs more than the 128 available voices, the player uses
+the note's hard-selected layer. Dense hard layers follow the same oldest-voice
+stealing rule as ordinary notes.
 
 Live monitoring renders the same blend. The streaming lane receives the track's
 ramp table in project frames and the project frame it joins at, then only moves

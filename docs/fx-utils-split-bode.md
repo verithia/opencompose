@@ -7,10 +7,20 @@ other effects.
 - **Utility** adjusts gain, pan, stereo width, and the passband. Its filters let
   you limit what reaches the next stage.
 - **Split** separates frequency bands, and **Split MS** separates the mid and
-  side signals. The branches are recombined in the rack.
+  side signals. Each audible sibling waits for the longest sibling path
+  before the rack recombines them.
 - **Bode** shifts the spectrum by a fixed number of hertz. Unlike a pitch
   transpose, a fixed shift moves every partial by the same frequency interval.
   Use small shifts to add movement and wider shifts for inharmonic textures.
+  An enabled Bode stage delays both sides of its Mix control by 31 frames
+  and reports that delay to the mixer.
+
+Parallel, Split, Split 3 and Split MS use the same timing rules. A muted
+branch contributes no audio or latency. Bypassing a split branch skips its
+child inserts and carries its unprocessed signal through the alignment
+delay. Disabling a router passes the input directly and skips all its
+children. A live routing change clears compensation history on the affected
+branches.
 
 The mixer also has a **Frequency Shifter** insert. Set the signed shift in
 hertz and select each channel's sideband. A sideband of 100% selects the upper

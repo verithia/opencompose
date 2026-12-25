@@ -961,6 +961,23 @@ impl<'a> PcmBuilder<'a> {
         }
     }
 
+    /// Keep a pre-admitted sparse window in memory. Reserve once so geometric
+    /// growth cannot exceed the caller's PCM allowance. If the reservation
+    /// fails, preserve the same spool format and go straight to disk.
+    #[cfg(feature = "plugin-host")]
+    pub(crate) fn bounded(dir: &'a Path, frames: usize, pool: &'a ScratchDisk) -> Self {
+        let mut builder = Self::new(Some((dir, 0, pool)));
+        if frames > 0
+            && builder
+                .memory
+                .try_reserve_exact(frames.saturating_mul(2))
+                .is_ok()
+        {
+            builder.spill = Some((dir, frames * size_of::<[f32; 2]>(), pool));
+        }
+        builder
+    }
+
     /// Only native decodes may promote their spill to a persistent cache file.
     pub(crate) fn with_staged_header(mut self, pool: &'a ScratchDisk, header: u64) -> Self {
         self.publication = Some((pool, header));

@@ -24,6 +24,7 @@ pub struct DuckedSend {
     write_pos: usize,
     predelay_samples: usize,
     predelay_ms: f64,
+    predelay_automated: bool,
     depth_db: f64,
     attack_ms: f64,
     release_ms: f64,
@@ -48,6 +49,7 @@ impl DuckedSend {
             write_pos: 0,
             predelay_samples: 0,
             predelay_ms: 30.0,
+            predelay_automated: false,
             depth_db: 9.0,
             attack_ms: 20.0,
             release_ms: 320.0,
@@ -172,6 +174,11 @@ impl AudioEffect for DuckedSend {
         }
     }
 
+    fn prepare_parameter(&mut self, name: &str) -> Option<oc_audio::PreparedParameterHandle> {
+        self.predelay_automated |= name == "predelay";
+        None
+    }
+
     fn get_param(&self, name: &str) -> Option<f64> {
         match name {
             "predelay" => Some(self.predelay_ms),
@@ -203,7 +210,11 @@ impl AudioEffect for DuckedSend {
     }
 
     fn tail_samples(&self) -> u32 {
-        self.predelay_samples as u32
+        if self.predelay_automated {
+            (MAX_PREDELAY_MS * 0.001 * self.sample_rate).round() as u32
+        } else {
+            self.predelay_samples as u32
+        }
     }
 
     fn gain_reduction_db(&self) -> f64 {

@@ -559,6 +559,26 @@ fn an_unknown_effect_parameter_is_refused_before_any_point() {
 }
 
 #[test]
+fn mixer_latency_settings_refuse_automation_write_and_allow_static_edits() {
+    let mut inner = state(
+        "@project\n@track Lead | instrument: piano/acoustic_grand\n  effects:\n    - limiter: true_peak=false\n",
+    );
+    let before = inner.project.clone();
+    let error = begin_effect_param_write_inner(&mut inner, "track:0", 0, "true_peak").unwrap_err();
+    assert!(error.contains("can change latency"), "{error}");
+    assert_eq!(inner.project, before);
+    assert!(inner.undo.undo_entries().is_empty());
+
+    crate::commands::fx::set_effect_param_inner(&mut inner, "track:0", 0, "true_peak", "true")
+        .unwrap();
+    assert_eq!(
+        inner.project.tracks[0].effects[0].params,
+        vec![("true_peak".into(), ast::ParamValue::Bool(true))]
+    );
+    assert_eq!(inner.project.tracks[0].automation_count(), 0);
+}
+
+#[test]
 fn a_point_outside_the_device_range_is_refused_with_the_range() {
     const RANGED: &str = "@project \"range\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - compression: threshold=-18dB, ratio=4\n  automation: compression.threshold {1:1=-18dB, 1:3=-24dB}\n";
     let mut inner = state(RANGED);

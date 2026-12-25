@@ -18,10 +18,12 @@
 //! sustained level settles on the same reduction as `detector = peak`.
 
 use super::AudioEffect;
+use super::audition::{RESIDUAL, settling_steps};
 use super::crossover::{
-    LINEAR_DELAY, LINEAR_MAX_BLOCK, MAX_BANDS, MultibandCrossover, PhaseMode, Slope,
+    LINEAR_DELAY, LINEAR_MAX_BLOCK, MAX_BANDS, MIN_FREQ_HZ, MultibandCrossover, PhaseMode, Slope,
 };
-use super::detector::db_to_linear;
+use super::detector::{db_to_linear, knee_excess};
+use oc_audio::AuditionHistory;
 
 /// Lowest value a band range control accepts, in dB.
 pub const MIN_RANGE_DB: f64 = -60.0;
@@ -40,8 +42,10 @@ const MIN_KNEE_DB: f64 = 0.0;
 const MAX_KNEE_DB: f64 = 24.0;
 const MIN_MAKEUP_DB: f64 = -12.0;
 const MAX_MAKEUP_DB: f64 = 24.0;
+const MAX_CROSSOVER_HZ: f64 = 20_000.0;
 /// Longest shared lookahead line the device allocates, and its control range.
 const MAX_LOOKAHEAD_MS: f64 = 20.0;
+const KEY_SILENCE_DB: f64 = -600.0;
 
 /// Share of a gain change carried by the fast ballistic stage.
 const FAST_SHARE: f64 = 0.35;
@@ -58,7 +62,16 @@ const PROGRAMME_FAST_RELEASE_MS: f64 = 40.0;
 
 /// Whether a parameter id names a crossover frequency.
 pub fn frequency_param(name: &str) -> bool {
-    name.starts_with("crossover_")
+    crossover_frequency_index(name).is_some()
+}
+
+fn crossover_frequency_index(name: &str) -> Option<usize> {
+    match name {
+        "crossover_1" => Some(0),
+        "crossover_2" => Some(1),
+        "crossover_3" => Some(2),
+        _ => None,
+    }
 }
 
 /// Whether a parameter id names a per-band dB value.
@@ -328,43 +341,51 @@ impl Band {
         }
     }
 
+    fn audition_history(&self) -> Option<u64> {
+        let cut = self.enabled && self.range_db != 0.0 && self.ratio > 1.0;
+        let boost = self.enabled && self.range_db > 0.0 && self.ratio_below > 1.0;
+        if !cut && !boost {
+            return Some(0);
+        }
+        // These states are in dB. A tighter relative residue accounts for
+        // the detector's wide level range and conversion back to linear gain.
+        let settle = |pole| settling_steps(pole, RESIDUAL.powi(2));
+        let detector = settle(self.detector_attack.max(self.detector_release))?;
+        let mirrored = || settle(self.attack_coefficient.max(self.slow_release_coefficient));
+        let envelopes = if self.mode == DetectorMode::Peak {
+            mirrored()?
+        } else {
+            let cut_frames = if cut {
+                // The fast cut follows the part the sustained stage has not
+                // delivered yet, so those two stages must settle in series.
+                let sustained = settle(self.attack_coefficient.max(self.release_coefficient))?;
+                let transient = settle(self.fast_attack.max(self.fast_release))?;
+                sustained.saturating_add(transient)
+            } else {
+                0
+            };
+            cut_frames.max(if boost { mirrored()? } else { 0 })
+        };
+        Some(detector.saturating_add(envelopes))
+    }
+
     /// Static gain change in dB: down-compression above `threshold`, up
     /// compression below `threshold_below`, neutral in between.
     fn gain_law(&self, level_db: f64) -> f64 {
-        if level_db < self.threshold_below_db {
-            let slope = 1.0 - 1.0 / self.ratio_below;
-            if slope > 0.0 {
-                return slope * (self.threshold_below_db - level_db);
-            }
-        }
-        let slope = 1.0 - 1.0 / self.ratio;
-        if slope <= 0.0 {
-            return 0.0;
-        }
-        let over = level_db - self.threshold_db;
-        let knee = self.knee_db;
-        if knee <= 0.0 {
-            return if over > 0.0 { -slope * over } else { 0.0 };
-        }
-        let half = 0.5 * knee;
-        if over > half {
-            -slope * (over - 0.25 * knee)
-        } else if over < -half {
-            0.0
-        } else {
-            -slope * over * over.abs() / knee
-        }
+        // Keep both authored values intact when two moving thresholds cross.
+        // Overlapping knees contribute continuously to the same gain target.
+        let lower = self.threshold_below_db.min(self.threshold_db);
+        let boost = (1.0 - self.ratio_below.recip()) * knee_excess(lower - level_db, self.knee_db);
+        let cut =
+            (1.0 - self.ratio.recip()) * knee_excess(level_db - self.threshold_db, self.knee_db);
+        boost - cut
     }
 
-    fn process(&mut self, left: f64, right: f64, link_db: Option<f64>) -> f64 {
+    fn process(&mut self, level_db: f64) -> f64 {
         if !self.enabled {
             self.last_gr_db = 0.0;
             return 0.0;
         }
-        let level_db = link_db.unwrap_or_else(|| {
-            let level = left.abs().max(right.abs()).max(1e-30);
-            20.0 * level.log10()
-        });
         let coefficient = if level_db > self.detector_db {
             self.detector_attack
         } else {
@@ -471,8 +492,31 @@ fn time_coefficient(ms: f64, sample_rate: f64) -> f64 {
 }
 
 /// Sample `frames` positions behind `position` in a ring written once per frame.
-fn ring_at(ring: &[f64], position: usize, frames: usize) -> f64 {
+fn ring_at<T: Copy>(ring: &[T], position: usize, frames: usize) -> T {
     ring[(position + ring.len() - frames) % ring.len()]
+}
+
+#[derive(Clone, Copy, Default)]
+enum KeyLevel {
+    #[default]
+    Preroll,
+    Disconnected,
+    Connected(f64),
+}
+
+#[derive(Clone, Copy, Default)]
+struct DetectorFrame {
+    full_peak: f64,
+    key: KeyLevel,
+}
+
+/// Only automated linear-phase controls need storage. Each registered name
+/// owns one bounded row. At most one value wins per frame, in writer order.
+struct LinearLane {
+    parameter: &'static str,
+    frequency_index: Option<usize>,
+    values: Box<[f64]>,
+    end: usize,
 }
 
 /// A band-split compressor with per-band threshold, ratio, time and makeup.
@@ -491,24 +535,26 @@ pub struct MultibandCompressor {
     in_left: Vec<f64>,
     in_right: Vec<f64>,
     linear_bands: Vec<f64>,
+    linear_lanes: Vec<LinearLane>,
+    audition_automated: bool,
     dry_left: Vec<f64>,
     dry_right: Vec<f64>,
     dry_pos: usize,
     lookahead_ms: f64,
-    /// Rounded length of the shared audio line; also the reported latency.
+    /// Authored limit on how far any band can advance its detector tap.
     lookahead_frames: usize,
+    lookahead_reserved: bool,
     band_lookahead_ms: [f64; MAX_BANDS],
     band_lookahead_frames: [usize; MAX_BANDS],
     band_solo: [bool; MAX_BANDS],
     band_mute: [bool; MAX_BANDS],
     band_detector: [DetectorSource; MAX_BANDS],
-    /// Per-frame key level in dB while a sidechain block is processed.
-    sidechain_db: Vec<f64>,
     /// Per-band audio line, written at `delay_pos` and read back by offset.
     band_delay: [[Vec<f64>; 2]; MAX_BANDS],
-    /// Full-band level line for `detector_link`, sharing `delay_pos`.
-    full_delay: [Vec<f64>; 2],
     delay_pos: usize,
+    /// Broadband detectors bypass the split, so this line also covers its latency.
+    detector_delay: Vec<DetectorFrame>,
+    detector_pos: usize,
 }
 
 impl MultibandCompressor {
@@ -530,20 +576,23 @@ impl MultibandCompressor {
             in_left: vec![0.0; LINEAR_MAX_BLOCK],
             in_right: vec![0.0; LINEAR_MAX_BLOCK],
             linear_bands: vec![0.0; MAX_BANDS * 2 * LINEAR_MAX_BLOCK],
+            linear_lanes: Vec::new(),
+            audition_automated: false,
             dry_left: vec![0.0; LINEAR_DELAY + capacity],
             dry_right: vec![0.0; LINEAR_DELAY + capacity],
             dry_pos: 0,
             lookahead_ms: 0.0,
             lookahead_frames: 0,
+            lookahead_reserved: false,
             band_lookahead_ms: [0.0; MAX_BANDS],
             band_lookahead_frames: [0; MAX_BANDS],
             band_solo: [false; MAX_BANDS],
             band_mute: [false; MAX_BANDS],
             band_detector: [DetectorSource::InBand; MAX_BANDS],
-            sidechain_db: Vec::new(),
             band_delay: std::array::from_fn(|_| [vec![0.0; capacity + 1], vec![0.0; capacity + 1]]),
-            full_delay: [vec![0.0; capacity + 1], vec![0.0; capacity + 1]],
             delay_pos: 0,
+            detector_delay: vec![DetectorFrame::default(); LINEAR_DELAY + capacity + 1],
+            detector_pos: 0,
         };
         compressor.configure_crossover();
         compressor
@@ -627,21 +676,34 @@ impl MultibandCompressor {
         }
     }
 
+    fn lookahead_capacity(&self) -> usize {
+        self.band_delay[0][0].len() - 1
+    }
+
+    /// A prepared lane moves detector taps within a constant audio delay.
+    fn audio_delay(&self) -> usize {
+        if self.lookahead_reserved {
+            self.lookahead_capacity()
+        } else {
+            self.lookahead_frames
+        }
+    }
+
     fn reset_delays(&mut self) {
         for band in &mut self.band_delay {
             band[0].fill(0.0);
             band[1].fill(0.0);
         }
-        self.full_delay[0].fill(0.0);
-        self.full_delay[1].fill(0.0);
         self.delay_pos = 0;
+        self.detector_delay.fill(DetectorFrame::default());
+        self.detector_pos = 0;
     }
 
     /// Audio and detector samples of one band. The audio is delayed by the
     /// whole line; the detector tap moves towards the live input by that band's
     /// own lookahead.
     fn delay_band(&mut self, index: usize, left: f64, right: f64) -> [f64; 4] {
-        let frames = self.lookahead_frames;
+        let frames = self.audio_delay();
         if frames == 0 {
             return [left, right, left, right];
         }
@@ -658,23 +720,65 @@ impl MultibandCompressor {
         ]
     }
 
-    /// Full-band detector level at the same time position as `index`'s tap.
-    fn full_level_db(&self, left: f64, right: f64, index: usize) -> f64 {
-        let level = if self.lookahead_frames == 0 {
-            left.abs().max(right.abs())
-        } else {
-            let frames = self.lookahead_frames - self.band_lookahead_frames[index];
-            let position = self.delay_pos;
-            ring_at(&self.full_delay[0], position, frames)
-                .abs()
-                .max(ring_at(&self.full_delay[1], position, frames).abs())
+    fn write_detectors(
+        &mut self,
+        left: f64,
+        right: f64,
+        sidechain: Option<&[[f32; 2]]>,
+        frame: usize,
+    ) {
+        // A connected key is padded with silence when the caller supplies
+        // fewer frames than the program block.
+        let key = match sidechain {
+            Some(key) => KeyLevel::Connected(key.get(frame).map_or(KEY_SILENCE_DB, |[l, r]| {
+                20.0 * f64::from(l.abs().max(r.abs())).max(1e-30).log10()
+            })),
+            None => KeyLevel::Disconnected,
         };
-        20.0 * level.max(1e-30).log10()
+        self.detector_delay[self.detector_pos] = DetectorFrame {
+            full_peak: left.abs().max(right.abs()),
+            key,
+        };
     }
 
-    fn advance_band_delay(&mut self) {
-        if self.lookahead_frames > 0 {
+    /// Apply the same advance to a band's in-band, linked, and keyed detectors.
+    fn detector_level_db(
+        &self,
+        index: usize,
+        left: f64,
+        right: f64,
+        crossover_frames: usize,
+        key_connected: bool,
+    ) -> f64 {
+        let band_db = 20.0 * left.abs().max(right.abs()).max(1e-30).log10();
+        let keyed = self.band_detector[index] == DetectorSource::Key;
+        if !keyed && self.detector_link <= 0.0 {
+            return band_db;
+        }
+        let detector_frames =
+            crossover_frames + self.audio_delay() - self.band_lookahead_frames[index];
+        let detector = ring_at(&self.detector_delay, self.detector_pos, detector_frames);
+        if keyed {
+            match detector.key {
+                KeyLevel::Connected(level) => return level,
+                KeyLevel::Preroll if key_connected => return KEY_SILENCE_DB,
+                _ => {}
+            }
+        }
+        if self.detector_link <= 0.0 {
+            return band_db;
+        }
+        let full_db = 20.0 * detector.full_peak.max(1e-30).log10();
+        band_db + self.detector_link * (full_db - band_db)
+    }
+
+    fn advance_delays(&mut self) {
+        if self.audio_delay() > 0 {
             self.delay_pos = (self.delay_pos + 1) % self.band_delay[0][0].len();
+        }
+        self.detector_pos += 1;
+        if self.detector_pos == self.detector_delay.len() {
+            self.detector_pos = 0;
         }
     }
 
@@ -687,39 +791,36 @@ impl MultibandCompressor {
         !self.band_mute[index] && (!any_solo || self.band_solo[index])
     }
 
-    fn process_iir(&mut self, buffer: &mut [f32]) {
+    fn process_iir(
+        &mut self,
+        buffer: &mut [f32],
+        sidechain: Option<&[[f32; 2]]>,
+        slot: Option<&[f32]>,
+    ) {
         let mut frame = 0;
         while frame + 1 < buffer.len() {
             let dry_left = buffer[frame] as f64;
             let dry_right = buffer[frame + 1] as f64;
             let split = self.crossover.process_frame(dry_left, dry_right);
-            if self.lookahead_frames > 0 {
-                self.full_delay[0][self.delay_pos] = dry_left;
-                self.full_delay[1][self.delay_pos] = dry_right;
-            }
+            self.write_detectors(dry_left, dry_right, sidechain, frame / 2);
             let any_solo = self.any_solo();
+            let mut neutral = [0.0; 2];
             let mut wet_left = 0.0;
             let mut wet_right = 0.0;
             let mut max_gr: f64 = 0.0;
             for (index, &[split_left, split_right]) in split[..self.band_count].iter().enumerate() {
                 let [audio_left, audio_right, detector_left, detector_right] =
                     self.delay_band(index, split_left, split_right);
-                let level = detector_left.abs().max(detector_right.abs()).max(1e-30);
-                let band_db = 20.0 * level.log10();
-                let full_db = if self.detector_link > 0.0 {
-                    self.full_level_db(dry_left, dry_right, index)
-                } else {
-                    0.0
-                };
-                let blended = band_db + self.detector_link * (full_db - band_db);
-                let level_db = match self.band_detector[index] {
-                    DetectorSource::Key => {
-                        self.sidechain_db.get(frame / 2).copied().unwrap_or(blended)
-                    }
-                    DetectorSource::InBand => blended,
-                };
-                let gain_db =
-                    self.bands[index].process(detector_left, detector_right, Some(level_db));
+                neutral[0] += audio_left;
+                neutral[1] += audio_right;
+                let level_db = self.detector_level_db(
+                    index,
+                    detector_left,
+                    detector_right,
+                    0,
+                    sidechain.is_some(),
+                );
+                let gain_db = self.bands[index].process(level_db);
                 let audible = self.audible(index, any_solo);
                 if audible {
                     let gain = db_to_linear(gain_db);
@@ -729,26 +830,17 @@ impl MultibandCompressor {
                 }
             }
             self.last_gr_db = max_gr;
-            let (dry_left, dry_right) =
-                self.dry_delayed(dry_left, dry_right, self.lookahead_frames);
-            let mix = self.mix;
-            let output_left = if mix >= 1.0 {
-                wet_left
-            } else if mix <= 0.0 {
-                dry_left
-            } else {
-                dry_left + (wet_left - dry_left) * mix
-            };
-            let output_right = if mix >= 1.0 {
-                wet_right
-            } else if mix <= 0.0 {
-                dry_right
-            } else {
-                dry_right + (wet_right - dry_right) * mix
-            };
+            let (dry_left, dry_right) = self.dry_delayed(dry_left, dry_right, self.audio_delay());
+            let mix = self.mix * slot.map_or(1.0, |values| f64::from(values[frame / 2]));
+            let [output_left, output_right] = self.crossover.mix_bands(
+                [dry_left, dry_right],
+                neutral,
+                [wet_left, wet_right],
+                mix,
+            );
             buffer[frame] = output_left as f32;
             buffer[frame + 1] = output_right as f32;
-            self.advance_band_delay();
+            self.advance_delays();
             frame += 2;
         }
     }
@@ -768,11 +860,49 @@ impl MultibandCompressor {
         output
     }
 
-    fn process_linear(&mut self, buffer: &mut [f32], sample_rate: u32) {
+    fn set_crossover_frequencies(&mut self, frequencies: [f64; MAX_BANDS - 1]) {
+        if frequencies != self.crossover_freqs {
+            self.crossover_freqs = frequencies;
+            self.crossover.set_frequencies(frequencies);
+        }
+    }
+
+    fn consume_linear_frequencies(&mut self, lanes: &mut [LinearLane], start: usize, end: usize) {
+        let mut frequencies = self.crossover_freqs;
+        for lane in lanes {
+            if let Some(index) = lane.frequency_index
+                && start < lane.end
+            {
+                let values = &mut lane.values[start..end.min(lane.end)];
+                if let Some(&value) = values.iter().rev().find(|value| value.is_finite()) {
+                    frequencies[index] = value.clamp(MIN_FREQ_HZ, MAX_CROSSOVER_HZ);
+                }
+                values.fill(f64::NAN);
+            }
+        }
+        self.set_crossover_frequencies(frequencies);
+    }
+
+    fn process_linear(&mut self, buffer: &mut [f32], sidechain: Option<&[[f32; 2]]>) {
+        let mut lanes = std::mem::take(&mut self.linear_lanes);
         let frames = buffer.len() / 2;
         let mut offset = 0;
+        let mut max_gr: f64 = 0.0;
         while offset < frames {
-            let block = (frames - offset).min(LINEAR_MAX_BLOCK);
+            let block_offset = offset % LINEAR_MAX_BLOCK;
+            if block_offset == 0 {
+                max_gr = 0.0;
+            }
+            let mut block = (frames - offset).min(LINEAR_MAX_BLOCK - block_offset);
+            let has_frequencies = lanes
+                .iter()
+                .any(|lane| lane.frequency_index.is_some() && offset < lane.end);
+            if has_frequencies {
+                // A point at the first frame participates in a clock update there.
+                // Points inside the span can only affect the next update.
+                block = block.min(self.crossover.linear_frames_until_update());
+                self.consume_linear_frequencies(&mut lanes, offset, offset + 1);
+            }
             for frame in 0..block {
                 self.in_left[frame] = buffer[(offset + frame) * 2] as f64;
                 self.in_right[frame] = buffer[(offset + frame) * 2 + 1] as f64;
@@ -783,15 +913,20 @@ impl MultibandCompressor {
                 &mut self.linear_bands,
                 block,
             );
-            let any_solo = self.any_solo();
-            let mut max_gr: f64 = 0.0;
             for frame in 0..block {
+                let absolute_frame = offset + frame;
+                for lane in &mut lanes {
+                    if lane.frequency_index.is_none() && absolute_frame < lane.end {
+                        let value = std::mem::replace(&mut lane.values[absolute_frame], f64::NAN);
+                        if value.is_finite() {
+                            self.set_param(lane.parameter, value);
+                        }
+                    }
+                }
+                let any_solo = self.any_solo();
                 let dry_in_left = self.in_left[frame];
                 let dry_in_right = self.in_right[frame];
-                if self.lookahead_frames > 0 {
-                    self.full_delay[0][self.delay_pos] = dry_in_left;
-                    self.full_delay[1][self.delay_pos] = dry_in_right;
-                }
+                self.write_detectors(dry_in_left, dry_in_right, sidechain, absolute_frame);
                 let mut wet_left = 0.0;
                 let mut wet_right = 0.0;
                 for index in 0..self.band_count {
@@ -800,28 +935,14 @@ impl MultibandCompressor {
                     let right = self.linear_bands[base + LINEAR_MAX_BLOCK];
                     let [audio_left, audio_right, detector_left, detector_right] =
                         self.delay_band(index, left, right);
-                    let band_db = detector_left
-                        .abs()
-                        .max(detector_right.abs())
-                        .max(1e-30)
-                        .log10()
-                        * 20.0;
-                    let full_db = if self.detector_link > 0.0 {
-                        self.full_level_db(dry_in_left, dry_in_right, index)
-                    } else {
-                        0.0
-                    };
-                    let blended = band_db + self.detector_link * (full_db - band_db);
-                    let level_db = match self.band_detector[index] {
-                        DetectorSource::Key => self
-                            .sidechain_db
-                            .get(offset + frame)
-                            .copied()
-                            .unwrap_or(blended),
-                        DetectorSource::InBand => blended,
-                    };
-                    let gain_db =
-                        self.bands[index].process(detector_left, detector_right, Some(level_db));
+                    let level_db = self.detector_level_db(
+                        index,
+                        detector_left,
+                        detector_right,
+                        LINEAR_DELAY,
+                        sidechain.is_some(),
+                    );
+                    let gain_db = self.bands[index].process(level_db);
                     if self.audible(index, any_solo) {
                         let gain = db_to_linear(gain_db);
                         wet_left += audio_left * gain;
@@ -829,11 +950,8 @@ impl MultibandCompressor {
                         max_gr = max_gr.max(self.bands[index].last_gr_db.max(0.0));
                     }
                 }
-                let (dry_left, dry_right) = self.dry_delayed(
-                    dry_in_left,
-                    dry_in_right,
-                    LINEAR_DELAY + self.lookahead_frames,
-                );
+                let (dry_left, dry_right) =
+                    self.dry_delayed(dry_in_left, dry_in_right, LINEAR_DELAY + self.audio_delay());
                 let mix = self.mix;
                 let output_left = if mix >= 1.0 {
                     wet_left
@@ -849,19 +967,99 @@ impl MultibandCompressor {
                 } else {
                     dry_right + (wet_right - dry_right) * mix
                 };
-                let position = (offset + frame) * 2;
+                let position = absolute_frame * 2;
                 buffer[position] = output_left as f32;
                 buffer[position + 1] = output_right as f32;
-                self.advance_band_delay();
+                self.advance_delays();
+            }
+            if has_frequencies && block > 1 {
+                self.consume_linear_frequencies(&mut lanes, offset + 1, offset + block);
             }
             self.last_gr_db = max_gr;
             offset += block;
         }
-        let _ = sample_rate;
+        // A short final or transport-split block owns only its own events.
+        // Discard any over-scheduled points without clearing whole rows.
+        for lane in &mut lanes {
+            if frames < lane.end {
+                lane.values[frames..lane.end].fill(f64::NAN);
+            }
+            lane.end = 0;
+        }
+        self.linear_lanes = lanes;
+    }
+
+    fn process_input(&mut self, buffer: &mut [f32], sidechain: Option<&[[f32; 2]]>) {
+        if self.phase.is_linear() {
+            self.process_linear(buffer, sidechain);
+        } else {
+            self.process_iir(buffer, sidechain, None);
+        }
     }
 }
 
 impl AudioEffect for MultibandCompressor {
+    fn audition_history(&self) -> Option<u64> {
+        self.audition_history_parts()
+            .map(AuditionHistory::total_frames)
+    }
+
+    fn audition_history_parts(&self) -> Option<AuditionHistory> {
+        if self.audition_automated
+            || self.lookahead_reserved
+            || !self.crossover.audition_mix_is_settled(self.mix)
+        {
+            return None;
+        }
+        let mut signal_frames = 0;
+        if self.mix > 0.0 {
+            let crossover = self.crossover.audition_history()?;
+            let any_solo = self.any_solo();
+            let neutral_path = !self.phase.is_linear() && self.mix < 1.0;
+            for (index, &history) in crossover[..self.band_count].iter().enumerate() {
+                if self.audible(index, any_solo) {
+                    let dynamics = self.bands[index].audition_history()?;
+                    // The reported latency already covers the whole audio
+                    // line. The detector reads ahead by this prepared tap.
+                    let needed = dynamics.saturating_sub(self.band_lookahead_frames[index] as u64);
+                    signal_frames = signal_frames.max(history.saturating_add(needed));
+                } else if neutral_path {
+                    signal_frames = signal_frames.max(history);
+                }
+            }
+        }
+        // A band's level follower depends on the split and feeds its gain
+        // followers. Keep their warm-up in order across the graph.
+        Some(AuditionHistory {
+            signal_frames,
+            feedback_frames: 0,
+            gain_frames: 0,
+        })
+    }
+
+    fn prepare_block(&mut self, _max_frames: usize) -> Result<(), oc_audio::BlockPreparationError> {
+        self.crossover.prepare_linear();
+        Ok(())
+    }
+
+    fn process_parallel(
+        &mut self,
+        buffer: &mut [f32],
+        context: oc_audio::AudioProcessContext<'_>,
+        mix: oc_audio::ParallelMix<'_>,
+    ) {
+        if self.phase.is_linear() {
+            self.process_with_context(buffer, context);
+            mix.blend(buffer);
+            return;
+        }
+        let key = match context.input {
+            oc_audio::AudioProcessInput::Sidechain(samples) => Some(samples.as_chunks::<2>().0),
+            _ => None,
+        };
+        self.process_iir(buffer, key, Some(mix.wet));
+    }
+
     fn supports_sidechain(&self) -> bool {
         true
     }
@@ -870,28 +1068,26 @@ impl AudioEffect for MultibandCompressor {
         &mut self,
         buffer: &mut [f32],
         sidechain: &[f32],
-        sample_rate: u32,
-        transport: Option<oc_audio::PluginTransport>,
+        _sample_rate: u32,
+        _transport: Option<oc_audio::PluginTransport>,
     ) {
-        self.sidechain_db.clear();
-        self.sidechain_db
-            .extend(sidechain.chunks_exact(2).map(|frame| {
-                let level = f64::from(frame[0].abs().max(frame[1].abs())).max(1e-30);
-                20.0 * level.log10()
-            }));
-        self.process_with_transport(buffer, sample_rate, transport);
-        self.sidechain_db.clear();
+        self.process_input(buffer, Some(sidechain.as_chunks::<2>().0));
     }
 
-    fn process(&mut self, buffer: &mut [f32], sample_rate: u32) {
-        if self.phase.is_linear() {
-            self.process_linear(buffer, sample_rate);
-        } else {
-            self.process_iir(buffer);
-        }
+    fn process(&mut self, buffer: &mut [f32], _sample_rate: u32) {
+        self.process_input(buffer, None);
     }
 
     fn set_param(&mut self, name: &str, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
+        if let Some(index) = crossover_frequency_index(name) {
+            let mut frequencies = self.crossover_freqs;
+            frequencies[index] = value.clamp(MIN_FREQ_HZ, MAX_CROSSOVER_HZ);
+            self.set_crossover_frequencies(frequencies);
+            return;
+        }
         match name {
             "band_count" => {
                 let bands = 2 + value.round().clamp(0.0, 2.0) as usize;
@@ -916,18 +1112,6 @@ impl AudioEffect for MultibandCompressor {
                     self.configure_crossover();
                 }
             }
-            "crossover_1" | "crossover_2" | "crossover_3" => {
-                let index = match name {
-                    "crossover_1" => 0,
-                    "crossover_2" => 1,
-                    _ => 2,
-                };
-                let freq = value.clamp(20.0, 20_000.0);
-                if freq != self.crossover_freqs[index] {
-                    self.crossover_freqs[index] = freq;
-                    self.configure_crossover();
-                }
-            }
             "mix" => self.mix = value.clamp(0.0, 1.0),
             "detector_link" => self.detector_link = value.clamp(0.0, 1.0),
             "detector" => {
@@ -938,12 +1122,14 @@ impl AudioEffect for MultibandCompressor {
             }
             "lookahead" => {
                 let ms = value.clamp(0.0, MAX_LOOKAHEAD_MS);
-                let capacity = self.band_delay[0][0].len() - 1;
-                let frames = ((self.sample_rate as f64 * ms * 0.001) as usize).min(capacity);
+                let frames = ((self.sample_rate as f64 * ms * 0.001) as usize)
+                    .min(self.lookahead_capacity());
                 self.lookahead_ms = ms;
                 if frames != self.lookahead_frames {
                     self.lookahead_frames = frames;
-                    self.reset_delays();
+                    if !self.lookahead_reserved {
+                        self.reset_delays();
+                    }
                 }
                 self.refresh_band_lookahead();
             }
@@ -953,6 +1139,62 @@ impl AudioEffect for MultibandCompressor {
                 }
             }
         }
+    }
+
+    fn prepare_parameter(&mut self, name: &str) -> Option<oc_audio::PreparedParameterHandle> {
+        self.lookahead_reserved |=
+            oc_device_schema::automation::reserves_latency("multiband", name);
+        let param = oc_device_schema::find_device("multiband")?.param(name)?;
+        self.audition_automated |= !param.static_only;
+        if self.phase.is_linear()
+            && !param.static_only
+            && !self
+                .linear_lanes
+                .iter()
+                .any(|lane| lane.parameter == param.id)
+        {
+            self.linear_lanes.push(LinearLane {
+                parameter: param.id,
+                frequency_index: crossover_frequency_index(param.id),
+                values: vec![f64::NAN; LINEAR_MAX_BLOCK].into_boxed_slice(),
+                end: 0,
+            });
+        }
+        None
+    }
+
+    fn parameter_clock(&self, name: &str) -> Option<(u32, u32)> {
+        (self.supports_param_offsets() && crossover_frequency_index(name).is_some())
+            .then(|| self.crossover.linear_parameter_clock())
+    }
+
+    fn supports_param_offsets(&self) -> bool {
+        self.phase.is_linear() && !self.linear_lanes.is_empty()
+    }
+
+    fn max_block_frames(&self) -> u32 {
+        if self.supports_param_offsets() {
+            LINEAR_MAX_BLOCK as u32
+        } else {
+            u32::MAX
+        }
+    }
+
+    fn queue_param_at(&mut self, name: &str, value: f64, offset: u32) -> bool {
+        let offset = offset as usize;
+        if !value.is_finite() || !self.phase.is_linear() || offset >= LINEAR_MAX_BLOCK {
+            return false;
+        }
+        let Some(lane) = self
+            .linear_lanes
+            .iter_mut()
+            .find(|lane| lane.parameter == name)
+        else {
+            return false;
+        };
+        lane.values[offset] = value;
+        lane.end = lane.end.max(offset + 1);
+        true
     }
 
     fn get_param(&self, name: &str) -> Option<f64> {
@@ -1001,6 +1243,10 @@ impl AudioEffect for MultibandCompressor {
 
     fn reset(&mut self) {
         self.crossover.reset();
+        for lane in &mut self.linear_lanes {
+            lane.values.fill(f64::NAN);
+            lane.end = 0;
+        }
         for band in &mut self.bands {
             band.reset();
         }
@@ -1012,7 +1258,7 @@ impl AudioEffect for MultibandCompressor {
     }
 
     fn latency_samples(&self) -> u32 {
-        self.crossover.latency_samples() + self.lookahead_frames as u32
+        self.crossover.latency_samples() + self.audio_delay() as u32
     }
 
     fn tail_samples(&self) -> u32 {
@@ -1056,6 +1302,144 @@ mod tests {
         compressor.set_param("slope", slope.code());
         compressor.set_param("phase_mode", phase.code());
         compressor
+    }
+
+    #[test]
+    fn audition_history_uses_fir_support_filter_targets_and_detector_lookahead() {
+        let mut linear = compressor(3, Slope::Oct24, PhaseMode::Linear);
+        let fir_history = (LINEAR_TAPS - 1 - LINEAR_DELAY) as u64;
+        assert_eq!(linear.audition_history(), Some(fir_history));
+        linear.set_param("lookahead", 12.0);
+        assert_eq!(linear.audition_history(), Some(fir_history));
+        assert_eq!(
+            linear.latency_samples(),
+            LINEAR_DELAY as u32 + linear.audio_delay() as u32
+        );
+
+        linear.set_param("band1_range", -20.0);
+        linear.set_param("band1_ratio", 4.0);
+        let delayed_detector = linear.audition_history().unwrap();
+        linear.set_param("band1_lookahead", 8.0);
+        assert_eq!(
+            linear.audition_history(),
+            Some(delayed_detector - linear.band_lookahead_frames[0] as u64)
+        );
+        linear.set_param("band1_release", 240.0);
+        assert!(linear.audition_history().unwrap() > delayed_detector);
+        linear.set_param("mix", 0.0);
+        assert_eq!(linear.audition_history(), Some(0));
+
+        let mut minimum = compressor(3, Slope::Oct48, PhaseMode::Minimum);
+        minimum.set_param("crossover_1", 170.0);
+        let first = minimum.audition_history().unwrap();
+        minimum.set_param("crossover_1", 1_700.0);
+        let second = minimum.audition_history().unwrap();
+        assert!(first > second);
+        minimum.process(&mut [0.0; 2], SR);
+        assert_eq!(minimum.audition_history(), Some(second));
+    }
+
+    #[test]
+    fn audition_history_declines_moving_crossovers_and_transient_alignment() {
+        let mut dynamic = compressor(2, Slope::Oct24, PhaseMode::Dynamic);
+        assert!(dynamic.audition_history().is_some());
+        dynamic.set_param("band_count", 1.0);
+        assert!(dynamic.audition_history().is_none());
+
+        for phase in [PhaseMode::Minimum, PhaseMode::Linear] {
+            let mut moving = compressor(3, Slope::Oct24, phase);
+            moving.process(&mut [0.0; 2], SR);
+            moving.set_param("crossover_1", 920.0);
+            assert!(moving.audition_history().is_none());
+
+            let mut automated = compressor(3, Slope::Oct24, phase);
+            let _ = automated.prepare_parameter("crossover_1");
+            assert!(automated.audition_history().is_none());
+        }
+
+        let mut bypass = compressor(2, Slope::Oct24, PhaseMode::Minimum);
+        bypass.process(&mut [0.0; 2], SR);
+        bypass.set_param("mix", 0.0);
+        assert!(bypass.audition_history().is_none());
+        bypass.reset();
+        assert_eq!(bypass.audition_history(), Some(0));
+    }
+
+    #[test]
+    fn cold_multiband_audition_warms_split_and_keyed_gain_for_the_retained_slice() {
+        const RATE: u32 = 8_000;
+        const START: usize = 10_503;
+        const OUTPUT: usize = 390;
+        for phase in [PhaseMode::Minimum, PhaseMode::Linear] {
+            for mode in [DetectorMode::Peak, DetectorMode::Programme] {
+                let construct = || {
+                    let mut effect = MultibandCompressor::new(RATE);
+                    for (param, value) in [
+                        ("phase_mode", phase.code()),
+                        ("band_count", 1.0),
+                        ("crossover_1", 170.0),
+                        ("crossover_2", 1_100.0),
+                        ("lookahead", 12.0),
+                        ("band1_lookahead", 8.0),
+                        ("band1_detector", 1.0),
+                        ("band1_threshold", -25.0),
+                        ("band1_ratio", 4.0),
+                        ("band1_range", -18.0),
+                        ("band1_release", 24.0),
+                        ("band2_threshold_below", -30.0),
+                        ("band2_ratio_below", 2.0),
+                        ("band2_range", 8.0),
+                        ("band2_release", 20.0),
+                        ("detector", mode.code()),
+                        ("detector_link", 0.31),
+                        ("mix", 0.83),
+                    ] {
+                        effect.set_param(param, value);
+                    }
+                    effect.prepare_block(257).unwrap();
+                    effect
+                };
+                let mut continuous = construct();
+                let mut cold = construct();
+                let history = cold.audition_history().unwrap() as usize;
+                let latency = cold.latency_samples() as usize;
+                let raw_start = START + history + latency;
+                let frames = raw_start + OUTPUT;
+                let mut seed = 0xa165_6c17_u32;
+                let mut reference: Vec<f32> = (0..frames * 2)
+                    .map(|sample| {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        let scale = if sample / 2 % 4211 < 3701 { 0.7 } else { 0.08 };
+                        ((seed >> 8) as f32 / 8_388_608.0 - 1.0) * scale
+                    })
+                    .collect();
+                let key: Vec<f32> = (0..frames * 2)
+                    .map(|i| if i / 2 % 2_507 < 957 { 0.53 } else { 0.04 })
+                    .collect();
+                let mut replay = reference[START * 2..].to_vec();
+                cold.seek_audition(START as u64);
+                for (block, key) in replay.chunks_mut(386).zip(key[START * 2..].chunks(386)) {
+                    cold.process_with_sidechain(block, key, RATE, None);
+                }
+                for (block, key) in reference.chunks_mut(514).zip(key.chunks(514)) {
+                    continuous.process_with_sidechain(block, key, RATE, None);
+                }
+
+                let expected = &reference[raw_start * 2..];
+                let actual = &replay[(history + latency) * 2..];
+                assert_eq!(actual.len(), expected.len());
+                assert!(expected.iter().any(|sample| sample.abs() > 0.2));
+                let error = actual
+                    .iter()
+                    .zip(expected)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0, f32::max);
+                assert!(
+                    error < 0.001,
+                    "{phase:?} {mode:?} replay differs by {error}"
+                );
+            }
+        }
     }
 
     fn configured_band(
@@ -1115,6 +1499,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn two_knees_have_continuous_gain_and_slope_and_no_unrequested_lift() {
+        let mut band = Band::new(SR);
+        band.threshold_db = -20.0;
+        band.ratio = 4.0;
+        band.knee_db = 12.0;
+        for (input, gain) in [(-26.0, 0.0), (-20.0, -1.125), (-14.0, -4.5), (-8.0, -9.0)] {
+            assert_eq!(band.gain_law(input), gain);
+        }
+        for level in -90..=0 {
+            assert!(band.gain_law(level as f64) <= 0.0);
+        }
+        band.threshold_below_db = -40.0;
+        band.ratio_below = 2.0;
+        assert_eq!(band.gain_law(-40.0), 0.75);
+        assert_eq!(band.gain_law(-50.0), 5.0);
+        let step = 1.0e-5;
+        for edge in [-46.0, -34.0, -26.0, -14.0] {
+            let center = band.gain_law(edge);
+            let left = (center - band.gain_law(edge - step)) / step;
+            let right = (band.gain_law(edge + step) - center) / step;
+            assert!(
+                (left - right).abs() < 1e-6,
+                "knee at {edge}: {left} vs {right}"
+            );
+        }
+        band.knee_db = 0.0;
+        band.threshold_below_db = -10.0;
+        assert_eq!(band.gain_law(-20.0), 0.0);
+        assert_eq!(band.gain_law(-24.0), 2.0);
+        assert_eq!(band.gain_law(-16.0), -3.0);
     }
 
     #[test]
@@ -1416,6 +1833,64 @@ mod tests {
     }
 
     #[test]
+    fn parallel_mix_preserves_neutral_splits_and_the_exact_dry_endpoint() {
+        let mut input = sine(1_000.0, 0.1, 2_400);
+        input[1] = -0.3;
+        for phase in [PhaseMode::Minimum, PhaseMode::Dynamic] {
+            for slope in Slope::ALL {
+                for count in 2..=4 {
+                    let mut fx = compressor(count, slope, phase);
+                    let mut wet = input.clone();
+                    fx.process(&mut wet, SR);
+                    for mix in [0.0, 0.25, 0.5, 0.75] {
+                        fx.reset();
+                        fx.set_param("mix", mix);
+                        let mut output = input.clone();
+                        fx.process(&mut output, SR);
+                        let expected = if mix == 0.0 { &input } else { &wet };
+                        assert!(
+                            output
+                                .iter()
+                                .zip(expected)
+                                .all(|(a, b)| (a - b).abs() < 1e-6),
+                            "{phase:?}, {slope:?}, {count} bands, mix {mix}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn crossing_the_dry_endpoint_does_not_flip_phase_in_one_frame() {
+        let mut fx = compressor(2, Slope::Oct24, PhaseMode::Minimum);
+        fx.set_param("crossover_1", 1_000.0);
+        let input = sine(1_000.0, 0.3, 2_400);
+        let mut output = input.clone();
+        // Toggle at the crest so a raw/allpass switch would jump by 0.6.
+        let start = 972 * 2;
+        let end = 1_932 * 2;
+        fx.set_param("mix", 0.0);
+        fx.process(&mut output[..start], SR);
+        fx.set_param("mix", 1e-6);
+        fx.process(&mut output[start..end], SR);
+        fx.set_param("mix", 0.0);
+        fx.process(&mut output[end..], SR);
+        assert_eq!(&output[..start], &input[..start]);
+        assert!(output[end - 96] < -0.29);
+        let settled = end + 2 * 144;
+        assert_eq!(&output[settled..], &input[settled..]);
+        for edge in [start, end] {
+            assert!((output[edge] - output[edge - 2]).abs() < 0.02);
+        }
+        fx.reset();
+        fx.set_param("mix", 1.0);
+        let mut restart = input.clone();
+        fx.process(&mut restart, SR);
+        assert_ne!(&restart[..96], &input[..96]);
+    }
+
+    #[test]
     fn linear_mix_keeps_the_dry_path_latency_aligned() {
         let mut compressor = compressor(3, Slope::Oct24, PhaseMode::Linear);
         compressor.set_param("mix", 0.5);
@@ -1584,6 +2059,116 @@ mod tests {
     }
 
     #[test]
+    fn automated_multiband_lookahead_keeps_a_fixed_dry_and_wet_delay() {
+        let main = sine(137.0, 0.3, 4_800);
+        let key = sine(320.0, 0.8, 4_800);
+        for phase in [PhaseMode::Minimum, PhaseMode::Linear] {
+            let crossover = if phase.is_linear() { LINEAR_DELAY } else { 0 };
+            let latency = crossover + SR as usize * 20 / 1_000;
+            for mix in [0.0, 1.0] {
+                for external in [false, true] {
+                    let mut fx = compressor(2, Slope::Oct24, phase);
+                    fx.set_param("band1_detector", 1.0);
+                    fx.set_param("band1_lookahead", 20.0);
+                    fx.set_param("mix", mix);
+                    fx.set_param("lookahead", 0.0);
+                    assert_eq!(fx.latency_samples() as usize, crossover);
+                    assert!(fx.prepare_parameter("lookahead").is_none());
+                    assert_eq!(fx.latency_samples() as usize, latency);
+
+                    let render = |fx: &mut MultibandCompressor, out: &mut [f32], animated: bool| {
+                        for (i, (out, key)) in out.chunks_mut(746).zip(key.chunks(746)).enumerate()
+                        {
+                            if animated {
+                                let value = [0.0, 12.0, 50.0, 7.0, -4.0, 20.0][i % 6];
+                                fx.set_param("lookahead", value);
+                                fx.set_param("lookahead", f64::NAN);
+                                assert_eq!(fx.get_param("lookahead"), Some(value.clamp(0.0, 20.0)));
+                            }
+                            assert_eq!(fx.latency_samples() as usize, latency);
+                            if external {
+                                fx.process_with_sidechain(out, key, SR, None);
+                            } else {
+                                fx.process(out, SR);
+                            }
+                        }
+                    };
+                    let mut reference = main.clone();
+                    let mut automated = main.clone();
+                    let mut reset = main.clone();
+                    assert_eq!(
+                        oc_test_support::operations(|| {
+                            render(&mut fx, &mut reference, false);
+                            fx.reset();
+                            render(&mut fx, &mut automated, true);
+                            fx.reset();
+                            render(&mut fx, &mut reset, true);
+                        }),
+                        0
+                    );
+                    assert_eq!(
+                        automated, reference,
+                        "phase {phase:?}, mix {mix}, key {external}"
+                    );
+                    assert_eq!(automated, reset);
+                    if mix == 0.0 {
+                        assert!(automated[..latency * 2].iter().all(|sample| *sample == 0.0));
+                        assert_eq!(&automated[latency * 2..], &main[..main.len() - latency * 2]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn automated_multiband_lookahead_moves_only_the_aligned_detector_tap() {
+        let marker = 55;
+        let mut input = [0.0; 2 * 2_400];
+        input[marker * 2..marker * 2 + 2].copy_from_slice(&[0.9, -0.5]);
+        for phase in [PhaseMode::Minimum, PhaseMode::Linear] {
+            for external in [false, true] {
+                let mut fx = compressor(2, Slope::Oct24, phase);
+                fx.set_param("band1_lookahead", 15.0);
+                fx.set_param("band1_detector", if external { 1.0 } else { 0.0 });
+                fx.set_param("detector_link", if external { 0.0 } else { 1.0 });
+                fx.prepare_parameter("lookahead");
+                let latency = fx.latency_samples() as usize;
+                for value in [0.0f64, 7.5, 20.0] {
+                    fx.set_param("lookahead", 0.0);
+                    fx.reset();
+                    let mut output = input;
+                    let mut process = |fx: &mut MultibandCompressor, start: usize, end: usize| {
+                        let span = start * 2..end * 2;
+                        if external {
+                            fx.process_with_sidechain(
+                                &mut output[span.clone()],
+                                &input[span],
+                                SR,
+                                None,
+                            );
+                        } else {
+                            fx.process(&mut output[span], SR);
+                        }
+                    };
+                    process(&mut fx, 0, marker + 1);
+                    // The detector's input is already queued when the lane changes.
+                    fx.set_param("lookahead", value);
+                    assert_eq!(fx.latency_samples() as usize, latency);
+                    let advance = (value.min(15.0) * f64::from(SR) / 1_000.0) as usize;
+                    let onset = marker + latency - advance;
+                    process(&mut fx, marker + 1, onset);
+                    let before = fx.bands[0].detector_db;
+                    process(&mut fx, onset, onset + 1);
+                    assert!(
+                        fx.bands[0].detector_db > before + 1.0,
+                        "phase {phase:?}, key {external}, lookahead {value} ms, onset {onset}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn per_band_lookahead_cannot_exceed_the_shared_line() {
         let input = sine(100.0, 0.2, 9_600);
         let mut plain = input.clone();
@@ -1641,9 +2226,8 @@ mod tests {
     }
 
     #[test]
-    fn defaults_render_the_pre_lookahead_digest() {
-        // Pinned from the device before per-band lookahead and solo/mute
-        // existed: every default path must stay bit-identical.
+    fn neutral_band_sums_have_stable_phase_across_mixes() {
+        // A neutral split sums to the same allpass at any nonzero mix.
         let frames = 24_000;
         let mut input = Vec::with_capacity(frames * 2);
         for n in 0..frames {
@@ -1662,8 +2246,9 @@ mod tests {
         let mut expected_hashes = Vec::new();
         for (phase, mix, expected) in [
             (0.0, 1.0, 0x09ce_a6a1_7ea4_e4da_u64),
-            (0.0, 0.4, 0x3c68_e3d6_0d96_453c),
-            (1.0, 0.6, 0xb564_709f_55e4_4390),
+            (0.0, 0.4, 0x09ce_a6a1_7ea4_e4da),
+            (1.0, 1.0, 0x3cd0_3aa5_1e8c_bf9e),
+            (1.0, 0.6, 0x3cd0_3aa5_1e8c_bf9e),
             (
                 2.0,
                 1.0,
@@ -2020,8 +2605,7 @@ mod tests {
         input
     }
 
-    /// A device with one active band, built without touching `detector`, so the
-    /// digest pins the arithmetic the device had before the control existed.
+    /// Exercise the gain law on an active band without selecting a detector.
     fn active_low_band() -> MultibandCompressor {
         let mut device = compressor(2, Slope::Oct24, PhaseMode::Minimum);
         device.set_param("crossover_1", 120.0);
@@ -2047,23 +2631,22 @@ mod tests {
     }
 
     #[test]
-    fn detector_mode_is_off_by_default_and_keeps_the_pinned_digest() {
-        // Pinned from the render before the `detector` control existed. An
-        // active band, so the digest covers the gain law, not just the sum.
-        const PINNED: u64 = 0x9821_4045_5a67_e314;
+    fn default_detector_matches_explicit_peak_and_differs_from_programme() {
         let mut untouched = active_low_band();
         assert_eq!(untouched.get_param("detector"), Some(0.0));
-        assert_eq!(active_digest(&mut untouched), PINNED);
+        let default_digest = active_digest(&mut untouched);
+        // Pin a render with both ballistics and the quadratic knee active.
+        assert_eq!(default_digest, 0x2d19_7c11_657a_e473);
 
         let mut explicit = active_low_band();
         explicit.set_param("detector", 0.0);
-        assert_eq!(active_digest(&mut explicit), PINNED);
+        assert_eq!(active_digest(&mut explicit), default_digest);
 
         let mut programme = active_low_band();
         programme.set_param("detector", 1.0);
         assert_ne!(
             active_digest(&mut programme),
-            PINNED,
+            default_digest,
             "the programme mode must change the render"
         );
         assert_eq!(programme.get_param("detector"), Some(1.0));
@@ -2282,5 +2865,313 @@ mod tests {
             (high_loud / high_quiet - 1.0).abs() < 0.1,
             "the neighbour band moved: {high_loud} vs {high_quiet}"
         );
+    }
+
+    #[test]
+    fn broadband_detectors_follow_each_bands_lookahead_and_crossover_latency() {
+        let advances = [
+            ("band1_lookahead", 20.0),
+            ("band2_lookahead", 7.5),
+            ("band3_lookahead", 0.0),
+        ];
+        let key_frame = 63;
+        let key: Vec<f32> = (0..3_000)
+            .flat_map(|frame| {
+                if frame == key_frame {
+                    [-0.7, 1.0]
+                } else {
+                    [0.0; 2]
+                }
+            })
+            .collect();
+        for phase in [PhaseMode::Minimum, PhaseMode::Dynamic, PhaseMode::Linear] {
+            for external in [true, false] {
+                let mut fx = compressor(3, Slope::Oct24, phase);
+                fx.set_param("lookahead", 20.0);
+                if external {
+                    for param in ["band1_detector", "band2_detector", "band3_detector"] {
+                        fx.set_param(param, 1.0);
+                    }
+                } else {
+                    fx.set_param("detector_link", 1.0);
+                }
+                for (param, ms) in advances {
+                    fx.set_param(param, ms);
+                }
+                let mut audio = key.clone();
+                let mut process = |fx: &mut MultibandCompressor, start, end| {
+                    let region = start * 2..end * 2;
+                    if external {
+                        fx.process_with_sidechain(
+                            &mut audio[region.clone()],
+                            &key[region],
+                            SR,
+                            None,
+                        );
+                    } else {
+                        fx.process(&mut audio[region], SR);
+                    }
+                };
+
+                let mut cursor = 0;
+                for (band, (_, ms)) in advances.into_iter().enumerate() {
+                    let band_advance = (ms * f64::from(SR) / 1000.0) as usize;
+                    let onset = key_frame + fx.latency_samples() as usize - band_advance;
+                    process(&mut fx, cursor, onset);
+                    let before = fx.bands[band].detector_db;
+                    process(&mut fx, onset, onset + 1);
+                    assert!(
+                        fx.bands[band].detector_db > before + 1.0,
+                        "phase {phase:?}, external {external}, band {band}, expected onset {onset}"
+                    );
+                    cursor = onset + 1;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keyed_multiband_distinguishes_short_silent_and_disconnected_keys() {
+        let main = sine(100.0, 0.25, 9_600);
+        let mut short = vec![0.8; 111];
+        let mut padded = vec![0.0; main.len()];
+        padded[..110].copy_from_slice(&short[..110]);
+        // A trailing sample without its stereo partner is not a frame.
+        short[110] = 0.9;
+        for phase in [PhaseMode::Minimum, PhaseMode::Linear] {
+            let mut fx = compressor(2, Slope::Oct24, phase);
+            configured_band(&mut fx, 1, -18.0, -35.0, 8.0);
+            fx.set_param("lookahead", 20.0);
+            fx.set_param("band1_lookahead", 5.0);
+            fx.set_param("band1_detector", 1.0);
+            let mut run = |key: Option<&[f32]>| {
+                fx.reset();
+                let mut output = main.clone();
+                match key {
+                    Some(key) => fx.process_with_sidechain(&mut output, key, SR, None),
+                    None => fx.process(&mut output, SR),
+                }
+                output
+            };
+            let connected_short = run(Some(&short));
+            assert_eq!(connected_short, run(Some(&padded)), "{phase:?}");
+            let silent_key = run(Some(&[]));
+            assert_eq!(silent_key, run(Some(&vec![0.0; main.len()])), "{phase:?}");
+            assert_ne!(connected_short, silent_key, "{phase:?}");
+            let disconnected = run(None);
+            assert!(rms(&disconnected, 7_000) < 0.5 * rms(&silent_key, 7_000));
+
+            fx.set_param("band1_detector", 0.0);
+            fx.reset();
+            let mut in_band = main.clone();
+            fx.process(&mut in_band, SR);
+            assert_eq!(disconnected, in_band, "{phase:?}");
+        }
+    }
+
+    #[test]
+    fn linear_controls_keep_exact_offsets_across_splits_without_stale_events_or_allocations() {
+        let mut fx = compressor(4, Slope::Oct24, PhaseMode::Linear);
+        for name in [
+            "band1_makeup",
+            "band1_makeup",
+            "band1_mute",
+            "crossover_1",
+            "phase_mode",
+        ] {
+            fx.prepare_parameter(name);
+        }
+        assert!(fx.supports_param_offsets());
+        assert_eq!(fx.linear_lanes.len(), 3);
+        assert!(!fx.queue_param_at("phase_mode", 0.0, 0));
+        assert!(!fx.queue_param_at("band1_makeup", 1.0, LINEAR_MAX_BLOCK as u32));
+        assert!(!fx.queue_param_at("band1_makeup", f64::NAN, 0));
+        fx.set_param("band1_solo", 1.0);
+        let input = sine(230.0, 0.1, LINEAR_MAX_BLOCK);
+        let mut reference = input.clone();
+        fx.process(&mut reference, SR);
+        let mut actual = input;
+        let makeup = |frame: usize| (frame % 19) as f64 - 9.0;
+        let ops = oc_test_support::operations(|| {
+            assert!(fx.queue_param_at("band1_mute", 1.0, 1200));
+            fx.reset();
+            for i in 0..LINEAR_MAX_BLOCK {
+                assert!(fx.queue_param_at("band1_makeup", -12.0, i as u32));
+                assert!(fx.queue_param_at("band1_makeup", makeup(i), i as u32));
+            }
+            // The excursion returns to the held cutoff before its next clock update.
+            assert!(fx.queue_param_at("crossover_1", 200.0, 257));
+            assert!(fx.queue_param_at("crossover_1", 1_000.0, 511));
+            assert!(fx.queue_param_at("crossover_1", 1_000.0, 1537));
+            assert!(fx.queue_param_at("band1_mute", 1.0, 1601));
+            assert!(fx.queue_param_at("band1_mute", 0.0, 1717));
+            fx.process(&mut actual, SR);
+        });
+        assert_eq!(ops, 0);
+        assert!(reference[2400..].iter().any(|x| x.abs() > 0.05));
+        for (i, (&plain, &out)) in reference.iter().zip(&actual).enumerate() {
+            let frame = i / 2;
+            let gain = if (1601..1717).contains(&frame) {
+                0.0
+            } else {
+                db_to_linear(makeup(frame))
+            };
+            assert!(
+                (f64::from(plain) * gain - f64::from(out)).abs() < 1e-6,
+                "frame {frame}"
+            );
+        }
+        assert_eq!(
+            fx.get_param("band1_makeup"),
+            Some(makeup(LINEAR_MAX_BLOCK - 1))
+        );
+        assert!(
+            fx.linear_lanes
+                .iter()
+                .all(|lane| lane.values.iter().all(|v| v.is_nan()))
+        );
+        assert!(fx.queue_param_at("band1_mute", 1.0, 17));
+        assert!(fx.queue_param_at("crossover_1", 900.0, 17));
+        fx.process(&mut actual[..16], SR);
+        fx.process(&mut actual[..64], SR);
+        assert_eq!(fx.get_param("band1_mute"), Some(0.0));
+        assert_eq!(fx.get_param("crossover_1"), Some(1_000.0));
+    }
+
+    #[test]
+    fn queued_linear_frequencies_match_the_absolute_update_clock_with_sidechain() {
+        let frequency_events = [
+            (71, "crossover_2", 3_500.0),
+            (511, "crossover_1", 600.0),
+            (512, "crossover_1", 450.0),
+            (512, "crossover_1", 500.0),
+            (513, "crossover_3", 7_000.0),
+            (1023, "crossover_1", 2_000.0),
+            (1219, "crossover_2", 4_500.0),
+            (1536, "crossover_2", 6_000.0),
+            (1955, "crossover_3", 13_000.0),
+        ];
+        let update_frames = [
+            (512, "crossover_1", 500.0),
+            (512, "crossover_2", 3_500.0),
+            (1024, "crossover_1", 2_000.0),
+            (1024, "crossover_3", 7_000.0),
+            (1536, "crossover_2", 6_000.0),
+            (2048, "crossover_3", 13_000.0),
+        ];
+        let frames = 4608;
+        let mut input = sine(1_200.0, 0.2, frames);
+        for freq in [3_100.0, 8_300.0] {
+            for (sample, tone) in input.iter_mut().zip(sine(freq, 0.15, frames)) {
+                *sample += tone;
+            }
+        }
+        let key = sine(98.0, 0.9, 1_379);
+        let new_effect = || {
+            let mut fx = compressor(4, Slope::Oct24, PhaseMode::Linear);
+            configured_band(&mut fx, 1, -18.0, -35.0, 8.0);
+            fx.set_param("band1_detector", 1.0);
+            fx.set_param("band2_makeup", 4.0);
+            fx.set_param("band3_makeup", -5.0);
+            fx
+        };
+        let process =
+            |fx: &mut MultibandCompressor, output: &mut [f32], start: usize, end: usize| {
+                let key_start = key.len().min(start * 2);
+                let key_end = key.len().min(end * 2);
+                fx.process_with_sidechain(
+                    &mut output[start * 2..end * 2],
+                    &key[key_start..key_end],
+                    SR,
+                    None,
+                );
+            };
+        let render_queued = |sizes: &[usize]| {
+            let mut fx = new_effect();
+            for name in ["crossover_1", "crossover_2", "crossover_3"] {
+                fx.prepare_parameter(name);
+            }
+            let mut output = input.clone();
+            let ops = oc_test_support::operations(|| {
+                let mut start = 0;
+                for size in sizes.iter().cycle() {
+                    let end = (start + size).min(frames);
+                    for (frame, name, value) in frequency_events {
+                        if (start..end).contains(&frame) {
+                            assert!(fx.queue_param_at(name, value, (frame - start) as u32));
+                        }
+                    }
+                    process(&mut fx, &mut output, start, end);
+                    start = end;
+                    if start == frames {
+                        break;
+                    }
+                }
+            });
+            assert_eq!(ops, 0);
+            assert_eq!(fx.get_param("crossover_1"), Some(2_000.0));
+            assert_eq!(fx.get_param("crossover_2"), Some(6_000.0));
+            assert_eq!(fx.get_param("crossover_3"), Some(13_000.0));
+            output
+        };
+        let mut fx = new_effect();
+        let mut expected = input.clone();
+        let mut start = 0;
+        for (frame, name, value) in update_frames {
+            if frame > start {
+                process(&mut fx, &mut expected, start, frame);
+                start = frame;
+            }
+            fx.set_param(name, value);
+        }
+        process(&mut fx, &mut expected, start, frames);
+
+        for output in [
+            render_queued(&[LINEAR_MAX_BLOCK]),
+            render_queued(&[193, 683, 247, 514]),
+        ] {
+            for (sample, (&actual, &reference)) in output.iter().zip(&expected).enumerate() {
+                assert!((actual - reference).abs() < 3e-6, "sample {sample}");
+            }
+        }
+        let mut unchanged = input;
+        process(&mut new_effect(), &mut unchanged, 0, frames);
+        assert!(
+            expected
+                .iter()
+                .zip(unchanged)
+                .any(|(a, b)| (a - b).abs() > 0.02)
+        );
+    }
+
+    #[test]
+    fn prepared_keyed_multiband_processing_and_reset_allocate_nothing() {
+        let main = sine(130.0, 0.3, 4_800);
+        let mut key = sine(170.0, 0.9, 4_800);
+        key[..726].fill(0.0);
+        for phase in [PhaseMode::Minimum, PhaseMode::Linear] {
+            let mut fx = compressor(3, Slope::Oct24, phase);
+            configured_band(&mut fx, 1, -18.0, -35.0, 8.0);
+            configured_band(&mut fx, 2, -18.0, -25.0, 5.0);
+            fx.set_param("lookahead", 20.0);
+            fx.set_param("band1_lookahead", 0.0);
+            fx.set_param("band2_lookahead", 12.5);
+            fx.set_param("band1_detector", 1.0);
+            fx.set_param("band2_detector", 1.0);
+            fx.prepare_block(main.len() / 2).unwrap();
+            let mut whole = main.clone();
+            let mut partitioned = main.clone();
+            let operations = oc_test_support::operations(|| {
+                fx.process_with_sidechain(&mut whole, &key, SR, None);
+                fx.reset();
+                for (main, key) in partitioned.chunks_mut(866).zip(key.chunks(866)) {
+                    fx.process_with_sidechain(main, key, SR, None);
+                }
+            });
+            assert_eq!(operations, 0, "{phase:?}");
+            for (a, b) in whole.into_iter().zip(partitioned) {
+                assert!((a - b).abs() < 1e-6, "{phase:?} {a} vs {b}");
+            }
+        }
     }
 }

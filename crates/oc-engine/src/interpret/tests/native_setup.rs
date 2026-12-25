@@ -84,3 +84,29 @@ fn explicit_program_survives_native_policy_and_other_backend_setup_is_unchanged(
         try_interpret_at(&project, &InterpretSettings::default(), None).unwrap()
     );
 }
+
+#[cfg(feature = "plugin-host")]
+#[test]
+fn dry_source_borrows_mixed_note_and_performance_tracks() {
+    let mut project = oc_dsl::parse(
+        "@project\n@track score | instrument: keys/piano\n  mix: | vol: -9dB, pan: -0.5\n  @phrase p [1:1 - 2:1]\n    C4 q\n@track recorded | instrument: keys/piano\n  performance: { @0 ch0 note_on 62 90; @1 ch0 note_off 62 37; }\n",
+    )
+    .unwrap();
+    project.tracks[0].mix.mute = true;
+    let settings = InterpretSettings::default();
+    assert!(try_interpret_render_at(&project, &settings, None).is_err());
+    let dry = try_interpret_source_at(&project, &settings, None).unwrap();
+
+    project.tracks[0].mix.volume_db = 0.0;
+    project.tracks[0].mix.pan = 0.0;
+    project.tracks[0].mix.mute = false;
+    project.tracks[1].performance = None;
+    assert_eq!(
+        dry,
+        try_interpret_render_at(&project, &settings, None).unwrap()
+    );
+    assert!(
+        dry.iter()
+            .any(|event| matches!(event.event, MidiMessage::NoteOn { note: 60, .. }))
+    );
+}

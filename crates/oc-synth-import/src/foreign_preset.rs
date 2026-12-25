@@ -2951,11 +2951,15 @@ fn preset_fx_params(
             );
         }
         SynthFxType::Delay => {
-            // `kParamTimeL/R` is a stored control, not seconds: the DSP maps it
-            // through `t = 2^(20x - 2)` (0.05 -> 0.5 s).
+            // Convert the source's exponential knob once, at import.
             set(
                 "time",
-                number("kParamTimeL").or_else(|| number("kParamTimeR")),
+                number("kParamTimeL")
+                    .or_else(|| number("kParamTimeR"))
+                    .map(|value| {
+                        2f64.powf(20.0 * value.clamp(0.0, 1.0) - 2.0)
+                            .min(oc_synth_fx::MAX_DELAY_SECONDS)
+                    }),
             );
             set(
                 "feedback",
@@ -3976,9 +3980,7 @@ mod tests {
             .find(|fx| fx.fx_type == SynthFxType::Delay)
             .expect("delay must import");
         assert_eq!(delay.param("feedback"), Some(0.4));
-        // The stored time is the control, not seconds; the DSP curve maps it
-        // to 0.5 s. Pinning the raw value keeps the curve the only mapping.
-        assert_eq!(delay.param("time"), Some(0.05));
+        assert_eq!(delay.param("time"), Some(0.5));
     }
 
     #[test]
@@ -5804,7 +5806,10 @@ mod tests {
         let patch = synthetic_preset(data).to_synth_patch(None);
         assert_eq!(patch.fx.len(), 1);
         assert_eq!(patch.fx[0].fx_type, SynthFxType::Delay);
-        assert!((patch.fx[0].param("time").unwrap() - 0.5).abs() < 1e-9);
+        assert_eq!(
+            patch.fx[0].param("time"),
+            Some(oc_synth_fx::MAX_DELAY_SECONDS)
+        );
     }
 
     #[test]

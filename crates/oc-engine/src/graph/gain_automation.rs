@@ -170,6 +170,14 @@ impl GainEnvelope {
 }
 
 impl AudioEffect for GainEnvelope {
+    fn audition_history(&self) -> Option<u64> {
+        self.touch.is_none().then_some(0)
+    }
+
+    fn seek_audition(&mut self, frame: u64) {
+        self.cursor = frame;
+    }
+
     fn preserves_channel_equality(&self) -> bool {
         true
     }
@@ -182,6 +190,20 @@ impl AudioEffect for GainEnvelope {
             // must still poll and advance its handoff during silence.
             if self.silence_preserving && buffer.iter().all(|&sample| sample == 0.0) {
                 self.cursor += (buffer.len() / 2) as u64;
+                return;
+            }
+            // A single authored volume ramp owns the whole block. Resolve
+            // its segment once and leave arbitration and edges to apply().
+            let frames = buffer.len() / 2;
+            if let [clip] = self.clips.as_slice()
+                && let Some(curve) = &clip.segments
+                && let Some(gains) = curve.linear_envelope_block(self.cursor, frames)
+            {
+                for (frame, gain) in buffer.chunks_exact_mut(2).zip(gains) {
+                    frame[0] *= gain as f32;
+                    frame[1] *= gain as f32;
+                }
+                self.cursor += frames as u64;
                 return;
             }
             self.apply(buffer, TouchPlan::Lane);
@@ -480,6 +502,24 @@ mod tests {
         let mut frame = [0.0, -0.0];
         envelope.process(&mut frame, 8);
         assert_eq!(frame.map(f32::to_bits), [-0.0_f32, 0.0].map(f32::to_bits));
+    }
+
+    #[test]
+    fn whole_linear_blocks_match_scalar_gain_across_jumps_and_seeks() {
+        let project = oc_dsl::parse("@project\n  tempo: 120\n@bus b\n  gain_automation: segments [1:2 - 2:1] discontinuities {1:1=0.2, 1:3=0.9, 1:3=0.1, 2:1=0.8}\n").unwrap();
+        let clips = &project.buses[0].gain_automation;
+        let mut ramp = GainEnvelope::new(clips, 120.0, 48_000);
+        let mut control = GainEnvelope::new(clips, 120.0, 48_000);
+        for start in [48_000, 23_990, 24_000, 47_990, 95_990, 27_011] {
+            let mut actual = [0.21, -0.6].repeat(997);
+            let mut expected = actual.clone();
+            ramp.seek_audition(start);
+            control.seek_audition(start);
+            ramp.process(&mut actual, 48_000);
+            control.apply(&mut expected, TouchPlan::Lane);
+            assert_eq!(actual, expected);
+            assert_eq!(ramp.cursor, control.cursor);
+        }
     }
 
     #[test]

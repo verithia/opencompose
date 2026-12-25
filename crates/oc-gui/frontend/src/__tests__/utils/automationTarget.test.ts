@@ -1,16 +1,47 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { SYNTH_CATALOG, specForConcreteKey } from "../../data/synthCatalog";
+import { FALLBACK_DEVICES, findDevice, findParam } from "../../devices/catalog";
 import { i18n } from "../../stores/i18n";
 import {
   automationLabel,
   automationLaneKey,
   automationLaneName,
   automationTarget,
+  effectAutomationTarget,
   type AutomateTarget,
   type UnavailableTarget,
 } from "../../utils/automationTarget";
 
 beforeEach(() => i18n.setLocale("en"));
+
+it.each([
+  ["de-esser", "band_processing", "lookahead"],
+  ["limiter", "true_peak", "lookahead"],
+  ["multiband", "phase_mode", "lookahead"],
+  ["multiband", "band_count", "band1_ratio_below"],
+  ["multiband", "slope", "band1_threshold_below"],
+  ["tuner", "mode", "amount"],
+  ["dynamic-eq", "oversample_fir", "oversample"],
+])("keeps %s %s static and %s available for automation", (deviceId, fixed, live) => {
+  const device = findDevice(FALLBACK_DEVICES, deviceId)!;
+  expect(effectAutomationTarget("track:0", device, 0, findParam(device, fixed)!)).toEqual({
+    available: false,
+    reason: i18n.t("device.automation.staticOnly"),
+  });
+  expect(effectAutomationTarget("track:0", device, 0, findParam(device, live)!)).toMatchObject({
+    available: true,
+    lane: `fx1.${live}`,
+  });
+});
+
+it.each(["crossover_1", "crossover_2", "crossover_3"])("offers %s as a multiband automation target", (id) => {
+  const device = findDevice(FALLBACK_DEVICES, "multiband")!;
+  expect(effectAutomationTarget("track:0", device, 0, findParam(device, id)!)).toEqual({
+    available: true,
+    lane: `fx1.${id}`,
+    label: `multiband.${id}`,
+  });
+});
 
 function target(key: string): AutomateTarget {
   const resolved = automationTarget(key);

@@ -69,8 +69,11 @@ export function toParamString(def: DeviceParamDef, value: number): string {
     // The DSL and the DSP use snake_case filter names; labels are display only.
     return option ? normalizeChoice(option) : String(index);
   }
-  // A positive bandwidth rounded down to zero switches the filter to Q mode.
-  const number = def.unit === "oct" ? String(clamped) : trimmed(clamped, def.unit === "Hz" ? 1 : def.unit === "ms" ? 2 : 3);
+  // Preserve exact bounds (e.g. 1/32 quarter) and positive octave widths.
+  // A rounded-down width of zero would switch the filter to Q mode.
+  const rounded = trimmed(clamped, def.unit === "Hz" ? 1 : def.unit === "ms" ? 2 : 3);
+  const number = def.unit === "oct" || clamped === def.min || clamped === def.max
+    || Number(rounded) < def.min || Number(rounded) > def.max ? String(clamped) : rounded;
   return `${number}${unitDefinition(def.unit).writeSuffix}`;
 }
 

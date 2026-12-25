@@ -86,7 +86,9 @@ metrics read.
    `d(tau) = e0 + e_tau - 2 r(tau)`. The cumulative mean normalization is
    `d'(tau) = d(tau) * tau / sum(d(1..tau))`.
 4. **Candidates.** The first three local minima with `d' < 0.5`, interpolated
-   with a parabola on the raw `d`. A later dip that is an integer multiple of
+   with a parabola on the raw `d` using both neighboring lags. Estimates at
+   the configured endpoints allow a small interpolation tolerance and report
+   a pitch in the supported range. A later dip that is an integer multiple of
    an earlier, equally good dip (within 3 %, and not better by 0.05) is the
    same periodicity, not an alternative f0; it is dropped. Without that rule a
    clean 330 Hz tone selected its fourth subharmonic (82.5 Hz) on FFT round-off.
@@ -356,10 +358,8 @@ analysed playback window: two clips that share a file but start at different
 offsets must not share an analysis. `StretchKey` is the same key the renderer
 uses for its baked variants.
 
-`ANALYZER_VERSION` is 5 since the pitch-gated fast cut (4 was the detected
-edges; 3 was the 4 dB onset and the subharmonic-margin parameter; 2 was the
-vibrato hold). The version is embedded in the stamp that names the file, so a
-bump renames every entry instead of reusing it.
+`ANALYZER_VERSION` is 7. The version is embedded in the stamp that names the
+file. A version change gives every analysis a fresh cache entry.
 
 The file is a little-endian binary with the same header style as the other
 derived caches:

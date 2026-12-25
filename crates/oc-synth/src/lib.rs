@@ -14,8 +14,9 @@ pub mod synth {
 
     pub use oc_synth_core::synth::*;
     pub use oc_synth_import::{
-        PROJECT_ASSET_KEYS, anchor_project_patch_assets, has_relative_project_patch_assets,
-        load_project_patch,
+        PROJECT_ASSET_KEYS, anchor_project_patch_assets, apply_project_patch_params,
+        has_relative_project_patch_assets, load_project_patch, load_project_patch_assets,
+        project_patch_asset_paths, validate_project_mpe_params,
     };
 
     pub mod foreign_preset {

@@ -5,6 +5,10 @@
 
 use std::f64::consts::PI;
 
+const DEFAULT_RATE_CEILING: f64 = 0.45;
+/// EQ controls reach 20 kHz at 44.1 kHz while retaining a margin below Nyquist.
+pub(crate) const EQ_RATE_CEILING: f64 = 0.49;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 /// The biquad response shape.
 pub enum FilterType {
@@ -30,6 +34,25 @@ pub struct BiquadCoefficients {
 }
 
 impl BiquadCoefficients {
+    fn audition_history(&self) -> Option<u64> {
+        use crate::audition::{RESIDUAL, settling_steps};
+
+        if self.b0 == 1.0 && self.b1 == self.a1 && self.b2 == self.a2 {
+            return Some(0);
+        }
+        // Solve z² + a1*z + a2 = 0. Complex conjugates share one
+        // decay envelope. Real poles can be treated as two serial sections.
+        let discriminant = self.a1 * self.a1 - 4.0 * self.a2;
+        if discriminant < 0.0 {
+            settling_steps(self.a2.sqrt(), RESIDUAL)
+        } else {
+            let root = discriminant.sqrt();
+            let first = settling_steps(((-self.a1 + root) * 0.5).abs(), RESIDUAL)?;
+            let second = settling_steps(((-self.a1 - root) * 0.5).abs(), RESIDUAL)?;
+            Some(first.saturating_add(second))
+        }
+    }
+
     /// Design normalized coefficients at `sample_rate`; frequency clamps to
     /// 20 Hz..0.45·rate and Q to at least 0.1.
     pub fn design(
@@ -39,7 +62,14 @@ impl BiquadCoefficients {
         gain_db: f64,
         sample_rate: f64,
     ) -> Self {
-        Self::design_with_ceiling(filter_type, freq, q, gain_db, sample_rate, 0.45)
+        Self::design_with_ceiling(
+            filter_type,
+            freq,
+            q,
+            gain_db,
+            sample_rate,
+            DEFAULT_RATE_CEILING,
+        )
     }
 
     pub(crate) fn design_with_ceiling(
@@ -248,17 +278,41 @@ pub struct BiquadFilter {
     q: f64,
     gain_db: f64,
     sample_rate: f64,
+    rate_ceiling: f64,
 }
 
 impl BiquadFilter {
+    pub(crate) fn audition_history(&self) -> Option<u64> {
+        self.coefficients.audition_history()
+    }
+
     /// Build a two-channel filter with clamped frequency and Q.
     pub fn new(filter_type: FilterType, freq: f64, q: f64, gain_db: f64, sample_rate: u32) -> Self {
+        Self::with_rate_ceiling(
+            filter_type,
+            freq,
+            q,
+            gain_db,
+            sample_rate,
+            DEFAULT_RATE_CEILING,
+        )
+    }
+
+    pub(crate) fn with_rate_ceiling(
+        filter_type: FilterType,
+        freq: f64,
+        q: f64,
+        gain_db: f64,
+        sample_rate: u32,
+        rate_ceiling: f64,
+    ) -> Self {
         let mut f = Self {
             coefficients: BiquadCoefficients::default(),
             z1: [0.0; 2],
             z2: [0.0; 2],
             filter_type,
-            freq: freq.clamp(20.0, sample_rate as f64 * 0.45),
+            rate_ceiling,
+            freq: freq.clamp(20.0, sample_rate as f64 * rate_ceiling),
             q: q.max(0.1),
             gain_db,
             sample_rate: sample_rate as f64,
@@ -269,7 +323,7 @@ impl BiquadFilter {
 
     /// Set frequency, Q and shelf/peak gain, then redesign.
     pub fn set_params(&mut self, freq: f64, q: f64, gain_db: f64) {
-        self.freq = freq.clamp(20.0, self.sample_rate * 0.45);
+        self.freq = freq.clamp(20.0, self.sample_rate * self.rate_ceiling);
         self.q = q.max(0.1);
         self.gain_db = gain_db;
         self.calculate_coefficients();
@@ -319,12 +373,13 @@ impl BiquadFilter {
     }
 
     fn calculate_coefficients(&mut self) {
-        self.coefficients = BiquadCoefficients::design(
+        self.coefficients = BiquadCoefficients::design_with_ceiling(
             self.filter_type,
             self.freq,
             self.q,
             self.gain_db,
             self.sample_rate,
+            self.rate_ceiling,
         );
     }
 }

@@ -15,6 +15,11 @@ per type. Each time-based module has independent state, prepared when the rack t
 buffers are sized for `MAX_FX_SAMPLE_RATE` (96 kHz), and above that rate a delay
 time is clamped to the buffer instead of allocating on the audio thread.
 
+The partitioned convolver tracks the number of valid history blocks.
+Reset invalidates old partitions immediately. Until the ring fills, the rack
+visits only populated partitions. It walks the two contiguous runs around
+the wrap in the original accumulation order.
+
 ## Key types
 
 | Type | Role |

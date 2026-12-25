@@ -21,9 +21,7 @@ mod plugin_state;
 pub mod schema_bridge;
 mod transfer_curve;
 
-pub use schema_bridge::{
-    device_for_effect, validate_param, validate_static_param, validate_static_value,
-};
+pub use schema_bridge::{device_for_effect, validate_param, validate_static_value};
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -80,23 +78,20 @@ impl AudioEffect for LinearGain {
 }
 
 #[test]
-fn fractional_mix_keeps_static_percentage_and_automation_contexts_distinct() {
+fn fractional_mix_uses_the_same_percentages_for_static_settings_and_automation() {
     use oc_dsl::ast::{EffectType as E, ParamValue as P};
     for effect in [E::Gain, E::Compression, E::Multiband] {
         let device = device_for_effect(&effect).unwrap();
+        assert_eq!(validate_param(device, "mix", &P::Percentage(40.0)), Ok(0.4));
         assert_eq!(
-            validate_static_param(device, "mix", &P::Percentage(40.0)),
-            Ok(0.4)
-        );
-        assert_eq!(
-            validate_static_param(device, "mix", &P::Percentage(0.4)),
+            validate_param(device, "mix", &P::Percentage(0.4)),
             Ok(0.004)
         );
         assert_eq!(
             crate::automation::point_value("mix", &P::Percentage(0.4), Some(device)),
-            Ok(0.4)
+            Ok(0.004)
         );
-        assert!(validate_static_param(device, "mix", &P::Percentage(101.0)).is_err());
+        assert!(validate_param(device, "mix", &P::Percentage(101.0)).is_err());
         for (physical, percentage) in [(0.4, 40.0), (0.004, 0.4), (1.0, 100.0)] {
             let mut bare =
                 try_create_effect(&effect, &[("mix".into(), P::Number(physical))], 48_000).unwrap();
@@ -806,7 +801,13 @@ fn checked_builtin_factory_control_matrix() {
             "auto_makeup",
             1.0,
         ),
-        (E::Compression, "mode", P::Number(1.0), "mode", 1.0),
+        (
+            E::Compression,
+            "auto_release",
+            P::Bool(true),
+            "auto_release",
+            1.0,
+        ),
         (
             E::Compression,
             "sidechain_eq1_on",
@@ -1358,6 +1359,16 @@ pub(crate) fn typed_builtin_value(
 ) -> Option<f64> {
     use oc_dsl::ast::{EffectType as E, ParamValue as P};
     match (effect_type, name, value) {
+        // Static bare numbers retain the native DSP convention except for
+        // controls whose project syntax explicitly takes bare percentage points.
+        (_, _, P::Percentage(_))
+        | (E::Compression, "stereo_link", P::Number(_))
+        | (E::Fet, "bias", P::Number(_)) => {
+            let device = device_for_effect(effect_type)?;
+            let control = device.param(name)?;
+            let physical = validate_param(device, name, value).ok()?;
+            Some(control.binding.value(physical))
+        }
         (
             E::Delay,
             "routing" | "tempo_sync" | "quarters_l" | "quarters_r" | "dry_gain" | "wet_gain"
@@ -1376,9 +1387,9 @@ pub(crate) fn typed_builtin_value(
                 .iter()
                 .find(|p| p.id == name)?;
             match (parameter.unit, value) {
-                (_, P::Number(value))
-                | (schema::ParamUnit::Hz, P::Frequency(value))
-                | (schema::ParamUnit::Percent, P::Percentage(value)) => Some(*value),
+                (_, P::Number(value)) | (schema::ParamUnit::Hz, P::Frequency(value)) => {
+                    Some(*value)
+                }
                 _ => None,
             }
         }
@@ -1387,14 +1398,12 @@ pub(crate) fn typed_builtin_value(
             let b = b.trim().parse::<f64>().ok()?;
             (a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0).then_some(a / b)
         }),
-        (E::Compression, "detector", P::String(mode)) => match mode.as_str() {
-            "peak" => Some(0.0),
-            "rms" => Some(1.0),
-            _ => None,
-        },
-        (E::Compression, "auto_makeup" | "auto_release", P::Bool(on))
-        | (E::Delay, "interpolate", P::Bool(on))
-        | (E::Limiter, "true_peak", P::Bool(on)) => Some(if *on { 1.0 } else { 0.0 }),
+        (E::Compression, "detector" | "auto_makeup" | "auto_release", _) => {
+            validate_param(device_for_effect(effect_type)?, name, value).ok()
+        }
+        (E::Delay, "interpolate", P::Bool(on)) | (E::Limiter, "true_peak", P::Bool(on)) => {
+            Some(if *on { 1.0 } else { 0.0 })
+        }
         (E::Limiter, "release_mode", P::String(mode)) => match mode.to_ascii_lowercase().as_str() {
             "fast" => Some(0.0),
             "auto" => Some(1.0),
@@ -1416,7 +1425,6 @@ pub(crate) fn typed_builtin_value(
             2 | 16 => Some(2.0),
             _ => None,
         },
-        (E::Limiter, "link", P::Percentage(percent)) => Some(*percent),
         (
             E::Compression,
             "attack" | "release" | "lookahead" | "hold" | "max_lookahead",
@@ -1452,10 +1460,6 @@ pub(crate) fn typed_builtin_value(
         {
             compressor::sidechain_eq_type_code(shape)
         }
-        (E::Compression, "stereo_link", P::Percentage(percent)) => Some(*percent / 100.0),
-        // The schema declares 0-100 % while the device stores 0-1, so a bare
-        // number is a percentage too: the GUI save and a preset write it that way.
-        (E::Compression, "stereo_link", P::Number(number)) => Some(*number / 100.0),
         (E::Compression, "ratio_plain" | "attack_plain" | "release_plain", P::Number(number)) => {
             Some(*number)
         }
@@ -1464,17 +1468,6 @@ pub(crate) fn typed_builtin_value(
         | (E::Delay, "time" | "time_l" | "time_r", P::Time(seconds))
         | (E::Chorus | E::Flanger, "depth", P::Time(seconds))
         | (E::Flanger, "delay", P::Time(seconds)) => Some(seconds * 1000.0),
-        (
-            E::Flanger,
-            "spread" | "stereo_cross" | "dry_gain" | "wet_gain",
-            P::Percentage(percent),
-        ) => Some(*percent),
-        (
-            E::ReverbFdn,
-            "mix" | "damping" | "stereo_width" | "character" | "modulation" | "brightness"
-            | "distance" | "early_late" | "space" | "decay_rate",
-            P::Percentage(percent),
-        ) => Some(*percent),
         (E::ReverbFdn, name, P::Db(db))
             if name.starts_with("decay_band") || name.starts_with("post_eq") =>
         {
@@ -1498,12 +1491,6 @@ pub(crate) fn typed_builtin_value(
         {
             Some(*number)
         }
-        (_, "mix" | "damping" | "feedback", P::Percentage(percent))
-        | (E::Saturator, "drive", P::Percentage(percent))
-        | (E::Distortion, "drive" | "tone", P::Percentage(percent))
-        | (E::Phaser, "depth", P::Percentage(percent))
-        | (E::StereoWidth, "amount", P::Percentage(percent)) => Some(percent / 100.0),
-        (E::Resonance, "selectivity", P::Percentage(percent)) => Some(*percent),
         (E::Resonance, "threshold" | "depth", P::Db(db)) => Some(*db),
         (E::Resonance, "attack" | "release", P::Time(seconds)) => Some(*seconds * 1000.0),
         (E::Resonance, name, P::Bool(on)) if resonance::switch_param(name) => {
@@ -1518,9 +1505,7 @@ pub(crate) fn typed_builtin_value(
             Some(seconds * 1000.0)
         }
         (E::DuckedSend, "depth" | "threshold", P::Db(db)) => Some(*db),
-        (E::DuckedSend, "width", P::Percentage(percent)) => Some(*percent),
         (E::DuckedSend, "width", P::Number(number)) => Some(*number),
-        (E::Tuner, "amount", P::Percentage(percent)) => Some(*percent / 100.0),
         (E::Tuner, "retune", P::Time(seconds)) => Some(*seconds * 1000.0),
         (E::Tuner, "key", P::String(name)) => tuner::key_name(name),
         (E::Tuner, "scale", P::String(name)) => tuner::scale_name(name),
@@ -1528,8 +1513,6 @@ pub(crate) fn typed_builtin_value(
         (E::Tuner, name, P::Bool(on)) if tuner::switch_param(name) => {
             Some(if *on { 1.0 } else { 0.0 })
         }
-        (E::Fet, "bias", P::Percentage(percent)) => Some(*percent / 100.0),
-        (E::Fet, "bias", P::Number(number)) => Some(*number / 100.0),
         (E::Fet, "drive" | "output", P::Db(db)) => Some(*db),
         (E::Fet, "attack" | "release", P::Time(seconds)) => Some(*seconds * 1000.0),
         (_, _, P::Number(number)) => Some(*number),
@@ -1569,17 +1552,11 @@ pub(crate) fn typed_builtin_value(
             schema::ParamUnit::Octaves.parse_suffixed_number(width)
         }
         (E::DynamicEq, _, _) => None,
-        (E::Reverb, "modulation" | "early_late" | "stereo_width", P::Percentage(percent)) => {
-            Some(*percent)
-        }
         (E::Reverb, "low_cut" | "high_cut", P::Frequency(hz)) => Some(*hz),
         (E::DeEsser, name, P::Frequency(hz)) if deesser::frequency_param(name) => Some(*hz),
         (E::DeEsser, name, P::Db(db)) if deesser::db_param(name) => Some(*db),
         (E::DeEsser, name, P::Time(seconds)) if deesser::time_ms_param(name) => {
             Some(*seconds * 1000.0)
-        }
-        (E::DeEsser, name, P::Percentage(percent)) if deesser::percent_param(name) => {
-            Some(*percent)
         }
         (E::DeEsser, "band_processing", P::String(mode)) => deesser::band_processing_code(mode),
         (E::DeEsser, "threshold_mode", P::String(mode)) => deesser::threshold_mode_code(mode),
@@ -1604,8 +1581,11 @@ pub(crate) fn typed_builtin_value(
         (E::Multiband, name, P::String(text)) if multiband::ratio_param(name) => {
             multiband::ratio_code(text)
         }
+        (E::Multiband, name, P::String(_)) => {
+            let device = device_for_effect(effect_type)?;
+            validate_param(device, name, value).ok()
+        }
         (E::Multiband, _, _) => None,
-        (E::Iron, "ceiling", P::Percentage(percent)) => Some(percent / 100.0),
         (E::Iron, "drive" | "output", P::Db(db))
         | (
             E::PassiveEq,
@@ -1622,7 +1602,6 @@ pub(crate) fn typed_builtin_value(
         (E::BreathSplit, "smoothing", P::Time(seconds)) => Some(seconds * 1000.0),
         (E::BreathSplit, "split_frequency", P::Frequency(hz)) => Some(*hz),
         (E::BreathSplit, "monitor", P::Bool(on)) => Some(if *on { 1.0 } else { 0.0 }),
-        (E::Plosive, "amount", P::Percentage(percent)) => Some(*percent),
         (E::Plosive, "threshold", P::Db(db)) => Some(*db),
         (E::Plosive, "frequency", P::Frequency(hz)) => Some(*hz),
         (E::Plosive, "release", P::Time(seconds)) => Some(seconds * 1000.0),
@@ -2900,6 +2879,12 @@ fn create_bridged_vst2_insert(
 mod plugin_resolution_tests {
     use super::*;
 
+    fn prepare_native_fixture() {
+        #[cfg(target_os = "macos")]
+        oc_host::application_main::ApplicationMainExecutor::ensure_test_executor()
+            .expect("headless native test executor");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn unavailable_audio_unit_insert_reports_the_registry_error() {
@@ -2919,9 +2904,7 @@ mod plugin_resolution_tests {
     #[test]
     fn native_insert_inspection_restores_the_effect_parameter_surface() {
         use oc_dsl::ast::{Effect, EffectType, ParamValue};
-        #[cfg(target_os = "macos")]
-        let _owner = oc_host::application_main::ApplicationMainExecutor::ensure_test_executor()
-            .expect("headless native test executor");
+        prepare_native_fixture();
         let effect = Effect {
             label: None,
             effect_type: EffectType::Plugin("vst2.test.fixture.vst2.gain".into()),
@@ -2949,6 +2932,7 @@ mod plugin_resolution_tests {
 
     #[test]
     fn insert_sidechain_selection_refuses_invalid_or_absent_native_inputs() {
+        prepare_native_fixture();
         use oc_dsl::ast::{EffectType, ParamValue};
         for plugin in ["test.fake.effect", "vst2.test.fixture.vst2.gain"] {
             for value in [-1.0, 0.5, 0.0, 9.0] {
@@ -2965,6 +2949,7 @@ mod plugin_resolution_tests {
 
     #[test]
     fn native_insert_restores_inline_state_before_numeric_overrides() {
+        prepare_native_fixture();
         use oc_dsl::ast::{EffectType, ParamValue};
         let state: Vec<u8> = b"OCF2"
             .iter()
@@ -2993,6 +2978,7 @@ mod plugin_resolution_tests {
 
     #[test]
     fn format_qualified_insert_resolves_outside_the_browser_inventory() {
+        prepare_native_fixture();
         let mut effect = try_create_effect(
             &oc_dsl::ast::EffectType::Plugin("vst2.test.fixture.vst2.gain".into()),
             &[("Gain".into(), oc_dsl::ast::ParamValue::Number(0.25))],

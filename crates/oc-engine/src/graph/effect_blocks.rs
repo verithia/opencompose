@@ -1,6 +1,61 @@
 //! Every effect call respects the device's prepared frame capacity.
 
-use super::{AudioEffect, AudioProcessContext, AudioProcessInput, PluginTransport};
+use super::{
+    AudioEffect, AudioProcessContext, AudioProcessInput, EffectInputs, PluginTransport, key_span,
+    process_effect_aligned, process_effect_aligned_control,
+};
+use std::ops::Range;
+
+/// Per-insert windows installed only on a disposable offline audition graph.
+pub(super) struct AuditionChain {
+    pub(super) cursor: u64,
+    pub(super) windows: Vec<Range<u64>>,
+}
+
+/// Intersect one prepared insert window with the current block. Keep its own
+/// state continuous through the overlap, even when the program is silent.
+pub(super) fn process_audition_effect(
+    effect: &mut dyn AudioEffect,
+    buffer: &mut [f32],
+    inputs: EffectInputs<'_>,
+    sample_rate: u32,
+    transport: Option<&PluginTransport>,
+    block_start: u64,
+    window: &Range<u64>,
+) {
+    let block_frames = buffer.len() / 2;
+    let start = window.start.saturating_sub(block_start);
+    let end = window
+        .end
+        .saturating_sub(block_start)
+        .min(block_frames as u64);
+    if start >= end {
+        return;
+    }
+    let (start, end) = (start as usize, end as usize);
+    let buffer = &mut buffer[start * 2..end * 2];
+    let moved = transport
+        .filter(|_| start != 0)
+        .map(|base| base.at_sample(block_start + start as u64));
+    let transport = moved.as_ref().or(transport);
+    if let Some(control) = inputs.control {
+        process_effect_aligned_control(
+            effect,
+            buffer,
+            control.get(start..end).unwrap_or(&[]),
+            sample_rate,
+            transport,
+        );
+    } else {
+        process_effect_aligned(
+            effect,
+            buffer,
+            inputs.key.map(|key| key_span(key, start, end)),
+            sample_rate,
+            transport,
+        );
+    }
+}
 
 pub(super) fn process_effect_context(
     effect: &mut dyn AudioEffect,
@@ -28,7 +83,7 @@ pub(super) fn process_effect_context(
         let input = match input {
             AudioProcessInput::Main => AudioProcessInput::Main,
             AudioProcessInput::Sidechain(key) => {
-                AudioProcessInput::Sidechain(key.get(offset * 2..end * 2).unwrap_or(&[]))
+                AudioProcessInput::Sidechain(key_span(key, offset, end))
             }
             AudioProcessInput::Control(control) => {
                 AudioProcessInput::Control(control.get(offset..end).unwrap_or(&[]))
@@ -149,6 +204,7 @@ mod tests {
                     };
                     assert_eq!(effect.max_block_frames(), 3);
                     let mut chain = super::super::EffectChain {
+                        audition: None,
                         effects: vec![effect],
                         ramps: Vec::new(),
                         boundary: Default::default(),

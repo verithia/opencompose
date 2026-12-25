@@ -13,6 +13,7 @@
  * with the reason, never silently clamped.
  */
 import { groupLabel, paramLabel, specForConcreteKey } from "../data/synthCatalog";
+import { i18n } from "../stores/i18n";
 import type { DeviceDef, DeviceParamDef } from "../types/devices";
 import type { AutomationLane, Effect, Project } from "../types/project";
 
@@ -240,6 +241,9 @@ export function effectAutomationTarget(
 ): EffectAutomateTarget {
   if (owner.startsWith("preset:")) {
     return { available: false, reason: "A preset chain owns no automation lanes." };
+  }
+  if (param.static_only) {
+    return { available: false, reason: i18n.t("device.automation.staticOnly") };
   }
   if (!Number.isFinite(param.min) || !Number.isFinite(param.max) || param.max <= param.min) {
     return { available: false, reason: "This parameter has no automation range." };

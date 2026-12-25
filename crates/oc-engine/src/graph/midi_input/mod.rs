@@ -386,6 +386,10 @@ impl AudioEffect for RoutedEffect {
     fn queue_param_at(&mut self, name: &str, value: f64, offset: u32) -> bool {
         self.inner.queue_param_at(name, value, offset)
     }
+    fn parameter_clock(&self, name: &str) -> Option<(u32, u32)> {
+        self.inner.parameter_clock(name)
+    }
+
     fn supports_param_offsets(&self) -> bool {
         self.inner.supports_param_offsets()
     }

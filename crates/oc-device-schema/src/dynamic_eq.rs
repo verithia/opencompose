@@ -220,7 +220,7 @@ macro_rules! define_bands {
             )+
             bool_param("auto_gain", "Auto Gain", false),
             bool_param("oversample", "2x Oversampling", false),
-            bool_param("oversample_fir", "2x FIR Oversampling", false),
+            bool_param("oversample_fir", "2x FIR Oversampling", false).static_only(),
             param(
                 "output_gain",
                 "Output Gain",

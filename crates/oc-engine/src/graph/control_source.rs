@@ -64,6 +64,16 @@ impl ControlRuntime {
         self.follower.reset();
     }
 
+    #[cfg(any(feature = "plugin-host", test))]
+    pub(super) fn audition_history(&self) -> Option<u64> {
+        self.follower.audition_history()
+    }
+
+    #[cfg(any(feature = "plugin-host", test))]
+    pub(super) fn seek_audition(&mut self, frame: u64) {
+        self.follower.seek_audition(frame);
+    }
+
     /// Advance the follower over one block; silence past the input counts as 0.
     pub(super) fn update(&mut self, source: &[f32], frames: usize) {
         if self.values.len() < frames {

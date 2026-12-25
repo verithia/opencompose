@@ -2,7 +2,8 @@
 
 OpenSynth receives MPE through its voice allocator. The clip document stores per-note data separately from the live receiver configuration.
 
-Source: `crates/oc-synth-core/src/synth.rs` (`MpeConfig`, `MpeMemberRange`, `Voice`,
+The channel model lives in `crates/oc-synth-core/src/synth/mpe.rs`
+(`MpeConfig`, `MpeMemberRange`) and `crates/oc-synth-core/src/synth.rs` (`Voice`,
 `mpe_note_on_channel`, `set_pitch_bend`, `set_timbre`, `set_channel_pressure`),
 `crates/oc-engine/src/interpret.rs`, `crates/oc-engine/src/interpret/pattern.rs`,
 `crates/oc-engine/src/interpret/articulation.rs`,
@@ -20,6 +21,17 @@ most one sounding note plus that note's pitch bend, channel pressure and CC74.
 | Upper | 16 | 15–2 (alone) | 0-based channels 14–1 |
 
 Keep the member ranges disjoint. For instance, reserve 2–8 for the lower zone and 15–9 for the upper zone. Configure zones in the live input settings. A clip can specify the public MIDI channel directly.
+
+A single zone can use all 15 other channels. When both zones are active,
+channels 1 and 16 are reserved for the two masters. Every lower-zone member
+must precede every upper-zone member. The editor rejects conflicting edits
+before publishing them. Loading an external patch completes the check using
+the actual file state and the final overrides. Change the layout while the
+instrument is idle. Bend sensitivity can change during playback.
+
+OpenSynth resolves a master message once. Sustain, All Sound Off, Reset All
+Controllers and All Notes Off update each addressed channel directly. A
+member message affects that member alone.
 
 ```ocp
 @clip lead
@@ -68,6 +80,12 @@ once per sample. The effective range is:
 - otherwise 48 semitones when an MPE zone is enabled;
 - otherwise 2 semitones, which is exactly the legacy
   `value / 8192 * 2` law.
+
+The interpreter and the instrument use the same range on every note channel,
+including a channel outside an MPE zone and a preset with no zones. A member
+also adds the bend of its zone master, which has a separate two-semitone
+range. The two zones remain independent during note release and controller
+reset.
 
 The range also scales `cents_to_pitch_bend` in the interpreter. A range
 change invalidates the cached voice frequency and takes effect on the next

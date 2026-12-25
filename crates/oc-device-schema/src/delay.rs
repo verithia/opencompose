@@ -1,6 +1,7 @@
 //! Shared controls for the mixer delay.
 
 use crate::{
+    DspBinding,
     ParamCurve::*,
     ParamSchema,
     ParamUnit::{Hz, Ms, None as Unitless, Percent},
@@ -77,8 +78,9 @@ pub const PARAMS: &[ParamSchema] = &[
         &["time"],
     ),
     param("time_r", "Right Time", Ms, 1.0, MAX_TIME_MS, 250.0, Log),
-    param("feedback", "Feedback", Percent, 0.0, 95.0, 35.0, Linear),
-    param("mix", "Mix", Percent, 0.0, 100.0, 30.0, Linear),
+    param("feedback", "Feedback", Percent, 0.0, 95.0, 35.0, Linear)
+        .bind(DspBinding::PercentToFraction),
+    param("mix", "Mix", Percent, 0.0, 100.0, 30.0, Linear).bind(DspBinding::PercentToFraction),
     with_description(
         bool_param("interpolate", "Interpolate Time", false),
         "Interpolate fractional read positions when automating delay time.",

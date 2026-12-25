@@ -322,7 +322,8 @@ lands at 6 dB of net attenuation.
 
 ## Latency
 
-The modes add no latency:
+Select `band_processing` on the device. Split mode inserts a linear-phase
+filter. The following values apply with static lookahead at 48 kHz.
 
 | configuration | reported latency |
 |---|---:|
@@ -331,11 +332,11 @@ The modes add no latency:
 | split, any threshold or detector mode | 512 samples (10.7 ms at 48 kHz) |
 | split plus lookahead 15 ms | 1232 samples (25.7 ms) |
 
-The split FIR is the only fixed delay; the relative window, the analysis window
-and the detector tap do not add one. `lookahead` keeps its shipped meaning: it
-moves the detector tap earlier and reports the full 15 ms line, it does not add
-a second delay. The automatic band and the segment gate change no reported
-latency: the analysis frames look backwards, they do not delay the audio.
+A positive static lookahead or a lookahead automation lane reserves a 15 ms
+line. With automation the line stays active even when the value reaches zero.
+Moving the detector tap leaves audio and compensation intact. The automatic
+band, relative threshold window and segment gate use past samples and add
+no further delay.
 
 ## Defaults are bit-identical
 

@@ -10,16 +10,15 @@ Both modules report their latency to the render graph for compensation.
 ```
 x[n] ──┬──────────────────────────────► dry ring L ─► dry = √(1−w) ──┐
        │                                                              ├─ out
-       └─► (+) ─► line[2^21] ─► 8-tap/256-phase read ─► wet = √w·d ──┘
+       └─► (+) ─► delay line ─► 8-tap/256-phase read ─► wet = √w·d ──┘
             ▲                        │
             └── feedback · ZDF damp ◄┘
 ```
 
-- The line is **2^21 f64 samples per channel** (16 MiB each): 43.7 s at
-  48 kHz, 21.8 s at 96 kHz. A stereo state is 32 MiB; a rack holds at most two
-  delay states and allocates one only when an enabled `delay` module enters the
-  chain on the load path (`sync_from_patch`), so the audio path never
-  allocates.
+- Each enabled Delay prepares a stereo line for 1.2 seconds plus 62.5 ms
+  of alignment at 192 kHz, with eight extra samples for interpolation.
+  Both channels together use 242,408 pairs of f64 samples (3.70 MiB).
+  The rack allocates them on the load path.
 - The wet tap is the fractional read. The damping filter is in the feedback
   path only, so the first repeat is the input and later repeats darken. The dry
   path is delayed by the module latency (§1.6), so dry and wet stay aligned.
@@ -48,18 +47,15 @@ regresses the period.
 
 ### 1.3 Time law
 
-The stored `time` parameter is a control, not seconds:
+The native `time` parameter stores seconds. The range is 0.01–1.2 s and
+the default is 0.25 s. At 48 kHz a dry impulse arrives at frame 3000
+and the first repeat at frame 15,000. The delay between them is 12,000
+frames (250 ms). The fixed alignment applies to both paths.
 
-```
-t = 2^(20x - 2)
-```
-
-| control x | 0 | 0.05 | 0.1 | 0.15 | 0.2 | 0.25 | 0.3 | 0.35 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| seconds | 0.25 | 0.5 | 1 | 2 | 4 | 8 | 16 | 32 |
-
-The minimum is 0.25 s. The top of the curve is clamped by the line and the
-latency: 43.7 s at 48 kHz, 21.8 s at 96 kHz.
+When importing a source preset with an exponential time control, the
+importer converts its value `x` to `2^(20x − 2)` seconds and limits it to
+1.2 s. For instance, a control value of 0.05 becomes 0.5 s. The editor,
+modulation and renderer use this converted time directly.
 
 ### 1.4 ZDF feedback damping
 
@@ -128,28 +124,23 @@ Consequences:
 - The offline renderer keeps the graph's `pre_master_latency_samples` as a
   leading silence and grows the file by that amount (the existing convention
   for source latency). PDC aligns the tracks, not the file origin.
-- Stems are captured before the per-track PDC delay (and before the lead-in
-  trim), so a stem is offset by its own rack latency; a parallel dry branch
-  also appears at its own path latency. The stems are 6097 frames longer than
-  the dry render and start at different offsets.
-- A rack's latency is the serial sum of its enabled modules. A delay in each of
-  two **parallel** branches is counted twice; the rack cannot report one latency
-  that aligns both branches. The parallel delay is in one branch and the
-  serial sum equals the maximum path because the post-parallel distortion is
-  serial. This is the remaining topology limit.
+- Stems are captured before the per-track PDC delay and the lead-in trim.
+  Each stem therefore includes the latency of its own rack. Inside that rack,
+  the dry and processed paths already line up at each parallel join.
+- Serial stages add their delays. A parallel split uses the longest audible
+  branch and delays shorter branches to match. At 48 kHz, a Delay on each of
+  two parallel branches adds 3000 frames. A Distortion after the join brings
+  the total to 3097. The [rack layout](fx-utils-split-bode.md) applies the
+  same rule to nested splits during preparation and playback.
 
 ### 1.7 Failure modes
 
 - **Wet 0 is not a bypass.** It delays by 62.5 ms; a chain with a wet-0 delay
   still moves the track in PDC.
-- **The time control's minimum is 0.25 s.** A sub-250 ms delay cannot be
-  dialled; the old seconds field allowed it.
 - **The 8-tap kernel darkens the wet path.** −3.5 dB at 18 kHz and −6.4 dB at
   20 kHz relative to the dry. This is inherent to an 8-tap read at 48 kHz; the
   damping filter then darkens each repeat further.
 - Both channels share one delay time.
-- **Above 96 kHz** the reported latency is capped at 6000 samples and the line
-  holds 2^21 samples, so the maximum time shrinks with the rate.
 - **No tape modulation.** Reads are time-invariant; no wow/flutter is added.
 
 ## 2. Distortion
@@ -260,8 +251,9 @@ is not a hidden offset.
 
 `crates/oc-synth-fx/src/lib.rs`:
 
-- `delay_time_control_follows_the_curve_map` — the 0/0.05/0.1/0.15/0.2/0.25/
-  0.3/0.35 table, monotonicity and the line clamp.
+- `delay_time_matches_seconds_from_the_editor_through_the_wet_tap` checks
+  the first echo at the minimum, default and maximum settings from 44.1 to
+  192 kHz.
 - `delay_fractional_read_tracks_pitch_within_one_cent` — 1.5x read, < 1 cent.
 - `delay_damping_filter_is_a_zdf_one_pole` — −3.01 dB at each cutoff and unity
   step response.
@@ -273,6 +265,8 @@ is not a hidden offset.
 - `delay_full_wet_is_level_neutral` — full wet within 0.2 dB of the dry.
 - `delay_tail_decays_to_silence`.
 - `fx_rack_latency_matches_the_chain` — delay + distortion, disabled modules 0.
+- `rack_layout_aligns_nested_siblings_and_skips_disabled_or_bypassed_children`
+  checks the reported latency against the arrival of the summed impulse.
 - `distortion_oversampler_is_latency_aligned_and_flat` — peak/best lag 97,
   identity gain.
 - `distortion_shaper_modes_have_distinct_transfers` — six modes × three drives,
@@ -294,8 +288,6 @@ is not a hidden offset.
 
 ## 5. What is still missing
 
-- A single rack latency cannot align both sides of a parallel split when both
-  branches contain a delay; the serial sum is reported.
 - The delay's L/R offset, stereo cross-mix, bandwidth control, tempo sync and
   tape modulation are not modelled.
 - The distortion's mode strings and pre/post tone switch are not imported.

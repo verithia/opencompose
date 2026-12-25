@@ -10,6 +10,7 @@
 pub use oc_audio::{AudioEffect, AudioProcessContext, AudioProcessInput};
 
 pub mod allpass;
+mod audition;
 pub mod biquad;
 pub mod breath_split;
 pub mod chorus;

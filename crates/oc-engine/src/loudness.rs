@@ -100,7 +100,10 @@ pub fn ready_native_trim(preset: &PresetDef) -> Option<f64> {
     if !can_prepare_in_parallel(preset) {
         return None;
     }
-    let key = preset_key(preset);
+    ready_trim(preset_key(preset))
+}
+
+fn ready_trim(key: TrimKey) -> Option<f64> {
     TRIMS
         .try_lock()
         .ok()?
@@ -371,6 +374,23 @@ pub(crate) struct TrimQueue<'a> {
     repeated: bool,
 }
 
+/// A placement owns its own preset copy. Match the probes already assigned
+/// to workers by the same identity that guards their shared result.
+pub(crate) struct ConcurrentProbes<'a> {
+    pub(crate) presets: Vec<&'a PresetDef>,
+    keys: HashSet<TrimKey>,
+}
+
+impl ConcurrentProbes<'_> {
+    pub(crate) fn pending(&self, preset: &PresetDef) -> bool {
+        if self.keys.is_empty() {
+            return false;
+        }
+        let key = preset_key(preset);
+        self.keys.contains(&key) && ready_trim(key).is_none()
+    }
+}
+
 impl<'a> TrimQueue<'a> {
     pub(crate) fn new(presets: impl IntoIterator<Item = &'a PresetDef>) -> Self {
         Self::new_in(&TRIMS, presets)
@@ -402,6 +422,20 @@ impl<'a> TrimQueue<'a> {
         if workers >= 2 && self.pending.len() > workers {
             self.pending
                 .sort_by_cached_key(|preset| std::cmp::Reverse(probe_work(preset)));
+        }
+    }
+
+    /// Leading unique probes can run alongside their voices. Leave at
+    /// least half the team available for rendering, even when two shorter
+    /// placements happen to use the same preset. Claim this prefix before
+    /// the workers share the remaining probes.
+    pub(crate) fn concurrent_probes(&mut self, workers: usize) -> ConcurrentProbes<'a> {
+        let count = self.pending.len().min(workers / 2);
+        *self.next.get_mut() = count;
+        let presets = &self.pending[..count];
+        ConcurrentProbes {
+            presets: presets.to_vec(),
+            keys: presets.iter().map(|p| preset_key(p)).collect(),
         }
     }
 
@@ -773,6 +807,20 @@ mod tests {
         let queue = TrimQueue::new([&warm, &first, &second, &warm]);
         assert_eq!(queue.pending, [&first, &second]);
         assert!(!queue.can_overlap_repeats());
+    }
+
+    #[test]
+    fn concurrent_probes_match_cloned_placements_but_only_for_assigned_keys() {
+        let lead = preset("osc.a.level: 0.371521, output.gain: 0.153722");
+        let mut copy = lead.clone();
+        copy.name = "another placement".into();
+        let pad = preset("osc.a.level: 0.519022, output.gain: 0.182911");
+        let mut queue = TrimQueue::new([&lead, &copy, &pad]);
+        let probes = queue.concurrent_probes(2);
+        assert_eq!(probes.presets, [&lead]);
+        assert!(probes.pending(&copy));
+        assert!(!probes.pending(&pad));
+        assert_eq!(queue.claim(None), Some(&pad));
     }
 
     #[test]

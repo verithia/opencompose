@@ -60,71 +60,153 @@ pub(super) fn sync_window(phase: f64, width: f64) -> f64 {
     x + x * square * (-0.166_125_12 + square * (0.008_041 - square * 0.000_149_57))
 }
 
-/// Phase warp for modes 2..=15. Returns the phase and its local
-/// slope; the slope only drives our (deliberate) band-limit selection.
-pub(super) fn phase_warp(mode: WarpMode, amount: f64, phase: f64) -> (f64, f64) {
-    match mode {
-        WarpMode::BendPos | WarpMode::BendNeg | WarpMode::BendPosNeg => {
-            if phase == 0.0 || phase == 0.5 {
-                return (phase, 1.0);
-            }
-            if phase < 0.5 {
-                let denominator = 1.0 - amount + phase * (4.0 * amount - 2.0);
-                (
-                    frac(phase * amount / denominator),
-                    amount * (1.0 - amount) / (denominator * denominator),
-                )
-            } else {
-                let p = 2.0 * phase - 1.0;
-                let denominator = (2.0 * amount - 1.0) * p - amount;
-                (
-                    frac(0.5 * ((3.0 * amount - 2.0) * p - amount) / denominator),
-                    amount * (1.0 - amount) / (denominator * denominator),
-                )
-            }
+/// Phase map with the coefficients that depend only on its slot's controls.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum PhaseWarp {
+    Identity,
+    Bend {
+        amount: f64,
+        complement: f64,
+        first_denominator: f64,
+        second_denominator: f64,
+        second_numerator: f64,
+        derivative: f64,
+    },
+    Pwm {
+        amount: f64,
+        slope: f64,
+    },
+    Asym {
+        amount: f64,
+        complement: f64,
+        first_slope: f64,
+        second_slope: f64,
+    },
+    Dlm {
+        amount: f64,
+        midpoint: f64,
+        complement: f64,
+        first_slope: f64,
+        second_slope: f64,
+    },
+    Remap(f64),
+    Quantize(f64),
+}
+
+impl PhaseWarp {
+    pub(super) fn new(mode: WarpMode, amount: f64) -> Self {
+        match mode {
+            WarpMode::BendPos | WarpMode::BendNeg | WarpMode::BendPosNeg => Self::Bend {
+                amount,
+                complement: 1.0 - amount,
+                first_denominator: 4.0 * amount - 2.0,
+                second_denominator: 2.0 * amount - 1.0,
+                second_numerator: 3.0 * amount - 2.0,
+                derivative: amount * (1.0 - amount),
+            },
+            WarpMode::Pwm => Self::Pwm {
+                amount,
+                slope: 1.0 / amount,
+            },
+            WarpMode::AsymPos | WarpMode::AsymNeg | WarpMode::AsymPosNeg => Self::Asym {
+                amount,
+                complement: 1.0 - amount,
+                first_slope: 0.5 / amount,
+                second_slope: 0.5 / (1.0 - amount),
+            },
+            WarpMode::Dlm => Self::Dlm {
+                amount,
+                midpoint: amount * 0.5,
+                complement: 1.0 - amount,
+                first_slope: 1.0 / amount,
+                second_slope: 1.0 / (1.0 - amount),
+            },
+            WarpMode::Remap2 => Self::Remap(2.0),
+            WarpMode::Remap3 => Self::Remap(3.0),
+            WarpMode::Remap4 => Self::Remap(4.0),
+            WarpMode::Quantize if amount != 1.0 => Self::Quantize(1023.0 * amount + 2.0),
+            _ => Self::Identity,
         }
-        WarpMode::Pwm => {
-            if phase < amount {
-                (frac(phase / amount), 1.0 / amount)
-            } else {
-                (0.0, 0.0)
-            }
-        }
-        WarpMode::AsymPos | WarpMode::AsymNeg | WarpMode::AsymPosNeg => {
-            if phase < amount {
-                (frac(0.5 * phase / amount), 0.5 / amount)
-            } else {
-                (
-                    frac(0.5 + 0.5 * (phase - amount) / (1.0 - amount)),
-                    0.5 / (1.0 - amount),
-                )
-            }
-        }
-        WarpMode::Dlm => {
-            let x = phase.min(1.0 - phase);
-            if x < amount * 0.5 {
-                (frac(x / amount), 1.0 / amount)
-            } else {
-                (
-                    frac(0.5 + 0.5 * (2.0 * x - amount) / (1.0 - amount)),
-                    1.0 / (1.0 - amount),
-                )
-            }
-        }
-        WarpMode::Remap1 => (phase, 1.0),
-        WarpMode::Remap2 => (frac(2.0 * phase), 2.0),
-        WarpMode::Remap3 => (frac(3.0 * phase), 3.0),
-        WarpMode::Remap4 => (frac(4.0 * phase), 4.0),
-        WarpMode::Quantize => {
-            if amount == 1.0 {
-                (phase, 1.0)
-            } else {
-                let steps = 1023.0 * amount + 2.0;
-                (frac((phase * steps + 0.5).floor() / steps), 1.0)
-            }
-        }
-        _ => (phase, 1.0),
     }
+
+    /// Return the warped phase and the local slope used for band limiting.
+    pub(super) fn apply(&self, phase: f64) -> (f64, f64) {
+        match *self {
+            Self::Identity => (phase, 1.0),
+            Self::Bend {
+                amount,
+                complement,
+                first_denominator,
+                second_denominator,
+                second_numerator,
+                derivative,
+            } => {
+                if phase == 0.0 || phase == 0.5 {
+                    return (phase, 1.0);
+                }
+                if phase < 0.5 {
+                    let denominator = complement + phase * first_denominator;
+                    (
+                        frac(phase * amount / denominator),
+                        derivative / (denominator * denominator),
+                    )
+                } else {
+                    let p = 2.0 * phase - 1.0;
+                    let denominator = second_denominator * p - amount;
+                    (
+                        frac(0.5 * (second_numerator * p - amount) / denominator),
+                        derivative / (denominator * denominator),
+                    )
+                }
+            }
+            Self::Pwm { amount, slope } => {
+                if phase < amount {
+                    (frac(phase / amount), slope)
+                } else {
+                    (0.0, 0.0)
+                }
+            }
+            Self::Asym {
+                amount,
+                complement,
+                first_slope,
+                second_slope,
+            } => {
+                if phase < amount {
+                    (frac(0.5 * phase / amount), first_slope)
+                } else {
+                    (
+                        frac(0.5 + 0.5 * (phase - amount) / complement),
+                        second_slope,
+                    )
+                }
+            }
+            Self::Dlm {
+                amount,
+                midpoint,
+                complement,
+                first_slope,
+                second_slope,
+            } => {
+                let x = phase.min(1.0 - phase);
+                if x < midpoint {
+                    (frac(x / amount), first_slope)
+                } else {
+                    (
+                        frac(0.5 + 0.5 * (2.0 * x - amount) / complement),
+                        second_slope,
+                    )
+                }
+            }
+            Self::Remap(amount) => (frac(amount * phase), amount),
+            Self::Quantize(steps) => (frac((phase * steps + 0.5).floor() / steps), 1.0),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn phase_warp(mode: WarpMode, amount: f64, phase: f64) -> (f64, f64) {
+    PhaseWarp::new(mode, amount).apply(phase)
 }
 
 /// `kFlip`: negate the cycle below the warped amount (wrap when `amount > 1`).

@@ -435,3 +435,142 @@ fn two_clips_referencing_one_file_share_a_single_decode() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+fn spatial_tail_test_clip() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    let mut samples = vec![0.0; 8_000];
+    samples[7_999] = 0.5;
+    write_wav(&root.path().join("impulse.wav"), 8_000, 1, &samples);
+    root
+}
+
+fn spatial_tail_project(mix_routing: &str, inserts: &str) -> Project {
+    let text = format!(
+        r#"@project "Spatial tail"
+  tempo: 60
+@audio_clip hit [1:1 - 1:2] | track: tape
+  file: "impulse.wav"
+@track tape | instrument: audio/clip
+  mix: | pan_law: balance{mix_routing}
+{inserts}"#
+    );
+    let project = oc_dsl::parse(&text).unwrap();
+    oc_dsl::validate(&project).unwrap();
+    project
+}
+
+#[test]
+fn spatial_tail_keeps_the_last_frame_echo_on_track_bus_and_master() {
+    let root = spatial_tail_test_clip();
+    let time_delay = "    - delay: time_l=2s, time_r=2s, feedback=0%, mix=100%";
+    let sync_delay =
+        "    - delay: tempo_sync=true, quarters_l=4, quarters_r=4, feedback=0%, mix=100%";
+    for (header, inserts) in [
+        ("", format!("  effects:\n{sync_delay}\n{sync_delay}")),
+        (
+            ", output: echo",
+            format!("@bus echo\n  routes: [master]\n  effects:\n{time_delay}\n{time_delay}"),
+        ),
+        (
+            "",
+            format!("@master\n  effects:\n{time_delay}\n{time_delay}"),
+        ),
+    ] {
+        let project = spatial_tail_project(header, &inserts);
+        let mut cache = oc_engine::render_cache::RenderCache::new();
+        cache.set_resource_root(Some(root.path().to_path_buf()));
+        let audio = cache
+            .render_full(&project, Path::new(""), 8_000, &mut HashMap::new())
+            .unwrap()
+            .to_vec();
+        let echo = 7_999 + 32_000;
+        assert!(audio.len() > echo * 2, "{inserts}");
+        assert!(audio[..echo * 2].iter().all(|sample| sample.abs() < 1e-6));
+        assert!((audio[echo * 2] - 0.5).abs() < 1e-6, "{inserts}");
+        assert!((audio[echo * 2 + 1] - 0.5).abs() < 1e-6, "{inserts}");
+
+        // A preview that starts well inside the tail still runs the real
+        // timeline history needed to reach the echo.
+        let request = oc_engine::render_cache::RangeRenderRequest {
+            start_sample: (echo - 2) as u64,
+            end_sample: (echo + 2) as u64,
+            tracks: Some(vec![0]),
+            stems: false,
+        };
+        let mut cold = oc_engine::render_cache::RenderCache::new();
+        cold.set_resource_root(Some(root.path().to_path_buf()));
+        for cache in [&mut cache, &mut cold] {
+            let window = cache
+                .render_range(
+                    &project,
+                    Path::new(""),
+                    8_000,
+                    &mut HashMap::new(),
+                    request.clone(),
+                )
+                .unwrap();
+            assert_eq!(window.audio, audio[(echo - 2) * 2..(echo + 2) * 2]);
+        }
+    }
+}
+
+#[test]
+fn spatial_tail_budget_preserves_automated_echo_without_extending_fixed_range() {
+    use oc_engine::render::{bounce_tail_seconds, render_track_post_fx_frame_range};
+
+    let root = spatial_tail_test_clip();
+    let project = spatial_tail_project(
+        "",
+        "  effects:\n    - delay: time_l=10ms, time_r=10ms, feedback=0%, mix=0%\n  automation: fx1.mix {1:2=100%}\n  automation: fx1.time_l {1:2=2s}\n  automation: fx1.time_r {1:2=2s}",
+    );
+    let rate = 8_000;
+    let mut instances = HashMap::new();
+    let tail = bounce_tail_seconds(&project, 0, rate, &instances, Some(root.path())).unwrap();
+    assert_eq!(tail, 2.0);
+    let mut render_tap = |end| {
+        render_track_post_fx_frame_range(
+            &project,
+            Path::new(""),
+            rate,
+            &mut instances,
+            Some(root.path()),
+            0,
+            0,
+            end,
+        )
+        .unwrap()
+    };
+    let fixed = render_tap(8_000);
+    let bounce = render_tap(8_000 + (tail * f64::from(rate)) as u64);
+    assert_eq!(fixed.len(), 16_000);
+    assert_eq!(fixed, bounce[..fixed.len()]);
+    assert_eq!(bounce.len(), 48_000);
+    assert!((bounce[bounce.len() - 2] - 0.5).abs() < 1e-6);
+    assert!((bounce[bounce.len() - 1] - 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn spatial_tail_plans_bounce_only_reverbs_and_a_ducked_predelay_lane() {
+    let static_and_lane = [
+        (
+            "reverb: decay=1s, predelay=100ms, mix=0%",
+            "mix",
+            "100%",
+            0.0,
+            1.1,
+        ),
+        ("reverb-fdn: mix=0%", "mix", "100%", 0.0, 2.87),
+        ("ducked_send: predelay=20ms", "predelay", "40ms", 0.04, 0.0),
+    ];
+    for (effect, param, target, regular, bounce) in static_and_lane {
+        let inserts =
+            format!("  effects:\n    - {effect}\n  automation: fx1.{param} {{1:2={target}}}");
+        let project = spatial_tail_project("", &inserts);
+        let chain = oc_engine::graph::track_chain_tail_seconds(&project, 0, 48_000).unwrap();
+        assert_eq!(chain.ring, regular, "{effect}");
+        assert!(
+            (chain.bounce_ring - bounce).abs() <= 1.0 / 48_000.0,
+            "{effect}, {chain:?}"
+        );
+    }
+}

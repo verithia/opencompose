@@ -653,6 +653,7 @@ impl SamplerPrefix {
             frames: pass.frames,
             tracks: (0..self.lanes.len()).collect(),
             cache_hit,
+            audition_start: None,
             window: None,
         }
     }

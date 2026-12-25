@@ -1,9 +1,6 @@
-//! Normalized synth automation reaches every engine enum value.
+//! Normalized synth lanes preserve their numeric enum values.
 //!
-//! These are render-level checks: a project lane writes a normalized value,
-//! the interpreter turns it into a `PluginParam` event, and the built-in synth
-//! renders the same audio as a preset that names the physical enum value.
-//! The filter-model pair proves the appended ladder taps are audibly distinct.
+//! Render checks cover ordinary waveform edits and source-oscillator admission.
 
 #[cfg(feature = "plugin-host")]
 use std::path::Path;
@@ -81,8 +78,8 @@ fn rms_difference(left: &[f32], right: &[f32]) -> f64 {
 
 #[test]
 #[cfg(feature = "plugin-host")]
-fn waveform_lane_reaches_every_engine_value() {
-    for waveform in 0..=6u8 {
+fn waveform_lane_renders_each_ordinary_waveform() {
+    for waveform in 0..=4u8 {
         let physical = project(None, 0, waveform);
         let lane = project(Some(("osc.a.waveform", f64::from(waveform) / 6.0)), 0, 0);
         let expected = render(&physical);
@@ -90,6 +87,160 @@ fn waveform_lane_reaches_every_engine_value() {
         assert!(
             max_difference(&expected, &actual) < 1e-7,
             "waveform {waveform} through a lane does not match the physical preset"
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "plugin-host")]
+fn waveform_lanes_and_presets_refuse_unprepared_source_engines() {
+    for (waveform, source_name) in [(5, "granular"), (6, "spectral")] {
+        let missing = project(None, 0, waveform);
+        let missing_error =
+            render_to_buffer_per_track(&missing, Path::new("unused.sf2"), RATE).unwrap_err();
+        assert!(
+            missing_error.contains(&format!(
+                "oscillator A: {source_name} oscillator has no source asset"
+            )),
+            "{missing_error}"
+        );
+
+        let lane = project(Some(("osc.a.waveform", f64::from(waveform) / 6.0)), 0, 0);
+        let offline = render_to_buffer_per_track(&lane, Path::new("unused.sf2"), RATE).unwrap_err();
+        assert!(
+            offline.contains("oscillator A: waveform automation cannot switch source engines"),
+            "{offline}"
+        );
+        let preset = &lane.presets[0];
+        let mut streaming = oc_engine::block_source::BlockSource::new(
+            Some(preset),
+            &preset.params,
+            Path::new("unused.sf2"),
+            RATE,
+            120.0,
+            None,
+        )
+        .unwrap();
+        let events = oc_engine::interpret::try_interpret(&lane, &Default::default()).unwrap();
+        let parameter = events.iter().find(|event| matches!(&event.event, oc_engine::interpret::MidiMessage::PluginParam { name, .. } if name == "osc.a.waveform")).unwrap();
+        let error = streaming.send(&parameter.event).unwrap_err();
+        assert!(
+            offline.contains(&error),
+            "streaming: {error}, offline: {offline}"
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "plugin-host")]
+fn sourced_waveform_can_be_reaffirmed_by_automation_without_changing_its_audio() {
+    use oc_dsl::ast::ParamValue;
+    use oc_synth::synth::document::PatchDocument;
+    use oc_synth::synth::{SynthPatch, Waveform, granular, spectral};
+
+    let root = oc_test_support::temp_dir("oc-engine-synth-normalization", "sources");
+    let mut wav = hound::WavWriter::create(
+        root.join("source.wav"),
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: RATE,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        },
+    )
+    .unwrap();
+    for frame in 0..24_000 {
+        let phase = std::f64::consts::TAU * 437.23 * f64::from(frame) / f64::from(RATE);
+        wav.write_sample((phase.sin() * 0.25) as f32).unwrap();
+    }
+    wav.finalize().unwrap();
+
+    let grain = granular::GranularPatch {
+        sample: "source.wav".into(),
+        channel_mode: Default::default(),
+        pitch_mode: Default::default(),
+        read_mode: Default::default(),
+        envelope: None,
+        root_note: 48.0,
+        density: 50.0,
+        grain_length: 0.03,
+        position: 0.1,
+        loop_start: 0.0,
+        loop_end: 0.0,
+        ping_pong: false,
+        loop_grains: false,
+        scan_rate: 0.0,
+        window: granular::GrainWindow::Hann,
+        window_param: 0.5,
+        window_skew: 0.0,
+        random_offset: 0.0,
+        random_length: 0.0,
+        random_pitch: 0.0,
+        random_direction: 0.0,
+        random_pan: 0.0,
+        random_gain: 0.0,
+        reverse: false,
+        pitch_track: true,
+        seed: 1,
+    };
+    let spectrum = spectral::SpectralPatch {
+        sample: "source.wav".into(),
+        root_note: 48.0,
+        position: 0.1,
+        loop_start: 0.0,
+        loop_end: 0.0,
+        ping_pong: false,
+        scan_rate: 0.0,
+        pitch_track: true,
+        warp: spectral::SpectralWarp::Off,
+        morph: 0.0,
+        warp2: spectral::SpectralWarp::Off,
+        morph2: 0.0,
+        bend: 0.0,
+        phase_lock: 1.0,
+        transients: false,
+        low_hz: 0.0,
+        high_hz: 0.0,
+        band_smooth: false,
+        seed: 1,
+    };
+    for waveform in [Waveform::Granular, Waveform::Spectral] {
+        let patch = SynthPatch {
+            oscillator_a_waveform: waveform,
+            granular: [Some(grain.clone()), None, None],
+            spectral: [Some(spectrum.clone()), None, None],
+            ..Default::default()
+        };
+        let document = PatchDocument {
+            version: PatchDocument::PORTABLE_VERSION,
+            name: "Source fixture".into(),
+            author: "OpenCompose".into(),
+            category: "Test".into(),
+            use_policy: "Test fixture".into(),
+            patch,
+        };
+        let path = root.join(format!("{waveform:?}.json"));
+        std::fs::write(&path, document.to_json().unwrap()).unwrap();
+        let source_project = |lane| {
+            let mut project = project(lane, 0, waveform as u8);
+            project.presets[0].params.push((
+                "open_synth_state_file".into(),
+                ParamValue::String(path.to_string_lossy().into_owned()),
+            ));
+            project
+        };
+        let expected = render(&source_project(None));
+        assert!(
+            expected.iter().any(|sample| sample.abs() > 1e-3),
+            "{waveform:?} source rendered silence"
+        );
+        let actual = render(&source_project(Some((
+            "osc.a.waveform",
+            f64::from(waveform as u8) / 6.0,
+        ))));
+        assert!(
+            max_difference(&expected, &actual) < 1e-7,
+            "{waveform:?} same-source automation changed the render"
         );
     }
 }
@@ -149,6 +300,13 @@ fn lanes_emit_every_normalized_enum_position() {
                 (emitted - normalized).abs() < 1e-12,
                 "{key}={value}: emitted {emitted}, expected {normalized}"
             );
+            if key == "osc.a.waveform" {
+                assert!(
+                    (oc_synth::synth::normalized_param_to_physical(key, emitted) - value as f64)
+                        .abs()
+                        < 1e-12
+                );
+            }
         }
     }
 }

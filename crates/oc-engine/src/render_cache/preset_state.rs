@@ -635,20 +635,6 @@ fn resolve_state_resource_path(path: &str, resource_root: Option<&Path>) -> Path
     }
 }
 
-pub(super) fn note_source_project(project: &Project) -> Project {
-    let mut source = project.clone();
-    for track in &mut source.tracks {
-        track.performance = None;
-        // The graph owns fader and pan. Baking them into MIDI CC7/CC10 here
-        // applies the mixer twice (with the sampler's nonlinear CC law too),
-        // and makes cached sources depend on otherwise mixer-only edits.
-        track.mix.volume_db = 0.0;
-        track.mix.pan = 0.0;
-        track.mix.mute = false;
-    }
-    source
-}
-
 pub(super) fn is_sfizz_sample_preset(preset: &PresetDef) -> bool {
     preset.source.as_deref() == Some("sample")
         && preset

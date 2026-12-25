@@ -128,6 +128,7 @@ pub struct YinDetector {
     window: usize,
     tau_min: usize,
     tau_max: usize,
+    interpolation_floor: usize,
     ring: Vec<f64>,
     mask: usize,
     write: usize,
@@ -143,15 +144,26 @@ pub struct YinDetector {
 impl YinDetector {
     /// Prepare YIN analysis for `rate`, window length and lowest f0.
     pub fn new(rate: f64, window_s: f64, min_f0: f64) -> Self {
+        Self::prepare(rate, window_s, min_f0, MAX_F0)
+    }
+
+    /// Offline pitch tracking also fits minima at the first searched lag.
+    pub(crate) fn with_pitch_range(rate: f64, window_s: f64, min_f0: f64, max_f0: f64) -> Self {
+        let mut detector = Self::prepare(rate, window_s, min_f0, max_f0);
+        detector.interpolation_floor = 0;
+        detector
+    }
+
+    fn prepare(rate: f64, window_s: f64, min_f0: f64, max_f0: f64) -> Self {
         let window = ((rate * window_s).round() as usize).max(16);
-        let tau_min = ((rate / MAX_F0).floor() as usize).max(2);
-        let tau_max = ((rate / min_f0).ceil() as usize) + 1;
+        let (tau_min, tau_max) = yin_lag_bounds(rate, min_f0, max_f0);
         let span = window + tau_max + 1;
         let ring_len = span.next_power_of_two();
         Self {
             window,
             tau_min,
             tau_max,
+            interpolation_floor: tau_min,
             ring: vec![0.0; ring_len],
             mask: ring_len - 1,
             write: 0,
@@ -254,7 +266,12 @@ impl YinDetector {
 
         // The raw difference is locally quadratic at the dip; cmnd's 1/tau
         // weighting biases the interpolation at high f0.
-        let period = parabolic_dip(&self.difference, dip, self.tau_min, self.tau_max);
+        let period = parabolic_dip(
+            &self.difference,
+            dip,
+            self.interpolation_floor,
+            self.tau_max,
+        );
         if !period.is_finite() || period <= 0.0 {
             self.confidence = 0.0;
             return None;
@@ -275,7 +292,13 @@ impl YinDetector {
     }
 }
 
-fn parabolic_dip(values: &[f64], dip: usize, low: usize, high: usize) -> f64 {
+pub(crate) fn yin_lag_bounds(rate: f64, min_f0: f64, max_f0: f64) -> (usize, usize) {
+    let tau_min = ((rate / max_f0).floor() as usize).max(2);
+    let tau_max = ((rate / min_f0).ceil() as usize) + 1;
+    (tau_min, tau_max)
+}
+
+pub(crate) fn parabolic_dip(values: &[f64], dip: usize, low: usize, high: usize) -> f64 {
     if dip <= low || dip >= high {
         return dip as f64;
     }
@@ -666,7 +689,7 @@ pub use oc_device_schema::{KEY_NAMES, TUNER_MODES};
 const DETECT_HOP_S: f64 = 0.005;
 const VOICED_TAU_S: f64 = 0.003;
 const MAX_GRAINS: usize = 8;
-const MIN_AMOUNT: f64 = 1e-6;
+use oc_device_schema::automation::TUNER_BYPASS_AMOUNT as MIN_AMOUNT;
 
 /// Whether a parameter id names the enable switch.
 pub fn switch_param(name: &str) -> bool {
@@ -725,6 +748,7 @@ pub struct Tuner {
     key: u8,
     scale: Scale,
     enabled: bool,
+    latency_reserved: bool,
 
     decimator: Decimator,
     detector_full: YinDetector,
@@ -786,6 +810,7 @@ impl Tuner {
             key: 0,
             scale: Scale::Chromatic,
             enabled: true,
+            latency_reserved: false,
             decimator,
             detector_full,
             detector_low,
@@ -842,10 +867,10 @@ impl Tuner {
 
     /// Current correction in cents, positive for a pitch lift.
     pub fn correction_cents(&self) -> f64 {
-        self.correction
+        if self.active() { self.correction } else { 0.0 }
     }
 
-    /// Whether correction is enabled and has a voiced note.
+    /// Whether correction is enabled at a nonzero amount.
     pub fn active(&self) -> bool {
         self.enabled && self.amount > MIN_AMOUNT
     }
@@ -1114,11 +1139,15 @@ impl Tuner {
         )
     }
 
-    fn process_sample(&mut self, left: f32, right: f32) -> (f32, f32) {
+    fn process_sample(&mut self, left: f32, right: f32, active: bool) -> (f32, f32) {
         self.ingest(left, right, true);
         let time = self.write as f64 - self.delay as f64;
-        self.voiced_gain +=
-            (if self.notes.voiced() { 1.0 } else { 0.0 } - self.voiced_gain) * self.voiced_coeff;
+        let target = if active && self.notes.voiced() {
+            1.0
+        } else {
+            0.0
+        };
+        self.voiced_gain += (target - self.voiced_gain) * self.voiced_coeff;
         if time >= 0.0 {
             if self.notes.voiced() && self.period > 0.0 {
                 let due =
@@ -1138,11 +1167,11 @@ impl Tuner {
 impl AudioEffect for Tuner {
     fn process(&mut self, buffer: &mut [f32], _sample_rate: u32) {
         let active = self.active();
-        if active != self.active_last {
+        if !self.latency_reserved && active != self.active_last {
             self.reset_resynthesis();
             self.active_last = active;
         }
-        if !active {
+        if !self.latency_reserved && !active {
             for frame in buffer.as_chunks_mut::<2>().0 {
                 self.ingest(frame[0], frame[1], false);
                 self.write += 1;
@@ -1150,10 +1179,15 @@ impl AudioEffect for Tuner {
             return;
         }
         for frame in buffer.as_chunks_mut::<2>().0 {
-            let (left, right) = self.process_sample(frame[0], frame[1]);
+            let (left, right) = self.process_sample(frame[0], frame[1], active);
             frame[0] = left;
             frame[1] = right;
         }
+    }
+
+    fn prepare_parameter(&mut self, name: &str) -> Option<oc_audio::PreparedParameterHandle> {
+        self.latency_reserved |= oc_device_schema::automation::reserves_latency("tuner", name);
+        None
     }
 
     fn set_param(&mut self, name: &str, value: f64) {
@@ -1212,7 +1246,11 @@ impl AudioEffect for Tuner {
     }
 
     fn latency_samples(&self) -> u32 {
-        if self.active() { self.delay as u32 } else { 0 }
+        if self.latency_reserved || self.active() {
+            self.delay as u32
+        } else {
+            0
+        }
     }
 
     fn name(&self) -> &str {
@@ -1618,6 +1656,70 @@ mod tests {
         let output = run(&mut effect, &input, 480);
         assert_eq!(output, input);
         assert_eq!(effect.latency_samples(), 0);
+    }
+
+    #[test]
+    fn automated_tuner_bypass_keeps_the_dry_path_at_the_mode_delay() {
+        for (mode, delay) in [(0.0, 1_920), (1.0, 960)] {
+            let frames = delay + 256;
+            let mut input = vec![0.0f32; frames * 2];
+            for marker in [12, 28, 48, 68] {
+                // The opposite channels make an unvoiced detector input.
+                input[marker * 2..marker * 2 + 2].copy_from_slice(&[0.5, -0.5]);
+            }
+            let mut expected = vec![0.0; frames * 2];
+            expected[delay * 2..].copy_from_slice(&input[..(frames - delay) * 2]);
+            for name in ["amount", "enabled"] {
+                let mut effect = tuned(1.0);
+                effect.set_param("mode", mode);
+                effect.set_param(name, 0.0);
+                assert!(effect.prepare_parameter("retune").is_none());
+                assert_eq!(effect.latency_samples(), 0);
+                assert!(effect.prepare_parameter(name).is_none());
+
+                let mut output = input.clone();
+                for (start, end, value) in [
+                    (0, 20, 0.0),
+                    (20, 38, 1.0),
+                    (38, 58, 0.0),
+                    (58, frames, 1.0),
+                ] {
+                    effect.set_param(name, value);
+                    assert_eq!(effect.latency_samples(), delay as u32);
+                    effect.process(&mut output[start * 2..end * 2], RATE);
+                }
+                assert_eq!(output, expected, "{name}, mode {mode}");
+
+                effect.reset();
+                effect.set_param(name, 0.0);
+                assert_eq!(effect.latency_samples(), delay as u32);
+                assert_eq!(
+                    run(&mut effect, &input, 43),
+                    expected,
+                    "{name}, mode {mode}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn automated_tuner_enable_fades_without_losing_voiced_history() {
+        let mut effect = tuned(1.0);
+        effect.set_param("enabled", 0.0);
+        effect.prepare_parameter("enabled");
+        let mut input = stereo(&sine(221.0, 0.3, 0.25));
+        effect.process(&mut input, RATE);
+        assert!(effect.notes.voiced());
+        assert_eq!(effect.voiced_gain, 0.0);
+
+        effect.set_param("enabled", 1.0);
+        effect.process(&mut [0.0; 2], RATE);
+        let enabled_gain = effect.voiced_gain;
+        assert!(enabled_gain > 0.0 && enabled_gain < 0.02);
+        effect.set_param("enabled", 0.0);
+        effect.process(&mut [0.0; 2], RATE);
+        assert!(effect.voiced_gain > 0.0 && effect.voiced_gain < enabled_gain);
+        assert!(effect.notes.voiced());
     }
 
     #[test]

@@ -288,12 +288,64 @@ fn prepared_graph_aligns_a_fir_eq_return_with_its_dry_parallel_path() {
     ));
     let latency = graph.pre_master_latency_samples() as usize;
     assert_eq!(latency, 44);
+    assert_aligned_parallel_impulse(&mut graph, latency);
+    assert!(matches!(
+        graph.patch_chains(&project, &neutral, None, true).unwrap(),
+        ChainPatch::Patched { chains: 1 }
+    ));
     graph.prepare(32).unwrap();
+    assert_eq!(graph.pre_master_latency_samples(), 0);
+}
+
+#[test]
+fn prepared_graph_realigns_parallel_returns_after_static_and_automated_delay_changes() {
+    let build = |setting: &str| {
+        let text = format!(
+            "@project\n@track pulse | instrument: synth/lead\n  mix: | pan_law: balance, output: fork\n@bus fork\n  routes: [wet, master]\n@bus wet\n  routes: [master]\n  effects:\n    - {setting}\n"
+        );
+        let project = oc_dsl::parse(&text).unwrap();
+        oc_dsl::validate(&project).unwrap();
+        project
+    };
+    for (original, edited, delay) in [
+        (
+            "compression: lookahead=0ms, ratio=1",
+            "compression: lookahead=5ms, ratio=1",
+            960,
+        ),
+        (
+            "de_esser: lookahead=0ms, range=0dB",
+            "de_esser: lookahead=0ms, range=0dB\n  automation: fx1.lookahead {1:1=0ms, 1:2=10ms}",
+            720,
+        ),
+        (
+            "limiter: lookahead=0ms, true_peak=false",
+            "limiter: lookahead=0ms, true_peak=true",
+            94,
+        ),
+    ] {
+        let before = build(original);
+        let after = build(edited);
+        let mut graph =
+            AudioGraph::try_from_project_with_source_latencies(&before, RATE, &[0]).unwrap();
+        graph.prepare(32).unwrap();
+        assert_eq!(graph.pre_master_latency_samples(), 0);
+        graph.patch_chains(&before, &after, None, true).unwrap();
+        assert_aligned_parallel_impulse(&mut graph, delay);
+        graph.patch_chains(&after, &before, None, true).unwrap();
+        graph.prepare(32).unwrap();
+        assert_eq!(graph.pre_master_latency_samples(), 0);
+    }
+}
+
+fn assert_aligned_parallel_impulse(graph: &mut AudioGraph, latency: usize) {
+    graph.prepare(32).unwrap();
+    assert_eq!(graph.pre_master_latency_samples() as usize, latency);
     let aux = HashMap::new();
     let mut input = [vec![0.0_f32; 64]];
     let mut output = [0.0_f32; 64];
     input[0][..2].copy_from_slice(&[0.125, -0.0625]);
-    let mut rendered = [[0.0_f32; 64]; 3];
+    let mut rendered = vec![[0.0_f32; 64]; latency / 32 + 2];
     for block in &mut rendered {
         let mut result = Ok(());
         assert_eq!(
@@ -325,12 +377,6 @@ fn prepared_graph_aligns_a_fir_eq_return_with_its_dry_parallel_path() {
             assert_eq!((*left, *right), (0.0, 0.0));
         }
     }
-    assert!(matches!(
-        graph.patch_chains(&project, &neutral, None, true).unwrap(),
-        ChainPatch::Patched { chains: 1 }
-    ));
-    graph.prepare(32).unwrap();
-    assert_eq!(graph.pre_master_latency_samples(), 0);
 }
 
 #[test]

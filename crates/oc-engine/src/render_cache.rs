@@ -89,7 +89,7 @@ mod vst3_translated;
 #[cfg(target_os = "macos")]
 pub(crate) use vst3_translated::queue_translated_vst3_score;
 mod window;
-use self::window::width::WidthReference;
+use self::window::width::{WidthInputs, WidthReference};
 
 #[cfg(test)]
 mod tests;
@@ -154,6 +154,9 @@ pub struct RangeRenderOutput {
     /// Effective track selection after shared plugin-output groups are expanded.
     pub tracks: Vec<usize>,
     pub cache_hit: bool,
+    /// First mixer input frame on a bounded-history audition. Exact renders
+    /// are never derived from these samples, even on a cache hit.
+    pub audition_start: Option<u64>,
     /// How a `tracks` window was assembled; `None` for a full-mix window.
     pub window: Option<RangeWindowPath>,
 }
@@ -190,11 +193,28 @@ impl MixLayout {
         program: usize,
         source_tails: &[u32],
     ) -> Result<Self, String> {
-        let tail = usize::try_from(bounded_tail_samples(
-            graph.max_effect_tail_with_sources(source_tails),
-            sample_rate,
-        ))
-        .map_err(|_| "effect tail render length exceeds platform size".to_string())?;
+        Self::through(graph, sample_rate, program, source_tails, usize::MAX)
+    }
+
+    /// Keep tails only as far as the pass's last requested program frame.
+    pub(super) fn through(
+        graph: &AudioGraph,
+        sample_rate: u32,
+        program: usize,
+        source_tails: &[u32],
+        end: usize,
+    ) -> Result<Self, String> {
+        let allowance = end.saturating_sub(program);
+        let tail = if allowance == 0 {
+            0
+        } else {
+            usize::try_from(bounded_tail_samples(
+                graph.max_effect_tail_with_sources(source_tails),
+                sample_rate,
+            ))
+            .map_err(|_| "effect tail render length exceeds platform size".to_string())?
+            .min(allowance)
+        };
         let output_total = program
             .checked_add(graph.pre_master_latency_samples() as usize)
             .and_then(|samples| samples.checked_add(tail))
@@ -232,11 +252,17 @@ enum RenderScope<'a> {
         frames: u64,
         program: &'a spill::Program<'a>,
         inputs: spill::Inputs,
+        graph: &'a AudioGraph,
     },
     /// A time window of the timeline from silence; previews only.
     Window(&'a RangeRenderRequest),
     /// Complete origin mix with a conservative window and exact requested end.
-    Prefix(&'a RangeRenderRequest, u64),
+    Prefix {
+        audition: Option<u64>,
+        window: &'a RangeRenderRequest,
+        end: u64,
+        terminal: bool,
+    },
     /// A cold full-mix prefix eligible for a sampler continuation. The request
     /// includes fallback guard frames, the extra end is the exact user bound.
     SamplerWindow(Option<&'a RangeRenderRequest>, u64),
@@ -254,18 +280,16 @@ impl<'a> RenderScope<'a> {
             Self::Tracks(tracks) | Self::TrackWidths(tracks) | Self::SourceBatch { tracks, .. } => {
                 Some(tracks)
             }
-            Self::Window(request) | Self::Prefix(request, _) | Self::DirectClips(request, _) => {
-                request.tracks.as_deref()
-            }
+            Self::Window(request) | Self::DirectClips(request, _) => request.tracks.as_deref(),
+            Self::Prefix { window, .. } => window.tracks.as_deref(),
             Self::SamplerWindow(fallback, _) => fallback.and_then(|r| r.tracks.as_deref()),
         }
     }
 
     fn window(&self) -> Option<&'a RangeRenderRequest> {
         match self {
-            Self::Window(request) | Self::Prefix(request, _) | Self::DirectClips(request, _) => {
-                Some(request)
-            }
+            Self::Window(request) | Self::DirectClips(request, _) => Some(request),
+            Self::Prefix { window, .. } => Some(window),
             Self::SamplerWindow(fallback, _) => *fallback,
             _ => None,
         }
@@ -344,6 +368,8 @@ struct GraphMixOptions<'a> {
     purpose: GraphMixPurpose<'a>,
     sample_rate: u32,
     total_samples: usize,
+    /// Exclusive bound on the program plus ring-out, before latency margins.
+    tail_end: usize,
     timeline_start: u64,
     selection: Option<&'a [usize]>,
     window: Option<&'a WindowMix<'a>>,
@@ -358,6 +384,7 @@ struct GraphMixOutput {
 
 #[derive(Clone, Copy)]
 struct RangeRenderPass<'a> {
+    audition: bool,
     request: &'a RangeRenderRequest,
     frames: usize,
     workers: crate::render_parallel::RenderWorkerOptions,
@@ -367,13 +394,26 @@ struct RangeRenderPass<'a> {
 enum ScratchPurpose<'a> {
     TrackTaps(TrackTaps<'a>),
     Audio,
-    Prefix { start: u64, end: u64 },
-    Sampler { end: u64 },
-    DirectClips { start: u64 },
-    TrackWidths { reference: &'a RenderCache },
+    Prefix {
+        audition: bool,
+        start: u64,
+        end: u64,
+        terminal: bool,
+    },
+    Sampler {
+        end: u64,
+    },
+    DirectClips {
+        start: u64,
+    },
+    TrackWidths {
+        reference: &'a RenderCache,
+        inputs: &'a WidthInputs,
+    },
 }
 
 struct ScratchRenderPass<'a> {
+    timeline: Option<&'a Project>,
     purpose: ScratchPurpose<'a>,
     selected: &'a [usize],
     stems: bool,
@@ -449,8 +489,11 @@ pub struct RenderCache {
     /// Output frame origin of `master` when a spilled pass retained only the
     /// requested window instead of `0..output_total`.
     spilled_window_start: Option<u64>,
+    /// Only set on the private scratch cache of a bounded audition.
+    audition_plan: Option<crate::graph::AuditionPlan>,
     direct_widths: Vec<Option<direct_audio::Evidence>>,
     track_channel_symmetry: Vec<oc_audio::ChannelSymmetry>,
+    prefix_width_inputs: Option<WidthInputs>,
     width_reference: Option<WidthReference>,
     bounded_range: Option<window::bounded::BoundedRange>,
     /// Master chain latency of the last mix, in frames.
@@ -554,8 +597,10 @@ impl RenderCache {
             spilled_silence: Vec::new(),
             spill_retain_window: None,
             spilled_window_start: None,
+            audition_plan: None,
             direct_widths: Vec::new(),
             track_channel_symmetry: Vec::new(),
+            prefix_width_inputs: None,
             width_reference: None,
             bounded_range: None,
             master_latency_samples: 0,

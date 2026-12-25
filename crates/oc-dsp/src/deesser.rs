@@ -581,6 +581,7 @@ pub struct DeEsser {
     split_band: bool,
     stereo_link: f64,
     lookahead_ms: f64,
+    reserve_lookahead: bool,
     sample_rate: u32,
     lookahead_len: usize,
     lookahead_knob: usize,
@@ -625,6 +626,7 @@ impl DeEsser {
         let make =
             |filter_type, freq, q| BiquadFilter::new(filter_type, freq, q, 0.0, sidechain_rate);
         let peak_hold_len = ((sample_rate as f64 * PEAK_HOLD_MS * 0.001).round() as usize).max(1);
+        let line = ((sample_rate as f64 * LOOKAHEAD_MS * 0.001).round() as usize).max(1);
         let mut de_esser = Self {
             threshold_db: -36.0,
             relative_threshold_db: -12.0,
@@ -639,6 +641,7 @@ impl DeEsser {
             split_band: false,
             stereo_link: 1.0,
             lookahead_ms: 0.0,
+            reserve_lookahead: false,
             sample_rate,
             lookahead_len: 0,
             lookahead_knob: 0,
@@ -662,8 +665,8 @@ impl DeEsser {
             program: 0.0,
             program_attack_coeff: 0.0,
             program_release_coeff: 0.0,
-            delay_l: vec![0.0; 1],
-            delay_r: vec![0.0; 1],
+            delay_l: vec![0.0; line + 1],
+            delay_r: vec![0.0; line + 1],
             delay_pos: 0,
             split_fir: Vec::new(),
             split_kernel: Vec::new(),
@@ -811,26 +814,15 @@ impl DeEsser {
     }
 
     fn update_lookahead(&mut self) {
-        let line = (self.sample_rate as f64 * LOOKAHEAD_MS * 0.001).round() as usize;
+        // Moving the detector tap must never clear delayed program audio.
+        let line = self.delay_l.len() - 1;
         let knob = (self.sample_rate as f64 * self.lookahead_ms * 0.001).round() as usize;
         self.lookahead_knob = knob.min(line);
-        self.lookahead_len = if self.lookahead_ms > 0.0 {
-            line.max(1)
+        self.lookahead_len = if self.reserve_lookahead || self.lookahead_ms > 0.0 {
+            line
         } else {
             0
         };
-        let ring = self.lookahead_len + 1;
-        if self.delay_l.len() != ring {
-            self.delay_l = vec![0.0; ring];
-            self.delay_r = vec![0.0; ring];
-        } else {
-            self.delay_l.fill(0.0);
-            self.delay_r.fill(0.0);
-        }
-        self.delay_pos = 0;
-        for filter in &mut self.sidechain {
-            filter.reset();
-        }
     }
 
     fn apply_learned_band(&mut self, _band: SibilanceBand) {
@@ -976,6 +968,14 @@ impl DeEsser {
 }
 
 impl AudioEffect for DeEsser {
+    fn prepare_parameter(&mut self, name: &str) -> Option<oc_audio::PreparedParameterHandle> {
+        if oc_device_schema::automation::reserves_latency("de-esser", name) {
+            self.reserve_lookahead = true;
+            self.update_lookahead();
+        }
+        None
+    }
+
     fn process(&mut self, buffer: &mut [f32], _sample_rate: u32) {
         let delay_len = self.delay_l.len();
         let detector_delay = if self.lookahead_len > 0 {

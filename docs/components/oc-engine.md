@@ -50,6 +50,24 @@ parameter surface and the routable sidechain input labels. VST2 and VST3
 inspection can return the control owner without running a render probe in
 that owner.
 
+## Render and bounce tails
+
+A full render follows effect tails along the project's signal routes. It adds
+the durations of inserts in series and keeps the longest parallel path,
+including the common master chain. The automatic tail allowance is capped
+at 30 seconds. Delay with tempo sync reserves up to two seconds per tap.
+The source horizon includes OpenSynth's release and the drain of its active
+rack. Preset and placement overrides feed that calculation and the render
+through the same resolved asset snapshot. Explicit windows keep their own
+end frame.
+
+When you bounce a track with release enabled, the allowance covers source
+release, insert latency and the track chain's ring-out. Both reverbs report
+their decay for this bounce, and their decay leaves the full mix length
+unchanged. Prepared automation can extend the allowance even when the
+authored mix is dry. The automatic bounce allowance is capped at four
+seconds. An explicit frame or beat range returns the requested span.
+
 ## Offline PCM allocation
 
 The whole-span renderer checks a 1 GiB PCM budget before allocating source
@@ -69,6 +87,9 @@ For an eligible cold mix from frame zero, the renderer builds the graph once
 and adds only the master latency to the requested source span, within the
 window guard. It updates input alignment when the sources report their delays.
 Empty lanes can retain their routing slots without materializing silence.
+An origin render may run automated bus and master inserts, including a
+multiband crossover with a fixed latency. That pass processes every frame
+from zero. Skipping silent spans requires a separate, stricter check.
 The bus scheduler can skip a static chain that maps silence to silence only
 on this disposable pass, after it gathers all sends. A later block with
 silent input can still have a tail.
@@ -105,7 +126,48 @@ connected through a common track. A group that cannot fit on its own fails admis
 whole-span mixer exceeds its budget, the engine stages the prepared tracks
 directly. Both paths release the source buffers and retain the stereo result.
 
+For a cold whole-mix range the scratch renderer borrows the resolved timeline.
+It interprets the dry lanes with neutral volume and pan. The mixer applies
+those controls once. A single SoundFont lane without source or track inserts
+or other audio on the track can end early. The sparse reader supplies
+silence for the rest of the block, including downstream send and key input.
+
+Each batch inherits the guarded end of a prefix render. SoundFont lanes can
+check the remaining events for stereo width without retaining their later
+audio. A width check can finish on complete dual-mono player buffers
+before padding them with silence when the prepared source and track chains
+both preserve channel equality. Stereo balance, controls or unresolved
+sources keep the post-insert check. Tap capture keeps its own scope.
+
+Before assigning source batches, the engine can identify repeated runs of
+an independent OpenSynth program. The instrument must certify that shifting
+the first note preserves its state. The engine also checks the effective
+patch, trim identity, MIDI setup and relative note schedule through the
+requested end. Another run can then read the same immutable dry spans at
+its own frame offset. A truncated copy uses its own first stereo frame for
+panning. Each track still owns its mix, sends and effects. This sharing ends
+with the request.
+
+For independent native presets the first calibration jobs share the same
+bounded worker pool as the instruments. At most half the workers can start
+a probe ahead of its voice. The synth can defer applying that calibration
+until the final gain stage. Both paths use the same preset cache.
+
+Cloned presets share the same calibration by content, including effect
+settings. A dry source with an empty interval still checks the patch and
+reports its latency and channel layout without running a loudness probe.
+
+The SoundFont player splits blocks at controller events. For an unfiltered
+voice with no pitch or volume modulation, it advances both LFO clocks by the
+block length and keeps the modulation envelope running until it reaches a
+steady stage. A controller that opens a modulation route mid-note therefore
+hears the same phase as continuous playback.
+
 Track gain runs before the engine measures pan width over the complete signal.
+A single linear gain lane can resolve both anchors once per block through
+`LaneCurve::linear_envelope_block`. Blocks across jumps, clip boundaries,
+or overlapping lanes use the sample evaluator. Live touch keeps its
+arbitration and timing on both audible and silent blocks.
 The same graph then replays the staged sources in order, including silent
 blocks. Mixer automation, sidechains, delay compensation and tails advance
 on the project clock. Hosted inserts stay on their processing thread through
@@ -117,12 +179,14 @@ their stricter checks for static, silence-preserving inserts.
 The spool omits runs of digital silence at least one block long and restores
 their positions on read. A cold full-mix audition can use the same pass
 through the requested end and the latency guard. The elapsed fraction of
-the song alone never forces a full export. A history-dependent bus still
-needs its earlier input from frame zero. When the guard already reaches
-the end and a complete spill fits, the pass can finish the master once.
-An unproved width, external state or a tail can also require a longer pass.
-CLI stem exports can spool the grouped
-taps from that block pass.
+the song alone never forces a full export. When the graph cannot bound a
+processor’s history, it retains the input from frame zero. An audition
+ending at the final authored event can stop after the latency guard if
+the engine proves that the complete render would contain those frames.
+The cache can retain that prefix for earlier requests. It cannot serve
+as a finished master with tails. Unproved widths, external state or a
+request into the tail can still require the complete render. CLI stem
+exports can spool the grouped taps from that block pass.
 The publisher reads one stem at a time and stages the complete set before
 replacing any export files.
 
@@ -130,7 +194,9 @@ For a static full mix without stem capture, the prepared graph follows sends
 from every track with PCM anywhere in the complete spool. It skips only
 unreachable buses whose inserts preserve silence. A quiet block never removes
 a reachable return, so delays and releases can ring out through downstream
-buses. Master processing and delay compensation stay in place.
+buses. Master processing and delay compensation stay in place. In an
+eligible automated prefix, automated and multiband buses also seed this
+traversal. Automation on the master alone leaves unrelated branches asleep.
 
 Temporary PCM shares a 16 GiB process budget and is removed when the render
 ends, including on error or cancellation. Renders that require a whole-span
@@ -162,6 +228,71 @@ sibling sample names. Hosted inserts keep their plugin identity and inline
 state, with availability checked by the receiving host. External sidechain
 routes and local insert state files cannot travel in a standalone copy.
 
+## Cold mix auditions
+
+An implicit listening request can use `RenderCache::render_audition_range`.
+The request still names absolute output frames. The renderer prepares the
+same source lanes, routing plan and mixer as an offline export. A full mix
+without a reusable result can then ask the prepared graph for input windows.
+
+1. Convert the requested output to the graph clock using master latency.
+   Walk the prepared bus and key orders backwards. Each output collects the
+   union of its downstream demands, including sends and enabled key inputs.
+   Alignment delays shift both ends of a window. A lookahead processor can
+   consume input through the last requested output frame.
+2. Keep separate deadlines for the first tap, the complete echo train and
+   detector warm-up. Compensated delays and finite taps shift all deadlines.
+   Feedback repeats add along the signal path. Gain detectors can settle as
+   upstream or downstream feedback loops fill. Each prepared processor
+   supplies its own estimate.
+   A decaying state can leave a small residual relative to playing from zero.
+3. Intersect the source windows with the placement lifetimes. Repeated dry
+   instruments can share overlapping regions on the owner's clock, including
+   a trailing release after the last note-off. Independent note programs can
+   split at note boundaries on the existing worker queue. The work estimate
+   includes attacks for voices sounding across the start of a window and
+   excludes notes whose releases ended before it. The scheduler compares
+   the larger partition workload with the cost of leaving the job intact.
+   It counts the attacks that would run twice. The source planner carries
+   the synth’s release bound into job ranking and every split. A cut on
+   the nominal release time can still catch the final envelope tick and
+   force the next job to reconstruct a whole chord. The scheduler limits
+   planning scratch to one lane of up to 8,192 messages. Larger lanes stay intact.
+   For a dry mono synth the scheduler keeps a connected phrase together.
+   A glide can cross a note boundary, so the polyphonic split estimate does
+   not apply. Disjoint requests at the end and start of repeated phrases
+   stay separate. Each advances pitch and gate state up to the attack that
+   can restart the oscillators.
+   Both admission and execution charge recoverable dry windows by their
+   retained length. A sequential source reserves its prefix through the
+   input deadline. An auxiliary output keeps its full reservation.
+   The renderer restores the voices crossing each boundary and joins the
+   samples in chronological order. SoundFont playback keeps its original
+   controller clock and width witness when retaining a shorter buffer.
+   Gain automation runs at the absolute source position after the crop.
+   Automated placements do not borrow another placement’s post-gain audio.
+   Their pan width comes from the retained post-gain samples.
+   The player checks any required suffix in its fixed scratch block.
+   It records the first unequal stereo frame without allocating an output
+   buffer for the suffix or charging it against the retained PCM budget.
+4. Feed the existing block scheduler at the earliest required input. Delay
+   lines continue through silence, and each insert runs only over its own
+   execution interval. A bounded spool charges its resident reservation to
+   every source batch and the mixer.
+5. If a listening window crosses the last placement, compute the ordinary
+   offline source horizon including instrument releases. Intersect the dry
+   input windows with it. Keep the downstream bus and master windows so
+   delays, reverb and lookahead can finish. Pad past the actual mix end with
+   silence. This scratch result remains eligible only for listening. Larger inputs spill to scratch storage.
+
+`audition_start_s` reports the first mixer frame in seconds when this plan
+runs. Individual sources can still need earlier note history. Only retained
+output is reusable, and an exact request cannot read a bounded audition.
+Explicit exports, isolated returns, stems and unproved graphs use the exact
+path. A hosted source, a source insert outside the mixer, unsupported
+automation or a processor without a history estimate can require origin
+replay. The offline planner leaves real-time playback unchanged.
+
 ## Offline graph execution
 
 Playback and cached rendering pass a borrowed project view to the mixer.
@@ -184,8 +315,30 @@ and master follow the graph's dependency order. Both paths share failure
 checks, width publication and latency trimming. A one-shot schedule transfers
 the master buffer directly. Before preparation the renderer budgets one extra
 stereo buffer per pre-fader source and per bus. When that scratch exceeds
-128 MiB or the remaining whole-span PCM budget, it uses separate insert and
-routing passes.
+128 MiB or the remaining whole-span PCM budget, the renderer separates
+the insert and routing passes. An eligible prefix starting at frame zero
+can still run the routing DAG one block at a time. It borrows the resident
+post-insert buffers and feeds them to the same block mixer used for a
+source spool. The renderer checks the cache, working PCM, master, block
+buffers and graph scratch before handing over the graph. If those buffers
+would exceed the budget, it keeps the admitted serial routing pass.
+
+When a scheduled offline pass keeps its output, consecutive master inserts
+may share the existing workers across up to 64 blocks. Each job waits for
+the preceding insert on its block and for its own preceding block. Jobs on
+the same diagonal have disjoint state and samples. Each new track and
+bus block runs alongside one ready diagonal from the preceding blocks on
+the same pool. The batch stores transport snapshots and offsets into the
+output. Cancellation is checked at every block and every remaining diagonal.
+
+When you audition a range, the renderer keeps at most one batch of discarded
+history in scratch space. It charges this against the PCM budget and uses a
+single synchronous block if the extra space is unavailable. It drains the
+pipeline before a synchronous fallback and at the boundary between scratch
+and retained output. The first partial block contributes only its requested
+suffix. The drain timer covers the remaining diagonals and master fader.
+Overlapped inserts are included in the block mix time. Live controls, side inputs, metering and hosted
+processors keep their immediate processing order.
 
 A selection, width proof, stem capture or auxiliary-output pass can require
 pre-routing buffers. Hosted inserts can require thread-owned teardown and

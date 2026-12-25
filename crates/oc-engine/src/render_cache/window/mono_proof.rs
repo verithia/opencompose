@@ -8,15 +8,16 @@ use oc_audio::{ChannelSymmetry, ChannelSymmetryContext, MidiInputMessage};
 
 /// The full and partial jobs use the same release horizon. An origin window
 /// can also classify the exact output of a short complete lane before cropping.
-/// Limit the speculative work to one extra prefix. The offline player loads
-/// the complete bank, but it cannot consume native performance events.
+/// A returned interval requires the worker to check both channels throughout
+/// the complete lane but retain only that interval. The release and suffix
+/// run through the player's fixed scratch block. Limit the additional work
+/// to one prefix and decline native performance events.
 pub(in crate::render_cache) fn soundfont_span(
     events: &mut Vec<MidiEvent>,
     suffix: Option<&[&MidiEvent]>,
     frames: usize,
     rate: u32,
-    memory: &mut crate::render_memory::PcmBudget,
-) -> (f64, bool) {
+) -> (f64, Option<std::ops::Range<usize>>) {
     let duration = |last: u64| last as f64 / f64::from(rate) + 2.0;
     let prefix = events
         .iter()
@@ -32,17 +33,16 @@ pub(in crate::render_cache) fn soundfont_span(
             && !future
                 .iter()
                 .any(|event| matches!(event.event, MidiMessage::NativeVoice(_)))
-            && memory.stereo(total.saturating_sub(frames), 1).is_ok()
         {
             events.extend(future.iter().copied().cloned());
-            return (seconds, true);
+            return (seconds, Some(0..frames));
         }
     }
     // Jobs retain their entire output until the pool returns. An unproved
     // prefix must never allocate its post-window release tail. Round towards
     // the interior of the last frame interval before the player floors it.
     let limit = (frames as f64 / f64::from(rate)).next_up();
-    (duration(prefix).min(limit), false)
+    (duration(prefix).min(limit), None)
 }
 
 #[derive(Clone, Default)]
@@ -315,17 +315,15 @@ mod tests {
                 note: 60,
             },
         };
-        for (end, prefix, bytes, complete) in [
-            (16_000, 16_000, 128_000, true),
-            (16_000, 16_000, 127_999, false),
-            (16_001, 16_000, usize::MAX, false),
-            (4_800_000, 3_200_000, usize::MAX, false),
+        for (end, prefix, complete) in [
+            (16_000, 16_000, true),
+            (16_001, 16_000, false),
+            (4_800_000, 3_200_000, false),
         ] {
             let mut events = vec![event(0)];
-            let mut budget = crate::render_memory::PcmBudget::with_limit(bytes);
-            let (duration, proof) =
-                soundfont_span(&mut events, Some(&[&event(end)]), prefix, 8000, &mut budget);
-            assert_eq!(proof, complete);
+            let (duration, retained) =
+                soundfont_span(&mut events, Some(&[&event(end)]), prefix, 8000);
+            assert_eq!(retained, complete.then_some(0..prefix));
             assert_eq!(events.len(), 1 + usize::from(complete));
             assert_eq!(duration, if complete { 4.0 } else { 2.0 });
         }
@@ -342,17 +340,22 @@ mod tests {
                 velocity: 90,
             },
         };
-        let mut budget = crate::render_memory::PcmBudget::with_limit(0);
         for rate in [8_000, 44_100, 48_000] {
-            for frames in [1, 101, 1000, 8191] {
+            // At one second the complete two-second release fits the work
+            // budget. Inspecting it must still retain only the requested PCM.
+            let boundary = rate as usize;
+            for frames in [1, 101, 1000, 8191, boundary - 1, boundary, boundary + 1] {
                 for future in [None, Some(&[][..])] {
-                    let (seconds, proof) =
-                        soundfont_span(&mut vec![event.clone()], future, frames, rate, &mut budget);
-                    assert!(!proof);
-                    assert_eq!(
-                        crate::sf2::Sf2Renderer::offline_frames(seconds, rate).unwrap(),
-                        frames as u64
-                    );
+                    let (seconds, retained) =
+                        soundfont_span(&mut vec![event.clone()], future, frames, rate);
+                    let rendered = crate::sf2::Sf2Renderer::offline_frames(seconds, rate).unwrap();
+                    if future.is_some() && frames >= boundary {
+                        assert_eq!(rendered, 2 * u64::from(rate));
+                        assert_eq!(retained, Some(0..frames));
+                    } else {
+                        assert_eq!(rendered, frames as u64);
+                        assert!(retained.is_none());
+                    }
                 }
             }
         }
@@ -420,6 +423,7 @@ mod tests {
                 8000,
                 &mut HashMap::new(),
                 ScratchRenderPass {
+                    timeline: None,
                     purpose: ScratchPurpose::Audio,
                     selected: &selected,
                     stems: false,

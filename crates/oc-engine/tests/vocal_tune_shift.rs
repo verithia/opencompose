@@ -806,6 +806,95 @@ fn formant_zero_renders_like_a_block_without_the_field() {
 }
 
 #[test]
+fn vibrato_and_formant_edits_share_the_whole_resized_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let mut take = stereo_buffer(1.8);
+    let strengths: Vec<_> = (2..=24)
+        .map(|harmonic| {
+            let hz = 140.0 * f64::from(harmonic);
+            let first = (-((hz - 700.0) / 170.0).powi(2)).exp();
+            let second = (-((hz - 1560.0) / 180.0).powi(2)).exp();
+            (f64::from(harmonic), 0.004 + 0.05 * first + 0.04 * second)
+        })
+        .collect();
+    let mut phase = 0.0;
+    let vowel: Vec<_> = (0..(f64::from(RATE) * 1.35) as usize)
+        .map(|frame| {
+            let time = frame as f64 / f64::from(RATE);
+            let deviation = 35.0 * (std::f64::consts::TAU * 6.0 * time).sin();
+            let sample = 0.15 * f64::sin(phase)
+                + strengths
+                    .iter()
+                    .map(|&(harmonic, gain)| (harmonic * phase).sin() * gain)
+                    .sum::<f64>();
+            phase +=
+                std::f64::consts::TAU * 140.0 * 2.0_f64.powf(deviation / 1200.0) / f64::from(RATE);
+            sample
+        })
+        .collect();
+    place(&mut take, 0.2, &vowel);
+    write_take(dir, &take);
+    let analysis = analysis_of(&parse(&project_text("", 2)), dir);
+    let notes = &analysis.analysis.notes;
+    assert_eq!(notes.len(), 1, "detected notes: {notes:?}");
+    for (mode, request) in [("flatten", 300.0_f64), ("scale", -300.0)] {
+        let source = |formant: f64| {
+            project_text(
+                &format!(
+                    "@vocal_tune lead_tune | clip: lead\n  snap: off\n  vibrato: {mode}\n    @{:.3}s formant={formant:+.0}ct length=1.05\n",
+                    notes[0].onset_s,
+                ),
+                2,
+            )
+        };
+        let (pitch_only, _) = bake(dir, &source(0.0), &format!("{mode}-pitch"));
+        let (combined, applied) = bake(dir, &source(request), &format!("{mode}-combined"));
+        assert_eq!(combined.len(), take.len());
+        assert!(applied.resolved.notes[0].vibrato.is_some());
+        let timing = &applied.resolved.timing[0];
+        let report = applied.report.unwrap();
+        assert_eq!(report.formant_frames, timing.target.1 - timing.target.0);
+        assert!(
+            report.formant_wet_frames * 10 >= report.formant_frames * 9,
+            "{mode}: {report:?}"
+        );
+        assert!(report.formant_limited_frames <= report.formant_wet_frames);
+
+        let from = timing.target.0 + RATE as usize / 5;
+        let to = timing.target.1 - RATE as usize / 5;
+        let before_mono = mono(&pitch_only);
+        let after_mono = mono(&combined);
+        let (before, bin_hz) = long_envelope(&before_mono[from..to], RATE);
+        let (after, _) = long_envelope(&after_mono[from..to], RATE);
+        let peak = |envelope: &[f64], low: f64, high: f64| {
+            let range = (low / bin_hz).ceil() as usize..(high / bin_hz).floor() as usize;
+            range
+                .max_by(|&a, &b| envelope[a].total_cmp(&envelope[b]))
+                .unwrap() as f64
+                * bin_hz
+        };
+        for (low, high) in [(510.0, 950.0), (1110.0, 2000.0)] {
+            let base = peak(&before, low, high);
+            let measured = peak(&after, low, high);
+            let actual = cents(measured, base);
+            assert!(
+                (110.0..=475.0).contains(&(actual * request.signum())),
+                "{mode}: {base:.1} to {measured:.1} Hz ({actual:+.0} cents)"
+            );
+        }
+        let head = from as f64 / f64::from(RATE);
+        let tail = to as f64 / f64::from(RATE);
+        let baseline_depth = frame_vibrato_depth(&before_mono, head, tail);
+        let combined_depth = frame_vibrato_depth(&after_mono, head, tail);
+        assert!(
+            (combined_depth - baseline_depth).abs() < 5.0,
+            "{mode}: vibrato depth {combined_depth:.1} vs {baseline_depth:.1} cents"
+        );
+    }
+}
+
+#[test]
 fn formant_decisions_rebake_and_are_deterministic() {
     let dir = temp_dir("formant-key");
     let _ = vowel_take(&dir);

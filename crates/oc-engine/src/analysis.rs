@@ -1267,49 +1267,30 @@ pub(crate) fn measure_stereo_interleaved_cancellable(
 ) -> Result<LevelMetrics, &'static str> {
     cancel.check()?;
     let frames = samples.len() / 2;
-    let mut channels: Vec<Vec<f64>> = (0..2).map(|_| Vec::with_capacity(frames)).collect();
-    for block in samples[..frames * 2].chunks(8_192) {
-        cancel.check()?;
-        for (index, &sample) in block.iter().enumerate() {
-            channels[index % 2].push(f64::from(sample));
-        }
-    }
-    level_metrics_cancellable(
-        &AudioBuffer {
-            sample_rate,
-            channels,
-        },
+    measure_levels(
+        sample_rate,
+        [frames; 2].into_iter(),
+        |channel, frame| f64::from(samples[frame * 2 + channel]),
         cancel,
     )
 }
 
-use oc_dsp::limiter::{TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, TruePeakDetector, true_peak_coefficients};
+use oc_dsp::limiter::{TRUE_PEAK_TAPS, TruePeakDetector};
 pub use oc_dsp::loudness::{
     CEILING_LUFS, FLOOR_LUFS, LOUDNESS_OFFSET_LU, SHORT_TERM_SECONDS, ShortTermLoudness,
 };
 
-fn true_peak_channel_peak(channel: &[f64], coeffs: &[f64]) -> f64 {
-    let mut history = [0.0_f64; TRUE_PEAK_TAPS];
-    let mut position = 0;
-    let mut peak = 0.0_f64;
-    for &sample in channel {
-        history[position] = sample;
-        peak = peak.max(sample.abs());
-        for phase in 0..TRUE_PEAK_PHASES {
-            let mut sum = 0.0_f64;
-            for tap in 0..TRUE_PEAK_TAPS {
-                let index = (position + TRUE_PEAK_TAPS - tap) % TRUE_PEAK_TAPS;
-                sum += history[index] * coeffs[tap * TRUE_PEAK_PHASES + phase];
-            }
-            peak = peak.max(sum.abs());
-        }
-        position = (position + 1) % TRUE_PEAK_TAPS;
+/// Silence outside the measured interval drains the finite interpolation
+/// window. After this many steps no original sample can contribute to it.
+fn finish_true_peak(mut peak: f64, mut push_silence: impl FnMut() -> f64) -> f64 {
+    for _ in 1..TRUE_PEAK_TAPS {
+        peak = peak.max(push_silence());
     }
     peak
 }
 
 /// 4x polyphase true-peak estimate in dBFS for interleaved stereo samples.
-/// It runs the limiter's own detector, so both report the same number.
+/// It runs the limiter's input detector through the end of its history.
 pub fn true_peak_dbfs(samples: &[f32]) -> f64 {
     true_peak_dbfs_with_checkpoint(samples, &|| Ok(()))
         .expect("the default true-peak measurement does not stop")
@@ -1327,17 +1308,26 @@ pub(crate) fn true_peak_dbfs_with_checkpoint(
             peak = peak.max(detector.peak(frame[0], frame[1]));
         }
     }
-    Ok(db(peak))
+    Ok(db(finish_true_peak(peak, || detector.peak(0.0, 0.0))))
 }
 
 /// True-peak estimate for a decoded buffer of any channel count.
 pub fn true_peak_buffer(buffer: &AudioBuffer) -> f64 {
-    let coeffs = true_peak_coefficients();
-    let peak = buffer
-        .channels
-        .iter()
-        .map(|channel| true_peak_channel_peak(channel, &coeffs))
-        .fold(0.0_f64, f64::max);
+    let mut peak = 0.0_f64;
+    let mut detector = TruePeakDetector::new();
+    for pair in buffer.channels.chunks(2) {
+        detector.reset();
+        let left = &pair[0];
+        let right = pair.get(1).map_or(&[][..], Vec::as_slice);
+        for i in 0..left.len().max(right.len()) {
+            let (a, b) = detector.peak_stereo_f64(
+                left.get(i).copied().unwrap_or(0.0),
+                right.get(i).copied().unwrap_or(0.0),
+            );
+            peak = peak.max(a).max(b);
+        }
+        peak = finish_true_peak(peak, || detector.peak(0.0, 0.0));
+    }
     db(peak)
 }
 
@@ -1351,25 +1341,42 @@ fn level_metrics_cancellable(
     buffer: &AudioBuffer,
     cancel: ComparisonCancellation<'_>,
 ) -> Result<LevelMetrics, &'static str> {
+    measure_levels(
+        buffer.sample_rate,
+        buffer.channels.iter().map(Vec::len),
+        |channel, frame| buffer.channels[channel][frame],
+        cancel,
+    )
+}
+
+fn measure_levels(
+    sample_rate: u32,
+    channel_lengths: impl Iterator<Item = usize> + Clone,
+    sample: impl Fn(usize, usize) -> f64,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<LevelMetrics, &'static str> {
     let mut peak = 0.0_f64;
     let mut sum_squares = 0.0_f64;
     let mut count = 0usize;
-    for channel in &buffer.channels {
-        for (index, &sample) in channel.iter().enumerate() {
-            if index.is_multiple_of(4_096) {
+    // Use channel-major accumulation for both layouts so their RMS
+    // measurements round in the same order.
+    for (channel, length) in channel_lengths.clone().enumerate() {
+        for frame in 0..length {
+            if frame.is_multiple_of(4_096) {
                 cancel.check()?;
             }
-            peak = peak.max(sample.abs());
-            sum_squares += sample * sample;
-            count += 1;
+            let value = sample(channel, frame);
+            peak = peak.max(value.abs());
+            sum_squares += value * value;
         }
+        count += length;
     }
     let rms = if count == 0 {
         0.0
     } else {
         (sum_squares / count as f64).sqrt()
     };
-    let loudness = loudness_cancellable(buffer, cancel)?;
+    let loudness = measure_loudness(sample_rate, channel_lengths, sample, cancel)?;
     Ok(LevelMetrics {
         peak_dbfs: db(peak),
         rms_dbfs: db(rms),
@@ -1480,6 +1487,7 @@ impl KWeight {
 
 const METER_RATE: u32 = 48_000;
 const HOP_FRAMES: usize = METER_RATE as usize / 10;
+const ABSOLUTE_GATE_LUFS: f64 = -70.0;
 
 // Store one cumulative energy reading per 100 ms, regardless of the number
 // of channels or packet boundaries. Both meters use the same aligned hops.
@@ -1523,8 +1531,8 @@ impl Loudness {
             }
             (count > 0).then(|| LOUDNESS_OFFSET_LU + 10.0 * (sum / count as f64).log10())
         };
-        let relative = gated_mean(-70.0)? - 10.0;
-        gated_mean(relative)
+        let relative = gated_mean(ABSOLUTE_GATE_LUFS)? - 10.0;
+        gated_mean(relative.max(ABSOLUTE_GATE_LUFS))
     }
 
     fn short_term_max(&self) -> Option<f64> {
@@ -1534,36 +1542,45 @@ impl Loudness {
 }
 
 fn loudness(buffer: &AudioBuffer) -> Loudness {
-    loudness_cancellable(buffer, ComparisonCancellation::default())
-        .expect("the default analysis signal never stops")
+    measure_loudness(
+        buffer.sample_rate,
+        buffer.channels.iter().map(Vec::len),
+        |channel, frame| buffer.channels[channel][frame],
+        ComparisonCancellation::default(),
+    )
+    .expect("the default analysis signal never stops")
 }
 
-fn loudness_cancellable(
-    buffer: &AudioBuffer,
+fn measure_loudness(
+    sample_rate: u32,
+    channel_lengths: impl Iterator<Item = usize> + Clone,
+    sample: impl Fn(usize, usize) -> f64,
     cancel: ComparisonCancellation<'_>,
 ) -> Result<Loudness, &'static str> {
     let mut meter = Loudness::default();
-    let mut filters: Vec<_> = buffer.channels.iter().map(|_| KWeight::default()).collect();
-    let frames = buffer.channels.iter().map(Vec::len).min().unwrap_or(0);
-    if frames == 0 || buffer.sample_rate == 0 {
+    let frames = channel_lengths.clone().min().unwrap_or(0);
+    if frames == 0 || sample_rate == 0 {
         return Ok(meter);
     }
-    let ratio = f64::from(METER_RATE) / f64::from(buffer.sample_rate);
+    let mut filters: Vec<_> = channel_lengths
+        .map(|length| (length, KWeight::default()))
+        .collect();
+    let ratio = f64::from(METER_RATE) / f64::from(sample_rate);
     for frame in 0..(frames as f64 * ratio).round() as usize {
         if frame.is_multiple_of(1_024) {
             cancel.check()?;
         }
         let mut power = 0.0;
-        for (channel, filter) in buffer.channels.iter().zip(&mut filters) {
-            let x = if buffer.sample_rate == METER_RATE {
-                channel[frame]
+        for (channel, (length, filter)) in filters.iter_mut().enumerate() {
+            let x = if sample_rate == METER_RATE {
+                sample(channel, frame)
             } else {
                 interpolated(
                     frame as f64 / ratio,
-                    buffer.sample_rate,
+                    sample_rate,
                     METER_RATE,
-                    channel.len(),
-                    |i| channel[i],
+                    *length,
+                    |i| sample(channel, i),
                 )
             };
             let y = filter.process(x);
@@ -3921,6 +3938,8 @@ mod tests {
             let mut limiter = Limiter::new(48_000);
             limiter.set_param("ceiling", 0.0);
             let mut copy = samples.clone();
+            let padding = (limiter.latency_samples() as usize).max(TRUE_PEAK_TAPS - 1);
+            copy.resize(samples.len() + padding * 2, 0.0);
             limiter.process(&mut copy, 48_000);
             let detector = limiter.max_input_peak_dbfs();
             assert!(
@@ -3929,9 +3948,42 @@ mod tests {
             );
             // The limiter must not alter a signal that sits below the ceiling.
             if estimate < -0.5 {
-                assert_eq!(copy, samples);
+                let delay = limiter.latency_samples() as usize * 2;
+                assert_eq!(&copy[delay..delay + samples.len()], samples.as_slice());
             }
         }
+    }
+
+    #[test]
+    fn true_peak_drains_short_and_multichannel_inputs_at_eof() {
+        for leading_frames in [0, 4095] {
+            let mut stereo = vec![0.0_f32; leading_frames * 2];
+            stereo.extend([0.0, -0.94, 0.0, -0.94]);
+            let mut padded = stereo.clone();
+            padded.resize(stereo.len() + (TRUE_PEAK_TAPS - 1) * 2, 0.0);
+            let estimate = true_peak_dbfs(&stereo);
+            assert!((estimate - 1.40).abs() < 0.02, "{estimate} dBTP");
+            assert_eq!(estimate, true_peak_dbfs(&padded));
+
+            let signal = stereo.chunks_exact(2).map(|frame| f64::from(frame[1]));
+            for count in [1, 2, 3, 4] {
+                let mut channels = vec![vec![0.0; stereo.len() / 2]; count - 1];
+                channels.push(signal.clone().collect());
+                let buffer = AudioBuffer {
+                    sample_rate: 48_000,
+                    channels,
+                };
+                assert_eq!(true_peak_buffer(&buffer), estimate);
+                assert_eq!(buffer.frames(), stereo.len() / 2);
+            }
+        }
+        assert_eq!(true_peak_dbfs(&[]), NEG_INF_DB);
+        assert_eq!(true_peak_dbfs(&[0.0; 4]), NEG_INF_DB);
+        let silent = AudioBuffer {
+            sample_rate: 48_000,
+            channels: vec![vec![0.0; 2]; 4],
+        };
+        assert_eq!(true_peak_buffer(&silent), NEG_INF_DB);
     }
 
     fn sine_buffer(frequency: f64, amplitude: f64, seconds: f64, rate: u32) -> AudioBuffer {
@@ -3995,6 +4047,46 @@ mod tests {
         let buffer = sine_buffer(1000.0, 0.5, 2.0, 44_100);
         let lufs = level_metrics(&buffer).integrated_lufs.expect("lufs");
         assert!((lufs - -9.02).abs() < 0.2, "{lufs}");
+    }
+
+    #[test]
+    fn integrated_loudness_applies_both_gates_to_the_final_mean() {
+        let power = |lufs: f64| 10.0_f64.powf((lufs - LOUDNESS_OFFSET_LU) / 10.0);
+        let meter_for_hops = |hops: &[f64]| {
+            let mut meter = Loudness::default();
+            for &lufs in hops {
+                for _ in 0..HOP_FRAMES {
+                    meter.push(power(lufs));
+                }
+            }
+            meter.integrated()
+        };
+        // Of the five moving windows, only the first two clear the
+        // absolute gate. The relative threshold lies below the absolute one.
+        let expected =
+            LOUDNESS_OFFSET_LU + 10.0 * ((7.0 * power(-68.0) + power(-75.0)) / 8.0).log10();
+        let actual =
+            meter_for_hops(&[-68.0, -68.0, -68.0, -68.0, -75.0, -75.0, -75.0, -75.0]).unwrap();
+        assert!((actual - expected).abs() < 1e-9, "{actual} vs {expected}");
+
+        // All five windows clear the absolute gate, but only the first four
+        // clear the relative gate.
+        let expected =
+            LOUDNESS_OFFSET_LU + 10.0 * ((10.0 * power(-20.0) + 6.0 * power(-35.0)) / 16.0).log10();
+        let actual =
+            meter_for_hops(&[-20.0, -20.0, -20.0, -20.0, -35.0, -35.0, -35.0, -35.0]).unwrap();
+        assert!((actual - expected).abs() < 1e-9, "{actual} vs {expected}");
+
+        assert_eq!(meter_for_hops(&[-70.0001; 4]), None);
+        let above = meter_for_hops(&[-69.9999; 4]).unwrap();
+        assert!((above - -69.9999).abs() < 1e-9);
+        let mut meter = Loudness::default();
+        for _ in 0..(4 * HOP_FRAMES - 1) {
+            meter.push(power(-68.0));
+        }
+        assert_eq!(meter.integrated(), None);
+        meter.push(power(-68.0));
+        assert!((meter.integrated().unwrap() - -68.0).abs() < 1e-9);
     }
 
     /// The live short-term meter is the file meter's own measurement: on a
@@ -4172,6 +4264,63 @@ mod tests {
         assert_eq!(report.level.rms_dbfs, meter.rms_dbfs);
         assert_eq!(report.level.crest_db, meter.crest_db);
         assert_eq!(report.level.integrated_lufs, meter.integrated_lufs);
+    }
+
+    #[test]
+    fn borrowed_stereo_measurement_matches_deinterleaved_levels() {
+        for (rate, frames) in [(0, 8193), (44_100, 18_000), (48_000, 144_031)] {
+            let mut samples = Vec::with_capacity(frames * 2 + 1);
+            for frame in 0..frames {
+                let x = (frame as f64 * 0.13).sin() as f32;
+                let y = (frame as f64 * 0.091).cos() as f32;
+                samples.extend([0.23 * x + 0.06 * y, -0.11 * x + 0.17 * y]);
+            }
+            let buffer = AudioBuffer {
+                sample_rate: rate,
+                channels: (0..2)
+                    .map(|channel| {
+                        samples
+                            .chunks_exact(2)
+                            .map(|frame| f64::from(frame[channel]))
+                            .collect()
+                    })
+                    .collect(),
+            };
+            samples.push(f32::MAX);
+            let borrowed = measure_stereo_interleaved(&samples, rate);
+            let deinterleaved = level_metrics(&buffer);
+            assert_eq!(borrowed.peak_dbfs, deinterleaved.peak_dbfs);
+            assert_eq!(borrowed.rms_dbfs, deinterleaved.rms_dbfs);
+            assert_eq!(borrowed.crest_db, deinterleaved.crest_db);
+            assert_eq!(borrowed.integrated_lufs, deinterleaved.integrated_lufs);
+            assert_eq!(
+                borrowed.short_term_max_lufs,
+                deinterleaved.short_term_max_lufs
+            );
+        }
+    }
+
+    #[test]
+    fn borrowed_stereo_measurement_checks_cancellation_during_scan() {
+        let samples = vec![0.25; 16_384];
+        let checks = std::cell::Cell::new(0);
+        let stopped = || {
+            checks.set(checks.get() + 1);
+            checks.get() == 3
+        };
+        let result = measure_stereo_interleaved_cancellable(
+            &samples,
+            48_000,
+            ComparisonCancellation::new(&stopped),
+        );
+        assert_eq!(result.unwrap_err(), "Audio comparison cancelled");
+        let always_stopped = || true;
+        let empty = measure_stereo_interleaved_cancellable(
+            &[],
+            48_000,
+            ComparisonCancellation::new(&always_stopped),
+        );
+        assert_eq!(empty.unwrap_err(), "Audio comparison cancelled");
     }
 
     #[test]

@@ -154,6 +154,7 @@ impl RenderCache {
             request,
             frames,
             workers,
+            ..
         } = pass;
         let start = request.start_sample;
         let horizon = self.render_horizon_samples;
@@ -167,16 +168,18 @@ impl RenderCache {
                 tracks: selected.to_vec(),
                 // The clean cached horizon answered; nothing was rendered.
                 cache_hit: true,
+                audition_start: None,
                 window: Some(RangeWindowPath::Silent),
             });
         }
         let mix_end = usize::try_from(request.end_sample.min(horizon as u64))
             .map_err(|_| "range length exceeds platform size".to_string())?;
         let graph = self.graph_for(project, sample_rate, Some(selected))?;
-        let layout = MixLayout::new(&graph, sample_rate, mix_end, &self.track_source_tails)?;
-        // Post-FX frames that can still reach the output: the program plus the
+        // Post-FX frames that can still reach the output: the window plus the
         // master chain's latency.
-        let needed = mix_end + layout.master_latency;
+        let needed = mix_end
+            .checked_add(graph.master_chain.latency_samples() as usize)
+            .ok_or("window with master latency exceeds platform size")?;
 
         // A track whose chain reads another track's signal only has a valid
         // snapshot when that source is selected too; otherwise recompute.
@@ -229,6 +232,7 @@ impl RenderCache {
                 purpose: GraphMixPurpose::Audio,
                 sample_rate,
                 total_samples: mix_end,
+                tail_end: mix_end,
                 timeline_start: 0,
                 selection: Some(selected),
                 window: Some(&window),
@@ -259,6 +263,7 @@ impl RenderCache {
             // The timeline came from the clean cached render: snapshots or the
             // cached source buffers. Only a cold cache re-synthesises sources.
             cache_hit: true,
+            audition_start: None,
             window: Some(if from_snapshots {
                 RangeWindowPath::Snapshot
             } else {
@@ -294,6 +299,7 @@ impl RenderCache {
             sample_rate,
             plugins,
             ScratchRenderPass {
+                timeline: None,
                 purpose: ScratchPurpose::TrackTaps(TrackTaps {
                     tracks,
                     start: frames.start,
@@ -329,6 +335,7 @@ impl RenderCache {
             request,
             frames,
             workers,
+            ..
         } = pass;
         let guard = (f64::from(sample_rate) * COLD_WINDOW_GUARD_SECONDS).round() as u64;
         // Control feeds must be synthesised so the duck matches the full mix;
@@ -355,6 +362,7 @@ impl RenderCache {
             sample_rate,
             plugin_instances,
             ScratchRenderPass {
+                timeline: None,
                 purpose: ScratchPurpose::Audio,
                 selected: &render_selection,
                 stems: request.stems,
@@ -380,6 +388,7 @@ impl RenderCache {
                 sample_rate,
                 plugin_instances,
                 ScratchRenderPass {
+                    timeline: None,
                     purpose: ScratchPurpose::Audio,
                     selected: &render_selection,
                     stems: request.stems,
@@ -408,14 +417,15 @@ impl RenderCache {
             frames,
             tracks: selected.to_vec(),
             cache_hit: false,
+            audition_start: None,
             window: Some(RangeWindowPath::Cold),
         };
         scratch.master_buffer = Some(master);
         self.remember_bounded_prefix(
             project,
             soundfont_path,
-            0,
-            request.end_sample,
+            0..request.end_sample,
+            false,
             Some(selected.to_vec()),
             scratch,
         );
@@ -428,6 +438,7 @@ impl RenderCache {
     pub(super) fn try_cold_full_window(
         &mut self,
         project: &Project,
+        timeline: &Project,
         soundfont_path: &Path,
         sample_rate: u32,
         plugin_instances: &mut HashMap<String, ClapInstance>,
@@ -444,13 +455,7 @@ impl RenderCache {
         let plugin_free = plugin_instances.is_empty();
         let direct = plugin_free && direct_clips(project);
         // A complete render from zero still builds the reusable master.
-        // A terminal sampler request can prove its exact horizon; a direct
-        // clip graph can bound its tail by the last clip.
-        if terminal
-            && (pass.request.start_sample == 0
-                || !plugin_free
-                || (!direct && pass.request.end_sample > sampler::MAX_FRAMES as u64))
-        {
+        if terminal && (pass.request.start_sample == 0 || !plugin_free) {
             return Ok(None);
         }
         let (start, end) = if direct {
@@ -463,6 +468,7 @@ impl RenderCache {
         } else {
             (0, pass.request.end_sample)
         };
+        let audition = pass.audition && plugin_free && pass.request.start_sample > 0;
         let mut candidate = !direct && plugin_free;
         if let Some(BoundedRange::Sampler(mut prefix)) = self.bounded_range.take()
             && candidate
@@ -477,8 +483,21 @@ impl RenderCache {
             // A failed width or residency proof cannot improve on replay.
             candidate = false;
         }
-        let sampler = candidate && !direct && sampler::eligible(project, sample_rate);
-        let sampler_only = terminal && !direct;
+        let sampler = candidate
+            && (!terminal || pass.request.end_sample <= sampler::MAX_FRAMES as u64)
+            && sampler::eligible(project, sample_rate);
+        // At the authored boundary a native origin mix can prove that its
+        // requested frames and master lookahead fit within the source horizon.
+        // Listening beyond the last placement can still use a bounded mix.
+        // It must use the ordinary source horizon and let the graph drain
+        // effects from silence, without extending instrument output.
+        let terminal_prefix = terminal
+            && candidate
+            && !sampler
+            && ((end == content_end && spill::exact_prefix(project))
+                || (audition && usize::try_from(end).is_ok() && self.can_spool_mix(project)))
+            && master::native_master(project, true);
+        let sampler_only = terminal && !direct && !terminal_prefix;
         if sampler_only && !sampler {
             return Ok(None);
         }
@@ -492,6 +511,8 @@ impl RenderCache {
         // spilled pass can finish the tails once and serve adjacent slices.
         if !direct
             && !sampler
+            && !terminal_prefix
+            && !audition
             && window_end >= content_end
             && self.can_spool_mix(project)
             && usize::try_from(content_end).ok().is_some_and(|frames| {
@@ -517,6 +538,7 @@ impl RenderCache {
             sample_rate,
             plugin_instances,
             ScratchRenderPass {
+                timeline: Some(timeline),
                 purpose: if direct {
                     ScratchPurpose::DirectClips { start }
                 } else if sampler {
@@ -525,8 +547,10 @@ impl RenderCache {
                     }
                 } else {
                     ScratchPurpose::Prefix {
+                        audition,
                         start: pass.request.start_sample,
                         end,
+                        terminal: terminal_prefix,
                     }
                 },
                 selected: &selected,
@@ -600,17 +624,19 @@ impl RenderCache {
             tracks: selected,
             cache_hit: false,
             window: None,
+            audition_start: scratch.audition_plan.as_ref().map(|plan| plan.start),
         };
         // Cache either the full prefix (origin == 0) or a bounded exact-range
         // master slice (origin > 0) so repeated and overlapping requests reuse
         // the rendered audio without repeating the prefix mix.
         if !direct {
+            scratch.prefix_width_inputs = None;
             scratch.master_buffer = Some(master);
             self.remember_bounded_prefix(
                 project,
                 soundfont_path,
-                origin,
-                pass.request.end_sample,
+                origin..pass.request.end_sample,
+                terminal_prefix,
                 None,
                 scratch,
             );
@@ -626,6 +652,7 @@ impl RenderCache {
     ) -> Result<Option<T>, String> {
         match result {
             Ok(rendered) => Ok(Some(rendered)),
+            Err(ScopedRenderError::UnprovenPrefix) => Ok(None),
             // The full pass can spill eligible sources and graph blocks.
             Err(ScopedRenderError::PcmBudget(_))
                 if plugin_free && (spill::eligible(project) || self.can_spool_mix(project)) =>
@@ -650,12 +677,14 @@ impl RenderCache {
         pass: ScratchRenderPass<'_>,
     ) -> Result<(RenderCache, Vec<f32>), ScopedRenderError> {
         let ScratchRenderPass {
+            timeline,
             purpose,
             selected,
             stems,
             window_end,
             control_only,
             workers,
+            ..
         } = pass;
         let mut scratch = RenderCache::new();
         #[cfg(test)]
@@ -673,7 +702,9 @@ impl RenderCache {
         scratch.set_pre_roll_seconds(self.pre_roll_seconds)?;
         if matches!(
             purpose,
-            ScratchPurpose::Sampler { .. } | ScratchPurpose::TrackTaps(_)
+            ScratchPurpose::Sampler { .. }
+                | ScratchPurpose::TrackTaps(_)
+                | ScratchPurpose::Prefix { terminal: true, .. }
         ) {
             scratch.set_minimum_duration(self.minimum_duration_seconds)?;
         }
@@ -705,14 +736,11 @@ impl RenderCache {
         });
         let scope = match purpose {
             ScratchPurpose::TrackTaps(taps) => RenderScope::TrackTaps(taps),
-            ScratchPurpose::TrackWidths { reference } => {
+            ScratchPurpose::TrackWidths { reference, inputs } => {
                 if window.is_some() {
                     return Err("track-width pass cannot be a truncated window".into());
                 }
-                scratch.width_reference = Some(WidthReference {
-                    source_latencies: reference.track_source_latencies.clone(),
-                    source_tails: reference.track_source_tails.clone(),
-                });
+                scratch.width_reference = Some(WidthReference::new(reference, inputs, selected));
                 RenderScope::TrackWidths(selected)
             }
             ScratchPurpose::Sampler { end } => RenderScope::SamplerWindow(window.as_ref(), end),
@@ -720,11 +748,16 @@ impl RenderCache {
                 window.as_ref().expect("direct clips require a window"),
                 &self.direct_widths,
             ),
-            ScratchPurpose::Prefix { start, end } => {
+            ScratchPurpose::Prefix {
+                audition,
+                start,
+                end,
+                terminal,
+            } => {
                 // Retain the full 0..end stereo prefix whenever it fits in the
                 // bounded master cache so earlier, repeated, and overlapping
-                // requests are instant hits; crop to start..end only when the
-                // full prefix itself exceeds the bounded master budget.
+                // requests are instant hits. A terminal audition is still
+                // a partial render even if it includes the last authored note.
                 let retain_start = if usize::try_from(end).ok().is_some_and(|frames| {
                     let mut check = self.mix_pcm_budget;
                     frames
@@ -744,12 +777,14 @@ impl RenderCache {
                 {
                     scratch.spill_retain_window = Some(win_start..win_end);
                 }
-                RenderScope::Prefix(
-                    window
+                RenderScope::Prefix {
+                    audition: audition.then_some(start),
+                    window: window
                         .as_ref()
                         .expect("a full mix prefix has a bounded window"),
                     end,
-                )
+                    terminal,
+                }
             }
             ScratchPurpose::Audio => match &window {
                 Some(request) => RenderScope::Window(request),
@@ -763,7 +798,7 @@ impl RenderCache {
             sample_rate,
             plugin_instances,
             RenderPass {
-                timeline: None,
+                timeline,
                 scope,
                 target: RenderTarget::Scratch,
                 workers,
@@ -906,6 +941,7 @@ mod worker_snapshot_tests {
                     8000,
                     &mut plugins,
                     ScratchRenderPass {
+                        timeline: None,
                         purpose: ScratchPurpose::Audio,
                         selected: &[23],
                         stems: false,
@@ -951,6 +987,7 @@ mod worker_snapshot_tests {
                     12_000,
                     &mut HashMap::new(),
                     ScratchRenderPass {
+                        timeline: None,
                         purpose: ScratchPurpose::Audio,
                         selected: &[0],
                         stems: false,
@@ -974,6 +1011,7 @@ mod worker_snapshot_tests {
             12_000,
             &mut HashMap::new(),
             ScratchRenderPass {
+                timeline: None,
                 purpose: ScratchPurpose::Audio,
                 selected: &[0],
                 stems: false,
@@ -987,8 +1025,7 @@ mod worker_snapshot_tests {
 
     #[test]
     fn sparse_prefix_keeps_active_sends_and_idle_branch_latency() {
-        let score = oc_dsl::authored::parse(
-            r#"@project
+        let source = r#"@project
   tempo: 120
 @preset tone | source: builtin, plugin: "builtin.test_tone"
   params: {frequency: 200, amplitude: 0.25}
@@ -1012,11 +1049,28 @@ mod worker_snapshot_tests {
   @clip late [8q - 12q]
     - i | preset: tone, routes: [later]
       @0q F4 q
-"#,
-        )
-        .unwrap()
-        .lower()
-        .unwrap();
+"#;
+        let moving = r#"@master
+  effects:
+    - multiband: phase_mode=linear, crossover_1=160Hz
+@clip sweep | automation: master.fx1.crossover_1
+  @0 160Hz
+  @2 380Hz
+@track control
+  clip: sweep [0 - 2]
+"#;
+        for extra in ["", moving] {
+            let score = oc_dsl::authored::parse(&format!("{source}{extra}"))
+                .unwrap()
+                .lower()
+                .unwrap();
+            assert!(spill::exact_prefix(&score));
+            assert_eq!(spill::eligible(&score), extra.is_empty());
+            check_origin_prefix(&score);
+        }
+    }
+
+    fn check_origin_prefix(score: &Project) {
         let rate = 8_000;
         let workers = |n| crate::render_parallel::RenderWorkerOptions::from_pin(Some(n), || 4);
         let mut reference = RenderCache::new();
@@ -1024,19 +1078,22 @@ mod worker_snapshot_tests {
         let mut plugins = HashMap::new();
         let font = Path::new("");
         let full = reference
-            .render_full(&score, font, rate, &mut plugins)
+            .render_full(score, font, rate, &mut plugins)
             .unwrap();
         let selected: Vec<_> = (0..score.tracks.len()).collect();
         let (prefix, master) = RenderCache::new()
             .render_selection_scratch(
-                &score,
+                score,
                 font,
                 rate,
                 &mut plugins,
                 ScratchRenderPass {
+                    timeline: None,
                     purpose: ScratchPurpose::Prefix {
+                        audition: false,
                         start: 0,
                         end: 8_000,
+                        terminal: false,
                     },
                     selected: &selected,
                     stems: false,
@@ -1067,6 +1124,51 @@ mod worker_snapshot_tests {
             ));
         }
         oc_dsl::parse(&score).unwrap()
+    }
+
+    #[test]
+    fn cold_scratch_reuses_the_resolved_timeline() {
+        let project = oc_dsl::parse(
+            "@project\n@preset tone | source: builtin, plugin: \"builtin.test_tone\"\n@preset child\n  extends: tone\n@track t | preset: child, instrument: synth/lead\n  @phrase early [1:1 - 2:1]\n    C4 w\n",
+        )
+        .unwrap();
+        let timeline = render_timeline(&project).unwrap();
+        let render = |timeline| {
+            let work = oc_dsl::probe::Scope::new();
+            let (_, pcm) = RenderCache::new()
+                .render_selection_scratch(
+                    &project,
+                    Path::new(""),
+                    8000,
+                    &mut HashMap::new(),
+                    ScratchRenderPass {
+                        timeline,
+                        purpose: ScratchPurpose::Audio,
+                        selected: &[0],
+                        stems: false,
+                        window_end: Some(8000),
+                        control_only: &[],
+                        workers: crate::render_parallel::RenderWorkerOptions::from_pin(
+                            Some("1"),
+                            || 1,
+                        ),
+                    },
+                )
+                .unwrap();
+            (pcm, work.work(oc_dsl::probe::Stage::PresetResolution))
+        };
+        let (unprepared, unprepared_passes) = render(None);
+        let (prepared, prepared_passes) = render(Some(timeline.as_ref()));
+        assert!(prepared.iter().any(|sample| *sample != 0.0));
+        assert!(
+            prepared
+                .iter()
+                .map(|v| v.to_bits())
+                .eq(unprepared.iter().map(|v| v.to_bits()))
+        );
+        if oc_dsl::probe::ENABLED {
+            assert_eq!(unprepared_passes, prepared_passes + 1);
+        }
     }
 
     #[test]
@@ -1140,6 +1242,7 @@ mod worker_snapshot_tests {
                 rate,
                 &mut plugins,
                 ScratchRenderPass {
+                    timeline: None,
                     purpose: ScratchPurpose::Audio,
                     selected: &selected,
                     stems: false,
@@ -1195,6 +1298,7 @@ mod worker_snapshot_tests {
             sample_rate,
             &mut HashMap::new(),
             ScratchRenderPass {
+                timeline: None,
                 purpose: ScratchPurpose::Audio,
                 selected: &selected,
                 stems: false,
@@ -1207,10 +1311,12 @@ mod worker_snapshot_tests {
 
         let prefix = cache.try_cold_full_window(
             &project,
+            &project,
             Path::new(""),
             sample_rate,
             &mut HashMap::new(),
             RangeRenderPass {
+                audition: false,
                 request: &request,
                 frames: frames as usize,
                 workers,

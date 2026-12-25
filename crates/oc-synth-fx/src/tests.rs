@@ -1,4 +1,5 @@
 use super::*;
+use std::f64::consts::SQRT_2;
 
 #[test]
 fn compressor_reports_its_lookahead_latency() {
@@ -144,34 +145,33 @@ fn fx_rack_latency_matches_the_chain() {
 }
 
 #[test]
-fn delay_time_control_follows_the_curve_map() {
-    // The stored control is not seconds: t = 2^(20x - 2).
-    for (control, seconds) in [
-        (0.0, 0.25),
-        (0.05, 0.5),
-        (0.1, 1.0),
-        (0.15, 2.0),
-        (0.2, 4.0),
-        (0.25, 8.0),
-        (0.3, 16.0),
-        (0.35, 32.0),
-    ] {
-        let measured = delay_time_seconds(control);
-        assert!(
-            (measured - seconds).abs() < 1e-12,
-            "control {control}: {measured} vs {seconds}"
-        );
+fn delay_time_matches_seconds_from_the_editor_through_the_wet_tap() {
+    let mut fx = SynthFx::new(SynthFxType::Delay);
+    assert_eq!(fx.param("time"), Some(0.25));
+    fx.set_param("mix", 1.0);
+    fx.set_param("feedback", 0.0);
+    for rate in [44_100.0, 48_000.0, 96_000.0, 192_000.0] {
+        for seconds in [0.25, MIN_DELAY_SECONDS, MAX_DELAY_SECONDS] {
+            fx.set_param("time", seconds);
+            let module = FxModule::from_patch(&fx, 0);
+            let mut state = DelayState::new();
+            state.prepare(rate);
+            let latency = (0.0625 * rate).round() as usize;
+            assert_eq!(state.latency, latency);
+            let arrival = latency + (seconds * rate).round() as usize;
+            for frame in 0..=arrival {
+                let input = if frame == 0 { 1.0 } else { 0.0 };
+                let (left, right) = state.process(input, -input, &module.values, rate);
+                let expected = if frame == arrival { 1.0 } else { 0.0 };
+                assert!(
+                    (left - expected).abs() < 1e-9 && (right + expected).abs() < 1e-9,
+                    "{rate} Hz, {seconds} s at frame {frame}"
+                );
+            }
+        }
     }
-    let mut previous = 0.0;
-    for step in 0..=100 {
-        let seconds = delay_time_seconds(step as f64 / 100.0);
-        assert!(seconds > previous);
-        previous = seconds;
-    }
-    // The line and the latency clamp the top of the curve.
-    let maximum = (DELAY_LINE_SAMPLES - DELAY_INTERP_TAPS) as f64 - 3_000.0;
-    assert!((delay_time_samples(1.0, 48_000.0) - maximum).abs() < 1e-9);
-    assert!((delay_time_samples(0.0, 48_000.0) - 12_000.0).abs() < 1e-9);
+    assert_eq!(delay_time_seconds(0.0), MIN_DELAY_SECONDS);
+    assert_eq!(delay_time_seconds(2.0), MAX_DELAY_SECONDS);
 }
 
 #[test]
@@ -238,7 +238,7 @@ fn delay_feedback_is_linear_in_the_control() {
     let steady = |feedback: f64| {
         let mut chain = SynthFxChain::new();
         let mut fx = SynthFx::new(SynthFxType::Delay);
-        fx.set_param("time", 0.0); // 0.25 s
+        fx.set_param("time", 0.25);
         fx.set_param("feedback", feedback);
         fx.set_param("tone", 1.0);
         fx.set_param("mix", 1.0);
@@ -267,7 +267,7 @@ fn delay_reports_its_latency_and_delays_the_dry_path() {
     let run = |mix: f64| {
         let mut chain = SynthFxChain::new();
         let mut fx = SynthFx::new(SynthFxType::Delay);
-        fx.set_param("time", 0.05); // 0.5 s
+        fx.set_param("time", 0.5);
         fx.set_param("feedback", 0.0);
         fx.set_param("mix", mix);
         chain.sync_from_patch(&[fx]);
@@ -295,11 +295,11 @@ fn delay_staging_keeps_the_dry_until_the_wet_arrives() {
     // The dry trim compensates a wet power that is not there yet, so an
     // impulse keeps all but the wet control's committed share.
     let latency = delay_latency_samples(48_000.0);
-    let echo = (delay_time_seconds(0.05) * 48_000.0) as usize;
+    let echo = (delay_time_seconds(0.5) * 48_000.0) as usize;
     for mix in [0.184, 0.403, 0.75, 1.0] {
         let mut chain = SynthFxChain::new();
         let mut fx = SynthFx::new(SynthFxType::Delay);
-        fx.set_param("time", 0.05);
+        fx.set_param("time", 0.5);
         fx.set_param("feedback", 0.0);
         fx.set_param("mix", mix);
         chain.sync_from_patch(&[fx]);
@@ -374,7 +374,7 @@ fn power_split_kills_the_dry_at_full_wet() {
 fn delay_tail_decays_to_silence() {
     let mut chain = SynthFxChain::new();
     let mut fx = SynthFx::new(SynthFxType::Delay);
-    fx.set_param("time", 0.05); // 0.5 s
+    fx.set_param("time", 0.5);
     fx.set_param("feedback", 0.2);
     fx.set_param("mix", 1.0);
     chain.sync_from_patch(&[fx]);
@@ -1034,7 +1034,7 @@ fn delay_full_wet_is_level_neutral() {
     fn probe(mix: f64) -> f64 {
         let mut chain = SynthFxChain::new();
         let mut fx = SynthFx::new(SynthFxType::Delay);
-        fx.set_param("time", 0.0); // 0.25 s
+        fx.set_param("time", 0.25);
         fx.set_param("feedback", 0.0);
         fx.set_param("tone", 1.0);
         fx.set_param("mix", mix);
@@ -1092,6 +1092,98 @@ fn chorus_wet_zero_is_the_unprocessed_signal() {
     for sample in [0.0, 0.1, -0.7, 1.3] {
         assert_eq!(chain.process(sample, -sample, 48_000.0), [sample, -sample]);
     }
+}
+
+#[test]
+fn chorus_feedback_preserves_typical_gain_and_bounds_coherent_taps() {
+    let mut fx = SynthFx::new(SynthFxType::Chorus);
+    for (key, value) in [
+        ("depth", 0.0),
+        ("delay", 0.5),
+        ("delay2", 0.5),
+        ("mix", 1.0),
+    ] {
+        fx.set_param(key, value);
+    }
+    let mut chain = SynthFxChain::new();
+    for sample_rate in [8_000.0, 48_000.0, 96_000.0] {
+        chain.prepare_live(sample_rate);
+        for (feedback, loop_gain) in [(0.1, 0.1 * SQRT_2), (0.3, 0.3 * SQRT_2), (0.9, 0.9)] {
+            fx.set_param("feedback", feedback);
+            chain.sync_from_patch(std::slice::from_ref(&fx));
+            chain.reset();
+            let expected = 0.01 * SQRT_2 / (1.0 - loop_gain);
+            let mut sample = [0.0; 2];
+            for _ in 0..(sample_rate as usize / 4) {
+                sample = chain.process(0.01, -0.005, sample_rate);
+                assert!(
+                    sample
+                        .iter()
+                        .all(|v| v.is_finite() && v.abs() <= expected + 1e-9),
+                    "{sample_rate} Hz, feedback {feedback}, sample {sample:?}"
+                );
+            }
+            assert!((sample[0] - expected).abs() < 1e-6);
+            assert!((sample[1] + expected * 0.5).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn chorus_live_feedback_changes_stay_bounded_and_recover() {
+    let mut fx = SynthFx::new(SynthFxType::Chorus);
+    fx.set_param("mix", 1.0);
+    fx.params
+        .iter_mut()
+        .find(|(key, _)| key == "feedback")
+        .unwrap()
+        .1 = f64::NAN;
+    let mut chain = SynthFxChain::new();
+    chain.sync_from_patch(std::slice::from_ref(&fx));
+    let sample_rate = 48_000.0;
+    chain.prepare_live(sample_rate);
+    assert_eq!(chain.module_value(0, "feedback"), Some(0.1));
+
+    let peak = 0.01 * SQRT_2 / (1.0 - 0.9) + 1e-9;
+    for block in 0..96 {
+        let feedback = [0.299, 0.3, 0.301, std::f64::consts::FRAC_1_SQRT_2, 0.9, 1.0][block % 6];
+        chain.set_module_param(0, "feedback", feedback);
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            chain.set_module_param(0, "feedback", invalid);
+        }
+        assert_eq!(chain.module_value(0, "feedback"), Some(feedback));
+        let delays = if block % 2 == 0 {
+            [0.5, 40.0]
+        } else {
+            [40.0, 0.5]
+        };
+        chain.set_module_param(0, "delay", delays[0]);
+        chain.set_module_param(0, "delay2", delays[1]);
+        chain.set_module_param(0, "depth", if block % 2 == 0 { 0.0 } else { 1.0 });
+        chain.set_module_param(0, "rate", if block % 2 == 0 { 0.01 } else { 10.0 });
+        for frame in 0..128 {
+            let input = if frame % 2 == 0 { 0.01 } else { -0.01 };
+            let wet = chain.process(input, -0.3 * input, sample_rate);
+            assert!(wet.iter().all(|v| v.is_finite() && v.abs() <= peak));
+        }
+    }
+
+    chain.set_module_param(0, "feedback", 0.9);
+    let mut last = [0.0; 2];
+    for _ in 0..(3 * sample_rate as usize) {
+        last = chain.process(0.0, 0.0, sample_rate);
+        assert!(last.iter().all(|v| v.is_finite() && v.abs() <= peak));
+    }
+    assert!(last.iter().all(|v| v.abs() < 0.001));
+
+    // Return to the patch's settings without requiring a state clear.
+    chain.reset_modulation();
+    for _ in 0..(sample_rate as usize / 4) {
+        last = chain.process(0.01, -0.005, sample_rate);
+    }
+    let expected = 0.01 * SQRT_2 / (1.0 - 0.1 * SQRT_2);
+    assert!((last[0] - expected).abs() < 1e-6);
+    assert!((last[1] + expected * 0.5).abs() < 1e-6);
 }
 
 #[test]
@@ -2843,4 +2935,168 @@ fn parameter_only_sync_keeps_time_histories_without_heap_operations() {
         peak > 1e-8,
         "parameter editing should preserve an audible tail"
     );
+}
+
+#[test]
+fn rack_layout_aligns_nested_siblings_and_skips_disabled_or_bypassed_children() {
+    let rate = 48_000.0;
+    let mut outer = SynthFx::new(SynthFxType::ParallelRack);
+    outer.set_param("count1", 2.0);
+    outer.set_param("count2", 1.0);
+    outer.set_param("gain1", 0.5);
+    outer.set_param("gain2", 0.5);
+    let mut inner = SynthFx::new(SynthFxType::SplitMs);
+    inner.set_param("count1", 1.0);
+    let mut bode = SynthFx::new(SynthFxType::Bode);
+    bode.set_param("mix", 0.0);
+    let mut distortion = SynthFx::new(SynthFxType::Distortion);
+    distortion.set_param("mix", 0.0);
+    let mut modules = [outer, inner, bode.clone(), distortion, bode];
+    let mut chain = SynthFxChain::new();
+    modules[0].enabled = false;
+    chain.sync_from_patch(&modules);
+    chain.prepare_live(rate);
+
+    let check = |chain: &mut SynthFxChain, modules: &[SynthFx], latency, gain| {
+        assert_eq!(fx_rack_latency(modules, rate), latency);
+        assert_eq!(chain.latency_samples(), latency);
+        let operations = crate::test_alloc::operations(|| {
+            chain.reset();
+            for frame in 0..=latency + 1 {
+                let input = if frame == 0 { [0.25, -0.125] } else { [0.0; 2] };
+                let expected = if frame == latency {
+                    [0.25 * gain, -0.125 * gain]
+                } else {
+                    [0.0; 2]
+                };
+                assert_eq!(
+                    chain.process(input[0], input[1], rate),
+                    expected,
+                    "frame {frame}"
+                );
+            }
+        });
+        assert_eq!(operations, 0);
+    };
+    check(&mut chain, &modules, QUADRATURE_LATENCY, 1.0);
+
+    modules[0].enabled = true;
+    assert_eq!(
+        crate::test_alloc::operations(|| chain.sync_live_parameter(0, "enabled", &modules[0])),
+        0
+    );
+    check(
+        &mut chain,
+        &modules,
+        DISTORTION_LATENCY + QUADRATURE_LATENCY,
+        1.0,
+    );
+    modules[0].set_param("gain2", 0.0);
+    chain.sync_live_parameter(0, "gain2", &modules[0]);
+    check(&mut chain, &modules, 2 * QUADRATURE_LATENCY, 0.5);
+    modules[1].set_param("bypass1", 1.0);
+    chain.sync_live_parameter(1, "bypass1", &modules[1]);
+    check(&mut chain, &modules, QUADRATURE_LATENCY, 0.5);
+}
+
+#[test]
+fn rack_bode_mixes_coincident_wet_and_dry_and_reports_fixed_latency() {
+    let rate = 48_000.0;
+    for mix in [0.0, 0.25, 0.5, 1.0] {
+        for enabled in [false, true] {
+            let mut module = SynthFx::new(SynthFxType::Bode);
+            module.enabled = enabled;
+            module.set_param("mix", mix);
+            let mut chain = SynthFxChain::new();
+            chain.sync_from_patch(std::slice::from_ref(&module));
+            let latency = if enabled { QUADRATURE_LATENCY } else { 0 };
+            assert_eq!(fx_rack_latency(&[module], rate), latency);
+            assert_eq!(chain.latency_samples(), latency);
+            for frame in 0..=2 * QUADRATURE_LATENCY {
+                let impulse = if frame == 0 { [0.5, -0.25] } else { [0.0; 2] };
+                let compensated_reference = if frame == latency {
+                    [0.5, -0.25]
+                } else {
+                    [0.0; 2]
+                };
+                let actual = chain.process(impulse[0], impulse[1], rate);
+                assert_eq!(actual, compensated_reference, "mix {mix}, frame {frame}");
+            }
+        }
+    }
+}
+
+#[test]
+fn rack_wet_zero_serial_dry_delays_play_out_before_the_idle_shortcut() {
+    let rate = 48_000.0;
+    let modules = [
+        SynthFxType::Delay,
+        SynthFxType::Conv,
+        SynthFxType::Distortion,
+        SynthFxType::Bode,
+    ]
+    .map(|kind| {
+        let mut module = SynthFx::new(kind);
+        module.set_param("mix", 0.0);
+        module
+    });
+    let mut chain = SynthFxChain::new();
+    chain.sync_from_patch(&modules);
+    let latency =
+        delay_latency_samples(rate) + CONV_LATENCY + DISTORTION_LATENCY + QUADRATURE_LATENCY;
+    assert_eq!(chain.latency_samples(), latency);
+    assert_eq!(chain.tail_samples as usize, latency);
+    let operations = crate::test_alloc::operations(|| {
+        assert_eq!(chain.process(0.125, -0.25, rate), [0.0; 2]);
+        for frame in 1..=latency {
+            assert!(chain.tail_active(), "queued frame {frame}");
+            let expected = if frame == latency {
+                [0.125, -0.25]
+            } else {
+                [0.0; 2]
+            };
+            assert_eq!(chain.process(0.0, 0.0, rate), expected, "frame {frame}");
+        }
+        assert!(!chain.tail_active());
+        // An idle renderer can now skip a gap without replaying old samples.
+        for _ in 0..latency {
+            assert_eq!(chain.process(0.0, 0.0, rate), [0.0; 2]);
+        }
+    });
+    assert_eq!(operations, 0);
+}
+
+#[test]
+fn rack_serial_convolution_keeps_both_predelays_and_complete_impulse_responses() {
+    let rate = 48_000.0;
+    let mut conv = SynthFx::new(SynthFxType::Conv);
+    conv.set_param("size", 0.5);
+    conv.set_param("mix", 1.0);
+    conv.set_param("damp", 0.0);
+    conv.set_param("predelay", 0.2);
+    let modules = [conv.clone(), conv];
+    let mut chain = SynthFxChain::new();
+    chain.sync_from_patch(&modules);
+    let mut continuous = SynthFxChain::new();
+    continuous.sync_from_patch(&modules);
+    let end = 2 * (CONV_LATENCY + 9_600 + 19_200 - 1);
+    assert_eq!(chain.tail_samples as usize, end);
+    let mut late_peak = 0.0_f64;
+    let operations = crate::test_alloc::operations(|| {
+        for frame in 0..=end + 256 {
+            let input = if frame == 0 { 0.5 } else { 0.0 };
+            let expected = continuous.process(input, input, rate);
+            if frame == 0 || chain.tail_active() {
+                assert_eq!(chain.process(input, input, rate), expected, "frame {frame}");
+                if frame > 19_328 {
+                    late_peak = late_peak.max(expected[0].abs());
+                }
+            } else {
+                assert!(frame > end);
+                assert!(expected.iter().all(|sample| sample.abs() < 1e-10));
+            }
+        }
+    });
+    assert_eq!(operations, 0);
+    assert!(late_peak > 1e-4);
 }

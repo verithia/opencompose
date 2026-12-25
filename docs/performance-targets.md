@@ -40,7 +40,7 @@ by the same script with `OCP_BENCH_PROJECT`, but they are not the gate.
 ### Cold ten-second window
 
 The range gate requests the first ten seconds of the complete reference mix
-with a fresh cache on every run. Its one-second budget includes project loading,
+with a fresh cache on every run. All runs must pass. The one-second budget includes project loading,
 source and effect preparation, processing, encoding and file publication. It
 checks the returned PCM against the same interval of a full render; returning
 silence, bypassing effects or timing an already rendered slice cannot pass.
@@ -70,6 +70,74 @@ rate and the shared score clock as well as the individual sources. Changing
 tempo, meter or swing invalidates the master and post-insert snapshots even
 when the notes are unchanged. Check a warmed selection against a fresh
 render of the same selection before comparing timings.
+
+### Cold ten-second audition
+
+The audition test requests ten seconds of the same native reference mix at
+0, 9, 16, 27, 33, 40, 42, 54, 55, 64 and 65 seconds. Each render uses a fresh
+render cache. The last three starts cross the end of the arrangement or begin
+in the effect tails. Check that these still use a bounded mixer window.
+Timing includes project loading, source and effect preparation, processing,
+encoding and file publication. The test compares every offset with one full
+render after timing. At zero it checks exact sample bits. Across the sweep
+it reports the worst peak and RMS sample differences and enforces limits of
+0.001 peak and 0.0001 RMS on the interleaved float PCM.
+The timing summary reports the fastest, median and slowest run at each offset.
+
+```sh
+OCP_RENDER_THREADS=4 OCP_RANGE_REPEAT=1 taskpolicy -t 0 \
+  cargo test --release -p oc-engine --features perf-tests --test all \
+  synth::range_window_perf::cold_full_mix_audition -- --exact --nocapture
+```
+
+The sweep shares preset calibration in memory, even across fresh render
+caches. Use a separate process and a distinct empty trim directory at each
+offset to measure cold calibration and enforce the 10× speed target. The gate
+requires an optimized build, one `OCP_RANGE_AUDITION_START` in seconds and
+`OCP_RANGE_REPEAT=1`. Use `--exact` to isolate the selected test in the new
+process. The slowest individual repeat across all offsets decides the gate.
+Every cold run must finish in one second or less. Report the fastest and
+median durations for context. Use fresh directories and processes for each
+repeat, as in the three-repeat sweep below.
+
+```sh
+(
+  failed=0
+  for run in 1 2 3; do
+    for start in 0 9 16 27 33 40 42 54 55 64 65; do
+      trim_cache=$(mktemp -d) || exit 1
+      if ! OCP_PRESET_TRIM_CACHE_DIR="$trim_cache" OCP_RANGE_AUDITION_START="$start" \
+        OCP_RANGE_AUDITION_SPEED_GATE=1 OCP_RANGE_REPEAT=1 OCP_RENDER_THREADS=4 \
+        taskpolicy -t 0 cargo test --release -p oc-engine --features perf-tests \
+        --test all synth::range_window_perf::cold_full_mix_audition -- --exact --nocapture; then
+        failed=1
+      fi
+    done
+  done
+  exit "$failed"
+)
+```
+
+For a short audition, set `OCP_RANGE_AUDITION_MS` to a whole number from 1
+through 10000. Leave it unset for the ten-second default. The same harness
+checks the requested PCM length, signal and residual limits at either duration.
+The speed gate gives each run one tenth of the requested duration, so a
+250 ms audition must finish within 25 ms.
+
+For a 250 ms cold sample at 27 seconds, use a fresh process and an empty trim
+directory as in the ten-second sweep.
+
+```sh
+(
+  trim_cache=$(mktemp -d) || exit 1
+  trap 'rm -rf "$trim_cache"' EXIT
+  OCP_PRESET_TRIM_CACHE_DIR="$trim_cache" OCP_RANGE_AUDITION_START=27 \
+    OCP_RANGE_AUDITION_MS=250 OCP_RANGE_AUDITION_SPEED_GATE=1 \
+    OCP_RANGE_REPEAT=1 OCP_RENDER_THREADS=4 taskpolicy -t 0 \
+    cargo test --release -p oc-engine --features perf-tests --test all \
+    synth::range_window_perf::cold_full_mix_audition -- --exact --nocapture
+)
+```
 
 ## Protocol
 
@@ -101,10 +169,10 @@ Rules:
   with the profile named, and never against these targets.
 - **Throughput = rendered seconds ÷ wall seconds**, measured around the render
   call (process start and parse excluded where the tool reports them).
-- **Three runs, the median decides.** The harness repeats the render
+- **Whole-project export benchmark only.** The harness repeats the render
   (`OCP_BENCH_REPEAT`, default 3) and prints every run's ratio next to the load
-  average it was taken at; the median is what passes or fails the target. A
-  single run on a shared machine is a sample, not a measurement.
+  average it was taken at. For that benchmark the median decides. For cold
+  windows, the slowest individual request decides.
 - **Quote the tier and the load with every number** — `10.4x (tier 0, load 3.8)`
   is evidence; a bare ratio is not. Compare code against another binary in an
   interleaved A/B taken in the same window, never against a ratio recorded on a
@@ -350,7 +418,16 @@ what counts, and the load average is printed beside every run.
 
 Compare the same selection against a fresh render before interpreting the
 timings. For the stock project the harness checks sample bits and requires
-the repeat to hit the cache. A numbered selection identifies rendered
+the repeat to hit the cache. For full-mix seeks use the
+[cold ten-second audition](#cold-ten-second-audition) protocol. Record the
+requested duration, start time, wall time, whether preset calibration was cached, and whether
+the range was reused. For a late request, divide the requested seconds by
+wall time when reporting audition speed. History-dependent processing may
+run from the origin even when the caller asks for a short slice. Compare
+that slice with a complete render including delay compensation. Check an
+earlier slice, a repeat and an export with tails after the seek.
+
+A numbered selection identifies rendered
 sources. Several placements on one visible track can occupy separate
 source slots.
 

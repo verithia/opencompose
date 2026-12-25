@@ -20,6 +20,10 @@ use crate::touch;
 use oc_audio::{AudioProcessContext, AudioProcessInput, PluginTransport};
 use oc_dsl::ast::{Project, SoloMode};
 use oc_dsp::simd;
+#[cfg(any(feature = "plugin-host", test))]
+mod audition;
+#[cfg(feature = "plugin-host")]
+pub(crate) use audition::AuditionPlan;
 mod control_source;
 mod effect_automation;
 mod gain_automation;
@@ -51,6 +55,8 @@ use prepared::{PreparedGraph, SignalLookup};
 mod channel_equality_tests;
 #[cfg(test)]
 mod offline_bus_tests;
+#[cfg(test)]
+mod short_key_tests;
 #[cfg(test)]
 mod streaming_gate_tests;
 
@@ -437,6 +443,13 @@ fn effect_span(position: u64, remaining: usize) -> usize {
     remaining.min(EFFECT_SPAN_FRAMES - into)
 }
 
+/// Borrow the available whole stereo frames of a connected key for this span.
+/// An empty span still represents a connected, silent key.
+fn key_span(key: &[f32], start: usize, end: usize) -> &[f32] {
+    let available = key.len() / 2;
+    &key[start.min(available) * 2..end.min(available) * 2]
+}
+
 mod effect_blocks;
 use effect_blocks::process_effect_context;
 
@@ -494,25 +507,18 @@ fn process_effect_aligned(
         let segment = base.at_sample(base.sample_pos + offset as u64);
         let limit = effect_span(segment.sample_pos, total - offset);
         let frames = segment.block_frames(limit).clamp(1, limit);
-        let range = offset * 2..(offset + frames) * 2;
-        let key = sidechain.and_then(|side| side.get(range.clone()));
-        match key {
-            Some(key) => process_effect_context(
-                effect,
-                &mut buffer[range],
-                sample_rate,
-                Some(&segment),
-                AudioProcessInput::Sidechain(key),
-            ),
-            None => process_effect_context(
-                effect,
-                &mut buffer[range],
-                sample_rate,
-                Some(&segment),
-                AudioProcessInput::Main,
-            ),
-        }
-        offset += frames;
+        let end = offset + frames;
+        let input = sidechain.map_or(AudioProcessInput::Main, |key| {
+            AudioProcessInput::Sidechain(key_span(key, offset, end))
+        });
+        process_effect_context(
+            effect,
+            &mut buffer[offset * 2..end * 2],
+            sample_rate,
+            Some(&segment),
+            input,
+        );
+        offset = end;
     }
 }
 
@@ -571,6 +577,7 @@ pub struct EffectChain {
     /// offline build, so a rendered file never sees a fade.
     ramps: Vec<ParamRamp>,
     boundary: ProcessBoundary,
+    audition: Option<effect_blocks::AuditionChain>,
 }
 
 /// Frames one parameter ramp step covers.
@@ -741,6 +748,7 @@ impl EffectChain {
             effects: Vec::new(),
             ramps: Vec::new(),
             boundary: ProcessBoundary::default(),
+            audition: None,
         }
     }
 
@@ -1042,6 +1050,32 @@ impl EffectChain {
         transport: Option<&PluginTransport>,
     ) -> Result<(), EffectChainProcessError> {
         self.boundary.admit(buffer.len(), transport)?;
+        if let Some(audition) = &mut self.audition {
+            let start = transport.map_or(audition.cursor, |transport| transport.sample_pos);
+            audition.cursor = start.saturating_add((buffer.len() / 2) as u64);
+            for (effect, window) in self.effects.iter_mut().zip(&audition.windows) {
+                let control = effect
+                    .control_source()
+                    .and_then(|source| controls.signal(source));
+                let key = if control.is_some() {
+                    None
+                } else {
+                    effect
+                        .sidechain_source()
+                        .and_then(|source| sidechains.signal(source))
+                };
+                effect_blocks::process_audition_effect(
+                    effect.as_mut(),
+                    buffer,
+                    EffectInputs { key, control },
+                    sample_rate,
+                    transport,
+                    start,
+                    window,
+                );
+            }
+            return Ok(());
+        }
         let mut ramps = std::mem::take(&mut self.ramps);
         for (index, effect) in self.effects.iter_mut().enumerate() {
             let control = effect
@@ -1158,11 +1192,10 @@ impl EffectChain {
                     );
                 }
                 None => {
-                    let span = key.and_then(|key| key.get(range.clone())).unwrap_or(&[]);
                     process_effect_aligned(
                         effect,
                         &mut buffer[range],
-                        key.map(|_| span),
+                        key.map(|key| key_span(key, position, end)),
                         sample_rate,
                         span_transport.as_ref(),
                     );
@@ -1173,6 +1206,7 @@ impl EffectChain {
     }
 
     pub fn reset(&mut self) {
+        self.audition = None;
         for fx in &mut self.effects {
             fx.reset();
         }
@@ -1248,6 +1282,10 @@ struct Bypassed;
 impl AudioEffect for Bypassed {
     fn process(&mut self, _buffer: &mut [f32], _sample_rate: u32) {}
 
+    fn audition_history(&self) -> Option<u64> {
+        Some(0)
+    }
+
     fn set_param(&mut self, _name: &str, _value: f64) {}
 
     fn get_param(&self, _name: &str) -> Option<f64> {
@@ -1295,9 +1333,15 @@ pub enum SourceWidth {
 }
 
 impl SourceWidth {
+    pub(crate) fn first_difference(buffer: &[f32]) -> Option<usize> {
+        buffer
+            .chunks_exact(2)
+            .position(|frame| frame[0] != frame[1])
+    }
+
     /// A buffer is stereo when any interleaved frame has different channels.
     pub fn of_buffer(buffer: &[f32]) -> Self {
-        if buffer.chunks_exact(2).any(|frame| frame[0] != frame[1]) {
+        if Self::first_difference(buffer).is_some() {
             Self::Stereo
         } else {
             Self::Mono
@@ -3585,7 +3629,9 @@ impl AudioGraph {
             // Compute ready, independent chains ahead of the ordered routing
             // cursor. Their buffers cannot receive any later input: every
             // predecessor has already crossed the fan-out cursor.
-            let mut completed = vec![false; prepared.buses.len()];
+            let mut completed: Vec<_> = (0..prepared.buses.len())
+                .map(|index| prepared.silent_spill_buses.get(index) == Some(&true))
+                .collect();
             let mut cursor = 0;
             while cursor < prepared.buses.len() {
                 let mut sources: Vec<(usize, String, BusNode)> = prepared
@@ -3655,6 +3701,10 @@ impl AudioGraph {
                 // PDC history, fader ramp and stem order identical to serial.
                 let _fan_in_stage = crate::stage_log::stage("bus fan-in");
                 while cursor < prepared.buses.len() && completed[cursor] {
+                    if prepared.silent_spill_buses.get(cursor) == Some(&true) {
+                        cursor += 1;
+                        continue;
+                    }
                     let plan = &prepared.buses[cursor];
                     let mut source = self
                         .bus_chains
@@ -3789,15 +3839,12 @@ impl AudioGraph {
             self.sample_rate,
             transport,
         );
-        let target = self.master_gain;
-        self.ramps.master.set_target(target, ramp_frames);
-        if self.ramps.master.is_settled() {
-            if target != 1.0 {
-                simd::apply_uniform_gain(master_buf, target);
-            }
-        } else {
-            self.ramps.master.apply(master_buf);
-        }
+        Self::apply_master_gain(
+            master_buf,
+            &mut self.ramps.master,
+            self.master_gain,
+            ramp_frames,
+        );
         drop(master_stage);
     }
 
@@ -4435,21 +4482,34 @@ fn effect_parameter_changes(
     let mut changes = Vec::new();
     for (index, (before, after)) in before.iter().zip(after).enumerate() {
         for (name, value) in &after.params {
-            match before.params.iter().find(|(key, _)| key == name) {
-                Some((_, previous)) if previous == value => {}
-                Some((_, previous)) => changes.push((
-                    index,
-                    name.clone(),
-                    numeric_param(&before.effect_type, name, previous)?,
-                    numeric_param(&after.effect_type, name, value)?,
-                )),
-                // A parameter the device gains fades from what it reports now,
-                // which is the value it was built with.
-                None => {
-                    let goal = numeric_param(&after.effect_type, name, value)?;
-                    changes.push((index, name.clone(), goal, goal));
-                }
+            let previous = before.params.iter().find(|(key, _)| key == name);
+            if previous.is_some_and(|(_, previous)| previous == value) {
+                continue;
             }
+            let setter = |value: &oc_dsl::ast::ParamValue| {
+                if matches!(value, oc_dsl::ast::ParamValue::Time(_))
+                    && let Some(param) =
+                        dsp::device_for_effect(&after.effect_type).and_then(|d| d.param(name))
+                {
+                    return param.binding.setter(name);
+                }
+                name.as_str()
+            };
+            let target = setter(value);
+            let goal = numeric_param(&after.effect_type, name, value)?;
+            let start = match previous {
+                // A feedback coefficient cannot be ramped as a time in seconds.
+                Some((_, previous)) if setter(previous) != target => return None,
+                Some((_, previous)) => Some(numeric_param(&before.effect_type, name, previous)?),
+                None => None,
+            };
+            if after.effect_type.device_id().is_some_and(|id| {
+                oc_dsp::schema::automation::changes_static_delay(id, name, start, goal)
+            }) {
+                return None;
+            }
+            // A newly authored parameter fades from the current device value.
+            changes.push((index, target.to_owned(), start.unwrap_or(goal), goal));
         }
         // A dropped parameter has no live value to fall back to.
         if before
@@ -4989,9 +5049,36 @@ impl SidechainEffect {
             key_buffer: Vec::new(),
         }
     }
+
+    fn align_key(&mut self, buffer: &mut [f32], key: &[f32]) {
+        self.main_delay.process(buffer);
+        // Advance the key delay for every program frame, including the silent
+        // suffix. Hosted inserts can require a key as long as the main input.
+        self.key_buffer.resize(buffer.len(), 0.0);
+        let key = key_span(key, 0, buffer.len() / 2);
+        let (present, missing) = self.key_buffer.split_at_mut(key.len());
+        present.copy_from_slice(key);
+        missing.fill(0.0);
+        self.key_delay.process(&mut self.key_buffer);
+    }
 }
 
 impl AudioEffect for SidechainEffect {
+    fn audition_history(&self) -> Option<u64> {
+        self.inner.audition_history()
+    }
+
+    fn audition_sidechain_delays(&self) -> (u32, u32) {
+        (
+            self.main_delay.delay_frames(),
+            self.key_delay.delay_frames(),
+        )
+    }
+
+    fn seek_audition(&mut self, frame: u64) {
+        self.inner.seek_audition(frame);
+    }
+
     fn configure_midi_input_latency(&mut self, samples: u32) {
         self.inner
             .configure_midi_input_latency(samples.saturating_add(self.main_delay_frames));
@@ -5023,12 +5110,7 @@ impl AudioEffect for SidechainEffect {
 
     fn process_with_context(&mut self, buffer: &mut [f32], context: AudioProcessContext<'_>) {
         if let AudioProcessInput::Sidechain(sidechain) = context.input {
-            self.main_delay.process(buffer);
-            if self.key_buffer.len() != sidechain.len() {
-                self.key_buffer.resize(sidechain.len(), 0.0);
-            }
-            self.key_buffer.copy_from_slice(sidechain);
-            self.key_delay.process(&mut self.key_buffer);
+            self.align_key(buffer, sidechain);
             self.inner.process_with_context(
                 buffer,
                 AudioProcessContext {
@@ -5059,12 +5141,7 @@ impl AudioEffect for SidechainEffect {
         sample_rate: u32,
         transport: Option<PluginTransport>,
     ) {
-        self.main_delay.process(buffer);
-        if self.key_buffer.len() != sidechain.len() {
-            self.key_buffer.resize(sidechain.len(), 0.0);
-        }
-        self.key_buffer.copy_from_slice(sidechain);
-        self.key_delay.process(&mut self.key_buffer);
+        self.align_key(buffer, sidechain);
         self.inner
             .process_with_sidechain(buffer, &self.key_buffer, sample_rate, transport);
     }
@@ -5147,6 +5224,18 @@ impl ControlEffect {
 }
 
 impl AudioEffect for ControlEffect {
+    fn audition_history(&self) -> Option<u64> {
+        self.inner.audition_history()
+    }
+
+    fn audition_sidechain_delays(&self) -> (u32, u32) {
+        self.inner.audition_sidechain_delays()
+    }
+
+    fn seek_audition(&mut self, frame: u64) {
+        self.inner.seek_audition(frame);
+    }
+
     fn configure_midi_input_latency(&mut self, samples: u32) {
         self.inner.configure_midi_input_latency(samples);
     }
@@ -5219,6 +5308,10 @@ impl AudioEffect for ControlEffect {
     fn queue_param_at(&mut self, name: &str, value: f64, sample_offset: u32) -> bool {
         self.inner.queue_param_at(name, value, sample_offset)
     }
+    fn parameter_clock(&self, name: &str) -> Option<(u32, u32)> {
+        self.inner.parameter_clock(name)
+    }
+
     fn supports_param_offsets(&self) -> bool {
         self.inner.supports_param_offsets()
     }

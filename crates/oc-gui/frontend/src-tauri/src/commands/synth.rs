@@ -7,7 +7,7 @@ use tauri::{Manager, State};
 
 use oc_dsl::ast;
 use oc_synth::synth::{
-    DEFAULT_PREVIEW_SAMPLES, MAX_MOD_ROUTES, PREVIEW_SAMPLE_RATE, WaveformPreview,
+    DEFAULT_PREVIEW_SAMPLES, MAX_MOD_ROUTES, MpeConfig, PREVIEW_SAMPLE_RATE, WaveformPreview,
     WaveformPreviewer,
 };
 
@@ -25,7 +25,7 @@ static WAVEFORM_PREVIEWER: Mutex<Option<WaveformPreviewer>> = Mutex::new(None);
 
 /// Parameters that only name a source file for a whole-preset load. The editor
 /// keeps them for provenance; their mapped parameters are already in the patch.
-fn is_provenance_file(key: &str) -> bool {
+pub(super) fn is_provenance_file(key: &str) -> bool {
     matches!(key, "serum_file" | "serum_root" | "open_synth_state_file")
 }
 
@@ -44,7 +44,9 @@ pub fn synth_waveform_preview(
     let mut parsed = Vec::with_capacity(params.len());
     for (name, value) in params {
         let key = name.trim();
-        if key.is_empty() || is_provenance_file(key) {
+        // The fixed-note trace uses the oscillator settings without loading
+        // external preset state or using its MIDI routing.
+        if key.is_empty() || is_provenance_file(key) || MpeConfig::is_parameter(key) {
             continue;
         }
         if let Some(value) = value.filter(|value| !value.trim().is_empty()) {
@@ -587,26 +589,26 @@ pub(crate) fn replace_synth_patch(
         .iter()
         .position(|p| p.name == name)
         .ok_or_else(|| format!("Preset '{name}' not found"))?;
-    let resolved = oc_dsl::preset::resolve(project)?;
-    let mut replacement = resolved
-        .presets
-        .into_iter()
-        .find(|p| p.name == name)
-        .ok_or_else(|| format!("Preset '{name}' not found"))?;
+    let mut replacement = oc_dsl::preset::resolve_preset(&project.presets, name)?;
     if replacement.plugin.as_deref() != Some(oc_synth::synth::PLUGIN_ID) {
         return Err("Factory patch replacement requires an OpenSynth preset".into());
     }
     // Materialize inherited effects before detaching; synth parameters are replaced,
     // not merged. Parent presets and track routing remain untouched.
+    let replaces_mpe = replacement
+        .params
+        .iter()
+        .any(|(key, _)| MpeConfig::is_parameter(key) || is_provenance_file(key));
     replacement.extends = None;
     replacement.params.clear();
     replacement.file = None;
     replacement.patch = None;
     replacement.program = None;
-    let mut candidate = project.clone();
-    candidate.presets[index] = replacement;
-    apply_preset_params(&mut candidate, name, params)?;
-    *project = candidate;
+    let previous = std::mem::replace(&mut project.presets[index], replacement);
+    if let Err(error) = apply_preset_params_with_mpe_check(project, name, params, replaces_mpe) {
+        project.presets[index] = previous;
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -616,6 +618,15 @@ pub(crate) fn apply_preset_params(
     project: &mut ast::Project,
     name: &str,
     params: Vec<(String, Option<String>)>,
+) -> Result<(), String> {
+    apply_preset_params_with_mpe_check(project, name, params, false)
+}
+
+fn apply_preset_params_with_mpe_check(
+    project: &mut ast::Project,
+    name: &str,
+    params: Vec<(String, Option<String>)>,
+    replaces_mpe: bool,
 ) -> Result<(), String> {
     let mut parsed_params = Vec::with_capacity(params.len());
     for (param_name, param_value) in params {
@@ -637,8 +648,9 @@ pub(crate) fn apply_preset_params(
     }
 
     // Follow this preset's inheritance without making an unrelated broken
-    // preset prevent repairing the requested one. Validate before any mutation.
-    if crate::device_catalog::is_open_synth_preset(project, name) {
+    // preset prevent repairing the requested one. Check each parameter before staging the edit.
+    let open_synth = crate::device_catalog::is_open_synth_preset(project, name);
+    if open_synth {
         for (key, value) in &parsed_params {
             if let Some(value) = value {
                 crate::device_catalog::validate_synth_value(key, value)?;
@@ -646,14 +658,26 @@ pub(crate) fn apply_preset_params(
         }
     }
 
-    let preset = project
+    let index = project
         .presets
-        .iter_mut()
-        .find(|p| p.name == name)
+        .iter()
+        .position(|p| p.name == name)
         .ok_or_else(|| format!("Preset '{}' not found", name))?;
 
+    let preset = &mut project.presets[index];
+    let check_mpe = replaces_mpe
+        || parsed_params.iter().any(|(key, _)| {
+            MpeConfig::is_parameter(key) || (open_synth && is_provenance_file(key))
+        });
+    let previous = check_mpe.then(|| preset.params.clone());
     for (key, parsed) in parsed_params {
         apply_preset_param(preset, key, parsed);
+    }
+    if let Some(previous) = previous
+        && let Err(error) = oc_engine::mpe::validate_preset_mpe_edit(project, name)
+    {
+        project.presets[index].params = previous;
+        return Err(error);
     }
     Ok(())
 }
@@ -805,6 +829,19 @@ fn resolve_audition_preset(
     })
 }
 
+fn resolve_keyboard_preset(
+    inner: &crate::state::AppStateInner,
+    preset_name: &str,
+) -> Result<ast::PresetDef, String> {
+    let mut preset = resolve_audition_preset(inner, preset_name)?;
+    if preset.plugin.as_deref() == Some(oc_synth::synth::PLUGIN_ID) {
+        preset
+            .params
+            .extend(oc_engine::mpe::patch_params(&inner.project));
+    }
+    Ok(preset)
+}
+
 /// Prepare the selected patch without claiming the audio device.
 #[tauri::command]
 pub async fn warm_open_synth_keyboard(
@@ -813,7 +850,7 @@ pub async fn warm_open_synth_keyboard(
 ) -> Result<(), String> {
     let preset = {
         let inner = state.lock_inner();
-        resolve_audition_preset(&inner, &preset_name)?
+        resolve_keyboard_preset(&inner, &preset_name)?
     };
     crate::live_synth::warm_keyboard_trim(preset).await;
     Ok(())
@@ -831,7 +868,7 @@ pub fn open_synth_note_on(
     inner
         .audio
         .refuse_during_take("starting a synth audition")?;
-    let preset = resolve_audition_preset(&inner, &preset_name)?;
+    let preset = resolve_keyboard_preset(&inner, &preset_name)?;
     if preset.plugin.as_deref() != Some(oc_synth::synth::PLUGIN_ID) {
         // A hosted VST3 preset is audible through the instance its editor owns.
         if preset.source.as_deref() == Some("vst3") {
@@ -851,16 +888,11 @@ pub fn open_synth_note_on(
         .as_deref()
         .and_then(std::path::Path::parent)
         .map(std::path::Path::to_path_buf);
-    let mpe = oc_engine::mpe::patch_params(&inner.project);
     let clock = oc_dsl::timing::ProjectClock::new(&inner.project.properties)?;
     let tempo = inner.project.properties.tempo;
     let opened = inner.audio.live_synth_note_on(
         &preset_name,
-        || {
-            let mut patch = crate::live_synth::prepare_keyboard_patch(&preset, root.as_deref())?;
-            patch.patch.apply_params(Some(&mpe));
-            Ok(patch)
-        },
+        || crate::live_synth::prepare_keyboard_patch(&preset, root.as_deref()),
         tempo,
         note,
         velocity,

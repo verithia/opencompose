@@ -24,6 +24,8 @@ pub const RELEASE_SHAPE: ParamSchema = ParamSchema {
     options: &[],
     description: "Zero is linear; negative fades faster, positive fades slower.",
     aliases: &[],
+    binding: crate::DspBinding::Direct,
+    static_only: false,
 };
 
 /// Bound the exponent used by the region's prepared release recurrence.

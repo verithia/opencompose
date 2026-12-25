@@ -617,6 +617,49 @@ fn a_stretch_and_a_shrink_keep_the_take_length() {
 }
 
 #[test]
+fn reordered_notes_keep_both_pitch_and_formant_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let mut input = stereo_buffer(1.5);
+    place(&mut input, 0.20, &tone(220.0, 0.17, 0.10));
+    place(&mut input, 0.44, &tone(330.0, 0.17, 0.12));
+    write_take(dir, &input);
+    let analysis = analysis_of(&parse(&project_text("", 2)), dir);
+    let notes = &analysis.analysis.notes;
+    assert_eq!(notes.len(), 2);
+    let fields = format!(
+        "  snap: off\n  max_move: 500ms\n    @{:.3}s +200ct start=470ms formant=200ct\n    @{:.3}s -200ct formant=-150ct\n",
+        notes[0].onset_s, notes[1].onset_s,
+    );
+    let text = project_text(&block("100%", &fields), 2);
+    let (baked, applied) = bake(dir, &text, "reordered");
+    let move_first = timing_for(&applied, 0);
+    assert_eq!(move_first.target.0 - move_first.source.0, frames(0.47));
+    assert!(move_first.target.0 > frames(notes[1].end_s));
+    assert_eq!(baked.len(), input.len());
+    assert_eq!(applied.resolved.shifted_notes(), 2);
+    let report = applied.report.as_ref().unwrap();
+    assert!(report.formant_wet_frames > frames(0.20), "{report:?}");
+
+    let plain = text
+        .replace("formant=200ct", "")
+        .replace("formant=-150ct", "");
+    let (pitch_only, _) = bake(dir, &plain, "reordered-pitch-only");
+    for (at, f0, shift) in [(0.50, 330.0, -200.0), (0.73, 220.0, 200.0)] {
+        let expected = f0 * 2.0_f64.powf(shift / 1200.0);
+        let error = cents(measured_f0(&baked, at, expected), expected);
+        assert!(error.abs() < 8.0, "{at}s: {error:+.2} cents");
+        let region = frames(at) * 2..frames(at + 0.06) * 2;
+        let difference: f64 = baked[region.clone()]
+            .iter()
+            .zip(&pitch_only[region])
+            .map(|(a, b)| f64::from(a - b).powi(2))
+            .sum();
+        assert!(difference > 0.05, "{at}s: no formant edit ({difference})");
+    }
+}
+
+#[test]
 fn a_colliding_move_is_rejected_with_a_clear_message() {
     let dir = temp_dir("collide");
     let mut samples = stereo_buffer(2.2);

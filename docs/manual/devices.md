@@ -49,26 +49,37 @@ returns. Undo removes the placement and its definition together.
 
 ### Fractions and percentages
 
-Fraction-valued controls take bare physical numbers. `compression: mix=0.4` and
-`multiband: mix=0.4` both mean 40 % wet, and the GUI shows them as `40%`.
-Controls that are native percentages, such as the reverb mix, are written
-`mix=40%`. OpenSynth's fractional controls use the same display rule, including
-bipolar amounts and values above unity.
+For compression and multiband, `mix=0.4` and `mix=40%` both mean 40% wet.
+The same rule applies to automation points. Writing `0.4%` gives a fraction of
+`0.004`. For controls scaled from 0 to 100, such as reverb mix, use `40%`.
+The editor displays both kinds as percentages.
 
-Static mixer effects also accept a typed percentage on a fraction control:
-`mix=40%` means `0.4` for compression and multiband. `mix=0.4%` therefore means
-`0.004` (0.4 % wet), and it is never read as 40 % wet. Write bare fractions in
-new edits, so the stored number matches the catalog.
+Use bare fractions for fractional OpenSynth controls. The synth patch reader
+and the instrument automation editor have their own unit conventions.
 
-A few contexts read percentage literals their own way:
+### Which controls can be automated?
 
-- Effect automation on these fraction controls reads `0.4%` as the physical
-  value `0.4`.
-- OpenSynth static patch parameters keep the raw number of a percentage.
-- Instrument automation has its own normalized percentage conversion.
+Set the following on the device itself. They change the processing path, so
+the mixer prepares the new path and aligns it with the rest of the project.
+Automation clips and control links cannot target these settings.
 
-In all of these, write bare physical values for fractional device and synth
-controls, and check the target's catalog.
+| Device | Static setting |
+|---|---|
+| Dynamic EQ | `oversample_fir` |
+| De-esser | `band_processing` |
+| Limiter | `true_peak` |
+| Multiband | `phase_mode`, `band_count`, `slope` |
+| Tuner | `mode` |
+
+You can still automate lookahead. The mixer reserves 20 ms for an automated
+compressor, limiter or multiband lookahead, and 15 ms for the de-esser. Turning
+the knob moves the detector within this delay. A compressor's automated
+`max_lookahead` also reserves 20 ms. These reservations keep parallel signals
+aligned throughout a sweep.
+
+Breath Split, Resonance and Tuner can bypass processing at certain settings.
+When a lane or link can enter or leave bypass, the mixer keeps the processing
+history and delays the dry signal to match.
 
 ## Which device to use
 
@@ -110,6 +121,8 @@ controls, and check the target's catalog.
 | Plosive | `plosive` | Low-band burst detector driving a dynamic low shelf. | You remove `p`, `b`, `t` and `k` thumps without thinning the vowel. |
 
 `ocp devices list --json` prints the full parameter list of every device.
+When a parameter has `"static_only": true`, set it on the insert. Exclude it
+from automation and control-link pickers.
 
 Place the vocoder on the carrier track or bus. Assign a sidechain to use
 another track as the modulator. With no sidechain, the input supplies both
@@ -128,9 +141,14 @@ sample frame and do not add latency compensation to the other channel.
 
 Compression is the general-purpose compressor. Its controls are `threshold`,
 `ratio`, `attack`, `release`, `knee`, `range`, `makeup`, `lookahead`,
-`max_lookahead`, `detector` (accepted; the detector is always peak),
+`max_lookahead`, `detector`,
 `detector_hpf`, `stereo_link`, `hold`, `auto_release`, `auto_makeup` and `mix`.
 Write `ratio` as `3:1`.
+
+Use `detector=peak` (default) to catch short transients or `detector=rms` to
+respond to sustained energy. RMS averages squared levels with a 10 ms time
+constant on each channel after detector filtering and before stereo linking.
+Switching between the two blends the detector levels over 10 ms.
 
 Six optional detector bands (`sidechain_eq1_on` to `sidechain_eq6_q`) filter
 the signal the detector reads and leave the audio alone. For example, set
@@ -141,14 +159,27 @@ them renders unchanged.
 
 Multiband splits the signal into `band_count` bands (`two_bands`,
 `three_bands`, `four_bands`) at `crossover_1..3`, with `slope` (`6db` to
-`48db`) and `phase_mode` (`minimum`, `dynamic`, `linear`). Each band has
-`enabled`, `threshold`, `range`, `ratio`, `attack`, `release`, `knee`, `makeup`,
-`lookahead`, `solo` and `mute`. `mix` blends the whole device.
+`48db`) and `phase_mode` (`minimum`, `dynamic`, `linear`). Use an automation
+clip to move an active crossover in Hz. Two bands use the first crossover,
+three use the first two, and four use all three. Minimum and Dynamic smooth
+the sweep. Linear checks the target every 512 input frames. It prepares the
+filters for one interval and blends the change over the next. Each interval
+lasts about 11 ms at 48 kHz. Very short changes between checks can be missed.
+Moving a crossover keeps the device delay and any sound still passing through
+the filters.
 
-- With the device `lookahead` at zero, the signal path has no added delay and
-  the device reports no latency. A non-zero value delays every band through the
-  same line and reports that latency. A band's own `lookahead` only moves where
-  that band's detector reads.
+Each band has
+`enabled`, `threshold`, `range`, `ratio`, `attack`, `release`, `knee`, `makeup`,
+`lookahead`, `solo` and `mute`. To lift quiet sounds, set `threshold_below`
+and `ratio_below` on the band and use a positive `range`. For example,
+`band1_threshold_below=-40dB, band1_ratio_below=2, band1_range=6dB`
+limits the lift to 6 dB. At partial `mix`, the dry and processed bands
+share the same crossover phase. Zero mix returns the original input with
+the device delay.
+
+- A static `lookahead` of zero adds no delay beyond the crossover. All bands
+  share the device delay. A band's own `lookahead` moves its detector tap
+  within that delay.
 - `solo` auditions one band by dropping the others from the sum. `mute` always
   wins over `solo`.
 
@@ -178,7 +209,9 @@ Limiter has these controls:
 - `ceiling`, from −12 to 0 dB.
 - `release` and `release_mode` (`fast`, `auto`, `punch` or `sustain`).
 - `lookahead`, from 0 to 20 ms.
-- `true_peak`, on by default.
+- `true_peak`, on by default. This requires at least 94 frames of delay
+  (about 1.96 ms at 48 kHz) even with lookahead set to zero. For zero delay,
+  turn off true peak and leave lookahead at a static zero.
 - `oversampling`: `4x`, `8x` or `16x`. 4x is the default and keeps the
   original detector.
 - `link`, from 0 to 100 %. At the default of 100 % one detector drives both
@@ -247,7 +280,9 @@ Distortion has `drive`, `tone`, `output` and `mix`.
 
 Reverb has `decay`, `predelay`, `damping`, `mix`, `modulation`, `early_late`,
 `stereo_width`, `low_cut` and `high_cut`. `predelay` runs from 0 to 300 ms, so
-the wet signal can enter up to 0.3 s after the dry one.
+the wet signal can enter up to 0.3 s after the dry one. Use `decay=2s` to
+specify decay time. Use time units on automation points too. A bare static
+value such as `decay=0.7` sets loop feedback.
 Set the reverb's character with `damping`, `modulation` and `early_late`.
 
 FDN Reverb (`reverb_fdn`) has six measured decay bands and a six-band output
@@ -275,6 +310,10 @@ Design and measurements are in [FDN reverb](../reverb-fdn.md).
 
 Delay has `time_l`, `time_r`, `feedback` and `mix`. Chorus, Flanger and Phaser
 each take `rate`, `depth` and `mix`; Flanger and Phaser add `feedback`.
+
+Phaser bounds the frequency of each stage after applying the sweep and
+stage spacing. At lower sample rates the highest stages stop at 45% of
+the sample rate so the feedback remains stable.
 
 Flanger can average up to eight modulated voices. `delay` sets the low end of
 the sweep, and `spread` varies each voice's delay, depth and rate.

@@ -21,6 +21,8 @@ the range column.
 | `band1_threshold` | Band 1 Threshold | dB | -60 … 0 | 0 | linear |
 | `band1_range` | Band 1 Range | dB | -60 … 60 | 0 | linear |
 | `band1_ratio` | Band 1 Ratio | ratio | 1 … 20 | 1 | log |
+| `band1_threshold_below` | Band 1 Lower Threshold | dB | -60 … 0 | -60 | linear |
+| `band1_ratio_below` | Band 1 Upward Ratio | ratio | 1 … 20 | 1 | log |
 | `band1_attack` | Band 1 Attack | ms | 0.1 … 200 | 10 | log |
 | `band1_release` | Band 1 Release | ms | 10 … 2000 | 100 | log |
 | `band1_knee` | Band 1 Knee | dB | 0 … 24 | 6 | linear |
@@ -28,10 +30,13 @@ the range column.
 | `band1_lookahead` | Band 1 Lookahead | ms | 0 … 20 | 0 | linear |
 | `band1_solo` | Band 1 Solo | — | off / on | off | linear |
 | `band1_mute` | Band 1 Mute | — | off / on | off | linear |
+| `band1_detector` | Band 1 Detector | — | In band / Key | In band | linear |
 | `band2_enabled` | Band 2 Enabled | — | off / on | on | linear |
 | `band2_threshold` | Band 2 Threshold | dB | -60 … 0 | 0 | linear |
 | `band2_range` | Band 2 Range | dB | -60 … 60 | 0 | linear |
 | `band2_ratio` | Band 2 Ratio | ratio | 1 … 20 | 1 | log |
+| `band2_threshold_below` | Band 2 Lower Threshold | dB | -60 … 0 | -60 | linear |
+| `band2_ratio_below` | Band 2 Upward Ratio | ratio | 1 … 20 | 1 | log |
 | `band2_attack` | Band 2 Attack | ms | 0.1 … 200 | 10 | log |
 | `band2_release` | Band 2 Release | ms | 10 … 2000 | 100 | log |
 | `band2_knee` | Band 2 Knee | dB | 0 … 24 | 6 | linear |
@@ -39,10 +44,13 @@ the range column.
 | `band2_lookahead` | Band 2 Lookahead | ms | 0 … 20 | 0 | linear |
 | `band2_solo` | Band 2 Solo | — | off / on | off | linear |
 | `band2_mute` | Band 2 Mute | — | off / on | off | linear |
+| `band2_detector` | Band 2 Detector | — | In band / Key | In band | linear |
 | `band3_enabled` | Band 3 Enabled | — | off / on | on | linear |
 | `band3_threshold` | Band 3 Threshold | dB | -60 … 0 | 0 | linear |
 | `band3_range` | Band 3 Range | dB | -60 … 60 | 0 | linear |
 | `band3_ratio` | Band 3 Ratio | ratio | 1 … 20 | 1 | log |
+| `band3_threshold_below` | Band 3 Lower Threshold | dB | -60 … 0 | -60 | linear |
+| `band3_ratio_below` | Band 3 Upward Ratio | ratio | 1 … 20 | 1 | log |
 | `band3_attack` | Band 3 Attack | ms | 0.1 … 200 | 10 | log |
 | `band3_release` | Band 3 Release | ms | 10 … 2000 | 100 | log |
 | `band3_knee` | Band 3 Knee | dB | 0 … 24 | 6 | linear |
@@ -50,10 +58,13 @@ the range column.
 | `band3_lookahead` | Band 3 Lookahead | ms | 0 … 20 | 0 | linear |
 | `band3_solo` | Band 3 Solo | — | off / on | off | linear |
 | `band3_mute` | Band 3 Mute | — | off / on | off | linear |
+| `band3_detector` | Band 3 Detector | — | In band / Key | In band | linear |
 | `band4_enabled` | Band 4 Enabled | — | off / on | on | linear |
 | `band4_threshold` | Band 4 Threshold | dB | -60 … 0 | 0 | linear |
 | `band4_range` | Band 4 Range | dB | -60 … 60 | 0 | linear |
 | `band4_ratio` | Band 4 Ratio | ratio | 1 … 20 | 1 | log |
+| `band4_threshold_below` | Band 4 Lower Threshold | dB | -60 … 0 | -60 | linear |
+| `band4_ratio_below` | Band 4 Upward Ratio | ratio | 1 … 20 | 1 | log |
 | `band4_attack` | Band 4 Attack | ms | 0.1 … 200 | 10 | log |
 | `band4_release` | Band 4 Release | ms | 10 … 2000 | 100 | log |
 | `band4_knee` | Band 4 Knee | dB | 0 … 24 | 6 | linear |
@@ -61,4 +72,5 @@ the range column.
 | `band4_lookahead` | Band 4 Lookahead | ms | 0 … 20 | 0 | linear |
 | `band4_solo` | Band 4 Solo | — | off / on | off | linear |
 | `band4_mute` | Band 4 Mute | — | off / on | off | linear |
+| `band4_detector` | Band 4 Detector | — | In band / Key | In band | linear |
 | `detector` | Detector | — | Peak / Programme | Peak | linear |

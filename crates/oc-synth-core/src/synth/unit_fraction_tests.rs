@@ -232,6 +232,8 @@ fn oscillator_fraction_schema_exact_audio_matches_direct_patch_and_live_updates(
                     actual.set_param(key, 0.37);
                 }
                 expected.refresh_warp_cache();
+                expected.refresh_voice_controls();
+                expected.refresh_unison_cache();
             }
             let pair = actual.next_stereo(48_000);
             sounded |= pair.iter().any(|sample| *sample != 0.0);

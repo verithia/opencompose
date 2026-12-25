@@ -42,12 +42,14 @@ fn warp_stage_attribution_probe() {
             phase.rem_euclid(1.0)
         }
     });
+    let bend_map = warp_mod::PhaseWarp::new(WarpMode::BendPos, bend);
     bench("phase_warp BendPos", volume, |phase| {
-        let (warped, slope) = warp_mod::phase_warp(WarpMode::BendPos, bend, phase);
+        let (warped, slope) = bend_map.apply(phase);
         warped + slope
     });
+    let sym_map = warp_mod::PhaseWarp::new(WarpMode::AsymPos, sym);
     bench("phase_warp AsymPos", volume, |phase| {
-        let (warped, slope) = warp_mod::phase_warp(WarpMode::AsymPos, sym, phase);
+        let (warped, slope) = sym_map.apply(phase);
         warped + slope
     });
     bench("bend denominator", volume, |phase| {
@@ -97,7 +99,7 @@ fn warp_stage_attribution_probe() {
     });
 
     bench("read_warped (bypass args)", volume, |phase| {
-        read_warped(
+        oscillator_sample_with_pulse_width(
             Waveform::Saw,
             phase,
             step,
@@ -164,12 +166,12 @@ fn warp_stage_attribution_probe() {
 
     let warp = WarpParams::new(WarpMode::BendPos, 0.7, 0.0, WarpMode::Off, 0.0, 0.0);
     bench("sync_factor, no sync", volume, |phase| {
-        phase + warp.sync_factor()
+        phase + warp.sync_factor
     });
     bench("advance_sync_window, no sync", volume, |phase| {
         let mut window = phase;
         let mut oscillator_phase = phase;
-        advance_sync_window(warp, increment, &mut window, &mut oscillator_phase).0
+        advance_sync_window(&warp, increment, &mut window, &mut oscillator_phase).0
             + oscillator_phase
     });
 }
@@ -181,21 +183,24 @@ fn warp_stage_attribution_probe() {
 fn readout_cost_probe() {
     let volume = 20_000_000u64;
     let block: Vec<f64> = default_shapes_table().samples[..256].to_vec();
+    let padded = pad_readout_frames(&block, block.len(), POLYPHASE_TAPS);
     bench("named-table read, 16 taps", volume, |phase| {
-        read_polyphase(&block, block.len(), phase)
+        read_polyphase(&padded, None, block.len(), phase, 0.0)
     });
     let second: Vec<f64> = default_shapes_table().samples[256..512].to_vec();
     for (tier, &taps) in READOUT_TAPS.iter().enumerate() {
         let table = &readout_tables()[tier][4];
+        let first = pad_readout_frames(&block, block.len(), taps);
+        let next = pad_readout_frames(&second, block.len(), taps);
         bench(&format!("built-in read, {taps:2} taps"), volume, |phase| {
-            table.read(&block, block.len(), phase)
+            table.read_padded(&first, None, block.len(), phase, 0.0)
         });
         // The audio path reads the next position frame too, which shares the
         // blended coefficient row.
         bench(
             &format!("built-in read, {taps:2} taps, two frames"),
             volume,
-            |phase| table.read_frames(&block, Some(&second), block.len(), phase, 0.37),
+            |phase| table.read_padded(&first, Some(&next), block.len(), phase, 0.37),
         );
     }
 }

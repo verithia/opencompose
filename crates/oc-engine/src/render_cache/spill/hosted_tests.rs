@@ -64,6 +64,7 @@ fn offline_spill_matches_resident_hosted_vst2_sources_and_bus_tail() {
             &project,
             soundfont,
             Plan {
+                mix: None,
                 program: program::Fixture::new(&project, rate).program(),
                 frames: (minimum_seconds * f64::from(rate)) as u64,
                 batches: vec![vec![0], vec![1]],

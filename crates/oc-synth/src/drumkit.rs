@@ -12,6 +12,7 @@ use crate::sampler::{DecodedSample, SamplePool, read_stereo, sample_duration_sec
 use oc_dsl::ast::ParamValue;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -270,6 +271,12 @@ pub struct Pad {
     pub layers: Vec<Layer>,
 }
 
+impl Pad {
+    fn tune_ratio(&self) -> f64 {
+        2f64.powf((self.tune_semitones + self.tune_cents / 100.0) / 12.0)
+    }
+}
+
 /// One velocity-range sample layer of a pad.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Layer {
@@ -460,7 +467,7 @@ impl SampleDurations {
                     .entry(layer.sample.clone())
                     .or_insert_with(|| sample_duration_seconds(&layer.sample));
                 if let Some(seconds) = *duration {
-                    sample_tail = sample_tail.max(seconds + pad.release);
+                    sample_tail = sample_tail.max(seconds / pad.tune_ratio() + pad.release);
                 }
             }
             longest = longest.max(sample_tail);
@@ -584,14 +591,18 @@ impl DrumKit {
         let kit = kit_from_params(params, root)?;
         let mut struck = [false; 256];
         for event in events {
-            if let crate::MidiMessage::NoteOn { note, .. } = event.event {
+            if let crate::MidiMessage::NoteOn { note, velocity, .. } = event.event
+                && velocity != 0
+            {
                 struck[usize::from(note)] = true;
             }
         }
         let sounding = struck.contains(&true);
         if sounding {
             for event in context.midi {
-                if let oc_audio::MidiInputMessage::NoteOn { key, .. } = event {
+                if let oc_audio::MidiInputMessage::NoteOn { key, velocity, .. } = event
+                    && *velocity != 0
+                {
                     struck[usize::from(*key)] = true;
                 }
             }
@@ -685,7 +696,7 @@ impl DrumKit {
                 note: pad.note,
                 gain: pad.gain,
                 pan: pad.pan,
-                tune_ratio: 2f64.powf((pad.tune_semitones + pad.tune_cents / 100.0) / 12.0),
+                tune_ratio: pad.tune_ratio(),
                 decay_coeff: if pad.decay > 0.0 {
                     0.001f64.powf(1.0 / (pad.decay * rate))
                 } else {
@@ -762,9 +773,13 @@ impl DrumKit {
         self.pads.get(pad).map(|pad| pad.note)
     }
 
-    /// Trigger `note`. Returns the pad index even when its samples are missing,
-    /// so the GUI can still flash the pad.
+    /// Trigger `note` and return its pad index for the GUI, including silent
+    /// hits. Zero velocity releases the note and returns `None`.
     pub fn note_on(&mut self, note: u8, velocity: u8) -> Option<usize> {
+        if velocity == 0 {
+            self.note_off(note);
+            return None;
+        }
         let pad_index = self.pads.iter().position(|pad| pad.note == note)?;
         let choke = self.pads[pad_index].choke;
         if choke != 0 {
@@ -794,7 +809,7 @@ impl DrumKit {
 
         let slot = self.next_slot();
         self.age = self.age.wrapping_add(1);
-        let velocity_gain = f64::from(velocity.clamp(1, 127)) / 127.0;
+        let velocity_gain = f64::from(velocity.min(127)) / 127.0;
         let pad = &self.pads[pad_index];
 
         if let Some((layer_gain, asset_rate)) = sample_info {
@@ -884,10 +899,26 @@ impl DrumKit {
 
     /// Fade out everything, including one-shots, without cutting a waveform.
     pub fn all_sound_off(&mut self) {
-        for index in 0..self.max_voices {
-            if self.voices[index].active {
-                self.fade_slot(index, STEAL_FADE_SECONDS);
+        let rate = f64::from(self.sample_rate);
+        for voice in self.voices.iter_mut().filter(|voice| voice.active) {
+            voice.fade_within(STEAL_FADE_SECONDS, rate);
+        }
+    }
+
+    /// Dispatch a score event at the current sample, in its incoming order.
+    pub fn send_midi(&mut self, message: &crate::MidiMessage) {
+        match *message {
+            crate::MidiMessage::NoteOn { note, velocity, .. } => {
+                self.note_on(note, velocity);
             }
+            crate::MidiMessage::NoteOff { note, .. } => self.note_off(note),
+            crate::MidiMessage::ControlChange {
+                controller: 120, ..
+            } => self.all_sound_off(),
+            crate::MidiMessage::ControlChange {
+                controller: 123, ..
+            } => self.all_notes_off(),
+            _ => {}
         }
     }
 
@@ -980,7 +1011,7 @@ impl DrumKit {
                 voice.active = false;
                 continue;
             };
-            voice.advance(pad, sample);
+            voice.advance(pad, sample.frame_count() as f64);
             if !voice.active {
                 continue;
             }
@@ -992,6 +1023,48 @@ impl DrumKit {
             right += sample_right * gain * (1.0 + pan.min(0.0));
         }
         [left as f32, right as f32]
+    }
+
+    /// Advance between MIDI events without reading or mixing sample PCM.
+    fn advance_discarded(&mut self, frames: usize) {
+        for voice in self.voices.iter_mut().filter(|voice| voice.active) {
+            let pad = &self.pads[voice.pad];
+            if voice.kind.is_some() {
+                // The oscillator, filter and noise state can influence the
+                // first audible frame, so keep the exact synth recurrence.
+                for _ in 0..frames {
+                    if !voice.advance_synth(pad) {
+                        break;
+                    }
+                    voice.render_synth(f64::from(self.sample_rate));
+                }
+                continue;
+            }
+            let Some(sample) = pad.layers[voice.layer].sample.as_deref() else {
+                voice.active = false;
+                continue;
+            };
+            let end = sample.frame_count() as f64;
+            // The step's rounding error is bounded while position is below
+            // the decoded length. Leave one frame to observe EOF, with no
+            // need to retain the envelope or cursor of a finished voice.
+            let rounding = (end + voice.increment) * f64::EPSILON;
+            let min_step = (voice.increment - rounding).next_down();
+            let steps = (frames.saturating_sub(1) as u64).min(1 << 53) as f64;
+            if (steps * min_step).next_down() >= (end - voice.position).next_up() {
+                voice.active = false;
+                continue;
+            }
+            // Surviving voices keep exactly the additions and envelope
+            // updates that determine interpolation and later choke/steal.
+            for _ in 0..frames {
+                voice.advance(pad, end);
+                if !voice.active {
+                    break;
+                }
+                voice.position += voice.increment;
+            }
+        }
     }
 
     fn set_sample_rate(&mut self, sample_rate: u32) {
@@ -1113,9 +1186,7 @@ impl DrumKit {
         if !voice.active {
             return;
         }
-        voice.stage = Stage::Release;
-        voice.release_step =
-            voice.level.max(1.0e-6) / (seconds.max(0.0005) * f64::from(self.sample_rate));
+        voice.fade_within(seconds, f64::from(self.sample_rate));
         let tail_start = self.max_voices;
         let slot = (tail_start..self.voices.len())
             .find(|&slot| !self.voices[slot].active)
@@ -1149,6 +1220,14 @@ fn clap_burst(t: f64) -> f64 {
 }
 
 impl Voice {
+    fn fade_within(&mut self, seconds: f64, rate: f64) {
+        let step = self.level.max(1.0e-6) / (seconds.max(0.0005) * rate);
+        if self.stage != Stage::Release || self.release_step < step {
+            self.stage = Stage::Release;
+            self.release_step = step;
+        }
+    }
+
     /// Start a synthesised voice from closed-form state; no buffer is touched.
     #[allow(clippy::too_many_arguments)]
     fn start_synth(
@@ -1294,7 +1373,7 @@ impl Voice {
     }
 
     /// Advance the VCA and sample position; deactivates finished voices.
-    fn advance(&mut self, pad: &RuntimePad, sample: &DecodedSample) {
+    fn advance(&mut self, pad: &RuntimePad, sample_end: f64) {
         match self.stage {
             Stage::Attack => {
                 self.level += self.attack_step;
@@ -1318,7 +1397,7 @@ impl Voice {
                 }
             }
         }
-        if self.position >= sample.frame_count() as f64 {
+        if self.position >= sample_end {
             self.active = false;
         }
     }
@@ -1393,13 +1472,7 @@ impl DrumKit {
         let mut frame = 0;
         while frame < total_samples {
             while event_index < events.len() && events[event_index].time_samples <= frame as u64 {
-                match &events[event_index].event {
-                    crate::MidiMessage::NoteOn { note, velocity, .. } => {
-                        self.note_on(*note, *velocity);
-                    }
-                    crate::MidiMessage::NoteOff { note, .. } => self.note_off(*note),
-                    _ => {}
-                }
+                self.send_midi(&events[event_index].event);
                 event_index += 1;
             }
             // Only active voices advance between events. Leave pre-zeroed
@@ -1451,38 +1524,67 @@ pub fn try_render_spans_in<F>(
     root: Option<&Path>,
     context: &oc_audio::ChannelSymmetryContext<'_>,
     pool: &mut SamplePool,
+    on_span: F,
+) -> Result<(Vec<String>, oc_audio::ChannelSymmetry), String>
+where
+    F: FnMut(usize, &[f32]) -> Result<(), String>,
+{
+    try_render_range_spans_in(
+        params,
+        events,
+        0..total_samples,
+        sample_rate,
+        root,
+        context,
+        pool,
+        on_span,
+    )
+}
+
+/// Render active kit spans within `frames`, in bounded chunks with starts
+/// measured from the score origin. Pass the full lane events and context to
+/// keep round-robin, polyphony and the all-possible-layer channel proof.
+#[allow(clippy::too_many_arguments)]
+pub fn try_render_range_spans_in<F>(
+    params: &[(String, ParamValue)],
+    events: &[&crate::MidiEvent],
+    frames: Range<usize>,
+    sample_rate: u32,
+    root: Option<&Path>,
+    context: &oc_audio::ChannelSymmetryContext<'_>,
+    pool: &mut SamplePool,
     mut on_span: F,
 ) -> Result<(Vec<String>, oc_audio::ChannelSymmetry), String>
 where
     F: FnMut(usize, &[f32]) -> Result<(), String>,
 {
-    if sample_rate == 0 || total_samples.checked_mul(2).is_none() {
+    if sample_rate == 0 || frames.start > frames.end || frames.end.checked_mul(2).is_none() {
         return Err("invalid drum-kit render size".into());
     }
     let (mut kit, symmetry) =
         DrumKit::prepare_events(params, events, sample_rate, root, context, pool)?;
     let warnings = kit.warnings().to_vec();
-    if events.is_empty() || total_samples == 0 {
+    if events.is_empty() || frames.is_empty() {
         return Ok((warnings, symmetry));
     }
     const CHUNK_FRAMES: usize = 8192;
     let mut chunk = vec![0.0f32; CHUNK_FRAMES * 2];
     let mut event_index = 0usize;
     let mut frame = 0usize;
-    while frame < total_samples {
+    while frame < frames.end {
         while event_index < events.len() && events[event_index].time_samples <= frame as u64 {
-            match &events[event_index].event {
-                crate::MidiMessage::NoteOn { note, velocity, .. } => {
-                    kit.note_on(*note, *velocity);
-                }
-                crate::MidiMessage::NoteOff { note, .. } => kit.note_off(*note),
-                _ => {}
-            }
+            kit.send_midi(&events[event_index].event);
             event_index += 1;
         }
-        let next = events.get(event_index).map_or(total_samples, |event| {
-            event.time_samples.min(total_samples as u64) as usize
+        let next = events.get(event_index).map_or(frames.end, |event| {
+            event.time_samples.min(frames.end as u64) as usize
         });
+        if frame < frames.start {
+            let seek_end = next.min(frames.start);
+            kit.advance_discarded(seek_end - frame);
+            frame = seek_end;
+            continue;
+        }
         while frame < next && kit.is_active() {
             let span_start = frame;
             let span_end = next.min(frame + CHUNK_FRAMES);
@@ -1771,6 +1873,67 @@ mod tests {
             .1 = ParamValue::Time(0.02);
         assert!((pass.tail_seconds(&entries, None).unwrap() - 0.52).abs() < 1e-6);
         assert!((params_tail_seconds(&entries, None).unwrap() - 1.02).abs() < 1e-6);
+
+        entries.push(("pad.kick.tune".into(), ParamValue::Number(-11.0)));
+        entries.push(("pad.kick.cents".into(), ParamValue::Number(-100.0)));
+        assert!((pass.tail_seconds(&entries, None).unwrap() - 1.02).abs() < 1e-6);
+        assert!((params_tail_seconds(&entries, None).unwrap() - 2.02).abs() < 1e-6);
+    }
+
+    #[test]
+    fn zero_velocity_note_on_releases_a_gate_without_advancing_the_pad() {
+        let dir = TempDir::new("zero-velocity");
+        let path = dir.join("layer.wav");
+        write_dc(&path, 8_000, 0.5, 8_000);
+        let mut entries = params(&pad_params(36, false, 3));
+        entries.push((
+            "layer.kick.0.sample".into(),
+            ParamValue::String(path.display().to_string()),
+        ));
+        let mut zero_velocity = DrumKit::from_params(&entries, None, 8_000).unwrap();
+        let mut note_off = DrumKit::from_params(&entries, None, 8_000).unwrap();
+        assert_eq!(zero_velocity.note_on(36, 0), None);
+        assert!(!zero_velocity.is_active());
+        for kit in [&mut zero_velocity, &mut note_off] {
+            kit.note_on(36, 100);
+            kit.render_interleaved(40, 8_000);
+        }
+        let rotation = zero_velocity.round_robin[0];
+        assert_eq!(zero_velocity.note_on(36, 0), None);
+        assert_eq!(zero_velocity.round_robin[0], rotation);
+        note_off.note_off(36);
+        assert_eq!(
+            zero_velocity.render_interleaved(120, 8_000),
+            note_off.render_interleaved(120, 8_000)
+        );
+        assert!(!zero_velocity.is_active());
+    }
+
+    #[test]
+    fn all_sound_off_fades_primaries_and_existing_tails_in_place() {
+        let dir = TempDir::new("all-sound-off");
+        let path = dir.join("layer.wav");
+        write_dc(&path, 8_000, 0.5, 8_000);
+        let mut entries = params(&pad_params(36, true, 0));
+        entries.push(("kit.max_voices".into(), ParamValue::Number(64.0)));
+        entries.push((
+            "layer.kick.0.sample".into(),
+            ParamValue::String(path.display().to_string()),
+        ));
+        let mut kit = DrumKit::from_params(&entries, None, 8_000).unwrap();
+        for _ in 0..kit.max_voices + MAX_FADE_TAILS {
+            kit.note_on(36, 100);
+            kit.next_stereo(8_000);
+        }
+        let count = |voices: &[Voice]| voices.iter().filter(|voice| voice.active).count();
+        assert_eq!(count(&kit.voices), kit.max_voices + MAX_FADE_TAILS);
+        let before = kit.next_stereo(8_000)[0];
+        kit.all_sound_off();
+        assert_eq!(count(&kit.voices), kit.max_voices + MAX_FADE_TAILS);
+        let after = kit.next_stereo(8_000)[0];
+        assert!((after - before).abs() < before * 0.04);
+        kit.render_interleaved(64, 8_000);
+        assert!(!kit.is_active());
     }
 
     #[test]
@@ -2112,6 +2275,79 @@ mod tests {
             },
             track_index: 0,
         }
+    }
+
+    #[test]
+    fn ranged_kit_spans_preserve_rotation_chokes_and_fallback_voice_state() {
+        use oc_audio::{ChannelSymmetry, ChannelSymmetryContext};
+        const RATE: u32 = 8_000;
+
+        let temp = TempDir::new("range-state");
+        let first = temp.join("first.wav");
+        let second = temp.join("second.wav");
+        write_dc(&first, 600, -0.3, RATE);
+        write_ramp(&second, 800, RATE);
+        let mut entries = params(&pad_params(36, false, 1));
+        entries.extend(one_pad("snare", 38));
+        entries.extend(one_pad("tom", 41));
+        entries.extend(params(&[
+            ("pad.kick.cents", ParamValue::Number(19.0)),
+            ("pad.snare.choke", ParamValue::Number(1.0)),
+            ("pad.tom.pan", ParamValue::Number(0.7)),
+            (
+                "layer.kick.0.sample",
+                ParamValue::String(first.to_string_lossy().into_owned()),
+            ),
+            (
+                "layer.kick.1.sample",
+                ParamValue::String(second.to_string_lossy().into_owned()),
+            ),
+        ]));
+        let events = [
+            note_event(17, 36, 107),
+            note_event(9_500, 38, 117),
+            note_event(10_000, 36, 110),
+            note_event(10_070, 38, 114),
+            // The panned pad after the window still invalidates dual mono.
+            note_event(11_000, 41, 101),
+        ];
+        let event_refs: Vec<_> = events.iter().collect();
+        let frames = 10_017..10_437;
+        let mut pool = SamplePool::default();
+        let context = ChannelSymmetryContext::complete(&[], &[], &[]);
+        let (full, warnings, proof) = try_render_track_with_symmetry_in(
+            &entries,
+            &event_refs,
+            frames.end,
+            RATE,
+            None,
+            &context,
+            &mut pool,
+        )
+        .unwrap();
+        let mut ranged = vec![0.0; frames.len() * 2];
+        let (range_warnings, range_proof) = try_render_range_spans_in(
+            &entries,
+            &event_refs,
+            frames.clone(),
+            RATE,
+            None,
+            &context,
+            &mut pool,
+            |start, pcm| {
+                assert!(frames.contains(&start));
+                let offset = (start - frames.start) * 2;
+                ranged[offset..offset + pcm.len()].copy_from_slice(pcm);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(range_warnings, warnings);
+        assert_eq!(proof, ChannelSymmetry::Unknown);
+        assert_eq!(range_proof, proof);
+        assert!(peak(&ranged[..100]) > 0.01);
+        assert_eq!(&ranged[..], &full[frames.start * 2..frames.end * 2]);
     }
 
     #[test]

@@ -22,6 +22,8 @@ export interface DeviceParamDef {
   max: number;
   default: number;
   curve?: DeviceParamCurve;
+  /** Changing this setting rebuilds the processor. Lanes and links cannot drive it. */
+  static_only?: boolean;
   /** Parameter help provided by the canonical device schema. */
   description?: string;
   /** Number of discrete positions; null/absent means continuous. */

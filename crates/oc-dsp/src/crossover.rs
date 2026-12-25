@@ -19,15 +19,27 @@
 //! 6 dB/oct. The compensation allpass is the complementary sum of the same
 //! sections, which reduces to a cascade of Butterworth-pole allpass sections.
 
-use crate::fft::{Complex, Fft};
+mod linear;
+
+use crate::audition::{RESIDUAL, settling_steps};
+use linear::LinearSplitter;
 use std::f64::consts::PI;
 
 /// Largest number of bands a crossover can split into.
 pub const MAX_BANDS: usize = 4;
+
 /// Lowest crossover frequency the design accepts.
 pub const MIN_FREQ_HZ: f64 = 20.0;
 /// Splits are clamped below this fraction of the sample rate.
 const MAX_FREQ_RATIO: f64 = 0.45;
+/// Limit the number of filter designs while keeping control steps short.
+const IIR_CONTROL_RATE: f64 = 6_000.0;
+/// Smooth in log-frequency so a move spans comparable intervals at either end of the dial.
+const IIR_RETUNE_SECONDS: f64 = 0.010;
+/// Limit each retune on wide jumps, where a one-pole would start with its largest step.
+const IIR_MAX_RETUNE_LOG_PER_SECOND: f64 = 72.0;
+/// Finish the transition exactly once it is within about two hundredths of a cent.
+const IIR_RETUNE_EPSILON: f64 = 0.00001;
 
 /// Linear-mode FIR length (odd, centred at `LINEAR_DELAY`).
 pub const LINEAR_TAPS: usize = 2049;
@@ -37,8 +49,9 @@ pub const LINEAR_DELAY: usize = (LINEAR_TAPS - 1) / 2;
 pub const LINEAR_FFT: usize = 4096;
 /// Largest block the linear splitter accepts without re-planning.
 pub const LINEAR_MAX_BLOCK: usize = LINEAR_FFT - LINEAR_TAPS + 1;
-const DESIGN_FFT: usize = 16_384;
-const LINEAR_KAISER_BETA: f64 = 10.0;
+/// A rack can supply one frame at a time. Emit the front of the same FIR
+/// directly while accumulating enough input for an overlap-add update.
+const DIRECT_FRAMES: usize = 256;
 
 /// Program-dependent alignment constants for `Dynamic` mode.
 const DYNAMIC_CORNER_HZ: f64 = 90.0;
@@ -150,9 +163,10 @@ impl Slope {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FilterKind {
-    LowPass,
-    HighPass,
+enum Passband {
+    Low,
+    High,
+    All,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -174,6 +188,22 @@ struct Section {
 }
 
 impl Section {
+    fn audition_history(&self) -> Option<u64> {
+        if self.a2 == 0.0 {
+            return settling_steps(self.a1.abs(), RESIDUAL);
+        }
+        // Roots of the denominator used by the prepared section. Conjugate
+        // poles share one decay envelope and real poles can settle in series.
+        let discriminant = self.a1 * self.a1 - 4.0 * self.a2;
+        if discriminant < 0.0 {
+            return settling_steps(self.a2.sqrt(), RESIDUAL);
+        }
+        let root = discriminant.sqrt();
+        let first = settling_steps(((-self.a1 + root) * 0.5).abs(), RESIDUAL)?;
+        let second = settling_steps(((-self.a1 - root) * 0.5).abs(), RESIDUAL)?;
+        Some(first.saturating_add(second))
+    }
+
     fn process(&mut self, channel: usize, input: f64) -> f64 {
         let output = self.b0 * input + self.z1[channel];
         self.z1[channel] = self.b1 * input - self.a1 * output + self.z2[channel];
@@ -185,9 +215,48 @@ impl Section {
         self.z1 = [0.0; 2];
         self.z2 = [0.0; 2];
     }
+
+    fn design(&mut self, spec: SectionSpec, kind: Passband, k: f64) {
+        match (spec, kind) {
+            (SectionSpec::FirstOrder, Passband::All) => design_first_order_allpass(self, k),
+            (SectionSpec::Biquad { q }, Passband::All) => design_biquad_allpass(self, k, q),
+            (SectionSpec::FirstOrder, _) => design_first_order(self, k, kind),
+            (SectionSpec::Biquad { q }, _) => design_biquad(self, k, q, kind),
+        }
+    }
+
+    fn retune(&mut self, spec: SectionSpec, kind: Passband, previous_k: f64, next_k: f64) {
+        self.design(spec, kind, next_k);
+        match spec {
+            SectionSpec::FirstOrder => {
+                // The delay is proportional to the integrator state divided
+                // by 1 + k. Keep the integrator state across cutoff changes.
+                let scale = (1.0 + previous_k) / (1.0 + next_k);
+                for z in &mut self.z1 {
+                    *z *= scale;
+                }
+            }
+            SectionSpec::Biquad { q } => {
+                // In bilinear integrator coordinates the delay difference is
+                // proportional to 1/D and the sum to k/D, where D = 1+k/Q+k².
+                // The same scaling applies to low, high and allpass outputs.
+                let norm = |k: f64| 1.0 + k / q + k * k;
+                let difference_scale = norm(previous_k) / norm(next_k);
+                let sum_scale = difference_scale * (next_k / previous_k);
+                for channel in 0..2 {
+                    let (z1, z2) = (self.z1[channel], self.z2[channel]);
+                    let sum = sum_scale * (z1 + z2);
+                    let difference = difference_scale * (z1 - z2);
+                    self.z1[channel] = 0.5 * (sum + difference);
+                    self.z2[channel] = 0.5 * (sum - difference);
+                }
+            }
+        }
+    }
 }
 
-const MAX_SECTIONS: usize = 8;
+const MAX_BASE_SECTIONS: usize = 2;
+const MAX_SECTIONS: usize = MAX_BASE_SECTIONS * 2;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Chain {
@@ -196,6 +265,14 @@ struct Chain {
 }
 
 impl Chain {
+    fn audition_history(&self) -> Option<u64> {
+        self.sections[..self.count]
+            .iter()
+            .try_fold(0_u64, |history, section| {
+                Some(history.saturating_add(section.audition_history()?))
+            })
+    }
+
     fn process(&mut self, channel: usize, input: f64) -> f64 {
         let mut value = input;
         for section in self.sections[..self.count].iter_mut() {
@@ -204,63 +281,31 @@ impl Chain {
         value
     }
 
-    fn reset(&mut self) {
-        for section in &mut self.sections {
-            section.reset();
+    fn design(&mut self, specs: &[SectionSpec], kind: Passband, copies: usize, k: f64) {
+        *self = Self::default();
+        self.count = specs.len() * copies;
+        for (section, &spec) in self.sections[..self.count]
+            .iter_mut()
+            .zip(specs.iter().cycle())
+        {
+            section.design(spec, kind, k);
         }
     }
 
-    fn clear(&mut self) {
-        self.count = 0;
-        self.reset();
-    }
-
-    fn design(&mut self, freq: f64, order: usize, kind: FilterKind, squared: bool, sr: f64) {
-        self.clear();
-        let mut specs = [SectionSpec::FirstOrder; 4];
-        let count = butterworth_specs(order, &mut specs);
-        let copies = if squared { 2 } else { 1 };
-        for _ in 0..copies {
-            for spec in specs.iter().take(count) {
-                let section = &mut self.sections[self.count];
-                *section = Section::default();
-                match *spec {
-                    SectionSpec::FirstOrder => {
-                        design_first_order(section, freq, kind, sr);
-                    }
-                    SectionSpec::Biquad { q } => {
-                        design_biquad(section, freq, q, kind, sr);
-                    }
-                }
-                self.count += 1;
-            }
-        }
-    }
-
-    fn design_allpass(&mut self, freq: f64, order: usize, sr: f64) {
-        self.clear();
-        let mut specs = [SectionSpec::FirstOrder; 4];
-        let count = butterworth_specs(order, &mut specs);
-        for spec in specs.iter().take(count) {
-            let section = &mut self.sections[self.count];
-            *section = Section::default();
-            match *spec {
-                SectionSpec::FirstOrder => design_first_order_allpass(section, freq, sr),
-                SectionSpec::Biquad { q } => design_biquad_allpass(section, freq, q, sr),
-            }
-            self.count += 1;
+    fn retune(&mut self, specs: &[SectionSpec], kind: Passband, previous_k: f64, next_k: f64) {
+        for (section, &spec) in self.sections[..self.count]
+            .iter_mut()
+            .zip(specs.iter().cycle())
+        {
+            section.retune(spec, kind, previous_k, next_k);
         }
     }
 }
 
 /// Butterworth pole sections for orders 1..=4.
 ///
-/// The Q values are `1 / (2 cos θ)` over the Butterworth pole angles, so no
-/// tabulated coefficients enter the design.
-fn butterworth_specs(order: usize, out: &mut [SectionSpec; 4]) -> usize {
-    if order == 0 {
-        return 0;
-    }
+/// The Q values are `1 / (2 cos θ)` over the Butterworth pole angles.
+fn butterworth_specs(order: usize, out: &mut [SectionSpec; MAX_BASE_SECTIONS]) -> usize {
     if order % 2 == 1 {
         out[0] = SectionSpec::FirstOrder;
         let pairs = (order - 1) / 2;
@@ -281,30 +326,30 @@ fn butterworth_specs(order: usize, out: &mut [SectionSpec; 4]) -> usize {
     }
 }
 
-fn design_first_order(section: &mut Section, freq: f64, kind: FilterKind, sr: f64) {
-    let k = (PI * freq / sr).tan();
+fn design_first_order(section: &mut Section, k: f64, kind: Passband) {
     let norm = 1.0 + k;
     match kind {
-        FilterKind::LowPass => {
+        Passband::Low => {
             section.b0 = k / norm;
             section.b1 = k / norm;
         }
-        FilterKind::HighPass => {
+        Passband::High => {
             section.b0 = 1.0 / norm;
             section.b1 = -1.0 / norm;
         }
+        Passband::All => unreachable!(),
     }
     section.b2 = 0.0;
     section.a1 = (k - 1.0) / norm;
     section.a2 = 0.0;
 }
 
-fn design_biquad(section: &mut Section, freq: f64, q: f64, kind: FilterKind, sr: f64) {
-    let k = (PI * freq / sr).tan();
+fn design_biquad(section: &mut Section, k: f64, q: f64, kind: Passband) {
     let norm = 1.0 + k / q + k * k;
     let (b0, b1, b2) = match kind {
-        FilterKind::LowPass => (k * k / norm, 2.0 * k * k / norm, k * k / norm),
-        FilterKind::HighPass => (1.0 / norm, -2.0 / norm, 1.0 / norm),
+        Passband::Low => (k * k / norm, 2.0 * k * k / norm, k * k / norm),
+        Passband::High => (1.0 / norm, -2.0 / norm, 1.0 / norm),
+        Passband::All => unreachable!(),
     };
     section.b0 = b0;
     section.b1 = b1;
@@ -313,8 +358,7 @@ fn design_biquad(section: &mut Section, freq: f64, q: f64, kind: FilterKind, sr:
     section.a2 = (1.0 - k / q + k * k) / norm;
 }
 
-fn design_first_order_allpass(section: &mut Section, freq: f64, sr: f64) {
-    let k = (PI * freq / sr).tan();
+fn design_first_order_allpass(section: &mut Section, k: f64) {
     let a1 = (k - 1.0) / (k + 1.0);
     section.b0 = a1;
     section.b1 = 1.0;
@@ -323,8 +367,7 @@ fn design_first_order_allpass(section: &mut Section, freq: f64, sr: f64) {
     section.a2 = 0.0;
 }
 
-fn design_biquad_allpass(section: &mut Section, freq: f64, q: f64, sr: f64) {
-    let k = (PI * freq / sr).tan();
+fn design_biquad_allpass(section: &mut Section, k: f64, q: f64) {
     let a = 1.0 / q;
     let norm = 1.0 + a * k + k * k;
     let a1 = 2.0 * (k * k - 1.0) / norm;
@@ -336,27 +379,68 @@ fn design_biquad_allpass(section: &mut Section, freq: f64, q: f64, sr: f64) {
     section.a2 = a2;
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct Split {
     low: Chain,
     high: Chain,
+    specs: [SectionSpec; MAX_BASE_SECTIONS],
+    count: usize,
+    copies: usize,
     high_sign: f64,
+    k: f64,
 }
 
 impl Split {
-    fn configure(&mut self, freq: f64, slope: Slope, sr: f64) {
+    fn new(freq: f64, slope: Slope, sr: f64) -> Self {
         let order = slope.order();
-        if order == 1 {
-            self.low.design(freq, 1, FilterKind::LowPass, false, sr);
-            self.high.design(freq, 1, FilterKind::HighPass, false, sr);
-            self.high_sign = 1.0;
-        } else {
-            let base = order / 2;
-            self.low.design(freq, base, FilterKind::LowPass, true, sr);
-            self.high.design(freq, base, FilterKind::HighPass, true, sr);
-            self.high_sign = if base % 2 == 1 { -1.0 } else { 1.0 };
+        let base = (order / 2).max(1);
+        let mut specs = [SectionSpec::FirstOrder; MAX_BASE_SECTIONS];
+        let count = butterworth_specs(base, &mut specs);
+        let mut split = Self {
+            low: Chain::default(),
+            high: Chain::default(),
+            specs,
+            count,
+            copies: if order == 1 { 1 } else { 2 },
+            high_sign: if order > 1 && base % 2 == 1 {
+                -1.0
+            } else {
+                1.0
+            },
+            k: 0.0,
+        };
+        split.snap_frequency(freq, sr, &mut []);
+        split
+    }
+
+    fn design_compensation(&self, allpass: &mut [Chain]) {
+        if self.copies > 1 {
+            for chain in allpass {
+                chain.design(&self.specs[..self.count], Passband::All, 1, self.k);
+            }
         }
-        self.reset();
+    }
+
+    fn snap_frequency(&mut self, freq: f64, sr: f64, allpass: &mut [Chain]) {
+        self.k = (PI * freq / sr).tan();
+        let specs = &self.specs[..self.count];
+        self.low.design(specs, Passband::Low, self.copies, self.k);
+        self.high.design(specs, Passband::High, self.copies, self.k);
+        self.design_compensation(allpass);
+    }
+
+    fn retune(&mut self, freq: f64, sr: f64, allpass: &mut [Chain]) {
+        let next_k = (PI * freq / sr).tan();
+        if next_k == self.k {
+            return;
+        }
+        let specs = &self.specs[..self.count];
+        self.low.retune(specs, Passband::Low, self.k, next_k);
+        self.high.retune(specs, Passband::High, self.k, next_k);
+        for chain in allpass {
+            chain.retune(specs, Passband::All, self.k, next_k);
+        }
+        self.k = next_k;
     }
 
     fn process(&mut self, left: f64, right: f64) -> ([f64; 2], [f64; 2]) {
@@ -366,11 +450,6 @@ impl Split {
             self.high_sign * self.high.process(1, right),
         ];
         (low, high)
-    }
-
-    fn reset(&mut self) {
-        self.low.reset();
-        self.high.reset();
     }
 }
 
@@ -383,7 +462,8 @@ struct DynamicStage {
 impl DynamicStage {
     fn configure(&mut self, sr: f64) {
         self.section = Section::default();
-        design_first_order_allpass(&mut self.section, DYNAMIC_CORNER_HZ, sr);
+        let freq = DYNAMIC_CORNER_HZ.min(sr * MAX_FREQ_RATIO);
+        design_first_order_allpass(&mut self.section, (PI * freq / sr).tan());
     }
 
     fn process(&mut self, channel: usize, input: f64) -> f64 {
@@ -443,188 +523,6 @@ fn time_coefficient(ms: f64, sr: f64) -> f64 {
     (-1.0 / (ms.max(0.01) * 0.001 * sr)).exp()
 }
 
-fn bessel_i0(x: f64) -> f64 {
-    let mut sum = 1.0;
-    let mut term = 1.0;
-    let mut k = 1.0;
-    loop {
-        let factor = x / (2.0 * k);
-        term *= factor * factor;
-        sum += term;
-        if term <= 1e-14 * sum {
-            return sum;
-        }
-        k += 1.0;
-    }
-}
-
-fn kaiser_window(length: usize, beta: f64) -> Vec<f64> {
-    let denominator = bessel_i0(beta);
-    let half = (length - 1) as f64 / 2.0;
-    (0..length)
-        .map(|index| {
-            let x = (index as f64 - half) / half;
-            bessel_i0(beta * (1.0 - x * x).max(0.0).sqrt()) / denominator
-        })
-        .collect()
-}
-
-struct LinearSplitter {
-    sample_rate: f64,
-    bands: usize,
-    freqs: [f64; MAX_BANDS - 1],
-    slope: Slope,
-    fft: Fft,
-    design_fft: Fft,
-    input: Vec<Complex>,
-    scratch: Vec<Complex>,
-    h_freq: Vec<Complex>,
-    overlap: Vec<f64>,
-    design_time: Vec<Complex>,
-    design_mask: Vec<f64>,
-    window: Vec<f64>,
-}
-
-impl LinearSplitter {
-    fn new(sample_rate: u32) -> Self {
-        let mut splitter = Self {
-            sample_rate: sample_rate as f64,
-            bands: 2,
-            freqs: [1_000.0; MAX_BANDS - 1],
-            slope: Slope::Oct24,
-            fft: Fft::new(LINEAR_FFT),
-            design_fft: Fft::new(DESIGN_FFT),
-            input: vec![Complex::default(); 2 * LINEAR_FFT],
-            scratch: vec![Complex::default(); LINEAR_FFT],
-            h_freq: vec![Complex::default(); MAX_BANDS * LINEAR_FFT],
-            overlap: vec![0.0; MAX_BANDS * 2 * (LINEAR_TAPS - 1)],
-            design_time: vec![Complex::default(); DESIGN_FFT],
-            design_mask: vec![0.0; DESIGN_FFT / 2 + 1],
-            window: kaiser_window(LINEAR_TAPS, LINEAR_KAISER_BETA),
-        };
-        splitter.configure(2, [1_000.0; MAX_BANDS - 1], Slope::Oct24);
-        splitter
-    }
-
-    fn configure(&mut self, bands: usize, freqs: [f64; MAX_BANDS - 1], slope: Slope) {
-        self.bands = bands.clamp(2, MAX_BANDS);
-        self.freqs = freqs;
-        self.slope = slope;
-        for band in 0..MAX_BANDS {
-            self.design_band(band);
-        }
-        self.reset_state();
-    }
-
-    fn design_band(&mut self, band: usize) {
-        let offset = band * LINEAR_FFT;
-        if band >= self.bands {
-            self.h_freq[offset..offset + LINEAR_FFT].fill(Complex::default());
-            return;
-        }
-        let order = self.slope.order() as f64;
-        for index in 0..=DESIGN_FFT / 2 {
-            let freq = index as f64 * self.sample_rate / DESIGN_FFT as f64;
-            let mut gain = 1.0;
-            for split in 0..band {
-                gain *= high_factor(freq, self.freqs[split], order);
-            }
-            if band + 1 < self.bands {
-                gain *= low_factor(freq, self.freqs[band], order);
-            }
-            self.design_mask[index] = gain;
-            self.design_time[index] = Complex { re: gain, im: 0.0 };
-            if index > 0 && index < DESIGN_FFT / 2 {
-                self.design_time[DESIGN_FFT - index] = Complex { re: gain, im: 0.0 };
-            }
-        }
-        self.design_fft.inverse(&mut self.design_time);
-        for value in self.scratch.iter_mut() {
-            *value = Complex::default();
-        }
-        for tap in 0..LINEAR_TAPS {
-            let index =
-                (tap as isize - LINEAR_DELAY as isize).rem_euclid(DESIGN_FFT as isize) as usize;
-            self.scratch[tap].re = self.design_time[index].re * self.window[tap];
-        }
-        self.fft.forward(&mut self.scratch);
-        self.h_freq[offset..offset + LINEAR_FFT].copy_from_slice(&self.scratch);
-    }
-
-    fn reset_state(&mut self) {
-        self.input.fill(Complex::default());
-        self.scratch.fill(Complex::default());
-        self.overlap.fill(0.0);
-    }
-
-    /// Split one block. `out` uses a `[band][channel][LINEAR_MAX_BLOCK]` layout.
-    fn split(&mut self, left: &[f64], right: &[f64], out: &mut [f64], frames: usize) {
-        if frames == 0 {
-            return;
-        }
-        debug_assert!(frames <= LINEAR_MAX_BLOCK);
-        for channel in 0..2 {
-            let input = if channel == 0 { left } else { right };
-            let input_offset = channel * LINEAR_FFT;
-            for value in self.input[input_offset..input_offset + LINEAR_FFT].iter_mut() {
-                *value = Complex::default();
-            }
-            for (slot, &value) in self.input[input_offset..input_offset + frames]
-                .iter_mut()
-                .zip(input[..frames].iter())
-            {
-                slot.re = value;
-            }
-            self.fft
-                .forward(&mut self.input[input_offset..input_offset + LINEAR_FFT]);
-            for band in 0..self.bands {
-                let h_offset = band * LINEAR_FFT;
-                for index in 0..LINEAR_FFT {
-                    let sample = self.input[input_offset + index];
-                    let response = self.h_freq[h_offset + index];
-                    self.scratch[index] = sample.times(response);
-                }
-                self.fft.inverse(&mut self.scratch);
-                let overlap_offset = (band * 2 + channel) * (LINEAR_TAPS - 1);
-                let out_offset = (band * 2 + channel) * LINEAR_MAX_BLOCK;
-                for frame in 0..frames {
-                    out[out_offset + frame] =
-                        self.scratch[frame].re + self.overlap[overlap_offset + frame];
-                }
-                for tap in 0..(LINEAR_TAPS - 1) {
-                    let convolution = self.scratch[frames + tap].re;
-                    let previous = if frames + tap < LINEAR_TAPS - 1 {
-                        self.overlap[overlap_offset + frames + tap]
-                    } else {
-                        0.0
-                    };
-                    self.overlap[overlap_offset + tap] = convolution + previous;
-                }
-            }
-        }
-    }
-
-    fn latency_samples(&self) -> u32 {
-        LINEAR_DELAY as u32
-    }
-}
-
-fn low_factor(freq: f64, corner: f64, order: f64) -> f64 {
-    if freq <= 0.0 {
-        return 1.0;
-    }
-    let ratio = (freq / corner).powf(order);
-    1.0 / (1.0 + ratio)
-}
-
-fn high_factor(freq: f64, corner: f64, order: f64) -> f64 {
-    if freq <= 0.0 {
-        return 0.0;
-    }
-    let ratio = (freq / corner).powf(order);
-    ratio / (1.0 + ratio)
-}
-
 /// A two-to-four band splitter with minimum, dynamic or linear phase alignment.
 pub struct MultibandCrossover {
     sample_rate: f64,
@@ -636,24 +534,124 @@ pub struct MultibandCrossover {
     allpass: [[Chain; MAX_BANDS]; MAX_BANDS - 1],
     dynamic_stages: [[DynamicStage; MAX_BANDS]; MAX_BANDS - 1],
     transient: TransientControl,
+    iir_motion: IirFrequencyMotion,
     linear: LinearSplitter,
+    mix_position: Option<u32>,
+    mix_transition_frames: u32,
+    last_active_mix: f64,
+}
+
+struct IirFrequencyMotion {
+    started: bool,
+    retuned: bool,
+    pending: bool,
+    remaining: usize,
+    control_frames: usize,
+    weight: f64,
+    max_step: f64,
+    log_freqs: [f64; MAX_BANDS - 1],
+}
+
+impl IirFrequencyMotion {
+    fn new(sr: f64, freqs: [f64; MAX_BANDS - 1]) -> Self {
+        let control_frames = (sr / IIR_CONTROL_RATE).round().clamp(1.0, 64.0) as usize;
+        Self {
+            started: false,
+            retuned: false,
+            pending: false,
+            remaining: 0,
+            control_frames,
+            weight: -(-(control_frames as f64) / (sr * IIR_RETUNE_SECONDS)).exp_m1(),
+            max_step: control_frames as f64 * IIR_MAX_RETUNE_LOG_PER_SECOND / sr,
+            log_freqs: freqs.map(f64::ln),
+        }
+    }
+
+    fn snap(
+        &mut self,
+        splits: &mut [Split],
+        allpass: &mut [[Chain; MAX_BANDS]; MAX_BANDS - 1],
+        freqs: [f64; MAX_BANDS - 1],
+        sr: f64,
+    ) {
+        self.pending = false;
+        self.remaining = 0;
+        self.log_freqs = freqs.map(f64::ln);
+        for (index, (split, freq)) in splits.iter_mut().zip(freqs).enumerate() {
+            split.snap_frequency(freq, sr, &mut allpass[index][..index]);
+        }
+    }
+
+    fn advance(
+        &mut self,
+        splits: &mut [Split],
+        allpass: &mut [[Chain; MAX_BANDS]; MAX_BANDS - 1],
+        freqs: [f64; MAX_BANDS - 1],
+        sr: f64,
+    ) {
+        if !self.started {
+            self.started = true;
+            if self.pending {
+                self.snap(splits, allpass, freqs, sr);
+            }
+        }
+        if self.remaining == 0 && self.pending {
+            self.pending = false;
+            for (index, ((split, current), target)) in splits
+                .iter_mut()
+                .zip(&mut self.log_freqs)
+                .zip(freqs)
+                .enumerate()
+            {
+                let target_log = target.ln();
+                let difference = target_log - *current;
+                if difference == 0.0 {
+                    continue;
+                }
+                let next_freq = if difference.abs() <= IIR_RETUNE_EPSILON {
+                    *current = target_log;
+                    target
+                } else {
+                    *current += (difference * self.weight).clamp(-self.max_step, self.max_step);
+                    if *current == target_log {
+                        target
+                    } else {
+                        self.pending = true;
+                        current.exp()
+                    }
+                };
+                split.retune(next_freq, sr, &mut allpass[index][..index]);
+                self.remaining = self.control_frames;
+            }
+        }
+        if self.remaining > 0 {
+            self.remaining -= 1;
+        }
+    }
 }
 
 impl MultibandCrossover {
     /// A two-band 1 kHz 24 dB/oct minimum-phase splitter.
     pub fn new(sample_rate: u32) -> Self {
-        let sr = sample_rate as f64;
+        let sample_rate = sample_rate.max(1);
+        let sr = f64::from(sample_rate);
+        let initial_freq = 1_000.0_f64.min(sr * MAX_FREQ_RATIO);
+        let freqs = [initial_freq; MAX_BANDS - 1];
         let mut crossover = Self {
             sample_rate: sr,
             bands: 2,
-            freqs: [1_000.0; MAX_BANDS - 1],
+            freqs,
             slope: Slope::Oct24,
             phase: PhaseMode::Minimum,
-            splits: [Split::default(); MAX_BANDS - 1],
+            splits: [Split::new(initial_freq, Slope::Oct24, sr); MAX_BANDS - 1],
             allpass: [[Chain::default(); MAX_BANDS]; MAX_BANDS - 1],
             dynamic_stages: [[DynamicStage::default(); MAX_BANDS]; MAX_BANDS - 1],
             transient: TransientControl::default(),
+            iir_motion: IirFrequencyMotion::new(sr, freqs),
             linear: LinearSplitter::new(sample_rate),
+            mix_position: None,
+            mix_transition_frames: (sr * 0.003).round().max(1.0) as u32,
+            last_active_mix: 0.0,
         };
         crossover.transient.configure(sr);
         for row in &mut crossover.dynamic_stages {
@@ -661,12 +659,6 @@ impl MultibandCrossover {
                 stage.configure(sr);
             }
         }
-        crossover.configure(
-            2,
-            [1_000.0; MAX_BANDS - 1],
-            Slope::Oct24,
-            PhaseMode::Minimum,
-        );
         crossover
     }
 
@@ -680,43 +672,26 @@ impl MultibandCrossover {
         phase: PhaseMode,
     ) {
         self.bands = bands.clamp(2, MAX_BANDS);
-        let mut sorted = freqs;
-        for freq in &mut sorted {
-            *freq = freq.clamp(MIN_FREQ_HZ, self.sample_rate * MAX_FREQ_RATIO);
-        }
-        let active = self.bands - 1;
-        sorted[..active].sort_by(f64::total_cmp);
-        self.freqs = sorted;
+        self.freqs = self.sorted_frequencies(freqs);
         self.slope = slope;
         self.phase = phase;
 
-        for split in 0..active {
-            self.splits[split].configure(self.freqs[split], slope, self.sample_rate);
+        self.allpass = [[Chain::default(); MAX_BANDS]; MAX_BANDS - 1];
+        for (index, (split, freq)) in self.splits[..self.bands - 1]
+            .iter_mut()
+            .zip(self.freqs)
+            .enumerate()
+        {
+            *split = Split::new(freq, slope, self.sample_rate);
+            split.design_compensation(&mut self.allpass[index][..index]);
         }
-        for split in 0..MAX_BANDS - 1 {
-            for band in 0..MAX_BANDS {
-                self.allpass[split][band].clear();
-            }
-        }
-        let allpass_order = if slope.order() == 1 {
-            0
-        } else {
-            slope.order() / 2
-        };
-        for split in 0..active {
-            for band in 0..split {
-                self.allpass[split][band].design_allpass(
-                    self.freqs[split],
-                    allpass_order,
-                    self.sample_rate,
-                );
-            }
-        }
+        self.iir_motion = IirFrequencyMotion::new(self.sample_rate, self.freqs);
         for row in &mut self.dynamic_stages {
             for stage in row {
                 stage.reset();
             }
         }
+        self.mix_position = None;
         self.transient.reset();
         if phase.is_linear() {
             self.linear.configure(self.bands, self.freqs, self.slope);
@@ -725,12 +700,45 @@ impl MultibandCrossover {
         }
     }
 
+    /// Set frequency targets for the existing topology and preserve its render history.
+    pub fn set_frequencies(&mut self, freqs: [f64; MAX_BANDS - 1]) {
+        let sorted = self.sorted_frequencies(freqs);
+        let active = self.bands - 1;
+        let changed = self.freqs[..active] != sorted[..active];
+        self.freqs = sorted;
+        if changed {
+            if self.phase.is_linear() {
+                self.linear.set_frequencies(sorted);
+            } else {
+                self.iir_motion.retuned |= self.iir_motion.started;
+                self.iir_motion.pending = true;
+            }
+        }
+    }
+
+    fn sorted_frequencies(&self, mut freqs: [f64; MAX_BANDS - 1]) -> [f64; MAX_BANDS - 1] {
+        let upper = self.sample_rate * MAX_FREQ_RATIO;
+        let lower = MIN_FREQ_HZ.min(upper);
+        for (freq, previous) in freqs.iter_mut().zip(self.freqs) {
+            let value = if freq.is_nan() { previous } else { *freq };
+            *freq = value.clamp(lower, upper);
+        }
+        freqs[..self.bands - 1].sort_unstable_by(f64::total_cmp);
+        freqs
+    }
+
     /// Process one stereo frame with the IIR split (Minimum or Dynamic).
     pub fn process_frame(&mut self, left: f64, right: f64) -> [[f64; 2]; MAX_BANDS] {
         let mut bands = [[0.0; 2]; MAX_BANDS];
         let mut lows = [[0.0; 2]; MAX_BANDS - 1];
         let mut stage = [left, right];
         let split_count = self.bands - 1;
+        self.iir_motion.advance(
+            &mut self.splits[..split_count],
+            &mut self.allpass,
+            self.freqs,
+            self.sample_rate,
+        );
         for (split, low_slot) in self.splits[..split_count].iter_mut().zip(lows.iter_mut()) {
             let (low, high) = split.process(stage[0], stage[1]);
             *low_slot = low;
@@ -770,6 +778,60 @@ impl MultibandCrossover {
         bands
     }
 
+    /// At partial wet levels both paths must share the crossover phase.
+    /// Raw bypass can be in opposite phase. Crossfade only on entering or
+    /// leaving bypass, keeping the initial and settled endpoints exact.
+    pub(crate) fn mix_bands(
+        &mut self,
+        raw: [f64; 2],
+        neutral: [f64; 2],
+        wet: [f64; 2],
+        amount: f64,
+    ) -> [f64; 2] {
+        let length = self.mix_transition_frames;
+        let position = self
+            .mix_position
+            .get_or_insert(if amount > 0.0 { length } else { 0 });
+        if amount > 0.0 {
+            self.last_active_mix = amount;
+            *position = (*position + 1).min(length);
+        } else {
+            *position = position.saturating_sub(1);
+            if *position == 0 {
+                return raw;
+            }
+        }
+        let active = if self.last_active_mix >= 1.0 {
+            wet
+        } else {
+            std::array::from_fn(|i| neutral[i] + (wet[i] - neutral[i]) * self.last_active_mix)
+        };
+        if *position == length {
+            return active;
+        }
+        let fraction = f64::from(*position) / f64::from(length);
+        std::array::from_fn(|i| raw[i] + (active[i] - raw[i]) * fraction)
+    }
+
+    /// Prepare the initial response once the preset is complete.
+    pub(crate) fn prepare_linear(&mut self) {
+        if self.phase.is_linear() {
+            self.linear.prepare();
+        }
+    }
+
+    /// Maximum input span sharing the current linear crossover targets.
+    pub(crate) fn linear_frames_until_update(&self) -> usize {
+        self.linear.frames_until_update()
+    }
+
+    pub(crate) fn linear_parameter_clock(&self) -> (u32, u32) {
+        (
+            self.linear.frames_until_update() as u32,
+            linear::CONTROL_FRAMES as u32,
+        )
+    }
+
     /// Split one block for `Linear` mode. `out` uses a
     /// `[band][channel][LINEAR_MAX_BLOCK]` layout.
     pub fn linear_split(&mut self, left: &[f64], right: &[f64], out: &mut [f64], frames: usize) {
@@ -785,21 +847,76 @@ impl MultibandCrossover {
         }
     }
 
-    /// Clear every split, all-pass stage and linear buffer.
-    pub fn reset(&mut self) {
-        for split in &mut self.splits {
-            split.reset();
+    /// Per-band split history before its compensated output, excluding latency.
+    pub(crate) fn audition_history(&self) -> Option<[u64; MAX_BANDS]> {
+        if self.phase.is_linear() {
+            // Every band has the full centred FIR support. The graph accounts
+            // for the centre delay, leaving only the preceding half here.
+            let history = (LINEAR_TAPS - 1).checked_sub(self.latency_samples() as usize)?;
+            return self
+                .linear
+                .static_audition()
+                .then_some([history as u64; MAX_BANDS]);
         }
-        for row in &mut self.allpass {
-            for chain in row {
-                chain.reset();
+        if self.iir_motion.retuned || (self.phase == PhaseMode::Dynamic && self.bands > 2) {
+            return None;
+        }
+        let split_count = self.bands - 1;
+        let mut history = [0; MAX_BANDS];
+        let mut high_path = 0_u64;
+        for (index, active) in self.splits[..split_count].iter().enumerate() {
+            // Preset frequencies written before processing snap on the first
+            // frame. The estimate uses that design without advancing its clock.
+            let initial;
+            let split = if self.iir_motion.pending {
+                initial = Split::new(self.freqs[index], self.slope, self.sample_rate);
+                &initial
+            } else {
+                active
+            };
+            history[index] = high_path.saturating_add(split.low.audition_history()?);
+            high_path = high_path.saturating_add(split.high.audition_history()?);
+            if index != 0 {
+                let mut companion = Chain::default();
+                split.design_compensation(std::slice::from_mut(&mut companion));
+                let alignment = companion.audition_history()?;
+                for earlier in &mut history[..index] {
+                    *earlier = earlier.saturating_add(alignment);
+                }
             }
         }
+        history[split_count] = high_path;
+        Some(history)
+    }
+
+    pub(crate) fn audition_mix_is_settled(&self, mix: f64) -> bool {
+        self.phase.is_linear()
+            || self.mix_position.is_none_or(|position| {
+                position
+                    == if mix > 0.0 {
+                        self.mix_transition_frames
+                    } else {
+                        0
+                    }
+            })
+    }
+
+    /// Clear every split, all-pass stage and linear buffer.
+    pub fn reset(&mut self) {
+        self.iir_motion.started = false;
+        self.iir_motion.retuned = false;
+        self.iir_motion.snap(
+            &mut self.splits[..self.bands - 1],
+            &mut self.allpass,
+            self.freqs,
+            self.sample_rate,
+        );
         for row in &mut self.dynamic_stages {
             for stage in row {
                 stage.reset();
             }
         }
+        self.mix_position = None;
         self.transient.reset();
         self.linear.reset_state();
     }
@@ -819,7 +936,7 @@ impl MultibandCrossover {
         self.slope
     }
 
-    /// Configured crossover frequencies, ascending.
+    /// Target crossover frequencies, with active splits in ascending order.
     pub fn freqs(&self) -> [f64; MAX_BANDS - 1] {
         self.freqs
     }
@@ -929,6 +1046,200 @@ mod tests {
     }
 
     #[test]
+    fn dfii_retune_preserves_the_equivalent_bilinear_integrator_state() {
+        let states = |state: &mut [f64; 2], spec, kind, k, input| {
+            let SectionSpec::Biquad { q } = spec else {
+                let delta = k / (1.0 + k) * (input - state[0]);
+                let low = state[0] + delta;
+                state[0] = low + delta;
+                return match kind {
+                    Passband::Low => low,
+                    Passband::High => input - low,
+                    Passband::All => 2.0 * low - input,
+                };
+            };
+            let damping = 1.0 / q;
+            let band = (state[0] + k * (input - state[1])) / (1.0 + k * damping + k * k);
+            let low = state[1] + k * band;
+            state[0] = 2.0 * band - state[0];
+            state[1] = 2.0 * low - state[1];
+            match kind {
+                Passband::Low => low,
+                Passband::High => input - damping * band - low,
+                Passband::All => input - 2.0 * damping * band,
+            }
+        };
+        for spec in [
+            SectionSpec::FirstOrder,
+            SectionSpec::Biquad {
+                q: 1.306_562_964_876_376_6,
+            },
+        ] {
+            for kind in [Passband::Low, Passband::High, Passband::All] {
+                let mut section = Section::default();
+                let mut integrators = [[0.0; 2]; 2];
+                let mut previous = 0.25;
+                section.design(spec, kind, previous);
+                for k in [0.25, 0.0013, 6.3, 0.35, 0.0013] {
+                    section.retune(spec, kind, previous, k);
+                    previous = k;
+                    for frame in 0..64 {
+                        let input = (frame as f64 * 0.8).sin() * 0.20;
+                        for (channel, state) in integrators.iter_mut().enumerate() {
+                            let value = if channel == 0 { input } else { 0.12 - input };
+                            let expected = states(state, spec, kind, k, value);
+                            let result = section.process(channel, value);
+                            assert!(
+                                (result - expected).abs() < 2e-10,
+                                "{spec:?} {kind:?} at k={k}: {result} vs {expected}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn iir_new_cutoffs_take_effect_before_a_first_frame_and_after_reset() {
+        for mode in [PhaseMode::Minimum, PhaseMode::Dynamic] {
+            for slope in Slope::ALL {
+                let target = [8_000.0, 40.0, 900.0];
+                let sorted = [40.0, 900.0, 8_000.0];
+                let mut edited = configured(4, slope, mode);
+                let mut reference = configured(4, slope, mode);
+                edited.set_frequencies(target);
+                assert_eq!(edited.freqs(), sorted);
+                reference.configure(4, sorted, slope, mode);
+                for _ in 0..256 {
+                    assert_eq!(
+                        edited.process_frame(0.2, -0.1),
+                        reference.process_frame(0.2, -0.1)
+                    );
+                }
+
+                let next = [150.0, 2_400.0, 11_000.0];
+                edited.set_frequencies(next);
+                edited.process_frame(0.2, -0.1);
+                assert!(edited.iir_motion.remaining > 0);
+                edited.reset();
+                assert_eq!(edited.freqs(), next);
+                reference.configure(4, next, slope, mode);
+                for _ in 0..256 {
+                    assert_eq!(
+                        edited.process_frame(0.05, 0.4),
+                        reference.process_frame(0.05, 0.4)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn each_iir_split_moves_its_band_boundary_on_a_running_instrument() {
+        for mode in [PhaseMode::Minimum, PhaseMode::Dynamic] {
+            for (split, tone, corner) in [
+                (0, 400.0, 600.0),
+                (1, 1_600.0, 2_500.0),
+                (2, 9_000.0, 14_000.0),
+            ] {
+                let mut crossover = configured(4, Slope::Oct24, mode);
+                let input = sine(tone, 0.25, 52_000);
+                let mut before = 0.0;
+                let mut after = 0.0;
+                for (position, &sample) in input.iter().enumerate() {
+                    if position == 28_000 {
+                        let mut target = crossover.freqs();
+                        target[split] = corner;
+                        let control = (crossover.transient.fast, crossover.transient.slow);
+                        crossover.set_frequencies(target);
+                        assert_eq!(
+                            (crossover.transient.fast, crossover.transient.slow),
+                            control
+                        );
+                    }
+                    let sample = crossover.process_frame(sample, -sample)[split][0];
+                    if (24_000..28_000).contains(&position) {
+                        before += sample * sample;
+                    }
+                    if position >= 48_000 {
+                        after += sample * sample;
+                    }
+                }
+                assert!(
+                    after > before * 9.0,
+                    "{mode:?} split {split}: {before} to {after}"
+                );
+                assert!(!crossover.iir_motion.pending);
+                assert_eq!(crossover.iir_motion.remaining, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_iir_sweeps_are_finite_allocation_free_and_independent_of_update_partition() {
+        let input = sine(1_277.0, 0.27, 20_000);
+        let control_values = [
+            [20.0, 25.0, 32.0],
+            [19_000.0, 7_000.0, 21_600.0],
+            [30.0, 800.0, 4_000.0],
+        ];
+        for mode in [PhaseMode::Minimum, PhaseMode::Dynamic] {
+            let mut first = configured(4, Slope::Oct48, mode);
+            let mut second = configured(4, Slope::Oct48, mode);
+            let mut peak = 0.0_f64;
+            let operations = oc_test_support::operations(|| {
+                for (frame, &sample) in input.iter().enumerate() {
+                    let target = control_values[(frame / 23) % control_values.len()];
+                    if frame.is_multiple_of(23) {
+                        first.set_frequencies(target);
+                    }
+                    second.set_frequencies(target);
+                    let expected = first.process_frame(sample, 0.08 - sample);
+                    let actual = second.process_frame(sample, 0.08 - sample);
+                    assert_eq!(actual, expected);
+                    for value in actual.into_iter().flatten() {
+                        assert!(value.is_finite(), "{mode:?} frame {frame}");
+                        peak = peak.max(value.abs());
+                    }
+                }
+            });
+            assert_eq!(operations, 0);
+            assert!(peak < 1.2, "{mode:?}: peak {peak} during sweep");
+        }
+    }
+
+    #[test]
+    fn minimum_and_dynamic_stay_finite_for_rates_below_the_normal_cutoff_floor() {
+        for rate in [0, 1, 20, 40, 100] {
+            let mut crossover = MultibandCrossover::new(rate);
+            let max = f64::from(rate.max(1)) * MAX_FREQ_RATIO;
+            crossover.configure(
+                4,
+                [f64::INFINITY, f64::NAN, -20.0],
+                Slope::Oct48,
+                PhaseMode::Dynamic,
+            );
+            crossover.set_frequencies([12_000.0, 9.0, 23.0]);
+            assert!(
+                crossover
+                    .freqs()
+                    .into_iter()
+                    .all(|freq| (MIN_FREQ_HZ.min(max)..=max).contains(&freq))
+            );
+            for _ in 0..100 {
+                assert!(
+                    crossover
+                        .process_frame(0.25, -0.75)
+                        .into_iter()
+                        .flatten()
+                        .all(f64::is_finite)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn crossover_sums_flat_for_every_slope_and_phase_mode() {
         let frequencies = [60.0, 250.0, 900.0, 2_500.0, 9_000.0, 16_000.0];
         let mut worst: f64 = 0.0;
@@ -1031,6 +1342,40 @@ mod tests {
             };
             assert_eq!(crossover.latency_samples(), expected);
         }
+    }
+
+    #[test]
+    fn sample_clocked_linear_rack_matches_each_channel_and_band_of_a_full_block() {
+        let mut split = configured(4, Slope::Oct36, PhaseMode::Linear);
+        let left = sine(478.0, 0.35, LINEAR_MAX_BLOCK);
+        let right = sine(3_675.0, 0.25, LINEAR_MAX_BLOCK);
+        let mut expected = vec![0.0; MAX_BANDS * 2 * LINEAR_MAX_BLOCK];
+        let mut chunk = expected.clone();
+        split.linear_split(&left, &right, &mut expected, LINEAR_MAX_BLOCK);
+        let visits = oc_test_support::operations(|| {
+            for step in [1, 47, 65, 96, 127, 128, 191, 255] {
+                split.reset();
+                let mut pos = 0;
+                while pos < LINEAR_MAX_BLOCK {
+                    // Enter the normal block path with an incomplete group.
+                    let size = if pos < 1_400 { step } else { 320 };
+                    let frames = size.min(LINEAR_MAX_BLOCK - pos);
+                    split.linear_split(&left[pos..], &right[pos..], &mut chunk, frames);
+                    if pos < 1_400 {
+                        assert_eq!(split.linear.pending, (pos + frames) % DIRECT_FRAMES);
+                    }
+                    for lane in 0..MAX_BANDS * 2 {
+                        let offset = lane * LINEAR_MAX_BLOCK;
+                        for i in 0..frames {
+                            let diff = chunk[offset + i] - expected[offset + pos + i];
+                            assert!(diff.abs() < 1e-10, "lane {lane} frame {}: {diff}", pos + i);
+                        }
+                    }
+                    pos += frames;
+                }
+            }
+        });
+        assert_eq!(visits, 0);
     }
 
     #[test]

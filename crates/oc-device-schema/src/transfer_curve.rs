@@ -108,6 +108,8 @@ const fn gain(id: &'static str, name: &'static str, default: f64) -> ParamSchema
         options: &[],
         description: "Linear amplitude multiplier.",
         aliases: &[],
+        binding: crate::DspBinding::Direct,
+        static_only: false,
     }
 }
 pub const PARAMS: &[ParamSchema] = &[

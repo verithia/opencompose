@@ -464,6 +464,9 @@ impl PatchDocument {
 
 // Borrow the patch so metadata-only checks never clone embedded wave tables.
 pub(super) fn validate_signal_patch(p: &SynthPatch) -> Result<(), String> {
+    if let Some(config) = p.mpe {
+        config.validate().map_err(|error| error.to_string())?;
+    }
     for source in p.granular.iter().flatten() {
         source.validate()?;
     }
@@ -666,6 +669,45 @@ mod tests {
             patch: SynthPatch::default(),
         }
     }
+
+    #[test]
+    fn native_mpe_document_rejects_invalid_layouts_at_admission() {
+        use crate::synth::{MpeConfig, MpeMemberRange};
+
+        let range = |first, last| Some(MpeMemberRange::new(first, last));
+        let cases = [
+            (range(2, 16), range(1, 15), "MPE lower and upper zones"),
+            (range(2, 9), range(7, 15), "MPE lower and upper zones"),
+            (range(1, 16), None, "MPE lower member channels"),
+            (None, range(1, 16), "MPE upper member channels"),
+        ];
+        for (lower, upper, diagnostic) in cases {
+            let mut document = document();
+            document.patch.mpe = Some(MpeConfig {
+                lower,
+                upper,
+                bend_range: None,
+            });
+            assert!(document.to_json().unwrap_err().contains(diagnostic));
+            let raw = serde_json::to_vec(&document).unwrap();
+            assert!(
+                PatchDocument::from_json(&raw)
+                    .unwrap_err()
+                    .contains(diagnostic)
+            );
+        }
+        let mut document = document();
+        document.patch.mpe = Some(MpeConfig {
+            upper: range(15, 1),
+            ..MpeConfig::default()
+        });
+        let valid = document.to_json().unwrap();
+        assert_eq!(
+            PatchDocument::from_json(&valid).unwrap().patch.mpe,
+            document.patch.mpe
+        );
+    }
+
     #[test]
     fn granular_domain_errors_refuse_the_complete_document() {
         let mut document = PatchDocument {

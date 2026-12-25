@@ -1,6 +1,8 @@
 //! Working ranges for the modulated delay stack.
 
-use crate::{ParamCurve::*, ParamSchema, ParamUnit::*, param, stepped_param, with_description};
+use crate::{
+    DspBinding, ParamCurve::*, ParamSchema, ParamUnit::*, param, stepped_param, with_description,
+};
 
 pub const MAX_VOICES: usize = 8;
 pub const MIN_DELAY_MS: f64 = 0.5;
@@ -10,8 +12,9 @@ pub const MAX_GAIN_PERCENT: f64 = 200.0;
 pub const PARAMS: &[ParamSchema] = &[
     param("rate", "Rate", Hz, 0.05, 10.0, 0.5, Log),
     param("depth", "Depth", Ms, 0.1, 20.0, 3.0, Log),
-    param("feedback", "Feedback", Percent, 0.0, 95.0, 50.0, Linear),
-    param("mix", "Mix", Percent, 0.0, 100.0, 50.0, Linear),
+    param("feedback", "Feedback", Percent, 0.0, 95.0, 50.0, Linear)
+        .bind(DspBinding::PercentToFraction),
+    param("mix", "Mix", Percent, 0.0, 100.0, 50.0, Linear).bind(DspBinding::PercentToFraction),
     with_description(
         stepped_param(
             "voices",

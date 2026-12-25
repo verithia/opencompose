@@ -304,6 +304,59 @@ pub struct AudioProcessContext<'a> {
     pub input: AudioProcessInput<'a>,
 }
 
+/// A slot's latency-compensated stereo input and one wet amount per frame.
+/// Zero requests the unfiltered dry path. A phase-rotating processor can
+/// crossfade the transition before settling at that exact endpoint.
+#[derive(Clone, Copy)]
+pub struct ParallelMix<'a> {
+    pub dry: &'a [f32],
+    pub wet: &'a [f32],
+}
+
+impl ParallelMix<'_> {
+    pub fn blend(self, output: &mut [f32]) {
+        debug_assert_eq!(self.dry.len(), output.len());
+        debug_assert_eq!(self.wet.len(), output.len() / 2);
+        for ((frame, dry), &wet) in output
+            .chunks_exact_mut(2)
+            .zip(self.dry.chunks_exact(2))
+            .zip(self.wet)
+        {
+            if wet == 1.0 {
+                continue;
+            }
+            for (sample, dry) in frame.iter_mut().zip(dry) {
+                *sample = if wet == 0.0 {
+                    *dry
+                } else {
+                    *dry * (1.0 - wet) + *sample * wet
+                };
+            }
+        }
+    }
+}
+
+/// Input history for approximate audition, exclusive of compensated latency.
+#[derive(Debug, Clone, Copy)]
+pub struct AuditionHistory {
+    /// History of signal samples, finite taps and stages that must warm in order.
+    pub signal_frames: u64,
+    /// Additional recirculating signal needed for audible output. A downstream
+    /// gain detector can start settling after the first tap arrives.
+    pub feedback_frames: u64,
+    /// Settling of a gain detector that can run during upstream detector warm-up.
+    pub gain_frames: u64,
+}
+
+impl AuditionHistory {
+    /// Warm-up for this processor in isolation, exclusive of its latency.
+    pub fn total_frames(self) -> u64 {
+        self.signal_frames
+            .saturating_add(self.feedback_frames)
+            .saturating_add(self.gain_frames)
+    }
+}
+
 /// A prepared stereo processor that renders one bounded block at a time.
 pub trait AudioEffect: Send {
     /// Maximum queued MIDI messages per prepared native block; zero refuses MIDI.
@@ -363,6 +416,20 @@ pub trait AudioEffect: Send {
             AudioProcessInput::Control(control) => {
                 self.process_with_control(buffer, control, context.sample_rate, transport);
             }
+        }
+    }
+
+    /// Devices whose neutral path rotates phase can mix against their own
+    /// aligned input while they still have access to the crossover outputs.
+    fn process_parallel(
+        &mut self,
+        buffer: &mut [f32],
+        context: AudioProcessContext<'_>,
+        mix: ParallelMix<'_>,
+    ) {
+        self.process_with_context(buffer, context);
+        if !self.processing_failed() {
+            mix.blend(buffer);
         }
     }
 
@@ -483,6 +550,15 @@ pub trait AudioEffect: Send {
         false
     }
 
+    /// Optional sample-and-hold clock for an offset-capable control. Returns
+    /// the block-relative first positive observation and its period in frames.
+    /// Keep the first value and the last write of every active span as well.
+    /// Only stateless writers may skip intervening points. By default every
+    /// input frame matters.
+    fn parameter_clock(&self, _name: &str) -> Option<(u32, u32)> {
+        None
+    }
+
     /// Largest block this device accepts in one processing call; `u32::MAX`
     /// when it has no fixed limit.
     fn max_block_frames(&self) -> u32 {
@@ -494,6 +570,40 @@ pub trait AudioEffect: Send {
 
     /// Reset internal state (e.g., delay lines, filter history).
     fn reset(&mut self);
+
+    /// Input history in frames before the requested latency-compensated
+    /// output frame for approximate audition. The host accounts for
+    /// algorithmic latency separately. `None` requires replay from the origin.
+    ///
+    /// Query the prepared device with its effective static parameters. Hosts
+    /// must independently verify that bypass, automation, and input routing
+    /// preserve the device's assumed history and clock.
+    fn audition_history(&self) -> Option<u64> {
+        None
+    }
+
+    /// Distinguish ordered signal history from concurrent gain settling.
+    /// With overlapping warm-up, an upstream detector may still be settling
+    /// while the downstream detector reads its output. Only processors whose
+    /// approximation permits this should report a nonzero `gain_frames`.
+    fn audition_history_parts(&self) -> Option<AuditionHistory> {
+        self.audition_history().map(|frames| AuditionHistory {
+            signal_frames: frames,
+            feedback_frames: 0,
+            gain_frames: 0,
+        })
+    }
+
+    /// Align a fresh or reset device to its first audition input frame,
+    /// measured from the device's normal clock origin. The host then
+    /// processes the required history before exposing the output.
+    fn seek_audition(&mut self, _frame: u64) {}
+
+    /// Main and key input delays inserted by a sidechain alignment wrapper.
+    /// The audition planner accounts for the two input paths independently.
+    fn audition_sidechain_delays(&self) -> (u32, u32) {
+        (0, 0)
+    }
 
     /// Select the instance seed for a device whose modulation is seeded.
     ///

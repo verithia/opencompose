@@ -1,5 +1,7 @@
 //! Stereo delay with feedback and optional ping-pong.
 
+use std::f64::consts::{FRAC_1_SQRT_2, TAU};
+
 use oc_audio::{AudioProcessContext, PluginTransport};
 use oc_device_schema::delay::{
     DEFAULT_CUTOFF_HZ, DelayRouting, FeedbackFilter, MAX_CUTOFF_HZ, MAX_GAIN_PERCENT, MAX_QUARTERS,
@@ -7,7 +9,31 @@ use oc_device_schema::delay::{
 };
 
 use super::AudioEffect;
+use crate::audition::{RESIDUAL, settling_steps};
 use crate::biquad::{BiquadCoefficients, BiquadState, FilterType};
+
+const MAX_FEEDBACK: f64 = 0.95;
+
+/// First tap plus repeats through approximately −66 dB of feedback gain.
+pub(crate) fn feedback_echo_tail(tap: u32, feedback: f64, filter: u32) -> u32 {
+    if feedback == 0.0 {
+        return tap;
+    }
+    // Keep a margin for the wet trim on the delay and flanger.
+    let repeats = (0.0005_f64.ln() / feedback.ln()).ceil() as u32;
+    tap.saturating_add(repeats.saturating_mul(tap.saturating_add(filter)))
+}
+
+#[derive(Default)]
+struct TailAutomation {
+    timing: bool,
+    interpolate: bool,
+    feedback: bool,
+    mix: bool,
+    wet_gain: bool,
+    feedback_filter: bool,
+    cutoff: bool,
+}
 
 /// A stereo delay with feedback and optional ping-pong.
 pub struct StereoDelay {
@@ -30,6 +56,7 @@ pub struct StereoDelay {
     feedback_coefficients: Option<BiquadCoefficients>,
     filter_state: [BiquadState; 2],
     sample_rate: u32,
+    tail_automation: TailAutomation,
 }
 
 impl StereoDelay {
@@ -59,15 +86,18 @@ impl StereoDelay {
             feedback_coefficients: None,
             filter_state: [BiquadState::default(); 2],
             sample_rate,
+            tail_automation: TailAutomation::default(),
         }
     }
 
-    fn tap(buffer: &[f32], write_pos: usize, whole: usize, fraction: f32) -> f32 {
-        let length = buffer.len();
-        let index = (write_pos + length - whole) % length;
+    fn tap(buffer: &[f32], index: usize, fraction: f32) -> f32 {
         let near = buffer[index];
         if fraction != 0.0 {
-            let far = buffer[if index == 0 { length - 1 } else { index - 1 }];
+            let far = buffer[if index == 0 {
+                buffer.len() - 1
+            } else {
+                index - 1
+            }];
             near + (far - near) * fraction
         } else {
             near
@@ -120,15 +150,47 @@ impl StereoDelay {
             FeedbackFilter::BandPass => Some(FilterType::BandPass),
         };
         let rate = f64::from(self.sample_rate);
-        self.feedback_coefficients = shape.filter(|_| rate * 0.45 >= MIN_CUTOFF_HZ).map(|shape| {
-            BiquadCoefficients::design(
-                shape,
-                self.cutoff,
-                std::f64::consts::FRAC_1_SQRT_2,
-                0.0,
-                rate,
-            )
-        });
+        self.feedback_coefficients = shape
+            .filter(|_| rate * 0.45 >= MIN_CUTOFF_HZ)
+            .map(|shape| BiquadCoefficients::design(shape, self.cutoff, FRAC_1_SQRT_2, 0.0, rate));
+    }
+
+    fn filter_tail(&self) -> u32 {
+        if self.feedback_coefficients.is_none() && !self.tail_automation.feedback_filter {
+            return 0;
+        }
+        let rate = f64::from(self.sample_rate);
+        let max_cutoff = rate * 0.45;
+        if max_cutoff < MIN_CUTOFF_HZ {
+            return 0;
+        }
+        let least_damping = if self.tail_automation.cutoff {
+            (TAU * MIN_CUTOFF_HZ / rate)
+                .sin()
+                .min((TAU * MAX_CUTOFF_HZ.min(max_cutoff) / rate).sin())
+        } else {
+            (TAU * self.cutoff.min(max_cutoff) / rate).sin()
+        };
+        // The three feedback filters share their Butterworth denominator.
+        // Reserve pole settling time for each pass through the filtered loop.
+        let alpha = least_damping * FRAC_1_SQRT_2;
+        let radius = ((1.0 - alpha) / (1.0 + alpha)).sqrt();
+        (1e-5_f64.ln() / radius.ln()).ceil() as u32
+    }
+
+    fn longest_tap(&self) -> u32 {
+        if self.tempo_sync || self.tail_automation.timing {
+            // A tempo change can drive either tap to the prepared cap.
+            (self.buf_l.len() - 2) as u32
+        } else {
+            // Account for the older sample when the fractional tap is enabled.
+            let longest = self.delay_samples_l.max(self.delay_samples_r);
+            if self.interpolate || self.tail_automation.interpolate {
+                longest.ceil() as u32
+            } else {
+                longest as u32
+            }
+        }
     }
 
     fn process_block(&mut self, buffer: &mut [f32], transport: Option<&PluginTransport>) {
@@ -140,12 +202,23 @@ impl StereoDelay {
         let (left, right) = self.tap_lengths(transport);
         let (whole_l, fraction_l) = self.read_position(left);
         let (whole_r, fraction_r) = self.read_position(right);
+        // Tap offsets are fixed for the block. Resolve them once, then advance
+        // each read head with the write head through the same ring.
+        let mut read_l = (self.write_pos + max_len - whole_l) % max_len;
+        let mut read_r = (self.write_pos + max_len - whole_r) % max_len;
+        let advance = |position| {
+            if position + 1 == max_len {
+                0
+            } else {
+                position + 1
+            }
+        };
 
         for frame in buffer.chunks_exact_mut(2) {
             let in_l = frame[0];
             let in_r = frame[1];
-            let del_l = Self::tap(&self.buf_l, self.write_pos, whole_l, fraction_l);
-            let del_r = Self::tap(&self.buf_r, self.write_pos, whole_r, fraction_r);
+            let del_l = Self::tap(&self.buf_l, read_l, fraction_l);
+            let del_r = Self::tap(&self.buf_r, read_r, fraction_r);
 
             let (input_l, input_r) = if self.routing == DelayRouting::Mono {
                 let mono = in_l * 0.5 + in_r * 0.5;
@@ -177,12 +250,56 @@ impl StereoDelay {
             frame[0] = in_l * dry + output_l * wet;
             frame[1] = in_r * dry + output_r * wet;
 
-            self.write_pos = (self.write_pos + 1) % max_len;
+            self.write_pos = advance(self.write_pos);
+            read_l = advance(read_l);
+            read_r = advance(read_r);
         }
     }
 }
 
 impl AudioEffect for StereoDelay {
+    fn audition_history_parts(&self) -> Option<oc_audio::AuditionHistory> {
+        let total = self.audition_history()?;
+        let tap = total.min(u64::from(self.longest_tap()));
+        Some(oc_audio::AuditionHistory {
+            signal_frames: tap,
+            feedback_frames: total - tap,
+            gain_frames: 0,
+        })
+    }
+
+    fn audition_history(&self) -> Option<u64> {
+        let mix = if self.tail_automation.mix {
+            1.0
+        } else {
+            self.mix
+        };
+        let gain = if self.tail_automation.wet_gain {
+            MAX_GAIN_PERCENT
+        } else {
+            self.wet_gain
+        };
+        let wet = mix * gain * 0.01;
+        if wet == 0.0 {
+            return Some(0);
+        }
+        let tap = u64::from(self.longest_tap());
+        let feedback = if self.tail_automation.feedback {
+            MAX_FEEDBACK
+        } else {
+            f64::from(self.feedback as f32)
+        };
+        if feedback == 0.0 {
+            return Some(tap);
+        }
+        // After n included taps the first omitted one has gain wet * fb^n.
+        // The geometric bound already counts the first tap, which traverses
+        // neither feedback nor its filter. Always keep that tap when wet.
+        let taps = settling_steps(feedback, RESIDUAL * (1.0 - feedback) / wet)?;
+        let repeats = taps.saturating_sub(1);
+        Some(tap.saturating_add(repeats.saturating_mul(tap + u64::from(self.filter_tail()))))
+    }
+
     fn process(&mut self, buffer: &mut [f32], _sample_rate: u32) {
         self.process_block(buffer, None);
     }
@@ -209,7 +326,7 @@ impl AudioEffect for StereoDelay {
             "time" | "time_l" => self.delay_samples_l = samples(),
             "time_r" => self.delay_samples_r = samples(),
             "interpolate" => self.interpolate = value >= 0.5,
-            "feedback" => self.feedback = value.clamp(0.0, 0.95),
+            "feedback" => self.feedback = value.clamp(0.0, MAX_FEEDBACK),
             "mix" => self.mix = value.clamp(0.0, 1.0),
             "dry_gain" => self.dry_gain = value.clamp(0.0, MAX_GAIN_PERCENT),
             "wet_gain" => self.wet_gain = value.clamp(0.0, MAX_GAIN_PERCENT),
@@ -241,6 +358,20 @@ impl AudioEffect for StereoDelay {
         }
     }
 
+    fn prepare_parameter(&mut self, name: &str) -> Option<oc_audio::PreparedParameterHandle> {
+        match name {
+            "time" | "time_l" | "time_r" | "tempo_sync" => self.tail_automation.timing = true,
+            "interpolate" => self.tail_automation.interpolate = true,
+            "feedback" => self.tail_automation.feedback = true,
+            "mix" => self.tail_automation.mix = true,
+            "wet_gain" => self.tail_automation.wet_gain = true,
+            "feedback_filter" => self.tail_automation.feedback_filter = true,
+            "feedback_cutoff" => self.tail_automation.cutoff = true,
+            _ => {}
+        }
+        None
+    }
+
     fn get_param(&self, name: &str) -> Option<f64> {
         match name {
             "time_l" => Some(self.delay_ms(self.delay_samples_l)),
@@ -265,6 +396,21 @@ impl AudioEffect for StereoDelay {
         self.buf_r.fill(0.0);
         self.write_pos = 0;
         self.filter_state.iter_mut().for_each(BiquadState::reset);
+    }
+
+    fn tail_samples(&self) -> u32 {
+        if (self.mix == 0.0 && !self.tail_automation.mix)
+            || (self.wet_gain == 0.0 && !self.tail_automation.wet_gain)
+        {
+            return 0;
+        }
+        let tap = self.longest_tap();
+        let feedback = if self.tail_automation.feedback {
+            MAX_FEEDBACK
+        } else {
+            self.feedback
+        };
+        feedback_echo_tail(tap, feedback, self.filter_tail())
     }
 
     fn name(&self) -> &str {
