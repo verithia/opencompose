@@ -22,7 +22,11 @@ pub(in crate::render_cache) struct DryWindow {
 
 #[derive(Clone)]
 pub(in crate::render_cache) enum DryHistory {
-    Independent,
+    /// Upper bound from the effective patch, including damping and the
+    /// last tick of a floating-point release.
+    Independent {
+        release_frames: u64,
+    },
     /// Recoverable at a phrase boundary. A linked phrase may span many gates,
     /// so polyphonic partition costs cannot bound its replay.
     MonoPhrase,
@@ -35,7 +39,7 @@ impl DryWindow {
     pub(in crate::render_cache) fn recoverable(&self) -> bool {
         matches!(
             self.history,
-            DryHistory::Independent | DryHistory::MonoPhrase
+            DryHistory::Independent { .. } | DryHistory::MonoPhrase
         )
     }
 }

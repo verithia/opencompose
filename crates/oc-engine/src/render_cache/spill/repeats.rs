@@ -155,25 +155,27 @@ pub(super) fn plan(
         let patch = demand.and_then(|_| load_project_patch(&params, None).ok());
         if let (Some(input), Some(windows), Some(patch)) = (demand, &mut result.windows, &patch) {
             let need = &input[index];
-            let span = patch.note_program_span(events, graph.sample_rate);
-            let independent = span.is_some() && patch.can_shift_fresh_notes();
-            let span = span.unwrap_or(0..frames as u64);
+            let bounds = patch.note_program_bounds(events, graph.sample_rate);
+            let history = match &bounds {
+                Some(b) if patch.can_shift_fresh_notes() => {
+                    if patch.monophonic {
+                        DryHistory::MonoPhrase
+                    } else {
+                        DryHistory::Independent {
+                            release_frames: b.release_frames,
+                        }
+                    }
+                }
+                _ => DryHistory::Sequential,
+            };
+            let span = bounds.map_or(0..frames as u64, |b| b.span);
             let overlap = need.start.max(span.start)..need.end.min(span.end);
             let range = if overlap.is_empty() {
                 0..0
             } else {
                 overlap.start as usize..overlap.end as usize
             };
-            windows[lane] = Some(DryWindow {
-                range,
-                history: if !independent {
-                    DryHistory::Sequential
-                } else if patch.monophonic {
-                    DryHistory::MonoPhrase
-                } else {
-                    DryHistory::Independent
-                },
-            });
+            windows[lane] = Some(DryWindow { range, history });
         }
         if has_gain {
             continue;
@@ -337,7 +339,7 @@ mod tests {
         assert_eq!(program.retained_frames(0, 1_000, 3_000), 3_000);
         assert_eq!(program.retained_frames(0, 1_000, 0), 0);
         for (history, expected) in [
-            (DryHistory::Independent, 320),
+            (DryHistory::Independent { release_frames: 0 }, 320),
             (DryHistory::MonoPhrase, 320),
             (DryHistory::Sequential, 1920),
         ] {
@@ -348,6 +350,24 @@ mod tests {
             assert_eq!(program.retained_frames(0, 1_000, 2_000), expected);
             assert_eq!(program.retained_frames(0, 1_000, 3_000), 3_000);
         }
+    }
+
+    #[test]
+    fn polyphonic_cuts_share_the_admitted_release_bound() {
+        let score = fixture("amp.damping: 0.0");
+        let mut prepared = program::Fixture::new(&score, 8000);
+        let program = prepared.program();
+        let graph = RenderCache::new().graph_for(&score, 8000, None).unwrap();
+        let demand = [0..10_000, 0..0, 0..0];
+        let planned = plan(&program, &score, &graph, 21003, Some(&demand), None).unwrap();
+        let windows = planned.windows.unwrap();
+        let lane = program.single_lane(0).unwrap();
+        let dry = windows[lane].as_ref().unwrap();
+        let DryHistory::Independent { release_frames } = dry.history else {
+            panic!("expected independently recoverable voices");
+        };
+        assert_eq!(release_frames, 1_201);
+        assert_eq!(dry.range.end as u64, 8_000 + release_frames);
     }
 
     #[test]

@@ -140,7 +140,10 @@ The synth runs the connected phrase from the last reset in MIDI order,
 including key returns, releases and events at the same sample.
 
 You can use `SynthPatch::note_program_span` to rule out a dry source once all its
-paired notes and releases have ended. This check also applies when pitch depends
+paired notes and releases have ended. For parallel rendering,
+`SynthPatch::note_program_bounds` supplies the same span and the maximum
+release length in frames. That bound includes key damping and the rounding
+of each envelope tick. This check also applies when pitch depends
 on an LFO and the source requires ordinary rendering inside its active span.
 
 ## API

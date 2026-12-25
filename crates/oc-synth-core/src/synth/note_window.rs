@@ -8,17 +8,37 @@ use oc_device_schema::synth::AMPLITUDE_FRACTION;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// The audible span and the tail cost used when partitioning a dry program.
+pub struct NoteProgramBounds {
+    pub span: Range<u64>,
+    /// Conservative release length after each note-off, in sample frames.
+    pub release_frames: u64,
+}
+
 impl SynthPatch {
     /// Bound the half-open audible span of an ordered, paired dry note program.
     /// Pitch and voice modulation can change the sound within the span.
     /// `None` leaves the source's full history on the ordinary render path.
     pub fn note_program_span(&self, events: &[MidiEvent], sample_rate: u32) -> Option<Range<u64>> {
+        self.note_program_bounds(events, sample_rate)
+            .map(|bounds| bounds.span)
+    }
+
+    /// Use one release bound for both source admission and individual voice cuts.
+    pub fn note_program_bounds(
+        &self,
+        events: &[MidiEvent],
+        sample_rate: u32,
+    ) -> Option<NoteProgramBounds> {
         if sample_rate == 0 || !self.has_dry_note_sources() {
             return None;
         }
         let notes = OpenSynth::shiftable_note_program(events)?;
         let (Some(first), Some(last)) = (notes.first(), notes.last()) else {
-            return Some(0..0);
+            return Some(NoteProgramBounds {
+                span: 0..0,
+                release_frames: 0,
+            });
         };
         let mut held = [0_u128; 16];
         for event in notes {
@@ -44,11 +64,19 @@ impl SynthPatch {
         // An empty mono key stack releases the last voice too. Its glide
         // pitch can still reach an attack inside the release tail.
         let release = self.release_frame_bound(sample_rate)?;
-        Some(first.time_samples..last.time_samples.checked_add(release)?)
+        Some(NoteProgramBounds {
+            span: first.time_samples..last.time_samples.checked_add(release)?,
+            release_frames: release,
+        })
     }
 
+    /// Upper bound on frames from note-off until the amplitude voice expires.
+    ///
+    /// Includes key damping and rounding in the per-sample phase advance.
+    /// Returns `None` if the sample rate or envelope cannot establish a bound.
     fn release_frame_bound(&self, sample_rate: u32) -> Option<u64> {
-        if !self.release.is_finite()
+        if sample_rate == 0
+            || !self.release.is_finite()
             || self.release < 0.0
             || !(AMPLITUDE_FRACTION.min..=AMPLITUDE_FRACTION.max).contains(&self.amp_damping)
         {
@@ -393,6 +421,32 @@ mod tests {
             event: MidiMessage::NoteOff { channel: 0, note },
             ..self::note(time_samples, note, 0)
         }
+    }
+
+    #[test]
+    fn release_bound_includes_the_rounded_final_tick() {
+        let sample_rate = 48_000;
+        let patch = SynthPatch {
+            release: 1.8,
+            amp_damping: 0.0,
+            ..Default::default()
+        };
+        let bound = patch.release_frame_bound(sample_rate).unwrap();
+        assert_eq!(bound, 86_401);
+        assert_eq!(patch.release_frame_bound(0), None);
+
+        let mut synth = OpenSynth::try_new_with_tempo(patch, 120.0).unwrap();
+        synth.send_midi(&note(0, 60, 100).event).unwrap();
+        synth
+            .advance_voice_lifetimes(96_000, sample_rate, None)
+            .unwrap();
+        synth.send_midi(&off(96_000, 60).event).unwrap();
+        synth
+            .advance_voice_lifetimes(bound as usize - 1, sample_rate, None)
+            .unwrap();
+        assert_eq!(synth.voices.len(), 1);
+        synth.advance_voice_lifetimes(1, sample_rate, None).unwrap();
+        assert!(synth.voices.is_empty());
     }
 
     #[test]

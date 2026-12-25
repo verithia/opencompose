@@ -187,7 +187,7 @@ fn worker_normalization_matches_authoritative_parameters_and_exact_pcm() {
     // A graph-pruned lane must not render the probe merely to return no PCM.
     let empty = [Some(spill::DryWindow {
         range: 0..0,
-        history: spill::DryHistory::Independent,
+        history: spill::DryHistory::Independent { release_frames: 0 },
     })];
     let silent = render_builtin_tracks_parallel(
         vec![job.clone()],

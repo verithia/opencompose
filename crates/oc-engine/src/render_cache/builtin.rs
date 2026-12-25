@@ -69,14 +69,29 @@ impl BuiltinTrackJob {
 /// Rank jobs by oscillator work, including the attacks that must be replayed
 /// for voices still sounding at the start of an independent window. For
 /// continuous programs use the entire prefix, counting equal-key overlaps.
-fn job_cost(job: &BuiltinTrackJob, start: usize, frames: usize, sample_rate: u32) -> f64 {
+fn job_cost(
+    job: &BuiltinTrackJob,
+    window: Option<&DryWindow>,
+    frames: usize,
+    sample_rate: u32,
+) -> f64 {
+    let frames = window.map_or(frames, |w| w.range.end);
+    let (start, bound) = match window {
+        Some(DryWindow {
+            range,
+            history: DryHistory::Independent { release_frames },
+        }) => (range.start, Some(*release_frames)),
+        Some(w) if w.range.is_empty() => return 0.0,
+        _ => (0, None),
+    };
     if start >= frames {
         return 0.0;
     }
     if job.performance.is_some() {
         return f64::MAX;
     }
-    let (lanes, release) = job.work_shape(sample_rate);
+    let (lanes, nominal) = job.work_shape(sample_rate);
+    let release = bound.unwrap_or(nominal);
     let mut held = HashMap::new();
     let end = frames as u64;
     let mut voice_samples = 0_u64;
@@ -130,7 +145,10 @@ struct NoteWorkPoint {
     replay: u128,
 }
 
-struct NoteWork(Vec<NoteWorkPoint>);
+struct NoteWork {
+    points: Vec<NoteWorkPoint>,
+    release_frames: u64,
+}
 
 impl NoteWork {
     // The optional split planner holds one event edge and at most one work
@@ -139,7 +157,8 @@ impl NoteWork {
 
     fn new(job: &BuiltinTrackJob, end: usize, release: u64) -> Self {
         // Independent admission already excludes overlapping equal keys. The
-        // cost model retains released voices for the nominal envelope duration.
+        // last release tick can fall after the nominal duration. Cutting one
+        // frame early forces the next task to replay the entire note.
         let mut held = HashMap::new();
         let mut edges = Vec::with_capacity(job.events.len());
         for event in job
@@ -197,12 +216,15 @@ impl NoteWork {
             });
             previous = frame;
         }
-        Self(points)
+        Self {
+            points,
+            release_frames: release,
+        }
     }
 
     fn at(&self, frame: usize) -> (u128, u128) {
-        let after = self.0.partition_point(|point| point.frame <= frame);
-        self.0[..after].last().map_or((0, 0), |point| {
+        let after = self.points.partition_point(|point| point.frame <= frame);
+        self.points[..after].last().map_or((0, 0), |point| {
             let elapsed = point.active * (frame - point.frame) as u128;
             (point.integral + elapsed, point.replay + elapsed)
         })
@@ -217,12 +239,12 @@ impl NoteWork {
         let (end, _) = self.at(range.end);
         let work = end - start + replay;
         let first = self
-            .0
+            .points
             .partition_point(|point| point.frame < range.start + minimum);
         let past = self
-            .0
+            .points
             .partition_point(|point| point.frame <= range.end - minimum);
-        let candidates = &self.0[first..past];
+        let candidates = &self.points[first..past];
         let mut best = None;
         // Probe boundaries near a fixed grid in voice work. Dense note
         // programs cannot turn each recursive split into another full scan.
@@ -277,7 +299,9 @@ impl NoteWork {
                 job,
                 window: Some(DryWindow {
                     range,
-                    history: DryHistory::Independent,
+                    history: DryHistory::Independent {
+                        release_frames: self.release_frames,
+                    },
                 }),
                 work: (end - start + replay) as f64 * lanes as f64,
             });
@@ -304,14 +328,14 @@ fn tasks(
         let parts = (share.round() as usize).min(workers);
         if let Some(DryWindow {
             range,
-            history: DryHistory::Independent,
+            history: DryHistory::Independent { release_frames },
         }) = window
             && parts > 1
             && job.events.len() <= NoteWork::MAX_EDGES
             && range.len() >= crate::render_memory::BLOCK_FRAMES * 2
         {
-            let (lanes, release) = job.work_shape(sample_rate);
-            NoteWork::new(job, range.end, release).partition(
+            let (lanes, _) = job.work_shape(sample_rate);
+            NoteWork::new(job, range.end, *release_frames).partition(
                 range.clone(),
                 parts.min(range.len() / crate::render_memory::BLOCK_FRAMES),
                 index,
@@ -371,11 +395,7 @@ pub(super) fn render_builtin_tracks_parallel(
         .iter()
         .map(|job| {
             let span = source_windows.and_then(|lanes| lanes[job.index].as_ref());
-            let end = span.map_or(total_samples, |s| s.range.end);
-            let start = span
-                .filter(|w| matches!(w.history, DryHistory::Independent) || w.range.is_empty())
-                .map_or(0, |w| w.range.start);
-            job_cost(job, start, end, sample_rate)
+            job_cost(job, span, total_samples, sample_rate)
         })
         .collect();
     let tasks = tasks(
@@ -978,7 +998,7 @@ fn job_cost_counts_held_voices_and_clips_release_to_the_requested_end() {
         performance: None,
     };
     let (lanes, _) = SynthPatch::oscillator_work_shape(&job.params);
-    let cost = |job: &BuiltinTrackJob, frames| job_cost(job, 0, frames, 8000) / lanes as f64;
+    let cost = |job: &BuiltinTrackJob, frames| job_cost(job, None, frames, 8000) / lanes as f64;
     assert_eq!(cost(&job, 3000), 6000.0);
     job.events.push(off.clone());
     assert_eq!(cost(&job, 3000), 5000.0);
@@ -987,9 +1007,22 @@ fn job_cost_counts_held_voices_and_clips_release_to_the_requested_end() {
     assert_eq!(cost(&job, 3000), 4000.0);
 
     job.events.remove(0);
-    let window = |start| job_cost(&job, start, 3000, 8000) / lanes as f64;
-    assert_eq!(window(1500), 2000.0);
-    assert_eq!(window(2000), 0.0);
+    let window = |start| {
+        job_cost(
+            &job,
+            Some(&DryWindow {
+                range: start..3000,
+                history: DryHistory::Independent {
+                    release_frames: 1001,
+                },
+            }),
+            3000,
+            8000,
+        ) / lanes as f64
+    };
+    assert_eq!(window(1500), 2001.0);
+    assert_eq!(window(2000), 2001.0);
+    assert_eq!(window(2001), 0.0);
     assert_eq!(window(3000), 0.0);
 }
 
@@ -1038,7 +1071,9 @@ fn audition_partitions_restore_live_voices_before_crossing_the_next_chord() {
     let range = 751..48_000;
     let windows = [Some(DryWindow {
         range: range.clone(),
-        history: DryHistory::Independent,
+        history: DryHistory::Independent {
+            release_frames: 1001,
+        },
     })];
     let overlapping = jobs(&[(0, 40_000, 60), (20_000, 46_000, 64)]);
     let unsplit = tasks(&overlapping, Some(&windows), &[1.0], 3, rate);
@@ -1062,15 +1097,15 @@ fn audition_partitions_restore_live_voices_before_crossing_the_next_chord() {
     assert_eq!(split.len(), 3);
     assert_eq!(
         split[0].window.as_ref().map(|w| w.range.clone()),
-        Some(range.start..18_000)
+        Some(range.start..18_001)
     );
     assert_eq!(
         split[1].window.as_ref().map(|w| w.range.clone()),
-        Some(18_000..27_000)
+        Some(18_001..27_001)
     );
     assert_eq!(
         split[2].window.as_ref().map(|w| w.range.clone()),
-        Some(27_000..range.end)
+        Some(27_001..range.end)
     );
     let render = |workers: usize, compact: bool| {
         render_builtin_tracks_parallel(

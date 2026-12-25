@@ -55,7 +55,7 @@ mod warp_attribution;
 #[cfg(test)]
 mod warp_laws;
 mod warp_mod;
-pub use note_window::try_render_note_window;
+pub use note_window::{NoteProgramBounds, try_render_note_window};
 pub use preview::{
     DEFAULT_PREVIEW_SAMPLES, MAX_PREVIEW_SAMPLES, PREVIEW_NOTE, PREVIEW_PREROLL,
     PREVIEW_SAMPLE_RATE, WaveformPreview, WaveformPreviewer, waveform_preview,

@@ -253,8 +253,11 @@ without a reusable result can then ask the prepared graph for input windows.
    includes attacks for voices sounding across the start of a window and
    excludes notes whose releases ended before it. The scheduler compares
    the larger partition workload with the cost of leaving the job intact.
-   It counts the attacks that would run twice. It bounds its planning
-   scratch to one lane of up to 8,192 messages. Larger lanes stay intact.
+   It counts the attacks that would run twice. The source planner carries
+   the synth’s release bound into job ranking and every split. A cut on
+   the nominal release time can still catch the final envelope tick and
+   force the next job to reconstruct a whole chord. The scheduler limits
+   planning scratch to one lane of up to 8,192 messages. Larger lanes stay intact.
    For a dry mono synth the scheduler keeps a connected phrase together.
    A glide can cross a note boundary, so the polyphonic split estimate does
    not apply. Disjoint requests at the end and start of repeated phrases
