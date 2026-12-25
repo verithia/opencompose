@@ -186,11 +186,8 @@ fn waiting_for_archive(path: &Path, now: SystemTime) -> Result<bool, String> {
     if now.duration_since(modified).unwrap_or_default() < HANDOFF_WINDOW {
         return Ok(true);
     }
-    match fs::remove_file(marker) {
-        Ok(()) => Ok(false),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(scratch_error(error)),
-    }
+    remove_if_present(&marker).map_err(scratch_error)?;
+    Ok(false)
 }
 
 pub(crate) fn scratch_dir() -> Result<PathBuf, String> {
@@ -291,7 +288,7 @@ fn make_room(dir: &Path, cap: u64, bytes: u64) -> Result<(), String> {
                 .or_else(|| name.strip_suffix(".part.grid.json"))
             && owned_render(Path::new(output))
         {
-            fs::remove_file(&path).map_err(scratch_error)?;
+            remove_if_present(&path).map_err(scratch_error)?;
             continue;
         }
         if let Some(wav) = path
@@ -304,7 +301,7 @@ fn make_room(dir: &Path, cap: u64, bytes: u64) -> Result<(), String> {
             && owned_render(Path::new(wav))
             && !dir.join(wav).is_file()
         {
-            fs::remove_file(&path).map_err(scratch_error)?;
+            remove_if_present(&path).map_err(scratch_error)?;
             continue;
         }
         if !owned_render(&path) {
@@ -353,15 +350,18 @@ fn owned_render(path: &Path) -> bool {
     }) && parts.next().is_none()
 }
 
-fn remove_render(path: &Path) -> io::Result<()> {
-    for file in [path.to_path_buf(), crate::render_grid::sidecar_path(path)] {
-        if let Err(error) = fs::remove_file(file)
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            return Err(error);
-        }
+// An archive reader can release a handoff and the owner can discard its
+// output between the directory scan and cleanup. Only absence is success.
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
-    Ok(())
+}
+
+fn remove_render(path: &Path) -> io::Result<()> {
+    remove_if_present(path)?;
+    remove_if_present(&crate::render_grid::sidecar_path(path))
 }
 
 fn scratch_error(error: io::Error) -> String {
@@ -436,6 +436,29 @@ mod tests {
         let next = ScratchRender::reserve_in(&dir, 100, 60, Duration::ZERO).unwrap();
         assert!(!stage.exists());
         drop(next);
+    }
+
+    #[test]
+    fn scratch_cleanup_accepts_an_already_released_file_but_propagates_other_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("audition-10-9-8.wav");
+        let grid = crate::render_grid::sidecar_path(&wav);
+        let marker = handoff_path(&wav);
+        fs::write(&grid, []).unwrap();
+        fs::write(&marker, []).unwrap();
+        // Take the same directory snapshot as an eviction pass, then let
+        // the owner release both files before the pass reaches them.
+        let seen: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(seen.len(), 2);
+        fs::remove_file(&marker).unwrap();
+        remove_render(&wav).unwrap();
+        for path in seen {
+            remove_if_present(&path).unwrap();
+        }
+        assert!(remove_if_present(dir.path()).is_err());
     }
 
     #[test]
