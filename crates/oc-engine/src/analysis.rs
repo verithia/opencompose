@@ -4646,16 +4646,22 @@ mod tests {
                         assert_eq!(components[key].get("term"), Some(&serde_json::Value::Null));
                     }
                 }
-                if frames < 16_384 {
-                    assert_eq!(
-                        third["bands"][0]["delta"].get("value"),
-                        Some(&serde_json::Value::Null)
-                    );
-                    // The compatibility payload still carries its numeric placeholder.
-                    assert_eq!(wire["third_octave"]["delta_db"][0], 0.0);
-                } else {
-                    let delta = third["bands"][0]["delta"]["value"].as_f64().unwrap();
-                    assert!((delta + 6.0206).abs() < 0.01);
+                for (index, band) in third["bands"].as_array().unwrap().iter().enumerate() {
+                    let delta = &band["delta"];
+                    // At 44.1 kHz the upper edge of the 20 kHz band exceeds Nyquist.
+                    if rate == 44_100 && index == 29 {
+                        assert_eq!(delta["reason"], "partial_band");
+                        assert_eq!(delta.get("value"), Some(&serde_json::Value::Null));
+                    } else if frames < 16_384 {
+                        assert_eq!(delta["valid"], false);
+                        assert_eq!(delta["reason"], "insufficient_frames");
+                        assert_eq!(delta.get("value"), Some(&serde_json::Value::Null));
+                        // Only the compatibility payload carries numeric placeholders.
+                        assert_eq!(wire["third_octave"]["delta_db"][index], 0.0);
+                    } else {
+                        assert_eq!(delta["valid"], true, "rate={rate} band={index}");
+                        assert!((delta["value"].as_f64().unwrap() + 6.0206).abs() < 0.01);
+                    }
                 }
                 if frames < 2_048 {
                     for key in ["spectral", "lsd"] {
