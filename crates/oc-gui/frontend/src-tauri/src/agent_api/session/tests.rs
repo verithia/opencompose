@@ -3976,6 +3976,108 @@ fn a_replacement_workspace_does_not_inherit_the_session_attachment() {
 }
 
 #[test]
+fn measurement_validity_survives_terminal_analysis_of_retained_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let revision = rig.revision();
+    let wav = dir.path().join("short.wav");
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 48_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(&wav, spec).unwrap();
+    for frame in 0..9_600 {
+        let sample = (frame % 160 - 80) as i16 * 32;
+        writer.write_sample(sample).unwrap();
+        writer.write_sample(sample).unwrap();
+    }
+    writer.finalize().unwrap();
+
+    let attached = rig.call(
+        "attach",
+        "audio_reference_attach",
+        json!({"path": "short.wav"}),
+    );
+    assert_eq!(attached["ok"], true, "{attached}");
+    let source_render = &attached["result"]["source_render"];
+    let format = &attached["result"]["source_render_format"];
+    let analysis = rig.call("analyze", "audio_analyze", json!({"path": source_render}));
+    assert_eq!(analysis["ok"], true, "{analysis}");
+    let result = &analysis["result"];
+    assert_eq!(result["sample_rate"], format["sample_rate"]);
+    assert_eq!(result["channels"], format["channels"]);
+    assert_eq!(
+        result["measurement_validity"]["schema"],
+        "oc.audio_measurement_validity.v1"
+    );
+    assert_eq!(
+        result["measurement_validity"]["pcm_frames"],
+        format["frames"]
+    );
+    assert_eq!(
+        result["measurement_validity"]["metrics"]["octave"]["reason"],
+        "insufficient_frames"
+    );
+
+    let compared = rig.call(
+        "compare",
+        "audio_compare",
+        json!({"reference": source_render, "candidate": source_render}),
+    );
+    assert_eq!(compared["ok"], true, "{compared}");
+    let result = &compared["result"];
+    assert_eq!(
+        result["measurement_validity"]["aligned_pcm_frames"],
+        format["frames"]
+    );
+    assert_eq!(
+        result["measurement_validity"]["metrics"]["third_octave"]["reason"],
+        "insufficient_frames"
+    );
+    assert!(result["score"]["value"].is_number());
+    assert_eq!(result["level"]["delta"]["rms_dbfs"], 0.0);
+    assert!(result.get("valid").is_none());
+
+    let pair = json!({"reference": source_render, "candidate": source_render});
+    for (key, value) in [
+        ("listen", json!(true)),
+        ("listening_only", json!(true)),
+        ("channel", json!("mono")),
+        ("clip_sample_rate", json!(16_000)),
+    ] {
+        let mut forbidden = pair.clone();
+        forbidden[key] = value;
+        assert_eq!(
+            rig.call(key, "audio_compare", forbidden)["code"],
+            "unavailable"
+        );
+    }
+
+    let mut invalid = pair.clone();
+    invalid["reference_start"] = json!(-0.1);
+    invalid["duration"] = json!(0.1);
+    let refusal = rig.call("invalid-range", "audio_compare", invalid);
+    assert_eq!(refusal["code"], "tool_failed", "{refusal}");
+    assert_eq!(refusal["stage"], "analysis", "{refusal}");
+    assert!(refusal.get("result").is_none());
+
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = Rig::new(other_dir.path(), true, None);
+    assert_eq!(
+        other.call("other-session", "audio_compare", pair.clone())["code"],
+        "archive"
+    );
+    fs::remove_file(source_render.as_str().unwrap()).unwrap();
+    assert_eq!(
+        rig.call("expired", "audio_compare", pair)["code"],
+        "archive"
+    );
+    assert_eq!(rig.revision(), revision);
+}
+
+#[test]
 fn retained_audition_reports_file_geometry_and_compares_to_a_48k_reference() {
     use base64::Engine as _;
 
@@ -4050,6 +4152,21 @@ fn retained_audition_reports_file_geometry_and_compares_to_a_48k_reference() {
     assert_eq!(compared["ok"], true, "{compared}");
     assert_eq!(compared["result"]["comparison_sample_rate"], 48_000);
     assert_eq!(compared["result"]["candidate_source_sample_rate"], 44_100);
+    let validity = &compared["result"]["measurement_validity"];
+    let candidate_geometry = &validity["candidate"];
+    assert_eq!(candidate_geometry["sample_rate_hz"], 44_100);
+    assert_eq!(candidate_geometry["pcm_frames"], 11_025);
+    assert_eq!(candidate_geometry["comparison_sample_rate_hz"], 48_000);
+    assert_eq!(candidate_geometry["nyquist_ceiling_hz"], 22_050.0);
+    assert_eq!(
+        candidate_geometry.get("source_bandwidth_hz"),
+        Some(&Value::Null)
+    );
+    for source in [&validity["reference"], candidate_geometry] {
+        let start = source["aligned_start_frame"].as_u64().unwrap();
+        let end = source["aligned_end_frame_exclusive"].as_u64().unwrap();
+        assert_eq!(validity["aligned_pcm_frames"], end - start);
+    }
     assert_eq!(compared["result"]["window"]["reference_start_s"], 0.25);
     assert_eq!(compared["result"]["window"]["candidate_start_s"], 0.0);
     assert!(

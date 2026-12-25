@@ -991,7 +991,7 @@ mod tests {
     #[test]
     fn audition_and_listen_teaches_the_assisted_separation_path() {
         let skill = read("audition-and-listen").expect("the bundled skill reads");
-        assert_eq!(skill.version, 11);
+        assert_eq!(skill.version, 12);
         assert!(
             skill.tools.contains(&"separate_stems".to_owned()),
             "{:?}",
@@ -1010,6 +1010,10 @@ mod tests {
             "vocals/accompaniment",
             "neither promises a dry vocal",
             "16 kHz mono cannot certify",
+            "source_render_format",
+            "measurement_validity",
+            "per-band coverage",
+            "eligible weight",
             "failed stage explicitly",
         ] {
             assert!(skill.body.contains(anchor), "the body lost {anchor:?}");

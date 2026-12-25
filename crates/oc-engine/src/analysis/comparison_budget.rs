@@ -382,15 +382,23 @@ mod tests {
             .fold(0.0_f64, |peak, sample| peak.max(sample.abs()))
             * 0.5;
         let peak = fft
-            .band_peak(&source, 20.0, 120.0, Default::default())
+            .band_peak(
+                &source,
+                &crate::analysis::BodyFft::band_bins(source.sample_rate, frames, [20.0, 120.0]),
+                Default::default(),
+            )
             .unwrap();
         assert!(
             (peak - expected_peak).abs() < 1e-12,
             "{peak} vs {expected_peak}"
         );
         assert!(
-            fft.band_peak(&source, 120.0, 2000.0, Default::default())
-                .unwrap()
+            fft.band_peak(
+                &source,
+                &crate::analysis::BodyFft::band_bins(source.sample_rate, frames, [120.0, 2000.0]),
+                Default::default()
+            )
+            .unwrap()
                 < 1e-12
         );
     }

@@ -1,4 +1,4 @@
-# Identifiers that look like tool names but are not tools.
+# Identifiers outside the shared tool registry.
 # scripts/check-docs.sh scans all book chapters for snake_case code spans and
 # requires each one to be a tool in the identity table or listed here with a reason.
 # One identifier per line; text after the identifier is a comment.
@@ -82,6 +82,7 @@ project_resources                        Rust module, not an agent tool
 project_unavailable                      Terminal session startup error code
 project_unsaved                          Sample download refusal code, not an agent tool
 read_plugin_state                        Tauri command, not a published agent tool
+read_toolcall                            Result pager advertised by the panel agent loop
 render_builtin_project                   Internal rendering helper, not an agent tool
 render_builtin_tracks_parallel           Internal rendering helper, not an agent tool
 render_cache                             Rust module, not an agent tool

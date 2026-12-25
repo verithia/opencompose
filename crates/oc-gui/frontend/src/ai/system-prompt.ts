@@ -68,11 +68,24 @@ const AREA_LABELS: Record<string, string> = {
 const AREA_NOTES: Record<string, string> = {
   project: "Pass the current revision as expected_revision when the tool requests it. In an open batch, reuse its base revision for every edit.",
   render: "render_range writes [start,end) seconds or start_bar/end_bar (max 600 s). Optional tracks are zero-based rows. Optional stems. Keep paths exact. audition_range defaults to a 16 kHz mono clip. Override channel/clip_sample_rate within limits. Use duration_s to fetch the rest. Path keeps full rate.",
-  analysis: "audio_analyze returns peak, true peak, RMS, LUFS, octave energy and spectral peaks; analyze_notes transcribes a rendered window into note events (start, end, MIDI, name, cents, confidence) with one monophonic detector plus a beat grid (start_beat, duration_beats, bar, suggested_duration — derive the duration token from suggested_duration, never invent it), with times relative to `start` and a chord setting polyphonic=true with only the strongest voice transcribed; the grid comes from the render's project, the tempo/time_signature arguments, a `project` path or the engine default 120 BPM 4/4, and a warning names any assumption; audio_compare returns loudness/band deltas, third-octave/MFCC/LSD shape terms, correlation, max sample difference, DTW and pitch summaries, onset strength and events/s, and an absolute score (`value` v1.3.0, `previous_value` v1.2.0); it refuses unequal lengths or sample rates unless allow_mismatch=true; `separate_stems` splits a render into low/high band stems (external demucs/spleeter when installed), its `method` says which ran, and band mode is an approximation, not a source separation.",
   transaction: "The host opens a mutation batch, commits one undo step and saves the working file when the turn ends. transaction_begin returns the base expected_revision. transaction_commit is deferred until turn end. Refused edits change nothing and leave the batch open; adapt to the error.",
   sessions: "Every turn autosaves into a saved conversation under ~/.opencompose/ai/sessions; sessions_list/load/new/rename/compact manage them, and a compacted conversation replays no tool call, provider state or signature.",
   plugin: "plugins_program_capabilities says which formats expose a native program list; plugins_programs lists a preset's programs and plugins_select_program writes one into the project. plugins_read_state returns a capped state_hex (truncated when over max_bytes); plugins_apply_state verifies format, identity and sha256, then writes it back.",
 };
+
+function analysisGuidance(tools: ToolDef[]): string {
+  const offered = new Set(tools.map(({ name }) => name));
+  const lines: string[] = [];
+  if (offered.has("audio_analyze")) lines.push("Give audio_analyze the full source render.");
+  if (offered.has("audio_compare")) lines.push("For whole files, allow_mismatch=true permits unequal rates or lengths. Read measurement_validity.score.value with eligible_weight / total_weight as coverage. The top-level score is historical.");
+  if (offered.has("audio_analyze") || offered.has("audio_compare")) {
+    lines.push("Check schema oc.audio_measurement_validity.v1. A measured zero is valid. Use numbers with valid=true, and bounds as limits. Null is unavailable. Exact deltas need comparable full bands. Without a recognized schema, support is unknown.");
+    lines.push("For truncated results, use measurement_validity_preview. Page full details with read_toolcall when offered.");
+  }
+  if (offered.has("analyze_notes")) lines.push("analyze_notes transcribes a rendered window into note events (start, end, MIDI, name, cents, confidence) with one monophonic detector plus a beat grid (start_beat, duration_beats, bar, suggested_duration). Use suggested_duration for the duration token. Times are relative to `start`. A chord sets polyphonic=true and the detector transcribes the strongest voice. The grid comes from the render's project, the tempo/time_signature arguments, a `project` path or the engine default 120 BPM 4/4. A warning names any assumption.");
+  if (offered.has("separate_stems")) lines.push("`separate_stems` splits a render into low/high band stems (external demucs/spleeter when installed), its `method` says which ran, and band mode is an approximation, not a source separation.");
+  return lines.join(" ");
+}
 
 const PROJECT_SOURCE_LIMIT = 8_000;
 
@@ -388,8 +401,8 @@ function buildToolDocs(tools: ToolDef[]): string {
     });
   const sections = areas.map((area) => {
     const names = tools.filter((tool) => tool.area === area).map(signature).join(", ");
-    const note = AREA_NOTES[area] ? `\n${AREA_NOTES[area]}` : "";
-    return `### ${AREA_LABELS[area] ?? area}\n${names}${note}`;
+    const note = area === "analysis" ? analysisGuidance(tools) : AREA_NOTES[area];
+    return `### ${AREA_LABELS[area] ?? area}\n${names}${note ? `\n${note}` : ""}`;
   });
   return `${sections.join("\n\n")}
 

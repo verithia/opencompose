@@ -1387,6 +1387,23 @@ fn handle_call(app: &AppHandle, body: &[u8]) -> (u16, String) {
 }
 
 fn handle_mcp(app: &AppHandle, body: &[u8]) -> (u16, String) {
+    handle_mcp_with(body, |name, args| {
+        let operation = next_http_operation_id();
+        emit_http_external_activity(app, None, &operation, name, args, "running", None);
+        let outcome = dispatch(app, name, args, HTTP_BATCH_OWNER);
+        let status = match &outcome {
+            Ok(val) if val["ok"] != false && val["valid"] != false => "done",
+            _ => "failed",
+        };
+        emit_http_external_activity(app, None, &operation, name, args, status, Some(&outcome));
+        outcome
+    })
+}
+
+fn handle_mcp_with(
+    body: &[u8],
+    call: impl FnOnce(&str, &Value) -> Result<Value, ToolError>,
+) -> (u16, String) {
     let value: Value = match serde_json::from_slice(body) {
         Ok(value) => value,
         Err(error) => {
@@ -1422,15 +1439,7 @@ fn handle_mcp(app: &AppHandle, body: &[u8]) -> (u16, String) {
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let operation = next_http_operation_id();
-            emit_http_external_activity(app, None, &operation, name, &args, "running", None);
-            let outcome = dispatch(app, name, &args, HTTP_BATCH_OWNER);
-            let status = match &outcome {
-                Ok(val) if val["ok"] != false && val["valid"] != false => "done",
-                _ => "failed",
-            };
-            emit_http_external_activity(app, None, &operation, name, &args, status, Some(&outcome));
-            match outcome {
+            match call(name, &args) {
                 Ok(result) => {
                     let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(true);
                     let text = match result {
@@ -2061,7 +2070,7 @@ pub fn tracks_list(state: &AppState) -> Result<Value, String> {
     Ok(json!({ "tracks": tracks, "count": tracks.len() }))
 }
 
-/// The `analyze_notes` payload: no app state, so MCP and the panel share it.
+/// The `audio_analyze` payload: no app state, so MCP and the panel share it.
 /// Analyze attached media through the same decoder as imported audio clips.
 /// Keep the existing WAV path unchanged, including its source channel count.
 pub fn audio_analyze_tool(args: &Value) -> Result<Value, String> {
@@ -2090,8 +2099,14 @@ pub(crate) fn audio_analyze_request(
         let (buffer, decoded, start) =
             read_passage_input(std::path::Path::new(&path), start, duration, 0)
                 .map_err(|error| format!("Mono fold analysis failed: {error}"))?;
-        let report = oc_engine::analysis::mono_fold_octaves(&buffer)?;
+        let oc_engine::analysis::MonoFoldReport {
+            resolution_hz,
+            floor_dbfs,
+            bands,
+            mut measurement_validity,
+        } = oc_engine::analysis::mono_fold_octaves(&buffer)?;
         let warnings = if decoded {
+            measurement_validity.mark_decoded_to_stereo();
             vec![
                 "Non-WAV media was decoded to two channels. The report describes that decoded pair.",
             ]
@@ -2102,7 +2117,8 @@ pub(crate) fn audio_analyze_request(
             "path": path,
             "window": { "start_s": start, "end_s": start + buffer.duration_s() },
             "sample_rate": buffer.sample_rate,
-            "mono_fold": report,
+            "mono_fold": { "resolution_hz": resolution_hz, "floor_dbfs": floor_dbfs, "bands": bands },
+            "measurement_validity": measurement_validity,
             "warnings": warnings,
         }));
     }
@@ -2120,7 +2136,10 @@ pub(crate) fn audio_analyze_request(
         let (buffer, decoded, start) =
             read_passage_input(std::path::Path::new(&path), start, duration, 0)
                 .map_err(|error| format!("Level analysis failed: {error}"))?;
+        let (level, mut measurement_validity) =
+            oc_engine::analysis::level_window_measurement_validity(&buffer);
         let warnings = if decoded {
+            measurement_validity.mark_decoded_to_stereo();
             vec!["Media decoded to stereo for level analysis."]
         } else {
             vec![]
@@ -2128,7 +2147,8 @@ pub(crate) fn audio_analyze_request(
         return Ok(json!({
             "path": path,
             "level_window": { "start_s": start, "end_s": start + buffer.duration_s() },
-            "level": oc_engine::analysis::level_metrics(&buffer),
+            "level": level,
+            "measurement_validity": measurement_validity,
             "sample_rate": buffer.sample_rate,
             "channels": buffer.channel_count(),
             "warnings": warnings,
@@ -2195,6 +2215,7 @@ pub(crate) fn audio_analyze_request(
         .map_err(|error| format!("analysis failed: {error}"))?;
     let mut report = oc_engine::analysis::analyze_buffer_with_peaks(&path, &buffer, top_peaks);
     if decoded_media {
+        report.measurement_validity.mark_decoded_to_stereo();
         report.warnings.push("Media decoded to stereo for analysis; channels describes the analyzed signal, not the source channel count.".into());
     }
     to_value(report).map_err(String::from)
@@ -2325,11 +2346,20 @@ pub(crate) fn audio_compare_cancellable_request(
             cancel,
         )
         .map_err(|error| format!("comparison failed: {error}"))?;
-        for (role, decoded) in [
-            ("Reference", pair.reference.decoded_to_stereo),
-            ("Candidate", pair.candidate.decoded_to_stereo),
+        for (role, input, geometry) in [
+            (
+                "Reference",
+                &pair.reference,
+                &mut report.measurement_validity.reference,
+            ),
+            (
+                "Candidate",
+                &pair.candidate,
+                &mut report.measurement_validity.candidate,
+            ),
         ] {
-            if decoded {
+            if input.decoded_to_stereo {
+                geometry.mark_channel_provenance_unknown();
                 report.warnings.push(format!("{role} media decoded to stereo for comparison; channels describes the analyzed signal, not the source channel count."));
             }
         }
@@ -5338,9 +5368,9 @@ providers:
             .join("../../../oc-engine/tests/fixtures/sf3-tone-22050.ogg");
         let dir = temp_dir("compare-compressed");
         let staged = decode_separation_input(&source, &dir).unwrap();
-        for (reference, candidate, warning) in [
-            (&source, &staged.path, "Reference"),
-            (&staged.path, &source, "Candidate"),
+        for (reference, candidate, role, warning) in [
+            (&source, &staged.path, "reference", "Reference"),
+            (&staged.path, &source, "candidate", "Candidate"),
         ] {
             let result =
                 audio_compare_tool(&json!({"reference":reference,"candidate":candidate})).unwrap();
@@ -5353,6 +5383,10 @@ providers:
                 candidate.to_string_lossy().as_ref()
             );
             assert_eq!(result["sample"]["max_abs_difference"], 0.0);
+            let geometry = &result["measurement_validity"][role];
+            assert_eq!(geometry["channel_origin"], "decoded_to_stereo");
+            assert_eq!(geometry.get("source_channels"), Some(&Value::Null));
+            assert_eq!(geometry["sample_rate_hz"], 22_050);
             assert!(result["warnings"].as_array().unwrap().iter().any(|v| {
                 v.as_str()
                     .is_some_and(|w| w.starts_with(warning) && w.contains("decoded to stereo"))
@@ -5383,6 +5417,10 @@ providers:
         .unwrap();
         assert_eq!(excerpt["sample"]["max_abs_difference"], 0.0);
         assert!(excerpt["window"]["reference_start_s"].as_f64().unwrap() > 0.0);
+        assert_eq!(
+            excerpt["measurement_validity"]["reference"]["channel_origin"],
+            "decoded_to_stereo"
+        );
         let short = dir.join("short.wav");
         write_two_tone_wav(&short, 2.0);
         assert!(audio_compare_tool(&json!({"reference":source,"candidate":short})).is_err());
@@ -5466,6 +5504,10 @@ providers:
         let full_time = started.elapsed();
         assert_eq!(result["sample"]["max_abs_difference"], 0.0);
         assert_eq!(result["reference"]["channels"], 1);
+        let validity = &result["measurement_validity"];
+        assert_eq!(validity["reference"]["sample_rate_hz"], rate);
+        assert_eq!(validity["candidate"]["sample_rate_hz"], rate);
+        assert_eq!(validity["aligned_pcm_frames"], 32_000);
         let pair = &result["listening"];
         assert_eq!(pair["status"], "matched");
         assert_eq!(pair["duration_s"], 2.0);
@@ -5493,6 +5535,7 @@ providers:
         assert_eq!(fast["window"], result["window"]);
         assert_eq!(fast["listening"], *pair);
         assert!(fast.get("alignment").is_none() && fast.get("score").is_none());
+        assert!(fast.get("measurement_validity").is_none());
         args["listen"] = json!(false);
         assert_eq!(
             audio_compare_tool(&args).unwrap_err(),
@@ -5734,6 +5777,7 @@ providers:
         });
         let report = audio_analyze_tool(&args).unwrap();
         let evidence = &report["transients"];
+        assert!(report.get("measurement_validity").is_none());
         assert_eq!(evidence["start_s"], 0.25);
         assert_eq!(evidence["end_s"], 0.5);
         let resolution = evidence["resolution_seconds"].as_f64().unwrap();
@@ -5868,8 +5912,17 @@ providers:
         assert_eq!(report["channels"], 2);
         let rms = report["level"]["rms_dbfs"].as_f64().unwrap();
         assert!((rms + 6.0206).abs() < 0.001);
+        let validity = &report["measurement_validity"];
+        assert_eq!(validity["schema"], "oc.audio_measurement_validity.v1");
+        assert_eq!(validity["pcm_frames"], 1_920);
+        assert_eq!(validity["metrics"]["rms_dbfs"]["valid"], true);
+        assert_eq!(validity["metrics"]["rms_dbfs"]["value"], rms);
+        assert!(validity["metrics"].get("octave").is_none());
         let dropout = audio_analyze_tool(&args(0.5)).unwrap();
         assert!(dropout["level"]["rms_dbfs"].as_f64().unwrap() < -100.0);
+        let dropout_rms = &dropout["measurement_validity"]["metrics"]["rms_dbfs"];
+        assert_eq!(dropout_rms["reason"], "below_floor");
+        assert_eq!(dropout_rms.get("value"), Some(&Value::Null));
         assert!(
             audio_analyze_tool(&args(0.98))
                 .unwrap_err()
@@ -5888,7 +5941,7 @@ providers:
     fn audio_analyze_mono_fold_measures_band_loss_without_level_matching() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fold.wav");
-        let rate = 48_000;
+        let rate = 44_100;
         let samples: Vec<_> = (0..2 * rate)
             .flat_map(|frame| {
                 let t = frame as f32 / rate as f32;
@@ -5906,6 +5959,30 @@ providers:
         let first = audio_analyze_tool(&args(0)).unwrap();
         let second = audio_analyze_tool(&args(1)).unwrap();
         assert_eq!(second["window"], json!({"start_s": 1.0, "end_s": 2.0}));
+        let validity = &first["measurement_validity"];
+        assert_eq!(validity["pcm_frames"], rate);
+        let fold = &validity["metrics"]["mono_fold"];
+        assert_eq!(fold["fft_size"], 16_384);
+        let high_band = fold["bands"].as_array().unwrap().last().unwrap();
+        assert_eq!(high_band["center_hz"], 16_000.0);
+        assert_eq!(high_band["delta"]["reason"], "partial_band");
+        let sub = fold["bands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|band| band["center_hz"] == 63.0)
+            .unwrap();
+        assert_eq!(sub["delta"]["reason"], "below_floor");
+        assert_eq!(sub["delta"].get("value"), Some(&Value::Null));
+        assert!(sub["delta"]["lower_bound_db"].as_f64().unwrap() > 100.0);
+        assert!(
+            first["mono_fold"]["bands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|band| { band["center_hz"] != 16_000.0 })
+        );
+        assert!(first["mono_fold"].get("measurement_validity").is_none());
         let band = |report: &Value, hz: f64| {
             report["mono_fold"]["bands"]
                 .as_array()
@@ -6088,6 +6165,7 @@ providers:
         assert_eq!(report["downbeat_confirmed"], false);
         assert_eq!(report["time_signature"], Value::Null);
         assert!(report.get("level").is_none());
+        assert!(report.get("measurement_validity").is_none());
         assert!(
             audio_analyze_tool(&json!({
                 "path": path, "beat_grid": { "start": 15, "duration": 8 }
@@ -6098,6 +6176,96 @@ providers:
     }
 
     #[test]
+    fn measurement_validity_survives_the_wav_tool_adapters() {
+        let dir = tempfile::tempdir().unwrap();
+        let reference = dir.path().join("reference.wav");
+        let candidate = dir.path().join("candidate.wav");
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut original = hound::WavWriter::create(&reference, spec).unwrap();
+        let mut quieter = hound::WavWriter::create(&candidate, spec).unwrap();
+        let mut state = 123_u32;
+        for _ in 0..9_600 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let sample = (((state >> 19) as i16) - 4_096) & !1;
+            for _ in 0..2 {
+                original.write_sample(sample).unwrap();
+                quieter.write_sample(sample / 2).unwrap();
+            }
+        }
+        original.finalize().unwrap();
+        quieter.finalize().unwrap();
+
+        let analyze_args = json!({"path": reference});
+        let compare_args = json!({"reference": reference, "candidate": candidate});
+        let analysis = audio_analyze_tool(&analyze_args).unwrap();
+        let engine = oc_engine::analysis::analyze_wav(&reference).unwrap();
+        assert_eq!(analysis, to_value(engine).unwrap());
+        assert_eq!(analysis["channels"], 2);
+        assert!(analysis.get("valid").is_none());
+        assert_eq!(analysis["measurement_validity"]["pcm_frames"], 9_600);
+        assert_eq!(
+            analysis["measurement_validity"]["metrics"]["octave"]["reason"],
+            "insufficient_frames"
+        );
+
+        let compared = audio_compare_tool(&compare_args).unwrap();
+        let engine = oc_engine::analysis::compare_wavs(
+            reference,
+            candidate,
+            oc_engine::analysis::CompareOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(compared, to_value(engine).unwrap());
+        assert_eq!(
+            compared["measurement_validity"]["aligned_pcm_frames"],
+            9_600
+        );
+        assert!(compared["score"]["value"].is_number());
+        let rms_delta = compared["level"]["delta"]["rms_dbfs"].as_f64().unwrap();
+        assert!((rms_delta + 6.0206).abs() < 0.01);
+        let third_octave = &compared["measurement_validity"]["metrics"]["third_octave"];
+        assert_eq!(third_octave["reason"], "insufficient_frames");
+        assert_eq!(
+            third_octave["bands"][0]["delta"].get("value"),
+            Some(&Value::Null)
+        );
+        assert!(compared.get("valid").is_none());
+
+        for (name, args, payload) in [
+            ("audio_analyze", &analyze_args, analysis),
+            ("audio_compare", &compare_args, compared),
+        ] {
+            let panel = crate::tool_registry::panel_tool(name).unwrap();
+            crate::tool_registry::validate_args(&panel, args).unwrap();
+
+            let mcp_request = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            });
+            let (status, response) =
+                handle_mcp_with(mcp_request.to_string().as_bytes(), |tool, args| {
+                    let id = ToolId::parse(tool).expect("registered tool");
+                    crate::agent_tools::audio_analysis::dispatch(id, args).map_err(ToolError::from)
+                });
+            assert_eq!(status, 200);
+            let response: Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(response["id"], 1);
+            let mcp = &response["result"];
+            assert_eq!(mcp["isError"], false, "{mcp}");
+            let mcp_payload: Value =
+                serde_json::from_str(mcp["content"][0]["text"].as_str().unwrap()).unwrap();
+            let http: Value = serde_json::from_str(&ok_body(payload)).unwrap();
+            assert_eq!(http["ok"], true, "{http}");
+            assert_eq!(http["result"], mcp_payload);
+        }
+    }
+
+    #[test]
     fn audio_analyze_attached_media_uses_shared_decoder_and_preserves_wav() {
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../oc-engine/tests/fixtures/sampler/tone.flac");
@@ -6105,6 +6273,13 @@ providers:
         let report = audio_analyze_tool(&json!({"path": source, "top_peaks": 0})).unwrap();
         assert_eq!(report["sample_rate"], decoded.sample_rate);
         assert_eq!(report["channels"], 2);
+        let validity = &report["measurement_validity"];
+        assert_eq!(validity["pcm_frames"], decoded.frames());
+        assert_eq!(validity["source"]["channel_origin"], "decoded_to_stereo");
+        assert_eq!(
+            validity["source"].get("source_channels"),
+            Some(&Value::Null)
+        );
         assert_eq!(
             report["duration_s"],
             decoded.frames() as f64 / f64::from(decoded.sample_rate)
@@ -7410,13 +7585,23 @@ providers:
         let analyze = crate::tool_registry::panel_tool("audio_analyze").unwrap();
         let analyze_args = json!({ "path": master.to_string_lossy() });
         crate::tool_registry::validate_args(&analyze, &analyze_args).unwrap();
-        let report = oc_engine::analysis::analyze_wav(master.to_string_lossy().as_ref()).unwrap();
-        assert_eq!(report.sample_rate, 44_100);
-        assert!((report.duration_s - 1.0).abs() < 0.01);
-        assert!(report.level.peak_dbfs.is_finite());
-        assert!(report.true_peak_dbfs.is_finite());
-        assert!(!report.spectral_peaks.peaks.is_empty());
-        assert!(report.warnings.len() < 10);
+        let report = audio_analyze_tool(&analyze_args).unwrap();
+        assert_eq!(report["sample_rate"], 44_100);
+        assert!((report["duration_s"].as_f64().unwrap() - 1.0).abs() < 0.01);
+        assert!(report["level"]["peak_dbfs"].is_number());
+        assert!(report["true_peak_dbfs"].is_number());
+        assert!(
+            !report["spectral_peaks"]["peaks"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(report["warnings"].as_array().unwrap().len() < 10);
+        assert_eq!(report["measurement_validity"]["pcm_frames"], 44_100);
+        assert_eq!(
+            report["measurement_validity"]["metrics"]["octave"]["valid"],
+            true
+        );
 
         let compare = crate::tool_registry::panel_tool("audio_compare").unwrap();
         let compare_args = json!({
@@ -7424,15 +7609,10 @@ providers:
             "candidate": rendered.stems[0].path,
         });
         crate::tool_registry::validate_args(&compare, &compare_args).unwrap();
-        let report = oc_engine::analysis::compare_wavs(
-            compare_args["reference"].as_str().unwrap(),
-            compare_args["candidate"].as_str().unwrap(),
-            oc_engine::analysis::CompareOptions::default(),
-        )
-        .unwrap();
-        assert!(report.score.value.is_finite());
-        assert!(report.score.value > 0.0);
-        assert!(report.sample.max_abs_difference >= 0.0);
+        let report = audio_compare_tool(&compare_args).unwrap();
+        assert!(report["score"]["value"].as_f64().unwrap() > 0.0);
+        assert!(report["sample"]["max_abs_difference"].as_f64().unwrap() >= 0.0);
+        assert!(report["measurement_validity"]["score"]["value"].is_number());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7949,6 +8129,7 @@ providers:
         let value = analyze_notes_tool(&json!({"path": path.to_string_lossy()})).unwrap();
         assert_eq!(value["notes"], json!([]));
         assert_eq!(value["polyphonic"], false);
+        assert!(value.get("measurement_validity").is_none());
         let warnings = value["warnings"].as_array().unwrap();
         assert_eq!(warnings.len(), 2, "{value}");
         assert!(

@@ -103,6 +103,14 @@ banded-DTW summary, pitch diagnostics, and onset/event-rate metrics.
 Whole-file comparisons require equal sample rates and frame counts by default.
 Pass `allow_mismatch: true` to allow conversion and compare the aligned overlap.
 
+In the panel, read the comparison score together with the percentage of its
+weight that the available measurements cover. Short passages can have a
+measured RMS difference with unavailable octave comparisons. Open **Raw JSON**
+for per-band coverage, exact readings and limits in `measurement_validity`.
+A measured zero means the available reading is zero. A null reading is
+unavailable. Measurement support is unknown in saved results without
+recognized validity metadata.
+
 For long files, compare passages. Set `duration` in seconds (up to 30) and
 use `reference_start` and `candidate_start` to line up the same phrase.
 Both files must contain the entire passage. The candidate is resampled to the

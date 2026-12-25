@@ -545,6 +545,47 @@ separately. A refusal leaves the requested files intact. Ask for a shorter
 passage with [audio comparison](../agent-loop.md) to reduce the work.
 Listening alone skips alignment and scoring.
 
+### Offline measurement support
+
+File analysis, level-window analysis, mono fold and A/B comparison expose
+`measurement_validity` with schema `oc.audio_measurement_validity.v1`.
+Use each reading's `valid`, nullable `value` and `reason` to distinguish a
+measured zero from missing frames, a disabled scan, a floor, or unavailable
+channel and frequency support. A bounded dB reading has a lower or upper
+bound. A comparison delta is candidate minus reference. Mono-fold loss is
+stereo minus folded mono.
+
+Source geometry records decoded frames and sample rate. Comparison geometry
+records the rate and frame count used for level measurement before alignment,
+then the actual half-open overlap on each comparison-rate stream. Read
+`nyquist_ceiling_hz` as the lower of the input and comparison Nyquist limits.
+The original source bandwidth stays unknown without provenance.
+
+FFT records give the actual size, hop, frequency resolution and count of
+complete, unpadded windows. Octave and third-octave analysis use 16,384 frames
+and an 8,192-frame hop. Log-mel, LSD and MFCC use 2,048 frames and a 512-frame
+hop. MFCC needs at least two windows and a supported cosine denominator.
+Loudness uses 400 ms and 3 s windows on the 48 kHz meter clock. The 100 ms hop
+counts complete windows independently of loudness gating. Body peak uses the
+exact-length overlap FFT, and body RMS uses the 16,384-frame windows.
+
+Band coverage records nominal and observed Hz edges and the supported fraction
+of the nominal width. A band that selects zero FFT bins has zero coverage.
+The upper bin edge is exclusive. Partial bands and floor-limited bands can
+have usable geometry while their exact values or deltas are null.
+
+The coverage score uses the historical scales and weights over eligible terms.
+`eligible_weight / total_weight` gives the fraction of weight represented.
+Body needs both exact low and mid RMS deltas. Tilt needs at least one supported,
+above-gate octave in each of its low and high groups. Third-octave shape needs
+at least two comparable bands within 60 dB of the loudest eligible band and
+centers the deltas on their median. Density can score a pair with at least
+five events per input. Two observed zero-event streams have a zero density
+score term and a null density ratio. Reported onset lag
+continues to use the 200 Hz legacy lattice. The coverage score is null with no
+eligible terms. The recorded near-silence rule pins an otherwise eligible
+aggregate to zero when either input's peak or RMS falls below −60 dBFS.
+
 ## Depends on
 
 `oc-audio`, `oc-diag`, `oc-dsl`, `oc-dsp`, `oc-synth` and optionally `oc-host`.
