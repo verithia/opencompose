@@ -121,6 +121,9 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   uses `{"bezier":[x1,y1,x2,y2]}` alongside existing string shapes. Continuous
   lanes and fades share a bounded cubic evaluator. It inverts the time
   coordinate before evaluating the value coordinate, without adding anchors.
+  `LaneCurve::linear_envelope_block` resolves a run within one unmapped
+  straight segment. It evaluates absolute sample positions with the same
+  arithmetic as individual reads, including after a seek.
   An authored seconds value uses an integer `mantissa` and a decimal `scale`.
   Above the safe JavaScript integer range the wire uses a decimal string
   `exact_mantissa` in place of the integer. This representation applies to

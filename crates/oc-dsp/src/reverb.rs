@@ -4,6 +4,7 @@
 //! their defaults leave the original Schroeder-Moorer signal path untouched.
 
 use super::AudioEffect;
+use super::audition::{RESIDUAL, settling_steps};
 use super::biquad::{BiquadFilter, FilterType};
 
 const NUM_COMBS: usize = 8;
@@ -65,6 +66,7 @@ pub struct Reverb {
     early_pos: usize,
     sample_rate: u32,
     decay_automated: bool,
+    modulation_automated: bool,
     predelay_automated: bool,
     mix_automated: bool,
 }
@@ -128,6 +130,7 @@ impl Reverb {
             early_pos: 0,
             sample_rate,
             decay_automated: false,
+            modulation_automated: false,
             predelay_automated: false,
             mix_automated: false,
         }
@@ -204,6 +207,119 @@ fn early_taps(buffer: &[f32], position: usize, taps: &[(usize, f32); 4]) -> f32 
 }
 
 impl AudioEffect for Reverb {
+    fn audition_history(&self) -> Option<u64> {
+        self.audition_history_parts()
+            .map(oc_audio::AuditionHistory::total_frames)
+    }
+
+    fn audition_history_parts(&self) -> Option<oc_audio::AuditionHistory> {
+        if self.decay_automated
+            || self.predelay_automated
+            || self.mix_automated
+            || self.modulation_automated
+        {
+            return None;
+        }
+        if self.mix == 0.0 {
+            return Some(oc_audio::AuditionHistory {
+                signal_frames: 0,
+                feedback_frames: 0,
+                gain_frames: 0,
+            });
+        }
+        let rate = f64::from(self.sample_rate);
+        let early = if self.early_late > 0.0 {
+            EARLY_LEFT
+                .into_iter()
+                .chain(EARLY_RIGHT)
+                .map(|(seconds, _)| (seconds * rate) as u64)
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let mut first_tap = early;
+        let mut late = 0;
+        if self.early_late < 1.0 {
+            let excursion = (self.modulation * MODULATION_MAX_SECONDS * rate).ceil() as u64;
+            for comb in self.combs_l.iter().chain(&self.combs_r) {
+                let tap = comb.delay as u64 + excursion;
+                first_tap = first_tap.max(tap);
+                let damping = f64::from(comb.damping);
+                let feedback = f64::from(comb.feedback);
+                let history = if damping == 1.0 || feedback == 0.0 {
+                    // With fully closed damping the zero-initialized state
+                    // cannot send signal back around the comb.
+                    tap
+                } else {
+                    let repeats = settling_steps(feedback, RESIDUAL)?;
+                    let filter = settling_steps(damping, RESIDUAL)?;
+                    tap.saturating_add(repeats.saturating_mul(tap + filter))
+                };
+                late = late.max(history);
+            }
+            let cascade =
+                |filters: &[AllpassFilter]| {
+                    filters.iter().try_fold(0_u64, |total, filter| {
+                        let repeats = settling_steps(f64::from(filter.feedback), RESIDUAL)?;
+                        Some(total.saturating_add(
+                            (filter.buffer.len() as u64).saturating_mul(1 + repeats),
+                        ))
+                    })
+                };
+            let diffusion = cascade(&self.allpass_l)?.max(cascade(&self.allpass_r)?);
+            late = late.saturating_add(diffusion);
+            first_tap = first_tap.saturating_add(diffusion);
+        }
+        let low_cut = if self.low_cut_hz > 20.0 {
+            self.low_cut[0].audition_history()?
+        } else {
+            0
+        };
+        let high_cut = if self.high_cut_hz < 20_000.0 {
+            self.high_cut[0].audition_history()?
+        } else {
+            0
+        };
+        // Only the comb feedback overlaps detector settling. The predelay,
+        // cuts and series allpass diffusers remain on the ordered path.
+        let direct = first_tap.min(early.max(late));
+        Some(oc_audio::AuditionHistory {
+            signal_frames: (self.predelay_samples as u64)
+                .saturating_add(direct)
+                .saturating_add(low_cut)
+                .saturating_add(high_cut),
+            feedback_frames: early.max(late) - direct,
+            gain_frames: 0,
+        })
+    }
+
+    fn seek_audition(&mut self, frame: u64) {
+        self.predelay_pos = (frame % self.predelay_buf_l.len() as u64) as usize;
+        self.early_pos = (frame % self.early_buf_l.len() as u64) as usize;
+        for comb in self.combs_l.iter_mut().chain(&mut self.combs_r) {
+            comb.pos = (frame % comb.buffer.len() as u64) as usize;
+        }
+        for filter in self.allpass_l.iter_mut().chain(&mut self.allpass_r) {
+            filter.pos = (frame % filter.buffer.len() as u64) as usize;
+        }
+        if self.modulation > 0.0 {
+            // An update frame arms the countdown, then the countdown consumes
+            // its full length. The next update is one frame after that.
+            let period = u64::from(MODULATION_CONTROL_SAMPLES) + 1;
+            let within_period = frame % period;
+            self.lfo_countdown = ((period - within_period) % period) as u32;
+            let increment = std::f64::consts::TAU * MODULATION_RATE_HZ
+                / f64::from(self.sample_rate)
+                * f64::from(MODULATION_CONTROL_SAMPLES);
+            self.lfo_phase = (frame.div_ceil(period) as f64 * increment) % std::f64::consts::TAU;
+            let depth = self.modulation * MODULATION_MAX_SECONDS * f64::from(self.sample_rate);
+            for (index, offset) in self.lfo_offsets.iter_mut().enumerate() {
+                *offset = depth * (self.lfo_phase + index as f64 * 0.8).sin();
+            }
+        }
+    }
+
     fn process(&mut self, buffer: &mut [f32], _sample_rate: u32) {
         let len = buffer.len();
         let wet = self.mix;
@@ -378,6 +494,7 @@ impl AudioEffect for Reverb {
     fn prepare_parameter(&mut self, name: &str) -> Option<oc_audio::PreparedParameterHandle> {
         match name {
             "decay" | "decay_seconds" => self.decay_automated = true,
+            "modulation" => self.modulation_automated = true,
             "predelay" => self.predelay_automated = true,
             "mix" => self.mix_automated = true,
             _ => {}

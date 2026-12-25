@@ -14,6 +14,8 @@ const SHARED_TAPS: usize = PHASE_TAPS - 1;
 /// Partial sums per channel in the decimator dot product.
 const DOWN_CHAINS: usize = 8;
 pub(crate) const LATENCY: usize = 16; // two 32-high-rate-sample FIR group delays / 4
+/// Oldest contributing input frame relative to the uncompensated wet output.
+pub(crate) const MAX_INPUT_LAG: usize = (2 * (TAPS - 1)) / 4;
 
 pub(crate) struct Oversampler4x {
     coefficients: [f64; TAPS],

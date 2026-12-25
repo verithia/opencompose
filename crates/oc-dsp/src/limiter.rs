@@ -20,6 +20,8 @@
 //! After graph preparation, processing allocates nothing and takes no locks.
 
 use super::AudioEffect;
+use super::audition::{RESIDUAL, settling_steps};
+use oc_audio::AuditionHistory;
 use std::collections::VecDeque;
 use std::sync::OnceLock;
 
@@ -846,6 +848,47 @@ impl Limiter {
 }
 
 impl AudioEffect for Limiter {
+    fn audition_history(&self) -> Option<u64> {
+        self.audition_history_parts()
+            .map(AuditionHistory::total_frames)
+    }
+
+    fn audition_history_parts(&self) -> Option<AuditionHistory> {
+        if self.automated_peaks.is_some() {
+            return None;
+        }
+        let (scale, program_pole) = match self.release_mode {
+            ReleaseMode::Fast => (1.0, 0.0),
+            ReleaseMode::Punch => (1.0 + PUNCH_RELEASE_SCALE, 0.0),
+            ReleaseMode::Auto => (
+                1.0 + AUTO_RELEASE_SCALE,
+                self.program
+                    .memory_decay
+                    .max(1.0 - self.program.sustain_fall),
+            ),
+            ReleaseMode::Sustain => (1.0 + SUSTAIN_RELEASE_SCALE, 1.0 - self.program.sustain_fall),
+        };
+        let release = settling_steps(self.release_coeff.powf(1.0 / scale), RESIDUAL)?;
+        // Program memory only modulates the release rate. Warm it for one
+        // time constant, while the gain envelope itself uses the −60 dB
+        // estimate for the slowest release. Long program-dependent dynamics
+        // can retain an audible difference after this audition interval.
+        let program = settling_steps(program_pole, (-1.0_f64).exp())?;
+        let true_peak = if self.true_peak {
+            // The main lookahead max window already fits in compensated
+            // latency. Keep the detector FIR, guard FIR and guard max window.
+            let filters = (TRUE_PEAK_TAPS - 1 + 2 * OUTPUT_PEAK_DELAY) as u64;
+            filters + settling_steps(self.output_peak.release_coeff, RESIDUAL)?
+        } else {
+            0
+        };
+        Some(AuditionHistory {
+            signal_frames: true_peak,
+            feedback_frames: 0,
+            gain_frames: release.max(program),
+        })
+    }
+
     fn prepare_parameter(&mut self, name: &str) -> Option<oc_audio::PreparedParameterHandle> {
         if self.automated_peaks.is_none()
             && oc_device_schema::automation::reserves_latency("limiter", name)

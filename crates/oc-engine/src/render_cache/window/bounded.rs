@@ -20,6 +20,7 @@ pub(in crate::render_cache) struct BoundedPrefix {
     audio: PrefixAudio,
     rate: u32,
     start: u64,
+    audition_start: Option<u64>,
     end: u64,
     terminal: bool,
     soundfont: PathBuf,
@@ -312,7 +313,9 @@ impl RenderCache {
                 }
                 (project.clone(), None, MASTER_TEXT_BUDGET - remaining.0)
             };
-        let full_eligible = start == 0
+        let audition_start = source.audition_plan.as_ref().map(|plan| plan.start);
+        let full_eligible = audition_start.is_none()
+            && start == 0
             && description <= PROJECT_TEXT_BUDGET
             && eligible(project, selected.as_deref());
         if dependencies.is_none() && !full_eligible && !eligible_master(project) {
@@ -345,6 +348,7 @@ impl RenderCache {
         };
         self.bounded_range = Some(BoundedRange::Rendered(Box::new(BoundedPrefix {
             project: snapshot,
+            audition_start,
             audio,
             rate,
             start,
@@ -393,7 +397,8 @@ impl RenderCache {
         {
             selected = None;
         }
-        if entry.rate != rate
+        if entry.audition_start.is_some() && !pass.audition
+            || entry.rate != rate
             || matches!(&entry.audio, PrefixAudio::Master { tracks, .. }
                 if tracks != &selected)
             || entry.soundfont != soundfont
@@ -437,6 +442,7 @@ impl RenderCache {
                     stems: Vec::new(),
                     sample_rate: rate,
                     frames: pass.frames,
+                    audition_start: entry.audition_start,
                     window: selected.as_ref().map(|_| RangeWindowPath::Snapshot),
                     tracks: selected.unwrap_or_else(|| (0..project.tracks.len()).collect()),
                     cache_hit: true,

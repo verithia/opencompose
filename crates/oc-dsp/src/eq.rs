@@ -63,6 +63,15 @@ impl ParametricEq {
 }
 
 impl AudioEffect for ParametricEq {
+    fn audition_history(&self) -> Option<u64> {
+        Some(
+            self.low
+                .audition_history()?
+                .saturating_add(self.mid.audition_history()?)
+                .saturating_add(self.high.audition_history()?),
+        )
+    }
+
     fn preserves_channel_equality(&self) -> bool {
         true
     }

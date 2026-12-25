@@ -154,6 +154,9 @@ pub struct RangeRenderOutput {
     /// Effective track selection after shared plugin-output groups are expanded.
     pub tracks: Vec<usize>,
     pub cache_hit: bool,
+    /// First mixer input frame on a bounded-history audition. Exact renders
+    /// are never derived from these samples, even on a cache hit.
+    pub audition_start: Option<u64>,
     /// How a `tracks` window was assembled; `None` for a full-mix window.
     pub window: Option<RangeWindowPath>,
 }
@@ -254,6 +257,7 @@ enum RenderScope<'a> {
     Window(&'a RangeRenderRequest),
     /// Complete origin mix with a conservative window and exact requested end.
     Prefix {
+        audition: Option<u64>,
         window: &'a RangeRenderRequest,
         end: u64,
         terminal: bool,
@@ -379,6 +383,7 @@ struct GraphMixOutput {
 
 #[derive(Clone, Copy)]
 struct RangeRenderPass<'a> {
+    audition: bool,
     request: &'a RangeRenderRequest,
     frames: usize,
     workers: crate::render_parallel::RenderWorkerOptions,
@@ -389,6 +394,7 @@ enum ScratchPurpose<'a> {
     TrackTaps(TrackTaps<'a>),
     Audio,
     Prefix {
+        audition: bool,
         start: u64,
         end: u64,
         terminal: bool,
@@ -481,6 +487,8 @@ pub struct RenderCache {
     /// Output frame origin of `master` when a spilled pass retained only the
     /// requested window instead of `0..output_total`.
     spilled_window_start: Option<u64>,
+    /// Only set on the private scratch cache of a bounded audition.
+    audition_plan: Option<crate::graph::AuditionPlan>,
     direct_widths: Vec<Option<direct_audio::Evidence>>,
     track_channel_symmetry: Vec<oc_audio::ChannelSymmetry>,
     prefix_width_inputs: Option<WidthInputs>,
@@ -587,6 +595,7 @@ impl RenderCache {
             spilled_silence: Vec::new(),
             spill_retain_window: None,
             spilled_window_start: None,
+            audition_plan: None,
             direct_widths: Vec::new(),
             track_channel_symmetry: Vec::new(),
             prefix_width_inputs: None,

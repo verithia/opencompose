@@ -1,6 +1,7 @@
 //! Stereo chorus — modulated delay with LFO.
 
 use super::AudioEffect;
+use super::audition::phase_at;
 use std::f64::consts::PI;
 
 const CENTER_MS: f64 = 7.0;
@@ -16,6 +17,7 @@ pub struct Chorus {
     depth_ms: f64, // modulation depth in ms
     mix: f64,
     sample_rate: u32,
+    rate_automated: bool,
     depth_automated: bool,
     mix_automated: bool,
 }
@@ -34,6 +36,7 @@ impl Chorus {
             depth_ms: 3.0,
             mix: 0.5,
             sample_rate,
+            rate_automated: false,
             depth_automated: false,
             mix_automated: false,
         }
@@ -58,6 +61,15 @@ impl Chorus {
 }
 
 impl AudioEffect for Chorus {
+    fn audition_history(&self) -> Option<u64> {
+        (!self.rate_automated).then(|| u64::from(self.tail_samples()))
+    }
+
+    fn seek_audition(&mut self, frame: u64) {
+        self.lfo_phase = phase_at(frame, self.rate_hz / f64::from(self.sample_rate));
+        self.write_pos = (frame % self.buf_l.len() as u64) as usize;
+    }
+
     fn process(&mut self, buffer: &mut [f32], _sample_rate: u32) {
         let sr = self.sample_rate as f64;
         let buf_len = self.buf_l.len() as f64;
@@ -114,6 +126,7 @@ impl AudioEffect for Chorus {
     }
 
     fn prepare_parameter(&mut self, name: &str) -> Option<oc_audio::PreparedParameterHandle> {
+        self.rate_automated |= name == "rate";
         self.depth_automated |= name == "depth";
         self.mix_automated |= name == "mix";
         None

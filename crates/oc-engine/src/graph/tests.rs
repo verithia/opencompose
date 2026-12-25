@@ -812,6 +812,7 @@ impl AudioEffect for RecordingEffect {
 fn recording_chain() -> (EffectChain, Arc<Mutex<Vec<SeenBlock>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let chain = EffectChain {
+        audition: None,
         ramps: Vec::new(),
         boundary: ProcessBoundary::default(),
         effects: vec![Box::new(RecordingEffect {
@@ -1173,6 +1174,7 @@ fn mapped_effect_reports_latency_without_changing_clock_blocks() {
     let project = oc_dsl::parse("@project\n  tempo: 120\n    @1:3 60\n").unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let mut chain = EffectChain {
+        audition: None,
         ramps: Vec::new(),
         boundary: ProcessBoundary::default(),
         effects: vec![Box::new(RecordingEffect {
@@ -1201,6 +1203,7 @@ fn hosted_vst3_effect_receives_split_clock_blocks() {
     let control = Arc::new(FakeControl::default());
     let instance = fake_effect_instance(&control, 2, 512);
     let mut chain = EffectChain {
+        audition: None,
         ramps: Vec::new(),
         boundary: ProcessBoundary::default(),
         effects: vec![Box::new(instance)],
@@ -1278,6 +1281,7 @@ fn the_streaming_chain_still_loads_a_stereo_insert() {
 fn effect_chain_forwards_transport_context() {
     let seen = Arc::new(Mutex::new(None));
     let mut chain = EffectChain {
+        audition: None,
         ramps: Vec::new(),
         boundary: ProcessBoundary::default(),
         effects: vec![Box::new(TransportAwareEffect {
@@ -1662,6 +1666,7 @@ fn mixer_state_patch_updates_gain_pan_and_solo_without_rebuilding_chains() {
 #[test]
 fn effect_chain_sums_reported_tails_safely() {
     let chain = EffectChain {
+        audition: None,
         ramps: Vec::new(),
         boundary: ProcessBoundary::default(),
         effects: vec![Box::new(TailEffect(128)), Box::new(TailEffect(256))],
@@ -1830,6 +1835,7 @@ fn performance_send_graph_latency_and_reset_clear_delayed_samples() {
 fn effect_chain_sums_reported_latency_safely() {
     let seen = Arc::new(Mutex::new(None));
     let chain = EffectChain {
+        audition: None,
         ramps: Vec::new(),
         boundary: ProcessBoundary::default(),
         effects: vec![
@@ -1851,6 +1857,7 @@ fn pdc_aligns_unequal_direct_track_latencies() {
         track_chains: vec![
             EffectChain::new(),
             EffectChain {
+                audition: None,
                 ramps: Vec::new(),
                 boundary: ProcessBoundary::default(),
                 effects: vec![Box::new(LatencyEffect::new(2))],
@@ -1952,6 +1959,7 @@ fn pdc_aligns_dry_and_send_return_paths() {
         "fx".to_string(),
         BusNode {
             chain: EffectChain {
+                audition: None,
                 ramps: Vec::new(),
                 boundary: ProcessBoundary::default(),
                 effects: vec![Box::new(LatencyEffect::new(2))],
@@ -2032,6 +2040,7 @@ fn nested_bus_routes_process_source_before_target_with_pdc_and_tails() {
         "room".to_string(),
         BusNode {
             chain: EffectChain {
+                audition: None,
                 ramps: Vec::new(),
                 boundary: ProcessBoundary::default(),
                 effects: vec![Box::new(LatencyEffect::new(1)), Box::new(TailEffect(10))],
@@ -2046,6 +2055,7 @@ fn nested_bus_routes_process_source_before_target_with_pdc_and_tails() {
         "glue".to_string(),
         BusNode {
             chain: EffectChain {
+                audition: None,
                 ramps: Vec::new(),
                 boundary: ProcessBoundary::default(),
                 effects: vec![Box::new(LatencyEffect::new(1)), Box::new(TailEffect(20))],
@@ -2062,6 +2072,7 @@ fn nested_bus_routes_process_source_before_target_with_pdc_and_tails() {
         track_chains: vec![EffectChain::new()],
         bus_chains: buses,
         master_chain: EffectChain {
+            audition: None,
             ramps: Vec::new(),
             boundary: ProcessBoundary::default(),
             effects: vec![Box::new(TailEffect(30))],
@@ -2203,6 +2214,7 @@ fn bus_sidechain_dependency_runs_key_before_target_and_delivers_audio() {
         "ducked".to_string(),
         BusNode {
             chain: EffectChain {
+                audition: None,
                 ramps: Vec::new(),
                 boundary: ProcessBoundary::default(),
                 effects: vec![Box::new(SidechainEffect::new(
@@ -2327,6 +2339,7 @@ fn stable_latency_plan_preserves_streaming_delay_history() {
         track_chains: vec![
             EffectChain::new(),
             EffectChain {
+                audition: None,
                 ramps: Vec::new(),
                 boundary: ProcessBoundary::default(),
                 effects: vec![Box::new(MutableLatencyEffect { latency })],
@@ -2406,6 +2419,7 @@ fn changed_effect_latency_invalidates_compensation_plan() {
         track_chains: vec![
             EffectChain::new(),
             EffectChain {
+                audition: None,
                 ramps: Vec::new(),
                 boundary: ProcessBoundary::default(),
                 effects: vec![Box::new(MutableLatencyEffect {

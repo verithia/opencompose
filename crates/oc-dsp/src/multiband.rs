@@ -18,10 +18,12 @@
 //! sustained level settles on the same reduction as `detector = peak`.
 
 use super::AudioEffect;
+use super::audition::{RESIDUAL, settling_steps};
 use super::crossover::{
     LINEAR_DELAY, LINEAR_MAX_BLOCK, MAX_BANDS, MIN_FREQ_HZ, MultibandCrossover, PhaseMode, Slope,
 };
 use super::detector::{db_to_linear, knee_excess};
+use oc_audio::AuditionHistory;
 
 /// Lowest value a band range control accepts, in dB.
 pub const MIN_RANGE_DB: f64 = -60.0;
@@ -339,6 +341,34 @@ impl Band {
         }
     }
 
+    fn audition_history(&self) -> Option<u64> {
+        let cut = self.enabled && self.range_db != 0.0 && self.ratio > 1.0;
+        let boost = self.enabled && self.range_db > 0.0 && self.ratio_below > 1.0;
+        if !cut && !boost {
+            return Some(0);
+        }
+        // These states are in dB. A tighter relative residue accounts for
+        // the detector's wide level range and conversion back to linear gain.
+        let settle = |pole| settling_steps(pole, RESIDUAL.powi(2));
+        let detector = settle(self.detector_attack.max(self.detector_release))?;
+        let mirrored = || settle(self.attack_coefficient.max(self.slow_release_coefficient));
+        let envelopes = if self.mode == DetectorMode::Peak {
+            mirrored()?
+        } else {
+            let cut_frames = if cut {
+                // The fast cut follows the part the sustained stage has not
+                // delivered yet, so those two stages must settle in series.
+                let sustained = settle(self.attack_coefficient.max(self.release_coefficient))?;
+                let transient = settle(self.fast_attack.max(self.fast_release))?;
+                sustained.saturating_add(transient)
+            } else {
+                0
+            };
+            cut_frames.max(if boost { mirrored()? } else { 0 })
+        };
+        Some(detector.saturating_add(envelopes))
+    }
+
     /// Static gain change in dB: down-compression above `threshold`, up
     /// compression below `threshold_below`, neutral in between.
     fn gain_law(&self, level_db: f64) -> f64 {
@@ -506,6 +536,7 @@ pub struct MultibandCompressor {
     in_right: Vec<f64>,
     linear_bands: Vec<f64>,
     linear_lanes: Vec<LinearLane>,
+    audition_automated: bool,
     dry_left: Vec<f64>,
     dry_right: Vec<f64>,
     dry_pos: usize,
@@ -546,6 +577,7 @@ impl MultibandCompressor {
             in_right: vec![0.0; LINEAR_MAX_BLOCK],
             linear_bands: vec![0.0; MAX_BANDS * 2 * LINEAR_MAX_BLOCK],
             linear_lanes: Vec::new(),
+            audition_automated: false,
             dry_left: vec![0.0; LINEAR_DELAY + capacity],
             dry_right: vec![0.0; LINEAR_DELAY + capacity],
             dry_pos: 0,
@@ -967,6 +999,44 @@ impl MultibandCompressor {
 }
 
 impl AudioEffect for MultibandCompressor {
+    fn audition_history(&self) -> Option<u64> {
+        self.audition_history_parts()
+            .map(AuditionHistory::total_frames)
+    }
+
+    fn audition_history_parts(&self) -> Option<AuditionHistory> {
+        if self.audition_automated
+            || self.lookahead_reserved
+            || !self.crossover.audition_mix_is_settled(self.mix)
+        {
+            return None;
+        }
+        let mut signal_frames = 0;
+        if self.mix > 0.0 {
+            let crossover = self.crossover.audition_history()?;
+            let any_solo = self.any_solo();
+            let neutral_path = !self.phase.is_linear() && self.mix < 1.0;
+            for (index, &history) in crossover[..self.band_count].iter().enumerate() {
+                if self.audible(index, any_solo) {
+                    let dynamics = self.bands[index].audition_history()?;
+                    // The reported latency already covers the whole audio
+                    // line. The detector reads ahead by this prepared tap.
+                    let needed = dynamics.saturating_sub(self.band_lookahead_frames[index] as u64);
+                    signal_frames = signal_frames.max(history.saturating_add(needed));
+                } else if neutral_path {
+                    signal_frames = signal_frames.max(history);
+                }
+            }
+        }
+        // A band's level follower depends on the split and feeds its gain
+        // followers. Keep their warm-up in order across the graph.
+        Some(AuditionHistory {
+            signal_frames,
+            feedback_frames: 0,
+            gain_frames: 0,
+        })
+    }
+
     fn prepare_block(&mut self, _max_frames: usize) -> Result<(), oc_audio::BlockPreparationError> {
         self.crossover.prepare_linear();
         Ok(())
@@ -1074,8 +1144,9 @@ impl AudioEffect for MultibandCompressor {
     fn prepare_parameter(&mut self, name: &str) -> Option<oc_audio::PreparedParameterHandle> {
         self.lookahead_reserved |=
             oc_device_schema::automation::reserves_latency("multiband", name);
+        let param = oc_device_schema::find_device("multiband")?.param(name)?;
+        self.audition_automated |= !param.static_only;
         if self.phase.is_linear()
-            && let Some(param) = oc_device_schema::find_device("multiband")?.param(name)
             && !param.static_only
             && !self
                 .linear_lanes
@@ -1231,6 +1302,144 @@ mod tests {
         compressor.set_param("slope", slope.code());
         compressor.set_param("phase_mode", phase.code());
         compressor
+    }
+
+    #[test]
+    fn audition_history_uses_fir_support_filter_targets_and_detector_lookahead() {
+        let mut linear = compressor(3, Slope::Oct24, PhaseMode::Linear);
+        let fir_history = (LINEAR_TAPS - 1 - LINEAR_DELAY) as u64;
+        assert_eq!(linear.audition_history(), Some(fir_history));
+        linear.set_param("lookahead", 12.0);
+        assert_eq!(linear.audition_history(), Some(fir_history));
+        assert_eq!(
+            linear.latency_samples(),
+            LINEAR_DELAY as u32 + linear.audio_delay() as u32
+        );
+
+        linear.set_param("band1_range", -20.0);
+        linear.set_param("band1_ratio", 4.0);
+        let delayed_detector = linear.audition_history().unwrap();
+        linear.set_param("band1_lookahead", 8.0);
+        assert_eq!(
+            linear.audition_history(),
+            Some(delayed_detector - linear.band_lookahead_frames[0] as u64)
+        );
+        linear.set_param("band1_release", 240.0);
+        assert!(linear.audition_history().unwrap() > delayed_detector);
+        linear.set_param("mix", 0.0);
+        assert_eq!(linear.audition_history(), Some(0));
+
+        let mut minimum = compressor(3, Slope::Oct48, PhaseMode::Minimum);
+        minimum.set_param("crossover_1", 170.0);
+        let first = minimum.audition_history().unwrap();
+        minimum.set_param("crossover_1", 1_700.0);
+        let second = minimum.audition_history().unwrap();
+        assert!(first > second);
+        minimum.process(&mut [0.0; 2], SR);
+        assert_eq!(minimum.audition_history(), Some(second));
+    }
+
+    #[test]
+    fn audition_history_declines_moving_crossovers_and_transient_alignment() {
+        let mut dynamic = compressor(2, Slope::Oct24, PhaseMode::Dynamic);
+        assert!(dynamic.audition_history().is_some());
+        dynamic.set_param("band_count", 1.0);
+        assert!(dynamic.audition_history().is_none());
+
+        for phase in [PhaseMode::Minimum, PhaseMode::Linear] {
+            let mut moving = compressor(3, Slope::Oct24, phase);
+            moving.process(&mut [0.0; 2], SR);
+            moving.set_param("crossover_1", 920.0);
+            assert!(moving.audition_history().is_none());
+
+            let mut automated = compressor(3, Slope::Oct24, phase);
+            let _ = automated.prepare_parameter("crossover_1");
+            assert!(automated.audition_history().is_none());
+        }
+
+        let mut bypass = compressor(2, Slope::Oct24, PhaseMode::Minimum);
+        bypass.process(&mut [0.0; 2], SR);
+        bypass.set_param("mix", 0.0);
+        assert!(bypass.audition_history().is_none());
+        bypass.reset();
+        assert_eq!(bypass.audition_history(), Some(0));
+    }
+
+    #[test]
+    fn cold_multiband_audition_warms_split_and_keyed_gain_for_the_retained_slice() {
+        const RATE: u32 = 8_000;
+        const START: usize = 10_503;
+        const OUTPUT: usize = 390;
+        for phase in [PhaseMode::Minimum, PhaseMode::Linear] {
+            for mode in [DetectorMode::Peak, DetectorMode::Programme] {
+                let construct = || {
+                    let mut effect = MultibandCompressor::new(RATE);
+                    for (param, value) in [
+                        ("phase_mode", phase.code()),
+                        ("band_count", 1.0),
+                        ("crossover_1", 170.0),
+                        ("crossover_2", 1_100.0),
+                        ("lookahead", 12.0),
+                        ("band1_lookahead", 8.0),
+                        ("band1_detector", 1.0),
+                        ("band1_threshold", -25.0),
+                        ("band1_ratio", 4.0),
+                        ("band1_range", -18.0),
+                        ("band1_release", 24.0),
+                        ("band2_threshold_below", -30.0),
+                        ("band2_ratio_below", 2.0),
+                        ("band2_range", 8.0),
+                        ("band2_release", 20.0),
+                        ("detector", mode.code()),
+                        ("detector_link", 0.31),
+                        ("mix", 0.83),
+                    ] {
+                        effect.set_param(param, value);
+                    }
+                    effect.prepare_block(257).unwrap();
+                    effect
+                };
+                let mut continuous = construct();
+                let mut cold = construct();
+                let history = cold.audition_history().unwrap() as usize;
+                let latency = cold.latency_samples() as usize;
+                let raw_start = START + history + latency;
+                let frames = raw_start + OUTPUT;
+                let mut seed = 0xa165_6c17_u32;
+                let mut reference: Vec<f32> = (0..frames * 2)
+                    .map(|sample| {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        let scale = if sample / 2 % 4211 < 3701 { 0.7 } else { 0.08 };
+                        ((seed >> 8) as f32 / 8_388_608.0 - 1.0) * scale
+                    })
+                    .collect();
+                let key: Vec<f32> = (0..frames * 2)
+                    .map(|i| if i / 2 % 2_507 < 957 { 0.53 } else { 0.04 })
+                    .collect();
+                let mut replay = reference[START * 2..].to_vec();
+                cold.seek_audition(START as u64);
+                for (block, key) in replay.chunks_mut(386).zip(key[START * 2..].chunks(386)) {
+                    cold.process_with_sidechain(block, key, RATE, None);
+                }
+                for (block, key) in reference.chunks_mut(514).zip(key.chunks(514)) {
+                    continuous.process_with_sidechain(block, key, RATE, None);
+                }
+
+                let expected = &reference[raw_start * 2..];
+                let actual = &replay[(history + latency) * 2..];
+                assert_eq!(actual.len(), expected.len());
+                assert!(expected.iter().any(|sample| sample.abs() > 0.2));
+                let error = actual
+                    .iter()
+                    .zip(expected)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0, f32::max);
+                assert!(
+                    error < 0.001,
+                    "{phase:?} {mode:?} replay differs by {error}"
+                );
+            }
+        }
     }
 
     fn configured_band(

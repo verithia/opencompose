@@ -138,6 +138,7 @@ fn unknown_builtin_live_source_and_native_performance_name_the_failed_plugin() {
             performance: Some(Vec::new()),
         }],
         BuiltinRenderContext {
+            source_windows: None,
             sample_pool: None,
             total_samples: 1024,
             start_sample: 0,
@@ -189,6 +190,7 @@ fn worker_normalization_matches_authoritative_parameters_and_exact_pcm() {
     let rendered = render_builtin_tracks_parallel(
         vec![job, other],
         BuiltinRenderContext {
+            source_windows: None,
             sample_pool: None,
             total_samples: 1600,
             start_sample: 0,
@@ -250,6 +252,7 @@ fn unsafe_normalization_cannot_enter_a_builtin_worker() {
             performance: None,
         }],
         BuiltinRenderContext {
+            source_windows: None,
             sample_pool: None,
             total_samples: 1600,
             start_sample: 0,

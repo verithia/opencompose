@@ -17,12 +17,12 @@
 //! construction and rendering are both parallel.
 
 use std::collections::BinaryHeap;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crate::interpret::MidiEvent;
-use crate::sf2::DynamicRamp;
-use crate::soundfont::SoundFontRenderer;
+use crate::sf2::{DynamicRamp, Sf2Renderer};
 
 /// A rendering task for one track.
 #[derive(Clone)]
@@ -44,6 +44,12 @@ pub struct TrackRenderJob {
 struct QueueEntry {
     job: TrackRenderJob,
     original_index: usize,
+    window: Option<Range<usize>>,
+}
+
+pub(crate) struct SoundFontPcm {
+    pub samples: Vec<f32>,
+    pub first_stereo: Option<usize>,
 }
 
 impl PartialEq for QueueEntry {
@@ -170,6 +176,34 @@ impl RenderPool {
         workers: usize,
         cancel: Option<&crate::render_cancel::CancelToken>,
     ) -> Result<Vec<Vec<f32>>, String> {
+        let jobs = jobs.into_iter().map(|job| (job, None)).collect();
+        self.render_windows_with_workers(jobs, workers, cancel)
+            .map(|tracks| {
+                tracks
+                    .into_iter()
+                    .map(|track| {
+                        debug_assert!(track.first_stereo.is_none());
+                        track.samples
+                    })
+                    .collect()
+            })
+    }
+
+    #[cfg(feature = "plugin-host")]
+    pub(crate) fn render_track_windows_with_cancel(
+        &self,
+        jobs: Vec<(TrackRenderJob, Option<Range<usize>>)>,
+        cancel: Option<&crate::render_cancel::CancelToken>,
+    ) -> Result<Vec<SoundFontPcm>, String> {
+        self.render_windows_with_workers(jobs, self.worker_options.workers(), cancel)
+    }
+
+    fn render_windows_with_workers(
+        &self,
+        jobs: Vec<(TrackRenderJob, Option<Range<usize>>)>,
+        workers: usize,
+        cancel: Option<&crate::render_cancel::CancelToken>,
+    ) -> Result<Vec<SoundFontPcm>, String> {
         if jobs.is_empty() {
             return Ok(vec![]);
         }
@@ -179,15 +213,16 @@ impl RenderPool {
 
         // Priority queue: longest job first (heuristic for minimizing total time)
         let mut heap = BinaryHeap::new();
-        for (i, job) in jobs.into_iter().enumerate() {
+        for (i, (job, window)) in jobs.into_iter().enumerate() {
             heap.push(QueueEntry {
                 job,
                 original_index: i,
+                window,
             });
         }
         let queue = Arc::new(Mutex::new(heap));
 
-        let results: Arc<Vec<Mutex<Option<Vec<f32>>>>> =
+        let results: Arc<Vec<Mutex<Option<SoundFontPcm>>>> =
             Arc::new((0..n).map(|_| Mutex::new(None)).collect());
 
         // Track init errors from workers
@@ -221,36 +256,51 @@ impl RenderPool {
                             // its internal clock into unrelated tracks, making
                             // output depend on worker scheduling. A fresh instance
                             // is bounded to one per active worker, not all jobs.
-                            let mut renderer = match SoundFontRenderer::new(sr, &sf) {
+                            let mut renderer = match Sf2Renderer::new(sr, &sf) {
                                 Ok(r) => r,
                                 Err(e) => {
                                     init_errors.lock().unwrap().push(e);
                                     return;
                                 }
                             };
-                            renderer.set_cancel_token(worker_cancel.clone());
                             renderer.enable_drum_channel();
                             renderer.set_output(entry.job.output_gain_db, entry.job.output_pan);
                             renderer.set_dynamic_layers(entry.job.dynamic_layers);
-                            renderer.set_dynamic_ramps(entry.job.dynamic_ramps.clone());
-                            let buf = match renderer.try_render_events(
-                                &entry.job.events,
-                                entry.job.total_duration_seconds,
-                            ) {
-                                Ok(buf) => {
+                            renderer.set_dynamic_ramps(entry.job.dynamic_ramps);
+                            let rendered = if let Some(window) = entry.window {
+                                renderer.try_render_window_with_cancel(
+                                    &entry.job.events,
+                                    entry.job.total_duration_seconds,
+                                    window,
+                                    worker_cancel.as_ref(),
+                                )
+                            } else {
+                                renderer
+                                    .try_render_events_with_cancel(
+                                        &entry.job.events,
+                                        entry.job.total_duration_seconds,
+                                        worker_cancel.as_ref(),
+                                    )
+                                    .map(|samples| (samples, None))
+                            };
+                            let pcm = match rendered {
+                                Ok((samples, first_stereo)) => {
                                     crate::stage_log::push_worker_track(
                                         "soundfont track",
                                         entry.job.track_index,
                                         started,
                                     );
-                                    buf
+                                    SoundFontPcm {
+                                        samples,
+                                        first_stereo,
+                                    }
                                 }
                                 Err(error) => {
                                     init_errors.lock().unwrap().push(error);
                                     return;
                                 }
                             };
-                            *results[entry.original_index].lock().unwrap() = Some(buf);
+                            *results[entry.original_index].lock().unwrap() = Some(pcm);
                         }
                         None => break,
                     }
@@ -293,7 +343,7 @@ impl RenderPool {
         }
 
         // Collect results — all slots should be filled since workers didn't panic
-        let output: Result<Vec<Vec<f32>>, String> = results
+        results
             .iter()
             .enumerate()
             .map(|(i, cell)| {
@@ -304,9 +354,7 @@ impl RenderPool {
                     )
                 })
             })
-            .collect();
-
-        output
+            .collect()
     }
 }
 

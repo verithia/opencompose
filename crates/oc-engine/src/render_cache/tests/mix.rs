@@ -110,6 +110,7 @@ fn parallel_builtin_tracks_are_deterministic_and_faster() {
     let parallel = super::render_builtin_tracks_parallel(
         jobs.clone(),
         BuiltinRenderContext {
+            source_windows: None,
             sample_pool: None,
             total_samples,
             start_sample: 0,

@@ -148,6 +148,10 @@ a probe ahead of its voice. The synth can defer applying that calibration
 until the final gain stage. Both paths use the same preset cache.
 
 Track gain runs before the engine measures pan width over the complete signal.
+A single linear gain lane can resolve both anchors once per block through
+`LaneCurve::linear_envelope_block`. Blocks across jumps, clip boundaries,
+or overlapping lanes use the sample evaluator. Live touch keeps its
+arbitration and timing on both audible and silent blocks.
 The same graph then replays the staged sources in order, including silent
 blocks. Mixer automation, sidechains, delay compensation and tails advance
 on the project clock. Hosted inserts stay on their processing thread through
@@ -159,15 +163,14 @@ their stricter checks for static, silence-preserving inserts.
 The spool omits runs of digital silence at least one block long and restores
 their positions on read. A cold full-mix audition can use the same pass
 through the requested end and the latency guard. The elapsed fraction of
-the song alone never forces a full export. A history-dependent bus still
-needs its earlier input from frame zero. An audition ending at the final
-authored event can stop after the latency guard if the engine proves that
-the complete render would contain those frames. The cache can retain that
-prefix for earlier requests. It cannot serve as a finished master with
-tails. Unproved widths, external state or a request into the tail can
-still require the complete render.
-CLI stem exports can spool the grouped
-taps from that block pass.
+the song alone never forces a full export. When the graph cannot bound a
+processor’s history, it retains the input from frame zero. An audition
+ending at the final authored event can stop after the latency guard if
+the engine proves that the complete render would contain those frames.
+The cache can retain that prefix for earlier requests. It cannot serve
+as a finished master with tails. Unproved widths, external state or a
+request into the tail can still require the complete render. CLI stem
+exports can spool the grouped taps from that block pass.
 The publisher reads one stem at a time and stages the complete set before
 replacing any export files.
 
@@ -208,6 +211,46 @@ capture leaves the previous entry intact. Portable voice documents use
 sibling sample names. Hosted inserts keep their plugin identity and inline
 state, with availability checked by the receiving host. External sidechain
 routes and local insert state files cannot travel in a standalone copy.
+
+## Cold mix auditions
+
+An implicit listening request can use `RenderCache::render_audition_range`.
+The request still names absolute output frames. The renderer prepares the
+same source lanes, routing plan and mixer as an offline export. A full mix
+without a reusable result can then ask the prepared graph for input windows.
+
+1. Convert the requested output to the graph clock using master latency.
+   Walk the prepared bus and key orders backwards. Each output collects the
+   union of its downstream demands, including sends and enabled key inputs.
+   Alignment delays shift both ends of a window. A lookahead processor can
+   consume input through the last requested output frame.
+2. Keep separate deadlines for the first tap, the complete echo train and
+   detector warm-up. Compensated delays and finite taps shift all deadlines.
+   Feedback repeats add along the signal path. Gain detectors can settle as
+   upstream or downstream feedback loops fill. Each prepared processor
+   supplies its own estimate.
+   A decaying state can leave a small residual relative to playing from zero.
+3. Intersect the source windows with the placement lifetimes. Repeated dry
+   instruments can share overlapping regions on the owner's clock, including
+   a trailing release after the last note-off. Independent note programs can
+   split at note boundaries on the existing worker queue. The work estimate
+   includes attacks for voices sounding across the start of a window and
+   excludes notes whose releases ended before it.
+   The renderer restores the voices crossing each boundary and joins the
+   samples in chronological order. SoundFont playback keeps its original
+   controller clock and width witness when retaining a shorter buffer.
+4. Feed the existing block scheduler at the earliest required input. Delay
+   lines continue through silence, and each insert runs only over its own
+   execution interval. A bounded spool charges its resident reservation to
+   every source batch and the mixer. Larger inputs spill to scratch storage.
+
+`audition_start_s` reports the first mixer frame in seconds when this plan
+runs. Individual sources can still need earlier note history. Only retained
+output is reusable, and an exact request cannot read a bounded audition.
+Explicit exports, isolated returns, stems and unproved graphs use the exact
+path. A hosted source, a source insert outside the mixer, unsupported
+automation or a processor without a history estimate can require origin
+replay. The offline planner leaves real-time playback unchanged.
 
 ## Offline graph execution
 

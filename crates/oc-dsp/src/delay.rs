@@ -9,6 +9,7 @@ use oc_device_schema::delay::{
 };
 
 use super::AudioEffect;
+use crate::audition::{RESIDUAL, settling_steps};
 use crate::biquad::{BiquadCoefficients, BiquadState, FilterType};
 
 const MAX_FEEDBACK: f64 = 0.95;
@@ -175,6 +176,21 @@ impl StereoDelay {
         (1e-5_f64.ln() / radius.ln()).ceil() as u32
     }
 
+    fn longest_tap(&self) -> u32 {
+        if self.tempo_sync || self.tail_automation.timing {
+            // A tempo change can drive either tap to the prepared cap.
+            (self.buf_l.len() - 2) as u32
+        } else {
+            // Account for the older sample when the fractional tap is enabled.
+            let longest = self.delay_samples_l.max(self.delay_samples_r);
+            if self.interpolate || self.tail_automation.interpolate {
+                longest.ceil() as u32
+            } else {
+                longest as u32
+            }
+        }
+    }
+
     fn process_block(&mut self, buffer: &mut [f32], transport: Option<&PluginTransport>) {
         let max_len = self.buf_l.len();
         let mix = self.mix as f32;
@@ -227,6 +243,48 @@ impl StereoDelay {
 }
 
 impl AudioEffect for StereoDelay {
+    fn audition_history_parts(&self) -> Option<oc_audio::AuditionHistory> {
+        let total = self.audition_history()?;
+        let tap = total.min(u64::from(self.longest_tap()));
+        Some(oc_audio::AuditionHistory {
+            signal_frames: tap,
+            feedback_frames: total - tap,
+            gain_frames: 0,
+        })
+    }
+
+    fn audition_history(&self) -> Option<u64> {
+        let mix = if self.tail_automation.mix {
+            1.0
+        } else {
+            self.mix
+        };
+        let gain = if self.tail_automation.wet_gain {
+            MAX_GAIN_PERCENT
+        } else {
+            self.wet_gain
+        };
+        let wet = mix * gain * 0.01;
+        if wet == 0.0 {
+            return Some(0);
+        }
+        let tap = u64::from(self.longest_tap());
+        let feedback = if self.tail_automation.feedback {
+            MAX_FEEDBACK
+        } else {
+            f64::from(self.feedback as f32)
+        };
+        if feedback == 0.0 {
+            return Some(tap);
+        }
+        // After n included taps the first omitted one has gain wet * fb^n.
+        // The geometric bound already counts the first tap, which traverses
+        // neither feedback nor its filter. Always keep that tap when wet.
+        let taps = settling_steps(feedback, RESIDUAL * (1.0 - feedback) / wet)?;
+        let repeats = taps.saturating_sub(1);
+        Some(tap.saturating_add(repeats.saturating_mul(tap + u64::from(self.filter_tail()))))
+    }
+
     fn process(&mut self, buffer: &mut [f32], _sample_rate: u32) {
         self.process_block(buffer, None);
     }
@@ -331,18 +389,7 @@ impl AudioEffect for StereoDelay {
         {
             return 0;
         }
-        let tap = if self.tempo_sync || self.tail_automation.timing {
-            // A tempo change can drive either tap to the prepared cap.
-            (self.buf_l.len() - 2) as u32
-        } else {
-            // Account for the older sample when the fractional tap is enabled.
-            let longest = self.delay_samples_l.max(self.delay_samples_r);
-            if self.interpolate || self.tail_automation.interpolate {
-                longest.ceil() as u32
-            } else {
-                longest as u32
-            }
-        };
+        let tap = self.longest_tap();
         let feedback = if self.tail_automation.feedback {
             MAX_FEEDBACK
         } else {

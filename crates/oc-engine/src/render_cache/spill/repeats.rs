@@ -5,12 +5,42 @@ use super::*;
 use oc_synth::synth::{OpenSynth, load_project_patch};
 
 pub(super) struct Repeats {
+    /// A compact dry source can begin later than the timeline origin.
+    pub(super) windows: Option<Vec<Option<DryWindow>>>,
     pub(super) borrowed: Vec<bool>,
     pub(super) copies: Vec<Vec<(usize, usize)>>,
 }
 
+/// Translate a repeat into the owner's clock. Separate windows stay
+/// independent when sharing one buffer would synthesize the gap. Once the
+/// final note has ended, a second render of its release would have to replay
+/// its attack. In that case keep advancing the existing voices.
+fn share_window(
+    owner: &mut Range<usize>,
+    copy: &Range<usize>,
+    shift: usize,
+    last_note_end: Option<usize>,
+) -> bool {
+    let copy = copy.start.saturating_sub(shift)..copy.end.saturating_sub(shift);
+    if !copy.is_empty() {
+        if owner.start >= owner.end {
+            *owner = copy;
+        } else if let Some(end) = last_note_end
+            && (copy.start > owner.end || copy.end < owner.start)
+            && owner.end.min(copy.end) < end
+        {
+            return false;
+        } else {
+            owner.start = owner.start.min(copy.start);
+            owner.end = owner.end.max(copy.end);
+        }
+    }
+    true
+}
+
 struct Candidate<'a> {
     track: usize,
+    lane: usize,
     setup: &'a [MidiEvent],
     notes: &'a [MidiEvent],
     params: Vec<(String, ParamValue)>,
@@ -22,10 +52,12 @@ pub(super) fn plan(
     project: &Project,
     graph: &AudioGraph,
     frames: usize,
+    demand: Option<&[Range<u64>]>,
     cancel: Option<&render_cancel::CancelToken>,
 ) -> Result<Repeats, String> {
     let count = project.tracks.len();
     let mut result = Repeats {
+        windows: demand.map(|_| vec![None; program.targets.len()]),
         borrowed: vec![false; count],
         copies: vec![Vec::new(); count],
     };
@@ -48,9 +80,11 @@ pub(super) fn plan(
             continue;
         };
         let source = &program.project.tracks[lane];
-        let Some(&preset) = source.preset.as_ref().and_then(|name| presets.get(name)) else {
-            continue;
-        };
+        let preset = source
+            .preset
+            .as_ref()
+            .and_then(|name| presets.get(name))
+            .copied();
         if !graph.track_chains[index].effects.is_empty()
             || !track.gain_automation.is_empty()
             || !track.clips.is_empty()
@@ -59,12 +93,33 @@ pub(super) fn plan(
             || !program.is_unprocessed(lane)
             || !source.effects.is_empty()
             || !source.input_routes.is_empty()
-            || !preset.effects.is_empty()
-            || !crate::loudness::can_prepare_in_parallel(preset)
+            || preset.is_some_and(|preset| !preset.effects.is_empty())
         {
             continue;
         }
         let events = program.lane(lane);
+        // Use the same direct-lane, insert and media proof for both kinds
+        // of compact source. No additional track or preset lookup pass.
+        if let (Some(needs), Some(windows)) = (demand, &mut result.windows)
+            && preset.is_none_or(|p| {
+                p.plugin.is_none() && matches!(p.source.as_deref(), None | Some("soundfont"))
+            })
+            && let Some(first) = events.iter().find(
+                |event| matches!(event.event, MidiMessage::NoteOn {velocity, ..} if velocity != 0),
+            )
+            && first.time_samples < frames as u64
+        {
+            let end = needs[index].end.min(frames as u64);
+            let start = needs[index].start.max(first.time_samples).min(end);
+            windows[lane] = Some(DryWindow {
+                range: start as usize..end as usize,
+                history: DryHistory::SoundFont(OnceLock::new()),
+            });
+            continue;
+        }
+        let Some(preset) = preset.filter(|p| crate::loudness::can_prepare_in_parallel(p)) else {
+            continue;
+        };
         let Some(notes) = OpenSynth::shiftable_note_program(events) else {
             continue;
         };
@@ -87,6 +142,27 @@ pub(super) fn plan(
         }) {
             continue;
         }
+        let patch = demand.and_then(|_| load_project_patch(&params, None).ok());
+        if let (Some(input), Some(windows), Some(patch)) = (demand, &mut result.windows, &patch) {
+            let need = &input[index];
+            let span = patch.note_program_span(events, graph.sample_rate);
+            let independent = span.is_some() && patch.can_shift_fresh_notes();
+            let span = span.unwrap_or(0..frames as u64);
+            let overlap = need.start.max(span.start)..need.end.min(span.end);
+            let range = if overlap.is_empty() {
+                0..0
+            } else {
+                overlap.start as usize..overlap.end as usize
+            };
+            windows[lane] = Some(DryWindow {
+                range,
+                history: if independent {
+                    DryHistory::Independent
+                } else {
+                    DryHistory::Sequential
+                },
+            });
+        }
         let setup = &events[..events.len() - notes.len()];
         let key = crate::loudness::normalization_identity(preset);
         let entry = first.entry(key);
@@ -94,10 +170,11 @@ pub(super) fn plan(
             std::collections::hash_map::Entry::Vacant(entry) => {
                 entry.insert(Candidate {
                     track: index,
+                    lane,
                     setup,
                     notes,
                     params,
-                    shiftable: None,
+                    shiftable: patch.as_ref().map(|p| p.can_shift_fresh_notes()),
                 });
                 continue;
             }
@@ -118,6 +195,20 @@ pub(super) fn plan(
             })
         {
             continue;
+        }
+        if let Some(windows) = &mut result.windows {
+            let Some(copy) = windows[lane].clone() else {
+                continue;
+            };
+            let Some(owner) = windows[candidate.lane].as_mut() else {
+                continue;
+            };
+            let independent = owner.independent() && copy.independent();
+            let last_note_end =
+                independent.then(|| candidate.notes.last().unwrap().time_samples as usize);
+            if !share_window(&mut owner.range, &copy.range, delta as usize, last_note_end) {
+                continue;
+            }
         }
         result.borrowed[index] = true;
         result.copies[candidate.track].push((index, delta as usize));
@@ -196,6 +287,43 @@ mod tests {
     }
 
     #[test]
+    fn repeat_windows_share_continuous_spans_and_release_tails() {
+        let mut owner = 0..0;
+        assert!(share_window(&mut owner, &(28..31), 20, Some(10)));
+        assert_eq!(owner, 8..11);
+        assert!(!share_window(&mut owner, &(40..44), 40, Some(10)));
+        assert_eq!(owner, 8..11);
+        assert!(share_window(&mut owner, &(44..48), 40, Some(10)));
+        assert_eq!(owner, 4..11);
+        assert!(share_window(&mut owner, &(63..66), 60, Some(10)));
+        assert_eq!(owner, 3..11);
+        // A source without independent attack recovery has to run through
+        // the gap anyway. Keep a single voice history in that case.
+        assert!(share_window(&mut owner, &(70..71), 70, None));
+        assert_eq!(owner, 0..11);
+        assert!(share_window(&mut owner, &(72..74), 60, Some(10)));
+        assert_eq!(owner, 0..14);
+    }
+
+    #[test]
+    fn compact_soundfont_reservation_keeps_aux_and_fallback_budgets() {
+        let score = oc_dsl::parse("@project\n@track keys | instrument: keys/piano\n").unwrap();
+        let mut prepared = program::Fixture::new(&score, 8_000);
+        let mut program = prepared.program();
+        assert_eq!(program.retained_frames(0, 1_000, 2_000), 2_000);
+        let lane = program.single_lane(0).unwrap();
+        let mut windows = vec![None; program.targets.len()];
+        windows[lane] = Some(DryWindow {
+            range: 800..960,
+            history: DryHistory::SoundFont(OnceLock::new()),
+        });
+        program.source_windows = Some(windows);
+        assert_eq!(program.retained_frames(0, 1_000, 2_000), 320);
+        assert_eq!(program.retained_frames(0, 1_000, 3_000), 3_000);
+        assert_eq!(program.retained_frames(0, 1_000, 0), 0);
+    }
+
+    #[test]
     fn independent_repeats_share_only_the_dry_spans_across_batches() {
         let score = fixture("noise.level: 0.05, unison.voices: 3");
         assert_eq!(score.tracks.len(), 3);
@@ -213,7 +341,7 @@ mod tests {
         let program = prepared.program();
         let frames = 21_003;
         let graph = cache.graph_for(&score, rate, None).unwrap();
-        let repeats = plan(&program, &score, &graph, frames, None).unwrap();
+        let repeats = plan(&program, &score, &graph, frames, None, None).unwrap();
         assert_eq!(repeats.copies[0], [(1, 8000), (2, 16000)]);
         assert_eq!(repeats.borrowed, [false, true, true]);
         cache.spill_retain_window = Some(0..frames);
@@ -250,13 +378,13 @@ mod tests {
         let score = fixture("lfo.pitch: 12ct");
         let graph = cache.graph_for(&score, rate, None).unwrap();
         let mut prepared = program::Fixture::new(&score, rate);
-        let moving = plan(&prepared.program(), &score, &graph, 24_000, None).unwrap();
+        let moving = plan(&prepared.program(), &score, &graph, 24_000, None, None).unwrap();
         assert!(!moving.borrowed.iter().any(|&x| x));
 
         let mut score = fixture("noise.level: 0.02");
         score.tracks[1].engine_params = Some(vec![("noise.level".into(), ParamValue::Number(0.4))]);
         let mut prepared = program::Fixture::new(&score, rate);
-        let overridden = plan(&prepared.program(), &score, &graph, 24_000, None).unwrap();
+        let overridden = plan(&prepared.program(), &score, &graph, 24_000, None, None).unwrap();
         assert_eq!(overridden.borrowed, [false, false, true]);
     }
 
@@ -275,11 +403,11 @@ mod tests {
         let mut prepared = program::Fixture::new(&score, 8000);
         let program = prepared.program();
         let graph = AudioGraph::from_project(&score, 8000);
-        let repeats = plan(&program, &score, &graph, 24_000, None).unwrap();
+        let repeats = plan(&program, &score, &graph, 24_000, None, None).unwrap();
         assert!(!repeats.borrowed.iter().any(|&x| x));
         let cancel = render_cancel::CancelToken::new();
         cancel.cancel();
-        assert!(plan(&program, &score, &graph, 24_000, Some(&cancel)).is_err());
+        assert!(plan(&program, &score, &graph, 24_000, None, Some(&cancel)).is_err());
     }
 
     #[test]

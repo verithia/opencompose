@@ -34,6 +34,46 @@ feedback-filter settling where applicable. Phaser uses the slowest poles
 across its sweep. A prepared automation lane reserves the parameter's
 supported range where that range can extend the tail.
 
+## Audition history
+
+For a cold audition, the processor reports how many input frames to replay
+before the requested latency-compensated output. Saturator reports the exact
+FIR support. Chorus reports its longest interpolated tap. EQ, Delay, Reverb,
+Phaser, Compressor and Limiter estimate settling from their prepared filter,
+feedback or detector coefficients. The direct-state estimate generally
+targets a residual amplitude of 0.001 (−60 dB) relative to the original state.
+This is a settling estimate, and the difference from continuous playback
+depends on the prior signal and device settings.
+
+The delay keeps its first wet tap and bounds the remaining echoes by the
+sum of a geometric series at the configured wet gain. Only later taps
+traverse the feedback filter. Reverb separates comb repeats from predelay,
+tone filters and diffusion so gain detectors can settle while the combs fill.
+
+The compressor budgets for its slowest gain release and for the time needed
+to reach the sustained end of its release table. The limiter warms its gain
+using the slowest configured release and allows one time constant for the
+auxiliary Auto or Sustain program memory. Long program-dependent dynamics
+can still differ from continuous playback. The audition estimate covers
+audio output. Historical gain-reduction statistics reflect the replayed
+frames.
+
+For the multiband compander, you can audition static minimum-phase and
+linear-phase splits with bounded replay. The minimum-phase estimate follows
+the split and allpass sections in each band's signal path. Linear phase uses
+the FIR support beyond its compensated delay. Each audible band budgets for
+its detector and gain stages in order, with credit for its prepared lookahead
+tap. The two-band dynamic mode uses the same split as minimum phase.
+With three or four dynamic bands, the fast-to-slow energy ratio controls
+extra alignment stages. That state, an active bypass fade, and crossover
+or dynamics automation require replay from the origin.
+
+Chorus and Phaser initialize their oscillator phase at the first input frame
+of the replay. Legacy Reverb also aligns the modulation update clock and the
+delay-line cursors. The graph checks whether authored controls preserve the
+assumptions about static parameters and clock continuity. A device without a
+history estimate requires playback from its origin.
+
 ## Key types
 
 | Type | Role |

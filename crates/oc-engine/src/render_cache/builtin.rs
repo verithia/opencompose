@@ -1,5 +1,6 @@
 //! Built-in synth and sampler track rendering.
 
+use super::spill::{DryHistory, DryWindow};
 use super::*;
 use oc_synth::synth::SynthPatch;
 use std::sync::Arc;
@@ -55,11 +56,13 @@ pub(super) struct BuiltinTrackOutput {
 
 type BuiltinRender = Mutex<Option<Result<BuiltinTrackOutput, String>>>;
 
-/// Rank the source jobs by oscillator time within this render. A held note
-/// at a range boundary still costs voice work. Count each note through the
-/// end, then subtract the time beyond its release when a note-off arrives.
-/// Equal-key overlaps need only a count, regardless of note pairing.
-fn job_cost(job: &BuiltinTrackJob, frames: usize, sample_rate: u32) -> f64 {
+/// Rank jobs by oscillator work, including the attacks that must be replayed
+/// for voices still sounding at the start of an independent window. For
+/// continuous programs use the entire prefix, counting equal-key overlaps.
+fn job_cost(job: &BuiltinTrackJob, start: usize, frames: usize, sample_rate: u32) -> f64 {
+    if start >= frames {
+        return 0.0;
+    }
     if job.performance.is_some() {
         return f64::MAX;
     }
@@ -70,20 +73,36 @@ fn job_cost(job: &BuiltinTrackJob, frames: usize, sample_rate: u32) -> f64 {
     };
     let release = (release * f64::from(sample_rate)) as u64;
     let mut held = HashMap::new();
+    let end = frames as u64;
     let mut voice_samples = 0_u64;
     for event in &job.events {
-        let remaining = (frames as u64).saturating_sub(event.time_samples);
+        let remaining = end.saturating_sub(event.time_samples);
         match event.event {
-            MidiMessage::NoteOn { channel, note, .. } => {
-                *held.entry((channel, note)).or_insert(0usize) += 1;
+            MidiMessage::NoteOn {
+                channel,
+                note,
+                velocity,
+            } if velocity > 0 => {
+                let entry = held.entry((channel, note)).or_insert((0usize, 0));
+                entry.0 += 1;
+                entry.1 = remaining;
                 voice_samples = voice_samples.saturating_add(remaining);
             }
-            MidiMessage::NoteOff { channel, note } => {
-                if let Some(count) = held.get_mut(&(channel, note))
+            MidiMessage::NoteOff { channel, note } | MidiMessage::NoteOn { channel, note, .. } => {
+                if let Some((count, attack)) = held.get_mut(&(channel, note))
                     && *count > 0
                 {
                     *count -= 1;
-                    voice_samples = voice_samples.saturating_sub(remaining.saturating_sub(release));
+                    // Only an independent program can have a nonzero start.
+                    // Its admission excludes simultaneous equal keys.
+                    let unused = if start > 0
+                        && event.time_samples.saturating_add(release) <= start as u64
+                    {
+                        *attack
+                    } else {
+                        remaining.saturating_sub(release)
+                    };
+                    voice_samples = voice_samples.saturating_sub(unused);
                 }
             }
             _ => {}
@@ -92,7 +111,72 @@ fn job_cost(job: &BuiltinTrackJob, frames: usize, sample_rate: u32) -> f64 {
     voice_samples as f64 * lanes as f64
 }
 
+struct Task {
+    job: usize,
+    window: Option<std::ops::Range<usize>>,
+    work: f64,
+}
+
+/// Distribute long dry programs across the same bounded worker queue. Do
+/// not create another pool, or split a stateful processor. The estimated
+/// oscillator share decides the partition count. Splits at note onsets
+/// avoid reconstructing the newly started chord on both workers.
+fn tasks(
+    jobs: &[BuiltinTrackJob],
+    windows: Option<&[Option<DryWindow>]>,
+    costs: &[f64],
+    workers: usize,
+) -> Vec<Task> {
+    let mut tasks = Vec::with_capacity(jobs.len());
+    let total = costs.iter().sum::<f64>();
+    for (index, job) in jobs.iter().enumerate() {
+        let cost = costs[index];
+        let window = windows.and_then(|windows| windows[job.index].as_ref());
+        let share = cost / total * workers as f64;
+        let parts = (share.round() as usize).min(workers);
+        if let Some(DryWindow {
+            range,
+            history: DryHistory::Independent,
+        }) = window
+            && parts > 1
+            && range.len() / parts >= crate::render_memory::BLOCK_FRAMES
+        {
+            let mut start = range.start;
+            let step = range.len() / parts;
+            for part in 1..=parts {
+                let target = range.start + step * part;
+                let end = if part == parts {
+                    range.end
+                } else {
+                    let after = job
+                        .events
+                        .partition_point(|event| event.time_samples < target as u64);
+                    job.events[after..]
+                        .iter()
+                        .take_while(|e| e.time_samples < (target + step / 2) as u64)
+                        .find(|e| matches!(e.event, MidiMessage::NoteOn { .. }))
+                        .map_or(target, |e| e.time_samples as usize)
+                };
+                tasks.push(Task {
+                    job: index,
+                    window: Some(start..end),
+                    work: cost * (end - start) as f64 / range.len() as f64,
+                });
+                start = end;
+            }
+        } else {
+            tasks.push(Task {
+                job: index,
+                window: window.map(|w| w.range.clone()),
+                work: cost,
+            });
+        }
+    }
+    tasks
+}
+
 pub(super) struct BuiltinRenderContext<'a> {
+    pub source_windows: Option<&'a [Option<DryWindow>]>,
     pub sample_pool: Option<&'a Mutex<oc_synth::sampler::SamplePool>>,
     pub total_samples: usize,
     pub start_sample: u64,
@@ -112,6 +196,7 @@ pub(super) fn render_builtin_tracks_parallel(
     context: BuiltinRenderContext<'_>,
 ) -> Result<Vec<BuiltinTrackOutput>, String> {
     let BuiltinRenderContext {
+        source_windows,
         sample_pool,
         total_samples,
         start_sample,
@@ -128,27 +213,37 @@ pub(super) fn render_builtin_tracks_parallel(
     if crate::render_cancel::stopped(cancel) {
         return Err(crate::render_cancel::cancelled());
     }
-    let workers = worker_options.workers().min(jobs.len()).max(1);
-    let next = AtomicUsize::new(0);
-    let results: Vec<BuiltinRender> = (0..jobs.len()).map(|_| Mutex::new(None)).collect();
-    // Start the most expensive tracks first so the last wave is not one heavy
-    // track; the queue is still shared, so workers stay busy.
-    let mut order: Vec<usize> = (0..jobs.len()).collect();
-    let costs: Vec<f64> = jobs
+    let costs: Vec<_> = jobs
         .iter()
-        .map(|job| job_cost(job, total_samples, sample_rate))
+        .map(|job| {
+            let span = source_windows.and_then(|lanes| lanes[job.index].as_ref());
+            let end = span.map_or(total_samples, |s| s.range.end);
+            let start = span
+                .filter(|w| w.independent() || w.range.is_empty())
+                .map_or(0, |w| w.range.start);
+            job_cost(job, start, end, sample_rate)
+        })
         .collect();
-    order.sort_by(|a, b| {
-        costs[*b]
-            .partial_cmp(&costs[*a])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
+    let tasks = tasks(&jobs, source_windows, &costs, worker_options.workers());
+    let workers = worker_options.workers().min(tasks.len()).max(1);
+    let next = AtomicUsize::new(0);
+    let results: Vec<BuiltinRender> = (0..tasks.len()).map(|_| Mutex::new(None)).collect();
+    let mut order: Vec<_> = (0..tasks.len()).collect();
+    order.sort_by(|&a, &b| tasks[b].work.total_cmp(&tasks[a].work));
     // The largest jobs often share one patch. Schedule distinct cold probes
     // first on these same workers, so a repeated clip cannot park the entire
     // first wave on one OnceLock. Results still publish in lane order.
-    let trims = if workers > 1 {
-        crate::loudness::TrimQueue::new(order.iter().filter_map(|&i| jobs[i].trim_preset.as_ref()))
+    let mut trims = if workers > 1 {
+        let mut presets = Vec::with_capacity(jobs.len());
+        for (job, &cost) in jobs.iter().zip(&costs) {
+            if let Some(preset) = job.trim_preset.as_ref()
+                && cost > 0.0
+            {
+                presets.push((cost, preset));
+            }
+        }
+        presets.sort_by(|a, b| b.0.total_cmp(&a.0));
+        crate::loudness::TrimQueue::new(presets.into_iter().map(|(_, preset)| preset))
     } else {
         Default::default()
     };
@@ -160,9 +255,6 @@ pub(super) fn render_builtin_tracks_parallel(
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
-                if trims.can_overlap_repeats() {
-                    trims.prepare(cancel);
-                }
                 loop {
                     if crate::render_cancel::stopped(cancel) {
                         break;
@@ -170,12 +262,16 @@ pub(super) fn render_builtin_tracks_parallel(
                     let slot = next.fetch_add(1, Ordering::Relaxed);
                     if let Some(probe) = probes.get(slot) {
                         crate::loudness::trim_db(probe);
+                        if trims.can_overlap_repeats() {
+                            trims.prepare(cancel);
+                        }
                         continue;
                     }
                     let Some(&index) = order.get(slot - probes.len()) else {
                         break;
                     };
-                    let job = &jobs[index];
+                    let task = &tasks[index];
+                    let job = &jobs[task.job];
                     let started = std::time::Instant::now();
                     let rendered = (|| -> Result<BuiltinTrackOutput, String> {
                         // These are the same preset references admitted by
@@ -238,10 +334,11 @@ pub(super) fn render_builtin_tracks_parallel(
                                 Some(pool),
                                 job.synth_base.as_deref(),
                                 pending,
+                                task.window.as_ref(),
                             ).map(|mut result| { result.index = job.index; result })
                         }
                     })().map_err(|error| format!("Built-in plugin '{}' for preset '{}' on render lane {}: {error}", job.plugin_id, job.preset_name, job.index));
-                    crate::stage_log::push_worker_track("builtin track", index, started);
+                    crate::stage_log::push_worker_track("builtin track", job.index, started);
                     *results[index].lock().unwrap() = Some(rendered);
                 }
             });
@@ -252,13 +349,24 @@ pub(super) fn render_builtin_tracks_parallel(
         return Err(crate::render_cancel::cancelled());
     }
 
-    let mut output = Vec::with_capacity(jobs.len());
-    for (job, slot) in jobs.iter().zip(results) {
+    // Tasks are stored in chronological order, regardless of completion.
+    // Assembly reuses the existing reservation for a lane plus its track.
+    let mut output: Vec<BuiltinTrackOutput> = Vec::with_capacity(jobs.len());
+    for (task, slot) in tasks.iter().zip(results) {
+        let job = &jobs[task.job];
         let rendered = slot
             .into_inner()
             .unwrap()
             .ok_or_else(|| format!("builtin track {} was not rendered", job.index))??;
-        output.push(rendered);
+        if task.job == output.len() {
+            output.push(rendered);
+        } else {
+            let assembled = &mut output[task.job].audio;
+            assembled
+                .try_reserve_exact(rendered.audio.len())
+                .map_err(|_| "Cannot allocate dry instrument PCM")?;
+            assembled.extend_from_slice(&rendered.audio);
+        }
     }
     Ok(output)
 }
@@ -322,6 +430,7 @@ pub(super) fn render_builtin_project_with_latency(
         None,
         None,
         None,
+        None,
     )
     .map(|result| (result.audio, result.latency))
 }
@@ -342,6 +451,7 @@ fn render_builtin_project_with_symmetry(
     sample_pool: Option<&Mutex<oc_synth::sampler::SamplePool>>,
     synth_base: Option<&SynthPatch>,
     pending_trim: Option<&PresetDef>,
+    synth_window: Option<&std::ops::Range<usize>>,
 ) -> Result<BuiltinTrackOutput, String> {
     let output = |audio, latency, symmetry| BuiltinTrackOutput {
         index: 0,
@@ -427,18 +537,39 @@ fn render_builtin_project_with_symmetry(
         });
         let latency = patch.fx_latency_samples(sample_rate) as u32;
         let finish_trim = pending_trim.map(|preset| move || crate::loudness::trim_db(preset));
-        let buffer = oc_synth::synth::try_render_track_with_pending_trim(
+        if synth_window.is_some_and(|window| window.is_empty()) {
+            return Ok(output(Vec::new(), latency, symmetry));
+        }
+        let cancel_flag = cancel.map(crate::render_cancel::CancelToken::atomic);
+        let finish_trim = finish_trim
+            .as_ref()
+            .map(|finish| finish as &dyn Fn() -> f64);
+        if let Some(window) = synth_window
+            && let Some(buffer) = oc_synth::synth::try_render_note_window(
+                events,
+                window.clone(),
+                &patch,
+                sample_rate,
+                tempo,
+                cancel_flag,
+                finish_trim,
+            )?
+        {
+            return Ok(output(buffer, latency, symmetry));
+        }
+        let mut buffer = oc_synth::synth::try_render_track_with_pending_trim(
             events,
-            total_samples,
+            synth_window.map_or(total_samples, |window| window.end),
             sample_rate,
             patch,
             tempo,
             clock,
-            cancel.map(crate::render_cancel::CancelToken::atomic),
-            finish_trim
-                .as_ref()
-                .map(|finish| finish as &dyn Fn() -> f64),
+            cancel_flag,
+            finish_trim,
         )?;
+        if let Some(window) = synth_window {
+            buffer.drain(..window.start * 2);
+        }
         if crate::render_cancel::stopped(cancel) {
             return Err(crate::render_cancel::cancelled());
         }
@@ -678,11 +809,99 @@ fn job_cost_counts_held_voices_and_clips_release_to_the_requested_end() {
         performance: None,
     };
     let (lanes, _) = SynthPatch::oscillator_work_shape(&job.params);
-    let cost = |job: &BuiltinTrackJob, frames| job_cost(job, frames, 8000) / lanes as f64;
+    let cost = |job: &BuiltinTrackJob, frames| job_cost(job, 0, frames, 8000) / lanes as f64;
     assert_eq!(cost(&job, 3000), 6000.0);
     job.events.push(off.clone());
     assert_eq!(cost(&job, 3000), 5000.0);
     assert_eq!(cost(&job, 1600), 3200.0);
     job.events.extend([off.clone(), off]);
     assert_eq!(cost(&job, 3000), 4000.0);
+
+    job.events.remove(0);
+    let window = |start| job_cost(&job, start, 3000, 8000) / lanes as f64;
+    assert_eq!(window(1500), 2000.0);
+    assert_eq!(window(2000), 0.0);
+    assert_eq!(window(3000), 0.0);
+}
+
+#[test]
+fn audition_partitions_restore_live_voices_before_crossing_the_next_chord() {
+    let rate = 8_000;
+    let clock_project = oc_dsl::parse("@project\n  tempo: 120\n").unwrap();
+    let clock = oc_dsl::timing::ProjectClock::new(&clock_project.properties).unwrap();
+    let jobs = || {
+        let notes = [(0, 40000, 60), (17005, 42004, 64), (32003, 45001, 68)];
+        let mut events = Vec::new();
+        for (start, end, note) in notes {
+            for (time_samples, event) in [
+                (
+                    start,
+                    MidiMessage::NoteOn {
+                        channel: 0,
+                        note,
+                        velocity: 93,
+                    },
+                ),
+                (end, MidiMessage::NoteOff { channel: 0, note }),
+            ] {
+                events.push(MidiEvent {
+                    track_index: 0,
+                    time_samples,
+                    event,
+                });
+            }
+        }
+        events.sort_by_key(|e| e.time_samples);
+        vec![BuiltinTrackJob {
+            synth_base: None,
+            index: 0,
+            plugin_id: oc_synth::synth::PLUGIN_ID.into(),
+            preset_name: String::new(),
+            params: vec![("noise.level".into(), ParamValue::Number(0.2))],
+            trim_preset: None,
+            events,
+            full_program: None,
+            performance: None,
+        }]
+    };
+    let range = 751..48_000;
+    let windows = [Some(DryWindow {
+        range: range.clone(),
+        history: DryHistory::Independent,
+    })];
+    let split = tasks(&jobs(), Some(&windows), &[1.0], 3);
+    assert_eq!(split.len(), 3);
+    assert_eq!(split[0].window, Some(range.start..17_005));
+    let render = |workers: usize, compact: bool| {
+        render_builtin_tracks_parallel(
+            jobs(),
+            BuiltinRenderContext {
+                source_windows: compact.then_some(windows.as_slice()),
+                sample_pool: None,
+                total_samples: range.end,
+                start_sample: 0,
+                sample_rate: rate,
+                tempo: 120.0,
+                resource_root: None,
+                clock: &clock,
+                cancel: None,
+                worker_options: crate::render_parallel::RenderWorkerOptions::new(
+                    workers.try_into().unwrap(),
+                ),
+            },
+        )
+        .unwrap()
+        .pop()
+        .unwrap()
+        .audio
+    };
+    let reference = render(1, false);
+    let compact = render(3, true);
+    assert_eq!(compact.len(), range.len() * 2);
+    assert!(
+        compact
+            .iter()
+            .zip(&reference[range.start * 2..])
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+    );
 }

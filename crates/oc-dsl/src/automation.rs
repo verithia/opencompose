@@ -981,6 +981,32 @@ impl LaneCurve {
         ((boundary - sample).ceil() as u64).min(frames)
     }
 
+    /// Resolve a block inside one straight envelope segment. The positions
+    /// are absolute so a seek and any block partition use the same arithmetic
+    /// as individual point reads. A jump, bend or clip edge uses the scalar
+    /// evaluator instead.
+    pub fn linear_envelope_block(
+        &self,
+        start: u64,
+        frames: usize,
+    ) -> Option<impl Iterator<Item = f64> + '_> {
+        let end = start.checked_add(frames as u64)?;
+        if self.is_lfo() || self.value_mapping.is_some() || end > (1 << 53) || frames == 0 {
+            return None;
+        }
+        let first = start as f64;
+        if self.span.is_some_and(|(a, b)| first < a || end as f64 > b) {
+            return None;
+        }
+        let right = self.points.partition_point(|point| point.position <= first);
+        let left = self.points.get(right.checked_sub(1)?)?;
+        let next = self.points.get(right)?;
+        if left.curve != Curve::Linear || end as f64 > next.position {
+            return None;
+        }
+        Some((0..frames).map(move |i| linear_value(left, next, first + i as f64)))
+    }
+
     /// Envelope value at an absolute sample.
     ///
     /// `None` means the lane writes nothing: outside a clip's span, or before
@@ -1214,6 +1240,12 @@ fn point_value(points: &[LanePoint], position: f64, ease: f64) -> Option<f64> {
     point_value_cached(points, position, ease, &mut hint)
 }
 
+#[inline]
+fn linear_value(left: &LanePoint, next: &LanePoint, sample: f64) -> f64 {
+    let progress = (sample - left.position) / (next.position - left.position);
+    left.value + (next.value - left.value) * progress
+}
+
 fn point_value_cached(
     points: &[LanePoint],
     position: f64,
@@ -1241,6 +1273,9 @@ fn point_value_cached(
     let Some(next) = points.get(index + 1) else {
         return Some(point.value);
     };
+    if ease == 0.0 && point.curve == Curve::Linear {
+        return Some(linear_value(point, next, position));
+    }
     let span = next.position - point.position;
     let progress = (position - point.position) / span;
     let progress = if ease == 0.0 {
@@ -1664,6 +1699,25 @@ mod tests {
             );
         }
         assert_eq!(hint, 3);
+        for (start, frames) in [(6, 3), (2, 4), (3, 2)] {
+            let values = curve.linear_envelope_block(start, frames).unwrap();
+            for (i, value) in values.enumerate() {
+                assert_eq!(
+                    value.to_bits(),
+                    curve
+                        .envelope_value((start + i as u64) as f64)
+                        .unwrap()
+                        .to_bits()
+                );
+            }
+        }
+        // A jump after a full block is valid. A block straddling it must
+        // re-evaluate the pair of simultaneous knots.
+        assert!(curve.linear_envelope_block(2, 5).is_none());
+        assert!(curve.linear_envelope_block(1, 1).is_none());
+        assert!(curve.linear_envelope_block(u64::MAX, 2).is_none());
+        curve.points[0].curve = Curve::Smooth;
+        assert!(curve.linear_envelope_block(2, 2).is_none());
         curve.points.truncate(2);
         assert_eq!(curve.envelope_value_cached(6., &mut hint), Some(0.));
         assert_eq!(hint, 1);

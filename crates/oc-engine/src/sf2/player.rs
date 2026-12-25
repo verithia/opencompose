@@ -11,6 +11,7 @@
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -1019,11 +1020,39 @@ impl Sf2Renderer {
         duration_seconds: f64,
         cancel: Option<&crate::render_cancel::CancelToken>,
     ) -> Result<Vec<f32>, String> {
+        self.render_event_window(events, duration_seconds, None, cancel)
+            .map(|(pcm, _)| pcm)
+    }
+
+    /// Retain only the requested absolute frames while preserving the original
+    /// event clock and observing the first stereo frame of the admitted span.
+    pub(crate) fn try_render_window_with_cancel(
+        &mut self,
+        events: &[MidiEvent],
+        duration_seconds: f64,
+        window: Range<usize>,
+        cancel: Option<&crate::render_cancel::CancelToken>,
+    ) -> Result<(Vec<f32>, Option<usize>), String> {
+        self.render_event_window(events, duration_seconds, Some(window), cancel)
+    }
+
+    fn render_event_window(
+        &mut self,
+        events: &[MidiEvent],
+        duration_seconds: f64,
+        window: Option<Range<usize>>,
+        cancel: Option<&crate::render_cancel::CancelToken>,
+    ) -> Result<(Vec<f32>, Option<usize>), String> {
         const BLOCK_FRAMES: usize = 64;
         let total_frames = Self::offline_frames(duration_seconds, self.sample_rate)?;
-        let stereo_samples = usize::try_from(total_frames)
-            .ok()
-            .and_then(|frames| frames.checked_mul(2))
+        let total = usize::try_from(total_frames)
+            .map_err(|_| "SoundFont offline render length exceeds platform size")?;
+        let retained = window.as_ref().map_or(0..total, |range| {
+            range.start.min(total)..range.end.min(total)
+        });
+        let stereo_samples = retained
+            .len()
+            .checked_mul(2)
             .ok_or("SoundFont offline render length exceeds platform size")?;
         let mut output = Vec::new();
         output
@@ -1031,6 +1060,7 @@ impl Sf2Renderer {
             .map_err(|_| "Cannot allocate SoundFont offline render PCM")?;
         let mut event_index = 0;
         let mut sample_position = 0u64;
+        let mut first_stereo = None;
         let mut block = [0.0; BLOCK_FRAMES * 2];
         while sample_position < total_frames {
             if crate::render_cancel::stopped(cancel) {
@@ -1046,16 +1076,44 @@ impl Sf2Renderer {
                 .map(|event| event.time_samples)
                 .unwrap_or(total_frames);
             let remaining = total_frames - sample_position;
+            if self.voices.is_empty() && !self.sends.is_active() {
+                // A detached placement can begin late. Advance its transport
+                // through silence without processing empty 64-frame blocks.
+                let idle = remaining.min(next_event.saturating_sub(sample_position));
+                if idle > 0 {
+                    let begin = sample_position as usize;
+                    let finish = (sample_position + idle) as usize;
+                    let keep = begin.max(retained.start)..finish.min(retained.end);
+                    output.resize(output.len() + keep.len() * 2, 0.0);
+                    self.position += idle;
+                    sample_position += idle;
+                    continue;
+                }
+            }
             let frames = (BLOCK_FRAMES as u64)
                 .min(remaining)
                 .min(next_event.saturating_sub(sample_position).max(1))
                 as usize;
             let block = &mut block[..frames * 2];
             self.render_into(block);
-            output.extend_from_slice(block);
+            if window.is_some() {
+                let begin = sample_position as usize;
+                if first_stereo.is_none() {
+                    first_stereo = crate::graph::SourceWidth::first_difference(block)
+                        .map(|frame| begin + frame);
+                }
+                let keep = begin.max(retained.start)..(begin + frames).min(retained.end);
+                if !keep.is_empty() {
+                    output.extend_from_slice(
+                        &block[(keep.start - begin) * 2..(keep.end - begin) * 2],
+                    );
+                }
+            } else {
+                output.extend_from_slice(block);
+            }
             sample_position += frames as u64;
         }
-        Ok(output)
+        Ok((output, first_stereo))
     }
 }
 
@@ -1176,6 +1234,64 @@ fn power_up_controllers() -> [u8; 128] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_offline_window_keeps_pcm_clock_and_uncropped_width() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal-test.sf2");
+        let rate = 8_000;
+        let build = || {
+            let mut player = Sf2Renderer::new(rate, &path).unwrap();
+            player.set_output(0.0, 0.8);
+            player
+        };
+        let note_on = |time_samples| MidiEvent {
+            time_samples,
+            track_index: 0,
+            event: MidiMessage::NoteOn {
+                channel: 0,
+                note: 60,
+                velocity: 100,
+            },
+        };
+        let events = [
+            note_on(900),
+            MidiEvent {
+                time_samples: 1_450,
+                track_index: 0,
+                event: MidiMessage::NoteOff {
+                    channel: 0,
+                    note: 60,
+                },
+            },
+            note_on(2_400),
+        ];
+        let mut full = build();
+        let reference = full.try_render_events(&events, 0.5).unwrap();
+        let mut compact = build();
+        let span = 2_131..3_207;
+        let (actual, first_stereo) = compact
+            .try_render_window_with_cancel(&events, 0.5, span.clone(), None)
+            .unwrap();
+        assert_eq!(compact.position, full.position);
+        assert_eq!(
+            first_stereo,
+            crate::graph::SourceWidth::first_difference(&reference)
+        );
+        assert!(first_stereo.is_some_and(|frame| frame < span.start));
+        assert!(actual.iter().any(|sample| sample.abs() > 0.01));
+        assert!(
+            actual
+                .iter()
+                .map(|sample| sample.to_bits())
+                .eq(reference[span.start * 2..span.end * 2]
+                    .iter()
+                    .map(|sample| sample.to_bits()))
+        );
+        let (silent, _) = build()
+            .try_render_window_with_cancel(&events, 0.5, 4_100..4_800, None)
+            .unwrap();
+        assert_eq!(silent.capacity(), 0);
+    }
 
     #[test]
     fn sf2_ramp_spans_keep_authored_precedence_and_half_open_boundaries() {

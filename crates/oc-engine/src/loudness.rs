@@ -406,13 +406,13 @@ impl<'a> TrimQueue<'a> {
     }
 
     /// Leading unique probes can run alongside their voices. Leave at
-    /// least half the team available for rendering. Repeated keys already
-    /// have a separate preparation wave on the same worker pool.
-    pub(crate) fn concurrent_probes(&self, workers: usize) -> &[&'a PresetDef] {
-        if self.can_overlap_repeats() {
-            return &[];
-        }
-        &self.pending[..self.pending.len().min(workers / 2)]
+    /// least half the team available for rendering, even when two shorter
+    /// placements happen to use the same preset. Claim this prefix before
+    /// the workers share the remaining probes.
+    pub(crate) fn concurrent_probes(&mut self, workers: usize) -> Vec<&'a PresetDef> {
+        let count = self.pending.len().min(workers / 2);
+        *self.next.get_mut() = count;
+        self.pending[..count].to_vec()
     }
 
     /// Independent one-off jobs can measure their own gain without waiting

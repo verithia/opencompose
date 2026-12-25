@@ -154,6 +154,7 @@ impl RenderCache {
             request,
             frames,
             workers,
+            ..
         } = pass;
         let start = request.start_sample;
         let horizon = self.render_horizon_samples;
@@ -167,6 +168,7 @@ impl RenderCache {
                 tracks: selected.to_vec(),
                 // The clean cached horizon answered; nothing was rendered.
                 cache_hit: true,
+                audition_start: None,
                 window: Some(RangeWindowPath::Silent),
             });
         }
@@ -261,6 +263,7 @@ impl RenderCache {
             // The timeline came from the clean cached render: snapshots or the
             // cached source buffers. Only a cold cache re-synthesises sources.
             cache_hit: true,
+            audition_start: None,
             window: Some(if from_snapshots {
                 RangeWindowPath::Snapshot
             } else {
@@ -331,6 +334,7 @@ impl RenderCache {
             request,
             frames,
             workers,
+            ..
         } = pass;
         let guard = (f64::from(sample_rate) * COLD_WINDOW_GUARD_SECONDS).round() as u64;
         // Control feeds must be synthesised so the duck matches the full mix;
@@ -410,6 +414,7 @@ impl RenderCache {
             frames,
             tracks: selected.to_vec(),
             cache_hit: false,
+            audition_start: None,
             window: Some(RangeWindowPath::Cold),
         };
         scratch.master_buffer = Some(master);
@@ -459,6 +464,7 @@ impl RenderCache {
         } else {
             (0, pass.request.end_sample)
         };
+        let audition = pass.audition && plugin_free && pass.request.start_sample > 0;
         let mut candidate = !direct && plugin_free;
         if let Some(BoundedRange::Sampler(mut prefix)) = self.bounded_range.take()
             && candidate
@@ -484,7 +490,7 @@ impl RenderCache {
             && candidate
             && !sampler
             && end == content_end
-            && spill::exact_prefix(project)
+            && (spill::exact_prefix(project) || (audition && self.can_spool_mix(project)))
             && master::native_master(project, true);
         let sampler_only = terminal && !direct && !terminal_prefix;
         if sampler_only && !sampler {
@@ -501,6 +507,7 @@ impl RenderCache {
         if !direct
             && !sampler
             && !terminal_prefix
+            && !audition
             && window_end >= content_end
             && self.can_spool_mix(project)
             && usize::try_from(content_end).ok().is_some_and(|frames| {
@@ -534,6 +541,7 @@ impl RenderCache {
                     }
                 } else {
                     ScratchPurpose::Prefix {
+                        audition,
                         start: pass.request.start_sample,
                         end,
                         terminal: terminal_prefix,
@@ -610,6 +618,7 @@ impl RenderCache {
             tracks: selected,
             cache_hit: false,
             window: None,
+            audition_start: scratch.audition_plan.as_ref().map(|plan| plan.start),
         };
         // Cache either the full prefix (origin == 0) or a bounded exact-range
         // master slice (origin > 0) so repeated and overlapping requests reuse
@@ -668,6 +677,7 @@ impl RenderCache {
             window_end,
             control_only,
             workers,
+            ..
         } = pass;
         let mut scratch = RenderCache::new();
         #[cfg(test)]
@@ -732,6 +742,7 @@ impl RenderCache {
                 &self.direct_widths,
             ),
             ScratchPurpose::Prefix {
+                audition,
                 start,
                 end,
                 terminal,
@@ -760,6 +771,7 @@ impl RenderCache {
                     scratch.spill_retain_window = Some(win_start..win_end);
                 }
                 RenderScope::Prefix {
+                    audition: audition.then_some(start),
                     window: window
                         .as_ref()
                         .expect("a full mix prefix has a bounded window"),
@@ -1067,6 +1079,7 @@ mod worker_snapshot_tests {
                 &mut plugins,
                 ScratchRenderPass {
                     purpose: ScratchPurpose::Prefix {
+                        audition: false,
                         start: 0,
                         end: 8_000,
                         terminal: false,
@@ -1244,6 +1257,7 @@ mod worker_snapshot_tests {
             sample_rate,
             &mut HashMap::new(),
             RangeRenderPass {
+                audition: false,
                 request: &request,
                 frames: frames as usize,
                 workers,

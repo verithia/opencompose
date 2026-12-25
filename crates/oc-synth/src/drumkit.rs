@@ -12,6 +12,7 @@ use crate::sampler::{DecodedSample, SamplePool, read_stereo, sample_duration_sec
 use oc_dsl::ast::ParamValue;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1010,7 +1011,7 @@ impl DrumKit {
                 voice.active = false;
                 continue;
             };
-            voice.advance(pad, sample);
+            voice.advance(pad, sample.frame_count() as f64);
             if !voice.active {
                 continue;
             }
@@ -1022,6 +1023,48 @@ impl DrumKit {
             right += sample_right * gain * (1.0 + pan.min(0.0));
         }
         [left as f32, right as f32]
+    }
+
+    /// Advance between MIDI events without reading or mixing sample PCM.
+    fn advance_discarded(&mut self, frames: usize) {
+        for voice in self.voices.iter_mut().filter(|voice| voice.active) {
+            let pad = &self.pads[voice.pad];
+            if voice.kind.is_some() {
+                // The oscillator, filter and noise state can influence the
+                // first audible frame, so keep the exact synth recurrence.
+                for _ in 0..frames {
+                    if !voice.advance_synth(pad) {
+                        break;
+                    }
+                    voice.render_synth(f64::from(self.sample_rate));
+                }
+                continue;
+            }
+            let Some(sample) = pad.layers[voice.layer].sample.as_deref() else {
+                voice.active = false;
+                continue;
+            };
+            let end = sample.frame_count() as f64;
+            // The step's rounding error is bounded while position is below
+            // the decoded length. Leave one frame to observe EOF, with no
+            // need to retain the envelope or cursor of a finished voice.
+            let rounding = (end + voice.increment) * f64::EPSILON;
+            let min_step = (voice.increment - rounding).next_down();
+            let steps = (frames.saturating_sub(1) as u64).min(1 << 53) as f64;
+            if (steps * min_step).next_down() >= (end - voice.position).next_up() {
+                voice.active = false;
+                continue;
+            }
+            // Surviving voices keep exactly the additions and envelope
+            // updates that determine interpolation and later choke/steal.
+            for _ in 0..frames {
+                voice.advance(pad, end);
+                if !voice.active {
+                    break;
+                }
+                voice.position += voice.increment;
+            }
+        }
     }
 
     fn set_sample_rate(&mut self, sample_rate: u32) {
@@ -1330,7 +1373,7 @@ impl Voice {
     }
 
     /// Advance the VCA and sample position; deactivates finished voices.
-    fn advance(&mut self, pad: &RuntimePad, sample: &DecodedSample) {
+    fn advance(&mut self, pad: &RuntimePad, sample_end: f64) {
         match self.stage {
             Stage::Attack => {
                 self.level += self.attack_step;
@@ -1354,7 +1397,7 @@ impl Voice {
                 }
             }
         }
-        if self.position >= sample.frame_count() as f64 {
+        if self.position >= sample_end {
             self.active = false;
         }
     }
@@ -1481,32 +1524,67 @@ pub fn try_render_spans_in<F>(
     root: Option<&Path>,
     context: &oc_audio::ChannelSymmetryContext<'_>,
     pool: &mut SamplePool,
+    on_span: F,
+) -> Result<(Vec<String>, oc_audio::ChannelSymmetry), String>
+where
+    F: FnMut(usize, &[f32]) -> Result<(), String>,
+{
+    try_render_range_spans_in(
+        params,
+        events,
+        0..total_samples,
+        sample_rate,
+        root,
+        context,
+        pool,
+        on_span,
+    )
+}
+
+/// Render active kit spans within `frames`, in bounded chunks with starts
+/// measured from the score origin. Pass the full lane events and context to
+/// keep round-robin, polyphony and the all-possible-layer channel proof.
+#[allow(clippy::too_many_arguments)]
+pub fn try_render_range_spans_in<F>(
+    params: &[(String, ParamValue)],
+    events: &[&crate::MidiEvent],
+    frames: Range<usize>,
+    sample_rate: u32,
+    root: Option<&Path>,
+    context: &oc_audio::ChannelSymmetryContext<'_>,
+    pool: &mut SamplePool,
     mut on_span: F,
 ) -> Result<(Vec<String>, oc_audio::ChannelSymmetry), String>
 where
     F: FnMut(usize, &[f32]) -> Result<(), String>,
 {
-    if sample_rate == 0 || total_samples.checked_mul(2).is_none() {
+    if sample_rate == 0 || frames.start > frames.end || frames.end.checked_mul(2).is_none() {
         return Err("invalid drum-kit render size".into());
     }
     let (mut kit, symmetry) =
         DrumKit::prepare_events(params, events, sample_rate, root, context, pool)?;
     let warnings = kit.warnings().to_vec();
-    if events.is_empty() || total_samples == 0 {
+    if events.is_empty() || frames.is_empty() {
         return Ok((warnings, symmetry));
     }
     const CHUNK_FRAMES: usize = 8192;
     let mut chunk = vec![0.0f32; CHUNK_FRAMES * 2];
     let mut event_index = 0usize;
     let mut frame = 0usize;
-    while frame < total_samples {
+    while frame < frames.end {
         while event_index < events.len() && events[event_index].time_samples <= frame as u64 {
             kit.send_midi(&events[event_index].event);
             event_index += 1;
         }
-        let next = events.get(event_index).map_or(total_samples, |event| {
-            event.time_samples.min(total_samples as u64) as usize
+        let next = events.get(event_index).map_or(frames.end, |event| {
+            event.time_samples.min(frames.end as u64) as usize
         });
+        if frame < frames.start {
+            let seek_end = next.min(frames.start);
+            kit.advance_discarded(seek_end - frame);
+            frame = seek_end;
+            continue;
+        }
         while frame < next && kit.is_active() {
             let span_start = frame;
             let span_end = next.min(frame + CHUNK_FRAMES);
@@ -2197,6 +2275,79 @@ mod tests {
             },
             track_index: 0,
         }
+    }
+
+    #[test]
+    fn ranged_kit_spans_preserve_rotation_chokes_and_fallback_voice_state() {
+        use oc_audio::{ChannelSymmetry, ChannelSymmetryContext};
+        const RATE: u32 = 8_000;
+
+        let temp = TempDir::new("range-state");
+        let first = temp.join("first.wav");
+        let second = temp.join("second.wav");
+        write_dc(&first, 600, -0.3, RATE);
+        write_ramp(&second, 800, RATE);
+        let mut entries = params(&pad_params(36, false, 1));
+        entries.extend(one_pad("snare", 38));
+        entries.extend(one_pad("tom", 41));
+        entries.extend(params(&[
+            ("pad.kick.cents", ParamValue::Number(19.0)),
+            ("pad.snare.choke", ParamValue::Number(1.0)),
+            ("pad.tom.pan", ParamValue::Number(0.7)),
+            (
+                "layer.kick.0.sample",
+                ParamValue::String(first.to_string_lossy().into_owned()),
+            ),
+            (
+                "layer.kick.1.sample",
+                ParamValue::String(second.to_string_lossy().into_owned()),
+            ),
+        ]));
+        let events = [
+            note_event(17, 36, 107),
+            note_event(9_500, 38, 117),
+            note_event(10_000, 36, 110),
+            note_event(10_070, 38, 114),
+            // The panned pad after the window still invalidates dual mono.
+            note_event(11_000, 41, 101),
+        ];
+        let event_refs: Vec<_> = events.iter().collect();
+        let frames = 10_017..10_437;
+        let mut pool = SamplePool::default();
+        let context = ChannelSymmetryContext::complete(&[], &[], &[]);
+        let (full, warnings, proof) = try_render_track_with_symmetry_in(
+            &entries,
+            &event_refs,
+            frames.end,
+            RATE,
+            None,
+            &context,
+            &mut pool,
+        )
+        .unwrap();
+        let mut ranged = vec![0.0; frames.len() * 2];
+        let (range_warnings, range_proof) = try_render_range_spans_in(
+            &entries,
+            &event_refs,
+            frames.clone(),
+            RATE,
+            None,
+            &context,
+            &mut pool,
+            |start, pcm| {
+                assert!(frames.contains(&start));
+                let offset = (start - frames.start) * 2;
+                ranged[offset..offset + pcm.len()].copy_from_slice(pcm);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(range_warnings, warnings);
+        assert_eq!(proof, ChannelSymmetry::Unknown);
+        assert_eq!(range_proof, proof);
+        assert!(peak(&ranged[..100]) > 0.01);
+        assert_eq!(&ranged[..], &full[frames.start * 2..frames.end * 2]);
     }
 
     #[test]

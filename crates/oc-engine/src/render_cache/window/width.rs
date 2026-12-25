@@ -389,6 +389,7 @@ mod tests {
                 8_000,
                 &mut HashMap::new(),
                 RangeRenderPass {
+                    audition: false,
                     request: &request,
                     frames: 8_000,
                     workers: Default::default(),

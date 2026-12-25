@@ -225,6 +225,157 @@ fn range_render_is_exact_with_stateful_master_effects() {
     assert_eq!(output.audio, full[frames * 2..4 * frames]);
 }
 
+fn repeated_audition_project(master_effect: &str) -> Project {
+    oc_dsl::authored::parse(&format!(
+        r#"@project "Repeated audition tails"
+  tempo: 120
+@preset tone | source: builtin, plugin: "builtin.open_synth"
+  params: {{osc.a.waveform: 0, osc.b.level: 0, noise.level: 0.03, amp.attack: 5ms, amp.release: 350ms}}
+@clip hit
+  - voice | preset: tone, routes: [master]
+    @0q C4 1q
+@track row
+  clip: hit [0q - 2q]
+  clip: hit [18q - 20q]
+  clip: hit [36q - 38q]
+@master
+  effects:
+    - {master_effect}
+"#,
+    ))
+    .unwrap()
+    .lower()
+    .unwrap()
+}
+
+#[test]
+fn late_audition_replays_repeated_source_tails_and_reuses_only_for_listening() {
+    let rate = 8_000;
+    let project =
+        repeated_audition_project("delay: time_l=84ms, time_r=93ms, feedback=0%, mix=60%");
+    let full = render_full(&project, rate);
+    let request = window_request(76_837, 77_561, None);
+    let reference = &full[request.start_sample as usize * 2..request.end_sample as usize * 2];
+    assert!(reference.iter().any(|sample| sample.abs() > 0.001));
+    let font = Path::new("unused.sf2");
+    let mut plugins = HashMap::new();
+    let mut cache = RenderCache::new();
+    let cold = cache
+        .render_audition_range(&project, font, rate, &mut plugins, request.clone())
+        .unwrap();
+    let start = cold.audition_start.expect("non-origin mixer warm-up");
+    assert!(start > 72_000 && start < request.start_sample);
+    assert!(!cold.cache_hit && cache.has_bounded_range());
+    assert!(cache.is_dirty() && cache.master_buffer().is_none());
+    assert_eq!(cold.audio.as_slice(), reference);
+
+    let overlap = window_request(77_003, 77_512, None);
+    let expected_overlap =
+        &full[overlap.start_sample as usize * 2..overlap.end_sample as usize * 2];
+    let warm = cache
+        .render_audition_range(&project, font, rate, &mut plugins, overlap)
+        .unwrap();
+    assert!(warm.cache_hit);
+    assert_eq!(warm.audition_start, Some(start));
+    assert_eq!(warm.audio.as_slice(), expected_overlap);
+
+    let exact = cache
+        .render_range(&project, font, rate, &mut plugins, request)
+        .unwrap();
+    assert!(!exact.cache_hit);
+    assert_eq!(exact.audition_start, None);
+    assert_eq!(exact.audio.as_slice(), reference);
+    assert_eq!(
+        cache
+            .render_full(&project, font, rate, &mut plugins)
+            .unwrap(),
+        full
+    );
+}
+
+#[test]
+fn audition_aligns_a_held_note_track_automation_and_bus_modulation() {
+    let rate = 8_000;
+    let project = oc_dsl::authored::parse(
+        r#"@project "Held audition clock"
+  tempo: 120
+@preset tone | source: builtin, plugin: "builtin.open_synth"
+  params: {osc.a.waveform: 0, osc.b.level: 0, lfo.rate: 0.37, lfo.pitch: 18ct}
+@clip line
+  - held | preset: tone, routes: [color]
+    @0q C4 22q
+@clip fade | automation: clip(line).held.mix.vol
+  @0q 90%
+  @22q 25%
+@track row
+  clip: line [0q - 24q]
+  clip: fade [0q - 24q]
+@bus color
+  routes: [master]
+  effects:
+    - chorus: rate=0.73, depth=4.2, mix=76%
+"#,
+    )
+    .unwrap()
+    .lower()
+    .unwrap();
+    assert!(
+        project
+            .tracks
+            .iter()
+            .any(|track| !track.gain_automation.is_empty())
+    );
+    let full = render_full(&project, rate);
+    let request = window_request(45_137, 45_797, None);
+    let output = RenderCache::new()
+        .render_audition_range(
+            &project,
+            Path::new("unused.sf2"),
+            rate,
+            &mut HashMap::new(),
+            request.clone(),
+        )
+        .unwrap();
+    let start = output.audition_start.expect("bounded bus warm-up");
+    assert!(start > 44_000 && start < request.start_sample);
+    let reference = &full[request.start_sample as usize * 2..request.end_sample as usize * 2];
+    assert!(reference.iter().any(|sample| sample.abs() > 0.001));
+    assert_eq!(output.audio.len(), reference.len());
+    let error = output
+        .audio
+        .iter()
+        .zip(reference)
+        .map(|(actual, expected)| (actual - expected).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        error < 1e-6,
+        "misaligned audition sample, peak error {error}"
+    );
+}
+
+#[test]
+fn audition_falls_back_to_exact_audio_for_an_unbounded_effect() {
+    let rate = 8_000;
+    let project = repeated_audition_project("allpass: coefficient=0.8");
+    let full = render_full(&project, rate);
+    let mut cache = RenderCache::new();
+    let request = window_request(76_837, 77_561, None);
+    let reference = &full[request.start_sample as usize * 2..request.end_sample as usize * 2];
+    let output = cache
+        .render_audition_range(
+            &project,
+            Path::new("unused.sf2"),
+            rate,
+            &mut HashMap::new(),
+            request,
+        )
+        .unwrap();
+    assert!(!output.cache_hit);
+    assert_eq!(output.audition_start, None);
+    assert!(output.audio.iter().any(|sample| sample.abs() > 0.001));
+    assert_eq!(output.audio.as_slice(), reference);
+}
+
 #[test]
 fn range_render_is_deterministic() {
     let rate = 8_000;

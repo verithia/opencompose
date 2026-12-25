@@ -588,6 +588,17 @@ impl LinearSplitter {
     pub(super) fn latency_samples(&self) -> u32 {
         LINEAR_DELAY as u32
     }
+
+    pub(super) fn static_audition(&self) -> bool {
+        let active = self.bands - 1;
+        // Preset writes before the first frame select the initial response.
+        // Running redesigns can use different masks and a different clock phase.
+        !self.started
+            || (!self.live_response
+                && !self.fading
+                && self.design.is_none()
+                && self.freqs[..active] == self.target[..active])
+    }
 }
 
 #[cfg(test)]

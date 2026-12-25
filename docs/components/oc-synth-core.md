@@ -42,16 +42,25 @@ each interpolation coefficient once for both frames. It keeps independent
 sums in the same order as the scalar read. Built-in tables receive a cyclic extension
 after decimation so reads across a frame boundary stay contiguous. Imported
 tables retain their original polyphase reader and delay compensation.
+At a fixed position in the built-in bank, the synth prepares both frame windows
+for each mip level. Warps and pitch-dependent fades reuse these windows.
 
 An oscillator resolves the combined sync factor and pulse-width correction
 when it prepares the two warp slots. Unison members reuse those values and
 retain separate phases. A voice without active modulation routes skips
-matrix evaluation. Routes that change warp settings prepare the corresponding
-values again. Fixed unison weights and channel gains are prepared when
-their controls change. Width modulation still updates the active spread.
+matrix evaluation and uses control values clamped when the patch changes.
+Routes that change warp settings prepare the corresponding values again.
+The dry oscillator reads its waveform directly. All three oscillators call
+the same multi-stage kernel when a warp slot is active.
+Fixed unison weights and channel gains are prepared when their controls
+change. Width modulation still updates the active spread.
 An immutable offline note program can omit unused LFOs after checking the
 voice and rack routes. Live processing and parameter events keep the clocks
 available for later edits.
+
+Filter setup computes coefficients for the selected model. An immutable
+offline program prepares only the enabled filters. Live playback keeps the
+second filter's coefficients ready for an enable event.
 
 The offline renderer can start a voice while the engine measures its level.
 It holds at most three seconds of stereo samples after the FX rack in double
@@ -92,6 +101,24 @@ Rendering a silent span advances the same fixed-point LFO clock used for
 active samples. Each cycle of a Chaos LFO advances its map by 32 steps.
 The fractional step carries across block and tempo boundaries. Offline
 rendering polls cancellation at least once per 16,384 skipped frames.
+
+## Dry note windows
+
+For a fixed-tempo polyphonic program with a dry patch, you can use
+[`try_render_note_window`](../api/oc_synth_core/synth/fn.try_render_note_window.html)
+to request an exact source window by sample position. The synth follows the
+original note order and advances the amplitude envelopes to determine which
+voices reach the window. Those voices replay from their note-on positions
+with their original identities, preserving the noise sequence, oscillator
+phases and filter history. Free-running triangle LFOs without smoothing,
+rise, delay or phase shaping use their absolute fixed-point clocks, even
+through idle gaps. This lets a voice resume at the correct phase without
+copying its audio to a later placement. Retriggered or stateful LFOs and
+insert racks still require the ordinary renderer.
+
+You can use `SynthPatch::note_program_span` to rule out a dry source once all its
+paired notes and releases have ended. This check also applies when pitch depends
+on an LFO and the source requires ordinary rendering inside its active span.
 
 ## API
 

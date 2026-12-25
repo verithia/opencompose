@@ -97,7 +97,7 @@ fn warp_stage_attribution_probe() {
     });
 
     bench("read_warped (bypass args)", volume, |phase| {
-        read_warped(
+        oscillator_sample_with_pulse_width(
             Waveform::Saw,
             phase,
             step,

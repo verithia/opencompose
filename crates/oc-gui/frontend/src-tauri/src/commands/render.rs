@@ -1523,6 +1523,9 @@ pub struct RangeRenderResult {
     /// True when a qualified complete or bounded cached timeline answers the
     /// request without re-synthesising a source.
     pub cache_hit: bool,
+    /// Absolute mixer start for a finite-history audition, absent on exact slices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audition_start_s: Option<f64>,
     /// How a `tracks` window was assembled; null for a full-mix window.
     pub window: Option<&'static str>,
     /// The bus whose return this file contains, when one was requested.
@@ -1976,7 +1979,15 @@ fn stage_window_filtered<'a>(
     // An export can leave an explicit arrangement floor on this cache.
     cache.set_minimum_duration(0.0)?;
     cache.set_pre_roll_seconds(request.pre_roll.unwrap_or(0.0))?;
-    let mut rendered = cache.render_range(
+    // A file named by the caller is an export. Only disposable listening
+    // windows may use a finite warm-up of native effect state.
+    let render = if scratch_bytes.is_some() && tapped_bus.is_none() {
+        RenderCache::render_audition_range
+    } else {
+        RenderCache::render_range
+    };
+    let mut rendered = render(
+        &mut cache,
         &project,
         &soundfont_path,
         sample_rate,
@@ -2070,6 +2081,9 @@ fn stage_window_filtered<'a>(
             stems: stem_files,
             pre_encode,
             cache_hit: rendered.cache_hit,
+            audition_start_s: rendered
+                .audition_start
+                .map(|frame| frame as f64 / f64::from(sample_rate)),
             window: rendered.window.map(|path| match path {
                 oc_engine::render_cache::RangeWindowPath::Snapshot => "snapshot",
                 oc_engine::render_cache::RangeWindowPath::Recomputed => "recomputed",
@@ -2173,6 +2187,9 @@ pub struct AuditionRangeResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_render_format: Option<AuditionSpan>,
     pub cache_hit: bool,
+    /// Absolute mixer start for a finite-history audition, absent on exact slices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audition_start_s: Option<f64>,
     pub tracks: Vec<usize>,
     /// Full-rate saved window before encoding, even when inline audio is truncated.
     pub pre_encode: RangeEncodingReport,
@@ -2189,9 +2206,9 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// Render a window exactly like `render_range` and return a mono 16 kHz WAV of
-/// it for the model to listen to. `path` is optional: without one the full-rate
-/// render lands in bounded audition scratch storage.
+/// Return a listening excerpt of a project window. A supplied path uses the
+/// exact range renderer. Temporary previews can warm up effects over a shorter
+/// interval and store the full-rate result in bounded scratch storage.
 #[cfg(test)]
 pub fn audition_range(
     output_path: Option<String>,
@@ -2276,6 +2293,7 @@ fn audition_range_with_handoff(
             rendered.start_s,
         ),
         cache_hit: rendered.cache_hit,
+        audition_start_s: rendered.audition_start_s,
         tracks: rendered.tracks,
         pre_encode: rendered.pre_encode,
         audio: AuditionAudio {

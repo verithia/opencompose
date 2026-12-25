@@ -69,6 +69,38 @@ impl ControlFollower {
         }
     }
 
+    #[cfg(any(feature = "plugin-host", test))]
+    pub(crate) fn audition_history(&self) -> Option<u64> {
+        // An arbitrary formula can magnify envelope error without bound.
+        // Discontinuous LFOs can flip a sample at a rounded phase boundary.
+        if self.formula.is_some()
+            || self.lfo.as_ref().is_some_and(|lfo| {
+                matches!(lfo.shape, ControlLfoShape::Square | ControlLfoShape::Saw)
+            })
+        {
+            return None;
+        }
+        let coefficient = self.attack.min(self.release);
+        if coefficient >= 1.0 {
+            return Some(0);
+        }
+        if coefficient <= 0.0 {
+            return None;
+        }
+        // The slower pole bounds contraction on either side of the detector.
+        // Tighten the tolerance for shaping near zero and large scale factors.
+        let tolerance = 1e-12 / self.scale.abs().max(1.0);
+        let frames = (tolerance.ln() / (-coefficient).ln_1p()).ceil();
+        (frames.is_finite() && frames < u64::MAX as f64).then_some(frames as u64)
+    }
+
+    #[cfg(any(feature = "plugin-host", test))]
+    pub(crate) fn seek_audition(&mut self, frame: u64) {
+        if let Some(lfo) = &mut self.lfo {
+            lfo.phase = (lfo.increment * frame as f64) % 1.0;
+        }
+    }
+
     /// Current envelope state before shaping; the detector's last value.
     pub fn state(&self) -> f64 {
         self.state
@@ -292,5 +324,36 @@ mod tests {
             follower.process(&[0.25, 0.25], &mut control);
             assert!((control[0] - expected).abs() < 1e-6, "{curve:?}");
         }
+    }
+
+    #[test]
+    fn audition_warms_the_follower_and_positions_a_continuous_lfo() {
+        let rate = 1_000;
+        let build = || {
+            ControlFollower::new(
+                rate,
+                ControlSettings {
+                    lfo: Some((ControlLfoShape::Triangle, 1.37)),
+                    lfo_depth: 0.2,
+                    curve: ControlCurve::Sqrt,
+                    ..settings(0.002, 0.005)
+                },
+            )
+        };
+        let start = 73usize;
+        let mut cold = build();
+        let history = cold.audition_history().unwrap() as usize;
+        let frames = start + history + 41;
+        let mut source = step_input(frames, 0, 0.8);
+        source[start * 2..].fill(0.0);
+        let mut reference = vec![0.0; frames];
+        build().process(&source, &mut reference);
+        cold.seek_audition(start as u64);
+        let mut actual = vec![0.0; frames - start];
+        cold.process(&source[start * 2..], &mut actual);
+        for (&a, &b) in actual[history..].iter().zip(&reference[start + history..]) {
+            assert!((a - b).abs() < 1e-6, "{a} != {b}");
+        }
+        assert!(reference[start + history..].iter().any(|v| *v > 0.1));
     }
 }

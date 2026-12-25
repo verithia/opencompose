@@ -557,13 +557,15 @@ impl RenderCache {
         let mut requested_taps = None;
         let prefix_request;
         let scope = if let RenderScope::Prefix {
+            audition,
             window,
             end,
             terminal,
         } = scope
             && window.start_sample == 0
             && (!terminal || cache_prefix)
-            && spill::exact_prefix(project)
+            && (spill::exact_prefix(project)
+                || (audition.is_some() && cache_prefix && self.can_spool_mix(project)))
         {
             let graph = self.graph_for(project, sample_rate, None)?;
             let latency = u64::from(graph.master_chain.latency_samples());
@@ -603,6 +605,23 @@ impl RenderCache {
                 {
                     return Err(ScopedRenderError::UnprovenPrefix);
                 }
+            }
+            // Source inserts run outside the mixer. Never assume an unknown
+            // processor starts from silence, or guess its latency from a tail.
+            if let Some(start) = audition
+                && cache_prefix
+                && self.can_spool_mix(project)
+                && self.spill_retain_window.is_some()
+                && source_chains.iter().all(|chain| chain.effects.is_empty())
+                && let Some(plan) = graph.audition_plan(start, end)
+                && plan.end == needed
+                && plan.end <= window.end_sample
+            {
+                self.spill_retain_window = Some((start as usize)..(end as usize));
+                self.audition_plan = Some(plan);
+            }
+            if self.audition_plan.is_none() && !spill::exact_prefix(project) {
+                return Err(ScopedRenderError::UnprovenPrefix);
             }
             prefix_request = RangeRenderRequest {
                 end_sample: needed.min(window.end_sample),
@@ -884,6 +903,14 @@ impl RenderCache {
         synth_assets
             .admit(&mut source_memory)
             .map_err(ScopedRenderError::PcmBudget)?;
+        if let Some(program) = batch {
+            for (track, cost) in track_frames.iter_mut().enumerate() {
+                *cost = program.retained_frames(track, total_samples, *cost);
+            }
+            source_memory
+                .stereo(program.spool_frames, 1)
+                .map_err(ScopedRenderError::PcmBudget)?;
+        }
         if matches!(scope, RenderScope::DirectClips(..)) {
             direct_audio::admit_width_probes(
                 &mut source_memory,
@@ -898,10 +925,11 @@ impl RenderCache {
                 .map_err(ScopedRenderError::PcmBudget)?;
         }
         let reserved = source_memory;
-        if let Err(error) = track_frames
+        let admission = track_frames
             .iter()
-            .try_for_each(|&frames| source_memory.stereo(frames, 1))
-        {
+            .try_for_each(|&frames| source_memory.stereo(frames, 1));
+        // The same bounded block mixer serves sparse seeks and PCM spill.
+        if admission.is_err() || self.audition_plan.is_some() {
             let spillable_prefix = self.spill_retain_window.is_some()
                 && scope
                     .tracks()
@@ -916,7 +944,7 @@ impl RenderCache {
                 if scope.is_full() && self.master_only() {
                     return Ok(RenderedMaster::Reused);
                 }
-                let program = spill::Program::new(
+                let mut program = spill::Program::new(
                     lane_project,
                     targets,
                     spill::Inputs {
@@ -951,10 +979,11 @@ impl RenderCache {
                         None => self.graph_for(project, sample_rate, None)?,
                     };
                     let prepared = spill::PreparedMix::new(
-                        &program,
+                        &mut program,
                         project,
                         graph,
                         total_samples,
+                        self.audition_plan.as_ref().map(|p| p.tracks.as_slice()),
                         cancel.as_ref(),
                     )?;
                     let costs: Vec<_> = track_frames
@@ -968,13 +997,45 @@ impl RenderCache {
                             {
                                 0
                             } else {
-                                frames
+                                program.retained_frames(track, total_samples, frames)
                             }
                         })
                         .collect();
                     mix = Some(prepared);
-                    spill::batches::plan(lane_project, targets, &costs)
-                        .map_err(ScopedRenderError::PcmBudget)?
+                    if let Some(seek) = &self.audition_plan {
+                        // Keep at most one quarter of the offline PCM allowance
+                        // for the shared sparse spool. Reserve the same space
+                        // in the admission plan and every executing batch.
+                        let mut budget = reserved;
+                        let limit = crate::render_memory::MAX_OFFLINE_PCM_BYTES
+                            / (4 * size_of::<[f32; 2]>());
+                        let capacity = seek.tracks.iter().fold(0usize, |sum, r| {
+                            sum.saturating_add(r.end.saturating_sub(r.start) as usize)
+                                .min(limit)
+                        });
+                        if budget.stereo(capacity, 1).is_ok()
+                            && let Ok(batches) = spill::batches::plan_with_budget(
+                                lane_project,
+                                targets,
+                                &costs,
+                                budget,
+                            )
+                        {
+                            program.spool_frames = capacity;
+                            batches
+                        } else {
+                            spill::batches::plan_with_budget(
+                                lane_project,
+                                targets,
+                                &costs,
+                                reserved,
+                            )
+                            .map_err(ScopedRenderError::PcmBudget)?
+                        }
+                    } else {
+                        spill::batches::plan(lane_project, targets, &costs)
+                            .map_err(ScopedRenderError::PcmBudget)?
+                    }
                 };
                 let plan = spill::Plan {
                     program,
@@ -997,12 +1058,20 @@ impl RenderCache {
                 }
                 let master =
                     self.render_spilled_mix(requested_project, project, soundfont_path, plan)?;
+                if self.audition_plan.is_some()
+                    && self.track_source_latencies.iter().any(|&v| v != 0)
+                {
+                    return Err(ScopedRenderError::UnprovenPrefix);
+                }
                 if scope.is_full() {
                     return Ok(self.retain_spilled_master(master, target));
                 }
                 return Ok(RenderedMaster::Owned(master));
             }
-            return Err(ScopedRenderError::PcmBudget(error));
+            return Err(admission.err().map_or(
+                ScopedRenderError::UnprovenPrefix,
+                ScopedRenderError::PcmBudget,
+            ));
         }
         if scope.is_full() && self.pattern_previews {
             let preview_start = std::time::Instant::now();
@@ -1357,7 +1426,10 @@ impl RenderCache {
                         &mut source_memory,
                     );
                     complete.push(proof);
-                    Ok(crate::render_parallel::TrackRenderJob {
+                    let window = batch
+                        .and_then(|program| program.window(i))
+                        .map(|window| window.range.clone());
+                    let job = crate::render_parallel::TrackRenderJob {
                         track_index: i,
                         events,
                         total_duration_seconds: track_duration,
@@ -1366,12 +1438,13 @@ impl RenderCache {
                         dynamic_layers,
                         output_gain_db,
                         output_pan,
-                    })
+                    };
+                    Ok((job, window))
                 })
                 .collect::<Result<Vec<_>, String>>()?;
 
             let source_start = std::time::Instant::now();
-            let rendered = pool.render_tracks_with_cancel(jobs, cancel.as_ref())?;
+            let rendered = pool.render_track_windows_with_cancel(jobs, cancel.as_ref())?;
             crate::stage_log::push("soundfont tracks", source_start);
             log::info!(
                 "Parallel render of {} SoundFont tracks took {:.2}s",
@@ -1379,9 +1452,25 @@ impl RenderCache {
                 render_start.elapsed().as_secs_f64()
             );
 
-            for ((&lane, mut buf), complete) in soundfont_tracks.iter().zip(rendered).zip(complete)
-            {
-                if (complete || prove_mono) && SourceWidth::of_buffer(&buf) == SourceWidth::Mono {
+            for ((&lane, pcm), complete) in soundfont_tracks.iter().zip(rendered).zip(complete) {
+                let mut buf = pcm.samples;
+                let mono = if let Some(window) = batch.and_then(|program| program.window(lane)) {
+                    let spill::DryHistory::SoundFont(witness) = &window.history else {
+                        return Err("Unexpected SoundFont source window".into());
+                    };
+                    let width = if pcm.first_stereo.is_some_and(|first| first < total_samples) {
+                        SourceWidth::Stereo
+                    } else {
+                        SourceWidth::Mono
+                    };
+                    witness
+                        .set(width)
+                        .map_err(|_| "Duplicate SoundFont width evidence")?;
+                    pcm.first_stereo.is_none()
+                } else {
+                    (complete || prove_mono) && SourceWidth::of_buffer(&buf) == SourceWidth::Mono
+                };
+                if (complete || prove_mono) && mono {
                     lane_symmetry[lane] = oc_audio::ChannelSymmetry::DualMono;
                 }
                 buf.truncate(total_samples * 2);
@@ -1427,7 +1516,11 @@ impl RenderCache {
         }
         // Only SoundFont jobs have completed. Delay their padding until a
         // width pass has had the opportunity to finish on the short buffers.
-        for buf in lane_buffers.iter_mut().flatten() {
+        for (lane, buffer) in lane_buffers.iter_mut().enumerate() {
+            let Some(buf) = buffer else { continue };
+            if batch.and_then(|program| program.window(lane)).is_some() {
+                continue;
+            }
             buf.try_reserve_exact(total_samples * 2 - buf.len())
                 .map_err(|_| "Cannot allocate SoundFont lane padding")?;
             buf.resize(total_samples * 2, 0.0);
@@ -1942,6 +2035,7 @@ impl RenderCache {
             let rendered = render_builtin_tracks_parallel(
                 jobs,
                 BuiltinRenderContext {
+                    source_windows: batch.and_then(|program| program.source_windows.as_deref()),
                     sample_pool: batch.map(|program| &program.pool),
                     total_samples,
                     start_sample: scope.window().map_or(0, |scope| scope.start_sample),
@@ -2785,9 +2879,50 @@ impl RenderCache {
         plugin_instances: &mut HashMap<String, ClapInstance>,
         request: RangeRenderRequest,
     ) -> Result<RangeRenderOutput, String> {
+        self.range_pass(
+            project,
+            soundfont_path,
+            sample_rate,
+            plugin_instances,
+            request,
+            false,
+        )
+    }
+
+    /// Fast listening pass. A cold native mix may begin at a graph-proved
+    /// warm-up point, with a decaying DSP residual. Use `render_range` for
+    /// exports, comparisons that require exact samples, or effect stems.
+    pub fn render_audition_range(
+        &mut self,
+        project: &Project,
+        soundfont_path: &Path,
+        sample_rate: u32,
+        plugin_instances: &mut HashMap<String, ClapInstance>,
+        request: RangeRenderRequest,
+    ) -> Result<RangeRenderOutput, String> {
+        self.range_pass(
+            project,
+            soundfont_path,
+            sample_rate,
+            plugin_instances,
+            request,
+            true,
+        )
+    }
+
+    fn range_pass(
+        &mut self,
+        project: &Project,
+        soundfont_path: &Path,
+        sample_rate: u32,
+        plugin_instances: &mut HashMap<String, ClapInstance>,
+        request: RangeRenderRequest,
+        audition: bool,
+    ) -> Result<RangeRenderOutput, String> {
         self.admit_project_version(project)?;
         let frames = validate_range(project, &request)?;
         let pass = RangeRenderPass {
+            audition,
             request: &request,
             frames,
             workers: self.worker_options.unwrap_or_default(),
@@ -2862,6 +2997,7 @@ impl RenderCache {
             request,
             frames,
             workers,
+            ..
         } = pass;
         if request.stems {
             self.capture_stems(true);
@@ -2953,6 +3089,7 @@ impl RenderCache {
             frames,
             tracks: (0..project.tracks.len()).collect(),
             cache_hit,
+            audition_start: None,
             window: None,
         })
     }
@@ -3017,6 +3154,7 @@ impl RenderCache {
             frames,
             tracks: selected,
             cache_hit: false,
+            audition_start: None,
             window: None,
         })
     }

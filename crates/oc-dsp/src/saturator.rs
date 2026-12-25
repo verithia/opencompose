@@ -3,7 +3,7 @@
 //! emulation of a commercial circuit or an assertion of alias-free output.
 
 use super::AudioEffect;
-use super::oversampler::{LATENCY, Oversampler4x};
+use super::oversampler::{LATENCY, MAX_INPUT_LAG, Oversampler4x};
 
 /// A tanh saturator with oversampling and a latency-aligned dry mix.
 pub struct Saturator {
@@ -36,6 +36,14 @@ impl Saturator {
 }
 
 impl AudioEffect for Saturator {
+    fn audition_history(&self) -> Option<u64> {
+        Some(if self.mix == 0.0 {
+            0
+        } else {
+            (MAX_INPUT_LAG - LATENCY) as u64
+        })
+    }
+
     fn process(&mut self, buffer: &mut [f32], _: u32) {
         let frames = buffer.as_chunks_mut::<2>().0;
         // The FIR sums and the normalized shaper map a positive-zero frame

@@ -21,6 +21,7 @@
 
 mod linear;
 
+use crate::audition::{RESIDUAL, settling_steps};
 use linear::LinearSplitter;
 use std::f64::consts::PI;
 
@@ -187,6 +188,22 @@ struct Section {
 }
 
 impl Section {
+    fn audition_history(&self) -> Option<u64> {
+        if self.a2 == 0.0 {
+            return settling_steps(self.a1.abs(), RESIDUAL);
+        }
+        // Roots of the denominator used by the prepared section. Conjugate
+        // poles share one decay envelope and real poles can settle in series.
+        let discriminant = self.a1 * self.a1 - 4.0 * self.a2;
+        if discriminant < 0.0 {
+            return settling_steps(self.a2.sqrt(), RESIDUAL);
+        }
+        let root = discriminant.sqrt();
+        let first = settling_steps(((-self.a1 + root) * 0.5).abs(), RESIDUAL)?;
+        let second = settling_steps(((-self.a1 - root) * 0.5).abs(), RESIDUAL)?;
+        Some(first.saturating_add(second))
+    }
+
     fn process(&mut self, channel: usize, input: f64) -> f64 {
         let output = self.b0 * input + self.z1[channel];
         self.z1[channel] = self.b1 * input - self.a1 * output + self.z2[channel];
@@ -248,6 +265,14 @@ struct Chain {
 }
 
 impl Chain {
+    fn audition_history(&self) -> Option<u64> {
+        self.sections[..self.count]
+            .iter()
+            .try_fold(0_u64, |history, section| {
+                Some(history.saturating_add(section.audition_history()?))
+            })
+    }
+
     fn process(&mut self, channel: usize, input: f64) -> f64 {
         let mut value = input;
         for section in self.sections[..self.count].iter_mut() {
@@ -518,6 +543,7 @@ pub struct MultibandCrossover {
 
 struct IirFrequencyMotion {
     started: bool,
+    retuned: bool,
     pending: bool,
     remaining: usize,
     control_frames: usize,
@@ -531,6 +557,7 @@ impl IirFrequencyMotion {
         let control_frames = (sr / IIR_CONTROL_RATE).round().clamp(1.0, 64.0) as usize;
         Self {
             started: false,
+            retuned: false,
             pending: false,
             remaining: 0,
             control_frames,
@@ -683,6 +710,7 @@ impl MultibandCrossover {
             if self.phase.is_linear() {
                 self.linear.set_frequencies(sorted);
             } else {
+                self.iir_motion.retuned |= self.iir_motion.started;
                 self.iir_motion.pending = true;
             }
         }
@@ -819,9 +847,64 @@ impl MultibandCrossover {
         }
     }
 
+    /// Per-band split history before its compensated output, excluding latency.
+    pub(crate) fn audition_history(&self) -> Option<[u64; MAX_BANDS]> {
+        if self.phase.is_linear() {
+            // Every band has the full centred FIR support. The graph accounts
+            // for the centre delay, leaving only the preceding half here.
+            let history = (LINEAR_TAPS - 1).checked_sub(self.latency_samples() as usize)?;
+            return self
+                .linear
+                .static_audition()
+                .then_some([history as u64; MAX_BANDS]);
+        }
+        if self.iir_motion.retuned || (self.phase == PhaseMode::Dynamic && self.bands > 2) {
+            return None;
+        }
+        let split_count = self.bands - 1;
+        let mut history = [0; MAX_BANDS];
+        let mut high_path = 0_u64;
+        for (index, active) in self.splits[..split_count].iter().enumerate() {
+            // Preset frequencies written before processing snap on the first
+            // frame. The estimate uses that design without advancing its clock.
+            let initial;
+            let split = if self.iir_motion.pending {
+                initial = Split::new(self.freqs[index], self.slope, self.sample_rate);
+                &initial
+            } else {
+                active
+            };
+            history[index] = high_path.saturating_add(split.low.audition_history()?);
+            high_path = high_path.saturating_add(split.high.audition_history()?);
+            if index != 0 {
+                let mut companion = Chain::default();
+                split.design_compensation(std::slice::from_mut(&mut companion));
+                let alignment = companion.audition_history()?;
+                for earlier in &mut history[..index] {
+                    *earlier = earlier.saturating_add(alignment);
+                }
+            }
+        }
+        history[split_count] = high_path;
+        Some(history)
+    }
+
+    pub(crate) fn audition_mix_is_settled(&self, mix: f64) -> bool {
+        self.phase.is_linear()
+            || self.mix_position.is_none_or(|position| {
+                position
+                    == if mix > 0.0 {
+                        self.mix_transition_frames
+                    } else {
+                        0
+                    }
+            })
+    }
+
     /// Clear every split, all-pass stage and linear buffer.
     pub fn reset(&mut self) {
         self.iir_motion.started = false;
+        self.iir_motion.retuned = false;
         self.iir_motion.snap(
             &mut self.splits[..self.bands - 1],
             &mut self.allpass,

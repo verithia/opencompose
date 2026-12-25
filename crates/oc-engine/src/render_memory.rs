@@ -1,7 +1,7 @@
 //! Admission for the PCM retained by whole-span render stages.
 
 pub(crate) const BLOCK_FRAMES: usize = 8192;
-const MAX_OFFLINE_PCM_BYTES: usize = 1024 * 1024 * 1024;
+pub(crate) const MAX_OFFLINE_PCM_BYTES: usize = 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub(crate) struct PcmBudget {

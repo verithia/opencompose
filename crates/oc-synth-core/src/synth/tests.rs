@@ -205,6 +205,157 @@ fn fresh_note_shift_rejects_patch_state_that_requires_original_time() {
 }
 
 #[test]
+fn fixed_voice_controls_match_zero_modulation_and_refresh_on_edits() {
+    let patch = SynthPatch {
+        oscillator_a_waveform: Waveform::Wavetable,
+        oscillator_a_level: 1.2,
+        filter_model: FilterModel::Ladder,
+        filter_envelope_amount: 1.5,
+        filter2_model: FilterModel::Moog18,
+        filter2_enabled: false,
+        ..Default::default()
+    };
+    let mut fixed = OpenSynth::new(patch.clone());
+    fixed.prepare_fixed_render();
+    let mut routed = OpenSynth::new(SynthPatch {
+        mod_routes: vec![ModRoute {
+            source: ModSource::Macro1,
+            destination: ModDestination::OscillatorALevel,
+            amount: 0.38,
+            bipolar: false,
+            ..Default::default()
+        }],
+        ..patch
+    });
+    fixed.note_on(0, 48, 113);
+    routed.note_on(0, 48, 113);
+    for (param, value) in [
+        ("osc.a.wavetable_position", 0.42),
+        ("osc.a.level", 0.72),
+        ("filter.drive", 0.16),
+        ("unison.width", 0.61),
+    ] {
+        for _ in 0..347 {
+            assert_eq!(
+                fixed.next_stereo(48_000).map(f32::to_bits),
+                routed.next_stereo(48_000).map(f32::to_bits)
+            );
+        }
+        fixed.set_param(param, value);
+        routed.set_param(param, value);
+    }
+}
+
+#[test]
+fn prepared_default_wavetable_matches_dynamic_readout_through_warp_and_mip_fades() {
+    for mode in [
+        WarpMode::Off,
+        WarpMode::BendPos,
+        WarpMode::EvenOdd,
+        WarpMode::Pwm,
+    ] {
+        let warp = WarpParams::new(mode, 0.39, 0.0, WarpMode::Off, 0.0, 0.0);
+        for position in [0.0, 0.58, 0.82, 1.0] {
+            let prepared = DefaultWavetableRead::new(position);
+            let cached = OscillatorReadout::new(position, None, Some(&prepared));
+            let dynamic = OscillatorReadout::new(position, None, None);
+            let mut cached_mip = MipState::default();
+            let mut dynamic_mip = MipState::default();
+            let mut phase = 0.04;
+            for input_dt in [0.00055_f64, 0.0006, 0.00065, 0.003, 0.011, 0.045, 0.25] {
+                for _ in 0..117 {
+                    let sample = |read, state| {
+                        sample_with_warp(
+                            Waveform::Wavetable,
+                            phase,
+                            input_dt,
+                            input_dt,
+                            0.5,
+                            read,
+                            warp,
+                            0.0,
+                            state,
+                        )
+                    };
+                    assert_eq!(
+                        sample(cached, &mut cached_mip).to_bits(),
+                        sample(dynamic, &mut dynamic_mip).to_bits()
+                    );
+                    phase = (phase + input_dt).fract();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn same_level_cutoff_fade_reads_each_kernel_bit_for_bit() {
+    for position in [0.0, 0.58, 0.82, 1.0] {
+        let prepared = DefaultWavetableRead::new(position);
+        for level in &prepared.levels {
+            for phase in [
+                -0.000_000_001,
+                0.0,
+                0.003125,
+                0.23,
+                0.703125,
+                0.999_999,
+                1.0,
+            ] {
+                for (bin, old) in [(0, 7), (7, 0), (1, 2)] {
+                    let expected = [bin, old].map(|kernel| {
+                        level.kernels[kernel]
+                            .read_padded(level.first, level.second, level.len, phase, prepared.mix)
+                            .to_bits()
+                    });
+                    assert_eq!(
+                        level
+                            .read_bin_pair(bin, old, phase, prepared.mix)
+                            .map(f64::to_bits),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn half_cycle_readout_preserves_low_bits_of_independent_phases() {
+    let mut equal_delays = 0;
+    let mut rounded_delays = 0;
+    for position in [0.0, 0.58, 1.0] {
+        let prepared = DefaultWavetableRead::new(position);
+        for level in &prepared.levels {
+            let kernel = &level.kernels[3];
+            for phase in [0.0, 0.043, 0.125, 0.4924, 0.5, 0.578, 0.96875, 0.992] {
+                let phases = [phase, wrap_unit(phase + 0.5)];
+                let [a, b] = phases.map(|phase| ReadoutPoint::new(level.len, phase));
+                if a.row == b.row && a.mix.to_bits() == b.mix.to_bits() {
+                    equal_delays += 1;
+                } else {
+                    rounded_delays += 1;
+                }
+                let expected = phases.map(|phase| {
+                    kernel
+                        .read_padded(level.first, level.second, level.len, phase, prepared.mix)
+                        .to_bits()
+                });
+                let actual = kernel.read_phase_pair(
+                    level.first,
+                    level.second,
+                    level.len,
+                    phases,
+                    prepared.mix,
+                );
+                assert_eq!(actual.map(f64::to_bits), expected);
+            }
+        }
+    }
+    assert!(equal_delays > 0 && rounded_delays > 0);
+}
+
+#[test]
 fn offline_lfo_selection_matches_full_runtime_with_routes_and_automation() {
     let mut patch = SynthPatch {
         lfo_pitch_cents: 14.0,
@@ -487,15 +638,14 @@ fn a_stop_after_native_preparation_is_observed_inside_the_first_block() {
     let cancel = AtomicBool::new(false);
     let result = super::render_track_with_constructor(
         &[],
-        256,
+        0..256,
         48_000,
-        super::SynthPatch::default(),
         120.0,
         None,
         Some(&cancel),
         None,
-        |patch, tempo| {
-            let synth = super::OpenSynth::new_with_tempo(patch, tempo);
+        || {
+            let synth = super::OpenSynth::new_with_tempo(super::SynthPatch::default(), 120.0);
             // The preflight poll has passed. The loop must check again
             // before it advances across even one silent block.
             cancel.store(true, Ordering::SeqCst);
@@ -3412,6 +3562,26 @@ fn step_parameters_are_bounded_and_append_to_the_modulation_source_abi() {
         ModDestination::FilterDrive
     );
     assert_eq!(patch.mod_routes[15].amount, -0.75);
+}
+
+#[test]
+fn linear_envelope_matches_table_interpolation_bit_for_bit() {
+    let mut curve = EnvelopeCurve::default();
+    curve.rebuild(0.0);
+    let reference = |phase: f64| {
+        let position = phase.clamp(0.0, 1.0) * ENV_TABLE_SIZE as f64;
+        let index = (position as usize).min(ENV_TABLE_SIZE - 1);
+        let mix = position - index as f64;
+        curve.values[index] + (curve.values[index + 1] - curve.values[index]) * mix
+    };
+    let mut phase = 0.0;
+    while phase < 1.0 {
+        assert_eq!(curve.sample(phase).to_bits(), reference(phase).to_bits());
+        phase += 1.0 / 47_993.0;
+    }
+    for phase in [0.0, -0.0, f64::MIN_POSITIVE, 1.0_f64.next_down(), 1.0, 1.01] {
+        assert_eq!(curve.sample(phase).to_bits(), reference(phase).to_bits());
+    }
 }
 
 #[test]
@@ -7104,7 +7274,7 @@ fn two_slots_apply_slot_two_before_slot_one() {
         warp_mod::amount_curve(WarpMode::BendPos, knob1),
         after_two,
     );
-    let expected = read_warped(
+    let expected = oscillator_sample_with_pulse_width(
         Waveform::Sine,
         after_one,
         0.001,

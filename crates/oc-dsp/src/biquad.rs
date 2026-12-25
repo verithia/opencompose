@@ -34,6 +34,25 @@ pub struct BiquadCoefficients {
 }
 
 impl BiquadCoefficients {
+    fn audition_history(&self) -> Option<u64> {
+        use crate::audition::{RESIDUAL, settling_steps};
+
+        if self.b0 == 1.0 && self.b1 == self.a1 && self.b2 == self.a2 {
+            return Some(0);
+        }
+        // Solve z² + a1*z + a2 = 0. Complex conjugates share one
+        // decay envelope. Real poles can be treated as two serial sections.
+        let discriminant = self.a1 * self.a1 - 4.0 * self.a2;
+        if discriminant < 0.0 {
+            settling_steps(self.a2.sqrt(), RESIDUAL)
+        } else {
+            let root = discriminant.sqrt();
+            let first = settling_steps(((-self.a1 + root) * 0.5).abs(), RESIDUAL)?;
+            let second = settling_steps(((-self.a1 - root) * 0.5).abs(), RESIDUAL)?;
+            Some(first.saturating_add(second))
+        }
+    }
+
     /// Design normalized coefficients at `sample_rate`; frequency clamps to
     /// 20 Hz..0.45·rate and Q to at least 0.1.
     pub fn design(
@@ -263,6 +282,10 @@ pub struct BiquadFilter {
 }
 
 impl BiquadFilter {
+    pub(crate) fn audition_history(&self) -> Option<u64> {
+        self.coefficients.audition_history()
+    }
+
     /// Build a two-channel filter with clamped frequency and Q.
     pub fn new(filter_type: FilterType, freq: f64, q: f64, gain_db: f64, sample_rate: u32) -> Self {
         Self::with_rate_ceiling(

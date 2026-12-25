@@ -927,6 +927,18 @@ fn write_parameter(
 }
 
 impl AudioEffect for AutomatedEffect {
+    fn audition_history(&self) -> Option<u64> {
+        if self.lanes.is_empty() && self.touch.is_none() {
+            self.inner.audition_history()
+        } else {
+            None
+        }
+    }
+
+    fn seek_audition(&mut self, frame: u64) {
+        self.inner.seek_audition(frame);
+    }
+
     fn preserves_channel_equality(&self) -> bool {
         self.inner.sidechain_source().is_none()
             && self.inner.control_source().is_none()

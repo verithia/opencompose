@@ -183,16 +183,16 @@ pub(super) struct PreparedBus {
     pub(super) name: String,
     pub(super) routes: Vec<PreparedRoute>,
     latency: u32,
-    inputs: Vec<(Option<String>, Option<String>)>,
+    pub(super) inputs: Vec<(Option<String>, Option<String>)>,
 }
 
 pub(super) struct PreparedTrack {
     pub(super) send_keys: Vec<(usize, String)>,
     send_names: Vec<String>,
-    direct_to_master: bool,
-    aux_routes: Vec<(usize, String)>,
+    pub(super) direct_to_master: bool,
+    pub(super) aux_routes: Vec<(usize, String)>,
     latency: u32,
-    inputs: Vec<(Option<String>, Option<String>)>,
+    pub(super) inputs: Vec<(Option<String>, Option<String>)>,
 }
 
 pub(super) struct PreparedGraph {
@@ -207,9 +207,9 @@ pub(super) struct PreparedGraph {
     pub(super) controls: PreparedSignals,
     pub(super) tracks: Vec<PreparedTrack>,
     pub(super) buses: Vec<PreparedBus>,
-    /// Structurally unfed, zero-preserving buses in a complete scratch replay.
+    /// Buses that cannot affect the output of this offline scratch replay.
     pub(super) silent_spill_buses: Vec<bool>,
-    master_inputs: Vec<(Option<String>, Option<String>)>,
+    pub(super) master_inputs: Vec<(Option<String>, Option<String>)>,
     master_latency: u32,
     latency_invalidated: bool,
     /// Work that block workers may run concurrently; taken while in use.

@@ -1,6 +1,7 @@
 //! Six-stage first-order allpass phaser with a swept centre frequency.
 
 use super::AudioEffect;
+use super::audition::phase_at;
 use super::delay::feedback_echo_tail;
 use std::f64::consts::PI;
 
@@ -28,6 +29,7 @@ pub struct Phaser {
     feedback: f64,
     mix: f64,
     sample_rate: u32,
+    rate_automated: bool,
     depth_automated: bool,
     feedback_automated: bool,
     mix_automated: bool,
@@ -46,6 +48,7 @@ impl Phaser {
             feedback: 0.3,
             mix: 0.5,
             sample_rate: sample_rate.max(1),
+            rate_automated: false,
             depth_automated: false,
             feedback_automated: false,
             mix_automated: false,
@@ -62,6 +65,14 @@ impl Phaser {
 }
 
 impl AudioEffect for Phaser {
+    fn audition_history(&self) -> Option<u64> {
+        (!self.rate_automated).then(|| u64::from(self.tail_samples()))
+    }
+
+    fn seek_audition(&mut self, frame: u64) {
+        self.phase = phase_at(frame, (self.rate_hz / f64::from(self.sample_rate)).fract());
+    }
+
     fn process(&mut self, buffer: &mut [f32], _sample_rate: u32) {
         let sample_rate = self.sample_rate as f64;
         let phase_inc = (self.rate_hz / sample_rate).fract();
@@ -125,6 +136,7 @@ impl AudioEffect for Phaser {
 
     fn prepare_parameter(&mut self, name: &str) -> Option<oc_audio::PreparedParameterHandle> {
         match name {
+            "rate" => self.rate_automated = true,
             "depth" => self.depth_automated = true,
             "feedback" => self.feedback_automated = true,
             "mix" => self.mix_automated = true,

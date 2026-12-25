@@ -47,6 +47,7 @@ impl MasterBatch {
             (audio[i], tail) = tail.split_at_mut(samples);
         }
         let rate = graph.sample_rate;
+        let audition = graph.master_chain.audition.as_ref();
         let effects = DisjointSlice::new(&mut graph.master_chain.effects);
         let blocks = DisjointSlice::new(&mut audio[..count]);
         for diagonal in 0..count + effects.len() - 1 {
@@ -62,13 +63,23 @@ impl MasterBatch {
                     // SAFETY: within one dispatch each index in either slice is
                     // unique. The dispatch joins before either index is reused.
                     let (fx, pcm) = unsafe { (effects.get(insert), blocks.get(block)) };
-                    process_effect_aligned(
-                        fx.as_mut(),
-                        pcm,
-                        None,
-                        rate,
-                        Some(&self.blocks[block].1),
-                    );
+                    let transport = &self.blocks[block].1;
+                    if let Some(audition) = audition {
+                        effect_blocks::process_audition_effect(
+                            fx.as_mut(),
+                            pcm,
+                            EffectInputs {
+                                key: None,
+                                control: None,
+                            },
+                            rate,
+                            Some(transport),
+                            transport.sample_pos,
+                            &audition.windows[insert],
+                        );
+                    } else {
+                        process_effect_aligned(fx.as_mut(), pcm, None, rate, Some(transport));
+                    }
                 })
                 .map_err(|e| e.to_string())?;
         }

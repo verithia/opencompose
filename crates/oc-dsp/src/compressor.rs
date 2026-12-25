@@ -6,7 +6,9 @@
 //! parameter ranges, defaults and units.
 
 use super::AudioEffect;
+use super::audition::{RESIDUAL, settling_steps};
 use super::biquad::{BiquadFilter, FilterType};
+use oc_audio::AuditionHistory;
 
 const MAX_LOOKAHEAD_MS: f64 = 20.0;
 const HPF_BYPASS_HZ: f64 = 20.0;
@@ -571,6 +573,60 @@ impl Compressor {
 }
 
 impl AudioEffect for Compressor {
+    fn audition_history(&self) -> Option<u64> {
+        self.audition_history_parts()
+            .map(AuditionHistory::total_frames)
+    }
+
+    fn audition_history_parts(&self) -> Option<AuditionHistory> {
+        if self.mix == 0.0 || self.compression_slope == 0.0 || self.range_db == 0.0 {
+            return Some(AuditionHistory {
+                signal_frames: 0,
+                feedback_frames: 0,
+                gain_frames: 0,
+            });
+        }
+        if self.reserve_lookahead {
+            return None;
+        }
+        let mut filter = if self.hpf_active {
+            self.hpf[0].audition_history()?
+        } else {
+            0
+        };
+        for (band, enabled) in self.sidechain_eq.iter().zip(self.sidechain_eq_on) {
+            if enabled {
+                filter = filter.saturating_add(band.audition_history()?);
+            }
+        }
+        let rate = f64::from(self.sample_rate);
+        let detector = if self.detector_rms {
+            // RMS takes the square root of the exponentially filtered power.
+            settling_steps(1.0 - self.rms_step, RESIDUAL.powi(2))?
+        } else {
+            (PEAK_HOLD_S * rate).ceil() as u64 + 1
+        };
+        let pole = self
+            .fast_coeffs
+            .iter()
+            .chain(&self.slow_coeffs)
+            .copied()
+            .fold(self.attack_coeff, f64::max);
+        // The coefficient table reaches the sustained end at one second of
+        // compression. This program state shapes release without directly
+        // contributing to the gain. The gain itself uses the slowest pole
+        // anywhere in the table, and a separate budget for the literal hold.
+        let gain = settling_steps(pole, RESIDUAL)?.max(u64::from(self.sample_rate));
+        let hold = (self.hold_ms * 0.001 * rate).ceil() as u64 + 1;
+        let ahead = (rate * self.lookahead_ms.min(self.max_lookahead_ms) * 0.001) as u64;
+        let signal = filter.saturating_add(detector).saturating_add(hold);
+        Some(AuditionHistory {
+            signal_frames: signal.saturating_sub(ahead.saturating_sub(gain)),
+            feedback_frames: 0,
+            gain_frames: gain.saturating_sub(ahead),
+        })
+    }
+
     fn prepare_parameter(&mut self, name: &str) -> Option<oc_audio::PreparedParameterHandle> {
         if oc_device_schema::automation::reserves_latency("compression", name) {
             self.reserve_lookahead = true;

@@ -20,6 +20,10 @@ use crate::touch;
 use oc_audio::{AudioProcessContext, AudioProcessInput, PluginTransport};
 use oc_dsl::ast::{Project, SoloMode};
 use oc_dsp::simd;
+#[cfg(any(feature = "plugin-host", test))]
+mod audition;
+#[cfg(feature = "plugin-host")]
+pub(crate) use audition::AuditionPlan;
 mod control_source;
 mod effect_automation;
 mod gain_automation;
@@ -573,6 +577,7 @@ pub struct EffectChain {
     /// offline build, so a rendered file never sees a fade.
     ramps: Vec<ParamRamp>,
     boundary: ProcessBoundary,
+    audition: Option<effect_blocks::AuditionChain>,
 }
 
 /// Frames one parameter ramp step covers.
@@ -743,6 +748,7 @@ impl EffectChain {
             effects: Vec::new(),
             ramps: Vec::new(),
             boundary: ProcessBoundary::default(),
+            audition: None,
         }
     }
 
@@ -1044,6 +1050,32 @@ impl EffectChain {
         transport: Option<&PluginTransport>,
     ) -> Result<(), EffectChainProcessError> {
         self.boundary.admit(buffer.len(), transport)?;
+        if let Some(audition) = &mut self.audition {
+            let start = transport.map_or(audition.cursor, |transport| transport.sample_pos);
+            audition.cursor = start.saturating_add((buffer.len() / 2) as u64);
+            for (effect, window) in self.effects.iter_mut().zip(&audition.windows) {
+                let control = effect
+                    .control_source()
+                    .and_then(|source| controls.signal(source));
+                let key = if control.is_some() {
+                    None
+                } else {
+                    effect
+                        .sidechain_source()
+                        .and_then(|source| sidechains.signal(source))
+                };
+                effect_blocks::process_audition_effect(
+                    effect.as_mut(),
+                    buffer,
+                    EffectInputs { key, control },
+                    sample_rate,
+                    transport,
+                    start,
+                    window,
+                );
+            }
+            return Ok(());
+        }
         let mut ramps = std::mem::take(&mut self.ramps);
         for (index, effect) in self.effects.iter_mut().enumerate() {
             let control = effect
@@ -1174,6 +1206,7 @@ impl EffectChain {
     }
 
     pub fn reset(&mut self) {
+        self.audition = None;
         for fx in &mut self.effects {
             fx.reset();
         }
@@ -1248,6 +1281,10 @@ struct Bypassed;
 
 impl AudioEffect for Bypassed {
     fn process(&mut self, _buffer: &mut [f32], _sample_rate: u32) {}
+
+    fn audition_history(&self) -> Option<u64> {
+        Some(0)
+    }
 
     fn set_param(&mut self, _name: &str, _value: f64) {}
 
@@ -3592,7 +3629,9 @@ impl AudioGraph {
             // Compute ready, independent chains ahead of the ordered routing
             // cursor. Their buffers cannot receive any later input: every
             // predecessor has already crossed the fan-out cursor.
-            let mut completed = vec![false; prepared.buses.len()];
+            let mut completed: Vec<_> = (0..prepared.buses.len())
+                .map(|index| prepared.silent_spill_buses.get(index) == Some(&true))
+                .collect();
             let mut cursor = 0;
             while cursor < prepared.buses.len() {
                 let mut sources: Vec<(usize, String, BusNode)> = prepared
@@ -3662,6 +3701,10 @@ impl AudioGraph {
                 // PDC history, fader ramp and stem order identical to serial.
                 let _fan_in_stage = crate::stage_log::stage("bus fan-in");
                 while cursor < prepared.buses.len() && completed[cursor] {
+                    if prepared.silent_spill_buses.get(cursor) == Some(&true) {
+                        cursor += 1;
+                        continue;
+                    }
                     let plan = &prepared.buses[cursor];
                     let mut source = self
                         .bus_chains
@@ -5021,6 +5064,21 @@ impl SidechainEffect {
 }
 
 impl AudioEffect for SidechainEffect {
+    fn audition_history(&self) -> Option<u64> {
+        self.inner.audition_history()
+    }
+
+    fn audition_sidechain_delays(&self) -> (u32, u32) {
+        (
+            self.main_delay.delay_frames(),
+            self.key_delay.delay_frames(),
+        )
+    }
+
+    fn seek_audition(&mut self, frame: u64) {
+        self.inner.seek_audition(frame);
+    }
+
     fn configure_midi_input_latency(&mut self, samples: u32) {
         self.inner
             .configure_midi_input_latency(samples.saturating_add(self.main_delay_frames));
@@ -5166,6 +5224,18 @@ impl ControlEffect {
 }
 
 impl AudioEffect for ControlEffect {
+    fn audition_history(&self) -> Option<u64> {
+        self.inner.audition_history()
+    }
+
+    fn audition_sidechain_delays(&self) -> (u32, u32) {
+        self.inner.audition_sidechain_delays()
+    }
+
+    fn seek_audition(&mut self, frame: u64) {
+        self.inner.seek_audition(frame);
+    }
+
     fn configure_midi_input_latency(&mut self, samples: u32) {
         self.inner.configure_midi_input_latency(samples);
     }

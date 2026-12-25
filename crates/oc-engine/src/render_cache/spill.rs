@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 pub(super) mod batches;
 mod program;
 mod repeats;
-pub(super) use program::{Inputs, Program};
+pub(super) use program::{DryHistory, DryWindow, Inputs, Program};
 #[cfg(test)]
 mod hosted_tests;
 
@@ -31,13 +31,15 @@ pub(super) struct PreparedMix {
 
 impl PreparedMix {
     pub(super) fn new(
-        program: &Program<'_>,
+        program: &mut Program<'_>,
         project: &Project,
         graph: AudioGraph,
         frames: usize,
+        demand: Option<&[Range<u64>]>,
         cancel: Option<&render_cancel::CancelToken>,
     ) -> Result<Self, String> {
-        let repeats = repeats::plan(program, project, &graph, frames, cancel)?;
+        let mut repeats = repeats::plan(program, project, &graph, frames, demand, cancel)?;
+        program.source_windows = repeats.windows.take();
         Ok(Self { graph, repeats })
     }
 
@@ -297,6 +299,7 @@ fn apply_track_gain(
     graph: &mut AudioGraph,
     project: &Project,
     index: usize,
+    origin: usize,
     samples: &mut [f32],
     cancel: Option<&render_cancel::CancelToken>,
 ) -> Result<(), String> {
@@ -313,8 +316,11 @@ fn apply_track_gain(
         if render_cancel::stopped(cancel) {
             return Err(render_cancel::cancelled());
         }
-        let transport =
-            project_transport(project, (block * BLOCK_FRAMES) as u64, graph.sample_rate);
+        let transport = project_transport(
+            project,
+            (origin + block * BLOCK_FRAMES) as u64,
+            graph.sample_rate,
+        );
         chain.process_with_transport(samples, graph.sample_rate, Some(transport));
     }
     chain.end_processing();
@@ -423,7 +429,10 @@ impl TrackPcm {
         buffer.resize(frames.len() * 2, 0.0);
         buffer.fill(0.0);
         let output_start = frames.start;
-        let frames = frames.start.saturating_sub(self.offset)
+        let frames = frames
+            .start
+            .max(self.timeline.start)
+            .saturating_sub(self.offset)
             ..frames
                 .end
                 .min(self.timeline.end)
@@ -562,7 +571,14 @@ impl RenderCache {
                     .take()
                     .ok_or("Missing render source PCM")?;
                 if taps.tracks.binary_search(&index).is_ok() && !graph.routing[index].mute {
-                    apply_track_gain(graph, expanded, index, &mut samples, self.cancel.as_ref())?;
+                    apply_track_gain(
+                        graph,
+                        expanded,
+                        index,
+                        0,
+                        &mut samples,
+                        self.cancel.as_ref(),
+                    )?;
                     taps.add(&mut sum, &samples);
                 }
             }
@@ -606,7 +622,7 @@ impl RenderCache {
         // The process pool and volume checks also cover concurrent exports.
         let dir =
             tempfile::tempdir().map_err(|error| format!("Cannot stage render PCM: {error}"))?;
-        let mut spool = PcmBuilder::new(Some((dir.path(), 0, disk)));
+        let mut spool = PcmBuilder::bounded(dir.path(), plan.program.spool_frames, disk);
         let count = expanded.tracks.len();
         let mut tracks = Vec::with_capacity(count);
         tracks.resize_with(count, || None);
@@ -619,14 +635,16 @@ impl RenderCache {
         let PreparedMix { mut graph, repeats } = match plan.mix.take() {
             Some(prepared) => prepared,
             None => PreparedMix::new(
-                &plan.program,
+                &mut plan.program,
                 expanded,
                 self.graph_for(expanded, self.sample_rate, None)?,
                 frames,
+                self.audition_plan.as_ref().map(|p| p.tracks.as_slice()),
                 cancel,
             )?,
         };
         self.report_progress(RenderStage::Rendering, 0, count);
+        let sparse_start = std::time::Instant::now();
         // Spool pure audio-clip tracks over their exact overlapping clip span
         // without allocating whole-timeline zero buffers or splitting batches.
         for (index, track_def) in expanded.tracks.iter().enumerate() {
@@ -636,6 +654,10 @@ impl RenderCache {
             if render_cancel::stopped(cancel) {
                 return Err(render_cancel::cancelled());
             }
+            let input = self
+                .audition_plan
+                .as_ref()
+                .map_or(0..plan.frames, |seek| seek.tracks[index].clone());
             let mut min_start = frames;
             let mut max_end = 0usize;
             let mut has_future = false;
@@ -647,17 +669,19 @@ impl RenderCache {
                     crate::audio_clip::range_frames(expanded, clip, self.sample_rate)
                         .map_err(|error| format!("audio clip '{}': {error}", clip.name))?;
                 let c_end = c_start.saturating_add(c_len);
-                if c_end > frames as u64 {
+                if c_end > input.end || c_start < input.start {
                     has_future = true;
                 }
-                if c_start < frames as u64 && c_end > 0 {
-                    min_start = min_start.min(c_start as usize);
-                    max_end = max_end.max(c_end.min(frames as u64) as usize);
+                if c_start < input.end && c_end > input.start {
+                    min_start = min_start.min(c_start.max(input.start) as usize);
+                    max_end = max_end.max(c_end.min(input.end) as usize);
                 }
             }
             let track = if min_start < max_end {
                 let span_frames = max_end - min_start;
-                PcmBudget::default().stereo(span_frames, 1)?;
+                let mut direct_budget = PcmBudget::default();
+                direct_budget.stereo(plan.program.spool_frames, 1)?;
+                direct_budget.stereo(span_frames, 1)?;
                 let mut span_buf = vec![0.0f32; span_frames * 2];
                 for clip in track_def.clips.iter().filter_map(|c| c.as_audio()) {
                     crate::audio_clip::mix_into_track_window(
@@ -714,6 +738,10 @@ impl RenderCache {
                     .program
                     .single_lane(index)
                     .expect("one direct kit lane");
+                let window = self.audition_plan.as_ref().map_or(0..frames, |seek| {
+                    let input = &seek.tracks[index];
+                    input.start as usize..input.end as usize
+                });
                 let window_events: Vec<_> = plan
                     .program
                     .lane(lane)
@@ -723,10 +751,10 @@ impl RenderCache {
                 let mut spans = Vec::new();
                 let mut width = SourceWidth::Mono;
                 let mut render_with_context = |context: &oc_audio::ChannelSymmetryContext<'_>| {
-                    oc_synth::drumkit::try_render_spans_in(
+                    oc_synth::drumkit::try_render_range_spans_in(
                         &params,
                         &window_events,
-                        frames,
+                        window.clone(),
                         self.sample_rate,
                         self.resource_root.as_deref(),
                         context,
@@ -765,6 +793,7 @@ impl RenderCache {
             }
             self.report_progress(RenderStage::Rendering, completed, count);
         }
+        crate::stage_log::push("audio and kit spans", sparse_start);
         for batch in std::mem::take(&mut plan.batches) {
             let batch: Vec<usize> = batch
                 .into_iter()
@@ -774,12 +803,33 @@ impl RenderCache {
                 continue;
             }
             scratch.render_source_batch(requested, expanded, soundfont, &mut plan, &batch)?;
+            let spool_start = std::time::Instant::now();
             for index in batch {
                 let mut samples = scratch.track_buffers[index]
                     .take()
                     .ok_or("Missing render source PCM")?;
-                apply_track_gain(&mut graph, expanded, index, &mut samples, cancel)?;
-                let track = TrackPcm::append(&mut spool, &mut file_frame, &samples, cancel)?;
+                let compact = plan
+                    .program
+                    .single_lane(index)
+                    .and_then(|lane| plan.program.window(lane));
+                let (origin, samples) = if let Some(window) = compact {
+                    (window.range.start, samples.as_mut_slice())
+                } else if let Some(seek) = &self.audition_plan {
+                    let need = &seek.tracks[index];
+                    let end = samples.len().min(need.end as usize * 2);
+                    let start = end.min(need.start as usize * 2);
+                    (start / 2, &mut samples[start..end])
+                } else {
+                    (0, samples.as_mut_slice())
+                };
+                apply_track_gain(&mut graph, expanded, index, origin, samples, cancel)?;
+                // Preserve absolute addresses even when a shared instrument
+                // returned only its live window.
+                let mut track =
+                    TrackPcm::append_at(&mut spool, &mut file_frame, origin, samples, cancel)?;
+                if let Some(DryHistory::SoundFont(width)) = compact.map(|w| &w.history) {
+                    track.width = *width.get().ok_or("Missing SoundFont width evidence")?;
+                }
                 let symmetry = scratch
                     .track_channel_symmetry
                     .get(index)
@@ -790,13 +840,13 @@ impl RenderCache {
                 let stereo_at = if copies.is_empty() || track.width == SourceWidth::Mono {
                     None
                 } else {
-                    SourceWidth::first_difference(&samples)
+                    SourceWidth::first_difference(samples).map(|at| at + origin)
                 };
                 for &(destination, offset) in copies {
                     if render_cancel::stopped(cancel) {
                         return Err(render_cancel::cancelled());
                     }
-                    tracks[destination] = Some(track.shifted(samples.len() / 2, offset, stereo_at));
+                    tracks[destination] = Some(track.shifted(frames, offset, stereo_at));
                     self.track_source_latencies[destination] = latency;
                     self.track_channel_symmetry[destination] = symmetry;
                     completed += 1;
@@ -806,6 +856,7 @@ impl RenderCache {
                 self.track_source_latencies[index] = latency;
                 self.track_channel_symmetry[index] = symmetry;
             }
+            crate::stage_log::push("store source spans", spool_start);
             self.report_progress(RenderStage::Rendering, completed, count);
         }
         let tracks = tracks
@@ -826,6 +877,15 @@ impl RenderCache {
         } else {
             MixLayout::new(&graph, self.sample_rate, frames, &self.track_source_tails)?
         };
+        // The same dry span can feed several placements. Restrict each
+        // consumer *after* shifting, before the graph adds route delays.
+        let mut tracks = tracks;
+        if let Some(plan) = &self.audition_plan {
+            for (track, input) in tracks.iter_mut().zip(&plan.tracks) {
+                track.timeline.start = track.timeline.start.max(input.start as usize);
+                track.timeline.end = track.timeline.end.min(input.end as usize);
+            }
+        }
         let sources = MixInputs::spooled(spool.finish()?, tracks);
         let master = self.mix_input_blocks(
             expanded,
@@ -862,6 +922,7 @@ impl RenderCache {
                 &mut graph,
                 project,
                 index,
+                0,
                 &mut samples,
                 self.cancel.as_ref(),
             )?;
@@ -915,8 +976,11 @@ impl RenderCache {
                 debug_assert!(capture.is_none());
                 (*memory, *block_frames)
             }
-            MixPcm::Spool(_) => {
+            MixPcm::Spool(pcm) => {
                 let mut memory = self.mix_pcm_budget;
+                if let ClipPcm::Resident(samples) = pcm {
+                    memory.mono(samples.capacity(), 1)?;
+                }
                 let frames = admit_blocks(
                     layout,
                     &graph,
@@ -953,6 +1017,14 @@ impl RenderCache {
             None
         };
         let feeds = source_feed_ranges(project, &mut graph, tracks, capture.as_ref());
+        let first = if let Some(plan) = &self.audition_plan {
+            graph.seek_audition(plan.start);
+            graph.set_audition_bus_windows(plan);
+            plan.start as usize
+        } else {
+            0
+        };
+        let mix_start = std::time::Instant::now();
         let mut buffers = vec![Vec::new(); tracks.len()];
         let mut master = Vec::new();
         master
@@ -966,7 +1038,7 @@ impl RenderCache {
         }
         let aux = HashMap::new();
         let result = (|| -> Result<(), String> {
-            for start in (0..loop_end).step_by(block_frames) {
+            for start in (first..loop_end).step_by(block_frames) {
                 if render_cancel::stopped(cancel) {
                     return Err(render_cancel::cancelled());
                 }
@@ -1058,6 +1130,7 @@ impl RenderCache {
         if render_cancel::stopped(cancel) {
             return Err(render_cancel::cancelled());
         }
+        crate::stage_log::push("block mix", mix_start);
         crate::processing_failure::graph(&graph, cancel).map_err(|error| error.to_string())?;
         if !native_states_current(&self.native_state_stamps) {
             return Err("Render source files changed during the spill pass".into());

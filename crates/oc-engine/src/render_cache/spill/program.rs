@@ -12,6 +12,28 @@ pub(in crate::render_cache) struct Inputs {
     pub(in crate::render_cache) events: Vec<MidiEvent>,
 }
 
+/// One dry interval on the absolute source clock. Stateful instruments
+/// advance to the interval. Independent voices can restart at a partition.
+#[derive(Clone)]
+pub(in crate::render_cache) struct DryWindow {
+    pub range: Range<usize>,
+    pub history: DryHistory,
+}
+
+#[derive(Clone)]
+pub(in crate::render_cache) enum DryHistory {
+    Independent,
+    Sequential,
+    /// The worker sees the original stereo width even after cropping.
+    SoundFont(OnceLock<SourceWidth>),
+}
+
+impl DryWindow {
+    pub(in crate::render_cache) fn independent(&self) -> bool {
+        matches!(self.history, DryHistory::Independent)
+    }
+}
+
 pub(in crate::render_cache) struct Program<'a> {
     pub(in crate::render_cache) project: &'a Project,
     pub(in crate::render_cache) targets: &'a [usize],
@@ -19,6 +41,10 @@ pub(in crate::render_cache) struct Program<'a> {
     pub(in crate::render_cache) synth_assets: Option<&'a source_horizon::SynthAssets>,
     pub(in crate::render_cache) prefix_end: Option<u64>,
     pub(in crate::render_cache) pool: Mutex<oc_synth::sampler::SamplePool>,
+    /// Only independent dry programs may return compact, non-origin PCM.
+    pub(in crate::render_cache) source_windows: Option<Vec<Option<DryWindow>>>,
+    /// Resident spool capacity charged to each batch, in stereo frames.
+    pub(in crate::render_cache) spool_frames: usize,
     by_lane: Vec<Vec<MidiEvent>>,
     direct: Vec<Option<usize>>,
     chains: Vec<EffectChain>,
@@ -51,6 +77,8 @@ impl<'a> Program<'a> {
             proofs,
             synth_assets: None,
             prefix_end: None,
+            source_windows: None,
+            spool_frames: 0,
             pool: Mutex::default(),
             chains: inputs.chains,
             performance: inputs.performance,
@@ -80,6 +108,32 @@ impl<'a> Program<'a> {
 
     pub(super) fn lane(&self, lane: usize) -> &[MidiEvent] {
         &self.by_lane[lane]
+    }
+
+    pub(in crate::render_cache) fn window(&self, lane: usize) -> Option<&DryWindow> {
+        self.source_windows.as_ref()?[lane].as_ref()
+    }
+
+    /// A direct SoundFont lane retains only its output window, even while
+    /// chasing prior events for its clock and channel width. Use that same
+    /// bound for batch formation and allocation. A source that can decline
+    /// compact synthesis still needs its complete fallback reservation.
+    pub(in crate::render_cache) fn retained_frames(
+        &self,
+        track: usize,
+        full: usize,
+        cost: usize,
+    ) -> usize {
+        if cost == full.saturating_mul(2)
+            && let Some(lane) = self.single_lane(track)
+            && let Some(DryWindow {
+                range,
+                history: DryHistory::SoundFont(_),
+            }) = self.window(lane)
+        {
+            return 2 * range.len().min(full);
+        }
+        cost
     }
 
     /// Batch planning assigns each target exactly once. Move every insert,

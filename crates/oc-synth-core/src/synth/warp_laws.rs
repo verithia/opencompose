@@ -90,7 +90,7 @@ pub(super) fn stage(
     mip: &mut MipState,
 ) -> f64 {
     if warp.bypass() {
-        return read_warped(
+        return oscillator_sample_with_pulse_width(
             waveform,
             phase,
             dt,
@@ -123,7 +123,7 @@ pub(super) fn stage(
     for slot in [warp.slot1, warp.slot2] {
         if slot.has(WARP_SELFPD) {
             let mut scratch = *mip;
-            let source = read_warped(
+            let source = oscillator_sample_with_pulse_width(
                 waveform,
                 warped,
                 dt,
@@ -143,7 +143,7 @@ pub(super) fn stage(
         1.0
     };
     let read_dt = output_dt * slope;
-    let mut output = read_warped(
+    let mut output = oscillator_sample_with_pulse_width(
         waveform,
         warped,
         dt * slope,
@@ -165,7 +165,7 @@ pub(super) fn stage(
     for slot in [warp.slot1, warp.slot2] {
         if slot.has(WARP_EVENODD) {
             let mut scratch = *mip;
-            let second = read_warped(
+            let second = oscillator_sample_with_pulse_width(
                 waveform,
                 (warped + 0.5).rem_euclid(1.0),
                 dt,
