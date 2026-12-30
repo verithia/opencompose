@@ -36,7 +36,7 @@ fn preset_parameter_units_program_and_file_agree_with_scoped_source_edits() {
             format!("@ocp \"0.1.0\"\n{lead}\n{bank}\n{LINE}\n{ARRANGEMENT}")
         };
         let original = authored::serialize(&authored::parse(&source(LEAD, BANK)).unwrap());
-        let rig = surface.rig(dir.path(), &original);
+        let (_rig_history, rig) = surface.rig(dir.path(), &original);
         let before = rig.revision();
         let ids: Vec<_> = rig
             .state()
@@ -113,7 +113,7 @@ fn adding_an_advertised_soundfont_program_agrees_with_a_scoped_dsl_batch() {
         let dir = tempfile::tempdir().unwrap();
         let font = dir.path().join("test.sf2");
         write_test_font(&font);
-        let rig = surface.rig(dir.path(), &original);
+        let (_rig_history, rig) = surface.rig(dir.path(), &original);
         let revision = rig.revision();
         let (base, clip_id, placement_id) = {
             let inner = rig.state().lock_inner();

@@ -52,7 +52,7 @@ fn desktop_effect(rig: &Rig, target: &str, action: Value) {
 fn preset_insert_append_bypass_parameters_and_factory_preset_agree_across_surfaces() {
     for surface in Surface::ALL {
         let dir = tempfile::tempdir().unwrap();
-        let rig = surface.rig(dir.path(), SOURCE);
+        let (_rig_history, rig) = surface.rig(dir.path(), SOURCE);
         let appended = format!("{PRESET}\n    - opto:");
         let bypassed = appended.replace("- opto:", "- opto: bypass=true");
         let adjusted = bypassed.replace("bypass=true", "bypass=true, peak_reduction=3");
@@ -127,7 +127,7 @@ fn preset_insert_append_bypass_parameters_and_factory_preset_agree_across_surfac
 fn reordered_bus_inserts_keep_their_detector_and_automation_receivers_across_surfaces() {
     for surface in Surface::ALL {
         let dir = tempfile::tempdir().unwrap();
-        let rig = surface.rig(dir.path(), SOURCE);
+        let (_rig_history, rig) = surface.rig(dir.path(), SOURCE);
         let ids = {
             let inner = rig.state().lock_inner();
             let effects = &inner.authored.as_ref().unwrap().project.buses[0].effects;
@@ -234,7 +234,7 @@ fn hosted_insert_ownership_and_automation_follow_the_instance_after_reordering()
     ] {
         for surface in Surface::ALL {
             let dir = tempfile::tempdir().unwrap();
-            let rig = surface.rig(dir.path(), HOSTED);
+            let (_rig_history, rig) = surface.rig(dir.path(), HOSTED);
             let id = {
                 let inner = rig.state().lock_inner();
                 let project = &inner.authored.as_ref().unwrap().project;

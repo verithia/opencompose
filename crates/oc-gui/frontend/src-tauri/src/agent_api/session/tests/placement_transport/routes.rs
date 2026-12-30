@@ -161,7 +161,7 @@ fn song(routes: &str, volume: &str) -> Value {
 
 fn routes_trace(surface: Surface) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
-    let rig = surface.rig(dir.path(), ROUTES);
+    let (_rig_history, rig) = surface.rig(dir.path(), ROUTES);
     let first = base(&rig);
     let dry = "room: {level: -3dB, tap: pre, name: dry}";
     let to_master = "master: {level: -3dB, tap: pre, name: dry}";
@@ -356,7 +356,7 @@ fn clip_output_routes_agree_after_each_change_and_reject_stale_order() {
 
 fn effects_trace(surface: Surface) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
-    let rig = surface.rig(dir.path(), ROUTES);
+    let (_rig_history, rig) = surface.rig(dir.path(), ROUTES);
     let authored = project(&rig);
     let preset = &authored.presets[0];
     let shape = preset.effects[0].chain[0].id;
@@ -464,7 +464,7 @@ fn mixer_trace(surface: Surface) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
     let wav = oc_engine::wav::mono_wav_bytes(&vec![0.125; 24000], 48000).unwrap();
     fs::write(dir.path().join("beat.wav"), wav).unwrap();
-    let rig = surface.rig(dir.path(), MIXER);
+    let (_rig_history, rig) = surface.rig(dir.path(), MIXER);
     let initial = project(&rig);
     let room = bus(&initial, "room");
     let key = bus(&initial, "key");

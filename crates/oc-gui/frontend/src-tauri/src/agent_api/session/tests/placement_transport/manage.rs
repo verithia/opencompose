@@ -14,7 +14,7 @@ const SOURCE: &str = r#"@ocp "0.1.0"
 
 fn manage(surface: Surface) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
-    let rig = surface.rig(dir.path(), SOURCE);
+    let (_rig_history, rig) = surface.rig(dir.path(), SOURCE);
     let preset = |index: usize| {
         rig.state()
             .lock_inner()

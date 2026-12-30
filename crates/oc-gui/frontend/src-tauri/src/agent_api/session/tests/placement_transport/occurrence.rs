@@ -17,7 +17,7 @@ fn occurrence_note_edit_rebinds_the_copied_member_and_preserves_the_sibling() {
         CLIPS.replace(", x2", ", name: edited") + "  clip: line [3:1 - 4:1], name: sibling\n";
     for surface in Surface::ALL {
         let dir = tempfile::tempdir().unwrap();
-        let rig = surface.rig(dir.path(), &source);
+        let (_rig_history, rig) = surface.rig(dir.path(), &source);
         let (original, base, undo) = {
             let inner = rig.state().lock_inner();
             (

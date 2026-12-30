@@ -189,7 +189,7 @@ fn assert_edit(rig: &Rig, expected: &str, initial: (u64, u64, u64), steps: u64) 
 fn note_channel_reset_and_whole_event_insert_update_delete_agree_across_surfaces() {
     for surface in Surface::ALL {
         let dir = tempfile::tempdir().unwrap();
-        let rig = surface.rig(dir.path(), NOTES);
+        let (_rig_history, rig) = surface.rig(dir.path(), NOTES);
         let original = stamps(&rig);
         let original_base = DocumentBase::capture(&rig.state().lock_inner());
         let mut expected = NOTES.to_owned();
@@ -279,7 +279,7 @@ fn note_channel_reset_and_whole_event_insert_update_delete_agree_across_surfaces
 fn note_member_batch_uses_original_member_slots_and_keeps_the_other_members() {
     for surface in Surface::ALL {
         let dir = tempfile::tempdir().unwrap();
-        let rig = surface.rig(dir.path(), NOTES);
+        let (_rig_history, rig) = surface.rig(dir.path(), NOTES);
         let original = stamps(&rig);
         let project = project(&rig);
         let ClipContent::Instrument(body) = &project.clips[0].content else {
@@ -365,7 +365,7 @@ fn note_member_batch_uses_original_member_slots_and_keeps_the_other_members() {
 fn automation_point_insert_typed_update_and_delete_preserve_neighboring_curves() {
     for surface in Surface::ALL {
         let dir = tempfile::tempdir().unwrap();
-        let rig = surface.rig(dir.path(), POINTS);
+        let (_rig_history, rig) = surface.rig(dir.path(), POINTS);
         let original = stamps(&rig);
         let point = || {
             let project = project(&rig);
@@ -465,7 +465,7 @@ fn automation_point_insert_typed_update_and_delete_preserve_neighboring_curves()
 fn automation_moved_point_and_explicit_shapes_match_scoped_source_edits() {
     for surface in Surface::ALL {
         let dir = tempfile::tempdir().unwrap();
-        let rig = surface.rig(dir.path(), POINTS);
+        let (_rig_history, rig) = surface.rig(dir.path(), POINTS);
         let original = stamps(&rig);
         let mut expected = POINTS.to_owned();
         let position = "@2q";

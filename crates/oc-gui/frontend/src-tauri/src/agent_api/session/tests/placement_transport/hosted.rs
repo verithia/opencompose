@@ -44,7 +44,7 @@ fn hosted_instrument_lanes_agree_for_native_and_listed_parameter_identities() {
             let source = format!(
                 "@ocp \"0.1.0\"\n@preset p | source: {kind}, plugin: \"{class}\"\n{ARRANGEMENT}"
             );
-            let rig = surface.rig(dir.path(), &source);
+            let (_rig_history, rig) = surface.rig(dir.path(), &source);
             let revision = rig.revision();
             let target = {
                 let inner = rig.state().lock_inner();

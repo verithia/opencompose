@@ -154,7 +154,7 @@ fn preset_replacement_reuses_the_selected_kit_and_stages_a_new_synth_across_surf
     );
     for surface in Surface::ALL {
         let dir = tempfile::tempdir().unwrap();
-        let rig = surface.rig(dir.path(), SOURCE);
+        let (_rig_history, rig) = surface.rig(dir.path(), SOURCE);
         let original = rig
             .state()
             .lock_inner()

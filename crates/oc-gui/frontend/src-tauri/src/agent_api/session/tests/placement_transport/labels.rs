@@ -15,7 +15,7 @@ const SOURCE: &str = r#"@ocp "0.1.0"
 
 fn trace_labels(surface: Surface) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
-    let rig = surface.rig(dir.path(), SOURCE);
+    let (_rig_history, rig) = surface.rig(dir.path(), SOURCE);
     let ids = || {
         let inner = rig.state().lock_inner();
         let p = &inner.authored.as_ref().unwrap().project;

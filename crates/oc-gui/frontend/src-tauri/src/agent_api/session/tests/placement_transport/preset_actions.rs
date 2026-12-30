@@ -90,7 +90,7 @@ fn patch_readback(rig: &Rig, surface: Surface, id: &str) -> Vec<(String, ParamVa
 #[test]
 fn desktop_seeded_randomize_publishes_a_deterministic_patch_to_agent_readers() {
     let dir = tempfile::tempdir().unwrap();
-    let rig = Surface::Attached.rig(dir.path(), SOURCE);
+    let (_rig_history, rig) = Surface::Attached.rig(dir.path(), SOURCE);
     let before = snapshot(&rig);
     let initial = patch_readback(&rig, Surface::Attached, "before-randomize");
     let revision = rig.revision();
@@ -123,12 +123,12 @@ fn desktop_seeded_randomize_publishes_a_deterministic_patch_to_agent_readers() {
     assert!((2_000.0 / span..=2_000.0 * span).contains(&cutoff(&attached)));
 
     let repeat_dir = tempfile::tempdir().unwrap();
-    let repeat = Surface::Desktop.rig(repeat_dir.path(), SOURCE);
+    let (_repeat_history, repeat) = Surface::Desktop.rig(repeat_dir.path(), SOURCE);
     desktop_randomize(&repeat, snapshot(&repeat).0, "lead", 42).unwrap();
     assert_eq!(repeat.source(), after.1);
 
     let reopened_dir = tempfile::tempdir().unwrap();
-    let reopened = Surface::Standalone.rig(reopened_dir.path(), &after.1);
+    let (_reopened_history, reopened) = Surface::Standalone.rig(reopened_dir.path(), &after.1);
     assert_eq!(
         patch_readback(&reopened, Surface::Standalone, "randomized"),
         attached
@@ -138,7 +138,7 @@ fn desktop_seeded_randomize_publishes_a_deterministic_patch_to_agent_readers() {
 #[test]
 fn desktop_macro_learn_publishes_the_route_and_its_removal_to_agent_readers() {
     let dir = tempfile::tempdir().unwrap();
-    let rig = Surface::Attached.rig(dir.path(), SOURCE);
+    let (_rig_history, rig) = Surface::Attached.rig(dir.path(), SOURCE);
     let original = snapshot(&rig);
     let revision = rig.revision();
     let initial = patch_readback(&rig, Surface::Attached, "before-learn");
@@ -180,12 +180,15 @@ fn desktop_macro_learn_publishes_the_route_and_its_removal_to_agent_readers() {
     assert_eq!(json!(learn("nonexistent.param").status), "unsupported");
     assert_eq!(snapshot(&rig), learned);
 
-    let reopened_dir = tempfile::tempdir().unwrap();
-    let reopened = Surface::Standalone.rig(reopened_dir.path(), &learned.1);
-    assert_eq!(
-        patch_readback(&reopened, Surface::Standalone, "learned"),
-        attached
-    );
+    {
+        let reopened_dir = tempfile::tempdir().unwrap();
+        let (_reopened_history, reopened) =
+            Surface::Standalone.rig(reopened_dir.path(), &learned.1);
+        assert_eq!(
+            patch_readback(&reopened, Surface::Standalone, "learned"),
+            attached
+        );
+    }
 
     let unbound = learn("filter.cutoff");
     assert_eq!(json!(unbound.status), "unbound");

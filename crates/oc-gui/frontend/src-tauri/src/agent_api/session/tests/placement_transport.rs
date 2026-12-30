@@ -1,6 +1,7 @@
 //! One arrangement across the desktop command, panel dispatch and both
 //! terminal bindings. Exercise the same document with fresh IDs per edit.
 use super::*;
+use crate::edit_history::journal;
 use crate::{commands::clip_operation::ClipOperation, tool_registry::arguments::ToolArguments};
 
 #[derive(Clone, Copy, Debug)]
@@ -14,13 +15,18 @@ enum Surface {
 impl Surface {
     const ALL: [Self; 4] = [Self::Standalone, Self::Attached, Self::Panel, Self::Desktop];
 
-    fn rig(self, dir: &std::path::Path, source: &str) -> Rig {
+    fn rig(self, dir: &std::path::Path, source: &str) -> (journal::TestRootGuard, Rig) {
+        // Each client starts from identical bytes. Sharing the thread's journal
+        // would let fingerprint recovery import the previous client's undo stack.
+        // Keep this root through saves and any reopen of this same workspace.
+        let history = journal::test_root(dir.join("history"));
         fs::write(dir.join("Two voices Ω.ocp"), source).unwrap();
         let mut rig = Rig::new(dir, true, None);
         if matches!(self, Self::Attached) {
             rig.as_desktop();
         }
-        rig
+        assert_eq!(rig.state().lock_inner().undo.total_levels(), 0, "{self:?}");
+        (history, rig)
     }
 
     // Only use tools exposed by that client. Panel proposals and desktop
@@ -122,10 +128,7 @@ fn apply(rig: &Rig, surface: Surface, index: usize, args: Value) {
 fn trace(surface: Surface) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
     let original = placement_comments_fixture(dir.path());
-    let mut rig = Rig::new(dir.path(), true, None);
-    if matches!(surface, Surface::Attached) {
-        rig.as_desktop();
-    }
+    let (_rig_history, rig) = surface.rig(dir.path(), &original);
     let mut states = vec![original];
     let edits = [
         json!({"action":"duplicate"}),
@@ -198,7 +201,7 @@ fn insertion_order(surface: Surface) -> Vec<Vec<String>> {
     let original = placement_comments_fixture(dir.path())
         .replace("@track Keys", "// Keys introduction\n@track Keys")
         + "  // Keys tail\n";
-    let rig = surface.rig(dir.path(), &original);
+    let (_rig_history, rig) = surface.rig(dir.path(), &original);
     let anchor = placement_move(&rig, "1:1")["args"]["track_id"]
         .as_u64()
         .unwrap();

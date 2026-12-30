@@ -14,7 +14,7 @@ fn clock_and_marker_edits_agree_across_surfaces() {
     let mut expected = Vec::new();
     for surface in Surface::ALL {
         let dir = tempfile::tempdir().unwrap();
-        let rig = surface.rig(dir.path(), &source);
+        let (_rig_history, rig) = surface.rig(dir.path(), &source);
         for (step,(action,edit)) in [
             (json!({"kind":"tempo_map","points":[{"position":pos(1),"offset_quarters":0.0,"bpm":121}]}),
              json!({"op":"replace","selector":"header","dsl":header})),

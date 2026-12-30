@@ -6,7 +6,7 @@ fn linked_note(surface: Surface) -> String {
     let dir = tempfile::tempdir().unwrap();
     let source =
         CLIPS.replace("@0 C4 q", "@0 C4 q // lead") + "  clip: line [3:1 - 4:1], name: sibling\n";
-    let rig = surface.rig(dir.path(), &source);
+    let (_rig_history, rig) = surface.rig(dir.path(), &source);
     let (base, original, undo) = {
         let inner = rig.state().lock_inner();
         (
@@ -121,7 +121,7 @@ fn agent_preset_authoring_with_project_local_sfz_saves_and_reopens() {
         fs::create_dir_all(wav.parent().unwrap()).unwrap();
         fs::write(&sfz, sfz_bytes).unwrap();
         fs::write(&wav, &wav_bytes).unwrap();
-        let rig = surface.rig(dir.path(), CLIPS);
+        let (_rig_history, rig) = surface.rig(dir.path(), CLIPS);
         // Local media is provisioned by the fixture. The edit only authors
         // the preset and its instrument binding in one publication.
         let source = rig.source();

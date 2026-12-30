@@ -43,7 +43,7 @@ fn canonical(project: &Project) -> String {
 
 fn creation_trace(surface: Surface) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
-    let rig = surface.rig(dir.path(), SOURCE);
+    let (_rig_history, rig) = surface.rig(dir.path(), SOURCE);
     let original = rig
         .state()
         .lock_inner()

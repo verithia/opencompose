@@ -19,7 +19,7 @@ fn sample_states(surface: Surface) -> Vec<String> {
     let input = dir.path().join("beat.wav");
     let bytes = oc_engine::wav::mono_wav_bytes(&vec![0.125; 24000], 48000).unwrap();
     fs::write(&input, &bytes).unwrap();
-    let rig = surface.rig(dir.path(), SOURCE);
+    let (_rig_history, rig) = surface.rig(dir.path(), SOURCE);
     let mut states = Vec::new();
     for (index, changes) in [
         json!({"gain_db":-6,"reverse":true,"invert":true}),

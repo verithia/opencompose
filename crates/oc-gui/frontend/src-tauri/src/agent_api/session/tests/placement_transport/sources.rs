@@ -113,7 +113,7 @@ fn factory_kit_placement_matches_an_authored_seven_pad_kit() {
     let mut expected = None;
     for surface in Surface::ALL {
         let dir = tempfile::tempdir().unwrap();
-        let rig = surface.rig(dir.path(), ARRANGEMENT);
+        let (_rig_history, rig) = surface.rig(dir.path(), ARRANGEMENT);
         let actual = placement_trace(&rig, surface, "Drum Kit", KIT, json!({"kind":"kit"}));
         assert_eq!(
             expected.get_or_insert_with(|| actual.clone()),
@@ -165,7 +165,7 @@ fn plugin_placement(root: &Path) {
     };
     publish();
     let dir = tempfile::tempdir_in(root).unwrap();
-    let desktop = Surface::Desktop.rig(dir.path(), ARRANGEMENT);
+    let (_desktop_history, desktop) = Surface::Desktop.rig(dir.path(), ARRANGEMENT);
     let source = |picker: Value| {
         let plugin = &picker["plugins"][0];
         json!({
@@ -193,7 +193,7 @@ fn plugin_placement(root: &Path) {
     );
     for surface in [Surface::Standalone, Surface::Attached, Surface::Panel] {
         let dir = tempfile::tempdir_in(root).unwrap();
-        let rig = surface.rig(dir.path(), ARRANGEMENT);
+        let (_rig_history, rig) = surface.rig(dir.path(), ARRANGEMENT);
         assert_eq!(
             placement_trace(&rig, surface, "Silent CLAP Fixture", PLUGIN, Value::Null),
             expected,
