@@ -11,6 +11,10 @@ use std::cell::RefCell;
 use serde::{Deserialize, Serialize};
 
 pub mod journal;
+mod samples;
+#[cfg(test)]
+pub(crate) use samples::MAX_SAMPLE_PATHS;
+pub(crate) use samples::{SamplePaths, SampleRefs, managed_folders};
 #[cfg(test)]
 mod tests;
 
@@ -110,6 +114,65 @@ impl EditCause {
     /// Whether this is the default cause, which a stored entry omits.
     pub fn is_edit(&self) -> bool {
         matches!(self, Self::Edit)
+    }
+}
+
+/// Provenance for one generated WAV, kept with the edit that owns it.
+/// Journal data can only name the fixed generated file, never an arbitrary path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AudioPrint {
+    /// Only an original file with a recorded identity can be reclaimed.
+    /// Redo and Save As still accept a verified byte-for-byte copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<crate::project_ownership::FileIdentity>,
+    pub writer: u32,
+    pub serial: u64,
+    pub bytes: u64,
+    pub sha256: [u8; 32],
+    pub sample_rate: u32,
+    pub frames: u64,
+    pub bounce: bool,
+    pub placements: Vec<oc_dsl::authored::PlacementId>,
+}
+
+impl AudioPrint {
+    pub const MAX_PCM_BYTES: u64 = 128 * 1024 * 1024;
+
+    /// Only a generated stereo float WAV gets the print budget. Allow bounded
+    /// container overhead in addition to the samples counted by the renderer.
+    pub fn matches_size(&self, size: u64) -> bool {
+        self.frames > 0
+            && self.frames <= Self::MAX_PCM_BYTES / 8
+            && self.bytes == size
+            && size
+                .checked_sub(self.frames * 8)
+                .is_some_and(|header| (44..=1024).contains(&header))
+    }
+
+    pub fn directory(writer: u32, serial: u64) -> String {
+        format!("handoff-{writer}-{serial}")
+    }
+
+    pub fn relative(&self) -> std::path::PathBuf {
+        std::path::Path::new("media")
+            .join(Self::directory(self.writer, self.serial))
+            .join("print.wav")
+    }
+}
+
+/// Turn identity supplements the existing session author. A rewind entry
+/// carries the original entries it reversed while it stays applied.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TurnHistory {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) request: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) reversed: Vec<u64>,
+}
+
+impl TurnHistory {
+    fn is_empty(&self) -> bool {
+        self.request.is_none() && self.reversed.is_empty()
     }
 }
 

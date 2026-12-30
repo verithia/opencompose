@@ -36,7 +36,7 @@ member message affects that member alone.
 ```ocp
 @clip lead
   - voice | preset: mpe_lead, ch: 2
-    C4 q mf
+    @0 C4 q mf
     @0 E4 q mf ch=3
 ```
 
@@ -136,10 +136,11 @@ uses the newest active voice for these per-voice sources, like velocity.
 Put the pitch interval and per-note curves on a note event.
 
 ```ocp
+@clip notes
+  - voice | preset: mpe_lead
+    @0 C4 q mf bend=100ct expression={pressure: 20%->90%, timbre: 10%->80%}
 @track "Lead"
-  @clip notes [1:1 - 1:3]
-    - voice | preset: mpe_lead
-      C4 q mf bend=100ct expression={pressure: 20%->90%, timbre: 10%->80%}
+  clip: notes [1:1 - 1:3]
 ```
 
 Use one expression map per note. The reader preserves pressure and timbre curves. Playback preparation rejects expression maps. For playback with a supported receiver, use a bend within its range and omit the map.

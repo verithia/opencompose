@@ -110,6 +110,16 @@ impl AutomationClip {
         self.insertion_index_at_origin(&clock, Rational::zero(), position)
     }
 
+    /// Locate a new point at the origin of an already resolved placement pass.
+    pub fn insertion_index_in_pass(
+        &self,
+        clock: &window::PreparedClock,
+        origin: Rational,
+        position: &Position,
+    ) -> Result<usize, window::WindowError> {
+        self.insertion_index_at_origin(&clock.0, origin, position)
+    }
+
     fn insertion_index_at_origin(
         &self,
         clock: &window::Clock,
@@ -149,7 +159,8 @@ impl AutomationClip {
 }
 
 impl InstrumentEvent {
-    pub(super) fn duration(&self) -> Option<Rational> {
+    /// Written gate in quarter notes, including the implicit default. Controllers have no gate.
+    pub fn duration(&self) -> Option<Rational> {
         let q = match &self.kind {
             EventKind::Notes { performance, .. } | EventKind::Hits { performance, .. } => {
                 performance.duration

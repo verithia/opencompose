@@ -10,11 +10,12 @@ use std::ops::Range;
 
 mod declarations;
 pub(crate) use declarations::{
-    MixOwner, append_definitions, append_placement, copy_control_targets, insert_track, isolate,
-    labels, mix_patch, mix_property, track_metadata,
+    MixOwner, append_definitions, append_placement, bus_mute_patch, copy_control_targets,
+    declaration_range, header_updates, insert_track, isolate, labels, mix_patch, mix_property,
+    partition, remove_bus, remove_preset, track_metadata,
 };
 pub(super) use declarations::{
-    edit_local_placement, move_local_placement, move_placement, trim_placement,
+    edit_local_placement, grow_placement, move_local_placement, move_placement, trim_placement,
 };
 
 fn source_limit() -> Issue {
@@ -48,13 +49,24 @@ fn normalize(source: &str, changes: &mut [(Range<usize>, String)]) -> Result<usi
 /// Render edits to a complete source, copying each retained span once.
 pub(crate) fn render_splices(
     source: &str,
+    changes: Vec<(Range<usize>, String)>,
+) -> Result<String, Issue> {
+    render_splices_at(source, changes, |_, _| {})
+}
+
+// Report actual offsets after normalization so callers never have to
+// reproduce the ordering of inserts, removals and length-changing edits.
+pub(crate) fn render_splices_at(
+    source: &str,
     mut changes: Vec<(Range<usize>, String)>,
+    mut placed: impl FnMut(&Range<usize>, usize),
 ) -> Result<String, Issue> {
     let len = normalize(source, &mut changes)?;
     let mut out = String::with_capacity(len);
     let mut cursor = 0;
     for (span, text) in changes {
         out.push_str(&source[cursor..span.start]);
+        placed(&span, out.len());
         out.push_str(&text);
         cursor = span.end;
     }

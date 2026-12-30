@@ -362,10 +362,35 @@ that use the clip. Search can also report an effect's
 selected-port usage. Publishing changed authored content gives it a fresh
 index.
 
+The installed reader shares ordered declaration slots across revisions.
+Selectors look up tracks, presets and buses by name or live ID. Sections
+and markers use names. A local rename moves one slot in the name order.
+Duplicate names still produce candidates in document order. A miss on an
+indexed document is final. A detached document without an index uses
+direct lookup. This does not change the cost of listing an entire project.
+
+The installed reader also indexes the project header, sections and markers
+by declaration slot. The form query, declaration batch and desktop marker
+commands use these source ranges. A name must resolve once before an edit.
+A clock map change rewrites the header and keeps surrounding text. A
+marker edit replaces just its declaration. The resulting structural edit
+still needs document validation because a clock change can affect every
+placement. A section selector names a declaration when used alone and
+restricts time when appended to a placement query.
+
+A split and a single-placement duplicate use the same placement header
+writer as repeat isolation. The editor resolves the slot against the installed
+reader, retains the existing reference and allocates one new placement ID.
+A split inserts the right piece beside the left. A duplicate appends to the
+track in source order and uses the full playback window for its default
+musical offset. Detached edits verify the same splice against the complete
+document. The canonical preview is a check, never a replacement for the
+user's annotated source.
+
 ## Clip routes
 
 The authored mixer reuses its topology for exact event-only edits to
-shared or inline clips. The editor checks the retained slots and unchanged
+clip definitions. The editor checks the retained slots and unchanged
 siblings from the project down to the event arrays. Native output facts
 still expire with their document stamp.
 
@@ -623,8 +648,7 @@ export take priority. Exact named renders, bus taps, stems and targeted listenin
 keep their existing rendering paths. Preparation creates no audio device stream,
 exported file or history entry.
 
-The Clip Editor and Resources audition definitions by clip ID, including
-inline definitions in the editor. The preview lowers one pass at quarter zero
+The Clip Editor and Resources audition definitions by clip ID. The preview lowers one pass at quarter zero
 with the project clock, the clip's own inserts and routes, and the reachable
 bus and master processing. Its detector inputs come from routes within that
 projection. Placement masks, trims and loops, arrangement automation and
@@ -725,8 +749,8 @@ unsupported owners and edits outside the retained scope use complete
 verification. A formatting edit can reuse playback when both the
 typed owner and identity watermark fit the installed predecessor.
 
-Structured instrument commands splice only the selected definition or
-inline placement when its clip header and external declarations are retained.
+Structured instrument commands splice only the selected definition when
+its clip header and external declarations are retained.
 The shared candidate verifies that owner against the installed reader before
 publication. Adding a preset or bus and isolating a shared occurrence use
 the structural path.
@@ -762,9 +786,8 @@ local step before installation and restores the target identities even when
 canonical text matches. Its `checkpoints` module selects replay bases and
 verifies the [adjacent checkpoint fallback](#desktop-edit-publications)
 before the journal head can use it. Scoped replay composes the replacement
-fragments directly from checked UTF-8 spans of the original source. Inline
-placements with the same immutable clip handle reuse that body during
-comparison. Detached and legacy entries keep their existing replay checks
+fragments directly from checked UTF-8 spans of the original source.
+Detached and legacy entries keep their existing replay checks
 and fallback. The scoped delta tests cover corrupt endpoints, signed-zero
 values and a move across untouched declarations.
 

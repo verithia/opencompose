@@ -36,7 +36,7 @@ fn a_later_shared_placement_keeps_repeats_and_absolute_time() {
     let source = format!(
         "{SYNTH}@clip riff
   - x | preset: p
-    C4 q
+    @0 C4 q
 @track first
   clip: riff [0 - 1]
   clip: riff [1 - 2]
@@ -131,10 +131,12 @@ fn a_kit_auditions_its_own_relative_pad_on_track_and_placement() {
 @kit sounds
   pad kick | note: C2, one_shot: true
   layer kick | low: 1, high: 127, sample: "take.wav"
+@clip beat
+  - hits | preset: sounds, ch: 10
+    @0 kick 16th v=116
+
 @track drums
-  @clip beat [0 - 1]
-    - hits | preset: sounds, ch: 10
-      @0 kick 16th v=116
+  clip: beat [0 - 1]
 "#,
     )
     .unwrap();
@@ -167,11 +169,13 @@ fn sample_selection_preserves_the_active_bus_envelope_and_omits_other_audio() {
   @0 50% curve=stairs
   @1 100%
   @2 100%
+@clip other | sample: "unselected.wav"
+
 @track audio
   clip: hit [0 - 1]
   clip: hit [1 - 2], x2
 @track unwanted
-  @clip other [0 - 3] | sample: "unselected.wav"
+  clip: other [0 - 3]
 @track envelope
   clip: level [1 - 3]"#,
     )
@@ -213,16 +217,18 @@ fn key_only_clip_drives_the_exact_detector_without_dry_or_sibling_leakage() {
         let doc = parse(&format!("{SYNTH}@bus sum
   effects:
     - duck | compression: threshold=-40dB, ratio=10:1, attack=0.1ms, release=100ms, knee=0dB, makeup=0dB, mix=100%
+@clip lead
+  - x | preset: p, routes: [sum]
+    @0 {note} q
+@clip key
+  - kick | preset: p, routes: [master, bus(sum).fx(duck).sidechain1: {amount}]
+    @0 D3 q
+  - extra | preset: p
+    @0 G4 q
 @track selected
-  @clip lead [0 - 1]
-    - x | preset: p, routes: [sum]
-      {note} q
+  clip: lead [0 - 1]
 @track control
-  @clip key [0 - 1]
-    - kick | preset: p, routes: [master, bus(sum).fx(duck).sidechain1: {amount}]
-      D3 q
-    - extra | preset: p
-      G4 q")).unwrap();
+  clip: key [0 - 1]")).unwrap();
         let preview = render(&doc, &[doc.tracks[0].id], &[], window())
             .unwrap()
             .unwrap();
@@ -247,16 +253,22 @@ fn key_only_clip_drives_the_exact_detector_without_dry_or_sibling_leakage() {
 }
 
 #[test]
-fn incompatible_input_sets_and_shared_sends_refuse_before_loading_media() {
+fn incompatible_bus_input_sets_refuse_before_loading_media() {
     let doc = parse(
         r#"@bus glue
   effects:
     - compression: ratio=4:1
 @bus keys | routes: [master, glue.fx1.sidechain1]
+@clip lead | sample: "a.wav", routes: [glue]
+
+@clip selected | sample: "b.wav", routes: [keys]
+
+@clip extra | sample: "c.wav", routes: [keys]
+
 @track row
-  @clip lead [0 - 1] | sample: "a.wav", routes: [glue]
-  @clip selected [0 - 1] | sample: "b.wav", routes: [keys]
-  @clip extra [0 - 1] | sample: "c.wav", routes: [keys]"#,
+  clip: lead [0 - 1]
+  clip: selected [0 - 1]
+  clip: extra [0 - 1]"#,
     )
     .unwrap();
     let uses = &doc.tracks[0].placements;
@@ -264,31 +276,66 @@ fn incompatible_input_sets_and_shared_sends_refuse_before_loading_media() {
         matches!(render(&doc, &[], &[uses[0].id, uses[1].id], window()),
             Err(Error::SplitBus(id)) if id == doc.buses[1].id)
     );
-    let doc = parse(
-        r#"@bus glue
+}
+
+#[test]
+fn shared_sample_preview_matches_independent_key_without_dry_leakage() {
+    let dir = sample_root();
+    let source = r#"@project
+  tempo: 120
+@bus glue
   effects:
-    - compression: ratio=4:1
-@clip hit | sample: "key.wav", routes: [master, glue.fx1.sidechain1]
+    - compression: ratio=4:1, threshold=-36dB
+@clip hit | sample: "take.wav", routes: [master, glue.fx1.sidechain1]
+@clip lead | sample: "take.wav", routes: [glue]
 @track row
-  @clip lead [0 - 2] | sample: "a.wav", routes: [glue]
+  clip: lead [0 - 1], x2
   clip: hit [0 - 1]
-  clip: hit [1 - 2]"#,
-    )
-    .unwrap();
-    let uses = &doc.tracks[0].placements;
-    assert!(
-        matches!(render(&doc, &[], &[uses[0].id, uses[1].id], window()),
-            Err(Error::SplitUses(id)) if id == doc.clips[0].id)
-    );
+  clip: hit [1 - 2]"#;
+    let audition = |text: &str| {
+        let doc = parse(text).unwrap();
+        let uses = &doc.tracks[0].placements;
+        render(
+            &doc,
+            &[],
+            &[uses[0].id, uses[1].id],
+            Window {
+                resource_root: Some(dir.path()),
+                frames: 2 * QUARTER,
+                ..window()
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .audio
+    };
+    let independent = source
+        .replace(
+            "@track row",
+            "@clip key | sample: \"take.wav\", routes: [glue.fx1.sidechain1]\n@track row",
+        )
+        .replace("clip: hit [1 - 2]", "clip: key [1 - 2]");
+    let actual = audition(source);
+    assert!(actual == audition(&independent));
+    let (first, second) = actual.split_at(2 * QUARTER);
+    assert!(energy(first) > energy(second) && energy(second) > 0.0);
+    let unkeyed = audition(source.replace("  clip: hit [1 - 2]", "").trim());
+    assert!(energy(second) < energy(&unkeyed[2 * QUARTER..]));
 }
 
 #[test]
 fn clear_silence_cancel_and_invalid_requests_never_return_an_ordinary_mix() {
     let doc = parse(
-        r#"@track row
-  @clip live [0 - 1] | sample: "unrelated.wav"
-  @clip off [0 - 1], mute | sample: "muted.wav"
-  @clip disconnected [0 - 1] | sample: "absent.wav", routes: []"#,
+        r#"@clip live | sample: "unrelated.wav"
+
+@clip off | sample: "muted.wav"
+
+@clip disconnected | sample: "absent.wav", routes: []
+
+@track row
+  clip: live [0 - 1]
+  clip: off [0 - 1], mute
+  clip: disconnected [0 - 1]"#,
     )
     .unwrap();
     assert!(render(&doc, &[], &[], window()).unwrap().is_none());
@@ -353,9 +400,13 @@ fn clear_silence_cancel_and_invalid_requests_never_return_an_ordinary_mix() {
 #[test]
 fn unsupported_sample_transform_fails_instead_of_using_a_different_mix() {
     let doc = parse(
-        r#"@track row
-  @clip original [0 - 1] | sample: "take.wav"
-  @clip follow [0 - 1] | sample: "take.wav", tempo_follow: true"#,
+        r#"@clip original | sample: "take.wav"
+
+@clip follow | sample: "take.wav", tempo_follow: true
+
+@track row
+  clip: original [0 - 1]
+  clip: follow [0 - 1]"#,
     )
     .unwrap();
     let id = doc.tracks[0].placements[1].id;
@@ -372,14 +423,18 @@ fn external_patch_parameters_are_refused_only_for_retained_sources() {
         let doc = parse(&format!(
             r#"{SYNTH}@preset external | source: builtin, plugin: "builtin.open_synth"
   params: {{{key}: "absent.bin"}}
+@clip tone
+  - x | preset: p
+    @0 C4 q
+
+@clip dependent
+  - y | preset: external
+    @0 E4 q
+
 @track clean
-  @clip tone [0 - 1]
-    - x | preset: p
-      C4 q
+  clip: tone [0 - 1]
 @track other
-  @clip dependent [0 - 1]
-    - y | preset: external
-      E4 q"#
+  clip: dependent [0 - 1]"#
         ))
         .unwrap();
         for resource_root in [None, Some(root.path())] {
@@ -410,7 +465,7 @@ fn external_patch_parameters_are_refused_only_for_retained_sources() {
 fn external_insert_assets_and_hosted_effects_do_not_reach_a_worker() {
     use oc_dsl::ast::{Effect, EffectType, ParamValue};
     let doc = parse(&format!(
-        "{SYNTH}@track row\n  @clip lead [0 - 1]\n    - x | preset: p\n      C4 q"
+        "{SYNTH}@clip lead\n  - x | preset: p\n    @0 C4 q\n@track row\n  clip: lead [0 - 1]"
     ))
     .unwrap();
     let mut score = doc.lower().unwrap();
@@ -441,16 +496,20 @@ fn preview_prunes_an_unrelated_instrument_inside_a_detector_clip() {
 @bus sum
   effects:
     - duck | compression: ratio=4:1
+@clip lead
+  - x | preset: p, routes: [sum]
+    @0 A4 q
+
+@clip key
+  - kick | preset: p, routes: [master, bus(sum).fx(duck).sidechain1]
+    @0 D3 q
+  - extra | preset: external
+    @0 G4 q
+
 @track selected
-  @clip lead [0 - 1]
-    - x | preset: p, routes: [sum]
-      A4 q
+  clip: lead [0 - 1]
 @track control
-  @clip key [0 - 1]
-    - kick | preset: p, routes: [master, bus(sum).fx(duck).sidechain1]
-      D3 q
-    - extra | preset: external
-      G4 q"#
+  clip: key [0 - 1]"#
     ))
     .unwrap();
     let original = doc.clone();
@@ -489,14 +548,18 @@ fn preview_prunes_unused_bus_assets_and_preserves_the_selected_envelope() {
 @clip level | automation: bus(clean).vol
   @0 50% curve=stairs
   @1 100%
+@clip lead
+  - x | preset: p, routes: [clean]
+    @0 A4 q
+
+@clip sibling
+  - x | preset: p, routes: [other]
+    @0 G4 q
+
 @track selected
-  @clip lead [0 - 1]
-    - x | preset: p, routes: [clean]
-      A4 q
+  clip: lead [0 - 1]
 @track excluded
-  @clip sibling [0 - 1]
-    - x | preset: p, routes: [other]
-      G4 q
+  clip: sibling [0 - 1]
 @track automation
   clip: level [0 - 1]"#
     ))
@@ -518,7 +581,7 @@ fn preview_prunes_unused_bus_assets_and_preserves_the_selected_envelope() {
 #[test]
 fn preview_keeps_the_original_effect_reset_through_the_release() {
     let doc = parse(&format!(
-        "{SYNTH}@bus clean
+        r#"{SYNTH}@bus clean
   effects:
     - amp | gain: factor=1
 @clip fade | automation: bus(clean).fx(amp).factor
@@ -526,18 +589,20 @@ fn preview_keeps_the_original_effect_reset_through_the_release() {
   @1 0.5
 @clip other
   - x | preset: p
-    G4 q
+    @0 G4 q
+@clip lead
+  - x | preset: p, routes: [clean]
+    @0 A4 q
+
 @track selected
-  @clip lead [0 - 1]
-    - x | preset: p, routes: [clean]
-      A4 q
+  clip: lead [0 - 1]
 @track automation
   clip: fade [0 - 1]
 @track excluded
   clip: other [2 - 3], x2
   clip: other [8 - 9], mute
 @track off | mute
-  clip: other [10 - 11]"
+  clip: other [10 - 11]"#
     ))
     .unwrap();
     let full = doc.lower().unwrap();
@@ -566,24 +631,26 @@ fn preview_keeps_the_original_effect_reset_through_the_release() {
 #[test]
 fn preview_checks_dormant_receivers_against_the_original_routes() {
     let doc = parse(&format!(
-        "{SYNTH}@bus spare
+        r#"{SYNTH}@bus spare
 @clip other
   - x | preset: p
-    G4 q
+    @0 G4 q
 @clip unplaced | automation: bus(spare).to(master)
   @0 50%
   @1 80%
 @clip fade | automation: clip(other).x.mix.vol
   @0 20%
   @1 70%
+@clip lead
+  - y | preset: p
+    @0 A4 q
+
 @track selected
-  @clip lead [0 - 1]
-    - y | preset: p
-      A4 q
+  clip: lead [0 - 1]
 @track excluded
   clip: other [0 - 1]
 @track automation
-  clip: fade [0 - 1]"
+  clip: fade [0 - 1]"#
     ))
     .unwrap();
     let score = prepare(&doc, &[doc.tracks[0].id], &[], None, None)
@@ -626,14 +693,16 @@ fn preview_omits_unsupported_disconnected_bus_inserts_and_lanes() {
   @1 0.5
 @clip remote | automation: {lane}
   {points}
+@clip lead
+  - x | preset: p, routes: [clean]
+    @0 A4 q
+@clip other_voice
+  - x | preset: p, routes: [other]
+    @0 D4 q
 @track selected
-  @clip lead [0 - 1]
-    - x | preset: p, routes: [clean]
-      A4 q
+  clip: lead [0 - 1]
 @track excluded
-  @clip other_voice [0 - 1]
-    - x | preset: p, routes: [other]
-      D4 q
+  clip: other_voice [0 - 1]
 @track automation
   clip: fade [0 - 1]
   clip: remote [2 - 3], x2"
@@ -667,15 +736,19 @@ fn preview_omits_unsupported_disconnected_bus_inserts_and_lanes() {
 #[test]
 fn preview_rejects_invalid_targets_even_on_an_excluded_bus() {
     let doc = parse(&format!(
-        "{SYNTH}@bus other
+        r#"{SYNTH}@bus other
+@clip lead
+  - x | preset: p
+    @0 A4 q
+
+@clip invalid | automation: bus(other).fx1.factor
+  @0 0.5
+  @1 1
+
 @track selected
-  @clip lead [0 - 1]
-    - x | preset: p
-      A4 q
+  clip: lead [0 - 1]
 @track automation
-  @clip invalid [0 - 1] | automation: bus(other).fx1.factor
-    @0 0.5
-    @1 1"
+  clip: invalid [0 - 1]"#
     ))
     .unwrap();
     assert!(matches!(
@@ -690,12 +763,16 @@ fn preview_lowering_requires_positive_placement_membership_even_on_implicit_mast
     let doc = parse(&format!(
         r#"{SYNTH}@clip shared
   - lead | preset: p
-    A4 q
+    @0 A4 q
+@clip omitted | sample: "unused.wav"
+
+@clip off | sample: "muted.wav"
+
 @track row
   clip: shared [0 - 1]
   clip: shared [1 - 2]
-  @clip omitted [0 - 1] | sample: "unused.wav"
-  @clip off [0 - 1], mute | sample: "muted.wav""#
+  clip: omitted [0 - 1]
+  clip: off [0 - 1], mute"#
     ))
     .unwrap();
     let uses = &doc.tracks[0].placements;
@@ -723,16 +800,20 @@ fn preview_lowering_requires_positive_placement_membership_even_on_implicit_mast
 #[test]
 fn preview_omits_unrelated_controls_without_changing_pcm_or_the_document() {
     let source = format!(
-        "{SYNTH}@bus unrelated
+        r#"{SYNTH}@bus unrelated
+@clip melody
+  - lead | preset: p
+    @0 A4 q
+
+@clip other
+  - bass | preset: p, routes: [unrelated]
+    @0 C3 q
+
 @track wanted
-  @clip melody [0 - 1]
-    - lead | preset: p
-      A4 q
+  clip: melody [0 - 1]
 @track omitted
-  @clip other [0 - 1]
-    - bass | preset: p, routes: [unrelated]
-      C3 q
-"
+  clip: other [0 - 1]
+"#
     );
     let reference = parse(&source).unwrap();
     let expected = render(&reference, &[reference.tracks[0].id], &[], window())
@@ -758,22 +839,28 @@ fn preview_omits_unrelated_controls_without_changing_pcm_or_the_document() {
 #[test]
 fn preview_refuses_controls_on_selected_master_detector_and_shared_preset_receivers() {
     let source = format!(
-        "{SYNTH}@bus sum
+        r#"{SYNTH}@bus sum
   effects:
     - duck | compression: ratio=4:1
+@clip melody
+  - lead | preset: p, routes: [sum]
+    @0 A4 q
+
+@clip key
+  - kick | preset: p, routes: [bus(sum).fx(duck).sidechain1]
+    @0 D3 q
+
+@clip unused
+  - bass | preset: p
+    @0 C3 q
+
 @track selected
-  @clip melody [0 - 1]
-    - lead | preset: p, routes: [sum]
-      A4 q
+  clip: melody [0 - 1]
 @track detector
-  @clip key [0 - 1]
-    - kick | preset: p, routes: [bus(sum).fx(duck).sidechain1]
-      D3 q
+  clip: key [0 - 1]
 @track other
-  @clip unused [0 - 1]
-    - bass | preset: p
-      C3 q
-"
+  clip: unused [0 - 1]
+"#
     );
     let reference = parse(&source).unwrap();
     assert!(prepare(&reference, &[reference.tracks[0].id], &[], None, None).is_ok());
@@ -812,10 +899,12 @@ fn preview_refuses_controls_on_selected_master_detector_and_shared_preset_receiv
 fn preview_refuses_a_preset_control_without_a_resolved_receiver() {
     let project = parse(&format!(
         r#"{SYNTH}@preset dormant | source: builtin, plugin: "builtin.open_synth"
+@clip melody
+  - lead | preset: p
+    @0 A4 q
+
 @track row
-  @clip melody [0 - 1]
-    - lead | preset: p
-      A4 q
+  clip: melody [0 - 1]
 @control_link volume | from: cc(74)
   -> target: preset(dormant).filter.cutoff, formula: linear"#
     ))

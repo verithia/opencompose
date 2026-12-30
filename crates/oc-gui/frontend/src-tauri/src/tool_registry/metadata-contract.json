@@ -10,6 +10,26 @@
     "handler": "backend"
   },
   {
+    "name": "query",
+    "area": "project",
+    "mutation": false,
+    "approval": "automatic",
+    "panel": {
+      "enabled": true
+    },
+    "handler": "backend"
+  },
+  {
+    "name": "edit",
+    "area": "project",
+    "mutation": true,
+    "approval": "automatic",
+    "panel": {
+      "enabled": true
+    },
+    "handler": "backend"
+  },
+  {
     "name": "clip_operation",
     "area": "project",
     "mutation": true,

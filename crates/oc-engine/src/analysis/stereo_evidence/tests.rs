@@ -113,6 +113,48 @@ fn stereo_evidence_fold_distinguishes_dual_mono_inversion_and_floor() {
 }
 
 #[test]
+fn stereo_evidence_equal_mono_folds_retain_different_side_energy() {
+    let quantize = |sample: f64| (sample * 256.0).round() / 256.0;
+    let mid = noise(RATE as usize, 4).into_iter().map(quantize);
+    let side = noise(RATE as usize, 41).into_iter().map(quantize);
+    let pair = |gain: f64| {
+        let (left, right) = mid
+            .clone()
+            .zip(side.clone())
+            .map(|(mid, side)| {
+                let left = mid + gain * side;
+                let right = mid - gain * side;
+                // The fixture uses binary-exact values, so its mono folds are identical.
+                assert_eq!((left + right) * 0.5, mid);
+                (left, right)
+            })
+            .unzip();
+        report(RATE, vec![left, right])
+    };
+    let narrow = pair(0.25);
+    let wide = pair(1.0);
+    for result in [&narrow, &wide] {
+        assert!(matches!(
+            result.source.channel_content,
+            ChannelContent::StereoPair
+        ));
+    }
+    let narrow = &narrow.frames[0].measurements.broadband;
+    let wide = &wide.frames[0].measurements.broadband;
+    close(
+        wide.mid_dbfs.value().unwrap(),
+        narrow.mid_dbfs.value().unwrap(),
+        1e-10,
+    );
+    close(
+        wide.side_dbfs.value().unwrap() - narrow.side_dbfs.value().unwrap(),
+        20.0 * 4.0_f64.log10(),
+        1e-10,
+    );
+    assert!(wide.mono_fold_loss_db.value().unwrap() > narrow.mono_fold_loss_db.value().unwrap());
+}
+
+#[test]
 fn stereo_evidence_coherence_is_pooled_and_incomplete_context_is_explicit() {
     let left = noise(RATE as usize, 1);
     let right = noise(RATE as usize, 9);
@@ -272,6 +314,59 @@ fn stereo_evidence_channel_provenance_distinguishes_mono_and_decoded_pairs() {
         unknown.frames[0].measurements.broadband.ild_db.reason(),
         Some(Reason::Unavailable)
     );
+}
+
+#[test]
+fn stereo_evidence_native_wav_distinguishes_mono_from_dual_mono() {
+    let directory = tempfile::tempdir().unwrap();
+    let mono = directory.path().join("mono.wav");
+    let dual = directory.path().join("dual.wav");
+    let samples: Vec<_> = noise(RATE as usize, 24)
+        .into_iter()
+        .map(|sample| sample as f32)
+        .collect();
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: RATE,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut writer = hound::WavWriter::create(&mono, spec).unwrap();
+    for sample in &samples {
+        writer.write_sample(*sample).unwrap();
+    }
+    writer.finalize().unwrap();
+    let interleaved: Vec<_> = samples
+        .into_iter()
+        .flat_map(|sample| [sample, sample])
+        .collect();
+    crate::wav::write_stereo_f32_wav(&dual, &interleaved, RATE).unwrap();
+
+    let passage = StereoPassage {
+        start_s: 0.0,
+        duration_s: 1.0,
+    };
+    let mono = analyze_file(&mono, passage, &|| false).unwrap();
+    assert_eq!(mono.source.channel_origin, ChannelOrigin::PcmInput);
+    assert_eq!(mono.source.pcm_channels, 1);
+    assert_eq!(mono.source.source_channels, Some(1));
+    assert!(matches!(mono.source.channel_content, ChannelContent::Mono));
+    assert_eq!(
+        mono.frames[0].measurements.broadband.ild_db.reason(),
+        Some(Reason::MissingChannel)
+    );
+
+    let dual = analyze_file(&dual, passage, &|| false).unwrap();
+    assert_eq!(dual.source.channel_origin, ChannelOrigin::PcmInput);
+    assert_eq!(dual.source.pcm_channels, 2);
+    assert_eq!(dual.source.source_channels, Some(2));
+    assert!(matches!(
+        dual.source.channel_content,
+        ChannelContent::DualMono
+    ));
+    let broadband = &dual.frames[0].measurements.broadband;
+    assert_eq!(broadband.ild_db.value(), Some(0.0));
+    assert_eq!(broadband.mono_fold_loss_db.value(), Some(0.0));
 }
 
 #[test]

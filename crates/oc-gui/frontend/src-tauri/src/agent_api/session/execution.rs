@@ -83,6 +83,10 @@ impl Job {
         }
     }
 
+    pub(super) fn cancellation(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
+    }
+
     pub(super) fn poll(&mut self, action: &Action) -> Result<Value> {
         let (Action::Progress { binding, id } | Action::Cancel { binding, id }) = action else {
             return Err(Error::Busy);
@@ -539,13 +543,82 @@ impl Client<'_> {
         args: &Value,
         binding: &Binding,
         owner: &str,
-        cancel: &AtomicBool,
+        cancel: &Arc<AtomicBool>,
     ) -> std::result::Result<Dispatched, DispatchFailure> {
         use crate::{content_library, soundfont_store};
         if cancel.load(Ordering::Acquire) {
             return Err(DispatchFailure::Protocol(Error::Cancelled));
         }
+        let before_publish = |inner: &AppStateInner| {
+            let admit = || {
+                self.check_workspace(binding)?;
+                if Binding::current(&self.host.id, inner)? != *binding {
+                    return Err(Error::Binding);
+                }
+                // Finalizing and accepting a cancel contend on the job lock
+                // before staged files can replace any workspace output.
+                self.checkpoint(0, true).map(drop)
+            };
+            admit().map_err(|error| {
+                error
+                    .message()
+                    .unwrap_or("Render publication was refused.")
+                    .to_owned()
+            })
+        };
         match id {
+            ToolId::MidiImportHandoff => {
+                use crate::tool_registry::arguments::ToolArguments;
+                let request = crate::agent_tools::midi::MidiImportHandoffArgs::decode(args)
+                    .map_err(|e| DispatchFailure::tool("validation", None, e.to_string()))?;
+                let (summary, revision) = crate::midi_commands::import_handoff_for_agent(
+                    self.state,
+                    std::path::Path::new(&request.path),
+                    request.expected_revision.0,
+                    owner,
+                )
+                .map_err(|e| DispatchFailure::tool("import", None, e))?;
+                let tracks = summary
+                    .tracks
+                    .iter()
+                    .filter(|row| row.target_track.is_some());
+                let count = tracks.clone().count();
+                let rows: Vec<_> = tracks
+                    .take(16)
+                    .map(|row| {
+                        json!({
+                            "source_track":row.source_track, "channel":row.channel,
+                            "target_track":row.target_track, "name":clip_chars(&row.name, 96),
+                            "preset":row.preset.as_deref().map(|s|clip_chars(s,96)),
+                            "note_count":row.note_count,
+                        })
+                    })
+                    .collect();
+                let warnings: Vec<_> = summary
+                    .warnings
+                    .iter()
+                    .take(8)
+                    .map(|s| clip_chars(s, 256))
+                    .collect();
+                Ok(json!({"revision":revision, "warnings":warnings, "warning_count":summary.warnings.len(),
+                    "summary":{"tracks":rows,"imported_parts":count,"source_ppq":summary.source_ppq}
+                }).into())
+            }
+            ToolId::MidiExportHandoff => {
+                use crate::tool_registry::arguments::ToolArguments;
+                let request = crate::agent_tools::midi::MidiExportHandoffArgs::decode(args)
+                    .map_err(|error| {
+                        DispatchFailure::tool("validation", None, error.to_string())
+                    })?;
+                let output = crate::midi_commands::export_checked(
+                    self.state,
+                    request.expected_revision.0,
+                    request.export_options(),
+                    before_publish,
+                )
+                .map_err(|error| DispatchFailure::tool("export", None, error))?;
+                Ok(Dispatched::from(json!(output)))
+            }
             ToolId::DevicePresetsList => {
                 use crate::agent_tools::device::DevicePresetsListArgs;
                 use crate::tool_registry::arguments::ToolArguments;
@@ -638,7 +711,7 @@ impl Client<'_> {
                         let target_rate = scoped["clip_sample_rate"]
                             .as_u64()
                             .and_then(|v| u32::try_from(v).ok())
-                            .unwrap_or(crate::commands::AUDITION_SAMPLE_RATE)
+                            .unwrap_or(crate::ai::catalog::AudioInput::DEFAULT_SAMPLE_RATE)
                             .clamp(8_000, 48_000);
                         let mut result = serde_json::to_value(
                             crate::commands::audition_source_window(
@@ -682,11 +755,27 @@ impl Client<'_> {
                 let resolved = resolve_workspace_output(&binding.workspace, raw_path)?;
                 let mut scoped = args.clone();
                 scoped["path"] = json!(resolved);
-                scoped
-                    .as_object_mut()
-                    .expect("validated object")
-                    .remove("retain_audio");
-                let mut delivery = (self.dispatch)(id, &scoped, owner)?;
+                let fields = scoped.as_object_mut().expect("validated object");
+                fields.remove("retain_audio");
+                let preferred = fields
+                    .remove("retain_tracks")
+                    .map(serde_json::from_value::<Vec<usize>>)
+                    .transpose()
+                    .map_err(|_| DispatchFailure::Protocol(Error::InvalidArgs))?
+                    .unwrap_or_default();
+                let mut delivery = super::super::dispatch_render_range(
+                    self.state,
+                    &scoped,
+                    crate::commands::RangeRenderControl {
+                        require_canonical_output: true,
+                        cancellation: Some(cancel.clone()),
+                        before_publish: Some(&before_publish),
+                    },
+                )
+                .map(Dispatched::from)
+                .map_err(|error| {
+                    DispatchFailure::tool("render", error.kind.map(str::to_owned), error.message)
+                })?;
                 if args["retain_audio"] == true
                     && delivery.value["ok"] != false
                     && !cancel.load(Ordering::Acquire)
@@ -695,11 +784,12 @@ impl Client<'_> {
                         let store = &self.host.store;
                         if let Some(digest) = delivery.value["manifest_sha256"].as_str() {
                             store
-                                .retain_render_set(
+                                .retain_render_set_prioritized(
                                     &binding.session,
                                     &binding.workspace,
                                     &resolved,
                                     digest,
+                                    &preferred,
                                     cancel,
                                 )
                                 .ok()
@@ -713,11 +803,21 @@ impl Client<'_> {
                                 .ok()
                         }
                     });
-                    delivery.value["source_render_unavailable"] = json!(retained.is_none());
+                    delivery.value["source_render_unavailable"] = json!(
+                        retained
+                            .as_ref()
+                            .is_none_or(|result| !result["source_render"].is_string())
+                    );
                     if let Some(mut retained) = retained {
                         for key in [
                             "source_render",
                             "source_render_format",
+                            "native_reference",
+                            "native_format",
+                            "capture_tap",
+                            "capture_validity",
+                            "clock",
+                            "retention_manifest",
                             "retained_sources",
                             "retention_limited",
                         ] {
@@ -768,15 +868,41 @@ impl Client<'_> {
                         .map_err(|_| DispatchFailure::Protocol(Error::Archive))?;
                     scoped[key] = json!(retained);
                 }
-                crate::agent_tools::audio_analysis::dispatch_cancellable(id, &scoped, Some(cancel))
-                    .map(Dispatched::from)
-                    .map_err(|error| {
-                        DispatchFailure::tool(
-                            "analysis",
-                            error.kind().map(str::to_owned),
-                            error.to_string(),
-                        )
-                    })
+                // Resolution is private to the worker. Preserve the caller's
+                // identity even when both references resolve to one stored file.
+                let restore = |mut message: String| {
+                    for &key in keys {
+                        if let (Some(path), Some(reference)) =
+                            (scoped[key].as_str(), args[key].as_str())
+                        {
+                            message = message.replace(path, reference);
+                        }
+                    }
+                    message
+                };
+                let mut report = crate::agent_tools::audio_analysis::dispatch_cancellable(
+                    id,
+                    &scoped,
+                    Some(cancel),
+                )
+                .map_err(|error| {
+                    DispatchFailure::tool(
+                        "analysis",
+                        error.kind().map(str::to_owned),
+                        restore(error.to_string()),
+                    )
+                })?;
+                for &key in keys {
+                    let source = if key == "path" {
+                        &mut report
+                    } else {
+                        &mut report[key]
+                    };
+                    if let Some(path) = source.get_mut("path") {
+                        *path = args[key].clone();
+                    }
+                }
+                Ok(report.into())
             }
             _ => (self.dispatch)(id, args, owner),
         }
@@ -1071,7 +1197,24 @@ impl Client<'_> {
                 // receives the final revision, never a provisional snapshot.
                 let mut receipt =
                     json!({"tool":call.id.name(),"warnings":result["warnings"].take()});
-                for key in ["warning_count", "next_warning_offset", "created"] {
+                if call.id == ToolId::MidiImportHandoff {
+                    receipt["summary"] = result["summary"].take();
+                }
+                for key in [
+                    "warning_count",
+                    "next_warning_offset",
+                    "created",
+                    "transform",
+                    "print",
+                    "declaration_count",
+                    "transform_count",
+                    "variation_seeds",
+                    "created_count",
+                    "placement_id",
+                    "created_placements",
+                    "created_clip_id",
+                    "readback_selector",
+                ] {
                     if let Some(value) = result.get_mut(key) {
                         receipt[key] = value.take();
                     }
@@ -1101,6 +1244,7 @@ impl Client<'_> {
         // epoch are captured, so a later edit cannot stamp an older result.
         let mut staged_reply = None;
         let mut committed = None;
+        let mut journal_entry = None;
         let inner = if let Some(batch) = batch {
             let inner = self.checked_document(binding, version, meta, true)?;
             if let Some(edit) = &clip_edit {
@@ -1118,6 +1262,7 @@ impl Client<'_> {
             before = commit
                 .base
                 .map(super::super::DesktopProjectBase::from_transaction);
+            journal_entry = commit.journal_entry;
             committed = Some(commit.publication);
             self.state.lock_inner()
         } else if history {
@@ -1132,14 +1277,14 @@ impl Client<'_> {
         };
         // Report only the final authored state. An intermediate edit can make
         // an owner unavailable until the next call in the same batch.
-        let playback_gap_code = edit
+        let playback_gap = edit
             .then(|| {
                 inner
                     .authored
                     .as_ref()?
                     .playback_gap
                     .as_ref()
-                    .map(|gap| gap.code.clone())
+                    .map(crate::agent_tools::clips::playback_gap)
             })
             .flatten();
         let changed = edit && inner.revision != revision;
@@ -1198,8 +1343,12 @@ impl Client<'_> {
             "ok":true, "code":null, "host": binding.host, "revision":current.revision,
             "content_epoch":current.epoch, "changed":changed, "ui_synced":update.is_none()
         });
-        if let Some(code) = playback_gap_code {
-            reply["playback_gap_code"] = Value::String(code);
+        if let Some(id) = journal_entry {
+            reply["journal_entry"] = json!(id);
+        }
+        if let Some(gap) = playback_gap {
+            reply["playback_gap_code"] = gap["code"].clone();
+            reply["playback_gap"] = gap;
         }
 
         if !edit && !audition {

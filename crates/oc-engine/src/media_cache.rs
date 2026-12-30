@@ -1727,13 +1727,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("same.wav");
         write_wav_at(&path, 44_100, 8192);
-        let mut text = String::from("@track samples\n");
+        use std::fmt::Write;
+        let mut text = String::new();
+        let mut track = String::from("@track samples\n");
         for start in 0..16 {
-            text.push_str(&format!(
-                "  @clip take{start} [{start}q - {}q] | sample: \"same.wav\", source_range: [{start}ms - {}ms], speed: 2, keep_pitch: false\n",
-                start + 1, start + 100,
-            ));
+            writeln!(
+                text,
+                "@clip take{start} | sample: \"same.wav\", source_range: [{start}ms - {}ms], speed: 2, keep_pitch: false",
+                start + 100,
+            )
+            .unwrap();
+            writeln!(track, "  clip: take{start} [{start}q - {}q]", start + 1).unwrap();
         }
+        text.push_str(&track);
         let project = oc_dsl::authored::parse(&text).unwrap().lower().unwrap();
         // One input at a time can spill. Retaining the input of every planned
         // stretch across preflight would exceed the scratch budget.

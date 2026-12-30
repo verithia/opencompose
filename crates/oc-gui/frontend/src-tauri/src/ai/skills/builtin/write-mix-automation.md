@@ -17,7 +17,7 @@ Set a stable static balance. Use clip gain or a gain lane for level, and a devic
 @preset pad | source: builtin, plugin: "builtin.open_synth"
 @clip chord
   - keys | preset: pad, routes: [room]
-    [D3 F3 A3] w mp
+    @0 [D3 F3 A3] w mp
 @bus room | vol: -6dB, routes: [master]
 @clip rise | automation: bus(room).vol
   @0 -6dB

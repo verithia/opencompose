@@ -13,10 +13,12 @@ const PROJECT: &str = r#"@ocp "0.1.0"
   plugin: "builtin.open_synth"
   params: { osc.a.waveform: 1, filter.cutoff: 800, filter.resonance: 0.2, amp.attack: 0.01, amp.sustain: 0.8, output.gain: 0.42 }
 
+@clip figure
+  - keys | preset: probe
+    @0 C2 q mf
+
 @track probe
-  @clip figure [1:1 - 2:1]
-    - keys | preset: probe
-      C2 q mf
+  clip: figure [1:1 - 2:1]
 "#;
 
 fn temp_dir(name: &str) -> PathBuf {

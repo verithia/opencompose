@@ -525,8 +525,15 @@ mod tests {
             let score_link = oc_dsl::parse(&format!("@project\n{bus}")).unwrap();
             oc_dsl::validate(&score_link).unwrap();
             let score = oc_dsl::authored::parse(&format!(
-                "@project\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n\
-                 @track Source\n  @clip tone [0 - 1q]\n    - voice | preset: p, routes: [routed]\n      C4 q\n{bus}"
+                r#"@project
+@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip tone
+  - voice | preset: p, routes: [routed]
+    @0 C4 q
+
+@track Source
+  clip: tone [0 - 1q]
+{bus}"#
             ))
             .unwrap()
             .lower()

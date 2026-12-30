@@ -15,7 +15,7 @@ fn canonical_blocks_entries_and_placements() {
     assert_eq!(snapshot("@"), BLOCKS);
     assert_eq!(
         snapshot("@clip a | "),
-        ["length:", "color:", "step:", "sample:", "automation:"]
+        ["length:", "color:", "sample:", "automation:"]
     );
     assert_eq!(
         snapshot("@clip a\n  - piano | "),
@@ -26,7 +26,7 @@ fn canonical_blocks_entries_and_placements() {
         ["vol:", "pan:", "routes:"]
     );
     assert_eq!(
-        snapshot("@track t\n  @clip a ["),
+        snapshot("@track t\n  clip: a ["),
         [
             "0", "5q+3*8th", "1:1", "1:1+8th", "4q+20ms", "2.5s", "250ms"
         ]
@@ -37,60 +37,60 @@ fn canonical_blocks_entries_and_placements() {
             .any(|k| k == "x2")
     );
     assert!(
-        !snapshot("@track t\n  @clip a [0 - 4], loop: x2, ")
+        !snapshot("@track t\n  clip: a [0 - 4], loop: x2, ")
             .iter()
             .any(|k| k == "x2" || k == "loop:")
     );
-    for text in [
-        "@clip a\n  - keys | preset: p\n    ",
-        "@track t\n  @clip a [0 - 4]\n    - keys | preset: p\n      ",
-    ] {
-        assert_eq!(
-            snapshot(text),
-            [
-                "@0",
-                "@5q+3*8th",
-                "@4q+20ms",
-                "@2.5s",
-                "@250ms",
-                "rest",
-                "cc64",
-                "bend",
-                "pressure",
-                "poly"
-            ]
-        );
-        let dynamics = snapshot(&format!("{text}C4 q "));
-        assert_eq!(
-            dynamics,
-            [
-                "ppp",
-                "pp",
-                "p",
-                "mp",
-                "mf",
-                "f",
-                "ff",
-                "fff",
-                "v=",
-                "ch=",
-                "articulation=",
-                "bend=",
-                "expression="
-            ]
-        );
-        assert_eq!(
-            snapshot(&format!("{text}@1 bend ")),
-            ["1st", "-50ct", "raw="]
-        );
-        assert_eq!(snapshot(&format!("{text}cc1 ")), ["127", "50%"]);
-        assert_eq!(snapshot(&format!("{text}poly 60 40% ")), ["ch="]);
-    }
+    assert_eq!(snapshot("@track t\n  "), ["color:", "mute", "clip:"]);
+    assert!(snapshot("@track t\n  @clip a [").is_empty());
+    assert_eq!(
+        snapshot("@clip a | length: q\n@track t\n  @clip hidden [0 - 1]\n  clip: "),
+        ["a"]
+    );
 }
+
+#[test]
+fn event_completion_starts_with_a_required_position() {
+    let text = "@clip a\n  - keys | preset: p\n    ";
+    let anchors = ["@0", "@5q+3*8th", "@4q+20ms", "@2.5s", "@250ms"];
+    assert_eq!(snapshot(text), anchors);
+    assert!(snapshot(&format!("{text}C4 q ")).is_empty());
+    assert_eq!(
+        snapshot(&format!("{text}@0 ")),
+        ["rest", "cc64", "bend", "pressure", "poly"]
+    );
+    assert_eq!(
+        snapshot(&format!("{text}@0 C4 q ")),
+        [
+            "ppp",
+            "pp",
+            "p",
+            "mp",
+            "mf",
+            "f",
+            "ff",
+            "fff",
+            "v=",
+            "ch=",
+            "articulation=",
+            "bend=",
+            "expression="
+        ]
+    );
+    assert_eq!(
+        snapshot(&format!("{text}@1 bend ")),
+        ["1st", "-50ct", "raw="]
+    );
+    assert_eq!(snapshot(&format!("{text}@0 cc1 ")), ["127", "50%"]);
+    assert_eq!(snapshot(&format!("{text}@0 poly 60 40% ")), ["ch="]);
+}
+
 #[test]
 fn units_source_time_and_lfo_exclusivity() {
     let start = "@clip a | automation: master.vol, mode: lfo, ";
     let keys = snapshot(start);
+    assert!(!keys.iter().any(|k| k == "step:"));
+    assert!(snapshot("@clip a | step: ").is_empty());
     assert!(keys.iter().any(|k| k == "rate:") && keys.iter().any(|k| k == "period:"));
     for speed in ["period: q", "rate: 2Hz"] {
         let keys = snapshot(&format!("{start}{speed}, "));
@@ -165,8 +165,8 @@ fn output_group_headers_use_numbers_and_addresses_use_output_selectors() {
 fn output_selectors_do_not_own_notes_and_tuplets_keep_event_context() {
     let keys = "@clip a\n  - kit | preset: p\n    ";
     assert_eq!(
-        snapshot(&format!("{keys}C4 q3:2 ")),
-        snapshot(&format!("{keys}C4 q "))
+        snapshot(&format!("{keys}@0 C4 q3:2 ")),
+        snapshot(&format!("{keys}@0 C4 q "))
     );
     assert!(
         !snapshot("@clip a\n  - kit.out2 | pan: 0.1\n    ")

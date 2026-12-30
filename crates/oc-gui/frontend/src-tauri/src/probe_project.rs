@@ -65,7 +65,7 @@ fn external_probes_never_retry_score_syntax() {
 
 #[test]
 fn offline_smoke_reopens_shared_definitions_before_playback() {
-    let source = "@project\n@preset piano | source: soundfont, program: 0\n@clip part\n  - keys | preset: piano\n    C4 q mf\n@track Lead\n  clip: part [0 - 4]\n  clip: part [4 - 8]";
+    let source = "@project\n@preset piano | source: soundfont, program: 0\n@clip part\n  - keys | preset: piano\n    @0 C4 q mf\n@track Lead\n  clip: part [0 - 4]\n  clip: part [4 - 8]";
     let (text, score) = reopen(source);
     let saved = oc_dsl::authored::parse(&text).unwrap();
     assert_eq!(saved.clips.len(), 1);

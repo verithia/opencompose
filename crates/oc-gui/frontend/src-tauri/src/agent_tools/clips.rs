@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use crate::state::clip_document::inspection::TargetInput;
 
 mod inspect;
+pub(crate) use inspect::playback_gap;
 mod projection;
 pub(crate) use projection::TOO_LARGE as RESULT_TOO_LARGE;
 
@@ -181,6 +182,21 @@ impl ClipInput {
             .map(|(candidate, _)| candidate)
     }
 
+    fn check_read_base(&self, document_start: u64, revision: u64, epoch: u64) -> Result<(), Issue> {
+        if (
+            self.stamp.document_start,
+            self.stamp.revision,
+            self.stamp.epoch,
+        ) != (document_start, revision, epoch)
+        {
+            return Err(Issue::refusal(
+                "clip.stale",
+                "The selector base changed. Repeat query before continuing.",
+            ));
+        }
+        Ok(())
+    }
+
     fn check_publication(&self, inner: &AppStateInner) -> Result<(), Issue> {
         self.current(inner)?;
         if !self.source.still_installed(inner) {
@@ -227,6 +243,8 @@ pub(crate) fn panel_tools(selection: Option<&[String]>, clips: bool) -> Vec<Valu
     let mut tools = crate::tool_registry::panel_tools_for(selection);
     if clips {
         tools.retain(|tool| tool["name"].as_str().is_some_and(offers));
+    } else {
+        tools.retain(|tool| !matches!(tool["name"].as_str(), Some("query" | "edit")));
     }
     for tool in &mut tools {
         super::project_query::scope_schema(tool, clips);
@@ -264,6 +282,8 @@ pub(crate) fn allowed(id: ToolId) -> bool {
             | ProjectDiff
             | ProjectContext
             | ProjectSearch
+            | ClipQuery
+            | ClipEdit
             | ClipOperation
             | Undo
             | Redo
@@ -291,6 +311,8 @@ pub(crate) fn allowed(id: ToolId) -> bool {
             | AudioReferenceAttach
             | AudioClipTransients
             | ImportAlignedStems
+            | MidiImportHandoff
+            | MidiExportHandoff
             | RenderRange
             | RenderCompatReport
             | RenderOffline
@@ -318,12 +340,24 @@ pub(crate) fn dispatch(state: &AppState, id: ToolId, args: &Value, caller: &str)
     dispatch_with_changes(state, id, args, caller, false).map(|dispatched| dispatched.value)
 }
 
+#[cfg(test)]
 pub(crate) fn dispatch_with_changes(
     state: &AppState,
     id: ToolId,
     args: &Value,
     caller: &str,
     attach_changes: bool,
+) -> Option<Dispatched> {
+    dispatch_controlled(state, id, args, caller, attach_changes, None)
+}
+
+pub(crate) fn dispatch_controlled(
+    state: &AppState,
+    id: ToolId,
+    args: &Value,
+    caller: &str,
+    attach_changes: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Option<Dispatched> {
     let inner = state.lock_inner();
     inner.authored.as_ref()?;
@@ -342,30 +376,32 @@ pub(crate) fn dispatch_with_changes(
             | ToolId::ProjectInsert
             | ToolId::ProjectContext
             | ToolId::ProjectSearch
+            | ToolId::ClipQuery
+            | ToolId::ClipEdit
             | ToolId::ClipOperation
             | ToolId::Undo
             | ToolId::Redo
     ) {
         return None;
     }
-    let expected = RevisionGuard::decode(id, args)
-        .ok()
-        .and_then(|g| g.expected());
-    Some(execute(state,inner,id,args,caller,expected,attach_changes).unwrap_or_else(|error|json!({
+    Some(execute(state,inner,id,args,caller,attach_changes,cancel).unwrap_or_else(|error|json!({
         "ok":false,"valid":false,"code":error.code,"error":error.message,"diagnostic":error,"skill":"dsl-subtree-paths",
-        "expected_revision":expected,"actual_revision":state.lock_inner().revision,"path":args["path"],"placement_id":args["placement_id"]
+        "expected_revision":args["expected_revision"].as_u64(),"actual_revision":state.lock_inner().revision,"path":args["path"],"placement_id":args["placement_id"]
     }).into()))
 }
 
-fn execute(
-    state: &AppState,
-    mut inner: std::sync::MutexGuard<'_, AppStateInner>,
+fn execute<'a>(
+    state: &'a AppState,
+    mut inner: std::sync::MutexGuard<'a, AppStateInner>,
     id: ToolId,
     args: &Value,
     caller: &str,
-    expected: Option<u64>,
     attach_changes: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Dispatched, Issue> {
+    let expected = RevisionGuard::decode(id, args)
+        .ok()
+        .and_then(|g| g.expected());
     use super::{
         project_mutation::{EditArgs, InsertArgs},
         project_query as query,
@@ -382,7 +418,11 @@ fn execute(
                 "Pass expected_revision from project_get.",
             ));
         }
-        if expected != Some(inner.revision) {
+        if expected != Some(inner.revision)
+            && !(id == ToolId::ClipEdit
+                && args["event_base"].is_string()
+                && expected.is_some_and(|base| base < inner.revision))
+        {
             return Err(Issue::refusal(
                 "clip.stale",
                 "Read the current document and retry.",
@@ -401,6 +441,19 @@ fn execute(
     }
     match id {
         ToolId::Undo | ToolId::Redo => {
+            let author = crate::edit_history::Author::from_caller(caller);
+            inner
+                .check_tool_history(id == ToolId::Undo, &author)
+                .map_err(|message| Issue::refusal("clip.history", message))?;
+            if id == ToolId::Redo {
+                let level = inner.undo.applied_level() + 1;
+                inner = state
+                    .verify_forward_history(inner, level)
+                    .map_err(|message| Issue::refusal("clip.history_media", message))?;
+                if cancel.is_some_and(|token| token.load(std::sync::atomic::Ordering::Acquire)) {
+                    return Err(Issue::refusal("clip.cancelled", "Redo was cancelled."));
+                }
+            }
             let base = crate::commands::DocumentBase::capture(&inner);
             let (_, previous) = if id == ToolId::Undo {
                 inner.undo_with_previous()
@@ -465,10 +518,23 @@ fn execute(
         stamp.current(&state.lock_inner())?;
         return Ok(result.into());
     }
+    let media =
+        (id == ToolId::ClipEdit).then(|| crate::commands::shared::ProjectMedia::capture(&inner));
+    let print_rate = inner
+        .project
+        .properties
+        .export
+        .as_ref()
+        .and_then(|p| p.sample_rate)
+        .unwrap_or(inner.audio.sample_rate);
     let provisional_edit = inner.clip_batch_edited();
     let mut input = ClipInput::capture(&inner).unwrap();
     drop(inner);
     let inspected = match id {
+        ToolId::ClipQuery => Some(inspect::selection::read(
+            &input,
+            crate::commands::clip_local::QueryArgs::decode(args).map_err(invalid)?,
+        )?),
         ToolId::ProjectGet => Some(projection::full(&input)?),
         ToolId::ProjectDsl => Some(input.with_base(json!({
             "content_epoch":input.stamp.epoch,"revision":input.stamp.revision,"dsl":&*input.source
@@ -493,7 +559,15 @@ fn execute(
         return Ok(result.into());
     }
 
+    let mut variation_seeds = Vec::new();
+    let mut transform = None;
+    let mut declaration_count = None;
+    let mut transform_count = None;
+    let mut staged_media = None;
+    let mut print = None;
+    let mut created_count = None;
     let mut created_targets = None;
+    let mut placement_change = None;
     let next = match id {
         ToolId::ProjectValidate => {
             let args = query::ValidateArgs::decode(args).map_err(invalid)?;
@@ -526,7 +600,16 @@ fn execute(
                     ));
                 }
             }
-            input.stage_replacement(&args.path, &args.dsl)?
+            let (candidate, _, created) = targets::replacement_with_created(
+                &input.document,
+                &input.source,
+                &args.path,
+                &args.dsl,
+            )?;
+            if !created.is_empty() {
+                created_targets = Some(created);
+            }
+            candidate
         }
         ToolId::ProjectInsert => {
             let args = InsertArgs::decode(args).map_err(invalid)?;
@@ -549,23 +632,117 @@ fn execute(
             let (candidate, created) = targets::insert_in_session(
                 &input.document,
                 &input.source,
+                args.before.as_deref(),
                 args.after.as_deref(),
                 &args.dsl,
             )?;
             created_targets = Some(created);
             candidate
         }
+        ToolId::ClipEdit => {
+            if args["op"] == "batch"
+                && !crate::tool_registry::arguments::within_write_budget([args])
+            {
+                return Err(Issue::refusal(
+                    "clip.arguments",
+                    "Batch arguments exceed 1 MiB.",
+                ));
+            }
+            let request = crate::commands::clip_local::EditArgs::decode(args).map_err(invalid)?;
+            variation_seeds = request.variation_seeds();
+            // A query witness allows a re-resolution only on this installation.
+            // Stage checks the entire matched set before touching any owner.
+            if request.event_base.is_none()
+                || request.document_start != input.stamp.document_start
+                || request.expected_content_epoch > input.stamp.epoch
+            {
+                input.check_read_base(
+                    request.document_start,
+                    request.expected_revision.0,
+                    request.expected_content_epoch,
+                )?;
+            }
+            let (candidate, warnings) = if let Some(changes) = request.declarations()? {
+                let expanded;
+                let changes = if let Some(prepared) = crate::commands::clip_print::prepare(
+                    state,
+                    &input.document,
+                    media.as_ref().unwrap(),
+                    changes,
+                    print_rate,
+                    request.dry_run,
+                )? {
+                    staged_media = prepared.media;
+                    print = Some(prepared.receipt);
+                    expanded = prepared.changes;
+                    expanded.as_slice()
+                } else {
+                    changes
+                };
+                let batch =
+                    targets::declarations(&input.document, &input.source, changes, media.as_ref())?;
+                if let Some(gap) = batch
+                    .candidate
+                    .as_ref()
+                    .and_then(|c| c.document.playback_gap.as_ref())
+                    && input.document.playback_gap.as_ref() != Some(gap)
+                {
+                    return Err(Issue::refusal("clip.playback", gap.message.clone()));
+                }
+                declaration_count = Some(changes.len() - batch.transform_count);
+                transform_count = Some(batch.transform_count);
+                created_count = Some(batch.created.len());
+                if !request.dry_run && !batch.created.is_empty() {
+                    created_targets = Some(batch.created);
+                }
+                let warnings = if request.dry_run {
+                    batch
+                        .candidate
+                        .as_ref()
+                        .map(|c| c.warnings.clone())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                (batch.candidate, warnings)
+            } else {
+                let staged = request.stage(&mut input.document, &input.source)?;
+                transform = Some(staged.summary);
+                (staged.candidate, staged.warnings)
+            };
+            if let Some(next) = candidate.filter(|_| !request.dry_run) {
+                next
+            } else {
+                let inner = state.lock_inner();
+                input.check_publication(&inner)?;
+                inner.refuse_in_preview().map_err(denied)?;
+                let mut receipt = MutationReceipt::of(&inner);
+                receipt.publish = false;
+                receipt.variation_seeds = variation_seeds;
+                receipt.transform = transform;
+                receipt.declaration_count = declaration_count;
+                receipt.print = print;
+                receipt.transform_count = transform_count;
+                receipt.created_count = created_count;
+                receipt.warnings = WarningPage::issues(&warnings, 0);
+                return Ok(json!(receipt).into());
+            }
+        }
         ToolId::ClipOperation => {
             let request = ClipOperation::decode(args).map_err(invalid)?;
             request.check(input.stamp.revision, input.stamp.epoch, provisional_edit)?;
-            let operation = request.placement_operation(&input.document.project)?;
+            let operation = request
+                .placement_operation(&input.document.project, input.document.session.as_ref())?;
             let session = input.document.session.take();
             match operation.stage(
                 std::mem::take(&mut input.document.project),
                 session.as_ref(),
                 &input.source,
             )? {
-                PlacementEdit::Prepared(next) => *next,
+                PlacementEdit::Prepared(next) => {
+                    placement_change = Some(PlacementChange::resolve(&request, &next.document)?);
+                    *next
+                }
                 PlacementEdit::Unchanged(warnings) => {
                     let inner = state.lock_inner();
                     input.check_publication(&inner)?;
@@ -582,13 +759,24 @@ fn execute(
     };
     let warnings = WarningPage::issues(&next.warnings, 0);
     let mut inner = state.lock_inner();
-    let mode = if id == ToolId::ClipOperation {
+    let mode = if matches!(id, ToolId::ClipOperation | ToolId::ClipEdit) {
         CommitMode::Structured
     } else {
         CommitMode::Source
     };
     let base = crate::commands::DocumentBase::capture(&inner);
+    if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+        return Err(denied("Edit cancelled before publication.".into()));
+    }
+    if let Some(asset) = &staged_media {
+        asset.check_publication(&inner).map_err(denied)?;
+    }
     let previous = input.commit(&mut inner, next, caller, mode)?;
+    if previous.is_some()
+        && let Some(asset) = staged_media
+    {
+        asset.register(&mut inner);
+    }
     let mut receipt = MutationReceipt::of(&inner);
     receipt.path = args["path"].as_str().filter(|_| id == ToolId::ProjectEdit);
     receipt.publish = previous.is_some() && inner.transaction.is_none();
@@ -596,7 +784,14 @@ fn execute(
     receipt.placement_id = args["placement_id"]
         .as_u64()
         .filter(|_| id == ToolId::ClipOperation);
+    receipt.variation_seeds = variation_seeds;
+    receipt.transform = transform;
     receipt.created = created_targets;
+    receipt.placement_change = placement_change;
+    receipt.declaration_count = declaration_count;
+    receipt.print = print;
+    receipt.transform_count = transform_count;
+    receipt.created_count = created_count;
     Ok(Dispatched {
         value: json!(receipt),
         written: previous
@@ -621,6 +816,64 @@ fn clip_changes(
         .changes_from(previous.authored.as_ref()?)
 }
 
+/// Read back identities on the staged tree. Row ordinals and parser IDs
+/// from a reparse cannot identify a newly allocated right half or copy.
+#[derive(serde::Serialize)]
+struct PlacementChange {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    created_placements: Vec<oc_dsl::authored::PlacementId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_clip_id: Option<oc_dsl::authored::ClipId>,
+    readback_selector: String,
+}
+
+impl PlacementChange {
+    fn resolve(request: &ClipOperation, document: &ClipDocument) -> Result<Self, Issue> {
+        use crate::{
+            commands::clip_operation::Action,
+            state::clip_document::{ClipSession, selector::PlacementReadback},
+        };
+        use oc_dsl::authored::PlacementId;
+        let original = PlacementId(request.placement_id);
+        let missing = || Issue::refusal("clip.target", "Cannot identify the resulting placement.");
+        let project = &document.project;
+        let mut created_clip_id = None;
+        let created = match request.action {
+            Action::Duplicate | Action::Split | Action::MakeUnique => {
+                let (row, slot) =
+                    ClipSession::placement_slot(document.session.as_ref(), project, original)
+                        .ok_or_else(missing)?;
+                let placements = &project.tracks[row].placements;
+                match request.action {
+                    Action::Duplicate => Some(placements.last().ok_or_else(missing)?.id),
+                    Action::Split => Some(placements.get(slot + 1).ok_or_else(missing)?.id),
+                    _ => {
+                        created_clip_id = Some(
+                            ClipSession::placed_clip_slot(
+                                document.session.as_ref(),
+                                project,
+                                row,
+                                slot,
+                            )
+                            .ok_or_else(missing)?
+                            .id(),
+                        );
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        Ok(Self {
+            readback_selector: PlacementReadback::default()
+                .bind(created.unwrap_or(original))
+                .ok_or_else(missing)?,
+            created_clip_id,
+            created_placements: created.into_iter().collect(),
+        })
+    }
+}
+
 #[derive(serde::Serialize)]
 struct MutationReceipt<'a> {
     ok: bool,
@@ -634,10 +887,24 @@ struct MutationReceipt<'a> {
     warnings: WarningPage,
     #[serde(skip_serializing_if = "Option::is_none")]
     placement_id: Option<u64>,
+    #[serde(flatten)]
+    placement_change: Option<PlacementChange>,
     #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     created: Option<Vec<targets::Hit>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transform: Option<crate::commands::clip_local::TransformSummary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    variation_seeds: Vec<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    declaration_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    print: Option<crate::commands::clip_print::Receipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transform_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_count: Option<usize>,
 }
 
 impl<'a> MutationReceipt<'a> {
@@ -653,8 +920,15 @@ impl<'a> MutationReceipt<'a> {
             publish: inner.transaction.is_none(),
             warnings: WarningPage::default(),
             placement_id: None,
+            placement_change: None,
             path: None,
             created: None,
+            transform: None,
+            variation_seeds: Vec::new(),
+            declaration_count: None,
+            print: None,
+            transform_count: None,
+            created_count: None,
         }
     }
 }

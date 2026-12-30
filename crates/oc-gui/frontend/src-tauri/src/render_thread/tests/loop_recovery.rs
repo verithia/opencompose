@@ -517,7 +517,7 @@ fn unstreamable_clip_edit_stops_running_and_queued_play_until_repaired() {
         resume
     }
 
-    let source = "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip c\n  - lead | preset: p\n    C4 w\n@track t\n  clip: c [0 - 16]";
+    let source = "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip c\n  - lead | preset: p\n    @0 C4 w\n@track t\n  clip: c [0 - 16]";
     let project = oc_dsl::authored::parse(source).unwrap().lower().unwrap();
     let unsupported =
         oc_dsl::authored::parse(&source.replace("builtin.open_synth", "builtin.unavailable"))

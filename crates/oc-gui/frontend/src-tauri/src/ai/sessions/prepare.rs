@@ -10,10 +10,10 @@ use super::journal::{read_view, write_meta};
 use super::row::saved_message;
 use super::summary::{PlanInputs, plan_compaction_request, should_compact};
 use super::{
-    AUTO_COMPACT_TARGET_FRACTION, BindingMismatch, BoundProject, CompactionFailure, CompactionPlan,
-    HistoryAt, PrepareContext, PrepareFailure, Prepared, SavedHistoryMark, SessionMeta, Store,
-    absorb, audition_archive::persist_auditions, close_unanswered_round, estimate_tokens,
-    is_audition, now, planned_request, turn_record, turns, versions,
+    BindingMismatch, BoundProject, CompactionFailure, CompactionPlan, HistoryAt, PrepareContext,
+    PrepareFailure, Prepared, SavedHistoryMark, SessionMeta, Store, absorb,
+    audition_archive::persist_auditions, close_unanswered_round, estimate_tokens, is_audition, now,
+    planned_request, turn_record, turns, versions,
 };
 use serde_json::Value;
 use std::path::Path;
@@ -49,10 +49,7 @@ impl Store {
         let PrepareContext {
             snapshot,
             history,
-            overhead,
-            context_length,
-            max_output,
-            prompt_tokens,
+            budget,
             facts,
             provider,
             model,
@@ -71,14 +68,7 @@ impl Store {
             incoming: mut filtered,
             closed,
         } = join(&dir, &mut pending, incoming)?;
-        let plan = PlanInputs {
-            overhead,
-            context_length,
-            max_output,
-            prompt_tokens,
-            facts,
-            id,
-        };
+        let plan = PlanInputs { budget, facts, id };
         admit(&planned_request(&pending, &filtered, &plan)).map_err(PrepareFailure::Admitted)?;
 
         let audio_settings = crate::gui_settings::load().session_audio;
@@ -307,16 +297,10 @@ fn plan_auto_compaction(
     view: &[Value],
     plan: &PlanInputs<'_>,
 ) -> (Option<CompactionPlan>, Option<CompactionFailure>) {
-    if !should_compact(
-        view,
-        plan.overhead,
-        plan.context_length,
-        plan.max_output,
-        plan.prompt_tokens,
-    ) {
+    if !should_compact(view, plan.budget) {
         return (None, None);
     }
-    let target = (plan.context_length as f64 * AUTO_COMPACT_TARGET_FRACTION) as u64;
+    let target = plan.budget.map_or(0, |budget| budget.target());
     match plan_compaction_request(view, target, plan.facts, plan.id) {
         Ok(compaction) => (Some(compaction), None),
         Err(error) => {

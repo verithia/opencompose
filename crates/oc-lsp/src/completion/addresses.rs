@@ -6,7 +6,7 @@ use crate::context::symbol;
 pub(super) fn names(items: &mut Items, source: &str, kinds: &[&str]) {
     for line in source
         .split(['\r', '\n'])
-        .filter(|line| kinds.contains(&keyword(line)))
+        .filter(|line| !line.starts_with(char::is_whitespace) && kinds.contains(&keyword(line)))
     {
         if let Some(name) = symbol(line) {
             items.add(format_address_name(&name), "Declared name");
@@ -25,14 +25,14 @@ pub(super) fn suggest(
     let tap = key == "from";
     match key {
         "preset" => return names(items, source, &["@preset", "@kit"]),
-        "clip" => return names(items, source, &["@clip", "@pattern", "@phrase"]),
+        "clip" => return names(items, source, &["@clip"]),
         _ => {}
     }
     let segments: Vec<_> = split(value, '.').collect();
     let (partial, path) = segments.split_last().unwrap();
     let Some((root, rest)) = path.split_first() else {
         for (prefix, blocks) in [
-            ("clip(", &["@clip", "@pattern", "@phrase"][..]),
+            ("clip(", &["@clip"][..]),
             ("preset(", &["@preset", "@kit"][..]),
             ("bus(", &["@bus"][..]),
         ] {
@@ -71,8 +71,9 @@ pub(super) fn suggest(
         let mut current = false;
         let mut sample = false;
         let mut preset = None;
-        for line in source.split(['\r', '\n']).map(str::trim) {
-            if is_clip(line) {
+        for raw in source.split(['\r', '\n']) {
+            let line = raw.trim();
+            if raw == raw.trim_start() && keyword(line) == "@clip" {
                 current = symbol(line)
                     .is_some_and(|n| format!("clip({})", format_address_name(&n)) == *root);
             } else if line.starts_with('@') && BLOCKS.contains(&keyword(line)) {

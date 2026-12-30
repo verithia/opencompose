@@ -26,6 +26,7 @@ pub(in crate::render_cache) struct BoundedPrefix {
     terminal: bool,
     description_bytes: usize,
     local: Option<WindowDependencies>,
+    recheck: bool,
     soundfont: PathBuf,
     soundfont_stamp: Option<oc_audio::bounded_file::FileStamp>,
     resource_root: Option<PathBuf>,
@@ -420,6 +421,51 @@ impl RenderCache {
         }
     }
 
+    /// Cheap eligibility check for a transaction owner. Resource and
+    /// dependency checks are deferred until the next request.
+    pub fn has_recheckable_master(&self) -> bool {
+        !self.eager_audition
+            && matches!(&self.bounded_range,
+            Some(BoundedRange::Rendered(entry)) if entry.local.is_some())
+    }
+
+    /// Cross a document edit with only a bounded stereo candidate. Its
+    /// score, source deadlines and resource stamps are checked on read.
+    /// No full render, subset graph or sampler cursor crosses the edit.
+    pub fn into_recheckable_master(mut self) -> Self {
+        let mut clean = Self::new();
+        clean.range_origin = self.range_origin;
+        if !self.has_recheckable_master() {
+            return clean;
+        }
+        let Some(BoundedRange::Rendered(mut entry)) = self.bounded_range.take() else {
+            return clean;
+        };
+        match &mut entry.audio {
+            PrefixAudio::Master {
+                tracks: Some(_), ..
+            } => return clean,
+            PrefixAudio::Master { .. } => {}
+            PrefixAudio::Full(source) => {
+                if source.is_dirty() {
+                    return clean;
+                }
+                entry.audio = PrefixAudio::Master {
+                    tracks: None,
+                    master: source.master_buffer.take().expect("admitted master"),
+                    stamps: std::mem::take(&mut source.native_state_stamps),
+                    dependencies: None,
+                };
+            }
+        }
+        entry.recheck = true;
+        clean.resource_root = self.resource_root.take();
+        clean.pre_roll_seconds = self.pre_roll_seconds;
+        clean.minimum_duration_seconds = self.minimum_duration_seconds;
+        clean.bounded_range = Some(BoundedRange::Rendered(entry));
+        clean
+    }
+
     pub(in crate::render_cache) fn remember_bounded_prefix(
         &mut self,
         project: &Project,
@@ -451,7 +497,7 @@ impl RenderCache {
         let audition_start = source.audition_plan.as_ref().map(|plan| plan.start);
         // A terminal pass has a project-wide source horizon. Its old
         // deadlines cannot qualify a changed tail or arrangement end.
-        let local = (self.eager_audition && !terminal)
+        let local = (selected.is_none() && !terminal)
             .then(|| WindowDependencies::from_render(&snapshot, &source))
             .flatten();
         let description = description
@@ -506,6 +552,7 @@ impl RenderCache {
             terminal,
             description_bytes: description,
             local,
+            recheck: false,
             soundfont: soundfont.to_path_buf(),
             soundfont_stamp: if self.eager_audition {
                 // A used bank is already present in the ready media stamps.
@@ -601,13 +648,23 @@ impl BoundedPrefix {
                 || request.start_sample != 0 || request.end_sample != self.end)
             && !request.stems
             && owner.stem_capture.is_none()
-            && (std::ptr::eq(self.project.as_ref(), project)
-                || ((!owner.eager_audition || crate::eager::bounded_score_witness(project))
-                    && self.local.as_ref().filter(|_| audition && selected.is_none()).map_or_else(
-                        || same_project(&self.project, project),
-                        |local| local.matches(&self.project, project, rate),
-                    )))
+            && self.score_matches(project, rate, selected.is_none(), owner.eager_audition)
             && self.audio.current(owner, project, soundfont)
+    }
+
+    fn score_matches(&self, project: &Project, rate: u32, master: bool, eager: bool) -> bool {
+        if std::ptr::eq(self.project.as_ref(), project) {
+            return true;
+        }
+        if eager || self.recheck {
+            if !crate::eager::bounded_score_witness(project) {
+                return false;
+            }
+            if master && let Some(local) = &self.local {
+                return local.matches(&self.project, project, rate);
+            }
+        }
+        same_project(&self.project, project)
     }
 
     fn direct_output(
@@ -993,24 +1050,30 @@ mod tests {
   effects:
     - duck | compression: threshold=-40dB, ratio=10:1, attack=0.1ms, release=100ms, knee=0dB, makeup=0dB, mix=100%
     - room | reverb: mix=20%, decay=0.8s
+@clip melody
+  - voice | preset: synth, routes: [wet]
+    @0 A4 w
+    @4 A4 w
+    @8 E4 w
+    @12 E4 w
+
+@clip detector
+  - key | preset: synth, routes: [bus(wet).fx(duck).sidechain1: 100%]
+    @0 D3 w
+    @4 D3 w
+    @8 D3 w
+    @12 D3 w
+
+@clip later_detector
+  - key | preset: synth, routes: [bus(wet).fx(duck).sidechain1: 100%]
+    @0 F3 w
+
 @track lead
-  @clip melody [0 - 16]
-    - voice | preset: synth, routes: [wet]
-      A4 w
-      A4 w
-      E4 w
-      E4 w
+  clip: melody [0 - 16]
 @track trigger
-  @clip detector [0 - 16]
-    - key | preset: synth, routes: [bus(wet).fx(duck).sidechain1: 100%]
-      D3 w
-      D3 w
-      D3 w
-      D3 w
+  clip: detector [0 - 16]
 @track later
-  @clip later_detector [12 - 16]
-    - key | preset: synth, routes: [bus(wet).fx(duck).sidechain1: 100%]
-      F3 w
+  clip: later_detector [12 - 16]
 "#,
         )
         .unwrap();
@@ -1224,6 +1287,64 @@ mod tests {
     }
 
     #[test]
+    fn eager_project_window_accounts_for_bus_and_master_lookahead_once() {
+        let project = oc_dsl::parse(
+            r#"@project
+  tempo: 120
+@preset voice | source: builtin, plugin: "builtin.open_synth"
+  params: {amp.release: 120ms, output.loudness_trim_db: 0}
+@track t | preset: voice, instrument: synth/lead
+  mix: | pan_law: balance, output: room
+  @phrase late [25:1 - 29:1]
+    C4 w
+@bus room
+  effects:
+    - limiter: true_peak=false, lookahead=10ms
+@master
+  effects:
+    - limiter: true_peak=false, lookahead=5ms
+"#,
+        )
+        .unwrap();
+        let rate = 8_000;
+        let bank = Path::new("unused.sf2");
+        let window = RangeRenderRequest {
+            start_sample: 48 * u64::from(rate) - 80,
+            end_sample: 48 * u64::from(rate) + 1920,
+            tracks: None,
+            stems: false,
+        };
+        let mut eager = RenderCache::new();
+        eager.set_range_origin(RangeOrigin::Project);
+        eager.set_eager_pcm_budget(2 * 1024 * 1024);
+        let prepared = eager
+            .render_audition_range(&project, bank, rate, &mut HashMap::new(), window.clone())
+            .unwrap();
+        assert!(prepared.audition_start.is_some_and(|frame| frame > 0));
+        assert!(eager.retain_eager_audition(1024 * 1024));
+        let hit = eager
+            .probe_audition_range(&project, bank, rate, &window)
+            .unwrap()
+            .unwrap();
+        let mut file = RenderCache::new();
+        file.set_pattern_previews(false);
+        let raw = file
+            .render_full(&project, bank, rate, &mut HashMap::new())
+            .unwrap();
+        let expected = slice_stereo_range(&raw, window.start_sample + 80, 2000);
+        assert!(expected.iter().any(|s| s.abs() > 0.001));
+        assert_eq!(
+            prepared
+                .audio
+                .iter()
+                .zip(&expected)
+                .position(|(a, b)| a != b),
+            None
+        );
+        assert_eq!(hit.audio, prepared.audio);
+    }
+
+    #[test]
     fn eager_late_native_window_keeps_the_original_modulation_clock() {
         let project = oc_dsl::parse(
             r#"@project
@@ -1344,13 +1465,17 @@ mod tests {
   tempo: 120
 @preset tone | source: builtin, plugin: "builtin.test_tone"
   params: {frequency: 220, amplitude: 0.08}
+@clip lead
+  - v | preset: tone
+    @0 C4 w
+    @4 E4 w
+
+@clip take | sample: "bed.wav"
+
 @track synth
-  @clip lead [0 - 8]
-    - v | preset: tone
-      C4 w
-      E4 w
+  clip: lead [0 - 8]
 @track bed
-  @clip take [0 - 4] | sample: "bed.wav"
+  clip: take [0 - 4]
 @master
   effects:
     - reverb: decay=0.4s, mix=20%

@@ -10,8 +10,10 @@ Read the `workflow` array in the successful `start`, `discover` or `attach`
 reply before requesting tools. Pass it to the model in order if a harness
 consumes the JSON. The guide reflects the current host, project kind and edit
 policy. Regular status polls omit it. Run discovery again if you need it.
-Use the tool names from `session tools` with `available: true`. Read
-`session schema NAME` before calling an unfamiliar tool.
+Use the directory in the guide to find available operations by family.
+Read `session schema NAME` for the arguments of an unfamiliar tool.
+For the full inventory, run `session tools` and use entries with
+`available: true`. The terminal client chooses which schemas to load.
 
 For local changes, extract and replace one owner. Keep the server as the
 source of truth. Avoid generating a parallel copy of the song in a script.
@@ -190,6 +192,98 @@ before it advertises the endpoint. If the launching terminal closes before
 you receive the result, run `ocp session discover` in the same profile and
 verify the project, conversation and host before resuming or shutting down.
 
+### Preview a local edit
+
+Continue with the example project from the previous section. `query` returns
+the matching event lines and the document version for `edit`. Use one edit
+call for an ordered list of changes to the same selection. This example
+previews a velocity change to the shared definition.
+
+```sh
+selector='clip(line).instrument(voice).range(0q,4q)'
+page=$(jq -n --arg selector "$selector" '{op:"events", $selector}' |
+    session call query --id local-read)
+jq --arg selector "$selector" '.result | {
+    op:"transform_notes", $selector, document_start, event_base,
+    expected_revision:.revision, expected_content_epoch:.content_epoch,
+    dry_run:true, changes:[{op:"scale_velocity", factor:0.85}]
+}' <<<"$page" | session call edit --id local-preview
+```
+
+To shift the phrase up two semitones and build a crescendo in one Undo,
+replace the example's `changes` array with
+`[{op:"transpose",semitones:2},{op:"velocity_ramp",from:52,to:94}]`.
+The host applies both changes to every match, including later pages.
+
+For timing changes and seeded variation see [the edit operations](agent-surface.md).
+The terminal returns the full schema for `edit`. If an authored project
+has an unsupported playback feature, check `playback_gap` for its owner,
+form and explanation, alongside `playback_gap_code`. A successful edit
+can preserve an existing playback limitation. Verify the sound separately.
+
+Read `result.transform` for the predicted changes. To commit, use a fresh
+request ID and set `dry_run: false`. When the query returns `event_base`, echo it with the
+original version. The host checks the full matched set, including events past
+the last item displayed. An unrelated edit can survive. A changed match or
+a different installation requires a new query. Without that field, use a
+fresh revision. For another page, send `next_cursor` as `cursor` and
+`next_offset` as `offset` with the original version, selector, operation
+and `resolved` setting. To edit one repeat, read the placement ID with
+`query` and use `placement(id).pass(n)` as the selector. Set
+`make_unique: true` when the edit may split or copy the placement. See
+[Local queries and edits](agent-surface.md#local-queries-and-edits).
+
+To verify a single committed placement transform, use the selector in
+`result.transform.readback_selector` with a fresh `query` and `op: "events"`.
+It follows the new placement and preserves the time filter. A split can
+change both the placement ID and the pass number. If the field is absent,
+resolve the placement and its instruments again before editing.
+
+For a change with forward references, use a single `edit` with `op: "batch"`.
+For example, replace a voice and append the new preset it needs. The caller
+supplies a current query result in `page`. The following request only previews
+the change.
+
+```sh
+jq '.result | {
+  op:"batch", selector:"project", document_start,
+  expected_revision:.revision, expected_content_epoch:.content_epoch,
+  dry_run:true, changes:[
+    {op:"replace", selector:"clip(line).instrument(voice)",
+     dsl:"- voice | preset: glass\n    @0q D5 q mf"},
+    {op:"insert", dsl:"@preset glass | source: builtin, plugin: \"builtin.open_synth\""}
+  ]
+}' <<<"$page" | session call edit --id preview-voice
+```
+
+Check `result.declaration_count` and the warnings before committing with a
+fresh request ID. Each selector binds to the original project. Use disjoint
+owners. When renaming a declaration, replace its references in the same
+edit. A replacement keeps the selected owner's identity in this session,
+even when another change moves its source position. Unedited references
+still resolve by name. After reopening the project, query fresh IDs.
+
+The outer terminal `batch` groups multiple calls and can still require valid
+intermediate results.
+
+### Read tempo, meter, sections and markers
+
+Call `query` with `{"op":"form","selector":"project"}`. The page lists the
+`@project` header when present, then sections and markers. Each ordinary row
+has its local `dsl` and a reusable `selector`. Ask for `header`,
+`section(verse)` or `marker("A, B")` directly to inspect one declaration.
+`section(verse)` refers to the declaration itself. Use
+`project.section(verse)` to inspect placements in that time span.
+
+Pass the returned selector to a `replace` change in the declaration batch
+above. Supply the complete declaration of the same kind. For example, move
+the marker with `{"op":"replace","selector":"marker(intro)","dsl":"@marker intro @3:1"}`.
+Keep any unrelated header settings in the replacement. When a map point
+sets the starting tempo or meter, change that point. A change to the hidden
+base value alone is refused. Use `insert` to add declarations or `remove`
+to delete a section or marker. Names must stay unique within each kind at
+the end of the batch. Refresh the query after a rename.
+
 ## Edit, undo and retrieve an audition
 
 Continue in the same shell. This program uses the command's JSON output
@@ -281,6 +375,27 @@ undo history. `persisted` describes standalone file publication and is
 skipped for an attached desktop. `archived` describes the activity entry
 or audition. `acknowledged` describes whether the server saved the reply.
 
+### Find a lost request
+
+After attaching or reopening the saved session, run `session recent` if the
+client lost its request IDs. The reply lists up to eight document-edit
+requests and eight other requests, most recently updated first. Each item
+contains `id`, `tools` and `state`. Only requests for the current binding whose
+tools are still permitted appear. A batch has one ID. Use opaque IDs without
+secrets or project content.
+
+| State | Next action |
+|---|---|
+| `succeeded`, `cancelled`, `failed` | Read `session progress ID` for the saved result. A large result may have expired. |
+| `committed` | Check the receipt for unfinished publication, archive or acknowledgement work. |
+| `reserved` | Only the ID was reserved. Retry the identical request with that ID. |
+| `started`, `inspect` | Inspect progress and the live project before deciding what to do. The operation may already have changed the project. |
+
+Listing recent calls never executes them. It omits arguments, results and
+audio. A request leaving this list keeps its original ID and receipt.
+The list describes past operations. Read the live revision and local source
+again before preparing another edit.
+
 After an interrupted response, run `progress ID` or invoke the same request
 with the same ID. A completed request returns its saved reply. A request
 with `retry: "resume"` retries pending completion stages. An interrupted
@@ -334,22 +449,111 @@ rate for both passages and reports `comparison_sample_rate`. Set
 comparisons are strict by default. Retrieve listening clips separately with
 `artifact` or `audition_clip_source`. Use WAV archive settings for note analysis.
 
-For project-clock comparison, render the window with `render_range`,
-`stems: true`, `float_wav: true`, `retain_audio: true`, and the full graph.
-Use `source_render` for the mix or the `source_render` entries in
-`retained_sources` for visible rows. Pass two of these references to
-`audio_compare` with `alignment: "project_clock"`. The result reports each
-artifact's native frame span, revision, and capture context, along with a
-measured lag and zero applied shift. If `retention_limited` is true, shorten
-the render window to retain more of the available source audio. Up to 16 rows
-are eligible for retention per capture. The WAV and clock metadata share the
-session archive budget. The workspace export remains available independently.
+For project-clock comparison, request one full-graph window. For example,
+this terminal `render_range` call prioritizes row 17, the processed return
+of the `room` bus and the signal driving its first effect's sidechain.
 
-Compare sources from the same open document revision. Opening the project again
-creates a fresh document identity even if the DSL bytes match. To verify an
-edit and undo across a reopen, keep both receipts, match the owner IDs and
-frame spans in the manifests, and compare the WAV digests. A cross-revision
-pair is rejected in project-clock mode.
+```json
+{
+  "path": "capture.wav",
+  "selector": "project.range(5:1,5:3)",
+  "stems": true,
+  "float_wav": true,
+  "retain_audio": true,
+  "retain_tracks": [17],
+  "capture_buses": ["room"],
+  "capture_detectors": ["bus(room).fx1.sidechain1"]
+}
+```
+
+Rows use zero-based indices. A row captures its contribution before routing.
+A bus output follows its processing and fader, before outgoing sends. A
+detector includes the sum of all routed feeds at their send levels. The
+address must resolve to one active receiver. Two aliases of the same input
+count as a duplicate. The graph still processes all dependencies. In contrast,
+a separate track audition can change the mix feeding a shared processor.
+
+Use the mix's `native_reference` or those in `retained_sources`. Pass two
+references to `audio_compare` with `alignment: "project_clock"`. The result
+reports each artifact's native frame span, revision and capture context,
+along with a measured lag and zero applied shift.
+
+The master is separate. Explicit bus outputs, detector inputs and priority
+rows share 16 retention slots. Other rows can fill the remaining slots.
+Inspect `retention_manifest` when `retention_limited` is true. Shorten the
+window for a byte limit. Muted and absent rows have no file to retain and
+count as omissions only when requested. A partial capture grants no native
+references. The WAV and clock metadata share the session archive budget.
+The workspace export remains available independently. `signal_stems` maps
+the named taps to their exported files.
+
+By default, compare sources from the same open document revision. To compare
+two committed states of the same signal, use the ordered capture IDs in
+`revision_pair`. The host still checks project identity, tap, owner, native
+frame span, musical clock, alignment and dependencies. A new document
+installation cannot be substituted for either capture. Keep both references
+before reopening. Use separate musical windows if the clock changes.
+
+`render_range` and `audition_range` accept a musical `selector` instead of
+explicit time and target fields. For example, `project.range(5:1,7:1)` keeps
+the full graph. `bus(room).range(8s,10s)` taps the processed return.
+Single-return windows include all sidechain feeds and compensate the
+return's own processing latency. With a declared export rate, this tap uses
+that rate even if the listening copy is downsampled.
+`track(Keys).section(verse)` isolates the row with its detectors.
+`placement(a).pass(2)` isolates the second iteration. Supply a placement
+when a definition has multiple possible positions.
+
+To inspect one stage, put `.tap(...)` before the optional time restriction.
+Choose a single performance. A row with more than one contributing source
+needs a placement or instrument selector to disambiguate it.
+
+| Selector | Signal |
+| --- | --- |
+| `placement(a).instrument(lead).tap(source)` | Source after placement trim, before output inserts |
+| `placement(a).instrument(lead).tap(fx2)` | Output after the second insert, including the first |
+| `placement(a).instrument(kit).out(out2).tap(post_fx)` | Configured second port after its inserts and before output pan, fader and sends |
+| `bus(room).tap(source).range(8s,10s)` | Input sum before bus processing |
+| `bus(room).tap(post_fx).range(8s,10s)` | Return before bus pan and fader |
+
+Omitting the port selects the main output. The numbered port must be present
+in the selected performance. A verified unique name such as
+`placement(a).instrument(kit).out("Bus 2").tap(post_fx)` also works. A missing
+inventory, ambiguous name or inactive port causes a refusal. Use a numbered
+port when a device supplies no names. A single tap cannot also request dry mode,
+stems or other captures. Use `float_wav` with `retain_audio` and pass the
+returned `source_render` to analysis. For an audition, prefer its
+`native_reference` over the lower-rate clip. When you audition with a
+selector, both the receipt and each native audio page carry the address
+in `clock.signal_selector`. Two taps can have identical samples and distinct
+references. Independent reads do not grant a synchronized comparison clock. Bounce accepts `.tap(post_fx)`
+for a complete supported placement or row. It rejects earlier cuts because
+reinsertion would drop the rest of the chain.
+
+For synchronized float WAV captures the declared export sample rate takes
+precedence over the device rate. Set `retain_tracks` to up to 16 distinct
+zero-based row numbers to prioritize those rows within the same full mix.
+Inspect `retention_manifest` for omissions. Use the returned `native_reference`
+for analysis. A worker can pin one capture or a pair, fetch a bounded WAV
+page from the original and then release those grants. Keep PCM out of model
+messages. Here `before` and `after` are the two render result objects.
+
+```sh
+left=$(jq -r .native_reference <<<"$before")
+right=$(jq -r .native_reference <<<"$after")
+session pin-native-audio "$left" "$right"
+jq -n --argjson a "$before" --argjson b "$after" '{
+  reference:$a.native_reference, candidate:$b.native_reference,
+  alignment:"project_clock", revision_pair:[$a.clock.capture_id,$b.clock.capture_id]
+}' | session call audio_compare --id check-pair
+session native-audio "$left" --id read-page --start-frame 0 --frame-count 512 |
+  jq -r .audio.base64 | base64 --decode > page.wav
+session release-native-audio "$left" "$right"
+```
+
+Follow `next_frame` until it is null. The limit is 65,536 interleaved samples
+per page. A release revokes the session grant and leaves workspace exports
+in place.
 
 For offline measurements, use `source_render_format` and the actual retained
 file's time span to check available bandwidth, channels and frames. The
@@ -372,9 +576,10 @@ or `instrument: "builtin.drumkit"`.
 A structured clip operation that introduces a playback gap fails with
 `clip.playback`. The host rolls back the batch, including earlier steps.
 Explicit source edits can leave a valid clip document that cannot play. In that
-case the receipt includes `playback_gap_code` for the final revision. Read
-`project_get` for details. The code does not describe intermediate batch
-steps. Absence of a gap does not guarantee that media or plug-ins are available.
+case the receipt includes `playback_gap_code` and a bounded `playback_gap`
+explanation for the final revision. Its `owner` and `form` identify the
+unsupported feature when known. Intermediate batch steps are omitted.
+Absence of a gap does not guarantee that media or plug-ins are available.
 
 ## Attach to an open desktop
 
@@ -443,12 +648,26 @@ watermark past unseen user edits. History identifies the external client.
 Clip-project sessions expose scoped editing, inspection, reference, and
 workspace-contained audio tools:
 
+- **Local transforms.** Use `query` to read an arrangement window or the
+  authored events in a sequence. Use `edit` to update chord pitches, velocity
+  or existing automation point values on the same checked selection.
 - **Scoped authoring:** `project_insert` appends or inserts new top-level
   `@preset`, `@clip`, `@track`, `@bus`, `@section`, `@group`, or `@master`
   blocks without rewriting `project` and returns the created target IDs.
+  Pass either `before` or `after` with a current top-level `track:<id>`,
+  `clip:<id>`, `preset:<id>` or `bus:<id>` from the inspected document.
+  Omit both to append. The anchor retains its leading comments, line suffix
+  and trailing indented comments. A nested path cannot anchor a declaration.
   `clip_operation` handles single-placement gestures (`move`, `make_unique`,
   `mute`, `unmute`, `trim`, `split`, and `duplicate` with optional
-  `delta_quarters`). Multi-call `project_edit` / `project_insert` batches chain
+  `delta_quarters`). By default, the copy begins at the end of the entire
+  placement, including every repeat and any partial last pass. Supply a
+  positive `delta_quarters` only for `duplicate` to set a different distance
+  from the start. The receipt keeps the original `placement_id`. For a
+  split or copy, `created_placements` contains the new ID and
+  `readback_selector` selects it. For `make_unique`, `created_clip_id`
+  identifies the new definition. Read IDs again after reopening.
+  Multi-call `project_edit` / `project_insert` batches chain
   the staged `base` automatically across steps.
 - **Range & overlap inspection:** `project_get` supports `view: "active_range"`
   and `view: "coincident_triggers"` with optional `start_bar` / `end_bar`
@@ -482,6 +701,23 @@ workspace-contained audio tools:
   (up to 256 MiB). External separators run with the host's permissions.
   Stage files for `import_aligned_stems`
   in the bound project's `handoff/` directory.
+
+### MIDI handoff
+
+Use a saved clip project with edit permission. Send the current
+`expected_revision` with each request. To export only the second timeline
+row, call `midi_export_handoff` with `options: {"scope":{"Track":1}}`.
+Indices start at zero. Read the loss report and use the returned path
+under `handoff/`. A new export never replaces an existing file. Reuse the
+same request ID when retrying an uncertain delivery.
+
+For `midi_import_handoff`, supply a staged `.mid` or `.midi` file such as
+`handoff/take.mid` in `path`. Channels from the same source track become
+instruments in a shared clip. Key gates and pedal events remain separate.
+The file supplies the clock only when the arrangement has no rows or
+sections. Undo reverses the entire import. The terminal receipt lists up
+to 16 imported parts and eight warnings with total counts. Inspect the
+arrangement to find additional rows.
 
 ## Recover from a failed request
 

@@ -20,17 +20,20 @@ const GAIN: &str = "@project\n  tempo: 120
 @track row
   clip: fade [0q - 3q]
 ";
-const FREQ: &str = "@project\n  tempo: 120
+const FREQ: &str = r#"@project
+  tempo: 120
 @master
   effects:
     - tone | dynamic_eq: band1_enabled=true, band1_freq=800Hz
+@clip sweep | automation: master.fx(tone).band1_freq
+  mapping(exponential, curvature=3, scale=19980, offset=20, input_quantization_steps=8)
+  @0 0.125 curve=exponential curvature=-2
+  @1q 0.75
+  @3q 0.25
+
 @track row
-  @clip sweep [0q - 3q] | automation: master.fx(tone).band1_freq
-    mapping(exponential, curvature=3, scale=19980, offset=20, input_quantization_steps=8)
-    @0 0.125 curve=exponential curvature=-2
-    @1q 0.75
-    @3q 0.25
-";
+  clip: sweep [0q - 3q]
+"#;
 
 fn roundtrip(text: &str) -> Project {
     let p = parse(text).unwrap();

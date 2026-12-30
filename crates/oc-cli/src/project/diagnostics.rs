@@ -285,7 +285,17 @@ mod tests {
         let ocp = dir.path().join("missing.ocp");
         std::fs::write(
             &ocp,
-            "@project \"Probe\"\n  tempo: 120\n@preset Keys | source: builtin, plugin: \"builtin.sampler\"\n  params: {sampler.sfz_file: \"missing.sfz\"}\n@track \"Probe\"\n  @clip tones [0 - 2]\n    - Tone | preset: Keys\n      @0 C4 0.5q v=110\n",
+            r#"@project "Probe"
+  tempo: 120
+@preset Keys | source: builtin, plugin: "builtin.sampler"
+  params: {sampler.sfz_file: "missing.sfz"}
+@clip tones
+  - Tone | preset: Keys
+    @0 C4 0.5q v=110
+
+@track "Probe"
+  clip: tones [0 - 2]
+"#,
         )
         .unwrap();
 
@@ -331,7 +341,16 @@ mod tests {
     fn validate_surfaces_unit_preserving_decimal_warnings_with_unicode_spans() {
         let dir = tempfile::tempdir().unwrap();
         let ocp = dir.path().join("timing.ocp");
-        let source = "@project \"测试\"\n  tempo: 120\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@track \"主唱\"\n  @clip \"乐段\" [0.014h - 4] | step: 0.014w\n    - \"音色\" | preset: p\n      @1q+0.014h C4 0.014h.\n";
+        let source = r#"@project "测试"
+  tempo: 120
+@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip "乐段"
+  - "音色" | preset: p
+    @1q+0.014h C4 0.014h.
+
+@track "主唱"
+  clip: "乐段" [0.014h - 4q+0.014w]
+"#;
         std::fs::write(&ocp, source).unwrap();
 
         let mut diagnostics = Vec::new();
@@ -340,9 +359,9 @@ mod tests {
 
         for (diag, expected_slice, expected_exact) in [
             (&diagnostics[0], "0.014h", "7/250q"),
-            (&diagnostics[1], "0.014w", "7/125q"),
+            (&diagnostics[1], "0.014h.", "21/500q"),
             (&diagnostics[2], "0.014h", "7/250q"),
-            (&diagnostics[3], "0.014h.", "21/500q"),
+            (&diagnostics[3], "0.014w", "7/125q"),
         ] {
             assert_eq!(diag["severity"], "warning");
             assert_eq!(diag["code"], "authored.decimal_coefficient");

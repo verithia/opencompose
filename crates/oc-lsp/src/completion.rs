@@ -1,5 +1,5 @@
 //! Completions follow the enclosing block, then the slot within the line.
-use crate::context::{Cursor, head, is_clip, keyword, split};
+use crate::context::{Cursor, head, keyword, split};
 use oc_dsl::{
     address::{RouteTap, format_address_name},
     ast::{Articulation, EffectType, LinkFormula},
@@ -143,10 +143,9 @@ fn suggest(items: &mut Items, c: &Cursor, source: &str, project: Option<&Project
         }
         return;
     }
+    let placement = props.is_none() && first.starts_with("clip:") && keyword(parent) == "@track";
     if header == "@marker"
-        || ((is_clip(first) || matches!(header, "@section" | "clip:"))
-            && first.contains('[')
-            && !first.contains(']'))
+        || ((placement || header == "@section") && first.contains('[') && !first.contains(']'))
     {
         items.points(Project, if header == "@marker" { "@" } else { "" });
         return;
@@ -198,7 +197,7 @@ fn suggest(items: &mut Items, c: &Cursor, source: &str, project: Option<&Project
         }
         return;
     }
-    if parent.starts_with("- ") {
+    if parent.starts_with("- ") && c.parents.len() == 2 && keyword(c.parents[1]) == "@clip" {
         let property = prefix
             .split_whitespace()
             .next()
@@ -212,7 +211,9 @@ fn suggest(items: &mut Items, c: &Cursor, source: &str, project: Option<&Project
             return;
         }
     }
-    let placement = props.is_none() && (header == "clip:" || is_clip(first) && first.contains(']'));
+    if header == "@clip" && !parent.is_empty() {
+        return;
+    }
     let owner = if placement {
         "placement"
     } else if props.is_some() || header == "->" {
@@ -255,7 +256,7 @@ fn suggest(items: &mut Items, c: &Cursor, source: &str, project: Option<&Project
         "@track" => {
             items.list("color: mute");
             if props.is_none() {
-                items.list("clip: @clip");
+                items.list("clip:");
             }
         }
         "placement" => {
@@ -297,7 +298,7 @@ fn suggest(items: &mut Items, c: &Cursor, source: &str, project: Option<&Project
             }
             items.list(MIX);
         }
-        "@clip" | "@pattern" | "@phrase" => {
+        "@clip" => {
             let previous = if props.is_some() {
                 row
             } else {
@@ -322,7 +323,7 @@ fn suggest(items: &mut Items, c: &Cursor, source: &str, project: Option<&Project
             }
             items.list("length: color:");
             if automation {
-                items.list("step: hold mode: smoothing: amount:");
+                items.list("hold mode: smoothing: amount:");
                 if property("mode") == Some("lfo") {
                     if property("rate").is_none() && property("period").is_none() {
                         items.list("rate: period:");
@@ -339,7 +340,7 @@ fn suggest(items: &mut Items, c: &Cursor, source: &str, project: Option<&Project
                     items.list("gain_envelope: tune: harmony: warp:");
                 }
             } else {
-                items.list("step: sample: automation:");
+                items.list("sample: automation:");
                 if props.is_none() {
                     items.add("- ", "Instrument or output entry");
                 }
@@ -380,15 +381,12 @@ fn value_items(
                 items.add(formula.as_str(), "Control formula");
             }
         }
-        "length" | "step" | "period" | "loop" | "offset" | "fade_in" | "fade_out" | "crossfade" => {
+        "length" | "period" | "loop" | "offset" | "fade_in" | "fade_out" | "crossfade" => {
             items.durations();
-            if key == "step" {
-                items.list("follow");
-            }
             if key == "loop" {
                 items.list("x2");
             }
-            if !matches!(key, "length" | "step" | "period") {
+            if !matches!(key, "length" | "period") {
                 items.list("ms s");
             }
         }
@@ -433,38 +431,35 @@ fn value_items(
 }
 
 fn event(items: &mut Items, prefix: &str, project: Option<&Project>, parent: &str) {
-    let mut parts = split(prefix, ' ').filter(|s| !s.is_empty()).peekable();
-    if parts.peek().is_some_and(|s| s.starts_with('@')) {
-        parts.next();
+    if !prefix.is_empty() && !prefix.starts_with('@') {
+        return;
     }
-    let target = parts.next();
-    if target.is_none() || (!prefix.contains(' ') && !prefix.starts_with('@')) {
-        if !prefix.contains(' ') {
-            items.points(oc_dsl::position::PositionContext::Clip, "@");
-        }
-        if !prefix.starts_with('@') || prefix.contains(' ') {
-            items.list("rest cc64 bend pressure poly");
-            if let Some(PresetSource::Kit { pads, .. }) = project.and_then(|p| {
-                let key = split(parent, '|')
-                    .nth(1)?
-                    .split(',')
-                    .find_map(|s| s.trim().strip_prefix("preset:"))?
-                    .trim();
-                Some(
-                    &p.presets
-                        .iter()
-                        .find(|preset| format_address_name(&preset.name) == key)?
-                        .source,
-                )
-            }) {
-                for pad in pads {
-                    items.add(format_address_name(&pad.name), "Kit pad");
-                }
+    let Some((_, content)) = prefix.split_once(char::is_whitespace) else {
+        items.points(oc_dsl::position::PositionContext::Clip, "@");
+        return;
+    };
+    let mut parts = split(content.trim_start(), ' ').filter(|s| !s.is_empty());
+    let Some(target) = parts.next() else {
+        items.list("rest cc64 bend pressure poly");
+        if let Some(PresetSource::Kit { pads, .. }) = project.and_then(|p| {
+            let key = split(parent, '|')
+                .nth(1)?
+                .split(',')
+                .find_map(|s| s.trim().strip_prefix("preset:"))?
+                .trim();
+            Some(
+                &p.presets
+                    .iter()
+                    .find(|preset| format_address_name(&preset.name) == key)?
+                    .source,
+            )
+        }) {
+            for pad in pads {
+                items.add(format_address_name(&pad.name), "Kit pad");
             }
         }
         return;
-    }
-    let target = target.unwrap();
+    };
     let tail: Vec<_> = parts.collect();
     if target.starts_with("cc") || matches!(target, "bend" | "pressure" | "poly") {
         match (target, tail.len()) {

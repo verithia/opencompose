@@ -83,6 +83,8 @@ pub struct TurnStats {
     pub wall_tps: Option<f64>,
     #[serde(default)]
     pub usage: Usage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_estimate: Option<super::sessions::RequestInputEstimate>,
     #[serde(default)]
     pub failed: bool,
     #[serde(default)]
@@ -152,6 +154,7 @@ impl TurnStatsHandle {
             stats.decode_tps = None;
             stats.wall_tps = None;
             stats.usage = Usage::default();
+            stats.input_estimate = None;
             stats.failed = false;
             stats.request_id = None;
             stats.cost = None;
@@ -163,6 +166,7 @@ impl TurnStatsHandle {
     pub fn set_accounting(&self, lease: Arc<super::session_usage::SessionLease>) {
         self.lock().accounting = Some(lease);
     }
+
     /// The attached session lease, if any.
     pub fn accounting(&self) -> Option<Arc<super::session_usage::SessionLease>> {
         self.lock().accounting.clone()
@@ -224,6 +228,7 @@ pub struct Clock {
     request_id: Option<String>,
     finished: bool,
     usage_reported: bool,
+    input_estimate: Option<super::sessions::RequestInputEstimate>,
     price: Option<Price>,
     ordinal: u32,
 }
@@ -252,6 +257,7 @@ impl Clock {
             request_id: None,
             finished: false,
             usage_reported: false,
+            input_estimate: None,
             price,
             ordinal,
         }
@@ -275,6 +281,10 @@ impl Clock {
     pub fn usage(&mut self, usage: Usage) {
         self.usage_reported = true;
         self.usage = usage;
+    }
+
+    pub(super) fn input_estimate(&mut self, estimate: super::sessions::RequestInputEstimate) {
+        self.input_estimate = Some(estimate);
     }
 
     /// Finish the attempt and commit its statistics.
@@ -313,6 +323,7 @@ impl Clock {
             stats.decode_tps = decode_tps;
             stats.wall_tps = wall_tps;
             stats.usage = usage;
+            stats.input_estimate = self.input_estimate;
             stats.request_id = request_id;
             stats.cost = cost;
             stats.failed = failed;
@@ -335,6 +346,22 @@ impl Drop for Clock {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stored_input_estimate_does_not_replace_missing_provider_usage() {
+        let stats = TurnStatsHandle::default();
+        let mut first = Clock::start(&stats);
+        first.input_estimate(super::super::sessions::RequestInputEstimate {
+            tools: 40,
+            total: 40,
+            ..Default::default()
+        });
+        first.finish(false);
+        let attempts = stats.attempts();
+        assert_eq!(attempts[0].stats.input_estimate.unwrap().tools, 40);
+        assert!(!attempts[0].usage_reported);
+        assert_eq!(attempts[0].stats.usage, Usage::default());
+    }
+
     #[test]
     fn accounting_attempt_prices_are_frozen_and_cancel_keeps_reported_usage() {
         let stats = TurnStatsHandle::new("fixture", "fixture", Wire::OpenAiChatCompletions);
@@ -714,6 +741,7 @@ mod tests {
             provider,
             "gpt-6.1-sol",
             crate::ai::limits::ModelLimits {
+                audio_input: None,
                 context: 1_000_000,
                 max_output: 64_000,
                 input: crate::ai::limits::InputModalities {

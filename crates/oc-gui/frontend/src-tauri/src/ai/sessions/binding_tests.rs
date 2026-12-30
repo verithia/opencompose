@@ -14,10 +14,7 @@ fn context(facts: &ProjectFacts) -> PrepareContext<'_> {
     PrepareContext {
         snapshot: None,
         history: None,
-        overhead: 0,
-        context_length: 0,
-        max_output: 0,
-        prompt_tokens: 0,
+        budget: None,
         facts,
         provider: "fixture-provider",
         model: "fixture-model",

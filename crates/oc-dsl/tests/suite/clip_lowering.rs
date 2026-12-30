@@ -14,7 +14,7 @@ fn q(i: i128) -> Rational {
 
 #[test]
 fn editor_preparation_keeps_the_checked_watermark_across_playback_gaps() {
-    let mut doc = fixture("C4 q", "[0 - 1]");
+    let mut doc = fixture("@0 C4 q", "[0 - 1]");
     doc.tracks[0].make_mut().id = TrackId(900);
     assert_eq!(doc.prepare_playback().unwrap(), doc.lower().unwrap());
     assert_eq!(doc.identity_high_water, 900);
@@ -28,7 +28,7 @@ fn editor_preparation_keeps_the_checked_watermark_across_playback_gaps() {
     ));
     assert_eq!(doc.identity_high_water, 900);
 
-    let mut blocked = fixture("C4 q", "[0 - 1], loop: 1000000q");
+    let mut blocked = fixture("@0 C4 q", "[0 - 1], loop: 1000000q");
     blocked.tracks[0].make_mut().id = TrackId(901);
     assert!(matches!(blocked.prepare_playback(), Err(LowerError::Limit)));
     assert_eq!(blocked.identity_high_water, 901);
@@ -51,7 +51,7 @@ fn windows_intersect_crossing_notes_and_shorten_only_the_final_pass() {
     );
     assert_eq!(doc.clips[0].extent().unwrap(), Extent::Musical(q(10)));
     for (total, n) in [(1, 1), (4, 1), (8, 2)] {
-        let doc = fixture("C4 w", &format!("[0 - 4], loop: {total}q"));
+        let doc = fixture("@0 C4 w", &format!("[0 - 4], loop: {total}q"));
         let plan = doc.schedule().unwrap();
         let events = &plan.instances.values().next().unwrap().events;
         assert_eq!(events.len(), n);
@@ -136,7 +136,7 @@ fn equal_time_order_channels_and_bend_domains_survive_preparation() {
 
 #[test]
 fn expansion_bounds_reject_short_huge_repeats() {
-    let doc = fixture("C4 q", "[0 - 1], loop: 1000000q");
+    let doc = fixture("@0 C4 q", "[0 - 1], loop: 1000000q");
     assert!(matches!(doc.schedule(), Err(LowerError::Limit)));
     let media = "a".repeat(4096);
     let doc = parse(&format!(
@@ -410,7 +410,18 @@ fn authored_sustain_refuses_unowned_or_unrepresentable_controls() {
 
 #[test]
 fn hosted_extra_outputs_keep_their_source_and_exclude_implicit_main() {
-    let doc=parse("@preset p | source: clap, plugin: \"instrument\"\n@bus room\n@clip a\n  - x | preset: p\n    C4 q\n  - x.out2 | routes: [room]\n  - x.out3 | routes: [master]\n@track row\n  clip: a [0 - 1]").unwrap();
+    let doc = parse(
+        r#"@preset p | source: clap, plugin: "instrument"
+@bus room
+@clip a
+  - x | preset: p
+    @0 C4 q
+  - x.out2 | routes: [room]
+  - x.out3 | routes: [master]
+@track row
+  clip: a [0 - 1]"#,
+    )
+    .unwrap();
     let score = doc.lower().unwrap();
     let t = &score.tracks[0];
     let sources = t
@@ -439,7 +450,7 @@ fn hosted_extra_outputs_keep_their_source_and_exclude_implicit_main() {
 
 #[test]
 fn unknown_routes_and_invalid_detectors_never_fall_through() {
-    let doc = fixture("A4 q", "[0 - 1]");
+    let doc = fixture("@0 A4 q", "[0 - 1]");
     for route in [
         "missing",
         "bus(room).fx1.sidechain1",
@@ -462,7 +473,24 @@ fn unknown_routes_and_invalid_detectors_never_fall_through() {
 }
 #[test]
 fn local_automation_is_an_authored_switch_including_muted_bindings() {
-    let doc=parse("@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip a\n  - x | preset: p\n    C4 q\n  - y | preset: p\n    E4 q\n@clip shared | automation: preset(p).filter.cutoff, hold\n  @0 200Hz\n  @1 300Hz\n@clip local | automation: clip(a).x.amp.sustain, hold\n  @1 50%\n@track row\n  clip: a [0 - 4]\n  clip: shared [0 - 1]\n  clip: local [2 - 3], mute").unwrap();
+    let doc = parse(
+        r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip a
+  - x | preset: p
+    @0 C4 q
+  - y | preset: p
+    @0 E4 q
+@clip shared | automation: preset(p).filter.cutoff, hold
+  @0 200Hz
+  @1 300Hz
+@clip local | automation: clip(a).x.amp.sustain, hold
+  @1 50%
+@track row
+  clip: a [0 - 4]
+  clip: shared [0 - 1]
+  clip: local [2 - 3], mute"#,
+    )
+    .unwrap();
     let score = doc.lower().unwrap();
     assert_eq!(score.tracks[0].automation_count(), 0);
     let lane = score.tracks[1].automation_lane(0).unwrap();
@@ -534,7 +562,7 @@ fn gain_and_extended_hold_project_to_the_receiver_and_stop_at_takeover() {
 #[test]
 fn pad_maps_use_the_preset_and_reject_missing_hits() {
     let score = |hit: &str| {
-        parse(&format!("@kit k\n  pad tap | note: A3\n  layer tap | low: 1, high: 120, sample: \"a.wav\"\n@clip a\n  - x | preset: k\n    {hit} q\n@track row\n  clip: a [0 - 1]")).unwrap().lower()
+        parse(&format!("@kit k\n  pad tap | note: A3\n  layer tap | low: 1, high: 120, sample: \"a.wav\"\n@clip a\n  - x | preset: k\n    @0 {hit} q\n@track row\n  clip: a [0 - 1]")).unwrap().lower()
     };
     let out = score("tap").unwrap();
     assert_eq!(out.tracks[0].channel, Some(1));
@@ -552,7 +580,7 @@ fn pad_maps_use_the_preset_and_reject_missing_hits() {
 fn sample_lowering_refuses_out_of_range_effective_stretch() {
     let lower = |settings: &str| {
         parse(&format!(
-            "@project\n  tempo: 120\n@track row\n  @clip beat [0 - 2] | sample: \"beat.wav\", {settings}"
+            "@project\n  tempo: 120\n@clip beat | sample: \"beat.wav\", {settings}\n@track row\n  clip: beat [0 - 2]"
         ))
         .unwrap()
         .lower()
@@ -605,7 +633,8 @@ fn repeated_audio_uses_the_integrated_media_offset_and_only_outer_fades() {
     );
     assert_eq!(clips[1].gain_db, -3.0);
     let transformed =
-        parse("@track row\n  @clip a [0 - 2] | sample: \"a.wav\", tempo_follow: true").unwrap();
+        parse("@clip a | sample: \"a.wav\", tempo_follow: true\n\n@track row\n  clip: a [0 - 2]")
+            .unwrap();
     assert!(matches!(
         transformed.lower(),
         Err(LowerError::NotYetPlayable {
@@ -649,7 +678,16 @@ fn authored_sample_crop_and_direction_precede_processed_offsets() {
 
 #[test]
 fn continuous_pitch_ramp_lowers_with_curves_reset_and_range_validation() {
-    let text = "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip tone\n  - x | preset: p\n    C4 w\n@clip a | automation: clip(tone).x.pitch_bend\n  @0 1st curve=linear\n  @1 2st\n@track t\n  clip: tone [0 - 4]\n  clip: a [1 - 2]";
+    let text = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip tone
+  - x | preset: p
+    @0 C4 w
+@clip a | automation: clip(tone).x.pitch_bend
+  @0 1st curve=linear
+  @1 2st
+@track t
+  clip: tone [0 - 4]
+  clip: a [1 - 2]"#;
     let score = parse(text).unwrap().lower().unwrap();
     let bend_lanes: Vec<_> = score.tracks[0]
         .automation()
@@ -708,7 +746,7 @@ fn continuous_pitch_ramp_lowers_with_curves_reset_and_range_validation() {
 #[test]
 fn unresolved_symbols_cannot_become_bound_by_renaming_or_copying() {
     use oc_dsl::authored::ops::*;
-    let p=parse("@preset p | source: builtin\n@clip a\n  - x | preset: p\n    C4 q\n  - y | preset: other\n    D4 q\n@track row\n  clip: a [0 - 1]\n  clip: absent [2 - 3]").unwrap();
+    let p=parse("@preset p | source: builtin\n@clip a\n  - x | preset: p\n    @0 C4 q\n  - y | preset: other\n    @0 D4 q\n@track row\n  clip: a [0 - 1]\n  clip: absent [2 - 3]").unwrap();
     let ClipContent::Instrument(c) = &p.clips[0].content else {
         panic!()
     };
@@ -741,7 +779,7 @@ fn unresolved_symbols_cannot_become_bound_by_renaming_or_copying() {
 
 #[test]
 fn separate_placements_own_independent_instrument_instances() {
-    let doc = fixture("A4 h", "[0 - 2]\n  clip: a [1 - 3]");
+    let doc = fixture("@0 A4 h", "[0 - 2]\n  clip: a [1 - 3]");
     let plan = doc.schedule().unwrap();
     assert_eq!(plan.instances.len(), 2);
     let ids: std::collections::BTreeSet<_> = plan.instances.values().map(|i| i.id).collect();
@@ -765,7 +803,7 @@ fn separate_placements_own_independent_instrument_instances() {
 
 #[test]
 fn repeated_passes_stay_on_one_performance() {
-    let doc = fixture("C4 q", "[0 - 2], loop: 4q");
+    let doc = fixture("@0 C4 q", "[0 - 2], loop: 4q");
     let plan = doc.schedule().unwrap();
     assert_eq!(plan.instances.len(), 1);
     let instance = plan.instances.values().next().unwrap();
@@ -819,7 +857,7 @@ fn disconnected_voice_keeps_its_schedule_and_automation_but_emits_no_notes() {
     @0 A4 h
     @1 A4 h
   - y | preset: p
-    E4 q
+    @0 E4 q
 @clip env | automation: clip(a).x.mix.vol
   @0 25%
   @3 100%
@@ -938,8 +976,8 @@ fn every_selected_output_must_be_disconnected_to_prune_an_instrument() {
 #[test]
 fn wheel_range_and_ownership_are_checked_before_publication() {
     for (events, expected) in [
-        ("A4 q bend=6st", PlaybackGap::BendRange),
-        ("A4 q bend=-250ct ch=3", PlaybackGap::BendRange),
+        ("@0 A4 q bend=6st", PlaybackGap::BendRange),
+        ("@0 A4 q bend=-250ct ch=3", PlaybackGap::BendRange),
         ("@0 A4 h bend=1st\n    @1 C4 h", PlaybackGap::WheelOwnership),
         (
             "@0 D4 h\n    @1 E4 q bend=1st ch=1",
@@ -1017,7 +1055,7 @@ fn held_wheel_uses_combined_member_range_and_respects_direct_notes() {
 #[test]
 fn gain_binding_distinguishes_instrument_bus_and_insert_stages() {
     for fx in ["", "  effects:\n    - gain: factor=0.5\n"] {
-        let doc=parse(&format!("@bus \"clip.a.x\"\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n{fx}@clip a\n  - x | preset: p\n    C4 q\n@clip env | automation: clip(a).x.mix.vol\n  @0 25%\n  @1 25%\n@track t\n  clip: a [0 - 1]\n  clip: env [0 - 1]")).unwrap();
+        let doc=parse(&format!("@bus \"clip.a.x\"\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n{fx}@clip a\n  - x | preset: p\n    @0 C4 q\n@clip env | automation: clip(a).x.mix.vol\n  @0 25%\n  @1 25%\n@track t\n  clip: a [0 - 1]\n  clip: env [0 - 1]")).unwrap();
         let score = doc.lower().unwrap();
         let bus = score.buses.iter().find(|b| b.name == "clip.a.x").unwrap();
         assert!(bus.gain_automation.is_empty());
@@ -1057,7 +1095,18 @@ fn dormant_receivers_still_require_a_valid_slot_and_scope() {
             ": {scope: placement(missing)}",
         ),
     ] {
-        let doc=parse(&format!("@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  effects:\n    - compression: ratio=4:1\n@clip a\n  - x | preset: p\n    C4 q\n@bus b | routes: [{target}{scope}]\n@track t\n  clip: a [0 - 1], name: one, mute")).unwrap();
+        let doc = parse(&format!(
+            r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+  effects:
+    - compression: ratio=4:1
+@clip a
+  - x | preset: p
+    @0 C4 q
+@bus b | routes: [{target}{scope}]
+@track t
+  clip: a [0 - 1], name: one, mute"#
+        ))
+        .unwrap();
         assert!(
             matches!(doc.lower(), Err(LowerError::NotYetPlayable { .. })),
             "{target}{scope}"
@@ -1081,7 +1130,27 @@ fn db_fader_anchors_interpolate_as_linear_amplitude() {
 
 #[test]
 fn same_named_inserts_bind_their_own_detector_and_automation() {
-    let score=parse("@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  effects:\n    - duck | compression: ratio=4:1\n@bus \"clip.a.x\"\n  effects:\n    - duck | compression: ratio=4:1\n@bus key | routes: [clip(a).x.out(main).fx(duck).sidechain1]\n@clip a\n  - x | preset: p\n    C4 q\n@clip env | automation: clip(a).x.out(main).fx(duck).threshold\n  @0 -20dB\n  @1 -10dB\n@track t\n  clip: a [0 - 1]\n  clip: env [0 - 1]").unwrap().lower().unwrap();
+    let score = parse(
+        r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+  effects:
+    - duck | compression: ratio=4:1
+@bus "clip.a.x"
+  effects:
+    - duck | compression: ratio=4:1
+@bus key | routes: [clip(a).x.out(main).fx(duck).sidechain1]
+@clip a
+  - x | preset: p
+    @0 C4 q
+@clip env | automation: clip(a).x.out(main).fx(duck).threshold
+  @0 -20dB
+  @1 -10dB
+@track t
+  clip: a [0 - 1]
+  clip: env [0 - 1]"#,
+    )
+    .unwrap()
+    .lower()
+    .unwrap();
     let bus = score.buses.iter().find(|b| b.name == "clip.a.x").unwrap();
     assert!(bus.automation.is_empty() && bus.effects[0].sidechain_source.is_none());
     let insert = score
@@ -1144,7 +1213,7 @@ fn patch_dimensions_and_unreachable_automation_values_fail_before_render() {
         ("lfo.rate", "1Hz", "0.005Hz"),
         ("lfo.rate", "0.005Hz", "1Hz"),
     ] {
-        let doc=parse(&format!("@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  params: {{{name}: {base}}}\n@clip a\n  - x | preset: p\n    A4 w\n@clip env | automation: clip(a).x.{name}\n  @0 {point}\n  @1 {point}\n@track t\n  clip: a [0 - 4]\n  clip: env [0 - 2]")).unwrap();
+        let doc=parse(&format!("@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  params: {{{name}: {base}}}\n@clip a\n  - x | preset: p\n    @0 A4 w\n@clip env | automation: clip(a).x.{name}\n  @0 {point}\n  @1 {point}\n@track t\n  clip: a [0 - 4]\n  clip: env [0 - 2]")).unwrap();
         assert!(
             matches!(
                 doc.lower(),
@@ -1157,7 +1226,7 @@ fn patch_dimensions_and_unreachable_automation_values_fail_before_render() {
         );
     }
     // The static patch can express sub-floor rates without a normalized write.
-    let doc=parse("@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  params: {lfo.rate: 0.005Hz}\n@clip a\n  - x | preset: p\n    A4 q\n@track t\n  clip: a [0 - 1]").unwrap();
+    let doc=parse("@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  params: {lfo.rate: 0.005Hz}\n@clip a\n  - x | preset: p\n    @0 A4 q\n@track t\n  clip: a [0 - 1]").unwrap();
     assert_eq!(
         doc.lower().unwrap().presets[0].params[0].1.as_f64(),
         Some(0.005)
@@ -1316,9 +1385,11 @@ fn authored_vocal_projection_refuses_unclear_clocks_and_multiple_voices() {
 #[test]
 fn authored_vocal_harmony_has_score_defaults_without_requiring_tuning() {
     let doc = parse(
-        r#"@track row
-  @clip lead [1q - 5q] | sample: "lead.wav"
-    harmony: | interval: -2
+        r#"@clip lead | sample: "lead.wav"
+  harmony: | interval: -2
+
+@track row
+  clip: lead [1q - 5q]
 "#,
     )
     .unwrap();
@@ -1330,4 +1401,102 @@ fn authored_vocal_harmony_has_score_defaults_without_requiring_tuning() {
     assert_eq!(harmony.interval, -2);
     assert_eq!(harmony.level_db, -6.0);
     assert_eq!(harmony.pan, 0.0);
+}
+
+#[test]
+fn implicit_master_accepts_the_same_gain_lane_as_an_explicit_unity_master() {
+    let source = "@clip fade | automation: master.vol\n  @0 70%\n  @2 90%\n@track control\n  clip: fade [0 - 2]";
+    let implicit = parse(source).unwrap().lower().unwrap();
+    let explicit = parse(&format!("@master\n{source}"))
+        .unwrap()
+        .lower()
+        .unwrap();
+    assert!(!implicit.master.as_ref().unwrap().gain_automation.is_empty());
+    assert_eq!(implicit.master, explicit.master);
+}
+
+#[test]
+fn controller_chase_is_per_channel_per_kind_and_releases_only_the_pedal() {
+    use oc_dsl::controller::HeldControl::*;
+    let doc = fixture(
+        "@0 cc1 15\n    @0 cc1 18 ch=16\n    @0 pressure 21\n    @0 cc74 9\n    @0 cc64 127\n    @1 pressure 27\n    @1 C4 q\n    @2 cc1 75\n    @2 cc74 80\n    @2 pressure 60",
+        "[0 - 2], offset: 1q, x2",
+    );
+    let score = doc.lower().unwrap();
+    let writes = score.tracks[0].phrases[0]
+        .controllers
+        .iter()
+        .map(|c| {
+            let (kind, value) = c.kind.held_control().unwrap();
+            (c.start_beat, c.channel.unwrap_or(1), kind, value)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        writes,
+        [
+            (0., 1, Pressure, 27),
+            (0., 1, Sustain, 127),
+            (0., 1, ModWheel, 15),
+            (0., 1, Timbre, 9),
+            (0., 16, ModWheel, 18),
+            (1., 1, ModWheel, 75),
+            (1., 1, Timbre, 80),
+            (1., 1, Pressure, 60),
+            (2., 1, Pressure, 27),
+            (2., 1, ModWheel, 15),
+            (2., 1, Timbre, 9),
+            (3., 1, ModWheel, 75),
+            (3., 1, Timbre, 80),
+            (3., 1, Pressure, 60),
+            (4., 1, Sustain, 0),
+        ]
+    );
+}
+
+#[test]
+fn repeated_modulation_returns_to_entry_without_resetting_the_final_release() {
+    use oc_dsl::controller::HeldControl::*;
+    let doc = fixture(
+        "@0 C4 h\n    @1 cc74 95\n    @1 cc1 63\n    @1 pressure 104",
+        "[0 - 2], x2",
+    );
+    let score = doc.lower().unwrap();
+    let events = &score.tracks[0].phrases[0].controllers;
+    let entry: Vec<_> = events
+        .iter()
+        .filter(|e| e.start_beat == 2.)
+        .map(|e| e.kind.held_control().unwrap())
+        .collect();
+    assert_eq!(entry, [(ModWheel, 0), (Timbre, 64), (Pressure, 0)]);
+    assert_eq!(events.len(), 9);
+    assert!(events.iter().all(|e| e.start_beat < 4.));
+}
+
+#[test]
+fn unsupported_receiver_and_duplicate_control_writes_cannot_disappear() {
+    for events in [
+        "@0 cc1 40\n    @0 cc1 50",
+        "@0 pressure 20\n    @0 pressure 60",
+        "@0 cc11 60",
+        "@0 poly C4 60",
+    ] {
+        assert!(
+            matches!(
+                fixture(&format!("{events}\n    @0 C4 q"), "[0 - 2]").lower(),
+                Err(LowerError::NotYetPlayable {
+                    form: PlaybackGap::ControllerEvent,
+                    ..
+                })
+            ),
+            "{events}"
+        );
+    }
+    let doc=parse("@preset p | source: builtin, plugin: \"builtin.sampler\"\n  params: {sample: \"kit.wav\"}\n@clip a\n  - keys | preset: p\n    @0 cc74 50\n    @0 C4 q\n@track first\n  clip: a [0 - 2]").unwrap();
+    assert!(matches!(
+        doc.lower(),
+        Err(LowerError::NotYetPlayable {
+            form: PlaybackGap::ControllerEvent,
+            ..
+        })
+    ));
 }

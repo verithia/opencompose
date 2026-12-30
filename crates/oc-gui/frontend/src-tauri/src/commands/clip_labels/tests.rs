@@ -1,12 +1,11 @@
 use super::*;
 use crate::commands;
-use oc_dsl::authored::PlacedContent;
 use serde_json::json;
 
 const SONG: &str = r##"@preset p | source: builtin, plugin: "builtin.open_synth"
 @clip song // title
   - keys | preset: p
-    C4 q // keep
+    @0 C4 q // keep
 @track row
   color: "#112233", mute // details
   clip: song [0 - 1], name: first // one
@@ -114,7 +113,7 @@ fn track_metadata_keeps_property_lines_at_the_header_length_limit() {
 }
 
 #[test]
-fn label_changes_keep_groups_uses_comments_and_inline_colors() {
+fn label_changes_keep_groups_uses_comments_and_clip_colors() {
     let song = Candidate::parse(SONG.replace('\n', "\r\n")).unwrap();
     let track = &song.document.project.tracks[0];
     let id = track.id;
@@ -186,18 +185,18 @@ fn label_changes_keep_groups_uses_comments_and_inline_colors() {
     for comment in ["title", "keep", "details", "one", "two", "pair"] {
         assert_eq!(result.source.matches(&format!("// {comment}")).count(), 1);
     }
-    let inline = Candidate::parse(
-        r#"@track row
-  @clip "A | B" [0 - 2], name: "bar | baz" | length: q // inline"#
+    let single_use = Candidate::parse(
+        r#"@clip "A | B" | length: q
+
+@track row
+  clip: "A | B" [0 - 2], name: "bar | baz" // placement"#
             .into(),
     )
     .unwrap();
-    let item = &inline.document.project.tracks[0].placements[0];
-    let PlacedContent::Inline(def) = &item.content else {
-        panic!()
-    };
+    let item = &single_use.document.project.tracks[0].placements[0];
+    let def = &single_use.document.project.clips[0];
     let colored = staged(
-        &inline,
+        &single_use,
         LabelEdit::ClipColor {
             id: def.id,
             color: "#00ccff".into(),
@@ -213,7 +212,12 @@ fn label_changes_keep_groups_uses_comments_and_inline_colors() {
     assert!(
         result
             .source
-            .contains(r##""bar | baz", mute | length: q, color: "#00ccff" // inline"##)
+            .contains(r##""bar | baz", mute // placement"##)
+    );
+    assert!(
+        result
+            .source
+            .contains(r##"@clip "A | B" | length: q, color: "#00ccff""##)
     );
 }
 
@@ -403,11 +407,13 @@ fn placement_mute_targets_a_named_reference_after_other_tracks() {
 @clip song | length: q
 @clip advisory | length: q
   - keys | preset: p
-    C4 2q
+    @0 C4 2q
+@clip phrase | length: q
+  - keys | preset: p
+    @0 C4 q // nested note
+
 @track A
-  @clip phrase [0 - 1] | length: q
-    - keys | preset: p
-      C4 q // nested note
+  clip: phrase [0 - 1]
 @track B
   color: "#112233" // track info
   clip: song [2 - 3], name: "late, mute" // placement comment"##
@@ -624,5 +630,28 @@ fn timeline_mute_reuses_the_reader_for_both_track_and_placement() {
         assert_eq!(actual.source, expected.source);
         assert_eq!(actual.document.project, expected.document.project);
         assert_eq!(actual.prepared_score(), expected.prepared_score());
+    }
+}
+
+#[test]
+fn local_track_rename_reorders_names_without_reassigning_live_ids() {
+    use crate::state::clip_document::selector::{ResolvedRoot, Selector};
+    let original = Candidate::parse("@track zebra\n@track fox\n@track hare\n".into()).unwrap();
+    let id = original.document.project.tracks[0].id;
+    let edited = staged(
+        &original,
+        LabelEdit::TrackName {
+            id,
+            name: "ant".into(),
+        },
+    );
+    for (candidate, current, missing) in [(&original, "zebra", "ant"), (&edited, "ant", "zebra")] {
+        for key in [current.to_owned(), id.0.to_string()] {
+            let selector = Selector::parse(&format!("track({key})")).unwrap();
+            let resolved = selector.resolve(&candidate.document).unwrap();
+            assert!(matches!(resolved.root,ResolvedRoot::Track{row:0,id:actual} if actual==id));
+        }
+        let selector = Selector::parse(&format!("track({missing})")).unwrap();
+        assert!(selector.resolve(&candidate.document).is_err());
     }
 }

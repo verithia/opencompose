@@ -2,8 +2,11 @@
 //! post-fader fan-out. Separate its input, insert and fader only when a
 //! branch needs another tap.
 use super::*;
-use crate::{address::RouteEntry, ast::ParamValue};
-use contributions::{Edge, EdgeId, Link, MixOwner, Receiver, Routing, Stage, Target};
+use crate::{
+    address::{EffectSelector, OutputSelector, RouteEntry, SidechainOwner},
+    ast::ParamValue,
+};
+use contributions::{Edge, EdgeId, Link, MixOwner, Performance, Receiver, Routing, Stage, Target};
 use routing::{
     DetectorReceiver, DetectorRequest, OutputLookup, PortId, PortSupport, ReceiverExpansion,
     RouteIssue, UseId,
@@ -102,6 +105,7 @@ pub(super) struct Nodes {
 
 struct Mixer<'a, 'g, 'm> {
     contributions: Option<&'m mut ContributionMap>,
+    repeated_instruments: Option<BTreeSet<InstrumentId>>,
     lookup: &'g OutputLookup<'a>,
     bus_names: BTreeMap<BusId, &'a str>,
     buses: Vec<score::Bus>,
@@ -197,6 +201,7 @@ impl Mixer<'_, '_, '_> {
     fn detector(
         &mut self,
         receiver: Receiver,
+        effect_id: EffectId,
         slot: usize,
         input: u32,
         route: &Route,
@@ -260,8 +265,101 @@ impl Mixer<'_, '_, '_> {
             effect.sidechain_source = Some(source);
             self.keys.insert((target, slot), (input, key));
             self.record(EdgeId::Sidechain { detector: key }, target, Link::Internal);
+            self.index_detector(key, effect_id, route);
         }
         Ok(Target::Bus(key))
+    }
+    fn index_detector(&mut self, key: usize, effect_id: EffectId, route: &Route) {
+        let Some(map) = self.contributions.as_deref_mut() else {
+            return;
+        };
+        let Stage::Detector {
+            receiver,
+            slot,
+            input,
+        } = map.stages[key]
+        else {
+            return;
+        };
+        let RouteDestination::Sidechain { owner, .. } = &route.destination else {
+            return;
+        };
+        let (chain, owner, alias): (_, _, Option<&str>) = match (receiver, owner) {
+            (Receiver::Master, SidechainOwner::Master) => {
+                let Some(master) = &self.master_chain else {
+                    return;
+                };
+                (&master.effects, SidechainOwner::Master, None)
+            }
+            (Receiver::Inserts(index), SidechainOwner::Bus(name)) => (
+                &self.buses[index].effects,
+                SidechainOwner::Bus(name.clone()),
+                None,
+            ),
+            (
+                Receiver::Inserts(index),
+                SidechainOwner::Clip {
+                    clip, instrument, ..
+                },
+            ) => {
+                let (source, port) = match map.stage_owner(index) {
+                    Some(MixOwner::Main(source)) => (source, 1),
+                    Some(MixOwner::Additional { source, port, .. }) => (source, port),
+                    _ => return,
+                };
+                let Performance::Instrument { id, preset, .. } = &map.sources[source].performance
+                else {
+                    return;
+                };
+                // Scoped sends can create a key for only one use of a
+                // repeated clip. An unscoped tap still cannot select it.
+                let repeated = self.repeated_instruments.get_or_insert_with(|| {
+                    let mut seen = BTreeSet::new();
+                    map.sources
+                        .iter()
+                        .filter_map(|source| match &source.performance {
+                            Performance::Instrument { id, .. } if !seen.insert(*id) => Some(*id),
+                            _ => None,
+                        })
+                        .collect()
+                });
+                if repeated.contains(id) {
+                    return;
+                }
+                let output = if port == 1 {
+                    OutputSelector::Main
+                } else {
+                    OutputSelector::Output(port)
+                };
+                (
+                    &self.buses[index].effects,
+                    SidechainOwner::Clip {
+                        clip: clip.clone(),
+                        instrument: instrument.clone(),
+                        output,
+                    },
+                    self.lookup.catalog().port_alias(*preset, port),
+                )
+            }
+            _ => return,
+        };
+        let label = chain[slot].label.as_deref().filter(|label| {
+            chain
+                .iter()
+                .position(|effect| effect.label.as_deref() == Some(*label))
+                == Some(slot)
+        });
+        map.record_detector(
+            key,
+            effect_id,
+            RouteDestination::Sidechain {
+                owner,
+                effect: EffectSelector::Position(slot + 1),
+                input,
+            },
+            label,
+            alias,
+        );
     }
     fn destinations(&mut self, route: &Route, budget: &mut Budget) -> Result<Vec<Target>> {
         let unsupported = |form| gap(route.destination.canonical_text(), form);
@@ -311,19 +409,32 @@ impl Mixer<'_, '_, '_> {
                 budget.charge(receivers.len())?;
                 let mut targets = Vec::new();
                 for receiver in receivers {
-                    let (receiver, slot, support) = match receiver {
-                        DetectorReceiver::Master { slot, support, .. } => {
-                            (Receiver::Master, slot, support)
-                        }
+                    let (receiver, effect, slot, support) = match receiver {
+                        DetectorReceiver::Master {
+                            effect,
+                            slot,
+                            support,
+                            ..
+                        } => (Receiver::Master, effect, slot, support),
                         DetectorReceiver::Bus {
-                            bus, slot, support, ..
+                            bus,
+                            effect,
+                            slot,
+                            support,
+                            ..
                         } => {
                             let owner = NodeOwner::Bus(self.bus_names[&bus].into());
-                            (Receiver::Inserts(self.nodes.inserts[&owner]), slot, support)
+                            (
+                                Receiver::Inserts(self.nodes.inserts[&owner]),
+                                effect,
+                                slot,
+                                support,
+                            )
                         }
                         DetectorReceiver::Clip {
                             use_id,
                             port,
+                            effect,
                             slot,
                             active,
                             support,
@@ -355,12 +466,12 @@ impl Mixer<'_, '_, '_> {
                                         .ok_or_else(|| unsupported(PlaybackGap::OutputSelector))?,
                                 },
                             };
-                            (receiver, slot, support)
+                            (receiver, effect, slot, support)
                         }
                     };
                     match support {
                         PortSupport::Ready => {
-                            targets.push(self.detector(receiver, slot, *input, route)?)
+                            targets.push(self.detector(receiver, effect, slot, *input, route)?)
                         }
                         PortSupport::Unsupported(form) => return Err(unsupported(form)),
                         PortSupport::NeedsFacts => {
@@ -386,6 +497,14 @@ impl Mixer<'_, '_, '_> {
         } else {
             input
         };
+        if let Some(map) = self.contributions.as_deref_mut() {
+            let Some(Stage::Input { owner, .. }) = map.stages.get(input) else {
+                return Err(LowerError::InvalidProject);
+            };
+            if map.inserts.insert(*owner, (slot, fx.len())).is_some() {
+                return Err(LowerError::InvalidProject);
+            }
+        }
         self.buses[slot].effects = fx;
         if self.nodes.inserts.insert(owner.to_owned(), slot).is_some() {
             return Err(LowerError::InvalidProject);
@@ -487,6 +606,7 @@ pub(super) fn project(
     let catalog = lookup.catalog();
     let mut mixer = Mixer {
         contributions,
+        repeated_instruments: None,
         lookup,
         bus_names: input
             .buses
@@ -617,6 +737,11 @@ pub(super) fn project(
         }
         let main_mix = main.as_ref().map(|main| main.mix.unwrap_or(&default_mix));
         if let Some(map) = mixer.contributions.as_deref_mut() {
+            if let Some(index) = catalog.verified_ports(instance.preset.id) {
+                map.ports
+                    .entry(instance.preset.id)
+                    .or_insert_with(|| index.clone());
+            }
             map.sources[source_index].main = main_mix.map(Into::into);
         }
         if purpose == ScorePurpose::Playback

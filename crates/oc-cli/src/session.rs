@@ -53,6 +53,8 @@ enum Action {
     Discover,
     Attach,
     Status,
+    /// Recover recent request IDs and outcomes for this binding without replay.
+    Recent,
     Tools,
     Schema {
         tool: String,
@@ -76,6 +78,26 @@ enum Action {
     },
     Artifact {
         id: String,
+    },
+    /// Read a bounded WAV page from a retained native audio reference.
+    NativeAudio {
+        reference: String,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        start_frame: u64,
+        #[arg(long)]
+        frame_count: usize,
+    },
+    /// Protect one native audio capture or a pair from archive eviction.
+    PinNativeAudio {
+        #[arg(required = true, num_args = 1..=2)]
+        references: Vec<String>,
+    },
+    /// Release this conversation's references to native audio captures.
+    ReleaseNativeAudio {
+        #[arg(required = true, num_args = 1..=2)]
+        references: Vec<String>,
     },
     Detach,
     Shutdown,
@@ -417,6 +439,7 @@ impl Session {
             Action::Start { .. } | Action::Discover | Action::Shutdown => unreachable!(),
             Action::Attach => json!({"action":"attach"}),
             Action::Status => json!({"action":"status"}),
+            Action::Recent => json!({"action":"recent"}),
             Action::Tools => json!({"action":"tools"}),
             Action::Schema { tool } => json!({"action":"schema","tool":tool}),
             Action::Call { tool, input } => {
@@ -428,6 +451,20 @@ impl Session {
             Action::Progress { id } => json!({"action":"progress","id":id}),
             Action::Cancel { id } => json!({"action":"cancel","id":id}),
             Action::Artifact { id } => json!({"action":"artifact","id":id}),
+            Action::NativeAudio {
+                reference,
+                id,
+                start_frame,
+                frame_count,
+            } => json!({
+                "action":"native_audio","id":id,"reference":reference,"start_frame":start_frame,"frame_count":frame_count
+            }),
+            Action::PinNativeAudio { references } => {
+                json!({"action":"pin_native_audio","references":references})
+            }
+            Action::ReleaseNativeAudio { references } => {
+                json!({"action":"release_native_audio","references":references})
+            }
             Action::Detach => json!({"action":"detach"}),
         };
         request["binding"] = binding;

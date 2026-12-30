@@ -93,8 +93,7 @@ fn signed_sample_gain_survives_publication_and_history() {
 
     let definition = "@clip hit | sample: \"beat.wav\", gain: -0dB\n";
     let linked = format!("{definition}@track drums\n  clip: hit [0 - 2], trim: -0dB\n");
-    let inline =
-        "@track drums\n  @clip hit [0 - 2], trim: -0dB | sample: \"beat.wav\", gain: -0dB\n";
+    let inline = "@clip hit | sample: \"beat.wav\", gain: -0dB\n\n@track drums\n  clip: hit [0 - 2], trim: -0dB\n";
     for (scope, source) in [
         ("definition", definition),
         ("linked", linked.as_str()),
@@ -234,9 +233,10 @@ fn occurrence_changes_only_one_copy_and_failed_or_empty_edits_never_split() {
 }
 
 #[test]
-fn inline_sample_without_a_trailing_newline_accepts_several_settings() {
-    let (_dir, state) =
-        opened("@track Drums\r\n  @clip drum [0 - 2] | sample: \"drum.wav\" // keep");
+fn single_use_sample_without_a_trailing_newline_accepts_several_settings() {
+    let (_dir, state) = opened(
+        "@clip drum | sample: \"drum.wav\"\r\n\r\n@track Drums\r\n  clip: drum [0 - 2] // keep",
+    );
     let change = request(
         &state,
         "occurrence",
@@ -244,10 +244,10 @@ fn inline_sample_without_a_trailing_newline_accepts_several_settings() {
     );
     submit(&state, change).unwrap();
     let source = state.lock_inner().dsl_source.clone();
-    assert!(source.contains("// keep\r\n    "));
+    assert!(source.ends_with("clip: drum [0 - 2] // keep"));
     assert!(!source.replace("\r\n", "").contains('\n'));
     assert!(source.contains("invert: true"));
-    assert!(!source.contains("\r\n\r\n"));
+    assert!(source.contains("\r\n\r\n@track Drums"));
 }
 
 #[test]

@@ -3,6 +3,38 @@ use crate::{address::CanonicalParameter, midi};
 use FindingKind as F;
 use window::Clock;
 
+/// The editor and cold validation use the same tie breaking and overlap sites.
+pub(super) fn check_overlaps(
+    windows: &mut [(Rational, Rational, PlacementId)],
+    track: &str,
+    report: &mut Report,
+    span: impl Fn(&Report, u64) -> Option<ByteSpan>,
+) -> Check {
+    windows.sort_by_key(|a| (a.0, a.1, a.2.0));
+    let Some((&first, rest)) = windows.split_first() else {
+        return Ok(());
+    };
+    let mut prior = first;
+    for &next in rest.iter() {
+        if prior.1 > next.0 {
+            report.related(
+                report.site(next.2.0, track).at(span(report, next.2.0)),
+                F::PlacementOverlap {
+                    track: track.to_owned(),
+                    first: prior.2,
+                    second: next.2,
+                },
+                span(report, prior.2.0),
+            )?;
+            if prior.1 > next.1 {
+                continue;
+            }
+        }
+        prior = next;
+    }
+    Ok(())
+}
+
 enum AssignmentOwner<'a> {
     Preset(&'a PresetDefinition),
     Effect(&'a Effect),
@@ -81,6 +113,9 @@ impl<'a> Context<'a> {
             match &clip.content {
                 ClipContent::Instrument(c) => self.instrument(clip, c, r)?,
                 ClipContent::Automation(a) => {
+                    if let Some(proof) = &mut r.placements {
+                        proof.isolation_blocked = true;
+                    }
                     self.automation_lanes.push((clip, a));
                     if let Some(point) = timing::unordered_point(a) {
                         dependent.remove(&clip.id);
@@ -177,27 +212,9 @@ impl<'a> Context<'a> {
                     }
                 }
             }
-            if row_windows.len() > 1 {
-                row_windows.sort_by_key(|a| (a.0, a.1, a.2.0));
-                let mut prior = row_windows[0];
-                for next in row_windows.into_iter().skip(1) {
-                    if prior.1 > next.0 {
-                        r.related(
-                            r.site(next.2.0, &t.name),
-                            F::PlacementOverlap {
-                                track: t.name.clone(),
-                                first: prior.2,
-                                second: next.2,
-                            },
-                            r.line(prior.2.0).map(|l| l.span),
-                        )?;
-                        if prior.1 > next.1 {
-                            continue;
-                        }
-                    }
-                    prior = next;
-                }
-            }
+            check_overlaps(&mut row_windows, &t.name, r, |report, id| {
+                report.line(id).map(|l| l.span)
+            })?;
         }
         if let Some(proof) = &mut r.placements {
             proof.clock = clock;

@@ -186,6 +186,65 @@ pub fn format_preserving_comments(
     limits: SourceLimits,
 ) -> Result<String, Diagnostic> {
     let old_doc = parse_with_limits(source, limits)?;
+    format_document(source, old_doc, limits)
+}
+
+/// Replace the conductor fields on an empty arrangement. Restrict formatting
+/// to the project header so existing presets and comments outside it survive.
+pub fn splice_project_clock(source: &str, clock: ProjectClockSpec) -> Result<String, Diagnostic> {
+    let tree = scan_source(source)?;
+    let header = tree
+        .blocks
+        .iter()
+        .position(|row| row.text.split_whitespace().next() == Some("@project"));
+    let range = match header {
+        Some(index) => {
+            tree.blocks[index].span.start()
+                ..tree
+                    .blocks
+                    .get(index + 1)
+                    .map_or(source.len(), |next| next.span.start())
+        }
+        None => {
+            let start = tree
+                .blocks
+                .iter()
+                .find(|row| row.text.split_whitespace().next() != Some("@ocp"))
+                .map_or(source.len(), |row| row.span.start());
+            start..start
+        }
+    };
+    let previous = if range.is_empty() {
+        "@project"
+    } else {
+        &source[range.clone()]
+    };
+    let limits = SourceLimits::default();
+    let mut doc = parse_with_limits(previous, limits)?;
+    doc.project.clock = clock;
+    let header = format_document(previous, doc, limits)?;
+    let nl = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut updated = source[..range.start].to_owned();
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push_str(nl);
+    }
+    updated.push_str(&header.replace('\n', nl));
+    if !updated.ends_with('\n') {
+        updated.push_str(nl);
+    }
+    updated.push_str(&source[range.end..]);
+    Ok(updated)
+}
+
+fn format_document(
+    source: &str,
+    old_doc: Document<'_>,
+    limits: SourceLimits,
+) -> Result<String, Diagnostic> {
     if old_doc.source.comments.is_empty() {
         return serialize_and_reopen(&old_doc.project, limits).map(|(text, _)| text);
     }
@@ -309,11 +368,10 @@ mod tests {
 
     #[test]
     fn preserves_header_standalone_inline_eof_and_quoted_slashes_idempotently() {
-        let source = "\
-// File header comment
+        let source = r#"// File header comment
 // Second header line
-@ocp \"0.1.0\" // version tag
-@project \"http://example.com//not-a-comment\" // project title
+@ocp "0.1.0" // version tag
+@project "http://example.com//not-a-comment" // project title
   tempo: 120 // upbeat
 
 // Track appears before preset in source
@@ -322,17 +380,17 @@ mod tests {
   clip: main [0 - 2] // bar 1
 
 // Preset comment
-@preset piano | source: builtin, plugin: \"builtin.open_synth\" // synth preset
+@preset piano | source: builtin, plugin: "builtin.open_synth" // synth preset
 
 // Clip comment
 @clip main
   - voice | preset: piano // lead voice
     // first note comment
-    C4 q // root note
-    D4 q
+    @0 C4 q // root note
+    @1 D4 q
 
 // Trailing EOF comment
-";
+"#;
         let first = format_preserving_comments(source, SourceLimits::default()).unwrap();
         for expected in [
             "// File header comment",
@@ -405,16 +463,17 @@ mod tests {
     fn large_commented_clip_preserves_comments_without_quadratic_blowup() {
         let build = |events: usize, every: usize| {
             let mut src = String::from(
-                "@project \"Scale\"\n  tempo: 120\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@track Lead\n  @clip main [0 - 4]\n    - v | preset: p\n",
+                "@project \"Scale\"\n  tempo: 120\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip main\n  - v | preset: p\n",
             );
             for i in 0..events {
                 let beat = i % 4;
                 if every > 0 && i % every == 0 {
-                    src.push_str(&format!("      @{beat} C4 q // note {i}\n"));
+                    src.push_str(&format!("    @{beat} C4 q // note {i}\n"));
                 } else {
-                    src.push_str(&format!("      @{beat} C4 q\n"));
+                    src.push_str(&format!("    @{beat} C4 q\n"));
                 }
             }
+            src.push_str("@track Lead\n  clip: main [0 - 4]\n");
             src
         };
 

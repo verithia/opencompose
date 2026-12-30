@@ -342,7 +342,7 @@ impl<'a> Targets<'a, '_> {
                     *self.nodes.faders.get(&key).ok_or_else(bad)?,
                 ))]
             }
-            Address::MasterMix { .. } if output.master.is_some() => vec![gain(Owner::Master)],
+            Address::MasterMix { .. } => vec![gain(Owner::Master)],
             Address::ClipMix {
                 clip,
                 instrument: Some(name),
@@ -811,7 +811,8 @@ fn gain(output: &mut score::Project, owner: Owner, lane: AutomationLane) -> Resu
             &mut output.buses[i].gain_automation,
         ),
         Owner::Master => {
-            let m = output.master.as_mut().ok_or_else(bad)?;
+            // The master fader exists even without an explicit @master.
+            let m = output.master.get_or_insert_default();
             (m.volume_db, &mut m.gain_automation)
         }
     };
@@ -920,7 +921,7 @@ mod hosted_tests {
 @preset Keys | source: clap, plugin: "org.opencompose.fixture"
 @clip music
   - voice | preset: Keys
-    C4 q
+    @0 C4 q
 @clip early | automation: clip(music).voice."Original title"#7, receiver: "clap:org.opencompose.fixture", hold, length: q
   @0 25%
 @clip later | automation: clip(music).voice."New title"#7, receiver: "clap:org.opencompose.fixture", hold, length: q

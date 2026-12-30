@@ -176,10 +176,9 @@ impl RenderCache {
         let mix_end = usize::try_from(request.end_sample.min(horizon as u64))
             .map_err(|_| "range length exceeds platform size".to_string())?;
         let graph = self.graph_for(project, sample_rate, Some(selected))?;
-        // Post-FX frames that can still reach the output: the window plus the
-        // master chain's latency.
-        let needed = mix_end
-            .checked_add(graph.master_chain.latency_samples() as usize)
+        let needed = usize::try_from(self.range_origin.head_trim(&graph))
+            .ok()
+            .and_then(|head| mix_end.checked_add(head))
             .ok_or("window with master latency exceeds platform size")?;
 
         // A track whose chain reads another track's signal only has a valid
@@ -727,11 +726,13 @@ impl RenderCache {
                 | ScratchPurpose::TrackTaps(_)
                 | ScratchPurpose::Prefix { terminal: true, .. }
         ) {
-            scratch.set_minimum_duration(self.minimum_duration_seconds)?;
+            // The parent has already validated the export or print floor.
+            scratch.update_minimum_duration(self.minimum_duration_seconds);
         }
         scratch.set_pattern_previews(false);
         scratch.set_post_fx_snapshot_budget(0);
         scratch.mix_pcm_budget = self.mix_pcm_budget;
+        scratch.range_origin = self.range_origin;
         scratch.eager_audition = self.eager_audition;
         scratch.eager_media.clone_from(&self.eager_media);
         if matches!(
@@ -1082,13 +1083,17 @@ mod worker_snapshot_tests {
   routes: [master]
   effects:
     - phaser: rate=0.2, depth=50%, mix=25%
+@clip early
+  - i | preset: tone, routes: [active]
+    @0q C4 q
+
+@clip late
+  - i | preset: tone, routes: [later]
+    @0q F4 q
+
 @track notes
-  @clip early [0q - 4q]
-    - i | preset: tone, routes: [active]
-      @0q C4 q
-  @clip late [8q - 12q]
-    - i | preset: tone, routes: [later]
-      @0q F4 q
+  clip: early [0q - 4q]
+  clip: late [8q - 12q]
 "#;
         let moving = r#"@master
   effects:
@@ -1396,29 +1401,35 @@ mod worker_snapshot_tests {
   effects:
     - duck | compression: threshold=-36dB, ratio=8:1, attack=0.5ms, release=120ms, knee=0dB, makeup=0dB, mix=100%
     - tail | reverb: mix=35%, decay=0.8s
+@clip melody
+  - v | preset: synth, routes: [sum]
+    @0 A4 w
+    @4 A4 w
+    @8 A4 w
+
+@clip pump
+  - k | preset: synth, routes: [bus(sum).fx(duck).sidechain1: 100%]
+    @0 D3 q
+    @1 rest q
+    @2 D3 q
+    @3 rest q
+    @4 D3 q
+    @5 rest q
+    @6 D3 q
+    @7 rest q
+    @8 D3 q
+    @9 rest q
+    @10 D3 q
+    @11 rest q
+
+@clip loop | sample: "bed.wav", routes: [sum]
+
 @track lead
-  @clip melody [0 - 12]
-    - v | preset: synth, routes: [sum]
-      A4 w
-      A4 w
-      A4 w
+  clip: melody [0 - 12]
 @track key
-  @clip pump [0 - 12]
-    - k | preset: synth, routes: [bus(sum).fx(duck).sidechain1: 100%]
-      D3 q
-      rest q
-      D3 q
-      rest q
-      D3 q
-      rest q
-      D3 q
-      rest q
-      D3 q
-      rest q
-      D3 q
-      rest q
+  clip: pump [0 - 12]
 @track bed
-  @clip loop [0 - 6] | sample: "bed.wav", routes: [sum]
+  clip: loop [0 - 6]
 "#;
         let authored = oc_dsl::authored::parse(source).unwrap();
         let project = authored.lower().unwrap();
@@ -1584,7 +1595,7 @@ mod worker_snapshot_tests {
         );
         for i in 0..20 {
             src.push_str(&format!(
-                "@track t{i}\n  @clip c{i} [0 - 8]\n    - v | preset: tone\n      C4 w\n      E4 w\n"
+                "@clip c{i}\n  - v | preset: tone\n    @0 C4 w\n    @4 E4 w\n@track t{i}\n  clip: c{i} [0 - 8]\n"
             ));
         }
         let project = oc_dsl::authored::parse(&src).unwrap().lower().unwrap();

@@ -13,7 +13,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod conformance;
 mod midi;
-mod midi_project;
 mod play;
 mod plugin_migration;
 mod project;
@@ -1501,8 +1500,12 @@ fn run() -> Result<()> {
                 {
                     anyhow::bail!("output directory '{}' does not exist", parent.display());
                 }
-                let mut plugin_instances = load_project_clap_instances(&project, sample_rate)
-                    .map_err(|e| anyhow::anyhow!("{}", e))?;
+                let mut plugin_instances = oc_engine::render_cache::load_project_clap_instances(
+                    &project,
+                    sample_rate,
+                    None,
+                )
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
                 let options = oc_engine::render::RenderOptions {
                     sample_rate,
                     output_gain_db: 0.0,
@@ -1557,7 +1560,11 @@ fn run() -> Result<()> {
                     |target: &std::path::Path| -> Result<oc_engine::encode::EncodeReport, String> {
                         if plugin_path {
                             let mut plugin_instances =
-                                load_project_clap_instances(&project, sample_rate)?;
+                                oc_engine::render_cache::load_project_clap_instances(
+                                    &project,
+                                    sample_rate,
+                                    None,
+                                )?;
                             let capture_stages =
                                 collect_stages || std::env::var_os("OCP_RENDER_STAGES").is_some();
                             if capture_stages {
@@ -1685,7 +1692,7 @@ fn run() -> Result<()> {
         } => {
             let project::RenderInput {
                 score: mut project,
-                bounce_tracks,
+                bounce_taps,
                 missing_sfz_samples,
                 ..
             } = project::render(&input, project::RenderPurpose::Bounce(&track), sample_rate)?;
@@ -1729,15 +1736,27 @@ fn run() -> Result<()> {
                 ),
             };
             let soundfont = soundfont.unwrap_or_default();
-            let mut plugin_instances = load_project_clap_instances(&project, sample_rate)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut plugin_instances =
+                oc_engine::render_cache::load_project_clap_instances(&project, sample_rate, None)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
             oc_engine::render_warnings::clear();
-            let samples = oc_engine::render::render_tracks_post_fx_range(
-                &project,
+            let clock = oc_dsl::timing::ProjectClock::new(&project.properties)
+                .map_err(anyhow::Error::msg)?;
+            let frame = |beat| {
+                clock
+                    .sample_at_quarter(beat, sample_rate)
+                    .map_err(anyhow::Error::msg)
+            };
+            let frames = frame(from_beat)?..frame(to_beat)?;
+            let print = oc_dsl::authored::lowering::contributions::RowPrint {
+                score: project,
+                taps: bounce_taps.ok_or_else(|| anyhow::anyhow!("Missing bounce taps"))?,
+            };
+            let samples = oc_engine::render::render_row_print(
+                &print,
                 &soundfont,
                 &mut plugin_instances,
-                &bounce_tracks,
-                from_beat..to_beat,
+                frames,
                 oc_engine::render::RenderOptions {
                     resource_root: input.parent(),
                     ..oc_engine::render::RenderOptions::new(sample_rate, Default::default())
@@ -2482,8 +2501,9 @@ fn level_bake(
         );
     };
     let key = project::level_source(&document, &mut project, *source)?;
-    let mut plugins = load_project_clap_instances(&project, sample_rate)
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let mut plugins =
+        oc_engine::render_cache::load_project_clap_instances(&project, sample_rate, None)
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
     let soundfont = soundfont.unwrap_or_default();
     let bake = oc_engine::leveler_bake::bake(
         &mut project,
@@ -2743,14 +2763,13 @@ fn export_midi_file(
         .map(parse_track_scope)
         .transpose()?
         .unwrap_or(oc_engine::midi::ExportScope::Project);
-    let (project, scope) = midi_project::for_export(&document, ppq, scope)?;
     let options = oc_engine::midi::ExportOptions {
         format,
         ppq,
         scope,
         channels: Vec::new(),
     };
-    let result = oc_engine::midi::export_authored_smf(&project, &options)?;
+    let result = oc_engine::midi::export_clip_smf(&document, &options)?;
     project::publish(out, &result.bytes)?;
     if json_report {
         println!("{}", serde_json::to_string_pretty(&result.report)?);
@@ -3081,42 +3100,6 @@ fn sha256_file(path: &std::path::Path) -> std::io::Result<String> {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect())
-}
-
-fn load_project_clap_instances(
-    project: &oc_dsl::ast::Project,
-    sample_rate: u32,
-) -> Result<std::collections::HashMap<String, oc_host::clap_instance::ClapInstance>, String> {
-    use oc_host::{PluginFormat, find_plugin_info};
-
-    let resolved = oc_dsl::preset::resolve(project)?;
-    let project = &resolved;
-
-    let mut instances = std::collections::HashMap::new();
-    for preset in project.presets.iter().filter(|preset| {
-        preset.source.as_deref() == Some("clap")
-            && preset
-                .plugin
-                .as_deref()
-                .map(|id| !id.starts_with("builtin."))
-                .unwrap_or(false)
-    }) {
-        let plugin_id = preset.plugin.as_deref().unwrap();
-        let info = find_plugin_info(plugin_id, PluginFormat::Clap).ok_or_else(|| {
-            format!(
-                "CLAP plugin '{}' for preset '{}' was not found",
-                plugin_id, preset.name
-            )
-        })?;
-        let instance = oc_host::clap_instance::ClapInstance::load(
-            std::path::Path::new(&info.path),
-            &info.id,
-            sample_rate,
-            512,
-        )?;
-        instances.insert(preset.name.clone(), instance);
-    }
-    Ok(instances)
 }
 
 /// One MIDI source and the distinct `.ocp` path it converts to.

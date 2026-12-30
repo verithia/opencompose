@@ -12,6 +12,9 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 mod ledger;
+mod recent;
+
+pub(super) use recent::list as recent;
 
 pub(super) use super::MAX_RESULT_BYTES as MAX_RESULT;
 const MAX_RECEIPTS: usize = 4096;
@@ -51,7 +54,31 @@ struct Record {
     reply: Option<Value>,
 }
 
+fn scope(binding: &Binding) -> String {
+    digest(json!([binding.workspace, binding.project, binding.session]).to_string())
+}
+
+fn authorize_tools(names: &[String], authorize: impl Fn(ToolId) -> Result<()>) -> Result<()> {
+    if names.len() > 16 {
+        return Err(Error::Indeterminate);
+    }
+    for name in names {
+        authorize(ToolId::parse(name).ok_or(Error::Unavailable)?)?;
+    }
+    Ok(())
+}
+
+fn directory(store: &Store, binding: &Binding) -> Result<PathBuf> {
+    let (dir, _) = store.find(&binding.session).map_err(|_| Error::Binding)?;
+    let dir = dir.join("terminal");
+    if dir.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+        return Err(Error::SessionStore);
+    }
+    Ok(dir)
+}
+
 struct Entry {
+    id: String,
     path: PathBuf,
     scope: String,
 }
@@ -61,15 +88,12 @@ impl Entry {
         if !crate::ai::agent_loop::host::valid_request_id(id) {
             return Err(Error::Arguments);
         }
-        let (dir, _) = store.find(&binding.session).map_err(|_| Error::Binding)?;
-        let dir = dir.join("terminal");
-        if dir.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
-            return Err(Error::SessionStore);
-        }
-        let path = dir.join(digest(id));
-        let scope =
-            digest(json!([binding.workspace, binding.project, binding.session]).to_string());
-        Ok(Self { path, scope })
+        let path = directory(store, binding)?.join(digest(id));
+        Ok(Self {
+            id: id.to_owned(),
+            path,
+            scope: scope(binding),
+        })
     }
 
     fn load(&self, hash: Option<&str>, authorize: impl Fn(ToolId) -> Result<()>) -> Result<Record> {
@@ -93,12 +117,7 @@ impl Entry {
         {
             return Err(Error::Indeterminate);
         }
-        if entry.tools.len() > 16 {
-            return Err(Error::Indeterminate);
-        }
-        for name in &entry.tools {
-            authorize(ToolId::parse(name).ok_or(Error::Unavailable)?)?;
-        }
+        authorize_tools(&entry.tools, authorize)?;
         Ok(entry)
     }
 
@@ -282,11 +301,20 @@ impl Receipt {
     }
 
     fn write(&self, new: bool) -> Result<()> {
+        self.write_with_summary(new, self.record.reply.as_ref())
+    }
+
+    fn write_with_summary(&self, new: bool, reply: Option<&Value>) -> Result<()> {
         let bytes = serde_json::to_vec(&self.record).map_err(|_| Error::Indeterminate)?;
         if bytes.len() > MAX_RESULT + 4096 {
             return Err(Error::Indeterminate);
         }
-        ledger::write(&self.entry.path, &bytes, new)
+        ledger::write(
+            &self.entry.path,
+            &bytes,
+            new,
+            recent::Summary::from_receipt(self, reply),
+        )
     }
 
     pub fn acknowledge(mut self, mut commit: Commit, recorded: bool) -> Value {
@@ -317,7 +345,8 @@ impl Receipt {
         } else {
             self.record.reply = Some(reply.clone());
         }
-        self.write(false).map_err(|_| Error::Indeterminate)?;
+        self.write_with_summary(false, Some(&reply))
+            .map_err(|_| Error::Indeterminate)?;
         Ok(reply)
     }
 }
@@ -335,6 +364,7 @@ mod tests {
         assert!(!dir.join(&first).exists());
         assert_eq!(std::fs::read(dir.join(second)).unwrap(), b"789");
         let entry = Entry {
+            id: "id".into(),
             path: root.path().join("id"),
             scope: "scope".into(),
         };

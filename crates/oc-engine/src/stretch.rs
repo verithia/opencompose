@@ -358,6 +358,19 @@ pub fn resolve(
     sample_rate: u32,
     media_frames: usize,
 ) -> Result<StretchPlan, String> {
+    resolve_with_range(clip, sample_rate, media_frames, || {
+        crate::audio_clip::range_frames(project, clip, sample_rate).map(|(_, length)| length as f64)
+    })
+}
+
+/// Authored sample passes already bake tempo following into the stretch
+/// factor. Only a score-level tempo-follow clip needs its time range.
+pub(crate) fn resolve_with_range(
+    clip: &AudioClip,
+    sample_rate: u32,
+    media_frames: usize,
+    range_frames: impl FnOnce() -> Result<f64, String>,
+) -> Result<StretchPlan, String> {
     if !clip.pitch.is_finite() || clip.pitch.abs() > MAX_PITCH_SEMITONES {
         return Err(format!(
             "audio clip '{}': pitch {} is outside -{MAX_PITCH_SEMITONES}..={MAX_PITCH_SEMITONES} \
@@ -389,9 +402,8 @@ pub fn resolve(
         return Ok(StretchPlan::bypass());
     }
     let stretch = if clip.tempo_follow {
-        let (_, range_frames) = crate::audio_clip::range_frames(project, clip, sample_rate)
-            .map_err(|error| format!("audio clip '{}': {error}", clip.name))?;
-        range_frames as f64 / media_frames as f64
+        range_frames().map_err(|error| format!("audio clip '{}': {error}", clip.name))?
+            / media_frames as f64
     } else {
         clip.stretch
     };

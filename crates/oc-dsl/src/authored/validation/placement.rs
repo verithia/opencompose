@@ -3,6 +3,8 @@ use super::*;
 use crate::authored::session::same_bus_dependencies;
 use std::{fmt, ops::Range, sync::Arc};
 
+mod isolation;
+
 #[derive(Default)]
 pub(super) struct Dependencies {
     pub clock: Option<window::Clock>,
@@ -12,6 +14,7 @@ pub(super) struct Dependencies {
     pub writers: HashSet<ClipId>,
     /// Definitions whose active presence affects an automation or control receiver.
     pub active: HashSet<ClipId>,
+    pub isolation_blocked: bool,
 }
 
 /// Semantic evidence to keep alongside the exact editor snapshot it describes.
@@ -245,8 +248,18 @@ impl PlacementValidation {
         if old_row.id != new_row.id
             || old_row.name != new_row.name
             || old_row.color != new_row.color
-            || old_row.placements.len() != new_row.placements.len()
         {
+            return None;
+        }
+        if slot.is_none()
+            && ((old_row.muted != new_row.muted && next.sample_row(row))
+                || old_row.placements.len() != new_row.placements.len()
+                || !contains(previous.track_header(row)?.span, &removed)
+                || !contains(next.track_header(row)?.span, &inserted))
+        {
+            return self.after_sample_row(previous, next, row);
+        }
+        if old_row.placements.len() != new_row.placements.len() {
             return None;
         }
         let header = |reader: &OwnedEditSession| match slot {
@@ -312,6 +325,52 @@ impl PlacementValidation {
         self.shift_report(next, Some((old_span, new_span)))
     }
 
+    // A cut can create or remove overlap warnings. Replace those for this
+    // row only, keeping other findings and the original diagnostic budget.
+    fn after_sample_row<'a>(
+        &self,
+        previous: &OwnedEditSession,
+        next: &'a OwnedEditSession,
+        row: usize,
+    ) -> Option<(Diagnostics<'a>, Self)> {
+        if !previous.sample_row(row) || !next.sample_row(row) || !next.unique_track_names() {
+            return None;
+        }
+        let clock = self.dependencies.clock.as_ref()?;
+        let track = next.project().tracks.get(row)?;
+        let mut windows = Vec::new();
+        for p in &track.placements {
+            self.check_mute(clip_id(p)?)?;
+            let (start, end) = timing::placement_window(clock, p, None)?;
+            if !track.muted && !p.muted {
+                windows.push((start, end, p.id));
+            }
+        }
+        for p in &previous.project().tracks.get(row)?.placements {
+            self.check_mute(clip_id(p)?)?;
+        }
+        let mut report = Report::new(None, &Capabilities::default());
+        check::check_overlaps(&mut windows, &track.name, &mut report, |_, id| {
+            next.line_span(id)
+        })
+        .ok()?;
+        let mut retained = self.clone();
+        retained.findings.retain(
+            |f| !matches!(&f.kind, FindingKind::PlacementOverlap{track: t,..} if t == &track.name),
+        );
+        let (_, mut proof) = retained.shift_report(next, None)?;
+        proof.findings.extend(report.finish(Ok(())));
+        if proof.findings.len() > MAX_DIAGNOSTICS {
+            return None;
+        }
+        proof.findings.sort_by_key(|f| f.span.map(ByteSpan::start));
+        let mut remaining = proof.finding_budget;
+        for finding in &proof.findings {
+            report::charge_finding(&mut remaining, finding).ok()?;
+        }
+        Some((proof.diagnostics(next), proof))
+    }
+
     /// Retain diagnostics when a shared clip moves between two track rows
     /// and its placement has no clock or automation dependencies.
     pub fn after_track_move<'a>(
@@ -346,7 +405,7 @@ impl PlacementValidation {
         {
             return None;
         }
-        self.shift_report_through(next, &changes, None)
+        self.shift_report_through(next, &changes, None, 0)
     }
 
     /// The parser rechecked the declaration's syntax, limits and local IDs.
@@ -400,20 +459,14 @@ impl PlacementValidation {
                         .instruments
                         .iter()
                         .zip(&b.instruments)
-                        .all(|(a, b)| independent_events(a, b))
+                        .all(|(a, b)| independent_events(a, b, true))
                 {
                     return None;
                 }
                 // Re-evaluate note offsets, Follow durations and length hints
                 // on this clip. Placement-dependent clocks need all passes.
-                for clip in [old, new] {
-                    let Extent::Musical(q) = clip.content_extent().ok()? else {
-                        return None;
-                    };
-                    if !q.is_positive() || clip.authored_length.is_some_and(|length| length < q) {
-                        return None;
-                    }
-                }
+                musical_extent(old)?;
+                musical_extent(new)?;
             }
             _ => return None,
         }
@@ -445,7 +498,7 @@ impl PlacementValidation {
         header: Option<(ByteSpan, ByteSpan)>,
     ) -> Option<(Diagnostics<'a>, Self)> {
         let change = next.refreshed_range()?;
-        self.shift_report_through(next, &[change], header)
+        self.shift_report_through(next, &[change], header, 0)
     }
 
     fn shift_report_through<'a>(
@@ -453,6 +506,7 @@ impl PlacementValidation {
         next: &'a OwnedEditSession,
         changes: &[(Range<usize>, Range<usize>)],
         header: Option<(ByteSpan, ByteSpan)>,
+        extra_bytes: usize,
     ) -> Option<(Diagnostics<'a>, Self)> {
         let hints = next.warnings();
         if hints.len() > MAX_DIAGNOSTICS {
@@ -464,7 +518,8 @@ impl PlacementValidation {
             header,
         };
         let mut findings = self.findings.clone();
-        let mut bytes = self.finding_budget;
+        let finding_budget = self.finding_budget.checked_sub(extra_bytes)?;
+        let mut bytes = finding_budget;
         for finding in &mut findings {
             if let Some(span) = &mut finding.span {
                 *span = change.translate(*span)?;
@@ -478,7 +533,7 @@ impl PlacementValidation {
         let proof = Self {
             dependencies: Arc::clone(&self.dependencies),
             findings: findings.clone(),
-            finding_budget: self.finding_budget,
+            finding_budget,
         };
         Some((combine_diagnostics(hints, findings), proof))
     }
@@ -520,7 +575,18 @@ impl PlacementValidation {
 
 // A deleted note can become a rest to retain timing. Keep the mixed-event
 // and drum-map checks whenever a pad or controller enters the edit.
-fn independent_events(old: &InstrumentDefinition, new: &InstrumentDefinition) -> bool {
+fn musical_extent(clip: &ClipDefinition) -> Option<()> {
+    let Extent::Musical(q) = clip.content_extent().ok()? else {
+        return None;
+    };
+    (q.is_positive() && clip.authored_length.is_none_or(|length| length >= q)).then_some(())
+}
+
+fn independent_events(
+    old: &InstrumentDefinition,
+    new: &InstrumentDefinition,
+    same_identity: bool,
+) -> bool {
     let InstrumentDefinition {
         id,
         name,
@@ -530,7 +596,7 @@ fn independent_events(old: &InstrumentDefinition, new: &InstrumentDefinition) ->
         main_mix,
         events,
     } = old;
-    if *id != new.id
+    if (same_identity && *id != new.id)
         || *name != new.name
         || *preset != new.preset
         || *midi_channel != new.midi_channel
@@ -559,7 +625,8 @@ fn independent_events(old: &InstrumentDefinition, new: &InstrumentDefinition) ->
             _ => false,
         });
     }
-    events.len() == new.events.len()
+    same_identity
+        && events.len() == new.events.len()
         && events.iter().zip(&new.events).all(|(a, b)| {
             a.id == b.id
                 && match (&a.kind, &b.kind) {
@@ -621,9 +688,9 @@ impl SpanChange<'_> {
 mod tests {
     use super::*;
 
-    const NOTES: &str = "@preset p | source: builtin\n@clip c\n  - d | preset: p\n    C4 q\n";
+    const NOTES: &str = "@preset p | source: builtin\n@clip c\n  - d | preset: p\n    @0 C4 q\n";
     const ROW: &str = "@track t\n  clip: c [0 - 1]\n";
-    const WARNING: &str = "@clip advisory | length: q\n  - d | preset: p\n    C4 2q\n";
+    const WARNING: &str = "@clip advisory | length: q\n  - d | preset: p\n    @0 C4 2q\n";
 
     fn proof(reader: &OwnedEditSession) -> PlacementValidation {
         let document = reader.document(reader.text()).unwrap();
@@ -729,13 +796,13 @@ mod tests {
         let reader = OwnedEditSession::open(&text, Default::default()).unwrap();
         let prior = proof(&reader);
         for replacement in [
-            "F#5 h",
+            "@0 F#5 h",
             "@1 E4 q",
-            "[C4 E4 G4] h",
-            "C4 q\n    D4 q",
-            "rest q",
+            "@0 [C4 E4 G4] h",
+            "@0 C4 q\n    @1 D4 q",
+            "@0 rest q",
         ] {
-            let next = replace(&reader, "C4 q", replacement);
+            let next = replace(&reader, "@0 C4 q", replacement);
             let (report, _) = prior.after_clip_edit(&reader, &next, 0).unwrap();
             assert_report(report, &next);
         }
@@ -754,23 +821,28 @@ mod tests {
     }
 
     #[test]
-    fn inline_instrument_checks_reuse_the_report_only_inside_the_selected_body() {
+    fn shared_instrument_checks_reuse_the_report_only_inside_the_selected_body() {
         let text = format!(
-            concat!(
-                "@preset p | source: builtin\n@track t\n",
-                "  @clip take [0 - 1]\n    - v | preset: p, transpose: 12st\n      C4 q\n",
-                "  @clip other [1 - 2]\n    - v | preset: p\n      G4 q\n",
-                "{}",
-            ),
+            r#"@preset p | source: builtin
+@clip take
+  - v | preset: p, transpose: 12st
+    @0 C4 q
+
+@clip other
+  - v | preset: p
+    @0 G4 q
+
+@track t
+  clip: take [0 - 1]
+  clip: other [1 - 2]
+{}"#,
             WARNING
         );
         let previous = OwnedEditSession::open(&text, Default::default()).unwrap();
         let proof = proof(&previous);
         let next = replace(&previous, "C4 q", "[D4 F4] q");
         let counted = crate::probe::scope();
-        let (report, _) = proof
-            .after_placement_edit(&previous, &next, 0, Some(0))
-            .unwrap();
+        let (report, _) = proof.after_clip_edit(&previous, &next, 0).unwrap();
         assert_eq!(counted.counts().validations, 0);
         assert_report(report, &next);
         assert!(
@@ -778,28 +850,16 @@ mod tests {
                 .after_placement_edit(&previous, &next, 0, None)
                 .is_none()
         );
-        assert!(
-            proof
-                .after_placement_edit(&previous, &next, 0, Some(1))
-                .is_none()
-        );
+        assert!(proof.after_clip_edit(&previous, &next, 1).is_none());
         let independent = OwnedEditSession::open(&text, Default::default()).unwrap();
-        assert!(
-            proof
-                .after_placement_edit(&independent, &next, 0, Some(0))
-                .is_none()
-        );
+        assert!(proof.after_clip_edit(&independent, &next, 0).is_none());
 
         for (from, to) in [
             ("C4 q", "C9 q"),
             ("preset: p, transpose", "preset: missing, transpose"),
         ] {
             let next = replace(&previous, from, to);
-            assert!(
-                proof
-                    .after_placement_edit(&previous, &next, 0, Some(0))
-                    .is_none()
-            );
+            assert!(proof.after_clip_edit(&previous, &next, 0).is_none());
             let cold = parse_document(next.text()).unwrap();
             assert!(
                 diagnostics(&cold)
@@ -878,6 +938,52 @@ mod tests {
         assert!(
             reader
                 .refresh_splice(at..at + "@bus utility".len(), "@bus renamed")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn sample_row_refresh_recomputes_only_its_overlaps_and_keeps_line_spans() {
+        let one = "  clip: a [0 - 4], name: keep";
+        let cut = "  clip: a [0 - 2], name: keep\n  clip: a [1 - 4]";
+        let source = format!(
+            "{NOTES}@clip a | sample: \"a.wav\"\n@track t\n{one}\n@track u\n  clip: a [0 - 2]\n  clip: a [1 - 3]\n{WARNING}"
+        );
+        let mut reader = OwnedEditSession::open(&source, Default::default()).unwrap();
+        let mut validation = proof(&reader);
+        for (before, after, overlaps) in [
+            (one, cut, 2),
+            ("@track t", "@track t | mute", 1),
+            ("@track t | mute", "@track t", 2),
+            (cut, one, 1),
+        ] {
+            let next = replace(&reader, before, after);
+            let work = crate::probe::scope();
+            let (report, updated) = validation
+                .after_placement_edit(&reader, &next, 0, None)
+                .unwrap();
+            assert_eq!(work.counts().validations, 0);
+            drop(work);
+            // A cold parser assigns different ordinals after a split. Compare
+            // against full diagnostics on this reader's sparse identity table.
+            let doc = next.document(next.text()).unwrap();
+            let full = diagnostics(&doc);
+            assert_eq!(report.findings, full.findings);
+            assert_eq!(
+                report
+                    .findings
+                    .iter()
+                    .filter(|f| matches!(f.kind, FindingKind::PlacementOverlap { .. }))
+                    .count(),
+                overlaps
+            );
+            validation = updated;
+            reader = next;
+        }
+        let start = reader.text().find(one).unwrap();
+        assert!(
+            reader
+                .refresh_splice(start..start + one.len(), &cut.replace("keep", "changed"))
                 .is_none()
         );
     }

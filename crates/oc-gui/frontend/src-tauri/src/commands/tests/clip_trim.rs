@@ -23,13 +23,15 @@ const SONG: &str = r#"@preset keys | source: builtin, plugin: "builtin.open_synt
 @clip fade | automation: clip(line).voice.mix.vol
   @0 50%
   @2 25%
+@clip take | sample: "take.wav"
+
 @track row
   clip: line [0 - 4], name: first
   clip: line [4 - 8], name: second
 @track lanes
   clip: fade [0 - 4]
 @track audio
-  @clip take [0 - 8], offset: 1s | sample: "take.wav"
+  clip: take [0 - 8], offset: 1s
 "#;
 
 fn write_wav(path: &std::path::Path) {

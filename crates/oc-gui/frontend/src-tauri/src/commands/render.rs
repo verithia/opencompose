@@ -23,7 +23,7 @@ use crate::state::{AppState, AudioExport, ExportAdmission, clip_document::RouteF
 mod range_clock;
 mod range_files;
 mod range_rows;
-use range_rows::RangeRows;
+use range_rows::{RangeRows, RangeSource};
 
 use super::audition_scratch::ScratchRender;
 use super::plugin_host::{collect_plugin_render_warnings, ensure_clap_instances_ready};
@@ -288,6 +288,7 @@ pub(crate) struct OfflinePluginSnapshot {
     project: Option<Project>,
     prepared_master: Option<(u64, Arc<Project>)>,
     rows: Option<RangeRows>,
+    missing_sfz_samples: Vec<oc_engine::authored_routes::MissingSfzSample>,
     stem_groups: Option<StemGroups>,
     sample_rate: u32,
     device_rate: u32,
@@ -323,12 +324,13 @@ pub(crate) fn fork_offline_plugin_instances(
         state,
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
         None,
-        OfflinePurpose::Export(ExportScope::Mix),
+        OfflinePurpose::ScoreBounce,
     )
 }
 
 enum OfflinePurpose<'a> {
     Export(ExportScope),
+    ScoreBounce,
     Window {
         request: &'a RangeRequest,
         filter: Option<&'a RangeFilter>,
@@ -345,8 +347,11 @@ pub(crate) fn eager_audition_score(
     if !project.native_output_probes().ok()?.is_empty() {
         return None;
     }
-    let (score, _) = RangeRows::lower(
-        project,
+    let (score, _, _) = RangeRows::lower(
+        RangeSource {
+            project,
+            session: None,
+        },
         &RangeRequest::default(),
         None,
         sample_rate,
@@ -369,9 +374,35 @@ fn fork_offline_plugin_instances_with_cancel(
     if !warnings.is_empty() {
         return Err(warnings.join("; "));
     }
-    let (mut snapshot, plans, authored) = {
+    let (mut snapshot, plans, authored, session) = {
         let inner = state.lock_inner();
+        if let OfflinePurpose::Window {
+            filter: Some(filter),
+            ..
+        } = purpose
+            && filter.resolved_on.is_some_and(|base| !base.matches(&inner))
+        {
+            return Err(
+                "The project changed during selector resolution. Resolve the window again.".into(),
+            );
+        }
         let authored = RouteFactsSource::capture(&inner);
+        // Preserve declared native timing for synchronized evidence. Normal
+        // previews keep the device clock and its matching eager cache.
+        let sample_rate = match purpose {
+            OfflinePurpose::Window {
+                synchronized,
+                request,
+                filter,
+                ..
+            } if synchronized
+                || request.tap_count() != 0
+                || filter.is_some_and(|f| f.tap.is_some()) =>
+            {
+                sample_rate.or_else(|| inner.project.properties.export.and_then(|e| e.sample_rate))
+            }
+            _ => sample_rate,
+        };
         let prepared_master = if authored.is_some()
             && sample_rate.is_none()
             && matches!(
@@ -418,6 +449,7 @@ fn fork_offline_plugin_instances_with_cancel(
                 project: None,
                 prepared_master,
                 rows: None,
+                missing_sfz_samples: Vec::new(),
                 stem_groups: None,
                 sample_rate: sample_rate.unwrap_or(inner.audio.sample_rate),
                 device_rate: inner.audio.sample_rate,
@@ -429,12 +461,14 @@ fn fork_offline_plugin_instances_with_cancel(
             },
             plans,
             authored,
+            inner.authored.as_ref().and_then(|d| d.session.clone()),
         )
     };
     oc_engine::encode::validate_sample_rate(snapshot.sample_rate)?;
     if let Some(source) = authored {
         let root = snapshot.media.root();
         let project = source.project();
+        let mut selection = None;
         let full_facts = || source.prepare(state, snapshot.sample_rate, root);
         snapshot.project = match purpose {
             OfflinePurpose::Window {
@@ -456,8 +490,11 @@ fn fork_offline_plugin_instances_with_cancel(
                     None
                 } else {
                     snapshot.prepared_master = None;
-                    let (score, rows) = RangeRows::lower(
-                        project,
+                    let (score, rows, plan) = RangeRows::lower(
+                        RangeSource {
+                            project,
+                            session: session.as_ref(),
+                        },
                         request,
                         filter,
                         snapshot.sample_rate,
@@ -465,11 +502,12 @@ fn fork_offline_plugin_instances_with_cancel(
                         synchronized,
                         || facts.map_or_else(full_facts, Ok),
                     )?;
+                    selection = plan;
                     snapshot.rows = Some(rows);
                     Some(score)
                 }
             }
-            OfflinePurpose::Export(ExportScope::Mix) => Some(
+            OfflinePurpose::Export(ExportScope::Mix) | OfflinePurpose::ScoreBounce => Some(
                 project
                     .lower_with_capabilities(ScorePurpose::Playback, full_facts()?.as_ref())
                     .map_err(|error| error.to_string())?,
@@ -481,6 +519,15 @@ fn fork_offline_plugin_instances_with_cancel(
                 Some(score)
             }
         };
+        // Resolve SFZ files on the worker with the exact main and detector
+        // scope. validate() below rejects a superseded snapshot.
+        if !matches!(purpose, OfflinePurpose::ScoreBounce) {
+            snapshot.missing_sfz_samples = oc_engine::authored_routes::missing_sfz_samples_in(
+                project,
+                root,
+                selection.as_ref(),
+            )?;
+        }
     }
     if let Some(score) = snapshot.project.as_ref().or_else(|| {
         snapshot
@@ -489,6 +536,13 @@ fn fork_offline_plugin_instances_with_cancel(
             .map(|(_, score)| score.as_ref())
     }) {
         snapshot.media.for_score(score)?;
+        // Authored documents have no score-side editor instances to fork.
+        // Only the selected score knows the names of the rendered owners.
+        snapshot.instances = oc_engine::render_cache::load_project_clap_instances(
+            score,
+            snapshot.sample_rate,
+            Some(&snapshot.native_job.cancel_token()),
+        )?;
     }
     for (name, plan) in plans {
         snapshot.instances.insert(name, plan.execute_on_main()?);
@@ -529,21 +583,16 @@ pub(super) fn capture_export_snapshot(
     let plugins = plugins?;
     let mut inner = state.lock_inner();
     plugins.validate(&inner)?;
-    if let Some(authored) = inner.authored.as_ref() {
-        let missing = oc_engine::authored_routes::missing_sfz_samples(
-            &authored.project,
-            plugins.media.root(),
-        )?;
-        if !missing.is_empty() {
-            return Err(ExportError::Failed(format!(
-                "SFZ sampler resource preflight failed:\n{}",
-                missing
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            )));
-        }
+    if !plugins.missing_sfz_samples.is_empty() {
+        return Err(ExportError::Failed(format!(
+            "SFZ sampler resource preflight failed:\n{}",
+            plugins
+                .missing_sfz_samples
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        )));
     }
     let mut project = plugins.project.unwrap_or_else(|| inner.project.clone());
     overrides.apply_to(&mut project)?;
@@ -735,7 +784,7 @@ impl StagedRender {
         self.pending.publish(&self.output)?;
         if self.cache.retains_range_audio() {
             state.store_range_cache_locked(
-                self.content_epoch,
+                crate::commands::DocumentBase::capture(&inner),
                 self.spec.sample_rate,
                 None,
                 self.cache,
@@ -1551,8 +1600,19 @@ pub struct RangeStemFile {
     pub pre_encode: RangeEncodingReport,
 }
 
+#[derive(Debug, Serialize)]
+pub struct RangeSignalFile {
+    pub(crate) tap: crate::render_clock::RenderTap,
+    pub target: String,
+    pub path: String,
+    pub pre_encode: RangeEncodingReport,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RangeRequest {
+    /// Authored names, resolved to the matching fader stages during lowering.
+    pub capture_buses: Vec<String>,
+    pub capture_detectors: Vec<String>,
     pub start_s: Option<f64>,
     pub end_s: Option<f64>,
     pub start_bar: Option<u32>,
@@ -1563,10 +1623,19 @@ pub struct RangeRequest {
     pub float_wav: bool,
 }
 
+impl RangeRequest {
+    fn tap_count(&self) -> usize {
+        self.capture_buses.len() + self.capture_detectors.len()
+    }
+}
+
 /// Optional target-isolation and dry-signal overrides for [`audition_range`].
 /// Kept separate from [`RangeRequest`] so existing callers stay unchanged.
 #[derive(Debug, Clone, Default)]
 pub struct RangeFilter {
+    pub(crate) resolved_on: Option<super::DocumentBase>,
+    pub(crate) tap: Option<oc_dsl::authored::lowering::contributions::OutputTap>,
+    pub(crate) signal_selector: Option<String>,
     pub exclude_tracks: Option<Vec<usize>>,
     pub clip_id: Option<u64>,
     pub placement_id: Option<u64>,
@@ -1576,7 +1645,7 @@ pub struct RangeFilter {
 }
 
 impl RangeFilter {
-    pub(super) fn is_targeted(&self) -> bool {
+    pub(crate) fn is_targeted(&self) -> bool {
         self.clip_id.is_some()
             || self.placement_id.is_some()
             || self.instrument_id.is_some()
@@ -1602,6 +1671,8 @@ pub struct RangeRenderResult {
     pub duration_s: f64,
     pub tracks: Vec<usize>,
     pub stems: Vec<RangeStemFile>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub signal_stems: Vec<RangeSignalFile>,
     pub pre_encode: RangeEncodingReport,
     /// True when a qualified complete or bounded cached timeline answers the
     /// request without re-synthesising a source.
@@ -1625,6 +1696,10 @@ pub struct RangeRenderResult {
 /// The original output and the conversation's compressed copy may differ.
 #[derive(Debug, Serialize)]
 pub struct ClipEvidence {
+    /// The authored address, never a generated score node or file path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signal_selector: Option<String>,
+    project_id: String,
     revision: u64,
     content_epoch: u64,
     provisional: bool,
@@ -1634,7 +1709,12 @@ pub struct ClipEvidence {
 
 /// Resolve a seconds pair or a notated bar pair (`end_bar` exclusive) through
 /// the project clock; section repeats are not unrolled, so use seconds for those.
-fn range_seconds(project: &ast::Project, request: &RangeRequest) -> Result<(f64, f64), String> {
+fn range_seconds(
+    project: &ast::Project,
+    authored: Option<&crate::state::clip_document::ClipDocument>,
+    request: &RangeRequest,
+    filter: Option<&RangeFilter>,
+) -> Result<(f64, f64), String> {
     match (
         request.start_s,
         request.end_s,
@@ -1655,6 +1735,26 @@ fn range_seconds(project: &ast::Project, request: &RangeRequest) -> Result<(f64,
             let end =
                 clock.seconds_at_quarter(clock.quarter_notes_at(&BarBeat::new(end_bar, 1, 0))?)?;
             Ok((start, end))
+        }
+        (None, None, None, None) => {
+            let (Some(document), Some(id)) = (authored, filter.and_then(|f| f.placement_id)) else {
+                return Err("provide start/end seconds or start_bar/end_bar, not both".into());
+            };
+            let (row, slot) = crate::state::clip_document::ClipSession::placement_slot(
+                document.session.as_ref(),
+                &document.project,
+                oc_dsl::authored::PlacementId(id),
+            )
+            .ok_or_else(|| format!("placement:{id} not found"))?;
+            let invalid = || format!("placement:{id} has no valid time window");
+            let clock = document.project.prepared_clock().ok_or_else(invalid)?;
+            let (start, end) = clock
+                .placement_window(&document.project.tracks[row].placements[slot])
+                .ok_or_else(invalid)?;
+            Ok((
+                clock.seconds_at(start).ok_or_else(invalid)?,
+                clock.seconds_at(end).ok_or_else(invalid)?,
+            ))
         }
         _ => Err("provide start/end seconds or start_bar/end_bar, not both".into()),
     }
@@ -1684,6 +1784,7 @@ pub fn render_range_for_agent(
     render_range_for_agent_filtered(output_path, request, None, bus, state, false)
 }
 
+#[cfg(test)]
 pub fn render_range_for_agent_filtered(
     output_path: String,
     request: RangeRequest,
@@ -1692,34 +1793,40 @@ pub fn render_range_for_agent_filtered(
     state: &AppState,
     require_canonical_output: bool,
 ) -> Result<RangeRenderResult, String> {
+    render_range_for_agent_controlled(
+        output_path,
+        request,
+        filter,
+        bus,
+        state,
+        RangeRenderControl {
+            require_canonical_output,
+            ..Default::default()
+        },
+    )
+}
+
+type PublicationCheck<'a> = &'a dyn Fn(&crate::state::AppStateInner) -> Result<(), String>;
+
+#[derive(Default)]
+pub(crate) struct RangeRenderControl<'a> {
+    pub require_canonical_output: bool,
+    pub cancellation: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub before_publish: Option<PublicationCheck<'a>>,
+}
+
+pub(crate) fn render_range_for_agent_controlled(
+    output_path: String,
+    request: RangeRequest,
+    filter: Option<&RangeFilter>,
+    bus: Option<String>,
+    state: &AppState,
+    control: RangeRenderControl<'_>,
+) -> Result<RangeRenderResult, String> {
     let (revision, window_s, bar_s) = {
         let inner = state.lock_inner();
-        let (start, end) = if request.start_s.is_none()
-            && request.end_s.is_none()
-            && request.start_bar.is_none()
-            && request.end_bar.is_none()
-            && let Some(placement_id) = filter.and_then(|f| f.placement_id)
-            && let Some(authored) = inner.authored.as_ref()
-        {
-            let placement = authored
-                .project
-                .tracks
-                .iter()
-                .flat_map(|t| &t.placements)
-                .find(|p| p.id.0 == placement_id)
-                .ok_or_else(|| format!("placement:{placement_id} not found"))?;
-            let (start_q, end_q) = authored
-                .project
-                .placement_window(placement)
-                .ok_or_else(|| format!("placement:{placement_id} has no valid time window"))?;
-            let clock = ProjectClock::new(&authored.project.properties())?;
-            (
-                clock.seconds_at_quarter(start_q.to_f64())?,
-                clock.seconds_at_quarter(end_q.to_f64())?,
-            )
-        } else {
-            range_seconds(&inner.project, &request)?
-        };
+        let (start, end) =
+            range_seconds(&inner.project, inner.authored.as_ref(), &request, filter)?;
         (inner.revision, end - start, bar_seconds(&inner.project))
     };
     state.window_guard().admit(revision, window_s, bar_s)?;
@@ -1729,10 +1836,10 @@ pub fn render_range_for_agent_filtered(
         filter,
         bus.as_deref(),
         state,
-        None,
-        require_canonical_output,
+        control.cancellation,
+        control.require_canonical_output,
     )?
-    .publish(false)?
+    .publish_checked(false, control.before_publish)?
     .rendered)
 }
 
@@ -1777,15 +1884,33 @@ struct StagedWindow<'a> {
 struct PublishedWindow {
     rendered: RangeRenderResult,
     source_render: Option<String>,
+    source_render_sha256: Option<String>,
     source_render_unavailable: bool,
 }
 
 impl StagedWindow<'_> {
-    fn publish(mut self, archive_handoff: bool) -> Result<PublishedWindow, String> {
+    fn publish(self, archive_handoff: bool) -> Result<PublishedWindow, String> {
+        self.publish_checked(archive_handoff, None)
+    }
+
+    fn publish_checked(
+        mut self,
+        archive_handoff: bool,
+        before_publish: Option<PublicationCheck<'_>>,
+    ) -> Result<PublishedWindow, String> {
         // Prepare the immutable archive copy before the same commit decision
         // as the explicit output. An implicit audition already owns its copy.
         let source = if archive_handoff && matches!(self.output, RangeOutput::Files(_)) {
-            stage_audition_source(&self.samples, self.rendered.sample_rate, &self.grid).map(Some)
+            stage_audition_source(&self.samples, self.rendered.sample_rate, &self.grid).map(
+                |scratch| {
+                    let digest = self
+                        .rendered
+                        .clip_evidence
+                        .as_ref()
+                        .and_then(|_| crate::project_data::content_sha256(scratch.path()));
+                    Some((scratch, digest))
+                },
+            )
         } else {
             Ok(None)
         };
@@ -1805,21 +1930,35 @@ impl StagedWindow<'_> {
         {
             return Err("The project changed during rendering. Render the new revision.".into());
         }
+        if let Some(check) = before_publish {
+            check(&inner)?;
+        }
         let retained = match self.output {
             RangeOutput::Scratch(scratch) => {
                 let path = scratch.publish(archive_handoff)?;
                 self.rendered.path = path.display().to_string();
-                Ok(archive_handoff.then_some(path))
+                Ok(archive_handoff.then(|| {
+                    let digest = self
+                        .rendered
+                        .clip_evidence
+                        .as_ref()
+                        .and_then(|evidence| evidence.output_sha256.clone());
+                    (path, digest)
+                }))
             }
             RangeOutput::Files(ref mut files) => {
                 files.publish()?;
-                source.and_then(|source| source.map(|scratch| scratch.publish(true)).transpose())
+                source.and_then(|source| {
+                    source
+                        .map(|(scratch, digest)| scratch.publish(true).map(|path| (path, digest)))
+                        .transpose()
+                })
             }
         };
         inner.eager.worker.remember_ready_media(&mut self.cache);
         if cache_ready && self.cacheable {
             self.state.store_range_cache_locked(
-                self.epoch,
+                crate::commands::DocumentBase::capture(&inner),
                 self.rendered.sample_rate,
                 self.row_key,
                 self.cache,
@@ -1832,16 +1971,18 @@ impl StagedWindow<'_> {
                 .heard(self.rendered.start_s, self.rendered.end_s, self.eager_hit);
         }
         drop(inner);
-        let (source_render, source_render_unavailable) = match retained {
-            Ok(path) => (path.map(|path| path.display().to_string()), false),
+        let (source_render, source_render_sha256, source_render_unavailable) = match retained {
+            Ok(Some((path, digest))) => (Some(path.display().to_string()), digest, false),
+            Ok(None) => (None, None, false),
             Err(error) => {
                 log::warn!("audition source handoff unavailable: {error}");
-                (None, true)
+                (None, None, true)
             }
         };
         Ok(PublishedWindow {
             rendered: self.rendered,
             source_render,
+            source_render_sha256,
             source_render_unavailable,
         })
     }
@@ -1882,7 +2023,7 @@ fn stage_window<'a>(
 
 fn stage_window_filtered<'a>(
     output_path: Option<String>,
-    request: RangeRequest,
+    mut request: RangeRequest,
     filter: Option<&RangeFilter>,
     bus: Option<&str>,
     state: &'a AppState,
@@ -1935,6 +2076,23 @@ fn stage_window_filtered<'a>(
         && filter.is_none_or(|filter| {
             !filter.is_targeted() && !filter.dry && filter.exclude_tracks.is_none()
         });
+    if request.tap_count() > 0 {
+        if !synchronize {
+            return Err("Capturing buses or detectors requires full-mix float WAV stems with no isolation or dry filter".into());
+        }
+        if request.tap_count() > crate::render_clock::MAX_EXPLICIT_TAPS
+            || request.capture_buses.iter().enumerate().any(|(i, name)| {
+                name.trim().is_empty() || request.capture_buses[..i].contains(name)
+            })
+        {
+            return Err("Choose up to 16 distinct nonempty bus and detector targets".into());
+        }
+    }
+    // Both single-return audition and simultaneous export resolve the authored
+    // bus to its post-fader stage in the same captured document.
+    if let Some(name) = bus {
+        request.capture_buses.push(name.to_owned());
+    }
     let plugins = fork_offline_plugin_instances_with_cancel(
         state,
         cancellation.unwrap_or_default(),
@@ -1953,22 +2111,16 @@ fn stage_window_filtered<'a>(
         soundfont_path,
         resource_root,
         mut instances,
-        epoch,
+        range_base,
         eager_revision,
-        mut evidence,
+        publication,
         start,
         end,
         missing_sfz_samples,
-        project_id,
     ) = {
         let inner = state.lock_inner();
         plugins.validate(&inner)?;
-        let missing_sfz_samples = if let Some(authored) = inner.authored.as_ref() {
-            oc_engine::authored_routes::missing_sfz_samples(&authored.project, plugins.media.root())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let missing_sfz_samples = plugins.missing_sfz_samples;
         let project = plugins
             .prepared_master
             .as_ref()
@@ -1985,32 +2137,7 @@ fn stage_window_filtered<'a>(
                 return Err(format!("track {index} out of range"));
             }
         }
-        let (start, end) = if request.start_s.is_none()
-            && request.end_s.is_none()
-            && request.start_bar.is_none()
-            && request.end_bar.is_none()
-            && let Some(placement_id) = filter.and_then(|f| f.placement_id)
-            && let Some(authored) = inner.authored.as_ref()
-        {
-            let placement = authored
-                .project
-                .tracks
-                .iter()
-                .flat_map(|t| &t.placements)
-                .find(|p| p.id.0 == placement_id)
-                .ok_or_else(|| format!("placement:{placement_id} not found"))?;
-            let (start_q, end_q) = authored
-                .project
-                .placement_window(placement)
-                .ok_or_else(|| format!("placement:{placement_id} has no valid time window"))?;
-            let clock = ProjectClock::new(&project.properties)?;
-            (
-                clock.seconds_at_quarter(start_q.to_f64())?,
-                clock.seconds_at_quarter(end_q.to_f64())?,
-            )
-        } else {
-            range_seconds(&project, &request)?
-        };
+        let (start, end) = range_seconds(&project, inner.authored.as_ref(), &request, filter)?;
         let instances = plugins.instances;
         let resource_root = plugins.media;
         (
@@ -2019,22 +2146,42 @@ fn stage_window_filtered<'a>(
             inner.audio.soundfont_path.clone().unwrap_or_default(),
             resource_root,
             instances,
-            inner.content_epoch,
+            crate::commands::DocumentBase::capture(&inner),
             (prepare_master && inner.can_prepare_audition()).then(|| inner.eager.revision()),
-            inner.authored.as_ref().map(|_| ClipEvidence {
-                revision: inner.revision,
-                content_epoch: inner.content_epoch,
-                provisional: inner.transaction.is_some(),
-                dsl_sha: crate::ai::sessions::dsl_digest(&inner.dsl_source),
-                output_sha256: None,
+            inner.authored.as_ref().map(|_| {
+                (
+                    crate::state::clip_document::EditSource::capture(&inner),
+                    crate::render_clock::document_id(&inner),
+                    inner.revision,
+                    inner.content_epoch,
+                    inner.transaction.is_some(),
+                )
             }),
             start,
             end,
             missing_sfz_samples,
-            (synchronize && inner.authored.is_some())
-                .then(|| crate::render_clock::document_id(&inner)),
         )
     };
+
+    let epoch = range_base.content_epoch;
+    // Hash the captured publication outside the state lock. The indexed
+    // reader caches its file digest across auditions of this revision.
+    let mut evidence =
+        if let Some((text, project_id, revision, content_epoch, provisional)) = publication {
+            Some(ClipEvidence {
+                signal_selector: filter.and_then(|f| f.signal_selector.clone()),
+                project_id,
+                revision,
+                content_epoch,
+                provisional,
+                dsl_sha: text
+                    .source_sha256()
+                    .ok_or("Cannot fingerprint audition source")?,
+                output_sha256: None,
+            })
+        } else {
+            None
+        };
 
     if !start.is_finite() || !end.is_finite() || start < 0.0 {
         return Err("range start/end must be finite and start >= 0".into());
@@ -2109,7 +2256,24 @@ fn stage_window_filtered<'a>(
     // A bus tap renders the master path too, then writes one bus return. The
     // graph is never muted: a sidechain key on another track must keep
     // ducking the return that is being observed.
-    let tapped_bus = bus;
+    let signal_taps = plugins
+        .rows
+        .as_ref()
+        .map(|rows| rows.signal_taps.as_slice())
+        .unwrap_or_default();
+    use oc_dsl::authored::lowering::contributions::TapNode;
+    let row_tap = plugins.rows.as_ref().and_then(|rows| rows.row_tap.as_ref());
+    let tapped_bus = match row_tap {
+        Some(TapNode::Bus(slot)) => Some(
+            project
+                .buses
+                .get(*slot)
+                .ok_or("Missing selected insert stage")?
+                .name
+                .as_str(),
+        ),
+        _ => bus.map(|name| signal_taps.first().map_or(name, |tap| tap.node.as_str())),
+    };
     if let Some(bus) = tapped_bus
         && !project.buses.iter().any(|candidate| candidate.name == bus)
     {
@@ -2120,7 +2284,15 @@ fn stage_window_filtered<'a>(
         .as_ref()
         .and_then(RangeRows::cache_key)
         .map(<[_]>::to_vec);
-    let cacheable = project_id.is_none() && !filter.is_some_and(|f| f.dry || f.is_targeted());
+    let capture_clock = synchronize && evidence.is_some();
+    if bus.is_none()
+        && request.tap_count() > 0
+        && (!capture_clock || signal_taps.len() != request.tap_count())
+    {
+        return Err("Synchronized bus capture requires an authored clip project".into());
+    }
+    let cacheable =
+        !capture_clock && !filter.is_some_and(|f| f.dry || f.is_targeted() || f.tap.is_some());
     let range = RangeRenderRequest {
         start_sample,
         end_sample,
@@ -2142,18 +2314,16 @@ fn stage_window_filtered<'a>(
         )
     });
     let eager_hit = prepared.is_some();
+    let mut signals = Vec::new();
     let (mut rendered, mut cache, render_guard, timing) = if let Some(rendered) = prepared {
         (rendered, RenderCache::new(), None, None)
     } else {
         let render_guard = state.lock_range_render();
         let mut cache = if cacheable {
-            state.take_range_cache(epoch, sample_rate, row_key.as_deref())
+            state.take_range_cache(range_base, sample_rate, row_key.as_deref())
         } else {
             RenderCache::new()
         };
-        if tapped_bus.is_some() {
-            cache.capture_export_stems();
-        }
         cache.set_worker_options(crate::gui_settings::load().worker_options());
         cache.set_resource_root(root);
         if let Some(revision) = eager_revision
@@ -2162,20 +2332,74 @@ fn stage_window_filtered<'a>(
             state.eager.capture_ready_media(revision, &mut cache);
         }
         cache.set_cancel_token(cancel.clone());
+        // Plain stem bundles retain the offline file origin. A listening
+        // window or a clocked capture addresses authored project frames.
+        use oc_engine::render_cache::RangeOrigin;
+        cache.set_range_origin(if request.stems && !capture_clock && tapped_bus.is_none() {
+            RangeOrigin::OfflineFile
+        } else {
+            RangeOrigin::Project
+        });
         // An export can leave an explicit arrangement floor on this cache.
         cache.set_minimum_duration(0.0)?;
         cache.set_pre_roll_seconds(request.pre_roll.unwrap_or(0.0))?;
-        let (rendered, timing) = if project_id.is_some() {
-            let (rendered, timing, tracks) = cache.render_synchronized_range(
+        let (rendered, timing) = if let Some(TapNode::Physical(index)) = row_tap {
+            let audio = cache.render_track_tap_range(
                 &project,
                 &soundfont_path,
                 sample_rate,
                 &mut instances,
-                range,
+                *index,
+                start_sample,
+                end_sample,
             )?;
-            (rendered, Some((timing, tracks)))
+            (
+                oc_engine::render_cache::RangeRenderOutput {
+                    frames: audio.len() / 2,
+                    audio,
+                    sample_rate,
+                    stems: Vec::new(),
+                    tracks: vec![*index],
+                    cache_hit: false,
+                    audition_start: None,
+                    window: None,
+                },
+                None,
+            )
+        } else if capture_clock || tapped_bus.is_some() {
+            // Read a single return on the same compensated clock as a retained
+            // capture. Only the latter publishes a manifest and extra files.
+            let names = match tapped_bus {
+                Some(name) => vec![name.to_owned()],
+                None => signal_taps.iter().map(|tap| tap.node.clone()).collect(),
+            };
+            let (mut rendered, timing, tracks, mut captured) = cache
+                .render_synchronized_range_with_buses(
+                    &project,
+                    &soundfont_path,
+                    sample_rate,
+                    &mut instances,
+                    range,
+                    &names,
+                )?;
+            if captured.len() != names.len()
+                || captured
+                    .iter()
+                    .zip(&names)
+                    .any(|((node, data), name)| node != name || data.len() != rendered.audio.len())
+            {
+                return Err("The synchronized bus taps do not match the requested window".into());
+            }
+            if tapped_bus.is_some() {
+                let (_, audio) = captured.pop().ok_or("Missing synchronized bus return")?;
+                rendered.audio = audio;
+                (rendered, None)
+            } else {
+                signals = captured;
+                (rendered, Some((timing, tracks)))
+            }
         } else {
-            let render = if scratch_bytes.is_some() && tapped_bus.is_none() {
+            let render = if scratch_bytes.is_some() {
                 RenderCache::render_audition_range
             } else {
                 RenderCache::render_range
@@ -2195,8 +2419,13 @@ fn stage_window_filtered<'a>(
     if cancel.is_cancelled() {
         return Err(oc_engine::render_cancel::CANCELLED_MESSAGE.into());
     }
-    let mut clock = match (project_id, timing, evidence.as_ref(), plugins.rows.as_ref()) {
-        (Some(project_id), Some((timing, tracks)), Some(evidence), Some(rows)) => {
+    let mut clock = match (
+        capture_clock,
+        timing,
+        evidence.as_ref(),
+        plugins.rows.as_ref(),
+    ) {
+        (true, Some((timing, tracks)), Some(evidence), Some(rows)) => {
             use crate::render_clock::{FrameSpan, RenderClock};
             let span = FrameSpan {
                 start_frame: start_sample,
@@ -2209,10 +2438,13 @@ fn stage_window_filtered<'a>(
             Some(range_clock::ClockWriter::new(
                 RenderClock {
                     capture_id: crate::autosave::new_session_id(),
-                    project_id,
+                    project_id: evidence.project_id.clone(),
                     revision: evidence.revision,
                     content_epoch: evidence.content_epoch,
                     dsl_sha: evidence.dsl_sha.clone(),
+                    musical_clock_sha256: Some(crate::render_clock::musical_clock_id(
+                        &project.properties,
+                    )?),
                     provisional: evidence.provisional,
                     dependency_scope: range_clock::dependency_scope(&project),
                     sample_rate,
@@ -2232,16 +2464,14 @@ fn stage_window_filtered<'a>(
                 sources,
             ))
         }
-        (None, None, _, _) => None,
+        (false, None, _, _) => None,
         _ => return Err("Missing synchronized render provenance".into()),
     };
-    if let Some(rows) = plugins.rows {
+    let mut signal_taps = Vec::new();
+    if let Some(mut rows) = plugins.rows {
+        signal_taps = std::mem::take(&mut rows.signal_taps);
         rows.publish(&mut rendered)?;
     }
-    let tapped = match tapped_bus {
-        Some(bus) => Some(cache.captured_bus_range(bus, start_sample, rendered.frames)?),
-        None => None,
-    };
     cache.clear_render_controls();
     let grid = crate::render_grid::RenderGrid::from_properties(&project.properties);
     let (mut destination, staged) = match (output_path.as_deref(), output_files, scratch_bytes) {
@@ -2258,7 +2488,7 @@ fn stage_window_filtered<'a>(
         _ => return Err("Missing range output path".into()),
     };
     let output = output_path.as_deref().map(Path::new).unwrap_or(&staged);
-    let audio = tapped.as_deref().unwrap_or(&rendered.audio);
+    let audio = &rendered.audio;
     let pre_encode = RangeEncodingReport::from(oc_engine::encode::encode_to_file(
         &staged,
         &export_spec,
@@ -2268,7 +2498,7 @@ fn stage_window_filtered<'a>(
     let synchronized_hash =
         if let (Some(clock), RangeOutput::Files(files)) = (&mut clock, &mut destination) {
             Some(clock.record(
-                None,
+                range_clock::Signal::Master,
                 output,
                 &staged,
                 pre_encode.peak_dbfs.is_none(),
@@ -2283,12 +2513,10 @@ fn stage_window_filtered<'a>(
             synchronized_hash.or_else(|| crate::project_data::content_sha256(&staged));
     }
 
-    let mut stem_files = Vec::new();
-    for (index, name, buffer) in &rendered.stems {
-        if !rendered.tracks.contains(index) {
-            continue;
-        }
-        let path = stem_path(output, *index, name);
+    let mut write_stem = |path: &Path,
+                          buffer: &[f32],
+                          signal: range_clock::Signal<'_>|
+     -> Result<RangeEncodingReport, String> {
         let mut stem_spec = export_spec.with_dither_seed(oc_engine::encode::seed_for_name(
             export_spec.wav.dither_seed,
             path.file_name()
@@ -2303,7 +2531,7 @@ fn stage_window_filtered<'a>(
             return Err("Stems require an explicit output path".into());
         };
         files.check()?;
-        let staged_stem = files.stage(&path);
+        let staged_stem = files.stage(path);
         let pre_encode = RangeEncodingReport::from(oc_engine::encode::encode_to_file(
             &staged_stem,
             &stem_spec,
@@ -2312,21 +2540,42 @@ fn stage_window_filtered<'a>(
         crate::render_grid::write(&staged_stem, &grid);
         if let Some(clock) = &mut clock {
             clock.record(
-                Some(*index),
-                &path,
+                signal,
+                path,
                 &staged_stem,
                 pre_encode.peak_dbfs.is_none(),
                 files,
                 &cancel,
             )?;
         }
+        Ok(pre_encode)
+    };
+    let mut stem_files = Vec::new();
+    for (index, name, buffer) in &rendered.stems {
+        if !rendered.tracks.contains(index) {
+            continue;
+        }
+        let path = stem_path(output, *index, name);
+        let pre_encode = write_stem(&path, buffer, range_clock::Signal::Track(*index))?;
         stem_files.push(RangeStemFile {
             track_index: *index,
             name: name.clone(),
             path: path.display().to_string(),
-            frames: buffer.len() / usize::from(stem_spec.channels),
-            sample_rate: stem_spec.sample_rate,
-            channels: stem_spec.channels,
+            frames: buffer.len() / usize::from(export_spec.channels),
+            sample_rate: export_spec.sample_rate,
+            channels: export_spec.channels,
+            pre_encode,
+        });
+    }
+    let mut signal_stems = Vec::new();
+    for (index, (tap, (_, buffer))) in signal_taps.iter().zip(&signals).enumerate() {
+        // Keep user names out of filenames and distinguish these from track stems.
+        let path = output.with_extension(format!("tap-{index:02}.wav"));
+        let pre_encode = write_stem(&path, buffer, range_clock::Signal::Explicit(tap))?;
+        signal_stems.push(RangeSignalFile {
+            tap: tap.kind,
+            target: tap.target.clone(),
+            path: path.display().to_string(),
             pre_encode,
         });
     }
@@ -2353,6 +2602,7 @@ fn stage_window_filtered<'a>(
             duration_s: rendered.frames as f64 / f64::from(sample_rate),
             tracks: rendered.tracks.clone(),
             stems: stem_files,
+            signal_stems,
             pre_encode,
             cache_hit: rendered.cache_hit,
             audition_start_s: rendered
@@ -2364,11 +2614,11 @@ fn stage_window_filtered<'a>(
                 oc_engine::render_cache::RangeWindowPath::Cold => "cold",
                 oc_engine::render_cache::RangeWindowPath::Silent => "silent",
             }),
-            bus: tapped_bus.map(str::to_owned),
+            bus: bus.map(str::to_owned),
             partial_render: !missing_sfz_samples.is_empty(),
             missing_sfz_samples,
         },
-        samples: tapped.unwrap_or(rendered.audio),
+        samples: rendered.audio,
         output: destination,
         grid,
         revision: plugins.revision,
@@ -2390,12 +2640,8 @@ fn stage_window_filtered<'a>(
 // Audition: a listen-only clip for the agent
 // ============================================================================
 
-/// Inline listening clips are mono 16 kHz because that is what the provider's
-/// audio pipeline keeps: its documentation states that multi-channel audio is
-/// combined to a single channel and the resolution is downsampled, and that a
-/// second of audio costs 32 tokens. A higher rate or a second channel would be
-/// discarded upstream, so the clip is prepared the same way and only the bytes
-/// that survive are sent. The full-rate render stays beside it in `path`.
+/// Lightweight local file preview. Agent tools take their delivery rate
+/// from the active audio input profile or the external client's request.
 pub const AUDITION_SAMPLE_RATE: u32 = 16_000;
 /// Base64 inflates by 4/3; 2 MiB keeps one clip inside the inline budget.
 pub const AUDITION_MAX_BASE64_BYTES: usize = 2 * 1024 * 1024;
@@ -2441,6 +2687,9 @@ pub struct AuditionRangeResult {
     /// Immutable full-rate source reserved for the conversation archive.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_render: Option<String>,
+    /// Digest of the immutable archive handoff, independent of the export format.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_render_sha256: Option<String>,
     #[serde(skip_serializing_if = "is_false")]
     pub source_render_unavailable: bool,
     pub start_s: f64,
@@ -2545,6 +2794,7 @@ fn audition_range_with_handoff(
     let PublishedWindow {
         rendered,
         source_render,
+        source_render_sha256,
         source_render_unavailable,
     } = staged.publish(archive_handoff)?;
     let duration_s = clip.len() as f64 / (f64::from(target_rate) * f64::from(channels));
@@ -2563,6 +2813,7 @@ fn audition_range_with_handoff(
             )
         }),
         source_render,
+        source_render_sha256,
         source_render_unavailable,
         start_s: rendered.start_s,
         end_s: rendered.end_s,

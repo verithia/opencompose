@@ -39,10 +39,18 @@ pub fn row_preview<'a>(
         project,
         tracks,
         &[],
-        RootTarget::default(),
+        PreviewTarget::default(),
         sample_rate,
         root,
     )
+}
+
+#[derive(Default)]
+pub struct PreviewTarget {
+    pub root: RootTarget,
+    /// A name lookup needs the selected instrument's inventory even when
+    /// the project uses numbered sends. It never widens the audible set.
+    pub named_port: bool,
 }
 
 /// Resolve an authored preview selection over tracks, placements, and optional
@@ -52,10 +60,12 @@ pub fn selection_preview<'a>(
     project: &'a Project,
     tracks: &[TrackId],
     placements: &[PlacementId],
-    target: RootTarget,
+    target: PreviewTarget,
     sample_rate: u32,
     root: Option<&Path>,
 ) -> Result<ResolvedPreview<'a>, String> {
+    let named_tap = target.root.instrument.filter(|_| target.named_port);
+    let target = target.root;
     let empty_caps = Capabilities::default();
     let facts = match ResolvedPreview::resolve_targets_with(
         project,
@@ -66,7 +76,7 @@ pub fn selection_preview<'a>(
     ) {
         Ok(Some(selection)) => {
             let probes = selection
-                .native_output_probes()
+                .native_output_probes(named_tap)
                 .map_err(|error| error.to_string())?;
             if probes.is_empty() {
                 return Ok(selection);
@@ -76,7 +86,10 @@ pub fn selection_preview<'a>(
         // A symbolic alias can leave a receiver ambiguous. In that case
         // establish its identity before pruning any possible detector feed.
         Err(error @ PreviewError::NeedsOutputFacts) => {
-            let facts = capabilities(project, sample_rate, root)?;
+            let probes = project
+                .output_probes_for(None, named_tap)
+                .map_err(|e| e.to_string())?;
+            let facts = probe_outputs(project, probes, sample_rate, root)?;
             if facts.native_outputs.is_empty() {
                 return Err(error.to_string());
             }
@@ -236,59 +249,74 @@ pub fn missing_sfz_samples(
     project: &Project,
     root: Option<&Path>,
 ) -> Result<Vec<MissingSfzSample>, String> {
+    missing_sfz_samples_in(project, root, None)
+}
+
+/// Inspect the same main and detector routes as a selected playback graph.
+/// Without a selection, include all unmuted placements.
+pub fn missing_sfz_samples_in(
+    project: &Project,
+    root: Option<&Path>,
+    selection: Option<&oc_dsl::authored::preview::Plan>,
+) -> Result<Vec<MissingSfzSample>, String> {
     use oc_dsl::ast::ParamValue;
-    use oc_dsl::authored::{ClipContent, PlacedContent, Value};
+    use oc_dsl::authored::{ClipContent, Value};
     use std::collections::{BTreeSet, HashMap};
 
-    let shared: HashMap<_, _> = project.clips.iter().map(|clip| (clip.id, clip)).collect();
-    let mut active_presets: BTreeSet<&str> = BTreeSet::new();
-    for track in &project.tracks {
-        if track.muted {
+    // Most projects have no SFZ sources. Keep the common path independent
+    // of placement count, and never stringify unrelated patch state.
+    let mut sfz = project
+        .presets
+        .iter()
+        .filter_map(|preset| {
+            let mut label = None;
+            for (key, value) in &preset.params {
+                if let Some([group, field]) = key.schema_path()
+                    && group == "sampler"
+                {
+                    match (field.as_str(), value) {
+                        ("sfz_file", Value::Text(path) | Value::Symbol(path)) => {
+                            label = Some(path.as_str())
+                        }
+                        ("sfz_text", Value::Text(_) | Value::Symbol(_)) => {
+                            return Some((preset, "<inline sfz>"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            label.map(|path| (preset, path))
+        })
+        .peekable();
+    if sfz.peek().is_none() {
+        return Ok(Vec::new());
+    }
+    let retained = selection.map(|plan| plan.retained_instruments());
+    let active = selection.is_none().then(|| project.unmuted_clip_ids());
+    let mut active_presets = BTreeSet::new();
+    for clip in project.definitions() {
+        if active.as_ref().is_some_and(|ids| !ids.contains(&clip.id)) {
             continue;
         }
-        for placement in &track.placements {
-            if placement.muted {
-                continue;
-            }
-            let clip = match &placement.content {
-                PlacedContent::Inline(clip) => clip.as_ref(),
-                PlacedContent::Shared(reference) => {
-                    let Some(clip) = reference.id.and_then(|id| shared.get(&id)) else {
-                        continue;
-                    };
-                    *clip
-                }
-            };
-            if let ClipContent::Instrument(content) = &clip.content {
-                for inst in &content.instruments {
-                    active_presets.insert(inst.preset.as_str());
-                }
-            }
+        if let ClipContent::Instrument(content) = &clip.content {
+            active_presets.extend(
+                content
+                    .instruments
+                    .iter()
+                    .filter(|inst| retained.as_ref().is_none_or(|ids| ids.contains(&inst.id)))
+                    .map(|inst| inst.preset.as_str()),
+            );
         }
     }
 
     let mut sources = HashMap::new();
     let mut missing = Vec::new();
-    for preset in &project.presets {
+    for (preset, sfz_path) in sfz {
         if !active_presets.contains(preset.name.as_str()) {
             continue;
         }
-        let is_sampler = matches!(
-            &preset.source,
-            oc_dsl::authored::PresetSource::Device { plugin, .. }
-                if plugin.as_deref() == Some(oc_synth::sampler::PLUGIN_ID)
-        );
         let mut params: Vec<(String, ParamValue)> = Vec::new();
-        let mut sfz_label: Option<String> = None;
         for (key, value) in &preset.params {
-            let name = key.canonical_text();
-            if name == "sampler.sfz_file"
-                && let Value::Text(path) = value
-            {
-                sfz_label = Some(path.clone());
-            } else if name == "sampler.sfz_text" && sfz_label.is_none() {
-                sfz_label = Some("<inline sfz>".to_owned());
-            }
             let param_value = match value {
                 Value::Text(text) => ParamValue::String(text.clone()),
                 Value::Number(num) => ParamValue::Number(*num),
@@ -296,19 +324,13 @@ pub fn missing_sfz_samples(
                 Value::Symbol(ident) => ParamValue::String(ident.clone()),
                 _ => continue,
             };
-            params.push((name, param_value));
+            params.push((key.canonical_text(), param_value));
         }
-        if !is_sampler && sfz_label.is_none() {
-            continue;
-        }
-        let Some(sfz_path) = sfz_label else {
-            continue;
-        };
         let patch = oc_synth::sampler::patch_from_params_in(&params, root, &mut sources)?;
         for entry in patch.missing_samples {
             missing.push(MissingSfzSample {
                 preset: preset.name.clone(),
-                sfz_path: sfz_path.clone(),
+                sfz_path: sfz_path.to_owned(),
                 line: entry.line,
                 sample: entry.sample,
                 partial_render: true,
@@ -321,6 +343,61 @@ pub fn missing_sfz_samples(
 #[cfg(test)]
 mod sfz_preflight_tests {
     use super::*;
+
+    #[test]
+    fn selected_preflight_includes_the_detector_and_skips_an_unrelated_bank() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("key.sfz"),
+            "<region> key=60 sample=missing.wav\n",
+        )
+        .unwrap();
+        let project = oc_dsl::authored::parse(r#"@project
+  tempo: 120
+@preset p | source: builtin, plugin: "builtin.open_synth"
+@preset key_bank | source: builtin, plugin: "builtin.sampler"
+  params: {sampler.sfz_file: "key.sfz"}
+@preset other_bank | source: builtin, plugin: "builtin.sampler"
+  params: {sampler.sfz_file: "not-installed.sfz"}
+@bus sum
+  effects:
+    - duck | compression: threshold=-40dB, ratio=10:1, attack=0.1ms, release=100ms, knee=0dB, makeup=0dB, mix=100%
+@clip lead
+  - x | preset: p, routes: [sum]
+    @0 A4 w
+@clip key
+  - kick | preset: key_bank, routes: [bus(sum).fx(duck).sidechain1: 100%]
+    @0 C4 q
+@clip other
+  - y | preset: other_bank
+    @0 C4 q
+@track selected
+  clip: lead [0 - 4]
+@track control
+  clip: key [0 - 4]
+@track unrelated
+  clip: other [0 - 4]
+"#).unwrap();
+        let scope = |row: usize| {
+            row_preview(
+                &project,
+                &[project.tracks[row].id],
+                48000,
+                Some(root.path()),
+            )
+            .unwrap()
+            .lower()
+            .unwrap()
+            .0
+        };
+        let check = |row| missing_sfz_samples_in(&project, Some(root.path()), Some(&scope(row)));
+        let found = check(0).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].preset, "key_bank");
+        assert_eq!(found[0].sample, "missing.wav");
+        assert!(check(2).is_err());
+        assert!(missing_sfz_samples(&project, Some(root.path())).is_err());
+    }
 
     #[test]
     fn missing_sfz_samples_reports_exact_line_and_tracks_moved_relative_paths() {
@@ -338,10 +415,12 @@ mod sfz_preflight_tests {
   tempo: 120
 @preset Keys | source: builtin, plugin: "builtin.sampler"
   params: {sampler.sfz_file: "missing.sfz"}
+@clip tones
+  - Tone | preset: Keys
+    @0 C4 0.5q v=110
+
 @track "Probe"
-  @clip tones [0 - 2]
-    - Tone | preset: Keys
-      @0 C4 0.5q v=110
+  clip: tones [0 - 2]
 "#;
         let project = oc_dsl::authored::parse(src).unwrap();
         let found = missing_sfz_samples(&project, Some(dir.path())).unwrap();
@@ -355,6 +434,16 @@ mod sfz_preflight_tests {
                 partial_render: true,
             }]
         );
+
+        // Multiple uses of one instrument yield one diagnostic. A muted
+        // placement or row alone cannot make an SFZ a render dependency.
+        let reused = format!("{src}  clip: tones [2 - 4]\n");
+        let parse = |text: &str| oc_dsl::authored::parse(text).unwrap();
+        let check = |text: &str| missing_sfz_samples(&parse(text), Some(dir.path())).unwrap();
+        assert_eq!(check(&reused), found);
+        assert!(check(&src.replace("[0 - 2]", "[0 - 2], mute")).is_empty());
+        assert!(check(&src.replace("@track \"Probe\"", "@track \"Probe\" | mute")).is_empty());
+        assert!(check(&src.replace("sampler.sfz_file", "sampler.file")).is_empty());
 
         // Moving an SFZ together with its relative sibling sample resolves cleanly.
         let sub = dir.path().join("moved_bank");

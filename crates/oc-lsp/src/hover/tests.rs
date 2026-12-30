@@ -52,7 +52,7 @@ fn pitch_and_dynamics_use_the_dsl_domains() {
     for (token, midi) in [("C-1", 0), ("Bb-1", 10), ("G9", 127)] {
         assert!(
             hover(
-                &format!("@clip a\n  - keys | preset: p\n    {token} q"),
+                &format!("@clip a\n  - keys | preset: p\n    @0 {token} q"),
                 token
             )
             .ends_with(&format!("MIDI {midi}"))
@@ -65,7 +65,7 @@ fn pitch_and_dynamics_use_the_dsl_domains() {
         let velocity = Dynamics::from_token(token).unwrap().to_velocity();
         assert!(
             hover(
-                &format!("@clip a\n  - keys | preset: piano\n    C4 q {token}"),
+                &format!("@clip a\n  - keys | preset: piano\n    @0 C4 q {token}"),
                 token
             )
             .ends_with(&format!("velocity {velocity} / 127"))
@@ -85,7 +85,7 @@ fn sidechain_and_indexed_effect_group_use_their_own_receivers() {
 
 #[test]
 fn preset_field_resolves_to_the_named_preset_even_when_a_bus_shares_its_name() {
-    let source = "@bus keys\n@preset keys | source: soundfont\n@clip figure\n  - entry | preset: keys\n    C4 q";
+    let source = "@bus keys\n@preset keys | source: soundfont\n@clip figure\n  - entry | preset: keys\n    @0 C4 q";
     let project = oc_dsl::authored::parse(source).unwrap();
     assert_eq!(
         hover(source, "keys"),

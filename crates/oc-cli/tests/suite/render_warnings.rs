@@ -16,18 +16,24 @@ const TRIO: &str = r#"@project "trio🎹\u2028🎶"
     - limiter: lookahead=2ms
 @preset dry | source: builtin, plugin: "builtin.test_tone"
   params: {frequency: 1800, amplitude: 0.65}
+@clip a
+  - bass | preset: low
+    @0 C3 q
+
+@clip b
+  - pad | preset: high
+    @0 E4 q
+
+@clip c
+  - pluck | preset: dry
+    @0 G4 q
+
 @track "first🎹\u2029🎶"
-  @clip a [1:1 - 1:2]
-    - bass | preset: low
-      C3 q
+  clip: a [1:1 - 1:2]
 @track second
-  @clip b [1:1 - 1:2]
-    - pad | preset: high
-      E4 q
+  clip: b [1:1 - 1:2]
 @track third
-  @clip c [1:1 - 1:2]
-    - pluck | preset: dry
-      G4 q
+  clip: c [1:1 - 1:2]
 "#;
 
 const USER_BUS_LATENCY: &str = r#"@project "trio🎹\u2028🎶"
@@ -37,10 +43,12 @@ const USER_BUS_LATENCY: &str = r#"@project "trio🎹\u2028🎶"
 @bus glue
   effects:
     - limiter: lookahead=2ms
+@clip a
+  - bass | preset: low, routes: [glue]
+    @0 C3 q
+
 @track "first🎹\u2029🎶"
-  @clip a [1:1 - 1:2]
-    - bass | preset: low, routes: [glue]
-      C3 q
+  clip: a [1:1 - 1:2]
 "#;
 
 const INPUT: &str = "in\u{2028}.ocp";
@@ -188,12 +196,14 @@ fn repeated_disconnected_inserts_share_a_selectable_bus_stem_and_stay_out_of_the
     - limiter: lookahead=2ms
 @clip a
   - first | preset: tone, routes: []
-    C4 q
+    @0 C4 q
+@clip b
+  - second | preset: tone
+    @0 E4 q
+
 @track row
   clip: a [0q - 1q]
-  @clip b [1q - 2q]
-    - second | preset: tone
-      E4 q
+  clip: b [1q - 2q]
   clip: a [2q - 3q]
 "#,
     )

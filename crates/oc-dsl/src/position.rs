@@ -3257,7 +3257,7 @@ mod tests {
 
         // The exact fraction itself warns under authored validation with a
         // non-circular denominator hint.
-        let exact_doc = "@project \"T\"\n  tempo: 120\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@track T\n  @clip C [0 - 4]\n    - I | preset: p\n      @7/500q C4 q\n";
+        let exact_doc = "@project \"T\"\n  tempo: 120\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip C\n  - I | preset: p\n    @7/500q C4 q\n\n@track T\n  clip: C [0 - 4]\n";
         let parsed = crate::authored::parse_document(exact_doc).expect("parses");
         let findings = parsed.project.validate();
         assert!(findings.is_empty(), "no semantic errors: {findings:?}");
@@ -3384,7 +3384,7 @@ mod tests {
         // Boundary denominators 127, 128 clean; 129 warns under authored parsing.
         for (den, should_warn) in [(127, false), (128, false), (129, true)] {
             let doc = format!(
-                "@project \"B\"\n  tempo: 120\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@track T\n  @clip C [0 - 4]\n    - I | preset: p\n      @1/{den}q C4 q\n"
+                "@project \"B\"\n  tempo: 120\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip C\n  - I | preset: p\n    @1/{den}q C4 q\n@track T\n  clip: C [0 - 4]\n"
             );
             let parsed = crate::authored::parse_document(&doc).unwrap();
             assert_eq!(
@@ -3432,7 +3432,17 @@ mod tests {
             parse_position_with_warnings("0.015q", PositionContext::Clip, None).unwrap();
         assert!(neg_delta[0].hint.contains("(-"), "{}", neg_delta[0].hint);
 
-        let unicode_doc = "@project \"测试\"\n  tempo: 120\n// keep leading comment\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@track \"主唱\"\n  @clip \"乐段\" [0.014h - 4] | step: 0.014w\n    - \"音色\" | preset: p\n      @0.014h C4 0.014w // keep inline comment\n";
+        let unicode_doc = r#"@project "测试"
+  tempo: 120
+// keep leading comment
+@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip "乐段"
+  - "音色" | preset: p
+    @0.014h C4 0.014w // keep inline comment
+
+@track "主唱"
+  clip: "乐段" [0.014h - 0.014w]
+"#;
         let parsed = crate::authored::parse_document(unicode_doc).unwrap();
         assert_eq!(parsed.warnings.len(), 4, "{:?}", parsed.warnings);
         assert_eq!(parsed.warnings[0].span.text(unicode_doc), Some("0.014h"));

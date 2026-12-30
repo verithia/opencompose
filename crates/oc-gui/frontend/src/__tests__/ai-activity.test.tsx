@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render } from "@solidjs/testing-library";
 import { AiThinking } from "../components/AiThinking";
-import { activitySummary, preparingActivity, preparingToolFromText, appendThinking, THINKING_DISPLAY_LIMIT, thinkingPreview } from "../ai/activity";
+import { activitySummary, preparingActivity, preparingToolFromText, appendThinking, stepActivity, THINKING_DISPLAY_LIMIT, thinkingPreview } from "../ai/activity";
 import { i18n } from "../stores/i18n";
 
 describe("concise AI activity", () => {
@@ -52,6 +52,25 @@ describe("concise AI activity", () => {
       name: "tracks_add", args: '{"name":"ignored"}', changes,
     })).toBe("添加轨道“keys”");
     i18n.setLocale("en");
+  });
+
+  it.each(i18n.locales)("distinguishes clip reads, changes and dry runs in %s", locale => {
+    i18n.setLocale(locale);
+    const overview = { name: "query", args: '{"op":"overview","selector":"track(Keys)"}' };
+    const placements = { name: "query", args: '{"op":"placements","selector":"track(Keys)"}' };
+    const events = { name: "query", args: '{"op":"events","selector":"clip(line)"}' };
+    const notes = { name: "edit", args: '{"op":"transform_notes"}' };
+    const points = { name: "edit", args: '{"op":"transform_points"}' };
+    const dryRun = { name: "edit", args: '{"op":"transform_points","dry_run":true}' };
+    expect(activitySummary(overview)).toBe(i18n.t("ai.activity.inspectPlacements"));
+    expect(activitySummary(placements)).toBe(activitySummary(overview));
+    expect(activitySummary(events)).toBe(i18n.t("ai.activity.inspectClipEvents"));
+    expect(activitySummary(notes)).toBe(i18n.t("ai.activity.editNotes"));
+    expect(activitySummary(points)).toBe(i18n.t("ai.activity.editAutomationPoints"));
+    expect(activitySummary(dryRun)).toBe(i18n.t("ai.activity.checkClipEdit"));
+    expect(activitySummary(events)).not.toContain("clip(line)");
+    expect(activitySummary({ name: "query", args: "{" })).toBe(stepActivity("query"));
+    expect(stepActivity("edit")).toBe(i18n.t("ai.step.clip"));
   });
 
   it("keeps the argument summary when the change set has no facts", () => {
@@ -198,6 +217,8 @@ describe("tool preparation activity", () => {
   it.each(i18n.locales)("uses specific preparation labels in %s", locale => {
     i18n.setLocale(locale);
     expect(preparingActivity("functions.clip_operation")).toBe(i18n.t("ai.preparing.clip"));
+    expect(preparingActivity("functions.query")).toBe(i18n.t("ai.preparing.query"));
+    expect(preparingActivity("edit")).toBe(i18n.t("ai.preparing.clip"));
     expect(preparingActivity("project_validate")).toBe(i18n.t("ai.preparing.check"));
     expect(preparingActivity("audition_range")).toBe(i18n.t("ai.preparing.audition"));
     expect(preparingActivity("render_range")).toBe(i18n.t("ai.preparing.render"));

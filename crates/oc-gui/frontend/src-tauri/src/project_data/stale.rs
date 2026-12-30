@@ -435,7 +435,7 @@ mod tests {
     const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
     struct Roots {
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
         _sessions: sessions::TestRootGuard,
         _notes: project_instructions::TestRootGuard,
         folder: PathBuf,
@@ -448,25 +448,28 @@ mod tests {
         let folder = dir.path().join("songs");
         std::fs::create_dir(&folder).unwrap();
         Roots {
-            _dir: dir,
+            dir,
             _sessions: sessions,
             _notes: notes,
             folder,
         }
     }
 
-    fn checked_sweep(
-        now: SystemTime,
-        open: Option<&Path>,
-        busy: &dyn Fn(&str) -> bool,
-    ) -> Vec<DataItem> {
-        sweep_with(
-            now,
-            open,
-            busy,
-            &crate::autosave::app_root(),
-            OwnerAccess::Inspect,
-        )
+    // A simulated month must not expire copies in the process-wide test profile.
+    impl Roots {
+        fn inventory(&self, now: SystemTime) -> Vec<DataItem> {
+            inventory_in(now, &self.dir.path().join("recovery"), OwnerAccess::Inspect)
+        }
+
+        fn checked_sweep(&self, now: SystemTime, open: Option<&Path>) -> Vec<DataItem> {
+            sweep_with(
+                now,
+                open,
+                &|_| false,
+                &self.dir.path().join("recovery"),
+                OwnerAccess::Inspect,
+            )
+        }
     }
 
     fn history_for(project: &Path) {
@@ -506,18 +509,18 @@ mod tests {
         std::fs::remove_file(&gone).unwrap();
 
         let now = SystemTime::now();
-        let items = inventory(now, OwnerAccess::Inspect);
+        let items = roots.inventory(now);
         let gone_items: Vec<&DataItem> = items.iter().filter(|item| item.gone).collect();
         assert_eq!(gone_items.len(), 2, "{items:?}");
         assert!(
             gone_items.iter().all(|item| !item.due),
             "the wait has not passed"
         );
-        assert!(checked_sweep(now, None, &|_| false).is_empty());
+        assert!(roots.checked_sweep(now, None).is_empty());
 
-        let removed = checked_sweep(now + STALE_AFTER + DAY, None, &|_| false);
+        let removed = roots.checked_sweep(now + STALE_AFTER + DAY, None);
         assert_eq!(removed.len(), 2, "{removed:?}");
-        let left = inventory(now, OwnerAccess::Inspect);
+        let left = roots.inventory(now);
         assert!(left.iter().all(|item| !item.gone));
         assert_eq!(kinds_of(&left, &live), [DataKind::History, DataKind::Note]);
     }
@@ -534,11 +537,11 @@ mod tests {
         let open = roots.folder.join("open.ocp");
         history_for(&open);
         let later = SystemTime::now() + STALE_AFTER + DAY;
-        assert!(checked_sweep(later, Some(&open), &|_| false).is_empty());
+        assert!(roots.checked_sweep(later, Some(&open)).is_empty());
         assert!(journal::dir_for(&unmounted).exists());
         assert!(journal::dir_for(&open).exists());
         assert!(
-            checked_sweep(later, None, &|_| false).len() == 1,
+            roots.checked_sweep(later, None).len() == 1,
             "the open project only waits while open"
         );
     }
@@ -554,11 +557,11 @@ mod tests {
             .unwrap();
         let later = SystemTime::now() + STALE_AFTER + DAY;
         assert!(
-            checked_sweep(later, None, &|_| false).is_empty(),
+            roots.checked_sweep(later, None).is_empty(),
             "the folder is there"
         );
         std::fs::remove_dir_all(&roots.folder).unwrap();
-        let removed = checked_sweep(later, None, &|_| false);
+        let removed = roots.checked_sweep(later, None);
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].kind, DataKind::Conversations);
         assert!(store.find(&meta.id).is_err());
@@ -584,7 +587,7 @@ mod tests {
     #[test]
     fn passive_inventory_and_startup_preserve_every_marked_store() {
         let roots = roots();
-        let recovery = roots._dir.path().join("recovery");
+        let recovery = roots.dir.path().join("recovery");
         let folder = roots.folder.join("Documents");
         std::fs::create_dir(&folder).unwrap();
         let project = folder.join("song.ocp");
@@ -644,7 +647,8 @@ mod tests {
         let project = roots.folder.join("restored.ocp");
         history_for(&project);
         let key = super::super::path_key(&project);
-        let item = inventory(SystemTime::now() + STALE_AFTER + DAY, OwnerAccess::Inspect)
+        let item = roots
+            .inventory(SystemTime::now() + STALE_AFTER + DAY)
             .into_iter()
             .find(|item| item.kind == DataKind::History && item.key == key)
             .unwrap();
@@ -706,7 +710,7 @@ mod tests {
         let meta = session_dir.join(sessions::META_FILE);
         std::fs::write(session_dir.join(sessions::MESSAGES_FILE), "").unwrap();
         std::fs::remove_dir_all(&roots.folder).unwrap();
-        let recovery = roots._dir.path().join("recovery");
+        let recovery = roots.dir.path().join("recovery");
         let later = SystemTime::now() + STALE_AFTER + DAY;
         let pending = inventory_in(later, &recovery, OwnerAccess::Inspect);
         assert_eq!(pending.len(), 3);
@@ -825,11 +829,11 @@ mod tests {
         .unwrap();
 
         let later = SystemTime::now() + STALE_AFTER + DAY;
-        assert!(checked_sweep(later, None, &|_| false).is_empty());
+        assert!(roots.checked_sweep(later, None).is_empty());
         assert!(journal::dir_for(&gone).exists());
 
         drop(foreign);
-        assert_eq!(checked_sweep(later, None, &|_| false).len(), 1);
+        assert_eq!(roots.checked_sweep(later, None).len(), 1);
         assert!(!journal::dir_for(&gone).exists());
     }
 }

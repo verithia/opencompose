@@ -147,7 +147,7 @@ impl LengthSpellings {
             .and_then(Rational::abs)
             .is_ok_and(|q| q <= Rational::from_i128(MAX_COEFFICIENT))
     }
-    fn wide(q: Rational) -> bool {
+    pub(super) fn wide(q: Rational) -> bool {
         q.numerator() > MAX_COEFFICIENT || q.denominator() > MAX_PARSE_DENOMINATOR
     }
     fn remember(&mut self, domain: Domain, q: Rational, token: &str) {

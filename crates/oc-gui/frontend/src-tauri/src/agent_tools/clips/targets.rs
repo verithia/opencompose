@@ -4,12 +4,20 @@ use super::{Candidate, ClipDocument, Issue};
 use crate::state::clip_document::{ClipSession, inspection::visit_details};
 #[cfg(test)]
 use oc_dsl::authored::ClipContent;
-use oc_dsl::authored::{self, Line, PlacedContent, Project};
+use oc_dsl::authored::{
+    self, DefinitionSlot, Line, LoweredShorthand, MaterializedClip, PlacedContent, Project,
+    ShorthandScope,
+};
 use serde::{Serialize, Serializer, ser::SerializeSeq};
 use slots::{Slot, Target};
-use std::ops::Range;
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+};
 
+mod batch;
 mod slots;
+pub(super) use batch::declarations;
 
 #[derive(Serialize)]
 pub(super) struct Hit {
@@ -50,14 +58,20 @@ pub(super) fn visit<E>(
         }
     }
     visit_details(project, |kind, id, name, count, _, _| {
-        emit(Hit {
+        emit(Hit::new(kind, id, name, count.owner))
+    })
+}
+
+impl Hit {
+    fn new(kind: &'static str, id: u64, name: &str, affected_placements: usize) -> Self {
+        Self {
             kind,
             id,
             path: format!("{kind}:{id}"),
             name: name.into(),
-            affected_placements: count.owner,
-        })
-    })
+            affected_placements,
+        }
+    }
 }
 
 fn block(mut lines: &[Line<'_>], start: usize) -> Option<Range<usize>> {
@@ -298,9 +312,37 @@ pub(super) fn replacement_in_session(
     path: &str,
     text: &str,
 ) -> Result<(Candidate, Range<usize>), Issue> {
+    replace_in_session(document, source, path, text, false)
+        .map(|(candidate, original, _)| (candidate, original))
+}
+
+pub(super) fn replacement_with_created(
+    document: &ClipDocument,
+    source: &str,
+    path: &str,
+    text: &str,
+) -> Result<(Candidate, Range<usize>, Vec<Hit>), Issue> {
+    replace_in_session(document, source, path, text, true)
+}
+
+fn replace_in_session(
+    document: &ClipDocument,
+    source: &str,
+    path: &str,
+    text: &str,
+    collect_created: bool,
+) -> Result<(Candidate, Range<usize>, Vec<Hit>), Issue> {
     if path == "project" {
-        return Candidate::parse_edit(text.into(), &document.project)
-            .map(|candidate| (candidate, 0..source.len()));
+        let normalized = authored::lower_shorthand(text, ShorthandScope::Blocks, [])
+            .map_err(|d| Issue::from(d).located(text))?;
+        let replacement = merge_declarations(normalized.source, &normalized.declarations)?;
+        let candidate = Candidate::parse_edit(replacement, &document.project)?;
+        let created = materialized_hits(
+            &candidate.document,
+            &normalized.declarations,
+            collect_created,
+        );
+        return Ok((candidate, 0..source.len(), created));
     }
     let readback = document.session.as_ref().and_then(|s| s.readback(source));
     let region = locate_for_edit(
@@ -311,7 +353,13 @@ pub(super) fn replacement_in_session(
         document.session.as_ref(),
     )?;
     let original = region.bytes.clone();
-    let patch = replace_region(source, original.clone(), text)?;
+    let lowered = lower_region(document, &region, text, &[])?;
+    let patch = replace_region(
+        source,
+        original.clone(),
+        &lowered.source,
+        &lowered.declarations,
+    )?;
     let candidate = Candidate::parse_edit_in_session(
         patch,
         document,
@@ -331,19 +379,105 @@ pub(super) fn replacement_in_session(
         },
         |parsed| region.anchor_in(parsed).map(Some),
     )?;
-    Ok((candidate, original))
+    let created = materialized_hits(&candidate.document, &lowered.declarations, collect_created);
+    Ok((candidate, original, created))
+}
+
+fn lower_region(
+    document: &ClipDocument,
+    region: &EditRegion,
+    text: &str,
+    pending: &[MaterializedClip],
+) -> Result<LoweredShorthand, Issue> {
+    let lowered = if let Some(scope) = region.slot.shorthand(&document.project) {
+        authored::lower_shorthand(
+            text.trim(),
+            scope,
+            document
+                .project
+                .definitions()
+                .map(|clip| clip.name.as_str())
+                .chain(pending.iter().map(|clip| clip.name.as_str())),
+        )
+        .map_err(|d| Issue::from(d).located(text.trim()))?
+    } else {
+        LoweredShorthand {
+            source: text.to_owned(),
+            declarations: Vec::new(),
+        }
+    };
+    Ok(lowered)
+}
+
+fn materialized_hits(
+    document: &ClipDocument,
+    definitions: &[MaterializedClip],
+    report: bool,
+) -> Vec<Hit> {
+    if !report || definitions.is_empty() {
+        return Vec::new();
+    }
+    let requested: HashSet<_> = definitions
+        .iter()
+        .map(|definition| definition.name.as_str())
+        .collect();
+    let clips: HashMap<_, _> = document
+        .project
+        .clips
+        .iter()
+        .enumerate()
+        .filter(|(_, clip)| requested.contains(clip.name.as_str()))
+        .map(|(index, clip)| {
+            (
+                clip.name.as_str(),
+                DefinitionSlot::TopLevel { index, id: clip.id },
+            )
+        })
+        .collect();
+    let mut counts = HashMap::new();
+    let mut fallback = HashMap::new();
+    for &slot in clips.values() {
+        if let Some(count) = document.indexed_clip_uses(slot) {
+            counts.insert(slot.id(), count);
+        } else {
+            fallback.insert(slot.id(), 0);
+        }
+    }
+    if !fallback.is_empty() {
+        for placement in document
+            .project
+            .tracks
+            .iter()
+            .flat_map(|track| &track.placements)
+        {
+            if let PlacedContent::Shared(reference) = &placement.content
+                && let Some(count) = reference.id.and_then(|id| fallback.get_mut(&id))
+            {
+                *count += 1;
+            }
+        }
+        counts.extend(fallback);
+    }
+    definitions
+        .iter()
+        .filter_map(|definition| {
+            let id = clips.get(definition.name.as_str())?.id();
+            Some(Hit {
+                kind: "clip",
+                id: id.0,
+                path: format!("clip:{}", id.0),
+                name: definition.name.clone(),
+                affected_placements: counts[&id],
+            })
+        })
+        .collect()
 }
 
 /// Insert one or more top-level DSL declarations (`@preset`, `@clip`, `@track`,
-/// `@bus`, `@section`, `@group`, `@master`) at end of file or immediately after
+/// `@bus`, `@section`, `@group`, `@master`) at end of file or next to
 /// a named top-level target, returning the reconciled candidate and every newly
 /// allocated target hit.
-pub(super) fn insert_in_session(
-    document: &ClipDocument,
-    source: &str,
-    after: Option<&str>,
-    dsl: &str,
-) -> Result<(Candidate, Vec<Hit>), Issue> {
+fn insertion_text(dsl: &str) -> Result<&str, Issue> {
     let snippet = dsl.trim();
     if snippet.is_empty() {
         return Err(Issue::refusal(
@@ -367,12 +501,29 @@ pub(super) fn insert_in_session(
             "Top-level declarations in project_insert must start at column 0 with '@'.",
         ));
     }
-    let insert_at = if let Some(after_path) = after {
+    Ok(snippet)
+}
+
+pub(super) fn insert_in_session(
+    document: &ClipDocument,
+    source: &str,
+    before: Option<&str>,
+    after: Option<&str>,
+    dsl: &str,
+) -> Result<(Candidate, Vec<Hit>), Issue> {
+    let snippet = insertion_text(dsl)?;
+    if before.is_some() && after.is_some() {
+        return Err(Issue::refusal(
+            "clip.arguments",
+            "Choose either before or after, not both.",
+        ));
+    }
+    let insert_at = if let Some(path) = before.or(after) {
         let readback = document.session.as_ref().and_then(|s| s.readback(source));
         let region = locate_for_edit(
             &document.project,
             source,
-            after_path,
+            path,
             readback,
             document.session.as_ref(),
         )?;
@@ -381,50 +532,62 @@ pub(super) fn insert_in_session(
         if !at_col_zero {
             return Err(Issue::refusal(
                 "clip.scope",
-                "The 'after' anchor must be a top-level declaration (track, clip, preset, bus, or master).",
+                "The insertion anchor must be a top-level declaration (track, clip, preset or bus).",
             ));
         }
-        region.bytes.end
+        let owned =
+            crate::state::clip_document::splice::declaration_range(source, region.bytes, "");
+        if before.is_some() {
+            owned.start
+        } else {
+            owned.end
+        }
     } else {
         source.len()
     };
 
-    let mut next_source = String::with_capacity(source.len() + snippet.len() + 4);
-    let head = source[..insert_at].trim_end_matches('\n');
-    let tail = &source[insert_at..];
-    next_source.push_str(head);
-    if !head.is_empty() {
-        next_source.push_str("\n\n");
-    }
-    next_source.push_str(snippet);
-    if tail.trim().is_empty() {
-        next_source.push('\n');
-    } else {
-        next_source.push_str("\n\n");
-        next_source.push_str(tail.trim_start_matches('\n'));
-    }
+    let normalized = authored::lower_shorthand(
+        snippet,
+        ShorthandScope::Blocks,
+        document
+            .project
+            .definitions()
+            .map(|clip| clip.name.as_str()),
+    )
+    .map_err(|d| Issue::from(d).located(snippet))?;
+    let insert = merge_declarations(normalized.source, &normalized.declarations)?;
+    let block = insertion_block(
+        &source[..insert_at],
+        &insert,
+        crate::state::clip_document::splice::newline(source),
+    );
+    let next_source = crate::state::clip_document::splice::render_splices(
+        source,
+        vec![(insert_at..insert_at, block)],
+    )?;
 
     let candidate = Candidate::parse_edit(next_source, &document.project)?;
-    let mut existing = std::collections::HashSet::new();
-    let _ = visit(&document.project, |hit| {
-        existing.insert((hit.kind, hit.id));
-        Ok::<(), ()>(())
-    });
+    let floor = document
+        .project
+        .checked_last_id_with(document.session.as_deref())
+        .map_err(|message| Issue::refusal("clip.identity", message))?;
     let mut created = Vec::new();
-    let _ = visit(&candidate.document.project, |hit| {
-        if !existing.contains(&(hit.kind, hit.id)) {
-            created.push(hit);
-        }
-        Ok::<(), ()>(())
-    });
+    let Ok(()) = crate::state::clip_document::inspection::visit_added_details(
+        &candidate.document.project,
+        floor,
+        |kind, id, name, count, _, _| {
+            created.push(Hit::new(kind, id, name, count.owner));
+            Ok::<_, std::convert::Infallible>(())
+        },
+    );
     Ok((candidate, created))
 }
 
-fn replace_region(
+fn replacement_text<'a>(
     source: &str,
-    bytes: Range<usize>,
-    text: &str,
-) -> Result<crate::state::clip_document::SourcePatch, Issue> {
+    bytes: &mut Range<usize>,
+    text: &'a str,
+) -> Result<&'a str, Issue> {
     let start = bytes.start;
     let prefix = &source[..start];
     let indent = prefix.rsplit_once('\n').map_or(prefix, |(_, tail)| tail);
@@ -440,8 +603,80 @@ fn replace_region(
             "Replace one declaration with its indented children. Use project for structural edits.",
         ));
     }
-    crate::state::clip_document::SourcePatch::new(source, vec![(bytes, text.to_owned())])
+    let suffix = source[bytes.end..]
+        .split(['\r', '\n'])
+        .next()
+        .unwrap_or_default();
+    let comment = suffix.trim();
+    if comment.starts_with("//") && text.contains(comment) {
+        let count = |fragment: &str| -> Result<usize, Issue> {
+            if !fragment.contains(comment) {
+                return Ok(0);
+            }
+            let tree =
+                authored::scan_source(fragment).map_err(|e| Issue::from(e).located(fragment))?;
+            Ok(tree
+                .comments
+                .iter()
+                .filter(|span| fragment[span.start()..span.end()].trim_end() == comment)
+                .count())
+        };
+        // The indexed token range leaves its final inline comment outside the edit.
+        // Include that suffix only when the replacement already supplies its copy.
+        if count(text)? > count(&source[bytes.clone()])? {
+            bytes.end += suffix.trim_end().len();
+        }
+    }
+    Ok(text)
+}
+
+fn replace_region(
+    source: &str,
+    mut bytes: Range<usize>,
+    text: &str,
+    declarations: &[MaterializedClip],
+) -> Result<crate::state::clip_document::SourcePatch, Issue> {
+    let text = replacement_text(source, &mut bytes, text)?;
+    let mut edits = vec![(bytes, text.to_owned())];
+    if !declarations.is_empty() {
+        let blocks = merge_declarations(String::new(), declarations)?;
+        let append = insertion_block(
+            source,
+            &blocks,
+            crate::state::clip_document::splice::newline(source),
+        );
+        edits.push((source.len()..source.len(), append));
+    }
+    crate::state::clip_document::SourcePatch::new(source, edits)
         .ok_or_else(|| Issue::refusal("clip.scope", "Replacement exceeds the source limit."))
+}
+
+fn merge_declarations(source: String, definitions: &[MaterializedClip]) -> Result<String, Issue> {
+    let newline = crate::state::clip_document::splice::newline(&source);
+    let mut blocks = String::new();
+    for definition in definitions {
+        blocks.push_str(&insertion_block(&blocks, &definition.source, newline));
+    }
+    if blocks.is_empty() {
+        return Ok(source);
+    }
+    let end = source.len();
+    let addition = insertion_block(&source, &blocks, newline);
+    crate::state::clip_document::splice::render_splices(&source, vec![(end..end, addition)])
+}
+
+fn insertion_block(prefix: &str, text: &str, newline: &str) -> String {
+    let mut block = String::new();
+    if !prefix.is_empty() {
+        if !prefix.ends_with('\n') {
+            block.push_str(newline);
+        }
+        block.push_str(newline);
+    }
+    let text = text.trim_matches(['\r', '\n']).replace("\r\n", "\n");
+    block.push_str(&text.replace('\n', newline));
+    block.push_str(newline);
+    block
 }
 
 impl EditRegion {
@@ -498,17 +733,7 @@ fn target_lookup_keeps_live_ids_and_exact_paths() {
 
 #[test]
 fn indexed_targets_keep_exact_subtree_boundaries_and_live_id_counts() {
-    let source = concat!(
-        "// Preamble 🎼\r\n",
-        "@track unrelated\r\n  clip: shared [0 - 1]\r\n",
-        "@track Keys // row\r\n",
-        "  clip: shared [0 - 1], name: first // standalone use\r\n",
-        "  @pattern \"Inside 🎹\" [1 - 2], name: second // inline\r\n",
-        "    - \"Inline part\" | preset: p // instrument\r\n",
-        "      D4 q // tail\r\n",
-        "@clip shared // standalone\r\n  - voice | preset: p\r\n    C4 q // tail\r\n",
-        "@preset p | source: builtin\r\n",
-    );
+    let source = "// Preamble 🎼\r\n@track unrelated\r\n  clip: shared [0 - 1]\r\n@track Keys // row\r\n  clip: shared [0 - 1], name: first // standalone use\r\n  clip: \"Inside 🎹\" [1 - 2], name: second // single use\r\n@clip shared // standalone\r\n  - voice | preset: p\r\n    @0 C4 q // tail\r\n@clip \"Inside 🎹\" // definition\r\n  - \"Single part\" | preset: p // instrument\r\n    @0 D4 q // tail\r\n@preset p | source: builtin\r\n";
     let reader = authored::OwnedEditSession::open(source, Default::default()).unwrap();
     let mut live = reader.project().clone();
     let clip = live.clips[0].make_mut();
@@ -528,36 +753,38 @@ fn indexed_targets_keep_exact_subtree_boundaries_and_live_id_counts() {
     track.id = authored::TrackId(702);
     track.placements[0].id = authored::PlacementId(703);
     track.placements[1].id = authored::PlacementId(704);
-    let PlacedContent::Inline(clip) = &mut track.placements[1].content else {
-        panic!("expected inline clip");
+    let PlacedContent::Shared(reference) = &mut track.placements[1].content else {
+        panic!("expected shared reference");
     };
-    let clip = clip.make_mut();
+    reference.id = Some(authored::ClipId(705));
+    let clip = live.clips[1].make_mut();
     clip.id = authored::ClipId(705);
     let ClipContent::Instrument(body) = &mut clip.content else {
         panic!("expected instruments");
     };
     body.instruments[0].id = authored::InstrumentId(706);
 
-    let target_clip = "@pattern \"Inside 🎹\" [1 - 2], name: second // inline\r\n    - \"Inline part\" | preset: p // instrument\r\n      D4 q";
+    let target_clip = "@clip \"Inside 🎹\" // definition\r\n  - \"Single part\" | preset: p // instrument\r\n    @0 D4 q";
+    let target_placement = "clip: \"Inside 🎹\" [1 - 2], name: second";
     let track_text = format!(
-        "@track Keys // row\r\n  clip: shared [0 - 1], name: first // standalone use\r\n  {target_clip}"
+        "@track Keys // row\r\n  clip: shared [0 - 1], name: first // standalone use\r\n  {target_placement}"
     );
     for (path, count, text) in [
         ("track:702", 2, track_text.as_str()),
         ("placement:703", 1, "clip: shared [0 - 1], name: first"),
-        ("placement:704", 1, target_clip),
+        ("placement:704", 1, target_placement),
         ("clip:705", 1, target_clip),
         (
             "instrument:706",
             1,
-            "- \"Inline part\" | preset: p // instrument\r\n      D4 q",
+            "- \"Single part\" | preset: p // instrument\r\n    @0 D4 q",
         ),
         (
             "clip:700",
             2,
-            "@clip shared // standalone\r\n  - voice | preset: p\r\n    C4 q",
+            "@clip shared // standalone\r\n  - voice | preset: p\r\n    @0 C4 q",
         ),
-        ("instrument:701", 2, "- voice | preset: p\r\n    C4 q"),
+        ("instrument:701", 2, "- voice | preset: p\r\n    @0 C4 q"),
     ] {
         let old = locate_detached(&live, source, path, None).unwrap();
         let fallbacks = LOCATE_FALLBACKS.get();
@@ -596,16 +823,24 @@ fn indexed_targets_keep_exact_subtree_boundaries_and_live_id_counts() {
 #[test]
 fn installed_clip_extraction_counts_placements_only_in_referencing_rows() {
     use crate::state::clip_document::inspection::{CLIP_USE_SCANS, INDEX_BUILDS};
-    let source = concat!(
-        "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
-        "@clip shared\n  - voice | preset: p\n    C4 q\n",
-        "@clip other\n  - voice | preset: p\n    E4 q\n",
-        "@track refs\n",
-        "  clip: shared [0 - 1]\n",
-        "  clip: shared [1 - 2], mute\n",
-        "  @clip inline [2 - 3]\n    - voice | preset: p\n      D4 q\n",
-        "@track other\n  clip: other [0 - 1]\n",
-    );
+    let source = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip shared
+  - voice | preset: p
+    @0 C4 q
+@clip other
+  - voice | preset: p
+    @0 E4 q
+@clip inline
+  - voice | preset: p
+    @0 D4 q
+
+@track refs
+  clip: shared [0 - 1]
+  clip: shared [1 - 2], mute
+  clip: inline [2 - 3]
+@track other
+  clip: other [0 - 1]
+"#;
     let candidate = Candidate::parse(source.to_owned()).unwrap();
     let document = &candidate.document;
     let project = &document.project;
@@ -615,14 +850,12 @@ fn installed_clip_extraction_counts_placements_only_in_referencing_rows() {
     let ClipContent::Instrument(body) = &clip.content else {
         panic!("expected instruments");
     };
-    let PlacedContent::Inline(inline) = &project.tracks[0].placements[2].content else {
-        panic!("expected inline clip");
-    };
+    let single_use = &project.clips[2];
     let builds = INDEX_BUILDS.get();
     for (path, count) in [
         (format!("clip:{}", clip.id.0), 2),
         (format!("instrument:{}", body.instruments[0].id.0), 2),
-        (format!("clip:{}", inline.id.0), 1),
+        (format!("clip:{}", single_use.id.0), 1),
     ] {
         let scans = CLIP_USE_SCANS.get();
         let indexed = locate(document, source, &path).unwrap();
@@ -638,26 +871,7 @@ fn installed_clip_extraction_counts_placements_only_in_referencing_rows() {
 #[test]
 fn mixer_extract_and_edit_use_the_exact_indexed_subtree() {
     use crate::state::clip_document::inspection::DETAIL_WALKS;
-    let source = concat!(
-        "@preset p | source: vst3, plugin: \"test.fake.two_bus_unity\"\r\n",
-        "  effects:\r\n",
-        "    out(2):\r\n",
-        "      - compression: ratio=2:1 // preset comment\r\n",
-        "@bus aux\r\n",
-        "  effects:\r\n",
-        "    - compression: ratio=3:1 // bus comment\r\n",
-        "@master\r\n",
-        "  effects:\r\n",
-        "    - limiter: ceiling=-1dB // master comment\r\n",
-        "@clip shared\r\n",
-        "  - a | preset: p\r\n    C4 q\r\n",
-        "  - b | preset: p\r\n    G4 q\r\n",
-        "@track row\r\n",
-        "  clip: shared [0 - 1]\r\n",
-        "  clip: shared [1 - 2], mute\r\n",
-        "  @clip inline [2 - 3]\r\n",
-        "    - c | preset: p\r\n      E4 q\r\n",
-    );
+    let source = "@preset p | source: vst3, plugin: \"test.fake.two_bus_unity\"\r\n  effects:\r\n    out(2):\r\n      - compression: ratio=2:1 // preset comment\r\n@bus aux\r\n  effects:\r\n    - compression: ratio=3:1 // bus comment\r\n@master\r\n  effects:\r\n    - limiter: ceiling=-1dB // master comment\r\n@clip shared\r\n  - a | preset: p\r\n    @0 C4 q\r\n  - b | preset: p\r\n    @0 G4 q\r\n@clip inline\r\n  - c | preset: p\r\n    @0 E4 q\r\n\r\n@track row\r\n  clip: shared [0 - 1]\r\n  clip: shared [1 - 2], mute\r\n  clip: inline [2 - 3]\r\n";
     let reader = authored::OwnedEditSession::open(source, Default::default()).unwrap();
     let mut live = reader.project().clone();
     live.presets[0].make_mut().id = authored::PresetId(700);
@@ -745,13 +959,20 @@ fn agent_splices_share_the_editor_receipt_for_a_track_and_an_instrument() {
     let mut inner = state.lock_inner();
     inner.audio.set_automatic_preload(false);
     let text = format!(
-        concat!(
-            "// {}\n",
-            "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
-            "@clip c\n  - v | preset: p\n    C4 q\n",
-            "@track row\n  clip: c [0 - 1]\n",
-            "@track inline\n  @clip take [0 - 1], name: inside\n    - v | preset: p\n      C4 q\n",
-        ),
+        r#"// {}
+@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip c
+  - v | preset: p
+    @0 C4 q
+@clip take
+  - v | preset: p
+    @0 C4 q
+
+@track row
+  clip: c [0 - 1]
+@track inline
+  clip: take [0 - 1], name: inside
+"#,
         "🎹".repeat(4096),
     );
     commands::install_clip_project(
@@ -767,11 +988,9 @@ fn agent_splices_share_the_editor_receipt_for_a_track_and_an_instrument() {
     let ClipContent::Instrument(content) = &p.clips[0].content else {
         panic!("instrument fixture")
     };
-    let PlacedContent::Inline(inline) = &p.tracks[1].placements[0].content else {
-        panic!("inline clip fixture")
-    };
-    let ClipContent::Instrument(inline_content) = &inline.content else {
-        panic!("inline instrument fixture")
+    let single_use = &p.clips[1];
+    let ClipContent::Instrument(single_use_content) = &single_use.content else {
+        panic!("instrument fixture")
     };
     let row = &p.tracks[0];
     let reader = current.session.as_ref().unwrap().readback(&source).unwrap();
@@ -781,11 +1000,11 @@ fn agent_splices_share_the_editor_receipt_for_a_track_and_an_instrument() {
     for (key, replacement) in [
         (
             format!("instrument:{}", content.instruments[0].id.0),
-            "- v | preset: p\n    D4 q",
+            "- v | preset: p\n    @0 D4 q",
         ),
         (
             format!("clip:{}", p.clips[0].id.0),
-            "@clip c\n  - v | preset: p\n    D4 q",
+            "@clip c\n  - v | preset: p\n    @0 D4 q",
         ),
         (
             format!("placement:{}", row.placements[0].id.0),
@@ -796,12 +1015,12 @@ fn agent_splices_share_the_editor_receipt_for_a_track_and_an_instrument() {
             "@track row\n  clip: c [1 - 2]",
         ),
         (
-            format!("clip:{}", inline.id.0),
-            "@clip take [0 - 1], name: inside\n    - v | preset: p\n      D4 q",
+            format!("clip:{}", single_use.id.0),
+            "@clip take\n  - v | preset: p\n    @0 D4 q",
         ),
         (
-            format!("instrument:{}", inline_content.instruments[0].id.0),
-            "- v | preset: p\n      D4 q",
+            format!("instrument:{}", single_use_content.instruments[0].id.0),
+            "- v | preset: p\n    @0 D4 q",
         ),
     ] {
         let work = oc_dsl::probe::scope();
@@ -843,17 +1062,13 @@ fn agent_splices_share_the_editor_receipt_for_a_track_and_an_instrument() {
 #[test]
 fn local_replacement_refusal_does_not_validate_twice() {
     let candidate = Candidate::parse(
-        concat!(
-            "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
-            "@clip c\n  - v | preset: p\n    C4 q\n",
-            "@track row\n  clip: c [0 - 1]\n",
-        )
+        "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip c\n  - v | preset: p\n    @0 C4 q\n@track row\n  clip: c [0 - 1]\n"
         .into(),
     )
     .unwrap();
     let clip = &candidate.document.project.clips[0];
     let key = format!("clip:{}", clip.id.0);
-    let replacement = "@clip c\n  - v | preset: missing\n    C4 q";
+    let replacement = "@clip c\n  - v | preset: missing\n    @0 C4 q";
     let work = oc_dsl::probe::scope();
     let indexed = replacement_in_session(&candidate.document, &candidate.source, &key, replacement)
         .unwrap_err();
@@ -875,14 +1090,66 @@ fn local_replacement_refusal_does_not_validate_twice() {
 }
 
 #[test]
+fn scoped_replacement_preserves_final_comment_multiplicity_and_crlf() {
+    use crate::commands::clip_local::DeclarationChange;
+
+    let prefix = "@ocp \"0.1.0\"\r\n@clip c | length: 2q\r\n";
+    let tail = "\r\n@track Anchor\r\n  clip: c [2q - 3q] // anchor\r\n";
+    let owner = "@track Keys\r\n  clip: c [0q - 1q] // Keep 🎹";
+    let repeated =
+        "@track Keys\r\n  clip: c [0q - 1q] // Keep 🎹\r\n  clip: c [1q - 2q] // Keep 🎹";
+    let on_last = "@track Keys\r\n  clip: c [0q - 2q] // Keep 🎹";
+    let on_earlier = "@track Keys\r\n  clip: c [0q - 1q] // Keep 🎹\r\n  clip: c [1q - 2q]";
+    let in_string = "@track Keys\r\n  clip: c [0q - 1q], name: \"path // Keep 🎹\"";
+    let in_string_with_comment = format!("{in_string} // Keep 🎹");
+    for (original, dsl, expected) in [
+        (owner, on_last, on_last),
+        (owner, on_earlier, on_earlier),
+        (owner, in_string, in_string_with_comment.as_str()),
+        (repeated, on_earlier, repeated),
+    ] {
+        let source = format!("{prefix}{original}{tail}");
+        let base = Candidate::parse(source.clone()).unwrap();
+        let expected = format!("{prefix}{expected}{tail}");
+        let path = format!("track:{}", base.document.project.tracks[0].id.0);
+        let (single, extracted) =
+            replacement_in_session(&base.document, &source, &path, dsl).unwrap();
+        assert!(!source[extracted].ends_with("// Keep 🎹"));
+        assert_eq!(single.source, expected);
+
+        let changes = [
+            DeclarationChange::Replace {
+                selector: "track(Keys)".into(),
+                dsl: dsl.into(),
+            },
+            DeclarationChange::Replace {
+                selector: "track(Anchor)".into(),
+                dsl: "@track Anchor\r\n  clip: c [3q - 4q]".into(),
+            },
+        ];
+        let batch = declarations(&base.document, &source, &changes, None)
+            .unwrap()
+            .candidate
+            .unwrap();
+        assert_eq!(
+            batch.source,
+            expected.replace("[2q - 3q] // anchor", "[3q - 4q] // anchor")
+        );
+    }
+}
+
+#[test]
 fn placement_rename_rechecks_group_membership() {
     let candidate = Candidate::parse(
-        concat!(
-            "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
-            "@clip c\n  - v | preset: p\n    C4 q\n",
-            "@track row\n  clip: c [0 - 1], name: one\n  clip: c [1 - 2], name: two\n",
-            "@group linked | members: [one, two], link: [move]\n",
-        )
+        r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip c
+  - v | preset: p
+    @0 C4 q
+@track row
+  clip: c [0 - 1], name: one
+  clip: c [1 - 2], name: two
+@group linked | members: [one, two], link: [move]
+"#
         .into(),
     )
     .unwrap();
@@ -897,4 +1164,148 @@ fn placement_rename_rechecks_group_membership() {
     assert_eq!(indexed.code, cold.code);
     assert_eq!(indexed.span, cold.span);
     assert_eq!(indexed.message, cold.message);
+}
+
+#[test]
+fn insert_materializes_a_reusable_clip_preserving_the_neighboring_source() {
+    let source = "@preset p | source: builtin, plugin: \"builtin.open_synth\"\r\n@clip old\r\n  - v | preset: p\r\n    @0 C4 q // old event\r\n\r\n@track Existing\r\n  clip: old [0q - 1q] // old placement\r\n";
+    let original = Candidate::parse(source.into()).unwrap().document;
+    let after = format!("clip:{}", original.project.clips[0].id.0);
+    let input = "@track Keys\n  @clip [1q - 3q], name: solo // new placement\n    - v | preset: p\n      E4 q // new note\n      G4 q\n";
+    let (next, created) = insert_in_session(&original, source, None, Some(&after), input).unwrap();
+    let original_tail = "\r\n@track Existing\r\n  clip: old [0q - 1q] // old placement\r\n";
+    assert!(
+        next.source
+            .starts_with(source.strip_suffix(original_tail).unwrap())
+    );
+    assert!(next.source.ends_with(original_tail));
+    assert!(!next.source.replace("\r\n", "").contains('\n'));
+    assert!(
+        next.source
+            .contains("clip: Keys_clip [1q - 3q], name: solo // new placement")
+    );
+    assert!(next.source.contains("@0 E4 q // new note\r\n    @1 G4 q"));
+    let generated = next
+        .document
+        .project
+        .clips
+        .iter()
+        .find(|clip| clip.name == "Keys_clip")
+        .unwrap();
+    assert!(
+        created
+            .iter()
+            .any(|hit| hit.kind == "clip" && hit.id == generated.id.0)
+    );
+    let track = next
+        .document
+        .project
+        .tracks
+        .iter()
+        .find(|track| track.name == "Keys")
+        .unwrap();
+    assert!(
+        matches!(&track.placements[0].content, PlacedContent::Shared(clip) if clip.id == Some(generated.id))
+    );
+}
+
+#[test]
+fn scoped_track_edit_materializes_shorthand_and_keeps_the_edited_track_id() {
+    let source = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip old
+  - v | preset: p
+    @0 C4 q
+@track Existing
+  clip: old [0q - 1q], name: first
+@track Other
+  clip: old [1q - 2q] // untouched
+"#;
+    let original = Candidate::parse(source.into()).unwrap().document;
+    let track = &original.project.tracks[0];
+    let path = format!("track:{}", track.id.0);
+    let input = "@track Existing\n  clip: old [0q - 1q], name: first\n  @clip new [1q - 3q], name: added | step: 8th\n    - v | preset: p\n      E4 q\n      G4 q";
+    let (next, _, generated) = replacement_with_created(&original, source, &path, input).unwrap();
+    let project = &next.document.project;
+    assert_eq!(project.tracks[0].id, track.id);
+    assert_eq!(project.tracks[0].placements[0], track.placements[0]);
+    assert_eq!(project.tracks[1], original.project.tracks[1]);
+    assert_eq!(project.clips[0], original.project.clips[0]);
+    assert_eq!(generated.len(), 1);
+    assert_eq!(generated[0].id, project.clips[1].id.0);
+    assert_eq!(generated[0].name, "new");
+    assert_eq!(generated[0].affected_placements, 1);
+    assert!(next.source.contains("  clip: new [1q - 3q], name: added"));
+    assert!(
+        next.source
+            .contains("@track Other\n  clip: old [1q - 2q] // untouched\n")
+    );
+    assert!(next.source.contains("@0 E4 q\n    @0.5 G4 q"));
+}
+
+#[test]
+fn project_insert_preserves_owned_comments_and_reports_only_new_targets() {
+    let source =
+        "@track Old\r\n\r\n// aligned\r\n// second\r\n@track Anchor // suffix\r\n  // last\r\n";
+    let previous = Candidate::parse(source.into()).unwrap().document;
+    let path = format!("track:{}", previous.project.tracks[1].id.0);
+    for before in [true, false] {
+        let anchor = path.as_str();
+        let dsl = "@preset keys | source: builtin, plugin: \"builtin.open_synth\"\n@clip melody\n  - voice | preset: keys\n    @0 C4 q\n@track Added\n  clip: melody [0q - 1q]\n@bus room\n  effects:\n    - compression: ratio=3:1";
+        let walks = WALKS.get();
+        let (next, created) = insert_in_session(
+            &previous,
+            source,
+            before.then_some(anchor),
+            (!before).then_some(anchor),
+            dsl,
+        )
+        .unwrap();
+        assert_eq!(WALKS.get(), walks);
+        assert!(
+            next.source
+                .contains(&source[source.find("// aligned").unwrap()..])
+        );
+        assert!(!next.source.replace("\r\n", "").contains('\n'));
+        assert_eq!(
+            next.source.find("@track Added") < next.source.find("@track Anchor"),
+            before
+        );
+        let mut all = Vec::new();
+        visit(&next.document.project, |hit| {
+            if hit.name != "Old" && hit.name != "Anchor" {
+                all.push(hit);
+            }
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        assert_eq!(
+            created
+                .iter()
+                .map(|hit| (hit.kind, hit.affected_placements))
+                .collect::<Vec<_>>(),
+            [
+                ("clip", 1),
+                ("instrument", 1),
+                ("track", 1),
+                ("placement", 1),
+                ("preset", 1),
+                ("bus", 0),
+                ("effect", 0),
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(created).unwrap(),
+            serde_json::to_value(all).unwrap()
+        );
+    }
+    let error = insert_in_session(
+        &previous,
+        source,
+        Some(&path),
+        Some(&path),
+        "@track Ambiguous",
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.code, "clip.arguments");
 }

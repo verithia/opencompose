@@ -65,7 +65,7 @@ fn append_first_effect_is_a_single_reversible_edit_without_rewriting_the_recipe(
 // song
 @clip song
   - x | preset: p
-    C4 q
+    @0 C4 q
 @track row
   clip: song [0 - 1]
   clip: song [1 - 2]"#
@@ -118,7 +118,7 @@ fn append_on_an_auxiliary_port_preserves_main_and_all_other_port_settings() {
         - trim | gain: factor=0.8 // main
 @clip song
   - x | preset: p
-    C4 q
+    @0 C4 q
   - x.out2 | vol: -3dB
   - x.out3 | routes: []
 @track row
@@ -255,7 +255,7 @@ fn append_verifies_the_preset_and_port_and_never_accepts_a_slot_or_hosted_device
       - gain: factor=0.5
 @clip song
   - x | preset: p
-    C4 q
+    @0 C4 q
 @track row
   clip: song [0 - 1]
 "#;
@@ -276,7 +276,7 @@ const GAIN: &str = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
     - gain: factor=0.2
 @clip song
   - x | preset: p // original
-    C4 q
+    @0 C4 q
 @track row
   clip: song [0 - 1]
   clip: song [1 - 2]
@@ -337,7 +337,7 @@ fn occurrence_factor_keeps_the_original_recipe_and_forks_only_on_change() {
 fn a_sole_placement_sharing_a_preset_retargets_only_the_selected_part() {
     let source = GAIN
         .replace("  clip: song [1 - 2]\n", "")
-        .replace("@track row", "  - y | preset: p\n    D4 q\n@track row");
+        .replace("@track row", "  - y | preset: p\n    @0 D4 q\n@track row");
     let (_dir, state) = opened(&source);
     let mut edit = fx_request(&state, 1, json!({"kind":"bypass","value":true}));
     edit.scope = Scope::Occurrence;
@@ -350,8 +350,8 @@ fn a_sole_placement_sharing_a_preset_retargets_only_the_selected_part() {
         project.presets[1].name
     );
     let inner = state.lock_inner();
-    assert!(inner.dsl_source.contains("// original\n    C4 q"));
-    assert!(inner.dsl_source.contains("  - y | preset: p\n    D4 q"));
+    assert!(inner.dsl_source.contains("// original\n    @0 C4 q"));
+    assert!(inner.dsl_source.contains("  - y | preset: p\n    @0 D4 q"));
 }
 
 #[test]
@@ -405,7 +405,7 @@ fn effect_identity_is_bound_to_the_selected_auxiliary_port() {
       - trim | gain: factor=0.8
 @clip song
   - x | preset: p
-    C4 q
+    @0 C4 q
   - x.out2 | vol: -3dB
   - x.out3 | routes: []
 @track row
@@ -439,7 +439,7 @@ fn effect_identity_is_bound_to_the_selected_auxiliary_port() {
 #[test]
 fn unplaced_preset_effects_share_the_definition_edit_and_keep_other_source() {
     let source = GAIN.split("@track").next().unwrap().to_owned()
-        + "@clip other\n  - y | preset: p\n    D4 q // untouched\n";
+        + "@clip other\n  - y | preset: p\n    @0 D4 q // untouched\n";
     let (_dir, state) = opened(&source);
     let edit: OutputEdit = {
         let inner = state.lock_inner();
@@ -470,7 +470,7 @@ fn unplaced_preset_effects_share_the_definition_edit_and_keep_other_source() {
 fn a_sole_placement_preset_copy_keeps_control_links_on_both_recipes() {
     let source = GAIN
         .replace("  clip: song [1 - 2]\n", "")
-        .replace("@track row", "  - y | preset: p\n    D4 q\n@track row")
+        .replace("@track row", "  - y | preset: p\n    @0 D4 q\n@track row")
         + "@control_link ctl | from: cc(1, 1)\n  -> target: preset(p).out(main).fx(amp).factor, formula: linear // original link\n";
     let (_dir, state) = opened(&source);
     let before = crate::commands::snapshot(&state.lock_inner())
@@ -514,7 +514,7 @@ fn builtin_fx_settings_require_current_facts_to_join_named_and_numbered_outputs(
       - trim | gain: factor=0.5 // preserve
 @clip song
   - i | preset: p, routes: [master]
-    C4 q
+    @0 C4 q
   - i.Snare
 @track row
   clip: song [0 - 1]

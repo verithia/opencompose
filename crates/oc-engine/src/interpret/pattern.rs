@@ -46,11 +46,11 @@ pub(crate) use oc_dsl::timing::swing_offset_quarters;
 // Two different musical boundaries can floor to the same frame. Keep
 // construction order for true ties and leave unrelated events in place.
 #[derive(Default)]
-struct SustainOrder {
+struct ControlOrder {
     slots: BTreeMap<(u64, u8), Vec<(usize, f64)>>,
 }
 
-impl SustainOrder {
+impl ControlOrder {
     fn mark(&mut self, frame: u64, channel: u8, index: usize, quarter: f64) {
         if let Some(group) = self.slots.get_mut(&(frame, channel)) {
             group.push((index, quarter));
@@ -63,7 +63,7 @@ impl SustainOrder {
                 || !group.iter().any(|&(i, _)| {
                     matches!(
                         events[i].event,
-                        MidiMessage::ControlChange { controller: 64, .. }
+                        MidiMessage::ControlChange { .. } | MidiMessage::ChannelPressure { .. }
                     )
                 })
             {
@@ -143,12 +143,12 @@ pub(super) fn interpret_phrase(
     // Statement order is stable at equal timestamps. Older notes already
     // queued their own key-up. Put the entry controls before new attacks,
     // without reordering expression events or unrelated tracks.
-    let mut order = SustainOrder::default();
+    let mut order = ControlOrder::default();
     let mut edges = Vec::with_capacity(phrase.controllers.len());
     for control in &phrase.controllers {
         // Direct commands on a score (such as raw member bends) stay
-        // outside this pedal stream. Authored lowering checks capabilities.
-        let Some(value) = control.kind.binary_sustain() else {
+        // outside this state stream. Authored lowering checks capabilities.
+        let Some((kind, value)) = control.kind.held_control() else {
             continue;
         };
         let ch = control
@@ -158,19 +158,25 @@ pub(super) fn interpret_phrase(
             .unwrap_or(channel);
         let at = phrase_offset + control.start_beat;
         let frame = clock.sample_at_quarter(at, settings.sample_rate)?;
-        edges.push((control.start_beat, frame, ch, value));
+        edges.push((control.start_beat, frame, ch, kind.cc_number(), value));
     }
     let mut controls = edges.iter().copied().peekable();
-    let dispatch = |(beat, time_samples, channel, value),
+    let dispatch = |(beat, time_samples, channel, cc, value),
                     events: &mut Vec<MidiEvent>,
-                    order: &mut SustainOrder| {
+                    order: &mut ControlOrder| {
         order.mark(time_samples, channel, events.len(), phrase_offset + beat);
         events.push(MidiEvent {
             time_samples,
-            event: MidiMessage::ControlChange {
-                channel,
-                controller: 64,
-                value,
+            event: match cc {
+                Some(controller) => MidiMessage::ControlChange {
+                    channel,
+                    controller,
+                    value,
+                },
+                None => MidiMessage::ChannelPressure {
+                    channel,
+                    pressure: value,
+                },
             },
             track_index,
         });
@@ -281,7 +287,9 @@ pub(super) fn interpret_phrase(
                 note_on_time,
             );
             if !edges.is_empty() && note_on_time >= note_off_time {
-                return Err("A note under sustain is shorter than one sample at this rate.".into());
+                return Err(
+                    "A controller-driven note is shorter than one sample at this rate.".into(),
+                );
             }
             note_on_time = apply_sample_offset(note_on_time, humanize.timing_offset);
             note_off_time = positive_gate_end(

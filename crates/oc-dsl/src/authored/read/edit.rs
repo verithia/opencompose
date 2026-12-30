@@ -6,7 +6,7 @@ use std::{ops::Range, sync::Arc};
 
 mod owned;
 mod splice;
-pub use owned::OwnedEditSession;
+pub use owned::{FormOwner, IsolationReadback, OwnedEditSession};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Owner {
@@ -309,6 +309,24 @@ impl RefreshBase<'_> {
     }
 }
 
+impl TrackRow {
+    // Splitting shared placements introduces anonymous rows, never new symbols.
+    // Group bindings use parser IDs, which may move when a row grows.
+    pub(in crate::authored) fn retains_shared_names(&self, next: &Self) -> bool {
+        self.name == next.name
+            && self
+                .placements
+                .iter()
+                .chain(&next.placements)
+                .all(|p| matches!(p.content, PlacedContent::Shared(_)))
+            && self
+                .placements
+                .iter()
+                .filter_map(|p| p.name.as_deref())
+                .eq(next.placements.iter().filter_map(|p| p.name.as_deref()))
+    }
+}
+
 impl Owner {
     fn seed(
         self,
@@ -386,12 +404,16 @@ impl Owner {
                     };
                     (p.id, p.name.as_deref(), inline)
                 }
-                if !target
+                let same_bindings = target
                     .unwrap_or(&old.tracks[i])
                     .placements
                     .iter()
                     .map(symbols)
-                    .eq(track.placements.iter().map(symbols))
+                    .eq(track.placements.iter().map(symbols));
+                if !(same_bindings
+                    || target.is_none()
+                        && old.placement_groups.is_empty()
+                        && old.tracks[i].retains_shared_names(&track))
                 {
                     return None;
                 }

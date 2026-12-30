@@ -953,14 +953,10 @@ async fn force_refresh(p: &AiProviderEntry) -> Result<Credential, AiError> {
         .map_err(AiError::from)
 }
 
-pub(crate) struct TurnRequest<'a> {
-    pub(crate) clips: bool,
+pub(crate) struct TurnRequest {
     pub(crate) messages: Value,
-    pub(crate) use_tools: bool,
-    pub(crate) toolsets: Option<&'a [String]>,
-    /// Offers `read_toolcall` beside the registry's tools: the backend agent
-    /// loop keeps the full results its previews point to.
-    pub(crate) pager: bool,
+    /// The same projection that was charged to this round's input budget.
+    pub(crate) tools: Vec<ai::ToolSpec>,
     /// A request-specific cap, applied after model limits are resolved.
     pub(crate) output_limit: Option<u64>,
 }
@@ -974,7 +970,7 @@ pub(crate) struct TurnChannels {
 
 pub(crate) async fn send(
     p: AiProviderEntry,
-    request: TurnRequest<'_>,
+    request: TurnRequest,
     channels: TurnChannels,
     stats: &ai::timing::TurnStatsHandle,
 ) -> Result<Value, AiError> {
@@ -996,7 +992,7 @@ pub(crate) async fn send(
 #[cfg(test)]
 async fn send_http<F, Fut>(
     p: AiProviderEntry,
-    request: TurnRequest<'_>,
+    request: TurnRequest,
     channels: TurnChannels,
     credential: Credential,
     refresh: F,
@@ -1011,7 +1007,7 @@ where
 
 async fn send_http_with_thinking<F, Fut>(
     p: AiProviderEntry,
-    request: TurnRequest<'_>,
+    request: TurnRequest,
     channels: TurnChannels,
     credential: Credential,
     refresh: F,
@@ -1022,11 +1018,8 @@ where
     Fut: Future<Output = Result<Credential, AiError>>,
 {
     let TurnRequest {
-        clips,
         mut messages,
-        use_tools,
-        toolsets,
-        pager,
+        tools,
         output_limit,
     } = request;
     // History the model cannot take degrades to a text line; only the turn's own
@@ -1040,20 +1033,8 @@ where
     }
     ai::limits::gate_input(&p, &messages).map_err(AiError::from)?;
     let (mut request, notices) =
-        ai::request_from_wire(&p, messages, use_tools, toolsets).map_err(AiError::from)?;
-    if clips {
-        request
-            .tools
-            .retain(|tool| crate::agent_tools::clips::offers(&tool.name));
-    }
-    if use_tools && pager {
-        request
-            .tools
-            .push(ai::agent_loop::wire::read_toolcall_spec());
-    }
-    if let Some(limit) = output_limit {
-        request.max_tokens = request.max_tokens.min(limit.max(1));
-    }
+        ai::request_with_tools(&p, messages, tools).map_err(AiError::from)?;
+    let request = fit_provider_request(&p, &mut request, output_limit)?;
     let is_oauth = matches!(credential, Credential::OAuth(_));
     let result = match run_once(&p, &request, &channels, credential, stats).await {
         Ok(value) => Ok(value),
@@ -1084,9 +1065,41 @@ where
     })
 }
 
+/// The resolved wire can include provider metadata and actual media durations
+/// absent from the stored conversation. Apply the tightest bound before HTTP,
+/// including to summary requests and retries.
+fn fit_provider_request<'a>(
+    provider: &AiProviderEntry,
+    request: &'a mut ProviderRequest,
+    output_limit: Option<u64>,
+) -> Result<ai::MeasuredRequest<'a>, AiError> {
+    let estimate = ai::sessions::estimate_request(request, ai::limits::audio_token_rate(provider));
+    let window = ai::limits::context_length(provider);
+    let available = if window > 1 {
+        window.saturating_sub(estimate.total)
+    } else {
+        u64::MAX
+    };
+    let cap = request
+        .max_tokens
+        .min(output_limit.unwrap_or(u64::MAX))
+        .min(available);
+    if cap == 0 {
+        return Err(AiError::new(
+            "context_overflow",
+            format!(
+                "The prepared request needs about {} input tokens and has no room for a reply (window {window}).",
+                estimate.total
+            ),
+        ));
+    }
+    request.max_tokens = cap;
+    Ok(ai::MeasuredRequest { request, estimate })
+}
+
 async fn run_once(
     p: &AiProviderEntry,
-    request: &ProviderRequest,
+    request: &ai::MeasuredRequest<'_>,
     channels: &TurnChannels,
     credential: Credential,
     stats: &ai::timing::TurnStatsHandle,
@@ -1230,11 +1243,8 @@ pub async fn ai_name_session(
     let outcome = send(
         p,
         TurnRequest {
-            clips: false,
             messages,
-            use_tools: false,
-            toolsets: None,
-            pager: false,
+            tools: Vec::new(),
             output_limit: None,
         },
         TurnChannels {
@@ -1363,11 +1373,12 @@ pub async fn ai_chat(
         .lock_inner()
         .authored
         .is_some();
-    let tool_tokens = if use_tools {
-        ai::agent_loop::wire::offered_tool_tokens(toolsets.as_deref(), false, clips)
+    let tools = if use_tools {
+        ai::agent_loop::wire::offered_tool_specs(toolsets.as_deref(), false, clips)
     } else {
-        0
+        Vec::new()
     };
+    let tool_tokens = tools.iter().map(ai::sessions::tool_tokens).sum();
     let preparation = match session_id.as_ref() {
         Some(session_id) => {
             let incarnation = stats
@@ -1437,11 +1448,8 @@ pub async fn ai_chat(
         send(
             p,
             TurnRequest {
-                clips,
                 messages: outbound,
-                use_tools,
-                toolsets: toolsets.as_deref(),
-                pager: false,
+                tools,
                 output_limit: None,
             },
             TurnChannels {
@@ -1614,9 +1622,7 @@ pub fn ai_turn_questions(request_id: String) -> Vec<ai::agent_loop::PendingQuest
     ai::agent_loop::host::pending_questions(&request_id)
 }
 
-/// The full result behind a truncated preview: the in-memory cache for the
-/// running call first, else the copy the row's own `result_sha` names. A call
-/// id alone never reaches disk, because another round may have reused it.
+/// Both memory and disk use the saved row hash. Call ids can repeat.
 #[tauri::command]
 pub fn ai_tool_result(
     session_id: String,
@@ -1634,11 +1640,13 @@ pub fn ai_tool_result(
 fn full_tool_result(
     sessions: &ai::sessions::Store,
     session: &str,
-    call: Option<&str>,
+    _call: Option<&str>,
     result_sha: Option<&str>,
 ) -> Option<String> {
-    call.and_then(|call| ai::agent_loop::results::with_results(|store| store.full(session, call)))
-        .or_else(|| result_sha.and_then(|sha| sessions.stored_result(session, sha).ok().flatten()))
+    let sha = result_sha?;
+    ai::agent_loop::results::with_results(|store| store.full(session, sha))
+        .map(|text| text.to_string())
+        .or_else(|| sessions.stored_result(session, sha).ok().flatten())
 }
 
 #[tauri::command]
@@ -2249,11 +2257,8 @@ mod tests {
         let result = send_http_with_thinking(
             provider,
             TurnRequest {
-                clips: false,
                 messages: json!([{"role":"user","content":"compose"}]),
-                use_tools: false,
-                toolsets: None,
-                pager: false,
+                tools: Vec::new(),
                 output_limit: None,
             },
             TurnChannels {
@@ -2274,51 +2279,206 @@ mod tests {
         assert_eq!(result["thinking"][0]["text"], "Read the piano notes.");
     }
 
-    /// The loop's own pager reaches the model only on the loop's requests.
-    #[tokio::test]
-    async fn the_result_pager_is_offered_only_to_the_agent_loop() {
-        async fn offered(pager: bool) -> bool {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = format!(
-                "http://{}/v1/chat/completions",
-                listener.local_addr().unwrap()
+    async fn posted_tools(tools: Vec<ai::ToolSpec>) -> Value {
+        posted_request(
+            32000,
+            TurnRequest {
+                messages: json!([{"role":"user","content":"go"}]),
+                tools,
+                output_limit: None,
+            },
+        )
+        .await
+        .0["tools"]
+            .take()
+    }
+
+    async fn posted_request(
+        window: u64,
+        request: TurnRequest,
+    ) -> (Value, ai::sessions::RequestInputEstimate) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let request = read_request(&mut socket);
+            respond(
+                &mut socket,
+                200,
+                r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
             );
-            let server = std::thread::spawn(move || {
-                let (mut socket, _) = listener.accept().unwrap();
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let request = read_request(&mut socket);
-                respond(
-                    &mut socket,
-                    200,
-                    r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
-                );
-                request
-            });
-            let mut provider = fixture_provider(url);
-            provider.capabilities.streaming = false;
-            send_http_with_thinking(
+            request
+        });
+        let mut provider = fixture_provider(url);
+        provider.capabilities.streaming = false;
+        provider.context_length = window;
+        let stats = turn_stats();
+        send_http_with_thinking(
+            provider,
+            request,
+            TurnChannels::default(),
+            Credential::ApiKey(None),
+            |_| async { Err(AiError::config("unexpected refresh")) },
+            &stats,
+        )
+        .await
+        .unwrap();
+        let request = server.join().unwrap();
+        let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        (body, stats.snapshot().input_estimate.unwrap())
+    }
+
+    #[tokio::test]
+    async fn prepared_provider_request_fits_the_remaining_context() {
+        let tools = ai::agent_loop::Projection::new(None, true).specs();
+        let provider = fixture_provider(String::new());
+        let messages = |padding: usize| {
+            json!([
+                {"role":"system","content":"Keep the revision."},
+                {"role":"assistant","content":"prior", "provider_state":{"opaque":"token".repeat(160)}},
+                {"role":"user","content": "abcd".repeat(padding)}
+            ])
+        };
+        let (unfilled, _) = ai::request_with_tools(&provider, messages(0), tools.clone()).unwrap();
+        let base = ai::sessions::estimate_request(&unfilled, None);
+        assert!(base.tools > 0 && base.conversation > 200);
+        for window in [32_768, 65_536] {
+            for (room, limit, expected) in
+                [(350, None, 350), (350, Some(100), 100), (2000, None, 1024)]
+            {
+                let (body, estimate) = posted_request(
+                    window,
+                    TurnRequest {
+                        messages: messages((window - room - base.total) as usize),
+                        tools: tools.clone(),
+                        output_limit: limit,
+                    },
+                )
+                .await;
+                assert_eq!(estimate.total, window - room);
+                assert_eq!(body["max_tokens"], expected);
+                assert_eq!(body["tools"], ai::openai_tools(&tools));
+            }
+            let mut provider = fixture_provider("http://127.0.0.1:1".into());
+            provider.context_length = window;
+            let stats = turn_stats();
+            let err = send_http(
                 provider,
                 TurnRequest {
-                    clips: false,
-                    messages: json!([{"role":"user","content":"go"}]),
-                    use_tools: true,
-                    toolsets: None,
-                    pager,
+                    messages: messages((window - base.total) as usize),
+                    tools: tools.clone(),
                     output_limit: None,
                 },
                 TurnChannels::default(),
                 Credential::ApiKey(None),
                 |_| async { Err(AiError::config("unexpected refresh")) },
-                &turn_stats(),
+                &stats,
             )
             .await
-            .unwrap();
-            server.join().unwrap().contains("\"read_toolcall\"")
+            .unwrap_err();
+            assert_eq!(err.kind, "context_overflow");
+            assert!(!stats.attempted());
         }
-        assert!(offered(true).await);
-        assert!(!offered(false).await);
+    }
+
+    #[test]
+    fn prepared_audio_cost_tracks_the_live_catalog_independently_of_pcm_rate() {
+        use base64::Engine;
+        let mut provider = fixture_provider(String::new());
+        provider.id = "profile-budget-test".into();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tone.wav");
+        write_wav(&file, 1.0);
+        let data = base64::engine::general_purpose::STANDARD.encode(std::fs::read(file).unwrap());
+        let messages =
+            json!([{"role":"user","content":"listen","input_audio":{"format":"wav","data":data}}]);
+        for rate in [64, 12] {
+            ai::limits::install_for_test(
+                &provider.id,
+                &provider.model,
+                ai::limits::ModelLimits {
+                    context: 32_768,
+                    max_output: 1024,
+                    price: None,
+                    input: ai::limits::InputModalities {
+                        text: true,
+                        image: false,
+                        video: false,
+                        audio: true,
+                    },
+                    audio_input: Some(ai::catalog::AudioInputFields {
+                        sample_rate: Some(16000),
+                        tokens_per_second: Some(rate),
+                        ..Default::default()
+                    }),
+                },
+            );
+            let (mut request, _) =
+                ai::request_with_tools(&provider, messages.clone(), vec![]).unwrap();
+            let measured = fit_provider_request(&provider, &mut request, None).unwrap();
+            ai::limits::clear_for_test(&provider.id, &provider.model);
+            assert_eq!(measured.estimate.media, u64::from(rate));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_result_pager_is_offered_only_to_the_agent_loop() {
+        for pager in [true, false] {
+            let tools =
+                posted_tools(ai::agent_loop::wire::offered_tool_specs(None, pager, false)).await;
+            assert_eq!(
+                tools
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s["function"]["name"] == "read_toolcall"),
+                pager
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_clip_lookup_changes_only_the_next_model_request_schemas() {
+        let all = posted_tools(ai::agent_loop::wire::offered_tool_specs(None, true, true)).await;
+        let mut deck = ai::agent_loop::Projection::new(None, true);
+        let before = posted_tools(deck.specs()).await;
+        assert_eq!(before, ai::openai_tools(&deck.specs()));
+        let compare = all
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["function"]["name"] == "audio_compare")
+            .unwrap();
+        assert!(!before.as_array().unwrap().contains(compare));
+        deck.lookup(json!({"names":["audio_compare"]}), false)
+            .unwrap();
+        let mut after = posted_tools(deck.specs()).await;
+        eprintln!(
+            "schema bytes full={} resident={} plus_compare={}",
+            all.to_string().len(),
+            before.to_string().len(),
+            after.to_string().len()
+        );
+        assert_eq!(after.as_array_mut().unwrap().pop().as_ref(), Some(compare));
+        assert_eq!(after, before);
+        let mut limited = ai::agent_loop::Projection::new(Some(&["dsl-edit".to_string()]), true);
+        assert!(
+            limited
+                .lookup(json!({"names":["audio_compare"]}), false)
+                .is_err()
+        );
+        assert!(
+            !posted_tools(limited.specs())
+                .await
+                .to_string()
+                .contains("audio_compare")
+        );
     }
 
     fn turn_stats() -> ai::timing::TurnStatsHandle {
@@ -2437,11 +2597,8 @@ mod tests {
         let result = send_http(
             provider,
             TurnRequest {
-                clips: false,
                 messages,
-                use_tools: false,
-                toolsets: None,
-                pager: false,
+                tools: Vec::new(),
                 output_limit: None,
             },
             TurnChannels {
@@ -2682,11 +2839,8 @@ mod tests {
         let result = send_http(
             entry,
             TurnRequest {
-                clips: false,
                 messages: json!([{"role":"user","content":"hello"}]),
-                use_tools: false,
-                toolsets: None,
-                pager: false,
+                tools: Vec::new(),
                 output_limit: None,
             },
             TurnChannels {
@@ -2790,11 +2944,8 @@ mod tests {
             let result = send_http(
                 fixture_provider(url),
                 TurnRequest {
-                    clips: false,
                     messages: json!([{"role":"user","content":"hello"}]),
-                    use_tools: true,
-                    toolsets: None,
-                    pager: false,
+                    tools: ai::agent_loop::wire::offered_tool_specs(None, false, false),
                     output_limit: None,
                 },
                 TurnChannels {
@@ -2845,14 +2996,14 @@ mod tests {
         });
         let refreshed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = refreshed.clone();
+        let mut provider = oauth_provider(url);
+        provider.context_length = 256;
+        let stats = turn_stats();
         let result = send_http(
-            oauth_provider(url),
+            provider,
             TurnRequest {
-                clips: false,
                 messages: json!([{"role":"user","content":"hello"}]),
-                use_tools: false,
-                toolsets: None,
-                pager: false,
+                tools: Vec::new(),
                 output_limit: None,
             },
             TurnChannels {
@@ -2867,13 +3018,22 @@ mod tests {
                     Ok(oauth_token("new-token"))
                 }
             },
-            &turn_stats(),
+            &stats,
         )
         .await
         .unwrap();
         assert_eq!(result["content"], "ok");
         assert_eq!(refreshed.load(std::sync::atomic::Ordering::SeqCst), 1);
         let requests = server.join().unwrap();
+        let attempts = stats.attempts();
+        assert_eq!(attempts.len(), 2);
+        let input = attempts[0].stats.input_estimate.unwrap();
+        assert_eq!(attempts[1].stats.input_estimate, Some(input));
+        for request in &requests {
+            let body: Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["max_tokens"], 256 - input.total);
+        }
         assert!(requests[0].contains("Bearer old-token"));
         assert!(requests[1].contains("Bearer new-token"));
         assert!(
@@ -2902,11 +3062,8 @@ mod tests {
         let error = send_http(
             oauth_provider(url),
             TurnRequest {
-                clips: false,
                 messages: json!([{"role":"user","content":"hello"}]),
-                use_tools: false,
-                toolsets: None,
-                pager: false,
+                tools: Vec::new(),
                 output_limit: None,
             },
             TurnChannels {
@@ -2937,11 +3094,8 @@ mod tests {
         let error = send_http(
             fixture_provider(url),
             TurnRequest {
-                clips: false,
                 messages: json!([{"role":"user","content":"hello"}]),
-                use_tools: false,
-                toolsets: None,
-                pager: false,
+                tools: Vec::new(),
                 output_limit: None,
             },
             TurnChannels {
@@ -2982,6 +3136,7 @@ mod tests {
             "gate-wire-fixture",
             "text-only-wire-model",
             crate::ai::limits::ModelLimits {
+                audio_input: None,
                 context: 128_000,
                 max_output: 4_096,
                 input: crate::ai::limits::InputModalities {
@@ -3010,11 +3165,8 @@ mod tests {
         let error = send_http(
             provider,
             TurnRequest {
-                clips: false,
                 messages,
-                use_tools: false,
-                toolsets: None,
-                pager: false,
+                tools: Vec::new(),
                 output_limit: None,
             },
             TurnChannels {
@@ -3045,6 +3197,7 @@ mod tests {
             "image-gate-fixture",
             "text-only-image-model",
             crate::ai::limits::ModelLimits {
+                audio_input: None,
                 context: 128_000,
                 max_output: 4_096,
                 input: crate::ai::limits::InputModalities {
@@ -3074,11 +3227,8 @@ mod tests {
         let error = send_http(
             provider,
             TurnRequest {
-                clips: false,
                 messages,
-                use_tools: false,
-                toolsets: None,
-                pager: false,
+                tools: Vec::new(),
                 output_limit: None,
             },
             TurnChannels {
@@ -3562,7 +3712,7 @@ mod tool_result_tests {
             .to_string();
         // A fresh process: the in-memory cache has nothing for this session.
         assert_eq!(
-            ai::agent_loop::results::with_results(|cache| cache.full(&id, call)),
+            ai::agent_loop::results::with_results(|cache| cache.full(&id, &sha)),
             None
         );
         assert_eq!(

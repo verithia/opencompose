@@ -9,10 +9,11 @@
 @clip intro | sample: "media/intro.flac", vol: -3dB
   gain: -2dB
 
+@clip alt | sample: "media/take2.wav"
 @track "Tape"
   clip: intro [1:1 - 3:1], offset: 250ms, fade_in: 5ms, fade_out: 120ms
   clip: intro [3:1 - 5:1], trim: -4dB
-  @clip alt [3:1 - 5:1], take_group: "verse", take: 2, mute | sample: "media/take2.wav"
+  clip: alt [3:1 - 5:1], take_group: "verse", take: 2, mute
 ```
 
 这里两次放置共用增益。只有第一次跳过开头的四分之一秒，并在两端淡入淡出。只有第二次单独降低电平。备选录音在取消静音前不会发声。
@@ -39,6 +40,8 @@
 | 每遍从何处开始读取 | `offset: 250ms` | 变换后的乐段播放时间 |
 
 将范围两端等量后移，可以延迟发声并保留完整起音。用偏移跳过开头的素材。要重复播放，请指定一遍的范围，再指定次数或 `loop:` 总长度。详见[编排](arrangement.md)。
+
+在采样定义中写入 `pan_law: balance` 可以保持立体声文件的原始电平，即使两个声道相同，声像居中时也不会衰减。渲染乐器输出插入效果器时会自动写入此设置。省略该字段或使用 `pan_law: auto` 时，混音器会根据声道内容选择声像法则。
 
 ## 源处理
 

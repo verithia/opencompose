@@ -10,7 +10,7 @@ fn effect_reorder_takes_ids_from_content_and_refuses_stale_fx_selector() {
     - compression: ratio=4:1
 @clip vox
   - voice | preset: tone
-    C4 q
+    @0 C4 q
 @clip lane | automation: preset(tone).out(main).fx1.ratio
   @2 50%
 "#;
@@ -23,7 +23,7 @@ fn effect_reorder_takes_ids_from_content_and_refuses_stale_fx_selector() {
     - compression: ratio=2:1
 @clip vox
   - voice | preset: tone
-    C4 q
+    @0 C4 q
 @clip lane | automation: preset(tone).out(main).fx1.ratio
   @2 50%
 "#;
@@ -54,7 +54,7 @@ fn effect_reorder_without_a_selector_keeps_every_id() {
     - compression: ratio=4:1
 @clip vox
   - voice | preset: tone
-    C4 q
+    @0 C4 q
 "#;
     let old = parse(base).unwrap();
     let first = old.presets[0].effects[0].chain[0].id;
@@ -98,7 +98,7 @@ fn anonymous_shared_placements_follow_their_pass() {
     let base = r#"@preset tone | source: builtin
 @clip line
   - voice | preset: tone
-    C4 q
+    @0 C4 q
 @track row
   clip: line [0 - 1]
   clip: line [1 - 2]
@@ -128,12 +128,12 @@ fn a_removed_identity_is_never_reassigned_to_a_new_object() {
     let base = r#"@preset tone | source: builtin
 @clip line
   - voice | preset: tone
-    C4 q
+    @0 C4 q
 "#;
     let old = parse(base).unwrap();
     let removed = old.clips[0].id;
     let mut text = base.to_owned();
-    text.push_str("@clip extra\n  - second | preset: tone\n    E4 q\n");
+    text.push_str("@clip extra\n  - second | preset: tone\n    @0 E4 q\n");
     let next = reconcile_identity(&old, &parse(&text).unwrap()).unwrap();
     let new_clip = next.clips.iter().find(|clip| clip.name == "extra").unwrap();
     assert_ne!(new_clip.id, removed);
@@ -145,7 +145,7 @@ fn groups_and_shared_references_remap_after_placement_reorder() {
     let base = r#"@preset tone | source: builtin
 @clip line
   - voice | preset: tone
-    C4 q
+    @0 C4 q
 @track row
   clip: line [0 - 1], name: first
   clip: line [1 - 2], name: second
@@ -170,24 +170,34 @@ fn groups_and_shared_references_remap_after_placement_reorder() {
 #[test]
 fn a_later_edit_cannot_reuse_an_id_retired_by_an_earlier_deletion() {
     let old = parse(
-        "@track first
-  @clip a [0 - 1] | sample: \"a.wav\"
+        r#"@clip a | sample: "a.wav"
+
+@clip b | sample: "b.wav"
+
+@track first
+  clip: a [0 - 1]
 @track last
-  @clip b [0 - 1] | sample: \"b.wav\"",
+  clip: b [0 - 1]"#,
     )
     .unwrap();
     let retired = old.checked_last_id().unwrap();
     let deleted = parse(
-        "@track first
-  @clip a [0 - 1] | sample: \"a.wav\"",
+        r#"@clip a | sample: "a.wav"
+
+@track first
+  clip: a [0 - 1]"#,
     )
     .unwrap();
     let current = reconcile_identity(&old, &deleted).unwrap();
     let added = parse(
-        "@track first
-  @clip a [0 - 1] | sample: \"a.wav\"
+        r#"@clip a | sample: "a.wav"
+
+@clip c | sample: "c.wav"
+
+@track first
+  clip: a [0 - 1]
 @track another
-  @clip c [0 - 1] | sample: \"c.wav\"",
+  clip: c [0 - 1]"#,
     )
     .unwrap();
     let current = reconcile_identity(&current, &added).unwrap();
@@ -220,22 +230,30 @@ fn unchanged_sidechain_slot_cannot_follow_a_reordered_effect_chain() {
 
 #[test]
 fn reordered_inline_clips_and_their_event_and_performance_ids_follow_their_definitions() {
-    let first = "@preset p | source: builtin
+    let first = r#"@preset p | source: builtin
+@clip first
+  - x | preset: p
+    @0 C4 q
+
+@clip second
+  - x | preset: p
+    @0 E4 q
+
 @track line
-  @clip first [0 - 1]
-    - x | preset: p
-      C4 q
-  @clip second [1 - 2]
-    - x | preset: p
-      E4 q";
-    let second = "@preset p | source: builtin
+  clip: first [0 - 1]
+  clip: second [1 - 2]"#;
+    let second = r#"@preset p | source: builtin
+@clip second
+  - x | preset: p
+    @0 E4 q
+
+@clip first
+  - x | preset: p
+    @0 C4 q
+
 @track line
-  @clip second [1 - 2]
-    - x | preset: p
-      E4 q
-  @clip first [0 - 1]
-    - x | preset: p
-      C4 q";
+  clip: second [1 - 2]
+  clip: first [0 - 1]"#;
     let initial = parse(first).unwrap();
     let next = reconcile_identity(&initial, &parse(second).unwrap()).unwrap();
     assert_eq!(
@@ -292,9 +310,8 @@ fn a_scoped_effect_replacement_identifies_which_identical_insert_changes() {
 #[test]
 fn unreferenced_leaf_edits_allocate_fresh_ids_without_ambiguity_refusal() {
     // 1. Adding/changing multiple unpositioned/identical events inside an instrument clip.
-    let before_notes =
-        "@preset p | source: builtin\n@clip melody\n  - lead | preset: p\n    C4 q\n    C4 q\n";
-    let after_notes = "@preset p | source: builtin\n@clip melody\n  - lead | preset: p\n    C4 q\n    D4 q\n    E4 q\n    C4 q\n";
+    let before_notes = "@preset p | source: builtin\n@clip melody\n  - lead | preset: p\n    @0 C4 q\n    @1 C4 q\n";
+    let after_notes = "@preset p | source: builtin\n@clip melody\n  - lead | preset: p\n    @0 C4 q\n    @1 D4 q\n    @2 E4 q\n    @3 C4 q\n";
     let base = parse(before_notes).unwrap();
     let parsed = parse(after_notes).unwrap();
     let next = reconcile_identity(&base, &parsed).unwrap();
@@ -318,8 +335,8 @@ fn unreferenced_leaf_edits_allocate_fresh_ids_without_ambiguity_refusal() {
     assert_eq!(next.clips[0].id, base.clips[0].id);
 
     // 3. Adding/editing multiple unnamed placements on a track row.
-    let before_track = "@preset p | source: builtin\n@clip hit\n  - kick | preset: p\n    C2 q\n@track drums\n  clip: hit [1:1 - 2:1]\n  clip: hit [2:1 - 3:1]\n";
-    let after_track = "@preset p | source: builtin\n@clip hit\n  - kick | preset: p\n    C2 q\n@track drums\n  clip: hit [1:1 - 2:1]\n  clip: hit [3:1 - 4:1]\n  clip: hit [5:1 - 6:1]\n  clip: hit [7:1 - 8:1]\n";
+    let before_track = "@preset p | source: builtin\n@clip hit\n  - kick | preset: p\n    @0 C2 q\n@track drums\n  clip: hit [1:1 - 2:1]\n  clip: hit [2:1 - 3:1]\n";
+    let after_track = "@preset p | source: builtin\n@clip hit\n  - kick | preset: p\n    @0 C2 q\n@track drums\n  clip: hit [1:1 - 2:1]\n  clip: hit [3:1 - 4:1]\n  clip: hit [5:1 - 6:1]\n  clip: hit [7:1 - 8:1]\n";
     let base = parse(before_track).unwrap();
     let parsed = parse(after_track).unwrap();
     let next = reconcile_identity(&base, &parsed).unwrap();

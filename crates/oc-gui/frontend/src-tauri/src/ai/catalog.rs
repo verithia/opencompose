@@ -1,12 +1,13 @@
-//! Bundled model catalog. Static by design: opening settings must not need the
-//! network, and limits/capabilities are enforced by the backend, not the UI.
-//! This is the data layer: which providers exist, which protocol each speaks,
-//! where its requests go, and what each model accepts.
+//! Offline provider metadata and model capabilities. Local capability updates
+//! and user limits apply at request time without changing provider routes.
 use super::auth::endpoint_host;
 use super::limits::{self, InputModalities, Price};
 use crate::commands::{AiCapabilities, AiProviderEntry, Wire};
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
+
+mod audio;
+pub use audio::{AudioFamily, AudioInput, AudioInputFields};
 
 /// Compiled in so settings open offline.
 const CATALOG_JSON: &str = include_str!("../../ai-catalog.json");
@@ -15,6 +16,8 @@ const CATALOG_JSON: &str = include_str!("../../ai-catalog.json");
 /// Bundled AI provider catalogue.
 pub struct Catalog {
     pub version: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_families: Vec<AudioFamily>,
     pub providers: Vec<CatalogProvider>,
 }
 
@@ -89,6 +92,10 @@ pub struct CatalogProvider {
     /// belong here: a provider's own retired ids are not aliases.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub aliases: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_input: Option<AudioInputFields>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_families: Vec<AudioFamily>,
     #[serde(default)]
     pub models: Vec<CatalogModel>,
 }
@@ -112,45 +119,6 @@ impl CatalogProvider {
             self.wire.default_query()
         } else {
             self.query.clone()
-        }
-    }
-}
-
-/// What a model's audio input accepts. A model card that says nothing gets
-/// the conservative default: one channel at 16 kHz, which every audio-capable
-/// provider in the catalog reads.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AudioInput {
-    /// 1 for a mono clip, 2 when the model keeps both sides.
-    #[serde(default = "default_audio_channels")]
-    pub channels: u8,
-    /// Inline sample rate in hertz.
-    #[serde(default = "default_audio_rate")]
-    pub sample_rate: u32,
-    /// Containers the model accepts. The clip is WAV today, which every entry
-    /// lists.
-    #[serde(default = "default_audio_formats")]
-    pub formats: Vec<String>,
-}
-
-fn default_audio_channels() -> u8 {
-    1
-}
-
-fn default_audio_rate() -> u32 {
-    16_000
-}
-
-fn default_audio_formats() -> Vec<String> {
-    vec!["wav".into(), "mp3".into()]
-}
-
-impl Default for AudioInput {
-    fn default() -> Self {
-        Self {
-            channels: default_audio_channels(),
-            sample_rate: default_audio_rate(),
-            formats: default_audio_formats(),
         }
     }
 }
@@ -181,10 +149,10 @@ pub struct CatalogModel {
     /// this unset and derive it from `capabilities`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<InputModalities>,
-    /// Audio input shape from the model card. Unset means the default: mono,
-    /// 16 kHz, WAV.
+    /// Partial declarations on bundled entries and an effective profile on
+    /// merged entries. Text-only merged entries omit this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audio_input: Option<AudioInput>,
+    pub audio_input: Option<AudioInputFields>,
     /// Effective price per 1M tokens: the user layer's when it declares one,
     /// otherwise the bundled snapshot's. `None` when neither prices the model,
     /// and the panel then shows no cost for it.
@@ -204,112 +172,6 @@ impl CatalogModel {
     pub fn inputs(&self) -> InputModalities {
         self.input
             .unwrap_or_else(|| InputModalities::from_capabilities(&self.capabilities))
-    }
-
-    /// The audio shape this model's card declares, or the conservative default.
-    pub fn audio_input(&self) -> AudioInput {
-        self.audio_input
-            .clone()
-            .or_else(|| known_audio_input(&self.id))
-            .unwrap_or_default()
-            .sanitized()
-    }
-}
-
-/// Audio input shapes taken from a model's own code or model card. These apply
-/// to models the bundled catalog does not carry — a user-added id still gets
-/// the shape its family documents.
-fn known_audio_input(model: &str) -> Option<AudioInput> {
-    let bare = model.rsplit('/').next().unwrap_or(model);
-    if bare.starts_with("mimo-") {
-        // MiMo's audio tokenizer: 24 kHz, 128 mel bins, 10 ms hop, at most
-        // 300 s per clip.
-        return Some(AudioInput {
-            channels: 1,
-            sample_rate: 24_000,
-            formats: vec![
-                "wav".into(),
-                "mp3".into(),
-                "flac".into(),
-                "m4a".into(),
-                "ogg".into(),
-            ],
-        });
-    }
-    if bare.starts_with("gemini-") {
-        // Gemini combines multi-channel audio to one channel and downsamples
-        // the resolution; 32 tokens per second.
-        return Some(AudioInput {
-            channels: 1,
-            sample_rate: 16_000,
-            formats: vec!["wav".into(), "mp3".into()],
-        });
-    }
-    None
-}
-
-#[cfg(test)]
-mod audio_input_tests {
-    use super::*;
-
-    fn model(id: &str) -> CatalogModel {
-        CatalogModel {
-            id: id.into(),
-            name: id.into(),
-            context: 1_000,
-            max_output: 100,
-            thinking_levels: Vec::new(),
-            temperature: true,
-            top_p: true,
-            reasoning: None,
-            capabilities: crate::commands::AiCapabilities::default(),
-            input: None,
-            audio_input: None,
-            price: None,
-            status: "ready".into(),
-            deprecated_on: None,
-        }
-    }
-
-    #[test]
-    fn a_model_card_overrides_the_family_table() {
-        let mut entry = model("mimo-v2.6-pro");
-        assert_eq!(entry.audio_input().sample_rate, 24_000);
-        entry.audio_input = Some(AudioInput {
-            channels: 2,
-            sample_rate: 48_000,
-            formats: vec!["wav".into()],
-        });
-        let spec = entry.audio_input();
-        assert_eq!(spec.channels, 2);
-        assert_eq!(spec.sample_rate, 48_000);
-    }
-
-    #[test]
-    fn an_unknown_model_gets_the_conservative_default() {
-        let spec = model("some-other-model").audio_input();
-        assert_eq!(spec.channels, 1);
-        assert_eq!(spec.sample_rate, 16_000);
-        assert_eq!(spec.formats, vec!["wav".to_string(), "mp3".to_string()]);
-    }
-
-    #[test]
-    fn a_namespaced_id_still_finds_its_family() {
-        let spec = model("xiaomi/mimo-v2.6-pro").audio_input();
-        assert_eq!(spec.sample_rate, 24_000);
-        assert!(spec.formats.contains(&"flac".to_string()));
-    }
-}
-
-impl AudioInput {
-    /// Clamp what a hand-edited catalog can say into a clip we can build.
-    pub fn sanitized(mut self) -> Self {
-        self.channels = self.channels.clamp(1, 2);
-        self.sample_rate = self.sample_rate.clamp(8_000, 48_000);
-        if self.formats.is_empty() {
-            self.formats = default_audio_formats();
-        }
-        self
     }
 }
 
@@ -337,8 +199,22 @@ static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
 
 /// Parses a catalog. Exposed so a test can prove that a model entry is the only
 /// thing a new model needs.
-pub fn parse(text: &str) -> Result<Catalog, serde_json::Error> {
-    serde_json::from_str(text)
+pub fn parse(text: &str) -> Result<Catalog, String> {
+    let catalog: Catalog = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    audio::validate_families(&catalog.audio_families, "audio_families")?;
+    for provider in &catalog.providers {
+        let path = format!("providers.{}", provider.id);
+        if let Some(fields) = &provider.audio_input {
+            fields.validate(&format!("{path}.audio_input"))?;
+        }
+        audio::validate_families(&provider.audio_families, &format!("{path}.audio_families"))?;
+        for model in &provider.models {
+            if let Some(fields) = &model.audio_input {
+                fields.validate(&format!("{path}.models.{}.audio_input", model.id))?;
+            }
+        }
+    }
+    Ok(catalog)
 }
 
 pub fn catalog() -> &'static Catalog {
@@ -362,20 +238,43 @@ pub fn provider(id: &str) -> Option<&'static CatalogProvider> {
 pub fn merged() -> Catalog {
     #[cfg(test)]
     if let Some(catalog) = test_catalog() {
-        return with_audio_inputs(limits::merged_catalog(&catalog, &limits::overrides()));
+        return with_audio_inputs(&catalog);
     }
-    with_audio_inputs(limits::merged_catalog(catalog(), &limits::overrides()))
+    with_audio_inputs(catalog())
 }
 
-/// Fill every model's `audio_input` with its effective, sanitized shape, so a
-/// surface reading the catalog never has to apply the defaults itself.
-fn with_audio_inputs(mut catalog: Catalog) -> Catalog {
-    for provider in &mut catalog.providers {
+fn with_audio_inputs(bundled: &Catalog) -> Catalog {
+    let overrides = limits::overrides();
+    let updated = audio::updated();
+    let registry = audio::Registry {
+        catalog: bundled,
+        updated: &updated,
+        overrides: &overrides,
+    };
+    let mut merged = limits::merged_catalog(bundled, &overrides);
+    for (provider, fields) in merged.providers.iter_mut().zip(&bundled.providers) {
         for model in &mut provider.models {
-            model.audio_input = Some(model.audio_input());
+            model.audio_input = registry.for_model(fields, model).map(Into::into);
         }
     }
-    catalog
+    merged
+}
+
+pub(super) fn audio_input(entry: &AiProviderEntry) -> Option<AudioInput> {
+    let overrides = limits::overrides();
+    let updated = audio::updated();
+    #[cfg(test)]
+    let fixture = test_catalog();
+    #[cfg(test)]
+    let catalog = fixture.as_ref().unwrap_or_else(|| catalog());
+    #[cfg(not(test))]
+    let catalog = catalog();
+    audio::Registry {
+        catalog,
+        updated: &updated,
+        overrides: &overrides,
+    }
+    .for_entry(entry)
 }
 
 // A test may install its own catalog for the current thread, so a fixture can
@@ -829,6 +728,7 @@ mod tests {
             "fixture",
             "my-own-model",
             crate::ai::limits::ModelLimits {
+                audio_input: None,
                 context: 64_000,
                 max_output: 8_192,
                 input: crate::ai::limits::InputModalities {
@@ -842,7 +742,7 @@ mod tests {
             "https://api.openai.com/v1/responses",
             "my-own-model"
         )));
-        crate::ai::limits::remove("fixture", "my-own-model").unwrap();
+        crate::ai::limits::clear_for_test("fixture", "my-own-model");
         // Custom proxies and loopback servers name their own ids: never flagged.
         assert!(entry_model_described(&entry(
             "https://example.test/v1/responses",

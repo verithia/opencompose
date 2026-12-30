@@ -3,6 +3,9 @@
 use super::*;
 use crate::address::SidechainOwner;
 
+mod inserts;
+pub use inserts::{EffectChain, EffectOrder, InsertEditError, InsertGuard, InsertPlan};
+
 type ClipNameLookup<'a> = dyn Fn(&str) -> Option<usize> + 'a;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -34,18 +37,23 @@ impl DefinitionSlot {
     }
 
     pub fn get(self, project: &Project) -> Option<&Shared<ClipDefinition>> {
-        let (clip, id) = match self {
-            Self::TopLevel { index, id } => (project.clips.get(index)?, id),
-            Self::Inline { row, slot, id } => {
+        self.at_ordinal(project).filter(|clip| clip.id == self.id())
+    }
+
+    /// Look up the parallel declaration in a checked parser snapshot. Parser
+    /// IDs may differ from the installed IDs after a local splice.
+    pub fn at_ordinal(self, project: &Project) -> Option<&Shared<ClipDefinition>> {
+        match self {
+            Self::TopLevel { index, .. } => project.clips.get(index),
+            Self::Inline { row, slot, .. } => {
                 let PlacedContent::Inline(clip) =
                     &project.tracks.get(row)?.placements.get(slot)?.content
                 else {
                     return None;
                 };
-                (clip, id)
+                Some(clip)
             }
-        };
-        (clip.id == id).then_some(clip)
+        }
     }
 
     pub fn get_mut(self, project: &mut Project) -> Option<&mut ClipDefinition> {
@@ -360,54 +368,21 @@ impl Project {
     }
 
     pub fn definitions(&self) -> impl Iterator<Item = &ClipDefinition> {
-        self.definition_handles().map(|clip| &**clip)
+        self.clips.iter().map(|clip| &**clip)
     }
 
-    pub(super) fn definition_handles(&self) -> impl Iterator<Item = &Shared<ClipDefinition>> {
-        self.definition_slots().map(|(_, clip)| clip)
-    }
-
-    fn definition_slots(&self) -> impl Iterator<Item = (DefinitionSlot, &Shared<ClipDefinition>)> {
+    /// The declaration table is the sole owner of clip definitions.
+    pub fn definition_slots(
+        &self,
+    ) -> impl Iterator<Item = (DefinitionSlot, &Shared<ClipDefinition>)> {
         self.clips
             .iter()
             .enumerate()
             .map(|(index, clip)| (DefinitionSlot::TopLevel { index, id: clip.id }, clip))
-            .chain(self.tracks.iter().enumerate().flat_map(|(row, track)| {
-                track
-                    .placements
-                    .iter()
-                    .enumerate()
-                    .filter_map(move |(slot, placement)| match &placement.content {
-                        PlacedContent::Inline(clip) => Some((
-                            DefinitionSlot::Inline {
-                                row,
-                                slot,
-                                id: clip.id,
-                            },
-                            clip,
-                        )),
-                        _ => None,
-                    })
-            }))
     }
 
-    /// Every definition handle. Copying happens only where a caller
-    /// writes, but reaching an inline definition copies its track row.
     pub(super) fn definitions_mut(&mut self) -> impl Iterator<Item = &mut Shared<ClipDefinition>> {
-        self.clips.iter_mut().chain(
-            self.tracks
-                .iter_mut()
-                .filter(|t| {
-                    t.placements
-                        .iter()
-                        .any(|p| matches!(p.content, PlacedContent::Inline(_)))
-                })
-                .flat_map(|t| &mut t.make_mut().placements)
-                .filter_map(|p| match &mut p.content {
-                    PlacedContent::Inline(c) => Some(c),
-                    _ => None,
-                }),
-        )
+        self.clips.iter_mut()
     }
 
     /// Track and placement ordinals in the current authored document.
@@ -453,30 +428,22 @@ impl Project {
                     self.top_level_clip_slot(id)
                 }
             }
-            PlacedContent::Inline(clip) => Some(DefinitionSlot::Inline {
-                row,
-                slot,
-                id: clip.id,
-            }),
+            PlacedContent::Inline(_) => None,
         }
     }
 
-    /// The clip definition with this identity. Only that definition and, for
-    /// an inline clip, its track row are copied when another project shares them.
+    /// Only the changed definition is copied when its handle is shared.
     pub fn definition_mut(&mut self, id: ClipId) -> Option<&mut ClipDefinition> {
-        let definition = self.top_level_clip_slot(id).or_else(|| {
-            self.tracks.iter().enumerate().find_map(|(row, track)| {
-                let slot = track.placements.iter().position(|placement| {
-                    matches!(&placement.content, PlacedContent::Inline(clip) if clip.id == id)
-                })?;
-                Some(DefinitionSlot::Inline { row, slot, id })
-            })
-        })?;
-        definition.get_mut(self)
+        self.top_level_clip_slot(id)?.get_mut(self)
     }
 
-    pub(super) fn visit_routes(&mut self, mut visit: impl FnMut(&mut Route)) {
-        self.route_lists(|routes| routes.iter_mut().for_each(&mut visit))
+    // Dependency checks must leave unrelated shared declarations intact.
+    pub(super) fn visit_routes(&self, mut visit: impl FnMut(&Route)) {
+        let mut route = |_: RouteSlot, route: &Route| visit(route);
+        RouteSlot::visit_buses(self, &mut route);
+        for (slot, definition) in self.definition_slots() {
+            RouteSlot::visit_clip(slot, &definition.content, &mut route);
+        }
     }
     pub(super) fn route_lists(&mut self, mut visit: impl FnMut(&mut Vec<Route>)) {
         let mut mix = |m: &mut OutputMix| {

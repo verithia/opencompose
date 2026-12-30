@@ -148,7 +148,7 @@ pub(super) fn archive_preview(result: &Value) -> Value {
             if matches!(key.as_str(), "path" | "source_render" | "manifest_path") {
                 return None;
             }
-            let value = if matches!(key.as_str(), "stems" | "retained_sources")
+            let value = if matches!(key.as_str(), "stems" | "signal_stems" | "retained_sources")
                 && let Some(rows) = value.as_array()
             {
                 Value::Array(rows.iter().map(archive_preview).collect())

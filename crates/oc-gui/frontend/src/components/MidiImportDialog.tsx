@@ -63,7 +63,12 @@ function formatTickError(value: number) {
 }
 
 export function MidiImportDialog(props: MidiImportDialogProps) {
-  const [options, setOptions] = createSignal<MidiImportOptions>({ ...DEFAULT_IMPORT_OPTIONS });
+  const clips = store.authored()?.project;
+  const destinationTracks = () => clips?.tracks ?? store.project.tracks;
+  const emptyArrangement = !clips || (!clips.tracks.length && !(clips as { sections?: unknown[] }).sections?.length);
+  const [options, setOptions] = createSignal<MidiImportOptions>(clips
+    ? { split_channels: true, expand_sustain: false, drop_empty: false, import_clock: emptyArrangement, mappings: [] }
+    : { ...DEFAULT_IMPORT_OPTIONS });
   const [preview, setPreview] = createSignal<MidiImportSummary | null>(null);
   const [rows, setRows] = createSignal<MappingRow[]>([]);
   const [selected, setSelected] = createSignal<Set<string>>(new Set());
@@ -83,13 +88,13 @@ export function MidiImportDialog(props: MidiImportDialogProps) {
 
   const buildRows = (next: MidiImportSummary, previous: MappingRow[]) => {
     const previousByKey = new Map(previous.map((row) => [row.key, row]));
-    const taken = new Set(store.project.tracks.map((track) => track.name.trim().toLowerCase()));
+    const taken = new Set(destinationTracks().map((track) => track.name.trim().toLowerCase()));
     const draft: MappingRow[] = [];
     for (const track of next.tracks) {
       if (track.dropped || (options().drop_empty && track.note_count === 0)) continue;
       const key = rowKey(track.source_track, track.channel);
       const prev = previousByKey.get(key);
-      const preferred = !preferredApplied && props.preferredTrack !== null && props.preferredTrack !== undefined
+      const preferred = !clips && !preferredApplied && props.preferredTrack !== null && props.preferredTrack !== undefined
         && props.preferredTrack >= 0 && props.preferredTrack < store.project.tracks.length;
       const target: MidiImportTarget = prev?.target
         ?? (preferred
@@ -144,7 +149,7 @@ export function MidiImportDialog(props: MidiImportDialogProps) {
     void load(opts);
   });
 
-  const assignedProjectName = () => new Set(store.project.tracks.map((track) => track.name.trim().toLowerCase()));
+  const assignedProjectName = () => new Set(destinationTracks().map((track) => track.name.trim().toLowerCase()));
   const assignedRowNames = createMemo(() => {
     const names = new Map<string, number>();
     for (const row of rows()) {
@@ -184,8 +189,6 @@ export function MidiImportDialog(props: MidiImportDialogProps) {
     return [...counts.entries()].sort((a, b) => b[1] - a[1]);
   });
 
-  const selectedRows = createMemo(() => rows().filter((row) => selected().has(row.key)));
-
   const toggleOption = (key: keyof MidiImportOptions) => {
     setOptions((current) => ({ ...current, [key]: !current[key] }));
   };
@@ -208,13 +211,16 @@ export function MidiImportDialog(props: MidiImportDialogProps) {
 
   const confirm = async () => {
     if (!canConfirm() || !preview()) return;
-    const mappings: MidiTrackMapping[] = selectedRows().map((row) => ({
+    // Unmapped SMF units import by default. An unchecked row is an explicit skip.
+    const mappings: MidiTrackMapping[] = rows().map((row) => !selected().has(row.key) ? {
+      source_track: row.sourceTrack, channel: row.channel, target: "Drop", name: null,
+    } : ({
       source_track: row.sourceTrack,
       channel: row.channel,
       target: row.target.kind === "new" ? "NewTrack" : { ExistingTrack: row.target.index },
       name: row.target.kind === "new" ? row.target.name.trim() : null,
     }));
-    const projectTrackCount = store.project.tracks.length;
+    const projectTrackCount = destinationTracks().length;
     setApplying(true);
     setApplyError(null);
     setCancelled(false);
@@ -291,6 +297,7 @@ export function MidiImportDialog(props: MidiImportDialogProps) {
 
         <Show when={!result()}>
         <div class="midi-options" role="group" aria-label={i18n.t("midi.import.options")}>
+          <Show when={!clips}>
           <label class="midi-check">
             <input
               type="checkbox"
@@ -315,9 +322,11 @@ export function MidiImportDialog(props: MidiImportDialogProps) {
             />
             <span>{i18n.t("midi.import.expandPedal")}</span>
           </label>
+          </Show>
           <label class="midi-check">
             <input
               type="checkbox"
+              disabled={!emptyArrangement}
               checked={options().import_clock}
               onChange={() => toggleOption("import_clock")}
             />
@@ -392,6 +401,7 @@ export function MidiImportDialog(props: MidiImportDialogProps) {
                               {row.source.lanes.length ? row.source.lanes.join(", ") : "—"}
                             </td>
                             <td class="midi-target-cell">
+                              <Show when={!clips}>
                               <select
                                 class="midi-target-select"
                                 aria-label={`${i18n.t("midi.import.target")} ${row.source.name}`}
@@ -412,6 +422,7 @@ export function MidiImportDialog(props: MidiImportDialogProps) {
                                   )}
                                 </For>
                               </select>
+                              </Show>
                               <Show when={row.target.kind === "new"}>
                                 <input
                                   class="midi-name-input"

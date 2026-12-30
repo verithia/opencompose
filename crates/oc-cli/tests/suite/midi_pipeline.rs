@@ -230,7 +230,7 @@ fn unrepresentable_midi_changes_never_replace_an_existing_destination() {
         assert!(String::from_utf8_lossy(&failed.stderr).contains("poly_aftertouch"));
         assert_eq!(std::fs::read(&project).unwrap(), b"existing source");
     }
-    let text = "@preset piano | source: soundfont\n@track keys\n  @clip line [1:1 - 2:1]\n    - first | preset: piano\n      @0 C4 q\n      @1 poly C4 65\n";
+    let text = "@preset piano | source: soundfont\n@clip line\n  - first | preset: piano\n    @0 C4 q\n    @1 poly C4 65\n\n@track keys\n  clip: line [1:1 - 2:1]\n";
     oc_dsl::authored::parse(text).unwrap();
     std::fs::write(&project, text).unwrap();
     let before = std::fs::read(&source).unwrap();
@@ -426,7 +426,7 @@ fn selection_exports_only_the_requested_placement_of_a_shared_clip() {
     let temp = tempfile::tempdir().unwrap();
     let input = temp.path().join("shared.ocp");
     let out = temp.path().join("shared.mid");
-    let text = "@preset piano | source: soundfont, program: 0\n@clip line\n  - keys | preset: piano\n    C4 q\n@track first\n  clip: line [1:1 - 2:1]\n@track second\n  clip: line [2:1 - 3:1]\n";
+    let text = "@preset piano | source: soundfont, program: 0\n@clip line\n  - keys | preset: piano\n    @0 C4 q\n@track first\n  clip: line [1:1 - 2:1]\n@track second\n  clip: line [2:1 - 3:1]\n";
     std::fs::write(&input, text).unwrap();
     let selected = run(&[
         "midi",
@@ -763,7 +763,7 @@ fn midi_export_refuses_per_note_controls_before_replacing_the_file() {
         "articulation=legato",
     ] {
         let text = format!(
-            "@preset p | source: soundfont, program: 0\n@track lead\n  @clip c [0 - 4]\n    - i | preset: p\n      @0 A4 q {control}\n"
+            "@preset p | source: soundfont, program: 0\n@clip c\n  - i | preset: p\n    @0 A4 q {control}\n@track lead\n  clip: c [0 - 4]\n"
         );
         oc_dsl::authored::parse(&text).unwrap();
         std::fs::write(&source, text).unwrap();
@@ -799,7 +799,20 @@ fn per_note_export_checks_only_selected_sounding_placements() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("selection.ocp");
     let output = temp.path().join("selected.mid");
-    let text = "@preset piano | source: soundfont, program: 0\n@track straight\n  @clip plain [0 - 4]\n    - i | preset: piano\n      @0 C4 q\n@track altered\n  @clip bent [0 - 4]\n    - i | preset: piano\n      @0 A4 q bend=50ct\n";
+    let text = r#"@preset piano | source: soundfont, program: 0
+@clip plain
+  - i | preset: piano
+    @0 C4 q
+
+@clip bent
+  - i | preset: piano
+    @0 A4 q bend=50ct
+
+@track straight
+  clip: plain [0 - 4]
+@track altered
+  clip: bent [0 - 4]
+"#;
     std::fs::write(&source, text).unwrap();
     let export = |extra: &[&str]| {
         let mut args = vec!["midi", "export", path(&source), "--out", path(&output)];
@@ -851,7 +864,7 @@ fn midi_export_does_not_consult_named_audio_output_eligibility() {
         r#"@preset p | source: vst3, plugin: "uninstalled"
 @clip c
   - i | preset: p
-    C4 q
+    @0 C4 q
   - i.Snare
 @track t
   clip: c [0 - 1]"#,
@@ -958,7 +971,7 @@ fn overlapping_public_midi_keys_refuse_before_replacing_the_file() {
     let source = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
 @clip line
   - keys | preset: p, channel: 3
-    A4 h
+    @0 A4 h
 @track first
   clip: line [0 - 2]
 @track second

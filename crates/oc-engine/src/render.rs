@@ -20,8 +20,11 @@ use serde::Serialize;
 use crate::analysis;
 use crate::dsp::AudioEffect;
 use crate::dsp::limiter::Limiter;
+mod row_print;
 #[path = "render/stem_groups.rs"]
 mod stem_groups;
+pub(crate) use row_print::PrintFloor;
+pub use row_print::{render_row_print, row_print_tail_seconds, validate_row_print_range};
 pub use stem_groups::StemGroups;
 #[path = "render/stem_spill.rs"]
 mod stem_spill;
@@ -1133,6 +1136,19 @@ fn render_post_fx_taps(
     } else {
         project
     };
+    let rate = options.sample_rate;
+    let mut cache = print_cache(options)?;
+    cache.render_track_taps(
+        project,
+        soundfont_path,
+        rate,
+        plugin_instances,
+        tracks,
+        frames,
+    )
+}
+
+fn print_cache(options: RenderOptions<'_>) -> Result<crate::render_cache::RenderCache, String> {
     let mut cache = crate::render_cache::RenderCache::new();
     cache.set_worker_options(options.workers);
     cache.set_pattern_previews(false);
@@ -1145,14 +1161,7 @@ fn render_post_fx_taps(
     if let Some(progress) = options.progress {
         cache.set_progress(progress);
     }
-    cache.render_track_taps(
-        project,
-        soundfont_path,
-        options.sample_rate,
-        plugin_instances,
-        tracks,
-        frames,
-    )
+    Ok(cache)
 }
 
 /// Seconds a bounce renders past its range end so the tail reaches the media.
@@ -1176,6 +1185,18 @@ pub fn bounce_tail_seconds(
         sample_rate,
         resource_root,
     )?;
+    Ok((chain.print_seconds()
+        + bounce_release_seconds(project, track, sample_rate, plugin_instances, resource_root))
+    .min(MAX_BOUNCE_TAIL_SECONDS))
+}
+
+fn bounce_release_seconds(
+    project: &Project,
+    track: usize,
+    sample_rate: u32,
+    plugin_instances: &HashMap<String, ClapInstance>,
+    resource_root: Option<&Path>,
+) -> f64 {
     let release = match declared_release_seconds(
         project,
         track,
@@ -1187,10 +1208,7 @@ pub fn bounce_tail_seconds(
         None if plays_notes(project, track) => ASSUMED_RELEASE_SECONDS,
         None => 0.0,
     };
-    Ok(
-        (chain.latency + chain.ring + chain.bounce_ring + release.max(0.0))
-            .min(MAX_BOUNCE_TAIL_SECONDS),
-    )
+    release.max(0.0)
 }
 
 /// Release one track's instrument declares, in seconds; `None` when it declares

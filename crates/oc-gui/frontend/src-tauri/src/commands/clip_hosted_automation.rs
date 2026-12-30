@@ -9,7 +9,10 @@ use super::{
 };
 use crate::state::{
     AppState, AppStateInner,
-    clip_document::{Candidate, Issue},
+    clip_document::{
+        Candidate, Issue,
+        splice::{append_definitions, append_placement},
+    },
     lock_vst3_preview,
 };
 use oc_dsl::{
@@ -17,8 +20,9 @@ use oc_dsl::{
     ast::{Curve, TimeRange},
     authored::{
         AutomationClip, AutomationPoint, BoundaryFades, ClipContent, ClipDefinition, ClipId,
-        Document, HostedReceiver, InstrumentId, PlacedContent, Placement, PlacementId, PointId,
-        Project, ProjectRange, StepMode, TrackId, TrackRow, Value, lowering::performance_key,
+        ClipReference, HostedReceiver, InstrumentId, PlacedContent, Placement, PlacementId,
+        PointId, Project, ProjectRange, StepMode, TrackId, TrackRow, Value,
+        lowering::performance_key,
     },
     position::Position,
     units::Rational,
@@ -497,6 +501,18 @@ fn stage_automation(
         amount: None,
         points: vec![point],
     };
+    let clips = project.clips.len();
+    let presets = project.presets.len();
+    let row = project.tracks.len();
+    project
+        .clips
+        .push(oc_dsl::authored::Shared::new(ClipDefinition {
+            id: clip_id,
+            name: clip_name.clone(),
+            color: None,
+            authored_length: Some(length),
+            content: ClipContent::Automation(Box::new(lane)),
+        }));
     project.tracks.push(oc_dsl::authored::Shared::new(TrackRow {
         id: track,
         name: row_name,
@@ -505,13 +521,10 @@ fn stage_automation(
         placements: vec![Placement {
             id: placement,
             name: None,
-            content: PlacedContent::Inline(oc_dsl::authored::Shared::new(ClipDefinition {
-                id: clip_id,
+            content: PlacedContent::Shared(ClipReference {
+                id: Some(clip_id),
                 name: clip_name,
-                color: None,
-                authored_length: Some(length),
-                content: ClipContent::Automation(Box::new(lane)),
-            })),
+            }),
             pass: ProjectRange {
                 start: range.start,
                 end: range.end,
@@ -532,7 +545,10 @@ fn stage_automation(
             muted: false,
         }],
     }));
-    Candidate::from_edit(project, |canonical| append_row(source, canonical))
+    Candidate::from_edit(project, |canonical| {
+        let placed = append_placement(source, canonical, row)?;
+        append_definitions(placed, canonical, presets, clips, false)
+    })
 }
 
 fn unique_name<'a>(title: &str, names: impl Iterator<Item = &'a str>) -> String {
@@ -546,35 +562,40 @@ fn unique_name<'a>(title: &str, names: impl Iterator<Item = &'a str>) -> String 
         .expect("a finite set leaves a free suffix")
 }
 
-fn append_row(source: &str, document: &Document<'_>) -> Result<String, Issue> {
-    let row = document.project.tracks.last().ok_or_else(unavailable)?;
-    let span = document
-        .lines
-        .get(row.id.0 as usize - 1)
-        .ok_or_else(unavailable)?;
-    let block = document
-        .source
-        .blocks
-        .iter()
-        .find(|line| line.span.start() == span.start())
-        .ok_or_else(unavailable)?;
-    let mut last = block;
-    while let Some(child) = last.children.last() {
-        last = child;
-    }
-    let row = &document.source.text[block.span.start()..last.span.end()];
-    let newline = if source.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
+/// Exercise authored capture with a known control, without opening a host.
+#[cfg(test)]
+pub(crate) fn publish_fixture_hosted_instrument_lane(
+    state: &AppState,
+    target: ControlTarget,
+    range: TimeRange,
+    (parameter_id, label): (u32, &str),
+    value: f64,
+) -> Result<EditReply, Issue> {
+    let (project, source) = {
+        let inner = state.lock_inner();
+        resolve(&inner, target)?;
+        let document = inner.authored.as_ref().ok_or_else(unavailable)?;
+        (document.project.clone(), inner.dsl_source.clone())
     };
-    let mut merged = source.to_owned();
-    if !merged.ends_with('\n') {
-        merged.push_str(newline);
-    }
-    merged.push_str(&row.replace('\n', newline));
-    merged.push_str(newline);
-    Ok(merged)
+    let next = stage(
+        project,
+        &source,
+        target,
+        range,
+        Capture {
+            control: Control {
+                id: parameter_id,
+                label: label.to_owned(),
+            },
+            value,
+            stepped: false,
+        },
+    )?;
+    target.base.publish(
+        &mut state.lock_inner(),
+        Some(next),
+        "create hosted automation clip",
+    )
 }
 
 #[cfg(test)]
@@ -585,10 +606,10 @@ mod tests {
 @preset keys | source: clap, plugin: "org.opencompose.fixture"
 @clip intro
   - upper | preset: keys
-    C4 q
+    @0 C4 q
 @clip repeat
   - upper | preset: keys
-    E4 q
+    @0 E4 q
 @track music
   clip: intro [1:1 - 2:1]
   clip: repeat [2:1 - 3:1]
@@ -686,6 +707,19 @@ mod tests {
                 .contains("receiver: \"clap:org.opencompose.fixture\"")
         );
         assert!(next.source.contains("hold"));
+        let saved = oc_dsl::authored::parse(&next.source).unwrap();
+        let definition = saved.clips.last().unwrap();
+        let PlacedContent::Shared(reference) = &saved.tracks[1].placements[0].content else {
+            panic!("expected a reference to the captured automation definition");
+        };
+        assert_eq!(reference.id, Some(definition.id));
+        let ClipContent::Automation(lane) = &definition.content else {
+            panic!("expected a captured automation clip");
+        };
+        assert_eq!(
+            lane.points[0].position,
+            Some(Position::from_quarters(Rational::zero()))
+        );
         assert_eq!(next.prepared_score().tracks[0].automation().count(), 0);
         assert_eq!(next.prepared_score().tracks[1].automation().count(), 1);
         let reply = owner

@@ -1,17 +1,19 @@
 use super::*;
-use oc_dsl::authored::{EventId, InstrumentClip, Level, PlacedContent};
+use oc_dsl::authored::{EventId, InstrumentClip, Level, Shared};
 
 fn fixture() -> String {
-    let notes = "    A4 q // 大きい unrelated payload 🎼\r\n".repeat(2_000);
+    let notes = (0..2_000)
+        .map(|onset| format!("    @{onset} A4 q // 大きい unrelated payload 🎼\r\n"))
+        .collect::<String>();
     format!(
         "// session 🎸\r\n\
          @preset p | source: builtin\r\n\
          @track active\r\n  clip: lead [1:1 - 2:1], name: a\r\n\
-         @clip lead\r\n  - keys | preset: p\r\n    C4 q\r\n\
-         @track unrelated\r\n  @clip inline [0 - 4]\r\n    - pad | preset: p\r\n\
-         {}\
+         @clip lead\r\n  - keys | preset: p\r\n    @0 C4 q\r\n\
+         @clip retained\r\n  - pad | preset: p\r\n\
+         {notes}\
+         @track unrelated\r\n  clip: retained [0 - 4]\r\n\
          // exact tail 🎉\r\n",
-        notes.replace("    A4", "      A4")
     )
 }
 
@@ -20,6 +22,74 @@ fn refresh(old: &OwnedEditSession, from: &str, to: &str) -> (OwnedEditSession, [
     let end = start + from.len();
     let new = old.refresh_splice(start..end, to).unwrap();
     (new, [(start..end, start..start + to.len())])
+}
+
+#[test]
+fn sample_paths_follow_preset_edits_insertions_and_removals() {
+    use crate::edit_history::SampleRefs;
+    let a = r#"@preset keys | source: builtin, plugin: "builtin.sampler", params: {sampler.sample_file: "keys.wav"}
+@preset other | source: vst3, plugin: "keys"
+  state: "ignore.ocstate"
+"#;
+    let b = a.replace("keys.wav", "pad.wav");
+    let c = format!(
+        "{b}@kit kit\n  pad kick | note: C2\n  layer kick | low: 1, high: 127, sample: \"kick.wav\"\n"
+    );
+    for (before, after, names) in [
+        (a, b.as_str(), vec!["keys.wav", "pad.wav"]),
+        (b.as_str(), c.as_str(), vec!["kick.wav"]),
+        (c.as_str(), b.as_str(), vec!["kick.wav"]),
+        (a, "", vec!["keys.wav"]),
+    ] {
+        let old = oc_dsl::authored::parse(before).unwrap();
+        let new = oc_dsl::authored::parse(after).unwrap();
+        let result = pair_with_ranges(
+            (&old, before),
+            (&new, after),
+            &source_edits(before, after),
+            PairMode::Journal,
+        )
+        .unwrap();
+        assert_eq!(
+            result.samples,
+            SampleRefs::Paths(names.into_iter().map(String::from).collect())
+        );
+    }
+}
+
+#[test]
+fn sample_paths_follow_only_changed_declarations_in_both_directions() {
+    let text = "@clip lead | sample: \"first.wav\"\n@clip bed | sample: \"untouched.wav\"\n";
+    let reader = OwnedEditSession::open(text, Default::default()).unwrap();
+    let proof = Proof::new(reader.project(), &reader).unwrap();
+    for (to, expected) in [
+        (
+            "\"other.wav\"",
+            crate::edit_history::SampleRefs::Paths(vec!["first.wav".into(), "other.wav".into()]),
+        ),
+        (
+            "\"first.wav\", gain: -3dB",
+            crate::edit_history::SampleRefs::Empty,
+        ),
+    ] {
+        let (changed, ranges) = refresh(&reader, "\"first.wav\"", to);
+        let owner = EditOwner::Clip(0);
+        let updated = proof
+            .revise(changed.project(), &reader, &changed, owner)
+            .unwrap();
+        let a = (reader.project(), reader.text());
+        let b = (changed.project(), changed.text());
+        let pair = local_pair(a, b, &ranges, owner, (&proof, &updated), PairMode::Journal)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pair.samples, expected);
+        assert_eq!(
+            pair_with_ranges(a, b, &ranges, PairMode::Journal)
+                .unwrap()
+                .samples,
+            expected
+        );
+    }
 }
 
 #[test]
@@ -46,6 +116,7 @@ fn local_history_only_hashes_the_track_and_keeps_its_exact_base_across_a_turn() 
         forward,
         inverse,
         provisional,
+        ..
     } = local_pair(
         a,
         b,
@@ -124,6 +195,273 @@ fn local_history_only_hashes_the_track_and_keeps_its_exact_base_across_a_turn() 
 }
 
 #[test]
+fn isolated_append_reuses_untouched_proof_leaves_and_matches_a_cold_proof() {
+    use oc_dsl::authored::IsolationReadback;
+
+    let filler = (0..6_000)
+        .map(|onset| format!("    @{onset} D4 q // retained 🎵\r\n"))
+        .collect::<String>();
+    let untouched = format!("@clip filler\r\n  - keys | preset: p\r\n{filler}");
+    let original_row = concat!(
+        "@track edited\r\n",
+        "  clip: a [0 - 1], x2, name: first\r\n",
+        "  clip: a [4 - 5], name: keep\r\n",
+    );
+    let changed_row = concat!(
+        "@track edited\r\n",
+        "  clip: a [0 - 1], name: first\r\n",
+        "  clip: local [1 - 2]\r\n",
+        "  clip: a [4 - 5], name: keep\r\n",
+    );
+    let header = "// proof test 🎸\r\n@preset p | source: builtin\r\n@clip a | length: q\r\n";
+    let last = "@bus room // retained tail 🎉";
+    let appended = "@clip local\r\n  - keys | preset: p\r\n    @0 F4 q // isolated 🎼";
+    for ending in ["", "\r\n"] {
+        let text = format!("{header}{original_row}{untouched}{last}{ending}");
+        let old = OwnedEditSession::open(&text, Default::default()).unwrap();
+        let before = Proof::new(old.project(), &old).unwrap();
+        let body = format!("{header}{changed_row}{untouched}{last}{ending}");
+        let edit = IsolationReadback {
+            row: 0,
+            slot: 0,
+            added_placements: 1,
+            added_clips: 1,
+            append_at: body.len(),
+        };
+        let separator = if ending.is_empty() { "\r\n" } else { "" };
+        let new = old
+            .refresh_isolation(format!("{body}{separator}{appended}{ending}"), edit)
+            .unwrap();
+        take_proof_work();
+        let revised = before
+            .revise_isolation(new.project(), &old, &new, edit)
+            .unwrap();
+        let row = EditOwner::Track(0);
+        let added = EditOwner::Clip(2);
+        let mut expected_bytes =
+            new.owner_range(row).unwrap().len() + new.owner_range(added).unwrap().len();
+        if !separator.is_empty() {
+            expected_bytes += new.owner_range(EditOwner::Bus(0)).unwrap().len();
+        }
+        assert_eq!(take_proof_work(), (expected_bytes, 2));
+
+        let cold = Proof::new(new.project(), &new).unwrap();
+        assert_eq!(revised.source_key(), cold.source_key());
+        for owner in [
+            row,
+            EditOwner::Clip(0),
+            EditOwner::Clip(1),
+            added,
+            EditOwner::Bus(0),
+        ] {
+            assert_eq!(revised.range(owner), cold.range(owner));
+            assert_eq!(
+                revised.project_stamp(new.project(), owner),
+                cold.project_stamp(new.project(), owner)
+            );
+        }
+        assert_eq!(
+            revised.named_placement_slot(new.project(), "keep"),
+            Some((0, 2))
+        );
+        let placement = new.project().tracks[0].placements[1].id;
+        assert_eq!(
+            revised.placement_slot(new.project(), placement),
+            Some((0, 1))
+        );
+        assert_eq!(
+            revised.named_definition(new.project(), "local"),
+            cold.named_definition(new.project(), "local")
+        );
+        for (name, expected) in [("a", vec![0]), ("filler", vec![]), ("local", vec![0])] {
+            let slot = cold.clip_slot_for_name(name).unwrap();
+            assert_eq!(revised.clip_slot_for_name(name), Some(slot));
+            assert_eq!(revised.referencing_rows(slot), Some(expected));
+            assert_eq!(revised.referencing_rows(slot), cold.referencing_rows(slot));
+        }
+        assert_isolation_history(&old, &new, &before, &revised, edit);
+        let foreign = OwnedEditSession::open(&text, Default::default()).unwrap();
+        assert!(
+            before
+                .revise_isolation(new.project(), &foreign, &new, edit)
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn isolated_append_keeps_other_definition_names_and_references() {
+    use oc_dsl::authored::{DefinitionSlot, IsolationReadback};
+
+    let prefix = "@preset p | source: builtin\n";
+    let definition = "@clip origin\n  - keys | preset: p\n    @0 C4 q\n\n";
+    let original = "@track edited\n  clip: origin [0 - 1], x2, name: take\n";
+    let changed = "@track edited\n  clip: origin [0 - 1], name: take\n  clip: local [1 - 2]\n";
+    let untouched = "@clip retained | length: q\n\n@track other\n  clip: retained [4 - 5]\n";
+    let appended = "@clip local\n  - keys | preset: p\n    @0 D4 q\n";
+    let old = OwnedEditSession::open(
+        &format!("{prefix}{definition}{original}{untouched}"),
+        Default::default(),
+    )
+    .unwrap();
+    let before = Proof::new(old.project(), &old).unwrap();
+    let body = format!("{prefix}{definition}{changed}{untouched}");
+    let edit = IsolationReadback {
+        row: 0,
+        slot: 0,
+        added_placements: 1,
+        added_clips: 1,
+        append_at: body.len(),
+    };
+    let new = old
+        .refresh_isolation(format!("{body}{appended}"), edit)
+        .unwrap();
+    take_proof_work();
+    let revised = before
+        .revise_isolation(new.project(), &old, &new, edit)
+        .unwrap();
+    assert_eq!(take_proof_work(), (changed.len() + appended.len(), 2));
+    let cold = Proof::new(new.project(), &new).unwrap();
+    assert_eq!(
+        revised.project_stamp(new.project(), EditOwner::Track(1)),
+        cold.project_stamp(new.project(), EditOwner::Track(1))
+    );
+    assert!(matches!(
+        revised.named_definition(new.project(), "origin"),
+        Some(DefinitionSlot::TopLevel { index: 0, .. })
+    ));
+    assert!(matches!(
+        revised.named_definition(new.project(), "retained"),
+        Some(DefinitionSlot::TopLevel { index: 1, .. })
+    ));
+    assert_eq!(revised.referencing_rows(0), Some(vec![0]));
+    assert_eq!(revised.referencing_rows(2), Some(vec![0]));
+    assert_isolation_history(&old, &new, &before, &revised, edit);
+}
+
+#[test]
+fn isolation_history_restores_the_last_row_without_a_newline() {
+    let before = "@clip first | length: q\n@track lead\n  clip: first [0 - 1], x2";
+    let body = "@clip first | length: q\n@track lead\n  clip: first [0 - 1]\n  clip: copy [1 - 2]";
+    let old = OwnedEditSession::open(before, Default::default()).unwrap();
+    let proof = Proof::new(old.project(), &old).unwrap();
+    let edit = IsolationReadback {
+        row: 0,
+        slot: 0,
+        added_placements: 1,
+        added_clips: 1,
+        append_at: body.len(),
+    };
+    let new = old
+        .refresh_isolation(format!("{body}\n@clip copy | length: q"), edit)
+        .unwrap();
+    let revised = proof
+        .revise_isolation(new.project(), &old, &new, edit)
+        .unwrap();
+    assert_isolation_history(&old, &new, &proof, &revised, edit);
+}
+
+fn assert_isolation_history(
+    old: &OwnedEditSession,
+    new: &OwnedEditSession,
+    before: &Proof,
+    after: &Proof,
+    edit: IsolationReadback,
+) {
+    let owner = EditOwner::Track(edit.row);
+    let old_row = old.owner_range(owner).unwrap();
+    let new_row_end = edit.append_at - (old.text().len() - old_row.end);
+    let new_row = old_row.start..new_row_end;
+    let ranges = [
+        (old_row.clone(), new_row.clone()),
+        (
+            old.text().len()..old.text().len(),
+            edit.append_at..new.text().len(),
+        ),
+    ];
+    let a = (old.project(), old.text());
+    let b = (new.project(), new.text());
+    take_proof_work();
+    proof::probe::take_typed_bytes();
+    let pair = isolation_pair(
+        a,
+        b,
+        &ranges,
+        edit,
+        (before, after),
+        PairMode::WithProvisionalInverse,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(take_proof_work(), (0, 0));
+    let first_clip = a.0.clips.len();
+    let typed = serde_json::to_vec(&a.0.tracks[edit.row]).unwrap().len()
+        + serde_json::to_vec(&b.0.tracks[edit.row]).unwrap().len()
+        + serde_json::to_vec(&a.0.clips[first_clip..]).unwrap().len()
+        + serde_json::to_vec(&b.0.clips[first_clip..]).unwrap().len();
+    assert_eq!(proof::probe::take_typed_bytes(), typed);
+    let record = decode(&pair.forward).unwrap();
+    assert!(record.isolation.is_some_and(|shape| shape.append));
+    assert_eq!(record.text.len(), 2);
+    assert_eq!(record.text[0].insert, b.1[new_row]);
+    assert_eq!(record.text[1].insert, b.1[edit.append_at..]);
+    assert_eq!(
+        describe(pair.provisional.as_ref().unwrap())
+            .unwrap()
+            .changes,
+        []
+    );
+
+    let mut corrupted = decode(&pair.forward).unwrap();
+    corrupted.to[0] ^= 1;
+    let bad = encode(&corrupted).unwrap();
+    let (mut project, mut source, mut cache) = (a.0.clone(), a.1.to_owned(), Some(before.clone()));
+    assert!(matches!(
+        apply_cached(&bad, &mut project, &mut source, &mut cache),
+        Err(ReplayError::Invalid(_))
+    ));
+    assert_eq!((&project, source.as_str()), a);
+    assert_eq!(cache.as_ref().unwrap().source_key(), before.source_key());
+    take_proof_work();
+    apply_cached(&pair.forward, &mut project, &mut source, &mut cache).unwrap();
+    let (bytes, owners) = take_proof_work();
+    assert_eq!(owners, 1 + edit.added_clips);
+    assert!(bytes <= after.range(owner).unwrap().len() + b.1.len() - edit.append_at + 80);
+    assert_eq!((&project, source.as_str()), b);
+    let proof = cache.as_ref().unwrap();
+    assert_eq!(proof.source_key(), after.source_key());
+    assert_eq!(
+        proof.project_stamp(&project, owner),
+        after.project_stamp(b.0, owner)
+    );
+    for clip in &project.clips[first_clip..] {
+        assert_eq!(
+            proof.named_definition(&project, &clip.name),
+            after.named_definition(b.0, &clip.name)
+        );
+    }
+
+    apply_cached(&pair.inverse, &mut project, &mut source, &mut cache).unwrap();
+    let (bytes, owners) = take_proof_work();
+    assert_eq!(owners, 1);
+    assert!(bytes <= old_row.len() + 80);
+    assert_eq!((&project, source.as_str()), a);
+    let proof = cache.as_ref().unwrap();
+    assert_eq!(proof.source_key(), before.source_key());
+    assert_eq!(
+        proof.project_stamp(&project, owner),
+        before.project_stamp(a.0, owner)
+    );
+    for clip in &b.0.clips[first_clip..] {
+        assert_eq!(
+            proof.named_definition(&project, &clip.name),
+            before.named_definition(a.0, &clip.name)
+        );
+    }
+    verify_result(&pair.inverse, &project, &source).unwrap();
+}
+
+#[test]
 fn cold_scoped_replay_and_legacy_replay_reject_corrupted_endpoints() {
     let initial = OwnedEditSession::open(&fixture(), Default::default()).unwrap();
     let a = (initial.project(), initial.text());
@@ -174,11 +512,7 @@ fn cold_scoped_replay_and_legacy_replay_reject_corrupted_endpoints() {
     verify_result(&legacy, b.0, b.1).unwrap();
     for bytes in [&local, &legacy] {
         let mut typed = a.0.clone();
-        let PlacedContent::Inline(inline) = &mut typed.tracks[1].make_mut().placements[0].content
-        else {
-            unreachable!()
-        };
-        let ClipContent::Instrument(clip) = &mut inline.make_mut().content else {
+        let ClipContent::Instrument(clip) = &mut typed.clips[1].make_mut().content else {
             unreachable!()
         };
         clip.instruments[0].events[1700].id = EventId(10_000);
@@ -338,7 +672,7 @@ fn check_clip_mix_history(definition: &str, pan: impl Fn(&InstrumentClip) -> f64
 
 #[test]
 fn scoped_clip_mix_history_restores_instrument_pan_sign() {
-    check_clip_mix_history("  - keys | preset: p, pan: -0\n    C4 q", |clip| {
+    check_clip_mix_history("  - keys | preset: p, pan: -0\n    @0 C4 q", |clip| {
         clip.instruments[0].main_mix.as_ref().unwrap().pan.unwrap()
     });
 }
@@ -346,7 +680,7 @@ fn scoped_clip_mix_history_restores_instrument_pan_sign() {
 #[test]
 fn scoped_clip_mix_history_restores_output_route_pan_sign() {
     check_clip_mix_history(
-        "  - keys | preset: p\n    C4 q\n  - keys.out2 | routes: [master: {pan: -0}]",
+        "  - keys | preset: p\n    @0 C4 q\n  - keys.out2 | routes: [master: {pan: -0}]",
         |clip| clip.outputs[0].mix.routes.effective()[0].pan.unwrap(),
     );
 }
@@ -355,15 +689,11 @@ fn scoped_clip_mix_history_restores_output_route_pan_sign() {
 fn cross_track_history_reuses_intervening_declarations_in_both_directions() {
     const MOVED: &str = "  clip: moved [2 - 3], name: run\r\n";
     let placeholder = format!("//{}\r\n", " ".repeat(MOVED.len() - 4));
-    let filler = "    D4 q // retained 🎵\r\n".repeat(6_000);
+    let filler = (0..6_000)
+        .map(|onset| format!("    @{onset} D4 q // retained 🎵\r\n"))
+        .collect::<String>();
     let source = format!(
-        "@preset p | source: builtin\r\n\
-         @clip moved\r\n  - keys | preset: p\r\n    C4 q\r\n\
-         @clip idle | length: q\r\n\
-         @track first\r\n  clip: idle [0 - 1]\r\n{placeholder}\
-         @clip filler\r\n  - keys | preset: p\r\n{filler}\
-         @track middle\r\n\
-         @track final\r\n{MOVED}"
+        "@preset p | source: builtin\r\n@clip moved\r\n  - keys | preset: p\r\n    @0 C4 q\r\n@clip idle | length: q\r\n@track first\r\n  clip: idle [0 - 1]\r\n{placeholder}@clip filler\r\n  - keys | preset: p\r\n{filler}@track middle\r\n@track final\r\n{MOVED}"
     );
     let base = OwnedEditSession::open(&source, Default::default()).unwrap();
     let owner = EditOwner::Tracks(0, 2);
@@ -408,6 +738,7 @@ fn cross_track_history_reuses_intervening_declarations_in_both_directions() {
             forward,
             inverse,
             provisional,
+            ..
         } = local_pair(
             b,
             a,
@@ -477,10 +808,12 @@ fn cross_track_history_reuses_intervening_declarations_in_both_directions() {
 
 #[test]
 fn scoped_distant_edits_materialize_only_the_replacement_owner() {
-    let retained = "    D4 q // retained 🎵 source\r\n".repeat(256);
-    let previous_notes = format!("    C4 q // old 🎸\r\n{retained}    E4 q\r\n");
-    let next_notes = format!("    F4 q // 変更 🎹\r\n{retained}    G4 q // new tail\r\n");
-    let source = fixture().replace("    C4 q\r\n", &previous_notes);
+    let retained = (1..=256)
+        .map(|onset| format!("    @{onset} D4 q // retained 🎵 source\r\n"))
+        .collect::<String>();
+    let previous_notes = format!("    @0 C4 q // old 🎸\r\n{retained}    @257 E4 q\r\n");
+    let next_notes = format!("    @0 F4 q // 変更 🎹\r\n{retained}    @257 G4 q // new tail\r\n");
+    let source = fixture().replace("    @0 C4 q\r\n", &previous_notes);
     let initial = OwnedEditSession::open(&source, Default::default()).unwrap();
     let (next, _) = refresh(&initial, &previous_notes, &next_notes);
     let owner = EditOwner::Clip(0);
@@ -508,7 +841,7 @@ fn scoped_distant_edits_materialize_only_the_replacement_owner() {
     FRAGMENT_BYTES.set(0);
     let mut bad = decode_local(&forward).unwrap();
     bad.text[0].start = before.1.find("old 🎸").unwrap() + "old ".len() + 1;
-    assert!(check_local_delta(bad, &typed, &text, &original).is_err());
+    assert!(check_local_delta(bad, &typed, &text, &original, false).is_err());
 
     let mut bad = decode_local(&forward).unwrap();
     bad.text.resize_with(MAX_TEXT_EDITS + 1, || TextEdit {
@@ -516,7 +849,7 @@ fn scoped_distant_edits_materialize_only_the_replacement_owner() {
         removed: 0,
         insert: String::new(),
     });
-    assert!(check_local_delta(bad, &typed, &text, &original).is_err());
+    assert!(check_local_delta(bad, &typed, &text, &original, false).is_err());
 
     let mut stale = typed.clone();
     stale.clips[0].make_mut().color = Some("blue".into());
@@ -547,12 +880,8 @@ fn scoped_distant_edits_materialize_only_the_replacement_owner() {
 }
 
 #[test]
-fn scoped_placement_history_skips_retained_inline_bodies() {
-    let neighbor = format!(
-        "  @clip neighbor [8 - 12]\r\n    - pad | preset: p\r\n{}",
-        "      G4 q // retained sibling 🎵\r\n".repeat(2_000)
-    );
-    let source = fixture().replace("// exact tail", &format!("{neighbor}// exact tail"));
+fn scoped_placement_history_reuses_the_referenced_definition() {
+    let source = fixture();
     let initial = OwnedEditSession::open(&source, Default::default()).unwrap();
     let (reader, ranges) = refresh(&initial, "[0 - 4]", "[1 - 5]");
     let mut next = initial.project().clone();
@@ -590,13 +919,7 @@ fn scoped_placement_history_skips_retained_inline_bodies() {
     }
     assert_eq!(subtrees::take_inline_body_comparisons(), 0);
 
-    let detached_source = source.replacen("G4 q", "D4 q", 1);
-    let detached = OwnedEditSession::open(&detached_source, Default::default()).unwrap();
-    assert!(!same_placement(
-        &before.0.tracks[1].placements[1],
-        &detached.project().tracks[1].placements[1],
-    ));
-    assert_eq!(subtrees::take_inline_body_comparisons(), 1);
+    assert!(Shared::ptr_eq(&typed.clips[1], &before.0.clips[1]));
 }
 
 #[test]

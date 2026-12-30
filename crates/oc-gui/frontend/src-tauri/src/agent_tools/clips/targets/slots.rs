@@ -2,6 +2,7 @@ use super::{ClipDocument, ClipSession};
 use crate::state::clip_document::inspection::clip_uses;
 use oc_dsl::authored::{
     self, ClipContent, ClipDefinition, Effect, IdentityAnchor, PlacedContent, PlacementId, Project,
+    ShorthandScope,
 };
 
 /// The same ordinal in the live project and its source reader names the same
@@ -31,22 +32,19 @@ pub(super) struct Target<'a> {
     pub name: &'a str,
 }
 
+impl From<authored::DefinitionSlot> for ClipSlot {
+    fn from(slot: authored::DefinitionSlot) -> Self {
+        match slot {
+            authored::DefinitionSlot::TopLevel { index, .. } => Self::Shared(index),
+            authored::DefinitionSlot::Inline { row, slot, .. } => Self::Inline(row, slot),
+        }
+    }
+}
+
 fn clips(project: &Project) -> impl Iterator<Item = (ClipSlot, &ClipDefinition)> {
-    let shared = project
-        .clips
-        .iter()
-        .enumerate()
-        .map(|(i, clip)| (ClipSlot::Shared(i), &**clip));
-    let inline =
-        project.tracks.iter().enumerate().flat_map(|(row, track)| {
-            track.placements.iter().enumerate().filter_map(
-                move |(slot, placement)| match &placement.content {
-                    PlacedContent::Inline(clip) => Some((ClipSlot::Inline(row, slot), &**clip)),
-                    PlacedContent::Shared(_) => None,
-                },
-            )
-        });
-    shared.chain(inline)
+    project
+        .definition_slots()
+        .map(|(slot, clip)| (slot.into(), &**clip))
 }
 
 fn effects(project: &Project) -> impl Iterator<Item = (Slot, &Effect)> {
@@ -94,6 +92,23 @@ impl ClipSlot {
 }
 
 impl Slot {
+    pub(super) fn shorthand(self, project: &Project) -> Option<ShorthandScope<'_>> {
+        match self {
+            Self::Track(_) | Self::Clip(ClipSlot::Shared(_)) => Some(ShorthandScope::Blocks),
+            Self::Clip(ClipSlot::Inline(..)) => Some(ShorthandScope::InlineClip),
+            Self::Placement(row, _) => Some(ShorthandScope::Placement {
+                track: &project.tracks.get(row)?.name,
+            }),
+            Self::Instrument(slot, _) => {
+                let ClipContent::Instrument(body) = &slot.definition(project)?.content else {
+                    return None;
+                };
+                Some(ShorthandScope::Instrument { step: body.step })
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn find(
         project: &Project,
         kind: &str,
@@ -101,17 +116,15 @@ impl Slot {
         session: Option<&ClipSession>,
     ) -> Option<Self> {
         match kind {
-            "track" => project
-                .tracks
-                .iter()
-                .position(|track| track.id.0 == id)
-                .map(Self::Track),
+            "track" => {
+                ClipSession::track_slot(session, project, authored::TrackId(id)).map(Self::Track)
+            }
             "placement" => {
                 let (row, slot) = ClipSession::placement_slot(session, project, PlacementId(id))?;
                 Some(Self::Placement(row, slot))
             }
-            "clip" => clips(project)
-                .find_map(|(slot, clip)| (clip.id.0 == id).then_some(Self::Clip(slot))),
+            "clip" => ClipSession::definition_slot(session, project, authored::ClipId(id))
+                .map(|slot| Self::Clip(slot.into())),
             "instrument" => clips(project).find_map(|(slot, clip)| {
                 let ClipContent::Instrument(body) = &clip.content else {
                     return None;
@@ -119,16 +132,10 @@ impl Slot {
                 let index = body.instruments.iter().position(|part| part.id.0 == id)?;
                 Some(Self::Instrument(slot, index))
             }),
-            "preset" => project
-                .presets
-                .iter()
-                .position(|preset| preset.id.0 == id)
-                .map(Self::Preset),
-            "bus" => project
-                .buses
-                .iter()
-                .position(|bus| bus.id.0 == id)
-                .map(Self::Bus),
+            "preset" => {
+                ClipSession::preset_slot(session, project, authored::PresetId(id)).map(Self::Preset)
+            }
+            "bus" => ClipSession::bus_slot(session, project, authored::BusId(id)).map(Self::Bus),
             "effect" => {
                 effects(project).find_map(|(slot, effect)| (effect.id.0 == id).then_some(slot))
             }

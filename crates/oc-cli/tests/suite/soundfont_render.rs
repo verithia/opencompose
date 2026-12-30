@@ -33,10 +33,11 @@ fn project_text(volume_db: f64, pan: f64) -> String {
   source: soundfont
   program: 0
 
+@clip held
+  - keys | preset: tone, vol: {volume_db}dB, pan: {pan}
+    @0 C4 w mf
 @track keys
-  @clip held [1:1 - 2:1]
-    - keys | preset: tone, vol: {volume_db}dB, pan: {pan}
-      C4 w mf
+  clip: held [1:1 - 2:1]
 "#
     )
 }

@@ -7,7 +7,7 @@ mod control_units_tests {
     // Exercise the authored path, including unit validation and lowering.
     fn source(device: &str, setting: &str, curve: Option<(&str, &str, &str)>) -> String {
         let lane = curve.map(|(parameter, start, end)| {
-            format!("@track Controls\n  @clip Sweep [0 - 4] | automation: master.fx1.{parameter}\n    @0 {start}\n    @4 {end}\n")
+            format!("@clip Sweep | automation: master.fx1.{parameter}\n  @0 {start}\n  @4 {end}\n@track Controls\n  clip: Sweep [0 - 4]\n")
         }).unwrap_or_default();
         format!(
             "@project \"Controls\"\n  tempo: 120\n{lane}@master\n  effects:\n    - {device}: {setting}\n"
@@ -287,7 +287,7 @@ mod control_units_tests {
                 let parameter = format!("crossover_{band}");
                 let initial = splits[band - 1];
                 let text = format!(
-                    "@project\n  tempo: 120\n@track Controls\n  @clip Sweep [0 - 2] | automation: master.fx1.{parameter}\n    @0 {initial}Hz curve=stairs\n    @1 {destination}Hz\n    @2 {destination}Hz\n@master\n  effects:\n    - multiband: phase_mode={phase}, band_count=four_bands, crossover_1={first}Hz, crossover_2={second}Hz, crossover_3={third}Hz, band{band}_solo=true\n"
+                    "@project\n  tempo: 120\n@clip Sweep | automation: master.fx1.{parameter}\n  @0 {initial}Hz curve=stairs\n  @1 {destination}Hz\n  @2 {destination}Hz\n@track Controls\n  clip: Sweep [0 - 2]\n@master\n  effects:\n    - multiband: phase_mode={phase}, band_count=four_bands, crossover_1={first}Hz, crossover_2={second}Hz, crossover_3={third}Hz, band{band}_solo=true\n"
                 );
                 let mut prepared = graph(&text);
                 let chain = &mut prepared.master_chain;

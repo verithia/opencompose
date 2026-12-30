@@ -2115,7 +2115,7 @@ fn mono_legato_returns_to_the_original_gate_and_held_channel_expression() {
     assert_eq!(voice.note_on_frame, 0);
     assert_eq!(voice.pitch_bend, 0.5);
     assert_eq!(voice.channel_pressure, 80.0 / 127.0);
-    assert_eq!(voice.expressive_timbre(), 21.0 / 127.0);
+    assert_eq!(voice.expressive_timbre(), 21.0 / 128.0);
     assert_eq!(voice.note_expression.tuning, -0.75);
     assert_eq!(voice.note_expression.pressure, 40.0 / 127.0);
     assert_eq!(voice.note_expression.brightness, Some(0.2));
@@ -8756,6 +8756,11 @@ fn pressure_and_timbre_reach_pitch_routes() {
         }
         synth.next_stereo(48_000);
         assert!((voice_frequency(&synth, 0) - 880.0).abs() < 1e-6);
+        if set == 1 {
+            synth.set_timbre(0, 64);
+            synth.next_stereo(48_000);
+            assert_eq!(voice_frequency(&synth, 0), base);
+        }
     }
 }
 
@@ -10305,10 +10310,12 @@ fn authored_asymmetric_lfo_contour_round_trips_and_modulates_across_one_cycle() 
   tempo: 120
 @preset lead | source: builtin, plugin: "builtin.open_synth"
   params: {osc.a.waveform: 0, osc.a.level: 0.0, osc.b.level: 0.0, sub.level: 0.0, filter.wet: 0.0, amp.attack: 0s, amp.sustain: 1, lfo.rate: 1Hz, lfo.retrigger: 1, lfo.shape: 1, lfo.shape.points: 3, lfo.shape.x: [0, 0.25, 1], lfo.shape.y: [0.05, 1, 0.05], lfo.shape.curve: [0.5, 0.5, 0.5], mod.1.source: 0, mod.1.destination: 35, mod.1.amount: 1}
+@clip c
+  - v | preset: lead
+    @0 A3 w
+
 @track t
-  @clip c [0 - 4]
-    - v | preset: lead
-      A3 w
+  clip: c [0 - 4]
 "#;
     let doc = oc_dsl::authored::parse_document(source).expect("parse authored contour");
     assert!(

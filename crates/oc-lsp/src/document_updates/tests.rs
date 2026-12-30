@@ -411,12 +411,12 @@ async fn edited_precision_summary_points_at_the_first_omitted_hint() {
     let cap = oc_dsl::authored::MAX_AUTHORING_WARNINGS;
     let base = format!(
         "@preset p | source: builtin\r@clip c\r  - d | preset: p\r{}",
-        "    C4 1/129q\r".repeat(cap - 1)
+        "    @0 C4 1/129q\r".repeat(cap - 1)
     );
     let opened = open(backend, 1);
     assert!(analyze(backend, &opened, &base).is_empty());
     let changed = change(backend, 2);
-    let more = format!("{base}{}", "    D4 1/129q\r".repeat(3));
+    let more = format!("{base}{}", "    @0 D4 1/129q\r".repeat(3));
     let diagnostics = analyze(backend, &changed, &more);
     assert_eq!(diagnostics.len(), 1);
     let summary = &diagnostics[0];
@@ -428,7 +428,7 @@ async fn edited_precision_summary_points_at_the_first_omitted_hint() {
     assert_eq!(summary.severity, Some(DiagnosticSeverity::WARNING));
     assert_eq!(
         summary.range,
-        Range::new(Position::new(row, 7), Position::new(row, 13))
+        Range::new(Position::new(row, 10), Position::new(row, 16))
     );
     assert_eq!(summary.message, "3 additional authoring warnings omitted.");
     backend
@@ -447,7 +447,7 @@ async fn combined_summary_stays_visible_on_open() {
     for i in 0..MAX_DIAGNOSTICS {
         writeln!(
             text,
-            "@clip c{i} | length: q\n  - d | preset: p\n    C4 1/129q\n    D4 2q"
+            "@clip c{i} | length: q\n  - d | preset: p\n    @0 C4 1/129q\n    @0 D4 2q"
         )
         .unwrap();
     }
@@ -476,7 +476,7 @@ async fn changing_only_the_semantic_count_never_reintroduces_hints() {
     for i in 0..count {
         writeln!(
             text,
-            "@clip c{i} | length: q\n  - d | preset: p\n    C4 1/129q\n    D4 2q"
+            "@clip c{i} | length: q\n  - d | preset: p\n    @0 C4 1/129q\n    @0 D4 2q"
         )
         .unwrap();
     }
@@ -497,7 +497,7 @@ async fn changing_only_the_semantic_count_never_reintroduces_hints() {
             .await;
     }
     // New hints beyond the display prefix should expose the summary once.
-    text.push_str("    F4 1/129q\n    G4 1/129q\n");
+    text.push_str("    @0 F4 1/129q\n    @0 G4 1/129q\n");
     let diagnostics = analyze(backend, &change(backend, 4), &text);
     assert_eq!(diagnostics.len(), count + 1);
     assert_eq!(

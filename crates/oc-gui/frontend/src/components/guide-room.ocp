@@ -1,8 +1,9 @@
 @preset piano | source: soundfont, program: 0
+@clip chords
+  - keys | preset: piano, vol: -3dB, routes: [master, room: 25%]
+    @0 [C4 E4 G4] w mp
 @track "Keys"
-  @clip chords [1:1 - 2:1]
-    - keys | preset: piano, vol: -3dB, routes: [master, room: 25%]
-      [C4 E4 G4] w mp
+  clip: chords [1:1 - 2:1]
 @bus room | vol: -6dB, routes: [master]
   effects:
     - reverb: decay=2s, mix=100%

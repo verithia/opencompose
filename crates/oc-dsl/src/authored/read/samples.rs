@@ -87,6 +87,13 @@ pub(super) fn sample<'s>(
         }
     }
     Ok(SampleClip {
+        stereo_balance: f
+            .get("pan_law", |v| match v {
+                "auto" => Ok(false),
+                "balance" => Ok(true),
+                _ => Err(expected(v, "auto or balance")),
+            })?
+            .unwrap_or_default(),
         sample,
         mix: mixer::mix(budget, f)?,
         source_range: f.get("source_range", |s| source_range(lengths, s))?,

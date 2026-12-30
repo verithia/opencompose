@@ -192,7 +192,7 @@ fn kit(size: usize) -> String {
 
 fn scoped_routes(size: usize) -> String {
     let mut text = String::from(
-        "@preset p | source: builtin\n  effects:\n    - compression: ratio=2:1\n@clip c\n  - x | preset: p\n    C4 q\n@track row\n",
+        "@preset p | source: builtin\n  effects:\n    - compression: ratio=2:1\n@clip c\n  - x | preset: p\n    @0 C4 q\n@track row\n",
     );
     for n in 0..size {
         writeln!(text, "  clip: c [{n}q - {}q], name: take{n}", n + 1).unwrap();

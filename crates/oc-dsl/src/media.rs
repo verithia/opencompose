@@ -158,12 +158,74 @@ pub fn insert_state_files(project: &Project) -> impl Iterator<Item = &str> {
         .filter_map(effect_state_file)
 }
 
+const SAMPLER_FILE: &str = "samplersamplefile";
+
+/// File dependencies of the instrument itself, excluding its insert chains.
+/// This classification does not imply support for a particular device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstrumentMedia {
+    SelfContained,
+    DirectSamples,
+    AdditionalFiles,
+}
+
+/// Visit direct audio sources only. History can retain these references
+/// without granting permission to copy arbitrary state files or SFZ trees.
+pub fn visit_preset_samples(
+    preset: &crate::authored::PresetDefinition,
+    visit: &mut dyn FnMut(&str),
+) -> InstrumentMedia {
+    use crate::authored::{DeviceKind, PresetSource, Value};
+    let mut additional = preset.create_from.is_some() || preset.state.is_some();
+    let mut direct = false;
+    let mut sample = |path: &str| {
+        direct = true;
+        visit(path);
+    };
+    match &preset.source {
+        PresetSource::Kit { layers, .. } => {
+            for layer in layers {
+                sample(&layer.sample);
+            }
+        }
+        PresetSource::Device {
+            kind: DeviceKind::Sample,
+            file: Some(path),
+            ..
+        } => sample(path),
+        PresetSource::Device { file: Some(_), .. } => additional = true,
+        _ => {}
+    }
+    for (key, value) in &preset.params {
+        if let Value::Text(path) = value
+            && !path.trim().is_empty()
+        {
+            let key = normalized(&key.canonical_text());
+            if key == SAMPLER_FILE {
+                sample(path);
+            } else if normalized_param_kind(&key).is_some() {
+                additional = true;
+            }
+        }
+    }
+    if additional {
+        InstrumentMedia::AdditionalFiles
+    } else if direct {
+        InstrumentMedia::DirectSamples
+    } else {
+        InstrumentMedia::SelfContained
+    }
+}
+
 /// How the engine reads one instrument parameter, or `None` when it never
 /// opens the value.
 fn param_kind(key: &str) -> Option<MediaKind> {
-    let key = normalized(key);
-    match key.as_str() {
-        "wavetablefile" | "samplersfzfile" | "samplersamplefile" => Some(MediaKind::File),
+    normalized_param_kind(&normalized(key))
+}
+
+fn normalized_param_kind(key: &str) -> Option<MediaKind> {
+    match key {
+        "wavetablefile" | "samplersfzfile" | SAMPLER_FILE => Some(MediaKind::File),
         "audioregionstatefile" => Some(MediaKind::Document),
         "opensynthstatefile" => Some(MediaKind::SynthDocument),
         "samplerroot" => Some(MediaKind::Directory),
@@ -312,6 +374,24 @@ fn authored_sampler_paths_use_the_same_classification_as_rendering() {
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].path, "tone.wav");
     assert_eq!(files[0].kind, MediaKind::File);
+    let mut paths = Vec::new();
+    let media = visit_preset_samples(&project.presets[0], &mut |p| paths.push(p.to_owned()));
+    assert_eq!(media, InstrumentMedia::DirectSamples);
+    assert_eq!(paths, ["tone.wav"]);
+}
+
+#[test]
+fn sampler_with_an_additional_tree_is_not_just_the_exposed_audio_path() {
+    let project = crate::authored::parse(
+        r#"@preset keys | source: builtin, plugin: "builtin.sampler"
+  params: {sampler.sample_file: "direct.wav", sampler.sfz_file: "kit.sfz"}
+"#,
+    )
+    .unwrap();
+    let mut paths = Vec::new();
+    let media = visit_preset_samples(&project.presets[0], &mut |p| paths.push(p.to_owned()));
+    assert_eq!(paths, ["direct.wav"]);
+    assert_eq!(media, InstrumentMedia::AdditionalFiles);
 }
 
 /// Every local media path the document declares, in document order.

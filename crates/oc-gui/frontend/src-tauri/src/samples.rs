@@ -1152,7 +1152,9 @@ fn pull_local<'a>(
 /// `@clip` block and pass `oc_dsl::authored::validate_source`.
 fn sample_clip_next_step(media_path: &str) -> String {
     let quoted = serde_json::to_string(media_path).expect("string");
-    format!("Add it to a track with a sample clip: sample: {quoted}")
+    format!(
+        "Use a top-level @clip and place it on a track by name. Set this clip property: sample: {quoted}"
+    )
 }
 
 /// Pull one item. A Freesound item with a token downloads the original file;
@@ -1905,7 +1907,7 @@ mod tests {
             .expect("next_step should contain a sample clip property");
         assert_eq!(clip_prop, "sample: \"media/local-samples/Snare-Tight.wav\"");
         let snippet = format!(
-            "@project \"Local pull\"\n  tempo: 120\n@track Drums\n  @clip One [0 - 4]\n    {clip_prop}\n"
+            "@project \"Local pull\"\n  tempo: 120\n@clip One\n  {clip_prop}\n@track Drums\n  clip: One [0 - 4]\n"
         );
         let doc = oc_dsl::authored::parse_document(&snippet)
             .expect("local pull next_step must parse as authored DSL");
@@ -1919,7 +1921,7 @@ mod tests {
         let tricky = sample_clip_next_step("media/local-samples/Kick \"Punch\" 1.wav");
         let tricky_prop = tricky.split_once(": ").unwrap().1;
         let tricky_doc = format!(
-            "@project \"Quoted pull\"\n  tempo: 120\n@track Drums\n  @clip One [0 - 4]\n    {tricky_prop}\n"
+            "@project \"Quoted pull\"\n  tempo: 120\n@clip One\n  {tricky_prop}\n@track Drums\n  clip: One [0 - 4]\n"
         );
         let tricky_parsed = oc_dsl::authored::parse_document(&tricky_doc)
             .expect("quoted sample path must parse cleanly");
@@ -1968,7 +1970,7 @@ mod tests {
             .unwrap()
             .1;
         let market_doc = format!(
-            "@project \"Market pull\"\n  tempo: 120\n@track Drums\n  @clip One [0 - 4]\n    {market_prop}\n"
+            "@project \"Market pull\"\n  tempo: 120\n@clip One\n  {market_prop}\n@track Drums\n  clip: One [0 - 4]\n"
         );
         let market_parsed = oc_dsl::authored::parse_document(&market_doc)
             .expect("market pull next_step must parse as authored DSL");

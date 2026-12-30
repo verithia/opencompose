@@ -5,9 +5,8 @@
 
 use super::view;
 use super::{
-    MESSAGES_FILE, MessageKind, MessageMeta, SessionMeta, artifacts, canonicalize_media,
-    estimate_tokens, is_compaction_summary, message_protocol, newest_pinned_rows, now,
-    tool_results,
+    MESSAGES_FILE, MessageKind, MessageMeta, SessionMeta, canonicalize_media, estimate_tokens,
+    is_compaction_summary, message_protocol, newest_pinned_rows, now, tool_results,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -93,7 +92,6 @@ pub fn read_original(dir: &Path) -> Result<(Vec<Value>, u64, u64), String> {
     }
     canonicalize_media(&mut messages);
     message_protocol::migrate(&mut messages);
-    artifacts::repair(&mut messages);
     Ok((messages, compactions, skipped))
 }
 
@@ -237,7 +235,6 @@ pub(super) fn read_current(dir: &Path) -> Result<view::Tail, String> {
     let view = &mut current.messages;
     canonicalize_media(view);
     message_protocol::migrate(view);
-    artifacts::repair(view);
     super::turns::repair_pairing(view);
     Ok(current)
 }

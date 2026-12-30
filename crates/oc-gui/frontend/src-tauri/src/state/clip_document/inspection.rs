@@ -84,6 +84,24 @@ impl PresetUses {
 /// Walk declaration order without copying unrelated names or entire subtrees.
 pub(crate) fn visit_details<E>(
     project: &Project,
+    add: impl FnMut(
+        &'static str,
+        u64,
+        &str,
+        Count,
+        Option<(&'static str, u64)>,
+        Option<&'static str>,
+    ) -> Result<(), E>,
+) -> Result<(), E> {
+    visit_added_details(project, 0, add)
+}
+
+// Reconciliation gives every new declaration an ID above the old watermark.
+// For top-level insertions the old owners keep all their children. Count
+// references only when a newly reported clip or preset needs those counts.
+pub(crate) fn visit_added_details<E>(
+    project: &Project,
+    floor: u64,
     mut add: impl FnMut(
         &'static str,
         u64,
@@ -95,66 +113,81 @@ pub(crate) fn visit_details<E>(
 ) -> Result<(), E> {
     #[cfg(test)]
     DETAIL_WALKS.set(DETAIL_WALKS.get() + 1);
-    let mut uses = BTreeMap::new();
-    let mut inline = BTreeMap::new();
-    for placement in project.tracks.iter().flat_map(|t| &t.placements) {
-        let id = match &placement.content {
-            PlacedContent::Shared(r) => r.id,
-            PlacedContent::Inline(c) => {
-                inline.insert(c.id, ("placement", placement.id.0));
-                Some(c.id)
-            }
-        };
-        if let Some(id) = id {
-            *uses.entry(id).or_insert(0usize) += 1;
-        }
-    }
+    let count_presets = floor == 0 || project.presets.iter().any(|p| p.id.0 > floor);
     let mut presets = BTreeMap::<_, PresetUses>::new();
-    for clip in project.definitions() {
-        let count = uses.get(&clip.id).copied().unwrap_or_default();
-        add(
-            "clip",
-            clip.id.0,
-            &clip.name,
-            count.into(),
-            inline.get(&clip.id).copied(),
-            Some(match clip.content {
-                ClipContent::Instrument(_) => "instrument",
-                ClipContent::Sample(_) => "sample",
-                ClipContent::Automation(_) => "automation",
-            }),
-        )?;
-        if let ClipContent::Instrument(body) = &clip.content {
-            // Two parts sharing one preset still affect each placement once.
-            let mut extra = BTreeMap::<_, Vec<_>>::new();
-            for out in &body.outputs {
-                extra
-                    .entry(out.instrument)
-                    .or_default()
-                    .push(port(&out.selector));
-            }
-            let mut selected = BTreeMap::<_, BTreeSet<_>>::new();
-            for part in &body.instruments {
-                add(
-                    "instrument",
-                    part.id.0,
-                    &part.name,
-                    count.into(),
-                    Some(("clip", clip.id.0)),
-                    None,
-                )?;
-                let ports = selected.entry(&part.preset).or_default();
-                if part.main_mix.is_some() || !extra.contains_key(&part.id) {
-                    ports.insert(Some(1));
+    if count_presets || project.definitions().any(|c| c.id.0 > floor) {
+        let mut uses = BTreeMap::new();
+        let mut inline = BTreeMap::new();
+        for placement in project.tracks.iter().flat_map(|t| &t.placements) {
+            let id = match &placement.content {
+                PlacedContent::Shared(r) => r.id,
+                PlacedContent::Inline(c) => {
+                    inline.insert(c.id, ("placement", placement.id.0));
+                    Some(c.id)
                 }
-                ports.extend(extra.remove(&part.id).unwrap_or_default());
+            };
+            if let Some(id) = id {
+                *uses.entry(id).or_insert(0usize) += 1;
             }
-            for (preset, ports) in selected {
-                presets.entry(preset).or_default().record(count, ports);
+        }
+        for clip in project
+            .definitions()
+            .filter(|c| count_presets || c.id.0 > floor)
+        {
+            let count = uses.get(&clip.id).copied().unwrap_or_default();
+            if clip.id.0 > floor {
+                add(
+                    "clip",
+                    clip.id.0,
+                    &clip.name,
+                    count.into(),
+                    inline.get(&clip.id).copied(),
+                    Some(match clip.content {
+                        ClipContent::Instrument(_) => "instrument",
+                        ClipContent::Sample(_) => "sample",
+                        ClipContent::Automation(_) => "automation",
+                    }),
+                )?;
+            }
+            if let ClipContent::Instrument(body) = &clip.content {
+                // Two parts sharing one preset still affect each placement once.
+                let mut extra = BTreeMap::<_, Vec<_>>::new();
+                if count_presets {
+                    for out in &body.outputs {
+                        extra
+                            .entry(out.instrument)
+                            .or_default()
+                            .push(port(&out.selector));
+                    }
+                }
+                let mut selected = BTreeMap::<_, BTreeSet<_>>::new();
+                for part in &body.instruments {
+                    if part.id.0 > floor {
+                        add(
+                            "instrument",
+                            part.id.0,
+                            &part.name,
+                            count.into(),
+                            Some(("clip", clip.id.0)),
+                            None,
+                        )?;
+                    }
+                    if !count_presets {
+                        continue;
+                    }
+                    let ports = selected.entry(&part.preset).or_default();
+                    if part.main_mix.is_some() || !extra.contains_key(&part.id) {
+                        ports.insert(Some(1));
+                    }
+                    ports.extend(extra.remove(&part.id).unwrap_or_default());
+                }
+                for (preset, ports) in selected {
+                    presets.entry(preset).or_default().record(count, ports);
+                }
             }
         }
     }
-    for track in &project.tracks {
+    for track in project.tracks.iter().filter(|item| item.id.0 > floor) {
         add(
             "track",
             track.id.0,
@@ -174,7 +207,7 @@ pub(crate) fn visit_details<E>(
             )?;
         }
     }
-    for preset in &project.presets {
+    for preset in project.presets.iter().filter(|item| item.id.0 > floor) {
         let uses = presets.remove(&preset.name).unwrap_or_default();
         add(
             "preset",
@@ -201,7 +234,7 @@ pub(crate) fn visit_details<E>(
             }
         }
     }
-    for bus in &project.buses {
+    for bus in project.buses.iter().filter(|item| item.id.0 > floor) {
         add("bus", bus.id.0, &bus.name, 0.into(), None, None)?;
         for effect in &bus.effects {
             add(
@@ -215,7 +248,7 @@ pub(crate) fn visit_details<E>(
         }
     }
     if let Some(master) = &project.master {
-        for effect in &master.effects {
+        for effect in master.effects.iter().filter(|fx| fx.id.0 > floor) {
             add(
                 "effect",
                 effect.id.0,

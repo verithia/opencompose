@@ -123,8 +123,8 @@ fn warm_move_and_mute_collect_windows_only_for_rebuilt_performances() {
     assert_eq!(work.work(Stage::LoweringClock), usize::from(probe::ENABLED));
     assert_eq!(work.work(Stage::AutomationTargets), 0);
     assert_eq!(
-        work.work(Stage::ScheduleInlineSlot),
-        2 * usize::from(probe::ENABLED)
+        work.work(Stage::ScheduleDefinition),
+        moved.project.clips.len() * usize::from(probe::ENABLED)
     );
     drop(work);
     assert_eq!(
@@ -191,14 +191,26 @@ fn warm_move_and_mute_collect_windows_only_for_rebuilt_performances() {
 fn warm_schedule_resolves_only_placements_that_read_a_changed_definition() {
     use std::fmt::Write;
 
-    let mut source = String::from(concat!(
-        "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
-        "@clip linked\n  - v | preset: p\n    C4 q\n",
-        "@clip other\n  - v | preset: p\n    C5 q\n",
-        "@clip fade | automation: clip(linked).v.mix.vol, hold, length: q\n  @0 50%\n",
-        "@track first\n  clip: linked [0 - 2]\n  clip: fade [0 - 1]\n",
-        "  @clip take [1 - 2]\n    - v | preset: p\n      C6 q\n",
-    ));
+    let mut source = String::from(
+        r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip linked
+  - v | preset: p
+    @0 C4 q
+@clip other
+  - v | preset: p
+    @0 C5 q
+@clip fade | automation: clip(linked).v.mix.vol, hold, length: q
+  @0 50%
+@clip take
+  - v | preset: p
+    @0 C6 q
+
+@track first
+  clip: linked [0 - 2]
+  clip: fade [0 - 1]
+  clip: take [1 - 2]
+"#,
+    );
     for start in 2..1026 {
         writeln!(source, "  clip: other [{start} - {}]", start + 1).unwrap();
     }
@@ -227,7 +239,10 @@ fn warm_schedule_resolves_only_placements_that_read_a_changed_definition() {
         work.work(Stage::SchedulePlacement),
         2 * usize::from(probe::ENABLED)
     );
-    assert_eq!(work.work(Stage::ScheduleInlineSlot), 0);
+    assert_eq!(
+        work.work(Stage::ScheduleDefinition),
+        edited.project.clips.len() * usize::from(probe::ENABLED)
+    );
     assert_eq!(
         work.work(Stage::InferredExtent),
         usize::from(probe::ENABLED)
@@ -262,12 +277,7 @@ fn warm_schedule_resolves_only_placements_that_read_a_changed_definition() {
 
 #[test]
 fn a_missing_muted_dependency_still_fails_on_an_immutable_row() {
-    let project = parse(concat!(
-        "@preset p | source: builtin\n",
-        "@clip kept\n  - v | preset: p\n    C4 q\n",
-        "@clip removed\n  - v | preset: p\n    C5 q\n",
-        "@track row\n  clip: kept [0 - 1]\n  clip: removed [1 - 2], mute\n",
-    ))
+    let project = parse("@preset p | source: builtin\n@clip kept\n  - v | preset: p\n    @0 C4 q\n@clip removed\n  - v | preset: p\n    @0 C5 q\n@track row\n  clip: kept [0 - 1]\n  clip: removed [1 - 2], mute\n")
     .unwrap();
     let (baseline, cache) = project
         .checked_for_lowering()
@@ -289,21 +299,36 @@ fn a_missing_muted_dependency_still_fails_on_an_immutable_row() {
 
 #[test]
 fn ordered_mixing_preserves_performance_ports_and_the_sample_suffix() {
-    let project = parse(concat!(
-        "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
-        "@bus mix\n",
-        "@clip motif\n",
-        "  - disconnected | preset: p, routes: []\n    C4 q\n",
-        "  - sent | preset: p, vol: 0%, routes: [mix: {tap: pre, name: key}, mix: {name: post}]\n    E4 q\n",
-        "@clip beat | sample: \"beat.wav\", vol: -6dB, routes: [mix]\n",
-        "@track first\n  clip: beat [4 - 5]\n  clip: motif [2 - 3]\n",
-        "@track second\n  clip: motif [0 - 1]\n  clip: beat [1 - 2]\n",
-    ))
+    let project = parse(
+        r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+@bus mix
+@clip motif
+  - disconnected | preset: p, routes: []
+    @0 C4 q
+  - sent | preset: p, vol: 0%, routes: [mix: {tap: pre, name: key}, mix: {name: post}]
+    @0 E4 q
+@clip beat | sample: "beat.wav", vol: -6dB, routes: [mix]
+@track first
+  clip: beat [4 - 5]
+  clip: motif [2 - 3]
+@track second
+  clip: motif [0 - 1]
+  clip: beat [1 - 2]
+"#,
+    )
     .unwrap();
     let schedule = project.schedule().unwrap();
     let output = project.lower().unwrap();
-    let [first_off, first_sent, second_off, second_sent, sample] = output.tracks.as_slice() else {
-        panic!("expected two performances per motif placement and one sample track");
+    let [
+        first_off,
+        first_sent,
+        second_off,
+        second_sent,
+        first_sample,
+        second_sample,
+    ] = output.tracks.as_slice()
+    else {
+        panic!("expected two performances per motif placement and one sample tap per row");
     };
     for (placement, off, sent) in [
         (&project.tracks[0].placements[1], first_off, first_sent),
@@ -342,23 +367,21 @@ fn ordered_mixing_preserves_performance_ports_and_the_sample_suffix() {
             ("mix", false, 0.0)
         );
     }
-    assert_eq!(sample.name, instance_key("beat", "sample"));
-    assert!(schedule.instance_by_name(&sample.name).is_none());
-    assert_eq!(sample.mix.volume_db, -6.0);
-    assert_eq!(sample.mix.sends[0].target, "mix");
-    let clips = output.audio_clips();
-    assert_eq!(clips.len(), 2);
-    assert!(clips.iter().all(|clip| clip.track == sample.name));
+    let map = project.lower_with_contributions().unwrap().contributions;
+    assert_eq!(first_sample.name, instance_key("beat", "sample"));
+    assert_ne!(first_sample.name, second_sample.name);
+    for (index, sample) in [first_sample, second_sample].into_iter().enumerate() {
+        assert_eq!(map.sources()[index + 4].row, project.tracks[index].id);
+        assert!(schedule.instance_by_name(&sample.name).is_none());
+        assert_eq!(sample.mix.volume_db, -6.0);
+        assert_eq!(sample.mix.sends[0].target, "mix");
+        assert_eq!(sample.clips.audio_count(), 1);
+    }
 }
 
 #[test]
 fn changed_placement_work_is_charged_on_an_immutable_row() {
-    let project = parse(concat!(
-        "@preset p | source: builtin\n",
-        "@clip other\n  - v | preset: p\n    C5 q\n",
-        "@clip linked\n  - v | preset: p\n    C4 q\n",
-        "@track row\n  clip: other [0 - 1], x2\n  clip: linked [2 - 3], x1000\n",
-    ))
+    let project = parse("@preset p | source: builtin\n@clip other\n  - v | preset: p\n    @0 C5 q\n@clip linked\n  - v | preset: p\n    @0 C4 q\n@track row\n  clip: other [0 - 1], x2\n  clip: linked [2 - 3], x1000\n")
     .unwrap();
     let original = Checked::new(project).unwrap().prepare();
     assert!(original.score.is_ok());
@@ -372,7 +395,9 @@ fn changed_placement_work_is_charged_on_an_immutable_row() {
         .events
         .extend((1..=count).map(|offset| InstrumentEvent {
             id: EventId(last + offset as u64),
-            position: None,
+            position: Some(crate::position::Position::from_quarters(
+                Rational::from_i128(offset as i128),
+            )),
             channel: None,
             kind: EventKind::Rest {
                 duration: Some(Rational::from_i128(1)),
@@ -554,11 +579,7 @@ fn a_partial_instrument_hit_reconstructs_exact_passes_with_an_elapsed_offset() {
 
 #[test]
 fn retained_placement_passes_still_use_the_document_expansion_budget() {
-    let mut project = parse(concat!(
-        "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
-        "@clip note\n  - v | preset: p\n    C4 q\n",
-        "@track earlier\n  clip: note [0 - 1], x2\n@track later\n  clip: note [2 - 3], mute",
-    ))
+    let mut project = parse("@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip note\n  - v | preset: p\n    @0 C4 q\n@track earlier\n  clip: note [0 - 1], x2\n@track later\n  clip: note [2 - 3], mute")
     .unwrap();
     let (base, cache) = project
         .checked_for_lowering()
@@ -592,7 +613,7 @@ fn placement_trim_scales_every_instrument_port_once_before_faders() {
         r#"@preset p | source: clap, plugin: "instrument"
 @clip a
   - x | preset: p, vol: -3dB
-    A4 q
+    @0 A4 q
   - x.out2 | vol: -1dB
 @track row
   clip: a [0 - 1], trim: 50%, x2
@@ -619,15 +640,22 @@ fn placement_trim_scales_every_instrument_port_once_before_faders() {
 
 #[test]
 fn cached_instruments_keep_schedule_errors_ahead_of_placement_processing_gaps() {
-    let mut project = parse(concat!(
-        "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
-        "@clip retained\n  - v | preset: p\n    C4 q\n",
-        "@clip processed\n  - v | preset: p\n    E4 q\n",
-        "@clip later\n  - v | preset: p\n    G4 q\n",
-        "@track row\n  clip: retained [0 - 1], x2\n",
-        "  clip: processed [2 - 3], fade_in: 0.1s, mute\n",
-        "  clip: later [3 - 4], mute",
-    ))
+    let mut project = parse(
+        r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip retained
+  - v | preset: p
+    @0 C4 q
+@clip processed
+  - v | preset: p
+    @0 E4 q
+@clip later
+  - v | preset: p
+    @0 G4 q
+@track row
+  clip: retained [0 - 1], x2
+  clip: processed [2 - 3], fade_in: 0.1s, mute
+  clip: later [3 - 4], mute"#,
+    )
     .unwrap();
     let (base, cache) = project
         .checked_for_lowering()

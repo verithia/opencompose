@@ -455,7 +455,13 @@ impl Host {
             guide.push("Use list_skills and read_skill for guides to the available workflow.");
         }
         if clips && can(ToolId::ProjectGet) {
-            guide.push(r#"Call project_get with {"view":"summary"}, then {"view":"targets","expected_revision":R,"expected_content_epoch":E}. Page with next_offset or narrow by owner. Use the returned IDs. A shared clip edit affects every placement."#);
+            guide.push(r#"Call project_get with {"view":"summary"}, then {"view":"targets","expected_revision":R,"expected_content_epoch":E}. Page with next_offset or narrow by owner. Use the returned IDs. Changes to a shared clip affect all its placements."#);
+        }
+        if can(ToolId::ClipQuery) {
+            guide.push("Use query with op overview for all intersecting placements, placements for selected intervals or events for local DSL. Find unreferenced definitions with unused_clips on project. Read the project header, sections and markers with form on project. Replace one declaration via its returned selector and full DSL in an edit batch. To continue a page, echo next_cursor as cursor with next_offset as offset and the original read guards. Use range(start,end) for attacks and range(start,end,overlap) for crossing material. Put the range last. Only clips and placements accept .instrument(name).");
+        }
+        if can(ToolId::ClipEdit) {
+            guide.push("Use edit with the same selector, document_start, expected_revision and expected_content_epoch from query. Echo event_base when present to allow unrelated edits. A clip targets all uses. To change one repeat use placement(id).pass(n), and authorize isolation with make_unique: true. To verify a placement edit, query events using transform.readback_selector from its receipt.");
         }
         if can(ToolId::ClipOperation) {
             guide.push("For placement changes use clip_operation with placement_id, expected_revision and expected_content_epoch. Use make_unique before changing one use of a shared clip.");
@@ -490,14 +496,25 @@ impl Host {
         }
         if can(ToolId::AudioAnalyze) {
             guide.push(
-                "Pass a retained source_render to audio_analyze for levels, spectrum or attacks. Check measurement_validity before using a score or band. For stereo direction, request stereo_evidence on up to four seconds.",
+                "Pass native_reference when available or a retained source_render to audio_analyze for levels, spectrum or attacks. Check measurement_validity before using a score or band. For stereo direction, request stereo_evidence on up to four seconds.",
             );
         }
         if can(ToolId::AudioCompare) {
-            guide.push("Pass two retained source_render references to audio_compare.");
+            guide.push(
+                "Pass two native_reference or retained source_render references to audio_compare.",
+            );
             if clips && can(ToolId::RenderRange) {
-                guide.push("For timing, use one full-graph render_range with stems, float_wav and retain_audio all true. Compare source_render values from retained_sources with alignment=project_clock. Check the measured lag separately from the applied shift.");
+                guide.push("For timing, use one full-graph render_range with stems, float_wav and retain_audio all true. Use capture_buses for named bus outputs, capture_detectors for summed sidechain inputs and retain_tracks for priority rows. Together these can request 16 sources. Compare native_reference values from retained_sources with alignment=project_clock. Check the measured lag separately from the applied shift. For two committed versions of one tap, pass revision_pair with both capture IDs in order.");
             }
+        }
+        let directory =
+            crate::tool_registry::directory(ToolId::ALL.iter().copied().filter(|id| can(*id)));
+        if !directory.is_empty() {
+            let summary = format!(
+                "Available operations by family. Use session schema NAME for the exact fields and limits before calling a new operation.\n{directory}"
+            );
+            guide.push(&summary);
+            return json!(guide);
         }
         json!(guide)
     }
@@ -547,6 +564,9 @@ enum Action {
         #[serde(default)]
         batch: bool,
     },
+    Recent {
+        binding: Binding,
+    },
     Progress {
         binding: Binding,
         id: String,
@@ -558,6 +578,21 @@ enum Action {
     Artifact {
         binding: Binding,
         id: String,
+    },
+    NativeAudio {
+        binding: Binding,
+        id: String,
+        reference: String,
+        start_frame: u64,
+        frame_count: usize,
+    },
+    PinNativeAudio {
+        binding: Binding,
+        references: Vec<String>,
+    },
+    ReleaseNativeAudio {
+        binding: Binding,
+        references: Vec<String>,
     },
     Shutdown {
         binding: Binding,
@@ -814,9 +849,13 @@ impl Client<'_> {
             | Action::Tools { binding }
             | Action::Schema { binding, .. }
             | Action::Invoke { binding, .. }
+            | Action::Recent { binding }
             | Action::Progress { binding, .. }
             | Action::Cancel { binding, .. }
-            | Action::Artifact { binding, .. } => binding.clone(),
+            | Action::Artifact { binding, .. }
+            | Action::NativeAudio { binding, .. }
+            | Action::PinNativeAudio { binding, .. }
+            | Action::ReleaseNativeAudio { binding, .. } => binding.clone(),
             Action::Shutdown { .. } => unreachable!(),
         };
         let meta = if unavailable {
@@ -890,23 +929,27 @@ impl Client<'_> {
                 drop(control);
                 policy::catalog(&meta, clips, self.host.edits, name.as_deref())
             }
-            Action::Progress { ref id, .. } | Action::Artifact { ref id, .. } => {
+            Action::Recent { .. } | Action::Progress { .. } | Action::Artifact { .. } => {
                 let clips = inner.authored.is_some();
                 drop(inner);
                 drop(control);
-                let load = |meta| {
-                    receipt::read(&self.host.store, &binding, id, |tool| {
-                        policy::access(tool, meta, clips, self.host.edits)
-                    })
-                };
-                let receipt = load(&meta)?;
-                let reply = if matches!(action, Action::Artifact { .. }) {
-                    self.host
-                        .store
-                        .terminal_artifact(&binding.session, &receipt["result"])
-                        .map_err(|_| Error::Archive)?
-                } else {
-                    receipt
+                let authorize = |tool| policy::access(tool, &meta, clips, self.host.edits);
+                let reply = match &action {
+                    Action::Recent { .. } => {
+                        receipt::recent(&self.host.store, &binding, authorize)?
+                    }
+                    Action::Progress { id, .. } | Action::Artifact { id, .. } => {
+                        let receipt = receipt::read(&self.host.store, &binding, id, authorize)?;
+                        if matches!(action, Action::Artifact { .. }) {
+                            self.host
+                                .store
+                                .terminal_artifact(&binding.session, &receipt["result"])
+                                .map_err(|_| Error::Archive)?
+                        } else {
+                            receipt
+                        }
+                    }
+                    _ => unreachable!(),
                 };
                 let (current, live_meta) = self.validate_binding(&binding)?;
                 if current != selected || !same_authority(&meta, &live_meta) {
@@ -915,6 +958,98 @@ impl Client<'_> {
                 let (_control, inner) = self.recheck_document(attached.as_ref())?;
                 self.check_selection(&selected, &inner)?;
                 Ok(reply)
+            }
+            Action::NativeAudio {
+                id,
+                reference,
+                start_frame,
+                frame_count,
+                ..
+            } => {
+                use std::sync::atomic::Ordering;
+                if !crate::ai::agent_loop::host::valid_request_id(&id) {
+                    return Err(Error::Arguments);
+                }
+                let clips = inner.authored.is_some();
+                drop(inner);
+                drop(control);
+                let _claim = self.claim(&binding)?;
+                let tool = self
+                    .host
+                    .store
+                    .native_audio_tool(&binding.session, &reference)
+                    .map_err(|_| Error::Archive)?;
+                policy::access(tool, &meta, clips, self.host.edits)?;
+                let (mut control, inner) = self.recheck_document(attached.as_ref())?;
+                self.check_selection(&selected, &inner)?;
+                let job = execution::Job::new(&binding, &id, 1);
+                let cancel = job.cancellation();
+                control.running = Some(job);
+                drop(inner);
+                drop(control);
+                let running = NativeReadSlot(self.host);
+                let result = self
+                    .host
+                    .store
+                    .terminal_native_audio(
+                        &binding.session,
+                        &reference,
+                        start_frame,
+                        frame_count,
+                        &cancel,
+                    )
+                    .and_then(crate::ai::sessions::native_audio::NativeAudioPage::into_artifact);
+                drop(running);
+                if cancel.load(Ordering::Acquire) {
+                    return Err(Error::Cancelled);
+                }
+                let reply = result.map_err(|_| Error::Archive)?;
+                let (current, live_meta) = self.validate_binding(&binding)?;
+                if current != selected || !same_authority(&meta, &live_meta) {
+                    return Err(Error::Binding);
+                }
+                policy::access(tool, &live_meta, clips, self.host.edits)?;
+                let (_control, inner) = self.recheck_document(attached.as_ref())?;
+                self.check_selection(&selected, &inner)?;
+                Ok(reply)
+            }
+            Action::PinNativeAudio { ref references, .. }
+            | Action::ReleaseNativeAudio { ref references, .. } => {
+                if !(1..=2).contains(&references.len()) {
+                    return Err(Error::Arguments);
+                }
+                let clips = inner.authored.is_some();
+                drop(inner);
+                drop(control);
+                let _claim = self.claim(&binding)?;
+                let (current, live_meta) = self.validate_binding(&binding)?;
+                if current != selected || !same_authority(&meta, &live_meta) {
+                    return Err(Error::Binding);
+                }
+                let (_control, inner) = self.recheck_document(attached.as_ref())?;
+                self.check_selection(&selected, &inner)?;
+                drop(inner);
+                if matches!(action, Action::PinNativeAudio { .. }) {
+                    for reference in references {
+                        let tool = self
+                            .host
+                            .store
+                            .native_audio_tool(&binding.session, reference)
+                            .map_err(|_| Error::Archive)?;
+                        policy::access(tool, &live_meta, clips, self.host.edits)?;
+                    }
+                    self.host
+                        .store
+                        .pin_native_audio(&binding.session, references)
+                        .map_err(|_| Error::Archive)?;
+                    Ok(json!({"ok":true,"pinned":references}))
+                } else {
+                    self.host
+                        .store
+                        .release_native_audio(&binding.session, references)
+                        .map_err(|_| Error::Archive)?;
+                    Ok(json!({"ok":true,"released":references}))
+                }
             }
             Action::Cancel { .. } => Err(Error::TooLate),
             Action::Invoke {
@@ -1085,6 +1220,18 @@ impl Client<'_> {
             "terminal",
             &claim.identity,
         ))
+    }
+}
+
+struct NativeReadSlot<'a>(&'a Host);
+
+impl Drop for NativeReadSlot<'_> {
+    fn drop(&mut self) {
+        self.0
+            .control
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .running = None;
     }
 }
 

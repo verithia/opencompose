@@ -18,10 +18,10 @@ fn muting_the_last_use_releases_only_its_automation_and_unmute_restores_it() {
     let source = r#"@preset keys | source: builtin, plugin: "builtin.open_synth"
 @clip a
   - lead | preset: keys
-    C4 q
+    @0 C4 q
 @clip b
   - lead | preset: keys
-    E4 q
+    @0 E4 q
 @clip fade | automation: clip(a).lead.mix.vol
   @0 50%
   @1 25%
@@ -62,7 +62,7 @@ fn instrument_and_insert_lanes_do_not_fall_back_to_a_same_named_bus() {
     - amp | gain: factor=1
 @clip a
   - x | preset: keys
-    C4 q
+    @0 C4 q
 @bus "clip.a.x" | mute, routes: []
 @clip sound | automation: clip(a).x.filter.cutoff
   @0 200Hz
@@ -107,10 +107,10 @@ fn preset_lanes_follow_the_set_of_active_inheritors() {
     - amp | gain: factor=1
 @clip a
   - x | preset: keys
-    C4 q
+    @0 C4 q
 @clip b
   - x | preset: keys
-    G4 q
+    @0 G4 q
 @clip sound | automation: preset(keys).filter.cutoff
   @0 200Hz
   @1 300Hz
@@ -160,7 +160,7 @@ fn missing_owners_slots_parameters_and_invalid_units_are_not_dormant() {
     - amp | gain: factor=1
 @clip a
   - x | preset: keys
-    C4 q
+    @0 C4 q
 @clip control | automation: {target}
   @1 {value}
 @track row
@@ -184,7 +184,7 @@ fn an_active_unsupported_mixer_control_still_refuses_playback() {
         r#"@preset keys | source: builtin, plugin: "builtin.open_synth"
 @clip a
   - x | preset: keys, routes: []
-    C4 q
+    @0 C4 q
 @clip control | automation: clip(a).x.mix.pan
   @1 0.5
 @track row
@@ -200,7 +200,7 @@ fn an_active_unsupported_mixer_control_still_refuses_playback() {
 const DORMANT: &str = r#"@preset keys | source: builtin, plugin: "builtin.open_synth"
 @clip a
   - lead | preset: keys
-    C4 q
+    @0 C4 q
 @clip fade | automation: clip(a).lead.mix.vol
   @0 50%
   @1 25%
@@ -272,7 +272,7 @@ const PINNED_AUX: &str = r##"@preset keys | source: clap, plugin: "org.opencompo
       - filter | plugin("clap:org.opencompose.cutoff"):
 @clip melody
   - keys | preset: keys, routes: [master]
-    C4 q
+    @0 C4 q
   - keys.out2 | routes: [master]
 @clip sweep | automation: clip(melody).keys.out(out2).fx(filter)."Cutoff"#51, receiver: "clap:org.opencompose.cutoff", hold, length: 4q
   @0 25%

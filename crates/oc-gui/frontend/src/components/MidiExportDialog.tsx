@@ -24,8 +24,8 @@ type ScopeKind = "project" | "range" | "track";
 
 const CHANNEL_DRUMS = 10;
 
-function isDrumTrack(track: { instrument: { category: string } }) {
-  return track.instrument.category.toLowerCase() === "drums";
+function isDrumTrack(track: { name: string; instrument?: { category: string } }) {
+  return track.instrument?.category.toLowerCase() === "drums";
 }
 
 const LOSS_I18N: Record<string, string> = {
@@ -68,7 +68,8 @@ function defaultChannels(indices: number[]): Record<number, number> {
 }
 
 export function MidiExportDialog(props: MidiExportDialogProps) {
-  const tracks = () => store.project.tracks;
+  const authored = () => store.authored()?.project.tracks;
+  const tracks = () => authored() ?? store.project.tracks;
   const initialTrack = () =>
     props.trackIndex !== null && props.trackIndex !== undefined && props.trackIndex >= 0 && props.trackIndex < tracks().length
       ? props.trackIndex
@@ -106,13 +107,13 @@ export function MidiExportDialog(props: MidiExportDialogProps) {
     }
   });
 
-  // Keep one channel assignment per included track; drums default to 10.
+  // A clip row can hold many channels. Zero keeps all authored assignments.
   createEffect(() => {
     const indices = includedIndices();
     const current = channels();
     const next: Record<number, number> = {};
-    const defaults = defaultChannels(indices);
-    for (const index of indices) next[index] = current[index] ?? defaults[index] ?? 1;
+    const defaults = authored() ? null : defaultChannels(indices);
+    for (const index of indices) next[index] = current[index] ?? (defaults?.[index] ?? 0);
     if (Object.keys(next).length !== Object.keys(current).length || indices.some((index) => next[index] !== current[index])) {
       setChannels(next);
     }
@@ -127,7 +128,10 @@ export function MidiExportDialog(props: MidiExportDialogProps) {
   };
 
   const channelAssignments = (): MidiChannelAssignment[] =>
-    includedIndices().map((index) => ({ track: index, channel: channels()[index] ?? 1 }));
+    includedIndices().flatMap((index) => {
+      const channel = channels()[index];
+      return channel ? [{ track: index, channel }] : [];
+    });
 
   const options = (): MidiExportOptions => ({
     scope: scope(),
@@ -310,9 +314,10 @@ export function MidiExportDialog(props: MidiExportDialogProps) {
                         <span>{i18n.t("midi.import.channel")}</span>
                         <select
                           aria-label={`${i18n.t("midi.import.channel")} ${track()?.name ?? index + 1}`}
-                          value={channels()[index] ?? 1}
+                          value={channels()[index] ?? (authored() ? 0 : 1)}
                           onChange={(event) => setChannels((current) => ({ ...current, [index]: Number(event.currentTarget.value) }))}
                         >
+                          <Show when={authored()}><option value={0}>{i18n.t("midi.export.keepChannels")}</option></Show>
                           <For each={Array.from({ length: 16 }, (_, i) => i + 1)}>
                             {(channel) => <option value={channel}>{channel === CHANNEL_DRUMS ? `${channel} · ${i18n.t("midi.import.drums")}` : channel}</option>}
                           </For>

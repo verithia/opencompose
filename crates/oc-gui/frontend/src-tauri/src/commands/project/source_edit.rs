@@ -207,7 +207,7 @@ mod tests {
         let mut inner = state.lock_inner();
         inner.audio.set_automatic_preload(false);
         let before = format!(
-            "// {}\r\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\r\n@clip c\r\n  - voice | preset: p\r\n    C4 q\r\n    D4 q\r\n@track Keys\r\n  clip: c [0 - 1]\r\n",
+            "// {}\r\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\r\n@clip c\r\n  - voice | preset: p\r\n    @0 C4 q\r\n    @1 D4 q\r\n@track Keys\r\n  clip: c [0 - 1]\r\n",
             "🎼".repeat(4096)
         );
         crate::commands::install_clip_project(

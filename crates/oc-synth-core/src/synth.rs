@@ -6377,7 +6377,7 @@ impl OpenSynth {
 
     pub fn set_timbre(&mut self, channel: u8, value: u8) {
         let channel = channel.min(15);
-        let timbre = value.min(127) as f64 / 127.0;
+        let timbre = oc_device_schema::midi::centered_control_fraction(value);
         self.timbre[channel as usize] = timbre;
         for held in self
             .held_notes

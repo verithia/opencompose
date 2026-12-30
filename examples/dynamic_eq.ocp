@@ -11,13 +11,15 @@
   plugin: "builtin.test_tone"
   params: {frequency: 220, amplitude: 0.35, waveform: 0}
 
+@clip four_bars
+  - tone | preset: tone, vol: -3dB
+    @0 C4 w mf
+    @4 C4 w mf
+    @8 C4 w mf
+    @12 C4 w mf
+
 @track "tone"
-  @clip four_bars [1:1 - 5:1]
-    - tone | preset: tone, vol: -3dB
-      C4 w mf
-      C4 w mf
-      C4 w mf
-      C4 w mf
+  clip: four_bars [1:1 - 5:1]
 
 @master
   effects:

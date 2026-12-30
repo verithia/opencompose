@@ -14,7 +14,10 @@ use crate::state::{
 use oc_dsl::{
     address::{ParameterIdentity, SchemaPath},
     ast::{self, EffectType, ParamValue},
-    authored::{Effect, EffectId, Level, Master, OutputEffects, OutputSelector, Project, Value},
+    authored::{
+        Effect, EffectChain, EffectId, EffectOrder, Level, Master, OutputEffects, OutputSelector,
+        Project, Value,
+    },
     units::ExactDecimal,
 };
 use serde::Deserialize;
@@ -193,60 +196,61 @@ fn upsert_attr(
     }
 }
 
-fn resolve_chain_mut<'a>(
-    project: &'a mut Project,
-    target_str: &str,
+fn resolve_chain(
+    project: &mut Project,
+    owner: &str,
     output: Option<&OutputSelector>,
-    create_owner: bool,
-) -> Result<&'a mut Vec<Effect>, Issue> {
-    if target_str == "master" {
-        if project.master.is_none() {
-            if !create_owner {
-                return Err(target());
-            }
-            project.master = Some(Master {
+    create: bool,
+) -> Result<EffectChain, Issue> {
+    if let Some(name) = owner.strip_prefix("preset:") {
+        let preset = project
+            .presets
+            .iter()
+            .position(|p| p.name == name)
+            .ok_or_else(target)?;
+        if !create {
+            return preset_chain(project, preset, output);
+        }
+        let selector = output.cloned().unwrap_or(OutputSelector::Main);
+        let groups = &mut project.presets[preset].make_mut().effects;
+        let group = groups
+            .iter()
+            .position(|g| {
+                g.selector == selector || (g.selector.is_main_port() && selector.is_main_port())
+            })
+            .unwrap_or_else(|| {
+                groups.push(OutputEffects {
+                    selector,
+                    chain: Vec::new(),
+                });
+                groups.len() - 1
+            });
+        return Ok(EffectChain::Preset { preset, group });
+    }
+    if output.is_some() {
+        return Err(target());
+    }
+    if let Some(name) = owner.strip_prefix("bus:") {
+        return project
+            .buses
+            .iter()
+            .position(|b| b.name == name)
+            .map(EffectChain::Bus)
+            .ok_or_else(target);
+    }
+    if owner == "master" {
+        if create {
+            project.master.get_or_insert_with(|| Master {
                 gain: None,
                 loudness: None,
                 effects: Vec::new(),
             });
         }
-        return Ok(&mut project.master.as_mut().expect("master").effects);
-    }
-    if let Some(bus_name) = target_str.strip_prefix("bus:") {
-        let bus = project
-            .buses
-            .iter_mut()
-            .find(|b| b.name == bus_name)
-            .ok_or_else(target)?;
-        return Ok(&mut bus.make_mut().effects);
-    }
-    if let Some(preset_name) = target_str.strip_prefix("preset:") {
-        let preset = project
-            .presets
-            .iter_mut()
-            .find(|p| p.name == preset_name)
-            .ok_or_else(target)?;
-        let selector = output.cloned().unwrap_or(OutputSelector::Main);
-        let groups = &mut preset.make_mut().effects;
-        if let Some(pos) = groups.iter().position(|g| {
-            g.selector == selector || (g.selector.is_main_port() && selector.is_main_port())
-        }) {
-            return Ok(&mut groups[pos].chain);
-        }
-        if !create_owner {
-            return Err(target());
-        }
-        groups.push(OutputEffects {
-            selector,
-            chain: Vec::new(),
-        });
-        return Ok(&mut groups.last_mut().expect("group").chain);
+        return Ok(EffectChain::Master);
     }
     Err(Issue::refusal(
         "clip.fx_target",
-        format!(
-            "Effects can only be edited on master, bus:<name>, or preset:<name>; got '{target_str}'."
-        ),
+        "Select master, bus:<name> or preset:<name>.",
     ))
 }
 
@@ -269,7 +273,6 @@ fn apply_param_batch(effect: &mut Effect, params: &[(String, String)]) -> Result
             .map_err(|msg| Issue::refusal("clip.fx_range", msg))?;
         updates.push((name.clone(), parsed));
     }
-    let mut changed = false;
     for (name, parsed) in updates {
         if let Some(pos) = shadow.params.iter().position(|(k, _)| k == &name) {
             shadow.params[pos] = (name.clone(), parsed);
@@ -280,37 +283,115 @@ fn apply_param_batch(effect: &mut Effect, params: &[(String, String)]) -> Result
             normalize_dynamic_eq_mode(&mut shadow, &name);
         }
     }
-    let bypass_key = param_identity("bypass")?;
-    let bypass_entry = effect
-        .attributes
+    // Preserve exact units, native identities and fields outside the legacy
+    // parameter adapter. Dynamic EQ may also clear the competing width mode.
+    let mut final_values: std::collections::HashMap<_, _> = shadow
+        .params
         .iter()
-        .find(|(k, _)| k == &bypass_key)
-        .cloned();
-    let mut next_attrs =
-        Vec::with_capacity(shadow.params.len() + usize::from(bypass_entry.is_some()));
-    if let Some(entry) = bypass_entry {
-        next_attrs.push(entry);
+        .map(|(key, v)| (key.as_str(), v))
+        .collect();
+    let mut next_attrs = Vec::with_capacity(effect.attributes.len());
+    for (key, original) in &effect.attributes {
+        let name = key.canonical_text();
+        let previous = authored_to_param_value(original);
+        let value = match final_values.remove(name.as_str()) {
+            Some(v) if previous.as_ref() != Some(v) => param_value_to_authored(v)?,
+            None if name != "bypass" && previous.is_some() => continue,
+            _ => original.clone(),
+        };
+        next_attrs.push((key.clone(), value));
     }
-    for (name, pv) in &shadow.params {
-        let key = param_identity(name)?;
-        let val = param_value_to_authored(pv)?;
-        upsert_attr(&mut next_attrs, key, val);
+    // Follow device order, never hash-map order, for newly introduced keys.
+    for (name, v) in &shadow.params {
+        if final_values.remove(name.as_str()).is_some() {
+            next_attrs.push((param_identity(name)?, param_value_to_authored(v)?));
+        }
     }
-    if effect.attributes != next_attrs {
-        effect.attributes = next_attrs;
-        changed = true;
+    if effect.attributes == next_attrs {
+        return Ok(false);
     }
-    Ok(changed)
+    effect.attributes = next_attrs;
+    Ok(true)
+}
+
+pub(crate) fn preset_chain(
+    project: &Project,
+    preset: usize,
+    output: Option<&OutputSelector>,
+) -> Result<EffectChain, Issue> {
+    use oc_dsl::authored::routing::PortCatalog;
+    let p = project.presets.get(preset).ok_or_else(target)?;
+    let ports = PortCatalog::for_preset(p, &Default::default());
+    let port = ports
+        .resolve(p.id, output.unwrap_or(&OutputSelector::Main))
+        .map_err(|_| target())?;
+    let group = ports.editable_insert_group(p, &port).ok_or_else(target)?;
+    Ok(EffectChain::Preset { preset, group })
+}
+
+impl From<oc_dsl::authored::InsertEditError> for Issue {
+    fn from(err: oc_dsl::authored::InsertEditError) -> Self {
+        Issue::refusal("clip.fx_order", err.to_string())
+    }
+}
+
+pub(crate) fn plan_insert_edits(
+    mut project: Project,
+    session: Option<&ClipSession>,
+    source: &str,
+    orders: &[EffectOrder],
+    rewritten: &[std::ops::Range<usize>],
+) -> Result<oc_dsl::authored::InsertPlan, Issue> {
+    project.identity_high_water = project
+        .checked_last_id_with(session.map(|s| &**s))
+        .map_err(|_| target())?;
+    let reader = session
+        .and_then(|s| s.readback(source))
+        .ok_or_else(target)?;
+    reader
+        .order_inserts(project, orders, rewritten)
+        .map_err(Issue::from)
+}
+
+fn order(
+    project: Project,
+    session: Option<&ClipSession>,
+    source: &str,
+    chain: EffectChain,
+    from: usize,
+    to: Option<usize>,
+) -> Result<Option<Candidate>, Issue> {
+    let oc_dsl::authored::InsertPlan {
+        project, patches, ..
+    } = plan_insert_edits(
+        project,
+        session,
+        source,
+        &[EffectOrder { chain, from, to }],
+        &[],
+    )?;
+    if patches.is_empty() {
+        return Ok(None);
+    }
+    let text = crate::state::clip_document::splice::render_splices(source, patches)?;
+    Candidate::from_splice_reusing(project, session.map(|s| &**s), text).map(Some)
 }
 
 fn stage(
     mut project: Project,
     session: Option<&ClipSession>,
+    source: &str,
     request: Request,
 ) -> Result<Option<Candidate>, Issue> {
     let proof = session.map(|session| &**session);
     let create_owner = matches!(request.action, Action::Append { .. });
-    match request.action {
+    let chain = resolve_chain(
+        &mut project,
+        &request.target,
+        request.output.as_ref(),
+        create_owner,
+    )?;
+    let slot = match request.action {
         Action::Append { effect_type } => {
             let device = parse_effect_type(&effect_type)
                 .map_err(|msg| Issue::refusal("clip.fx_device", msg))?;
@@ -324,54 +405,19 @@ fn stage(
                 .map(|c| c.id)
                 .unwrap_or(oc_dsl::authored::ClipId(1));
             let id = EffectId(Ids::for_project(&project, anchor, proof)?.next()?);
-            let chain = resolve_chain_mut(
-                &mut project,
-                &request.target,
-                request.output.as_ref(),
-                create_owner,
-            )?;
+            let chain = chain.effects_mut(&mut project).ok_or_else(target)?;
             chain.push(Effect {
                 id,
                 label: None,
                 device,
                 attributes: Vec::new(),
             });
+            chain.len() - 1
         }
-        Action::Remove { index } => {
-            let chain = resolve_chain_mut(
-                &mut project,
-                &request.target,
-                request.output.as_ref(),
-                false,
-            )?;
-            if index >= chain.len() {
-                return Err(target());
-            }
-            chain.remove(index);
-        }
-        Action::Move { from, to } => {
-            let chain = resolve_chain_mut(
-                &mut project,
-                &request.target,
-                request.output.as_ref(),
-                false,
-            )?;
-            if from >= chain.len() || to >= chain.len() {
-                return Err(target());
-            }
-            if from == to {
-                return Ok(None);
-            }
-            let item = chain.remove(from);
-            chain.insert(to, item);
-        }
+        Action::Move { from, to } => return order(project, session, source, chain, from, Some(to)),
+        Action::Remove { index } => return order(project, session, source, chain, index, None),
         Action::SetBypass { index, bypass } => {
-            let chain = resolve_chain_mut(
-                &mut project,
-                &request.target,
-                request.output.as_ref(),
-                false,
-            )?;
+            let chain = chain.effects_mut(&mut project).ok_or_else(target)?;
             let fx = chain.get_mut(index).ok_or_else(target)?;
             let key = param_identity("bypass")?;
             let current = fx
@@ -391,40 +437,46 @@ fn stage(
             } else {
                 fx.attributes.retain(|(k, _)| k != &key);
             }
+            index
         }
         Action::SetParams { index, params } => {
-            let chain = resolve_chain_mut(
-                &mut project,
-                &request.target,
-                request.output.as_ref(),
-                false,
-            )?;
+            let chain = chain.effects_mut(&mut project).ok_or_else(target)?;
             let fx = chain.get_mut(index).ok_or_else(target)?;
             if !apply_param_batch(fx, &params)? {
                 return Ok(None);
             }
+            index
         }
         Action::ApplyDevicePreset {
             index,
             preset_id,
             device,
         } => {
+            let chain = chain.effects_mut(&mut project).ok_or_else(target)?;
+            let fx = chain.get_mut(index).ok_or_else(target)?;
+            if fx.device.device_id() != Some(device.as_str()) {
+                return Err(Issue::refusal(
+                    "clip.fx_preset",
+                    "Device preset does not match the selected insert.",
+                ));
+            }
             let params = crate::device_presets::resolve_preset_params(&preset_id, &device)
                 .map_err(|msg| Issue::refusal("clip.fx_preset", msg))?;
-            let chain = resolve_chain_mut(
-                &mut project,
-                &request.target,
-                request.output.as_ref(),
-                false,
-            )?;
-            let fx = chain.get_mut(index).ok_or_else(target)?;
             if !apply_param_batch(fx, &params)? {
                 return Ok(None);
             }
+            index
         }
-    }
+    };
     Candidate::from_edit_reusing(project, proof, |canonical| {
-        Ok(canonical.source.text.to_owned())
+        let old = session
+            .and_then(|s| s.readback(source))
+            .ok_or_else(target)?;
+        super::clip_scoped::effect_source(
+            old,
+            canonical,
+            super::clip_scoped::EffectSlot { chain, slot },
+        )
     })
     .map(Some)
 }
@@ -443,7 +495,7 @@ pub(crate) async fn apply(state: &AppState, request: Request) -> Result<EditRepl
         state,
         base,
         label,
-        move |project, session, _, _| stage(project, session, request),
+        move |project, session, source, _| stage(project, session, source, request),
         |_| Ok(()),
     )
     .await
@@ -480,16 +532,94 @@ mod tests {
         (dir, state, base)
     }
 
+    #[test]
+    fn changing_threshold_preserves_authored_ratio_and_explicit_bypass() {
+        let mut fx = Effect {
+            id: EffectId(1),
+            label: None,
+            device: EffectType::Compression,
+            attributes: vec![
+                (param_identity("ratio").unwrap(), Value::Ratio(4.0, 1.0)),
+                (param_identity("bypass").unwrap(), Value::Bool(false)),
+            ],
+        };
+        let before = fx.attributes.clone();
+        assert!(apply_param_batch(&mut fx, &[("threshold".into(), "-24dB".into())]).unwrap());
+        assert_eq!(&fx.attributes[..2], before.as_slice());
+        assert!(!apply_param_batch(&mut fx, &[("threshold".into(), "-24dB".into())]).unwrap());
+    }
+
+    #[tokio::test]
+    async fn move_insert_follows_the_receiver_and_rejects_removing_it() {
+        let source = r#"@project "Chain"
+  tempo: 120
+@bus key | routes: [bus(mix).fx1.sidechain1]
+@bus mix
+  effects:
+    - compression: ratio=2:1 // detector
+    - compression: ratio=4:1 // glue
+@clip lane | automation: bus(mix).fx1.ratio, length: 4q
+  @0 40%
+@track T
+  clip: lane [0 - 4]
+"#;
+        let (_dir, state, base) = open_state(source);
+        let request = |base, action| Request {
+            base,
+            action,
+            target: "bus:mix".into(),
+            output: None,
+        };
+        let first = state.lock_inner().authored.as_ref().unwrap().project.buses[1].effects[0].id;
+        apply(&state, request(base, Action::Move { from: 0, to: 1 }))
+            .await
+            .unwrap();
+        let current = {
+            let inner = state.lock_inner();
+            let project = &inner.authored.as_ref().unwrap().project;
+            assert_eq!(project.buses[1].effects[1].id, first);
+            let text = oc_dsl::authored::serialize(project);
+            assert!(
+                text.contains("fx2.sidechain1") && text.contains("fx2.ratio"),
+                "{text}"
+            );
+            Base::capture(&inner)
+        };
+        assert!(
+            apply(&state, request(base, Action::Remove { index: 0 }))
+                .await
+                .is_err()
+        );
+        assert!(
+            apply(&state, request(current, Action::Remove { index: 1 }))
+                .await
+                .is_err()
+        );
+        apply(&state, request(current, Action::Remove { index: 0 }))
+            .await
+            .unwrap();
+        let inner = state.lock_inner();
+        let project = &inner.authored.as_ref().unwrap().project;
+        assert_eq!(project.buses[1].effects[0].id, first);
+        let text = oc_dsl::authored::serialize(project);
+        assert!(
+            text.contains("fx1.sidechain1") && text.contains("fx1.ratio"),
+            "{text}"
+        );
+    }
+
     #[tokio::test]
     async fn authored_effects_support_all_34_devices_crud_and_single_undo() {
         let source = r#"@project "FX Test"
   tempo: 120
 @preset lead | source: builtin, plugin: "builtin.open_synth"
 @bus drums
+@clip c
+  - v | preset: lead, routes: [drums]
+    @0 C4 q
+
 @track T1
-  @clip c [0 - 4]
-    - v | preset: lead, routes: [drums]
-      C4 q
+  clip: c [0 - 4]
 "#;
         let (_dir, state, base) = open_state(source);
 

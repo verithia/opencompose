@@ -21,13 +21,13 @@
   ],
   "folding": {
     "markers": {
-      "start": "^\\s*@(project|track|phrase|pattern|bus|master|section|preset)\\b",
-      "end": "^\\s*@(project|track|phrase|pattern|bus|master|section|preset)\\b"
+      "start": "^@(project|track|clip|bus|master|section|preset|kit|control_link)\\b",
+      "end": "^@(project|track|clip|bus|master|section|preset|kit|control_link)\\b"
     }
   },
   "indentationRules": {
-    "increaseIndentPattern": "^\\s*@(project|track|preset|bus|master|section)\\b",
-    "decreaseIndentPattern": "^\\s*@"
+    "increaseIndentPattern": "^@(project|track|clip|preset|bus|master|section|kit|control_link)\\b",
+    "decreaseIndentPattern": "^@[a-z_]"
   },
   "wordPattern": "[A-Za-z_][A-Za-z0-9_/]*"
 }

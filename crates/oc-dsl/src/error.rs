@@ -448,7 +448,7 @@ impl std::fmt::Display for PlaybackGap {
         let text = match self {
             Self::ControllerEvent => "ordered instrument controller event",
             Self::SustainAutomation => {
-                "sustain combined with discrete or unqualified instrument automation"
+                "channel controls combined with discrete or unqualified instrument automation"
             }
             Self::SwingWindow => "swing across a slipped clip or its playback boundary",
             Self::SwingPerformance => {

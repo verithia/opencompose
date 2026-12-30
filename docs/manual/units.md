@@ -47,7 +47,7 @@ You can type `th` for any ordinal. The formatter writes `2th`, `21th` and `32th`
 |---|---|
 | Position | Quarters, only when the number stands alone |
 | Event duration | Fraction of a whole note. `1/4` is `q` and `3/8` is `q.`. For one whole note write `w` or `4q`. Integers fail |
-| `length:`, `step:`, `offset:`, `loop:`, fades | Quarters. The formatter adds the unit |
+| `length:`, `offset:`, `loop:`, fades | Quarters. The formatter adds the unit |
 | Tempo | Quarters per minute |
 | Pan, `v=`, `ccN`, `ch` | Each control's own scale |
 | Parameter | Built-in device's native unit or normalized 0–1 for a hosted parameter |

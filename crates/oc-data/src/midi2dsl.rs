@@ -78,5 +78,4 @@ pub fn validate_dataset_summary(summary: &ImportSummary) -> Result<(), String> {
 #[cfg(test)]
 mod tests;
 
-mod authored;
-pub use authored::{authored_import, authored_import_with_channels, midi_lane};
+pub use oc_engine::midi::{authored_import, authored_import_with_channels, midi_lane};

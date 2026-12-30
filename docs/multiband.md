@@ -282,12 +282,13 @@ behaviour:
   source: builtin
   plugin: "builtin.open_synth"
 
+@clip line
+  - kick | preset: bass, routes: [master, low.fx1.sidechain1]
+    @0 C2 q mf
+  - bass | preset: bass, routes: [low]
+    @0 C2 w mf
 @track "Rhythm"
-  @clip line [1:1 - 2:1]
-    - kick | preset: bass, routes: [master, low.fx1.sidechain1]
-      C2 q mf
-    - bass | preset: bass, routes: [low]
-      C2 w mf
+  clip: line [1:1 - 2:1]
 @bus low
   effects:
     - multiband: crossover_1=300Hz, band1_detector=1, band1_threshold=-35dB, band1_ratio=8, band1_range=-18dB

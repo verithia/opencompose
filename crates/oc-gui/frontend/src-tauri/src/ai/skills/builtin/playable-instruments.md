@@ -19,7 +19,7 @@ A bare track is a row. For a sounding test, place notes inside an instrument tha
   params: {filter.cutoff: 1200Hz}
 @clip answer
   - keys | preset: dusk, vol: -6dB
-    C4 h mf
+    @0 C4 h mf
     @2 C4 8th mf
     @3 C4 8th mf
 @track "Keys"

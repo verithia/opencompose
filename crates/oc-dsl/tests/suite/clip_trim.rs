@@ -130,7 +130,7 @@ fn each_trim_is_one_undo_step_that_restores_the_exact_document() {
 #[test]
 fn a_sample_start_trim_advances_its_seconds_offset_through_the_tempo_map() {
     let mut e = editor(
-        "@project\n  tempo: 120\n    @2 60\n@track t\n  @clip a [0 - 8], offset: 1s | sample: \"v.wav\"",
+        "@project\n  tempo: 120\n    @2 60\n@clip a | sample: \"v.wav\"\n\n@track t\n  clip: a [0 - 8], offset: 1s",
     );
     let id = placement(&e, 0, 0).id;
     apply(&mut e, vec![start(id, 4)]);
@@ -153,7 +153,7 @@ fn an_automation_placement_trims_like_any_other_without_moving_its_points() {
     let source = r#"@preset keys | source: builtin, plugin: "builtin.open_synth"
 @clip a
   - lead | preset: keys
-    C4 q
+    @0 C4 q
 @clip fade | automation: clip(a).lead.mix.vol
   @0 50%
   @1 25%
@@ -229,7 +229,7 @@ fn a_split_after_a_trim_keeps_each_note_at_its_time() {
 #[test]
 fn a_looped_placement_trims_whole_passes_and_refuses_a_shifted_wrap() {
     let mut e = editor(
-        "@preset p | source: builtin\n@track t\n  @clip a [0 - 4], loop: 9q\n    - x | preset: p\n      C4 q",
+        "@preset p | source: builtin\n@clip a\n  - x | preset: p\n    @0 C4 q\n\n@track t\n  clip: a [0 - 4], loop: 9q",
     );
     let id = placement(&e, 0, 0).id;
     apply(&mut e, vec![end(id, 6)]);

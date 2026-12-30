@@ -49,8 +49,12 @@ impl ToolArguments for RenderOfflineArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-/// Render a time window in seconds or bars as an exact slice of the full render, served by the render cache. Use tracks to select zero-based positions in project order. In a clip project each position selects a visible row, including all its placements and instruments. Other rows are isolated from the mix while detector feeds are retained. WAV stems combine each visible track's source taps. Ambiguous shared sample stems across rows are refused. Returns the master path and each stem path with frame count, sample rate and channels, at the app's current output sample rate (Preferences → Audio) and pre-normalisation (a project loudness target applies to render_offline, not here). The result includes pre_encode peak and clipping evidence for the mix and each stem. For a full clip project mix, use stems and float_wav with no selectors to capture the mix and visible-row taps on the project clock. The result also includes manifest_path and manifest_sha256. To hear the window, use `audition_range`.
+/// Render a time window in seconds or bars as an exact slice of the full render, served by the render cache. Use tracks to select zero-based positions in project order. In a clip project each position selects a visible row, including all its placements and instruments. Other rows are isolated from the mix while detector feeds are retained. WAV stems combine each visible track's source taps. Reused sample placements contribute only to their own row. Returns the master path and each stem path with frame count, sample rate and channels, at the app's current output sample rate (synchronized float stems use the project export rate when set) and pre-normalisation (a project loudness target applies to render_offline, not here). The result includes pre_encode peak and clipping evidence for the mix and each stem. For a full clip project mix, use stems and float_wav with no selectors to capture the mix and visible-row taps on the project clock. The result also includes manifest_path and manifest_sha256. To hear the window, use `audition_range`.
 pub struct RenderRangeArgs {
+    #[schemars(
+        description = "Project time scope such as project.range(5:1,7:1), track(Keys).section(verse), bus(room).range(8s,10s) or placement(a).pass(2). For one performance or bus add .tap(source), .tap(fx1) or .tap(post_fx) before the range. Example placement(a).instrument(keys).out(out2).tap(post_fx). A verified unique output name can replace out2. Replaces explicit time and target fields."
+    )]
+    pub selector: Option<String>,
     #[schemars(description = "Output master WAV path")]
     pub path: String,
     #[schemars(description = "Range start in seconds; use with end")]
@@ -90,9 +94,19 @@ pub struct RenderRangeArgs {
     )]
     pub float_wav: Option<bool>,
     #[schemars(
-        description = "Write one WAV per selected visible track, combining its source taps. Ambiguous shared sample stems across rows are refused. Default false"
+        description = "Write one WAV per selected visible track, combining its source taps. Reused sample placements contribute only to their own row. Default false"
     )]
     pub stems: Option<bool>,
+    #[schemars(
+        description = "Capture up to 16 distinct named post-fader bus outputs in the same full graph as the mix and rows. Requires stems and float_wav. Omit isolation selectors and dry.",
+        length(min = 1, max = 16)
+    )]
+    pub capture_buses: Option<Vec<String>>,
+    #[schemars(
+        description = "Capture summed sidechain inputs by DSL destination, for example bus(room).fx1.sidechain1. Use full-mix stems and float_wav. Named bus and detector taps share 16 slots.",
+        length(min = 1, max = 16)
+    )]
+    pub capture_detectors: Option<Vec<String>>,
     #[serde(rename = "preRoll")]
     #[schemars(
         description = "Wall-clock warm-up per plugin instance before rendering (0..600 s, default 0)"
@@ -110,6 +124,7 @@ pub struct RenderRangeArgs {
 impl ToolArguments for RenderRangeArgs {
     const ID: ToolId = ToolId::RenderRange;
     const FIELD_ORDER: &'static [&'static str] = &[
+        "selector",
         "path",
         "start",
         "end",
@@ -124,14 +139,20 @@ impl ToolArguments for RenderRangeArgs {
         "dry",
         "float_wav",
         "stems",
+        "capture_buses",
+        "capture_detectors",
         "preRoll",
         "pre_roll",
     ];
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-/// Listen to a project time window as an inline WAV. The clip is shaped for the model's audio input: mono at 16 kHz by default (the rate and channel count the provider keeps), and `channel` selects which side you hear — mono is the equal-weight downmix, left or right isolates one side, stereo keeps both when the model accepts two channels. `clip_sample_rate` overrides the inline rate (8000..48000). Use tracks to select zero-based positions in project order. In a clip project you hear all placements and instruments on each selected visible row, with other rows isolated from the mix while detector feeds are retained. The inline clip is capped at 30 s and 2 MiB of base64. If truncated=true, continue from next_start_s. A temporary full-mix preview may warm up effects from a later point than the project start. The optional audition_start_s reports that mixer start. Supply path or use render_range for an exact render. full_render_format, inline_audio_format and source_render_format report their respective sample rates, channels, frame counts and spans. The pre_encode measurements describe that full-rate window and its saved format, even when the inline clip is truncated. A saved panel session may keep an operator copy subject to its archive format and storage limits.
+/// Listen to a project time window as an inline WAV. The model input profile sets the inline rate and channel count. Without a rate, the default is 48 kHz. Set `channel` to mono for an equal-weight downmix, left or right for one side, or stereo for both if supported. Request 8000..48000 Hz with `clip_sample_rate`, subject to the model limit. Use tracks to select zero-based positions in project order. In a clip project you hear all placements and instruments on each selected visible row, with other rows isolated from the mix while detector feeds are retained. The inline clip is capped at 30 s and 2 MiB of base64. If truncated=true, continue from next_start_s. A temporary full-mix preview may warm up effects from a later point than the project start. The optional audition_start_s reports that mixer start. Supply path or use render_range for an exact render. full_render_format, inline_audio_format and source_render_format report their respective sample rates, channels, frame counts and spans. The pre_encode measurements describe that full-rate window and its saved format, even when the inline clip is truncated. A saved panel session may keep an operator copy subject to its archive format and storage limits.
 pub struct AuditionRangeArgs {
+    #[schemars(
+        description = "Project time scope such as project.range(5:1,7:1), track(Keys).section(verse), bus(room).range(8s,10s) or placement(a).pass(2). For one performance or bus add .tap(source), .tap(fx1) or .tap(post_fx) before the range. Example placement(a).instrument(keys).out(out2).tap(post_fx). A verified unique output name can replace out2. Replaces explicit time and target fields."
+    )]
+    pub selector: Option<String>,
     #[schemars(
         description = "Output master WAV path; omit for a bounded scratch path the app may reclaim"
     )]
@@ -181,15 +202,20 @@ pub struct AuditionRangeArgs {
         description = "Listen to one bus's processed return with the whole graph active. Do not combine with target or track selectors"
     )]
     pub bus: Option<String>,
-    #[schemars(description = "Which side to hear: mono (downmix, default), left, right or stereo")]
+    #[schemars(
+        description = "Which side to hear: mono (downmix), left, right or stereo. Defaults to the model profile or mono without a profile."
+    )]
     pub channel: Option<String>,
-    #[schemars(description = "Inline clip rate in Hz, 8000..48000; default 16000")]
+    #[schemars(
+        description = "Inline clip rate in Hz, 8000..48000. Defaults to the model profile or 48000 without a profile."
+    )]
     pub clip_sample_rate: Option<u32>,
 }
 
 impl ToolArguments for AuditionRangeArgs {
     const ID: ToolId = ToolId::AuditionRange;
     const FIELD_ORDER: &'static [&'static str] = &[
+        "selector",
         "path",
         "start",
         "end",
@@ -227,7 +253,9 @@ pub struct AuditionClipSourceArgs {
     pub duration_seconds: Option<f64>,
     #[schemars(description = "Mono (default), left, right, or stereo")]
     pub channel: Option<String>,
-    #[schemars(description = "Inline rate in Hz, 8000..48000; default 16000")]
+    #[schemars(
+        description = "Inline rate in Hz, 8000..48000. Defaults to the model profile or 48000 without a profile."
+    )]
     pub clip_sample_rate: Option<u32>,
 }
 

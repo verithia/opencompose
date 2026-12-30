@@ -16,8 +16,10 @@ impl Reader {
         {
             *parts = tail;
             Some(self.at(first, PositionContext::Clip)?)
-        } else {
+        } else if self.expand_shorthand {
             None
+        } else {
+            return Err(expected(s, super::super::syntax::EVENT_POSITION));
         };
         let (head, tail) = parts.split_first().ok_or_else(|| expected(s, "an event"))?;
         *parts = tail;
@@ -165,9 +167,6 @@ impl Reader {
             let tokens = split(s, ' ');
             let mut parts = tokens.as_slice();
             let (position, head) = self.content(s, &mut parts)?;
-            if position.is_none() && step == StepMode::Follow {
-                return Err(expected(head, "@position or a fixed step"));
-            }
             let value = if pitch {
                 bend(&mut self.lengths, head)?
             } else {

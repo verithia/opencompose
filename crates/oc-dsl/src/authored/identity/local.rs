@@ -35,7 +35,10 @@ pub fn reconcile_local_checked(
         Some(prior_reader.project()),
     )?;
     let ids = proof.reconciled_owner_ids(&project, owner)?;
-    if !matches!(owner, EditOwner::Bus(_)) && !references::retained(previous, &project, owner) {
+    if !matches!(owner, EditOwner::Bus(_))
+        && !references::retained(previous, &project, owner)
+        && !matches!(owner, EditOwner::Track(i) if prior_reader.sample_row(i) && refreshed.sample_row(i))
+    {
         references::check(previous, &project).ok()?;
     }
     Some(lowering::Checked::from_owner_walk(project, ids, scope))
@@ -82,7 +85,8 @@ fn reconcile_owner(
     let pair = anchor.pair();
     let mut ids = IdMap {
         ids: HashMap::new(),
-        anchor: Some(pair),
+        anchors: &Anchors::One(Some(anchor)),
+        bound: 0,
     };
     let mut next = previous.clone();
     match owner {
@@ -103,12 +107,17 @@ fn reconcile_owner(
         EditOwner::Track(index) => {
             let old = previous.tracks.get(index)?;
             let new = parsed.tracks.get(index)?;
+            let resized = !old
+                .placements
+                .iter()
+                .map(symbols)
+                .eq(new.placements.iter().map(symbols));
             if !track_anchor(old, new, anchor)
-                || !old
-                    .placements
-                    .iter()
-                    .map(symbols)
-                    .eq(new.placements.iter().map(symbols))
+                || (resized
+                    && !(matches!(anchor, IdentityAnchor::Track(..))
+                        && prior.is_some()
+                        && previous.placement_groups.is_empty()
+                        && old.retains_shared_names(new)))
             {
                 return None;
             }
@@ -126,14 +135,18 @@ fn reconcile_owner(
                 }
             })
             .ok()?;
-            remap_track(
-                &mut row,
-                old,
-                previous,
-                parsed,
-                &ids,
-                prior.map(|p| &*p.tracks[index]),
-            )?;
+            if resized {
+                remap_split_track(&mut row, old, prior?.tracks.get(index)?)?;
+            } else {
+                remap_track(
+                    &mut row,
+                    old,
+                    previous,
+                    parsed,
+                    &ids,
+                    prior.map(|p| &*p.tracks[index]),
+                )?;
+            }
             next.tracks[index] = row.into();
         }
         EditOwner::Bus(index) => {
@@ -224,6 +237,44 @@ fn remap_clip(clip: &mut ClipDefinition, ids: &IdMap) -> Option<()> {
     complete.then_some(())
 }
 
+// Fragment ordinals no longer correspond to the original slots. Resolve
+// through the original track's parser/live pairs and refuse new clip bindings.
+fn remap_split_track(row: &mut TrackRow, old: &TrackRow, prior: &TrackRow) -> Option<()> {
+    let named = |p: &Placement| p.name.is_some().then_some(p.id);
+    if old.placements.len() != prior.placements.len()
+        || !old
+            .placements
+            .iter()
+            .filter_map(named)
+            .eq(row.placements.iter().filter_map(named))
+    {
+        return None;
+    }
+    let mut refs = HashMap::new();
+    for (before, original) in prior.placements.iter().zip(&old.placements) {
+        let (PlacedContent::Shared(parser), PlacedContent::Shared(live)) =
+            (&before.content, &original.content)
+        else {
+            return None;
+        };
+        if parser.name != live.name || before.name != original.name {
+            return None;
+        }
+        refs.insert(parser.name.as_str(), (parser.id?, live.id?));
+    }
+    for placement in &mut row.placements {
+        let PlacedContent::Shared(reference) = &mut placement.content else {
+            return None;
+        };
+        let &(parser, live) = refs.get(reference.name.as_str())?;
+        if reference.id != Some(parser) {
+            return None;
+        }
+        reference.id = Some(live);
+    }
+    Some(())
+}
+
 fn remap_track(
     row: &mut TrackRow,
     old: &TrackRow,
@@ -278,15 +329,27 @@ fn remap_track(
 mod tests {
     use super::*;
 
-    const SOURCE: &str = concat!(
-        "@preset p | source: vst3\n@preset q | source: builtin\n",
-        "@clip c\n  - lead | preset: p\n    @0q C4 q\n    @1q D4 q\n  - lead.out2 | vol: -6dB\n",
-        "@clip d\n  - other | preset: q\n    A4 q\n",
-        "@track a\n  clip: c [0 - 4], name: one\n",
-        "  @clip inline [4 - 6], name: inside\n    - voice | preset: q\n      @0q E4 q\n",
-        "@track b\n  clip: d [0 - 4], name: two\n",
-        "@group g | members: [one, two], link: [move]\n",
-    );
+    const SOURCE: &str = r#"@preset p | source: vst3
+@preset q | source: builtin
+@clip c
+  - lead | preset: p
+    @0q C4 q
+    @1q D4 q
+  - lead.out2 | vol: -6dB
+@clip d
+  - other | preset: q
+    @0 A4 q
+@clip inline
+  - voice | preset: q
+    @0q E4 q
+
+@track a
+  clip: c [0 - 4], name: one
+  clip: inline [4 - 6], name: inside
+@track b
+  clip: d [0 - 4], name: two
+@group g | members: [one, two], link: [move]
+"#;
 
     fn live(reader: &OwnedEditSession) -> Project {
         let mut project = reader.project().clone();
@@ -307,13 +370,6 @@ mod tests {
             panic!("expected an instrument clip");
         };
         &body.instruments[0]
-    }
-
-    fn inline(row: &TrackRow) -> &ClipDefinition {
-        let PlacedContent::Inline(clip) = &row.placements[1].content else {
-            panic!("expected an inline clip");
-        };
-        clip
     }
 
     fn compare(
@@ -433,17 +489,17 @@ mod tests {
         assert!(reconcile_local(&live, parsed, anchor, EditOwner::Track(1)).is_none());
 
         let next = refresh(&reader, "@0q E4 q", "@0q F4 q");
-        assert!(next.refreshed_from(&reader, row));
+        assert!(next.refreshed_from(&reader, EditOwner::Clip(2)));
         let parsed = next.project();
         compare(
             &live,
             &reader,
             &next,
             IdentityAnchor::Instrument(
-                instrument(inline(&live.tracks[0])).id,
-                instrument(inline(&parsed.tracks[0])).id,
+                instrument(&live.clips[2]).id,
+                instrument(&parsed.clips[2]).id,
             ),
-            row,
+            EditOwner::Clip(2),
         );
     }
 
@@ -539,13 +595,19 @@ mod tests {
 
     #[test]
     fn local_identity_reconciliation_refuses_rebound_external_receivers() {
-        let source = concat!(
-            "@preset a | source: builtin\n  effects:\n    - compression: ratio=2:1\n",
-            "@preset b | source: builtin\n  effects:\n    - compression: ratio=3:1\n",
-            "@clip c\n  - lead | preset: a\n    C4 q\n",
-            "@track t\n  clip: c [0 - 1]\n",
-            "@bus key | routes: [clip(c).lead.out(main).fx1.sidechain1]\n",
-        );
+        let source = r#"@preset a | source: builtin
+  effects:
+    - compression: ratio=2:1
+@preset b | source: builtin
+  effects:
+    - compression: ratio=3:1
+@clip c
+  - lead | preset: a
+    @0 C4 q
+@track t
+  clip: c [0 - 1]
+@bus key | routes: [clip(c).lead.out(main).fx1.sidechain1]
+"#;
         let reader = OwnedEditSession::open(source, Default::default()).unwrap();
         let live = live(&reader);
         let next = refresh(&reader, "- lead | preset: a", "- lead | preset: b");
@@ -564,23 +626,35 @@ mod tests {
 
     #[test]
     fn master_effect_insert_plus_unnamed_edit_preserves_unique_kind_identity() {
-        let before = concat!(
-            "@project \"Insert identity\"\n  tempo: 120\n",
-            "@preset saw | source: builtin, plugin: \"builtin.open_synth\"\n",
-            "@track Keys\n  @clip One [0 - 4]\n    - Key | preset: saw\n      @0 D#4 q v=83\n",
-            "@master | vol: -3dB\n  effects:\n",
-            "    - gain: factor=6.68\n",
-            "    - limiter: ceiling=-1dB\n",
-        );
-        let after = concat!(
-            "@project \"Insert identity\"\n  tempo: 120\n",
-            "@preset saw | source: builtin, plugin: \"builtin.open_synth\"\n",
-            "@track Keys\n  @clip One [0 - 4]\n    - Key | preset: saw\n      @0 D#4 q v=83\n",
-            "@master | vol: -3dB\n  effects:\n",
-            "    - polish | dynamic_eq: band1_enabled=true, band1_type=bell, band1_freq=520Hz, band1_gain=-0.66dB, band1_q=1.1\n",
-            "    - gain: factor=6.78\n",
-            "    - limiter: ceiling=-1dB\n",
-        );
+        let before = r#"@project "Insert identity"
+  tempo: 120
+@preset saw | source: builtin, plugin: "builtin.open_synth"
+@clip One
+  - Key | preset: saw
+    @0 D#4 q v=83
+
+@track Keys
+  clip: One [0 - 4]
+@master | vol: -3dB
+  effects:
+    - gain: factor=6.68
+    - limiter: ceiling=-1dB
+"#;
+        let after = r#"@project "Insert identity"
+  tempo: 120
+@preset saw | source: builtin, plugin: "builtin.open_synth"
+@clip One
+  - Key | preset: saw
+    @0 D#4 q v=83
+
+@track Keys
+  clip: One [0 - 4]
+@master | vol: -3dB
+  effects:
+    - polish | dynamic_eq: band1_enabled=true, band1_type=bell, band1_freq=520Hz, band1_gain=-0.66dB, band1_q=1.1
+    - gain: factor=6.78
+    - limiter: ceiling=-1dB
+"#;
         let old = crate::authored::parse(before).unwrap();
         let parsed = crate::authored::parse(after).unwrap();
         let reconciled = super::super::reconcile(&old, &parsed).expect("unique kind should pair");
@@ -594,25 +668,47 @@ mod tests {
 
         // Automation targeting the edited unnamed gain keeps its effect ID
         // when another effect is prepended in the same edit.
-        let with_auto_before = concat!(
-            "@project \"Insert identity\"\n  tempo: 120\n",
-            "@preset saw | source: builtin, plugin: \"builtin.open_synth\"\n",
-            "@track Keys\n  @clip One [0 - 4]\n    - Key | preset: saw\n      @0 D#4 q v=83\n",
-            "@track Auto\n  @clip GainAuto [0 - 4] | automation: master.fx1.factor\n    @0 6.68\n    @4 6.78\n",
-            "@master | vol: -3dB\n  effects:\n",
-            "    - gain: factor=6.68\n",
-            "    - limiter: ceiling=-1dB\n",
-        );
-        let with_auto_after = concat!(
-            "@project \"Insert identity\"\n  tempo: 120\n",
-            "@preset saw | source: builtin, plugin: \"builtin.open_synth\"\n",
-            "@track Keys\n  @clip One [0 - 4]\n    - Key | preset: saw\n      @0 D#4 q v=83\n",
-            "@track Auto\n  @clip GainAuto [0 - 4] | automation: master.fx2.factor\n    @0 6.68\n    @4 6.78\n",
-            "@master | vol: -3dB\n  effects:\n",
-            "    - polish | dynamic_eq: band1_enabled=true, band1_type=bell, band1_freq=520Hz, band1_gain=-0.66dB, band1_q=1.1\n",
-            "    - gain: factor=6.78\n",
-            "    - limiter: ceiling=-1dB\n",
-        );
+        let with_auto_before = r#"@project "Insert identity"
+  tempo: 120
+@preset saw | source: builtin, plugin: "builtin.open_synth"
+@clip One
+  - Key | preset: saw
+    @0 D#4 q v=83
+
+@clip GainAuto | automation: master.fx1.factor
+  @0 6.68
+  @4 6.78
+
+@track Keys
+  clip: One [0 - 4]
+@track Auto
+  clip: GainAuto [0 - 4]
+@master | vol: -3dB
+  effects:
+    - gain: factor=6.68
+    - limiter: ceiling=-1dB
+"#;
+        let with_auto_after = r#"@project "Insert identity"
+  tempo: 120
+@preset saw | source: builtin, plugin: "builtin.open_synth"
+@clip One
+  - Key | preset: saw
+    @0 D#4 q v=83
+
+@clip GainAuto | automation: master.fx2.factor
+  @0 6.68
+  @4 6.78
+
+@track Keys
+  clip: One [0 - 4]
+@track Auto
+  clip: GainAuto [0 - 4]
+@master | vol: -3dB
+  effects:
+    - polish | dynamic_eq: band1_enabled=true, band1_type=bell, band1_freq=520Hz, band1_gain=-0.66dB, band1_q=1.1
+    - gain: factor=6.78
+    - limiter: ceiling=-1dB
+"#;
         let auto_old = crate::authored::parse(with_auto_before).unwrap();
         let auto_new = crate::authored::parse(with_auto_after).unwrap();
         let auto_reconciled = super::super::reconcile(&auto_old, &auto_new)
@@ -623,15 +719,21 @@ mod tests {
         );
 
         // Genuinely conflicting duplicate effect kinds must still be rejected.
-        let dup_after = concat!(
-            "@project \"Insert identity\"\n  tempo: 120\n",
-            "@preset saw | source: builtin, plugin: \"builtin.open_synth\"\n",
-            "@track Keys\n  @clip One [0 - 4]\n    - Key | preset: saw\n      @0 D#4 q v=83\n",
-            "@master | vol: -3dB\n  effects:\n",
-            "    - gain: factor=6.78\n",
-            "    - gain: factor=1.20\n",
-            "    - limiter: ceiling=-1dB\n",
-        );
+        let dup_after = r#"@project "Insert identity"
+  tempo: 120
+@preset saw | source: builtin, plugin: "builtin.open_synth"
+@clip One
+  - Key | preset: saw
+    @0 D#4 q v=83
+
+@track Keys
+  clip: One [0 - 4]
+@master | vol: -3dB
+  effects:
+    - gain: factor=6.78
+    - gain: factor=1.20
+    - limiter: ceiling=-1dB
+"#;
         let dup_parsed = crate::authored::parse(dup_after).unwrap();
         assert!(matches!(
             super::super::reconcile(&old, &dup_parsed),

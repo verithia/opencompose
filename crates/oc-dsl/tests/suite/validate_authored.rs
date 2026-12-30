@@ -60,8 +60,8 @@ fn lfo_random() {
 fn channels_name_the_entry() {
     for (fragment, token) in [
         (", channel: 17", "17"),
-        ("\n    C4 q ch=0", "0"),
-        ("\n    cc64 127 ch=19", "19"),
+        ("\n    @0 C4 q ch=0", "0"),
+        ("\n    @0 cc64 127 ch=19", "19"),
     ] {
         let error = syntax(
             &format!("@clip \"東京\"\n  - keys | preset: p{fragment}"),
@@ -74,21 +74,36 @@ fn channels_name_the_entry() {
 }
 
 #[test]
-fn positive_step() {
-    for s in ["0", "-1q", "0q", "1s"] {
-        syntax(&format!("@clip wave | step: {s}"), "authored.step", s);
+fn clip_files_require_explicit_timing() {
+    for step in ["q", "follow", "0", "-1q", "0q", "1s"] {
+        syntax(
+            &format!("@clip wave | step: {step}"),
+            "authored.expected",
+            step,
+        );
     }
+    for event in ["C4 q", "kick q", "rest q", "cc64 127"] {
+        syntax(
+            &format!("@clip a\n  - part | preset: p\n    {event}"),
+            "authored.expected",
+            event,
+        );
+    }
+    syntax(
+        "@clip env | automation: master.vol\n  50%",
+        "authored.expected",
+        "50%",
+    );
 }
 
 #[test]
 fn required_range() {
-    for label in ["clip:", "@clip"] {
-        syntax(
-            &format!("@track t\n  {label} a"),
-            "authored.missing_range",
-            "a",
-        );
-    }
+    syntax("@track t\n  clip: a", "authored.missing_range", "a");
+    syntax(
+        "@track t\n  @clip a [0 - 1] | length: q",
+        "authored.expected",
+        "@clip a [0 - 1] | length: q",
+    );
 }
 
 #[test]
@@ -116,7 +131,7 @@ fn position_bounds() {
 #[test]
 fn unique_names_and_entries() {
     for (source, token) in [
-        ("@clip c | length: q\n@track t\n  @clip c [0 - 1]", "c"),
+        ("@clip c | length: q\n@clip c | length: q", "c"),
         (
             "@kit p\n@preset p | source: builtin",
             "@preset p | source: builtin",
@@ -199,7 +214,7 @@ fn missing_clip() {
 #[test]
 fn missing_preset() {
     let f = one(
-        "@clip \"🎹\"\n  - key\n    preset: nope\n    C4 q",
+        "@clip \"🎹\"\n  - key\n    preset: nope\n    @0 C4 q",
         "authored.missing_preset",
         "🎹",
         "nope",
@@ -208,15 +223,15 @@ fn missing_preset() {
     assert!(matches!(f.kind,FindingKind::MissingPreset{preset} if preset=="nope"));
 }
 
-const KIT: &str = "@kit k\n  pad kick | note: C2\n  pad hat | note: G2\n@clip loop\n  - kit | preset: k\n    kick q";
+const KIT: &str = "@kit k\n  pad kick | note: C2\n  pad hat | note: G2\n@clip loop\n  - kit | preset: k\n    @0 kick q";
 
 #[test]
 fn unknown_pad() {
     let f = one(
-        &format!("{KIT}\n    snare q"),
+        &format!("{KIT}\n    @0 snare q"),
         "authored.unknown_pad",
         "loop",
-        "snare q",
+        "@0 snare q",
     );
     assert_eq!(f.entry.as_deref(), Some("kit"));
     assert!(
@@ -226,16 +241,16 @@ fn unknown_pad() {
 
 #[test]
 fn mixed_events() {
-    let s = format!("{KIT}\n    C4 q");
-    let f = one(&s, "authored.mixed_events", "loop", "C4 q");
-    assert_eq!(f.related[0].text(&s), Some("kick q"));
+    let s = format!("{KIT}\n    @0 C4 q");
+    let f = one(&s, "authored.mixed_events", "loop", "@0 C4 q");
+    assert_eq!(f.related[0].text(&s), Some("@0 kick q"));
 }
 
 #[test]
 fn transpose() {
     for shift in ["1st", "0st+1ct", "128st"] {
         let s = format!(
-            "@preset p | source: builtin\n@clip c\n  - e | preset: p, transpose: {shift}\n    G9 q"
+            "@preset p | source: builtin\n@clip c\n  - e | preset: p, transpose: {shift}\n    @0 G9 q"
         );
         one(&s, "authored.transpose", "c", shift);
     }
@@ -257,7 +272,7 @@ fn short_length() {
 
 #[test]
 fn placement_range() {
-    let s = "@track t\n  @clip c [0 - 4], x2 | sample: \"vox.wav\"";
+    let s = "@clip c | sample: \"vox.wav\"\n\n@track t\n  clip: c [0 - 4], x2";
     let d = parse_document(s).unwrap();
     assert!(validate(&d).is_empty());
     let caps = Capabilities {
@@ -269,10 +284,7 @@ fn placement_range() {
     assert_eq!(f.owner, "t");
     assert_eq!(f.severity(), Severity::Error);
     assert!(!f.hint().is_empty());
-    assert_eq!(
-        f.span.unwrap().text(s),
-        Some(s.lines().nth(1).unwrap().trim())
-    );
+    assert_eq!(f.span.unwrap().text(s), Some("clip: c [0 - 4], x2"));
 }
 
 #[test]
@@ -302,9 +314,10 @@ fn invalid_output() {
     assert!(
         matches!(f.kind,FindingKind::InvalidOutput{cause:OutputSelectorError::UnknownPort{number:4,available},..} if available==[1,2,3])
     );
-    let doc =
-        parse_document("@preset p | source: vst3\n@clip c\n  - x | preset: p\n    C4\n  - x.room")
-            .unwrap();
+    let doc = parse_document(
+        "@preset p | source: vst3\n@clip c\n  - x | preset: p\n    @0 C4\n  - x.room",
+    )
+    .unwrap();
     assert!(validate(&doc).is_empty());
     let mut caps = Capabilities::default();
     caps.outputs.insert(
@@ -391,7 +404,7 @@ fn unknown_target() {
         "bus(b).fx1.nonsense",
     ] {
         let s = format!(
-            "@bus b\n  effects:\n    - gain: factor=1\n@preset p | source: builtin\n@clip c\n  - x | preset: p\n    C4\n@clip lane | automation: {target}\n  @1 20%"
+            "@bus b\n  effects:\n    - gain: factor=1\n@preset p | source: builtin\n@clip c\n  - x | preset: p\n    @0 C4\n@clip lane | automation: {target}\n  @1 20%"
         );
         one(&s, "authored.unknown_target", "lane", target);
     }
@@ -399,7 +412,7 @@ fn unknown_target() {
 
 #[test]
 fn missing_parameter() {
-    let s = "@preset p | source: vst3\n  params: {\"Cutoff\"#27: 0.5}\n@clip c\n  - x | preset: p\n    C4\n@clip lane | automation: clip(c).x.\"Cutoff\"#41\n  @1 20%";
+    let s = "@preset p | source: vst3\n  params: {\"Cutoff\"#27: 0.5}\n@clip c\n  - x | preset: p\n    @0 C4\n@clip lane | automation: clip(c).x.\"Cutoff\"#41\n  @1 20%";
     let d = parse_document(s).unwrap();
     assert!(validate(&d).is_empty());
     let mut caps = Capabilities::default();
@@ -426,7 +439,7 @@ fn missing_parameter() {
 fn preset_unused() {
     let target = "preset(p).filter.cutoff";
     let s = format!(
-        "@preset p | source: builtin\n@clip c\n  - x | preset: p\n    C4\n@clip lane | automation: {target}\n  @1 20%\n@clip local | automation: clip(c).x.amp.release\n  @1 30%\n@track r\n  clip: lane [0 - 1]\n  clip: c [0 - 1]\n  clip: local [0 - 1], mute"
+        "@preset p | source: builtin\n@clip c\n  - x | preset: p\n    @0 C4\n@clip lane | automation: {target}\n  @1 20%\n@clip local | automation: clip(c).x.amp.release\n  @1 30%\n@track r\n  clip: lane [0 - 1]\n  clip: c [0 - 1]\n  clip: local [0 - 1], mute"
     );
     one(&s, "authored.preset_unused", "lane", target);
     assert!(validate(&parse_document(&s.replace("amp.release", "mix.vol")).unwrap()).is_empty());
@@ -455,7 +468,21 @@ fn automation_overlap() {
 
 #[test]
 fn hosted_id_and_elapsed_loop() {
-    let s = "@project\n  tempo: 120\n    @2 60\n@preset p | source: vst3\n@clip c\n  - x | preset: p\n    C4\n@clip a | automation: clip(c).x.\"a\"#4\n  @1 20%\n@clip b | automation: clip(c).x.\"b\"#4\n  @1 30%\n@track t\n  clip: c [0 - 4]\n  clip: a [0 - 1], loop: 2s\n  clip: b [3 - 4]";
+    let s = r##"@project
+  tempo: 120
+    @2 60
+@preset p | source: vst3
+@clip c
+  - x | preset: p
+    @0 C4
+@clip a | automation: clip(c).x."a"#4
+  @1 20%
+@clip b | automation: clip(c).x."b"#4
+  @1 30%
+@track t
+  clip: c [0 - 4]
+  clip: a [0 - 1], loop: 2s
+  clip: b [3 - 4]"##;
     assert!(validate(&parse_document(s).unwrap()).is_empty());
     one(
         &s.replace("2s", "2.1s"),
@@ -526,7 +553,18 @@ fn routing_cycle() {
 
 #[test]
 fn control_feedback() {
-    let s = "@preset p | source: builtin\n  effects:\n    - compression: ratio=2:1\n@clip c\n  - x | preset: p, routes: [clip(d).y.out(main).fx1.sidechain1]\n    C4\n@clip d\n  - y | preset: p\n    D4\n@control_source env | from: clip(d).y.out(main)\n@control_link modulate | from: env\n  -> target: clip(c).x.mix.vol, formula: linear";
+    let s = r#"@preset p | source: builtin
+  effects:
+    - compression: ratio=2:1
+@clip c
+  - x | preset: p, routes: [clip(d).y.out(main).fx1.sidechain1]
+    @0 C4
+@clip d
+  - y | preset: p
+    @0 D4
+@control_source env | from: clip(d).y.out(main)
+@control_link modulate | from: env
+  -> target: clip(c).x.mix.vol, formula: linear"#;
     let f = one(s, "authored.routing_cycle", "modulate", "clip(c).x.mix.vol");
     assert!(
         matches!(f.kind,FindingKind::RoutingCycle{cycle} if cycle.len()==2 && cycle[1].kind==DependencyKind::Control)
@@ -565,7 +603,7 @@ fn parser_catalogue_preserves_specific_tokens() {
             "nope.vol",
         ),
         (
-            "@clip a\n  - x | preset: p\n    bend 7",
+            "@clip a\n  - x | preset: p\n    @0 bend 7",
             "authored.controller",
             "7",
         ),
@@ -581,9 +619,9 @@ fn parser_catalogue_preserves_specific_tokens() {
             "main",
         ),
         (
-            "@clip c\n  - x | preset: p\n  - x.out2\n    C4 q",
+            "@clip c\n  - x | preset: p\n  - x.out2\n    @0 C4 q",
             "authored.output_entry",
-            "C4 q",
+            "@0 C4 q",
         ),
         ("@clip c", "authored.missing_extent", "c"),
     ] {
@@ -611,7 +649,16 @@ fn port_and_effect_aliases_share_one_writer_scope() {
 
 #[test]
 fn muted_receiver_excludes_shared_writers() {
-    let s = "@preset p | source: builtin\n@clip c\n  - x | preset: p\n    C4 q\n@clip a | automation: preset(p).filter.cutoff\n  @1 20%\n@track t\n  clip: c [0 - 1], mute\n  clip: a [0 - 1]\n  clip: a [0 - 1]";
+    let s = r#"@preset p | source: builtin
+@clip c
+  - x | preset: p
+    @0 C4 q
+@clip a | automation: preset(p).filter.cutoff
+  @1 20%
+@track t
+  clip: c [0 - 1], mute
+  clip: a [0 - 1]
+  clip: a [0 - 1]"#;
     one(s, "authored.preset_unused", "a", "preset(p).filter.cutoff");
     one(
         &s.replace(", mute", ""),
@@ -637,7 +684,7 @@ fn mixed_time_positions_use_each_pass_clock() {
 
 #[test]
 fn same_row_placement_overlap_emits_warning_only_for_active_non_automation_clips() {
-    let overlapping = "@preset p | source: builtin\n@clip a | length: 4q\n  - v | preset: p\n    C4 w\n@track lead\n  clip: a [1:1 - 3:1]\n  clip: a [2:1 - 4:1]\n";
+    let overlapping = "@preset p | source: builtin\n@clip a | length: 4q\n  - v | preset: p\n    @0 C4 w\n@track lead\n  clip: a [1:1 - 3:1]\n  clip: a [2:1 - 4:1]\n";
     let findings = validate(&parse_document(overlapping).unwrap());
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert_eq!(findings[0].code(), "authored.placement_overlap");
@@ -682,9 +729,9 @@ fn shared_payload_budget_covers_typed_and_located_receivers() {
             "@control_source sensor | from: clip(song).key.out(main)\n@control_link follow | from: sensor\n  -> target: preset(p).{key}, formula: linear\n"
         ),
     ] {
-        let prefix = "@preset p | source: vst3\n@preset mic | source: builtin\n@clip song\n  - key | preset: mic\n    C4 q\n";
+        let prefix = "@preset p | source: vst3\n@preset mic | source: builtin\n@clip song\n  - key | preset: mic\n    @0 C4 q\n";
         let entries = (0..8)
-            .map(|i| format!("  - e{i} | preset: p\n    C4 q\n"))
+            .map(|i| format!("  - e{i} | preset: p\n    @0 C4 q\n"))
             .collect::<String>();
         let source = format!("{prefix}{entries}@track row\n  clip: song [0 - 1]\n{binding}");
         let doc = parse_document(&source).unwrap();
@@ -772,7 +819,7 @@ fn complete_port_inventory_controls_main_selection() {
     };
     for settings in ["", ", vol: 0dB", ", routes: []"] {
         let s =
-            format!("@preset p | source: clap\n@clip song\n  - x | preset: p{settings}\n    C4");
+            format!("@preset p | source: clap\n@clip song\n  - x | preset: p{settings}\n    @0 C4");
         let doc = parse_document(&s).unwrap();
         let ClipContent::Instrument(c) = &doc.project.clips[0].content else {
             panic!()
@@ -807,7 +854,7 @@ fn complete_port_inventory_controls_main_selection() {
         }
     }
     let doc = parse_document(
-        "@preset p | source: clap\n@clip song\n  - x | preset: p\n    C4\n  - x.room",
+        "@preset p | source: clap\n@clip song\n  - x | preset: p\n    @0 C4\n  - x.room",
     )
     .unwrap();
     let mut caps = Capabilities::default();
@@ -865,7 +912,7 @@ fn transposed_kit_hits_use_the_mapped_midi_pitch() {
     ] {
         for hit in ["edge", "[middle edge]"] {
             let s = format!(
-                "@kit drums\n  pad middle | note: C4\n  pad edge | note: {pitch}\n@clip beat\n  - k | preset: drums, transpose: {delta}\n    {hit} q"
+                "@kit drums\n  pad middle | note: C4\n  pad edge | note: {pitch}\n@clip beat\n  - k | preset: drums, transpose: {delta}\n    @0 {hit} q"
             );
             if valid {
                 assert!(validate(&parse_document(&s).unwrap()).is_empty());
@@ -909,7 +956,20 @@ fn hosted_assignments_bind_by_native_id_per_device() {
 
 #[test]
 fn controller_aliases_are_scoped_to_their_receiver() {
-    let source = "@preset p | source: builtin\n@clip c\n  - x | preset: p\n    C4\n  - y | preset: p\n    D4\n@clip a | automation: clip(c).x.mod\n  @1 50%\n@clip b | automation: clip(c).x.modulation\n  @1 50%\n@track t\n  clip: c [0 - 2]\n  clip: a [0 - 1]\n  clip: b [0 - 1]";
+    let source = r#"@preset p | source: builtin
+@clip c
+  - x | preset: p
+    @0 C4
+  - y | preset: p
+    @0 D4
+@clip a | automation: clip(c).x.mod
+  @1 50%
+@clip b | automation: clip(c).x.modulation
+  @1 50%
+@track t
+  clip: c [0 - 2]
+  clip: a [0 - 1]
+  clip: b [0 - 1]"#;
     one(
         source,
         "authored.automation_overlap",
@@ -986,7 +1046,7 @@ fn hosted_values_use_normalized_numbers_or_physical_units() {
             "b",
         ),
         (
-            "@preset p | source: vst3\n@clip c\n  - x | preset: p\n    C4\n@clip lane | automation: clip(c).x.\"Gain\"#7\n  @1 VALUE",
+            "@preset p | source: vst3\n@clip c\n  - x | preset: p\n    @0 C4\n@clip lane | automation: clip(c).x.\"Gain\"#7\n  @1 VALUE",
             "lane",
         ),
     ] {
@@ -1053,7 +1113,7 @@ fn elapsed_points_are_ordered_before_and_after_placement() {
     assert!(validate(&parse_document(&placed(60)).unwrap()).is_empty());
     for s in [
         "@clip lane | automation: master.vol\n  @0s 10%\n  @1ms 20%",
-        "@clip lane | automation: master.vol, step: q\n  @0.5s 10%\n  20%\n  @3s 30%",
+        "@clip lane | automation: master.vol\n  @0.5s 10%\n  @q+0.5s 20%\n  @3s 30%",
         "@clip lane | automation: master.vol, length: q\n  @0s 10%",
     ] {
         let d = parse_document(s).unwrap();
@@ -1068,7 +1128,7 @@ fn indexed_synth_paths_bind_in_patches_and_automation() {
   params: {mod.1.source: 2, mod.1.destination: 10, mod.1.amount: 0.3}
 @clip a
   - x | preset: p
-    A4 w
+    @0 A4 w
 @clip env | automation: clip(a).x.mod.1.amount
   @0 0.3
   @1 0.4
@@ -1107,7 +1167,7 @@ mod synth;
 
 #[test]
 fn duplicate_pads_preserve_the_first_mapping_per_kit() {
-    let text = "@kit drums\n  pad kick | note: C4\n  pad kick | note: G9\n@kit other\n  pad kick | note: G9\n@clip beat\n  - d | preset: drums, transpose: 1st\n    kick q";
+    let text = "@kit drums\n  pad kick | note: C4\n  pad kick | note: G9\n@kit other\n  pad kick | note: G9\n@clip beat\n  - d | preset: drums, transpose: 1st\n    @0 kick q";
     one(
         text,
         "authored.duplicate_name",
@@ -1118,7 +1178,17 @@ fn duplicate_pads_preserve_the_first_mapping_per_kit() {
 
 #[test]
 fn route_scope_resolves_the_named_placement_and_its_clip() {
-    let prefix = "@preset p | source: builtin\n  effects:\n    - compression: ratio=2:1\n@clip c\n  - i | preset: p\n    C4 q\n@clip d | sample: \"sample.wav\"\n@track t\n  clip: d [0 - 1], name: wrong\n  clip: c [1 - 2], name: right\n";
+    let prefix = r#"@preset p | source: builtin
+  effects:
+    - compression: ratio=2:1
+@clip c
+  - i | preset: p
+    @0 C4 q
+@clip d | sample: "sample.wav"
+@track t
+  clip: d [0 - 1], name: wrong
+  clip: c [1 - 2], name: right
+"#;
     for scope in ["wrong", "missing", "right"] {
         let route = format!("clip(c).i.out(main).fx1.sidechain1: {{scope: placement({scope})}}");
         let text = format!("{prefix}@bus b | routes: [{route}]");
@@ -1135,7 +1205,7 @@ fn route_scope_resolves_the_named_placement_and_its_clip() {
 #[test]
 fn repeated_port_queries_match_the_declared_inventory() {
     use oc_dsl::address::resolve_output_selector;
-    let text = "@preset p | source: vst3\n@clip c\n  - d | preset: p\n    C4 q\n  - d.room\n  - d.missing\n  - d.out12";
+    let text = "@preset p | source: vst3\n@clip c\n  - d | preset: p\n    @0 C4 q\n  - d.room\n  - d.missing\n  - d.out12";
     let doc = parse_document(text).unwrap();
     assert!(validate(&doc).is_empty());
     let ClipContent::Instrument(content) = &doc.project.clips[0].content else {
@@ -1183,7 +1253,7 @@ fn repeated_port_queries_match_the_declared_inventory() {
 
 #[test]
 fn invalid_port_list_is_charged_before_copying_its_inventory() {
-    let text = "@preset p | source: clap\n@clip c\n  - d | preset: p\n    C4 q\n  - d.missing\n  - d.another";
+    let text = "@preset p | source: clap\n@clip c\n  - d | preset: p\n    @0 C4 q\n  - d.missing\n  - d.another";
     let doc = parse_document(text).unwrap();
     let mut caps = Capabilities::default();
     caps.outputs.insert(
@@ -1226,7 +1296,7 @@ fn missing_layer_and_hit_charge_the_pad_inventory_before_cloning() {
     };
     for (entry, token) in [
         ("", "layer missing | low: 1, high: 127, sample: \"a.wav\""),
-        ("@clip c\n  - drums | preset: k\n  ", "missing q"),
+        ("@clip c\n  - drums | preset: k\n  ", "@0 missing q"),
     ] {
         let text = format!("{kit}{entry}  {token}");
         let doc = parse_document(&text).unwrap();
@@ -1247,12 +1317,13 @@ fn missing_layer_and_hit_charge_the_pad_inventory_before_cloning() {
 }
 
 fn short_clips(count: usize) -> String {
+    // The second onset equals 1/129q without producing a second precision warning.
     use std::fmt::Write;
     let mut text = String::from("@preset p | source: builtin\n");
     for i in 0..count {
         writeln!(
             text,
-            "@clip c{i} | length: q\n  - d | preset: p\n    C4 1/129q\n    D4 2q"
+            "@clip c{i} | length: q\n  - d | preset: p\n    @0 C4 1/129q\n    @1/3q-14/43q D4 2q"
         )
         .unwrap();
     }
@@ -1313,7 +1384,7 @@ fn warnings_never_hide_an_error_or_move_the_first_excess_site() {
         let mut text = short_clips(n);
         if n < room {
             // Fill the authoring budget while leaving one semantic slot free.
-            text.push_str("    C4 1/129q\n");
+            text.push_str("    @0 C4 1/129q\n");
         }
         text.push_str(missing);
         let doc = parse_document(&text).unwrap();
@@ -1428,30 +1499,29 @@ fn dynamic_eq_width_checks_authored_fields_before_defaults() {
 
 #[test]
 fn sample_route_options_report_master_buses_duplicates_and_detectors() {
-    let source = concat!(
-        "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
-        "  effects:\n",
-        "    - duck | compression: ratio=4:1\n",
-        "@bus \"Master\"\n",
-        "@bus room\n",
-        "  effects:\n",
-        "    - key | compression: ratio=4:1\n",
-        "@clip bed | sample: \"bed.wav\"\n",
-        "@clip lead\n",
-        "  - keys | preset: p\n",
-        "    C4 q\n",
-        "@track row\n",
-        "  clip: bed [0 - 1]\n",
-        "  clip: lead [0 - 1]\n",
-        "  @clip spot [1 - 2] | sample: \"spot.wav\", routes: [room: {name: wet}, room]\n",
-    );
+    let source = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+  effects:
+    - duck | compression: ratio=4:1
+@bus "Master"
+@bus room
+  effects:
+    - key | compression: ratio=4:1
+@clip bed | sample: "bed.wav"
+@clip lead
+  - keys | preset: p
+    @0 C4 q
+@clip spot | sample: "spot.wav", routes: [room: {name: wet}, room]
+
+@track row
+  clip: bed [0 - 1]
+  clip: lead [0 - 1]
+  clip: spot [1 - 2]
+"#;
     let project = parse(source).unwrap();
     let caps = Capabilities::default();
     let bed = project.clips[0].id;
     let lead = project.clips[1].id;
-    let PlacedContent::Inline(spot) = &project.tracks[0].placements[2].content else {
-        panic!("expected inline sample");
-    };
+    let spot = project.clips[2].id;
 
     // Instrument clip is not a sample source.
     assert!(
@@ -1480,15 +1550,15 @@ fn sample_route_options_report_master_buses_duplicates_and_detectors() {
         .unwrap();
     assert_eq!(replace.choices[0].refusal, None);
 
-    // Inline sample with named + unnamed route to room: adding another unnamed route to room is Duplicate,
+    // Sample with named and unnamed routes to room: adding another unnamed route to room is Duplicate,
     // replacing the unnamed route (index 1) keeps room available, and replacing the named route (index 0) keeps room available.
-    let inline_add = project
-        .sample_route_options(spot.id, None, &caps)
+    let spot_add = project
+        .sample_route_options(spot, None, &caps)
         .unwrap()
         .unwrap();
     let room_id = project.buses[1].id;
     assert_eq!(
-        inline_add
+        spot_add
             .choices
             .iter()
             .find(|c| c.to == BusRouteTarget::Bus { bus_id: room_id })
@@ -1496,12 +1566,12 @@ fn sample_route_options_report_master_buses_duplicates_and_detectors() {
             .refusal,
         Some(RouteRefusal::Duplicate)
     );
-    let inline_replace_named = project
-        .sample_route_options(spot.id, Some(0), &caps)
+    let spot_replace_named = project
+        .sample_route_options(spot, Some(0), &caps)
         .unwrap()
         .unwrap();
     assert_eq!(
-        inline_replace_named
+        spot_replace_named
             .choices
             .iter()
             .find(|c| c.to == BusRouteTarget::Bus { bus_id: room_id })

@@ -4,8 +4,8 @@ use crate::state::{AppState, clip_document::Issue};
 use oc_dsl::{
     ast::Pitch,
     authored::{
-        ClipContent, ClipId, EventId, EventKind, Extent, InstrumentClip, InstrumentEvent,
-        InstrumentId, MidiChannel, Performance, PlacementId, Project, StepMode,
+        ClipContent, ClipDefinition, ClipId, EventId, EventKind, Extent, InstrumentClip,
+        InstrumentEvent, InstrumentId, MidiChannel, Performance, PlacementId, Project,
     },
     midi,
     position::{Position, PositionContext, parse_event_duration, parse_position},
@@ -14,6 +14,10 @@ use oc_dsl::{
 use serde::{Deserialize, Serialize};
 
 mod batch;
+mod transform;
+
+pub(crate) use transform::{EventTransform, TransformStats};
+pub(super) use transform::{PreparedTransform, prepare_transform};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,6 +94,21 @@ fn checked_velocity(value: u8) -> Result<u8, Issue> {
     Ok(value)
 }
 
+fn change_pitch(current: &mut Pitch, pitch: u8) -> Result<(), Issue> {
+    if current.checked_to_midi() != Some(pitch) {
+        *current = Pitch::from_midi(pitch).ok_or_else(target)?;
+    }
+    Ok(())
+}
+
+fn instrument_part(body: &InstrumentClip, instrument: InstrumentId) -> Result<usize, Issue> {
+    body.instruments
+        .iter()
+        .position(|part| part.id == instrument)
+        .ok_or_else(target)
+}
+
+#[cfg(test)]
 fn length(kind: &EventKind) -> Rational {
     match kind {
         EventKind::Hits { performance, .. } | EventKind::Notes { performance, .. } => {
@@ -101,15 +120,7 @@ fn length(kind: &EventKind) -> Rational {
     .unwrap_or(Rational::from_i128(1))
 }
 
-fn cursor_refusal() -> Issue {
-    Issue::refusal(
-        "clip.cursor",
-        "Set an explicit position for the following event in the clip source first.",
-    )
-}
-
-// An inserted note carries its own position, so it never shifts a
-// sequential neighbour and can be appended after every existing event.
+// Appending an explicitly positioned event preserves existing onsets.
 fn new_event(
     pitch: Option<u8>,
     pad: Option<String>,
@@ -145,33 +156,6 @@ fn new_event(
     })
 }
 
-// A sequential follower (including a controller or a rest) must stay at its
-// old onset. Never bake a tempo-dependent onset from one placement into all.
-fn pin_successor(events: &[InstrumentEvent], step: StepMode) -> Result<Position, Issue> {
-    let at = events
-        .iter()
-        .rposition(|e| e.position.is_some())
-        .unwrap_or(0);
-    let mut cursor = match &events[at].position {
-        None => Rational::zero(),
-        Some(p) => {
-            p.exact()
-                .filter(|e| e.time.is_zero() && !e.anchored)
-                .ok_or_else(cursor_refusal)?
-                .musical
-        }
-    };
-    for e in &events[at..] {
-        cursor = cursor
-            .checked_add(match step {
-                StepMode::Fixed(q) => q,
-                StepMode::Follow => length(&e.kind),
-            })
-            .map_err(|e| Issue::refusal("clip.duration", e.to_string()))?;
-    }
-    Ok(Position::from_quarters(cursor))
-}
-
 #[derive(Clone, Copy)]
 struct GeneratedRest {
     staged: usize,
@@ -184,36 +168,12 @@ struct NoteRetirements {
     slots: Vec<usize>,
 }
 
-// Work backwards through generated rests so a removed follower never claims
-// the cursor. A retained implicit follower still needs the preceding cursor.
-fn removable_rests(
-    events: &[InstrumentEvent],
-    rests: &[GeneratedRest],
-    keep: Option<usize>,
-) -> Vec<GeneratedRest> {
-    let mut removable = Vec::<GeneratedRest>::new();
-    for &rest in rests.iter().rev() {
-        let next = rest.staged + 1;
-        if keep != Some(rest.staged)
-            && (removable.last().is_some_and(|rest| rest.staged == next)
-                || events
-                    .get(next)
-                    .is_none_or(|event| event.position.is_some()))
-        {
-            removable.push(rest);
-        }
-    }
-    removable
-}
-
 fn prune_generated_rests(body: &mut InstrumentClip, part: usize, deleted: &mut NoteRetirements) {
     let rests = &deleted.rests;
-    let events = &body.instruments[part].events;
-    let mut removable = removable_rests(events, rests, None);
-    if removable.is_empty() {
+    if rests.is_empty() {
         return;
     }
-    let mut optional = removable.iter().rev().map(|rest| rest.staged).peekable();
+    let mut optional = rests.iter().map(|rest| rest.staged).peekable();
     let mut survivor_end = Rational::zero();
     let mut latest_rest: Option<(usize, Rational)> = None;
     let extent = body.visit_event_ends(|instrument, index, end| {
@@ -228,15 +188,16 @@ fn prune_generated_rests(body: &mut InstrumentClip, part: usize, deleted: &mut N
     if !matches!(extent, Ok(Extent::Musical(_))) {
         return;
     }
-    if let Some((index, end)) = latest_rest
-        && end > survivor_end
-    {
-        // A rest that defines the extent may also depend on earlier rests.
-        removable = removable_rests(events, rests, Some(index));
-    }
+    let keep = latest_rest
+        .filter(|(_, end)| *end > survivor_end)
+        .map(|(index, _)| index);
+    let mut removable = rests
+        .iter()
+        .filter(|rest| Some(rest.staged) != keep)
+        .peekable();
     let mut index = 0;
     body.instruments[part].events.retain(|_| {
-        let rest = removable.pop_if(|rest| rest.staged == index);
+        let rest = removable.next_if(|rest| rest.staged == index);
         index += 1;
         if let Some(rest) = rest {
             deleted.slots.push(rest.original);
@@ -248,37 +209,59 @@ fn prune_generated_rests(body: &mut InstrumentClip, part: usize, deleted: &mut N
 impl NoteRequest {
     #[cfg(test)]
     fn apply(self, project: &mut Project, clip: ClipId, ids: &mut Ids) -> Result<(), Issue> {
-        self.apply_with_retirements(project, clip, ids).map(|_| ())
+        self.prepare(ids.original_definition(project)?)?
+            .apply(project, clip, ids)
+            .map(|_| ())
     }
 
-    fn apply_with_retirements(
-        self,
-        project: &mut Project,
-        clip: ClipId,
-        ids: &mut Ids,
-    ) -> Result<Vec<usize>, Issue> {
-        // Copying changes every identity, never the order of parts or events.
-        let ClipContent::Instrument(original) = &ids.original_definition(project)?.content else {
+    fn prepare(mut self, definition: &ClipDefinition) -> Result<PreparedNoteEdit, Issue> {
+        let ClipContent::Instrument(body) = &definition.content else {
             return Err(target());
         };
-        let original = &original.instruments;
-        let part = original
-            .iter()
-            .position(|p| p.id == self.instrument_id)
-            .ok_or_else(target)?;
-        let batch = if let Change::Batch { changes } = &self.change {
-            Some(batch::locate(&original[part].events, changes)?)
+        let part = instrument_part(body, self.instrument_id)?;
+        let original = &body.instruments[part].events;
+        let batch = if let Change::Batch { changes } = &mut self.change {
+            Some(batch::prepare(original, std::mem::take(changes))?)
         } else {
             None
         };
         let at = match &self.change {
-            Change::Update { event_id, .. } | Change::Delete { event_id } => original[part]
-                .events
+            Change::Update { event_id, .. } | Change::Delete { event_id } => original
                 .iter()
                 .position(|e| e.id == *event_id)
                 .ok_or_else(target)?,
             _ => 0,
         };
+        Ok(PreparedNoteEdit {
+            part,
+            at,
+            batch,
+            change: self.change,
+        })
+    }
+}
+
+struct PreparedNoteEdit {
+    part: usize,
+    at: usize,
+    batch: Option<batch::PreparedBatch>,
+    change: Change,
+}
+
+impl PreparedNoteEdit {
+    fn apply(
+        self,
+        project: &mut Project,
+        clip: ClipId,
+        ids: &mut Ids,
+    ) -> Result<Vec<usize>, Issue> {
+        // The selected copy has the same part and event slots as the original.
+        let Self {
+            part,
+            at,
+            batch,
+            change,
+        } = self;
         let definition = ids.selected_definition_mut(project, clip)?;
         let inferred = definition.authored_length.is_none();
         let ClipContent::Instrument(body) = &mut definition.content else {
@@ -287,16 +270,9 @@ impl NoteRequest {
         let instrument = body.instruments.get_mut(part).ok_or_else(target)?;
         let events = &mut instrument.events;
         let mut deleted = NoteRetirements::default();
-        match self.change {
-            Change::Batch { changes } => {
-                deleted = batch::apply(
-                    events,
-                    changes,
-                    batch.ok_or_else(target)?,
-                    body.step,
-                    inferred,
-                    ids,
-                )?
+        match change {
+            Change::Batch { .. } => {
+                deleted = batch::apply(events, batch.ok_or_else(target)?, inferred, ids)?
             }
             Change::Channel { channel } => instrument.midi_channel = channel,
             Change::Insert {
@@ -313,17 +289,13 @@ impl NoteRequest {
                     }
                     _ => return Err(target()),
                 };
-                // A rest preserves an inferred clip extent and the advance of
-                // sequential events without inventing an absolute timestamp.
-                if inferred || events.get(at + 1).is_some_and(|e| e.position.is_none()) {
+                if inferred {
                     events[at].kind = EventKind::Rest { duration };
                     events[at].channel = None;
-                    if inferred {
-                        deleted.rests.push(GeneratedRest {
-                            staged: at,
-                            original: at,
-                        });
-                    }
+                    deleted.rests.push(GeneratedRest {
+                        staged: at,
+                        original: at,
+                    });
                 } else {
                     events.remove(at);
                     deleted.slots.push(at);
@@ -346,10 +318,8 @@ impl NoteRequest {
                         performance,
                     } if pad.is_none() => {
                         let key = pitches.get_mut(member).ok_or_else(target)?;
-                        if let Some(value) = pitch
-                            && key.checked_to_midi() != Some(value)
-                        {
-                            *key = Pitch::from_midi(value).ok_or_else(target)?;
+                        if let Some(value) = pitch {
+                            change_pitch(key, value)?;
                         }
                         performance
                     }
@@ -370,13 +340,6 @@ impl NoteRequest {
                 }
                 if let Some(text) = start {
                     event.position = Some(position(&text)?);
-                }
-                if events.get(at + 1).is_some_and(|e| e.position.is_none())
-                    && (event.position != previous.position
-                        || body.step == StepMode::Follow
-                            && length(&event.kind) != length(&previous.kind))
-                {
-                    events[at + 1].position = Some(pin_successor(&events[..=at], body.step)?);
                 }
                 events[at] = event;
             }
@@ -414,9 +377,13 @@ pub(super) async fn apply(
         base,
         label,
         move |project, session, source, _| {
+            let (prepared, edit) =
+                clip_scoped::prepare_with(project, session, target, |_, clip| {
+                    request.prepare(clip)
+                })?;
             let mut retired = Vec::new();
-            let next = clip_scoped::stage(project, session, source, target, |doc, id, ids| {
-                retired = request.apply_with_retirements(doc, id, ids)?;
+            let next = clip_scoped::stage_prepared(prepared, session, source, |doc, id, ids| {
+                retired = edit.apply(doc, id, ids)?;
                 Ok(())
             })?;
             Ok((next, retired))

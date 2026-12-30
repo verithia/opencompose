@@ -478,7 +478,7 @@ pub(super) fn sample_track(name: &str) -> Track {
     }
 }
 
-pub(super) fn unique_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
+pub(crate) fn unique_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
     if !taken(base) {
         return base.to_owned();
     }

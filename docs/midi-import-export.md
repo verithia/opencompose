@@ -8,8 +8,9 @@ acceptance rules come at the end.
 
 ## Import: SMF to project
 
-You can import any Standard MIDI File of type 0, 1 or 2. Import opens a dialog
-that shows what will be created before anything changes in the project.
+Clip projects accept Standard MIDI File types 0 and 1. Split independent
+type 2 sequences before importing them. Score projects also accept type 2.
+The desktop dialog previews the mapping before any project changes.
 
 ### What is read
 
@@ -28,7 +29,10 @@ The table describes the importer’s internal note and controller data. For hand
 | channel aftertouch | `pressure` automation lane |
 | `end_of_track` | track length hint |
 
-Only the first program change on each channel is used. Poly aftertouch, later
+Clip import refuses performance messages it cannot represent faithfully.
+It can report skipped metadata, such as text and cue points.
+
+For score import, only the first program change on each channel is used. Poly aftertouch, later
 program changes and every other event (SysEx, text, markers, SMPTE offsets in a
 musical project) appear in the import summary as ignored. Nothing is dropped
 without being listed.
@@ -60,7 +64,14 @@ playback of wider pitch-bend automation.
 
 ### Track mapping
 
-The dialog proposes a mapping, and you can change any part of it:
+In a clip project the desktop dialog lists separate channel parts. Select
+the parts to add and name their new rows. Unchecked parts are skipped.
+Each selected part gets a preset, a reusable clip and a placement. Controller
+lanes and physical key releases stay separate, including pedal-only parts.
+Only an empty arrangement with no sections can adopt the file's clock.
+Confirming adds the selected rows together as one undoable edit.
+
+In a score project the dialog offers additional mapping choices.
 
 - By default each SMF track becomes one project track. **Split by channel**
   turns each channel of a source track into its own track. It is off by
@@ -83,6 +94,12 @@ file stay in sync. The appended material is one undo entry, and the existing
 content is not touched.
 
 ### Timing
+
+Clip import keeps the source PPQ and physical note releases. It retains
+CC64 separately. A file that requires ambiguous note or controller ordering
+can fail validation.
+
+For score import the following timing rules apply.
 
 - The project resolution is 480 PPQ. The summary shows the source PPQ. The
   conversion is exact when 480 is a multiple of the source PPQ. Otherwise the
@@ -118,14 +135,21 @@ the loss list described below.
   the 24-bit field, below about 3.58 BPM.
 - 480 PPQ by default. The dialog also offers 960, and `ocp midi export --ppq`
   accepts any value from 96 to 960.
-- One SMF track per project track. Melodic tracks get channels in track order
-  starting at 1, skipping 10 and wrapping after 16. Channel 10 is kept for drum
-  tracks. You can override any assignment.
+- In a clip project, select timeline rows. A row can produce several MIDI
+  performances. **As written** keeps the instrument channels. An explicit
+  row override applies to every performance on the row. The report uses the
+  original row indices. Sample placements appear as audio losses.
+- In a score project each track produces one SMF track. Melodic channels
+  start at 1, skip channel 10 and wrap after 16. Drums use channel 10.
+  You can override these assignments.
 - Notes as note on/off with velocity 1..127 and the duration in ticks. A note
   of zero length is widened to 1 tick and counted.
 - A program change at the start of the track if the track's instrument maps to
   a GM program. Plugins without a GM mapping export no program change, and the
   report counts them.
+- Supported [clip controller events](manual/dsl.md#playing-controller-events)
+  as discrete messages on their authored channels. Repeated and slipped
+  placements include entry values. Choose a PPQ that preserves these times.
 - Automation as CC lanes for the controllers that have a CC equivalent
   (volume, pan, expression, mod, sustain, brightness, resonance), plus channel
   pressure and pitch wheel messages. Muted lanes and clips without an active
@@ -157,7 +181,7 @@ too, and the report counts it per placement. An unplaced clip is never exported,
 dialog lists which of these losses occur in the current selection and how many
 objects each one affects.
 
-The CLI exports compatible clip performances that share a MIDI channel as
+The desktop, terminal and CLI export compatible clip performances that share a MIDI channel as
 one ordered stream. Disjoint uses keep their pedal release and entry order.
 Assign separate channels to overlapping instances of the same key or to
 performances with incompatible program or controller state.
@@ -190,8 +214,8 @@ To import:
 1. Choose **Import MIDI…** and pick a file.
 2. Check the mapping table: source track, channel, name, notes, program and
    target track.
-3. Set the options: **Split by channel**, **Drop empty tracks**, **Expand
-   sustain pedal** and **Apply tempo map**.
+3. Select the rows to keep and choose the clock policy. For a score,
+   check the channel, empty track and pedal options.
 4. Read the summary and confirm.
 
 While the import runs, the dialog shows the stage and a percentage. If you
@@ -205,8 +229,10 @@ To export:
 4. Read the loss list and confirm.
 
 Both commands are in the toolbar's file menu and in the track context menu.
-Agents use the tools `midi_import_preview`, `midi_import_apply` and
-`midi_export`.
+For an agent working on a saved clip project, use
+[`midi_import_handoff` and `midi_export_handoff`](terminal-sessions.md#midi-handoff).
+The score tools also include `midi_import_preview`, `midi_import_apply`
+and `midi_export`.
 
 ## Program identity and instrument paths
 

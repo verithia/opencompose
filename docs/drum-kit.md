@@ -14,19 +14,19 @@ Choose `@kit` when a sound needs named pads. Each pad maps one name to a note. E
   layer snare | low: 1, high: 63, sample: "samples/soft-b.wav"
   layer snare | low: 64, high: 127, sample: "samples/hard.wav"
 
-@clip beat | step: 8th
+@clip beat
   - drums | preset: basic, ch: 10
-    [kick closed] 8th f
-    open_hat 8th mp
-    [snare closed] 8th v=96
-    snare 8th v=42
+    @0 [kick closed] 8th f
+    @0.5 open_hat 8th mp
+    @1 [snare closed] 8th v=96
+    @1.5 snare 8th v=42
     @2 kick q f
     @3 snare q v=45
 @track "Drums"
   clip: beat [1:1 - 2:1], x4
 ```
 
-The first hit plays two pads together. The open hat begins half a quarter later. A closed hat cuts it on beat two. The final two hits use explicit local positions. The range repeats the whole bar, including the gap after a short hit.
+The first hit plays two pads together. The open hat begins half a quarter later. A closed hat cuts it on beat two. Every position is relative to the start of the clip. The range repeats the whole bar, including the gap after a short hit.
 
 ## Pad settings
 

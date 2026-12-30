@@ -1,18 +1,19 @@
 use super::*;
 
 pub(super) fn placement(lengths: &LengthSpellings, out: &mut Output, p: &Placement) -> fmt::Result {
-    match &p.content {
-        PlacedContent::Shared(reference) => {
-            writeln!(
-                out,
-                "  clip: {}{}",
-                name(&reference.name),
-                placement_fields(lengths, p)
-            )?;
+    let symbol = match &p.content {
+        PlacedContent::Shared(reference) => &reference.name,
+        PlacedContent::Inline(_) => {
+            out.expected = Some("a placement referencing a top-level clip");
+            return Err(fmt::Error);
         }
-        PlacedContent::Inline(c) => clip(lengths, out, c, Some(p))?,
-    }
-    Ok(())
+    };
+    writeln!(
+        out,
+        "  clip: {}{}",
+        name(symbol),
+        placement_fields(lengths, p)
+    )
 }
 fn placement_fields(lengths: &LengthSpellings, p: &Placement) -> String {
     let mut f = Props::default();
@@ -39,25 +40,17 @@ fn placement_fields(lengths: &LengthSpellings, p: &Placement) -> String {
     suffix
 }
 
-pub(super) fn clip(
-    lengths: &LengthSpellings,
-    out: &mut Output,
-    c: &ClipDefinition,
-    p: Option<&Placement>,
-) -> fmt::Result {
-    clip_with_points(lengths, out, c, p, true)
+pub(super) fn clip(lengths: &LengthSpellings, out: &mut Output, c: &ClipDefinition) -> fmt::Result {
+    clip_with_points(lengths, out, c, true)
 }
 
 pub(super) fn clip_with_points(
     lengths: &LengthSpellings,
     out: &mut Output,
     c: &ClipDefinition,
-    p: Option<&Placement>,
     points: bool,
 ) -> fmt::Result {
-    let pad = if p.is_some() { "  " } else { "" };
-    let placement = p.map(|v| placement_fields(lengths, v)).unwrap_or_default();
-    write!(out, "{pad}@clip {}{placement}", name(&c.name))?;
+    write!(out, "@clip {}", name(&c.name))?;
     let mut f = Props::default();
     match &c.content {
         ClipContent::Sample(s) => f.add("sample", quote(&s.sample)),
@@ -66,10 +59,13 @@ pub(super) fn clip_with_points(
     }
     f.opt("length", c.authored_length.map(|q| lengths.musical(q)));
     f.opt("color", c.color.as_deref().map(quote));
-    let pad = &format!("{pad}  ");
+    let pad = "  ";
     match &c.content {
         ClipContent::Instrument(i) => {
-            step(lengths, &mut f, i.step);
+            if i.step != StepMode::Follow {
+                out.expected = Some(super::super::syntax::EVENT_STEP);
+                return Err(fmt::Error);
+            }
             f.finish_header(out)?;
             instruments(lengths, out, pad, i)?;
         }
@@ -79,7 +75,10 @@ pub(super) fn clip_with_points(
             sample(lengths, out, pad, s)?;
         }
         ClipContent::Automation(a) => {
-            step(lengths, &mut f, a.step);
+            if a.step != StepMode::Follow {
+                out.expected = Some(super::super::syntax::EVENT_STEP);
+                return Err(fmt::Error);
+            }
             f.opt(
                 "receiver",
                 a.receiver.as_ref().map(|r| quote(&r.canonical_selector())),
@@ -125,24 +124,16 @@ pub(super) fn automation_point(
     f.opt("curvature", point.curvature);
     f.opt("tension", point.tension);
     f.opt("bezier", point.bezier.map(bezier));
-    write!(
-        out,
-        "{}{}{}",
-        position(&point.position),
-        value(lengths, &point.value),
-        f.attributes()
-    )
+    position(out, &point.position)?;
+    write!(out, "{}{}", value(lengths, &point.value), f.attributes())
 }
 
-fn position(p: &Option<Position>) -> String {
-    p.as_ref()
-        .map(|p| format!("@{} ", p.canonical_clip_text()))
-        .unwrap_or_default()
-}
-fn step(lengths: &LengthSpellings, f: &mut Props, mode: StepMode) {
-    if let StepMode::Fixed(q) = mode {
-        f.add("step", lengths.musical(q))
-    }
+fn position(out: &mut Output, p: &Option<Position>) -> fmt::Result {
+    let Some(p) = p else {
+        out.expected = Some(super::super::syntax::EVENT_POSITION);
+        return Err(fmt::Error);
+    };
+    write!(out, "@{} ", p.canonical_clip_text())
 }
 
 fn instruments(
@@ -165,7 +156,8 @@ fn instruments(
         write!(out, "{pad}- {}", name(&instrument.name))?;
         f.finish_header(out)?;
         for event in &instrument.events {
-            write!(out, "{pad}  {}", position(&event.position))?;
+            write!(out, "{pad}  ")?;
+            position(out, &event.position)?;
             match &event.kind {
                 EventKind::Controller(k) => {
                     let mut message = String::new();
@@ -279,6 +271,9 @@ fn sample(lengths: &LengthSpellings, out: &mut Output, pad: &str, s: &SampleClip
                 lengths.seconds(r.end)
             ),
         )
+    }
+    if s.stereo_balance {
+        f.add("pan_law", "balance");
     }
     f.opt("gain", s.gain.map(level));
     f.opt("invert", s.invert);

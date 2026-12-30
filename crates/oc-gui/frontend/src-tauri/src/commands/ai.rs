@@ -1091,7 +1091,7 @@ fn restore_model_limits(
 ) {
     for (model, limits) in previous {
         let _ = match limits {
-            Some(limits) => crate::ai::limits::put(provider_id, &model, limits),
+            Some(limits) => crate::ai::limits::restore(provider_id, &model, limits),
             None => crate::ai::limits::remove(provider_id, &model),
         };
     }
@@ -1167,6 +1167,9 @@ pub struct AiModelLimitsView {
     /// The input window a request for this model uses. The panel shows it
     /// beside the stored provider default, which the catalog overrides.
     pub effective_context: u64,
+    /// Same resolved profile as a provider request. A custom endpoint
+    /// can override the model card without changing the PCM rate.
+    pub effective_audio_input: Option<crate::ai::catalog::AudioInput>,
 }
 
 /// The window a request for this provider and model uses. A saved entry whose
@@ -1231,6 +1234,7 @@ fn bundled_limits(
         max_output: model.max_output,
         input: model.inputs(),
         price: model.price.clone(),
+        audio_input: model.audio_input.clone(),
     })
 }
 
@@ -1243,6 +1247,10 @@ pub fn ai_model_limits(provider_id: String, model_id: String) -> AiModelLimitsVi
         bundled: bundled_limits(&provider_id, &model_id, &saved),
         overridden: crate::ai::limits::get(&provider_id, &model_id),
         effective_context: effective_context(&provider_id, &model_id, &saved),
+        effective_audio_input: saved
+            .iter()
+            .find(|entry| entry.id == provider_id && entry.model == model_id)
+            .and_then(crate::ai::limits::audio_input),
         provider_id,
         model_id,
     }
@@ -1392,6 +1400,7 @@ mod provider_tests {
 
     fn limits(context: u64, max_output: u64) -> crate::ai::limits::ModelLimits {
         crate::ai::limits::ModelLimits {
+            audio_input: None,
             context,
             max_output,
             input: crate::ai::limits::InputModalities {
@@ -1661,7 +1670,7 @@ mod provider_tests {
         // A per-model layer for the same id is accepted too, and still applies.
         crate::ai::limits::install_for_test("acme", "acme-fetched", limits(32_000, 4_096));
         assert!(append_provider(config(), vendor).is_ok());
-        crate::ai::limits::remove("acme", "acme-fetched").unwrap();
+        crate::ai::limits::clear_for_test("acme", "acme-fetched");
         drop(_guard);
         std::fs::remove_dir_all(&dir).unwrap();
     }

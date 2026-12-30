@@ -35,6 +35,8 @@
 //! copies the files its inherited rows name, and a read validates the hash and
 //! bounds the bytes it loads.
 mod artifacts;
+pub(crate) mod continuity;
+pub(crate) mod native_audio;
 mod summary;
 mod terminal;
 pub(crate) use summary::SUMMARY_OUTPUT_TOKENS;
@@ -53,6 +55,8 @@ mod binding;
 mod binding_tests;
 #[cfg(test)]
 mod compaction_tests;
+#[cfg(test)]
+mod continuity_tests;
 mod journal;
 pub(super) mod lookup;
 pub(crate) mod message_protocol;
@@ -104,9 +108,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+pub use tokens::RequestInputEstimate;
 #[cfg(test)]
-pub use tokens::IMAGE_TOKENS;
-pub use tokens::{estimate_text_tokens, estimate_tokens, media_tokens, value_tokens};
+pub use tokens::{IMAGE_TOKENS, media_tokens};
+pub use tokens::{TokenBudget, estimate_text_tokens, estimate_tokens};
+pub(crate) use tokens::{estimate_request, tool_tokens};
 pub(crate) use versions::HistoryAt;
 pub use view::MAX_PAGE_TURNS;
 pub use workspace::Scope;
@@ -479,10 +485,7 @@ pub struct PrepareContext<'a> {
     pub snapshot: Option<&'a str>,
     /// The edit-history position the document was at, beside its snapshot.
     pub history: Option<&'a HistoryAt>,
-    pub overhead: u64,
-    pub context_length: u64,
-    pub max_output: u64,
-    pub prompt_tokens: u64,
+    pub budget: Option<TokenBudget>,
     pub facts: &'a ProjectFacts,
     pub provider: &'a str,
     pub model: &'a str,
@@ -648,8 +651,9 @@ impl Store {
         // A failed lookup must never turn a fork into a fresh conversation.
         let (inherited, parent) = match fork {
             Some(fork) => {
-                let (_, parent_meta) = self.find(fork.parent)?;
-                let mut messages = self.view(fork.parent)?;
+                let (parent_dir, parent_meta) = self.find(fork.parent)?;
+                let (mut messages, _) = read_view(&parent_dir)?;
+                let at_head = fork.through.is_none_or(|through| through == messages.len());
                 if let Some(through) = fork.through {
                     // A cut that names no message is refused: an empty fork or
                     // one past the end would otherwise read as a whole copy.
@@ -660,9 +664,17 @@ impl Store {
                         ));
                     }
                     messages.truncate(through);
-                    // A fork replays its wire, so it must not end on a call
-                    // that only exists to be answered.
+                }
+                if at_head {
+                    // A child has no dispatcher for its inherited open round.
+                    // Capture recovery facts while the parent markers are current.
+                    close_unanswered_round(&parent_dir, &mut messages, &[]);
+                } else {
+                    // A historical cut cannot consult today's dispatch markers.
                     trim_unanswered_call(&mut messages);
+                    if !turns::open_calls(&messages).is_empty() {
+                        return Err("Choose a fork point outside the incomplete tool round.".into());
+                    }
                     if messages.is_empty() {
                         return Err(format!(
                             "session '{}' has no completed turn to fork from",
@@ -1139,17 +1151,18 @@ impl Store {
     ) -> Result<Compaction, SessionError> {
         let _lock = self.mutation_lock()?;
         guard()?;
-        let (dir, _) = self.find(id)?;
-        let newest = read_records(&dir)?.last().map(|record| record.kind);
-        if newest == Some(RecordKind::Compaction) {
+        let (dir, mut meta) = self.find(id)?;
+        let current = read_current(&dir)?;
+        if current.last_kind == Some(RecordKind::Compaction) {
             return Err(SessionError::new(
                 SessionErrorKind::Conflict,
                 "This conversation was just compacted; nothing new has been added since.",
             ));
         }
-        Ok(self.compact_locked(id, target_tokens, facts)?)
+        Ok(self.compact_view(&dir, &mut meta, &current.messages, target_tokens, facts)?)
     }
 
+    #[cfg(test)]
     fn compact_locked(
         &self,
         id: &str,
@@ -1158,11 +1171,21 @@ impl Store {
     ) -> Result<Compaction, String> {
         let (dir, mut meta) = self.find(id)?;
         let (view, _) = read_view(&dir)?;
-        let target = target_tokens.filter(|tokens| *tokens > 0).unwrap_or(0);
-        let outcome = plan_compaction(&view, target, facts, &meta.id)?;
+        self.compact_view(&dir, &mut meta, &view, target_tokens, facts)
+    }
+
+    fn compact_view(
+        &self,
+        dir: &Path,
+        meta: &mut SessionMeta,
+        view: &[Value],
+        target_tokens: Option<u64>,
+        facts: &ProjectFacts,
+    ) -> Result<Compaction, String> {
+        let outcome = plan_compaction(view, target_tokens.unwrap_or(0), facts, &meta.id)?;
         // Append, never rewrite: the turns this summary replaces stay on disk so
         // the user can still read them (the panel's original view).
-        self.append_compaction(&dir, &mut meta, &outcome)?;
+        self.append_compaction(dir, meta, &outcome)?;
         Ok(outcome)
     }
 
@@ -1572,14 +1595,8 @@ fn planned_request(pending: &[Value], incoming: &[Value], plan: &PlanInputs<'_>)
         merged.extend_from_slice(&incoming[absorbed.min(incoming.len())..]);
         return merged;
     }
-    if should_compact(
-        &view,
-        plan.overhead,
-        plan.context_length,
-        plan.max_output,
-        plan.prompt_tokens,
-    ) {
-        let target = (plan.context_length as f64 * AUTO_COMPACT_TARGET_FRACTION) as u64;
+    if should_compact(&view, plan.budget) {
+        let target = plan.budget.map_or(0, |budget| budget.target());
         if let Ok(outcome) = plan_compaction(&view, target, plan.facts, plan.id) {
             return outcome.messages;
         }

@@ -7,13 +7,28 @@ const SONG: &str = r#"// Étude
 @preset p | source: builtin, plugin: "builtin.open_synth"
 @clip line
   - x | preset: p
-    [C4 E4] q v=80 // chord
-    cc1 32 // controller
-    rest q
-    D4 q
+    @0 [C4 E4] q v=80 // chord
+    @1 cc1 32 // controller
+    @1 rest q
+    @2 D4 q
 @track row
   clip: line [0 - 3], name: a // first
   clip: line [3 - 6], name: b
+"#;
+
+const TRANSFORM_SONG: &str = r#"// Étude
+@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip line | length: 4q
+  - x | preset: p
+    @0q [Db4 E4 G4] q mf v=101 articulation=legato ch=7 // chord
+    @1/3q cc1 32 // controller
+    @1q rest q // keep this rest
+    @0q B4 q // independent event on the same onset
+    @2q D4 q mp // inherited velocity
+    @3q E4 q // renderer default
+@track row
+  clip: line [0 - 4], name: a // first
+  clip: line [4 - 8], name: b
 "#;
 
 fn first(project: &Project) -> &InstrumentDefinition {
@@ -46,8 +61,256 @@ fn run(
 }
 
 #[test]
+fn ordered_event_transform_preserves_grouping_performance_and_unmatched_source() {
+    let source = TRANSFORM_SONG.replace('\n', "\r\n");
+    let current = Candidate::parse(source.clone()).unwrap().document;
+    let project = &current.project;
+    let original = first(project);
+    let chord = &original.events[0];
+    let operations = [
+        EventTransform::ScaleVelocity {
+            factor: 0.5,
+            clamp: false,
+        },
+        EventTransform::SetPitch {
+            event_id: chord.id,
+            member: 1,
+            pitch: 65,
+        },
+        EventTransform::ScaleVelocity {
+            factor: 1.5,
+            clamp: false,
+        },
+    ];
+    for isolate in [false, true] {
+        let (prepared, transform) = clip_scoped::prepare_with(
+            project.clone(),
+            current.session.as_ref(),
+            clip_scoped::Target::Placement {
+                id: project.tracks[0].placements[0].id,
+                clip: Some(project.clips[0].id),
+                isolate,
+            },
+            |_, definition| {
+                prepare_transform(
+                    definition,
+                    original.id,
+                    &[0, 0, 1, 2, 4, 5].map(|slot| (slot, Rational::zero())),
+                    &operations,
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            transform.stats(),
+            TransformStats {
+                changed_events: 3,
+                clamped_events: 0,
+            }
+        );
+        let selected = prepared.selected;
+        let candidate = clip_scoped::stage_prepared(
+            prepared,
+            current.session.as_ref(),
+            &source,
+            |project, selected, ids| transform.apply(project, selected, ids),
+        )
+        .unwrap()
+        .unwrap();
+        let project_after = &candidate.document.project;
+        let selected = project_after
+            .clips
+            .iter()
+            .find(|clip| clip.id == selected)
+            .unwrap();
+        let ClipContent::Instrument(body) = &selected.content else {
+            panic!("expected the transformed instrument clip");
+        };
+        let changed = &body.instruments[0].events;
+        let mut expected = original.events.clone();
+        for (event, next) in expected.iter_mut().zip(changed) {
+            if isolate {
+                assert_ne!(event.id, next.id);
+                event.id = next.id;
+            }
+        }
+        for (slot, velocity) in [(0, 77), (4, 48), (5, 60)] {
+            let EventKind::Notes {
+                pitches,
+                performance,
+            } = &mut expected[slot].kind
+            else {
+                panic!("expected written notes");
+            };
+            if slot == 0 {
+                pitches[1] = Pitch::from_midi(65).unwrap();
+            }
+            performance.velocity = Some(velocity);
+        }
+        assert_eq!(*changed, expected);
+        assert!(candidate.source.contains(concat!(
+            "    @1/3q cc1 32 // controller\r\n",
+            "    @1q rest q // keep this rest\r\n",
+            "    @0q B4 q // independent event on the same onset\r\n",
+        )));
+        if isolate {
+            let original_clip = source.split("@track").next().unwrap();
+            assert!(candidate.source.starts_with(original_clip));
+            assert_eq!(project_after.clips[0], project.clips[0]);
+            assert_eq!(
+                project_after.tracks[0].placements[1],
+                project.tracks[0].placements[1]
+            );
+        } else {
+            assert!(candidate.source.contains("[Db4 F4 G4]"));
+            assert!(candidate.source.contains("// chord\r\n"));
+        }
+    }
+}
+
+#[test]
+fn event_transform_reports_clamps_and_preserves_noop_inheritance() {
+    let project = authored::parse(TRANSFORM_SONG).unwrap();
+    let instrument = first(&project);
+    let clip = &project.clips[0];
+    let scale = |factor, clamp| EventTransform::ScaleVelocity { factor, clamp };
+    let chord = instrument.events[0].id;
+    let pitch = |pitch| EventTransform::SetPitch {
+        event_id: chord,
+        member: 0,
+        pitch,
+    };
+    let prepare = |matched: &[usize], operations: &[EventTransform]| {
+        prepare_transform(
+            clip,
+            instrument.id,
+            &matched
+                .iter()
+                .map(|&slot| (slot, Rational::zero()))
+                .collect::<Vec<_>>(),
+            operations,
+        )
+    };
+    assert_eq!(
+        prepare(&[0, 4, 5], &[pitch(62), pitch(61), scale(1.0, false)])
+            .unwrap()
+            .stats(),
+        TransformStats::default()
+    );
+    assert_eq!(
+        prepare(&[4, 5], &[scale(0.5, false), scale(2.0, false)])
+            .unwrap()
+            .stats(),
+        TransformStats::default()
+    );
+    assert_eq!(
+        prepare(&[0, 4, 5], &[scale(2.0, true), scale(2.0, true)])
+            .unwrap()
+            .stats(),
+        TransformStats {
+            changed_events: 3,
+            clamped_events: 3,
+        }
+    );
+    for factor in [2.0, 0.001] {
+        assert_eq!(
+            prepare(&[0, 4, 5], &[pitch(60), scale(factor, false)])
+                .unwrap_err()
+                .code,
+            "clip.velocity"
+        );
+    }
+    for factor in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+        assert_eq!(
+            prepare(&[], &[scale(factor, false)]).unwrap_err().code,
+            "clip.velocity_factor"
+        );
+    }
+    assert_eq!(prepare(&[4], &[pitch(60)]).unwrap_err().code, "clip.target");
+    assert_eq!(
+        prepare(&[0], &[pitch(128)]).unwrap_err().code,
+        "clip.target"
+    );
+    assert_eq!(
+        prepare(
+            &[0, 1],
+            &[EventTransform::SetPitch {
+                event_id: chord,
+                member: 3,
+                pitch: 60
+            }]
+        )
+        .unwrap_err()
+        .code,
+        "clip.target"
+    );
+}
+
+#[test]
+fn event_transform_scales_grouped_hits_without_changing_pads_or_channels() {
+    let source = r#"@kit k
+  pad tap | note: A3
+  layer tap | low: 1, high: 127, sample: "tap.wav"
+  pad hat | note: C4
+  layer hat | low: 1, high: 127, sample: "hat.wav"
+@clip fill | length: 2q
+  - hand | preset: k
+    @0q [tap hat] q mp ch=10 // grouped hits
+    @1q tap q v=1
+
+@track drums
+  clip: fill [0 - 2]
+"#;
+    let project = authored::parse(source).unwrap();
+    let instrument = first(&project).id;
+    let selection = clip_scoped::Target::Placement {
+        id: project.tracks[0].placements[0].id,
+        clip: None,
+        isolate: true,
+    };
+    let (prepared, transform) = clip_scoped::prepare_with(project, None, selection, |_, clip| {
+        prepare_transform(
+            clip,
+            instrument,
+            &[(0, Rational::zero()), (1, Rational::from_i128(1))],
+            &[EventTransform::ScaleVelocity {
+                factor: 0.1,
+                clamp: true,
+            }],
+        )
+    })
+    .unwrap();
+    assert_eq!(
+        transform.stats(),
+        TransformStats {
+            changed_events: 1,
+            clamped_events: 1,
+        }
+    );
+    let candidate =
+        clip_scoped::stage_prepared(prepared, None, source, |project, selected, ids| {
+            transform.apply(project, selected, ids)
+        })
+        .unwrap()
+        .unwrap();
+    let events = &first(&candidate.document.project).events;
+    let EventKind::Hits { pads, performance } = &events[0].kind else {
+        panic!("expected the grouped hits");
+    };
+    assert_eq!(pads, &["tap", "hat"]);
+    assert_eq!(performance.velocity, Some(6));
+    assert_eq!(performance.dynamics, Some(oc_dsl::ast::Dynamics::MP));
+    assert_eq!(events[0].channel.unwrap().get(), 10);
+    assert!(
+        candidate
+            .source
+            .contains("// grouped hits\n    @1q tap q v=1\n")
+    );
+}
+
+#[test]
 fn equivalent_onset_spelling_stays_a_structured_note_noop() {
-    let source = SONG.replace("[C4 E4]", "@0 C4");
+    let source = SONG.replace("[C4 E4]", "C4");
     let project = authored::parse(&source).unwrap();
     let event = first(&project).events[0].id;
     let update = json!({"action": "update", "event_id": event, "member": 0, "start": "0q"});
@@ -104,24 +367,15 @@ fn definition_note_edit_preserves_an_unplaced_source_and_other_clips() {
 }
 
 #[test]
-fn installed_inline_note_edit_splices_only_its_track_and_matches_the_cold_path() {
+fn installed_note_edit_splices_only_its_definition_and_matches_the_cold_path() {
     let source = format!(
-        concat!(
-            "// {}\r\n",
-            "@preset p | source: builtin, plugin: \"builtin.open_synth\"\r\n",
-            "@clip c\r\n  - v | preset: p\r\n    C4 q\r\n",
-            "@track untouched\r\n  clip: c [0 - 1]\r\n",
-            "@track selected\r\n  clip: c [0 - 1]\r\n",
-            "  @clip take [1 - 2], name: solo\r\n    - v | preset: p\r\n      E4 q // inline\r\n",
-        ),
+        "// {}\r\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\r\n@clip c\r\n  - v | preset: p\r\n    @0 C4 q\r\n@clip take\r\n  - v | preset: p\r\n    @0 E4 q // note\r\n\r\n@track untouched\r\n  clip: c [0 - 1]\r\n@track selected\r\n  clip: c [0 - 1]\r\n  clip: take [1 - 2], name: solo\r\n",
         "🎹".repeat(4096)
     );
     let current = Candidate::parse(source.clone()).unwrap().document;
     let project = &current.project;
     let placement = &project.tracks[1].placements[1];
-    let authored::PlacedContent::Inline(clip) = &placement.content else {
-        panic!("expected an inline clip");
-    };
+    let clip = &project.clips[1];
     let ClipContent::Instrument(clip_body) = &clip.content else {
         panic!("expected an instrument clip");
     };
@@ -152,7 +406,7 @@ fn installed_inline_note_edit_splices_only_its_track_and_matches_the_cold_path()
         let warm = edit(scope, current.session.as_ref());
         assert_eq!(
             warm.document.local_edit_from(&current).unwrap().0,
-            authored::EditOwner::Track(1)
+            authored::EditOwner::Clip(1)
         );
         assert!(work.parsed_bytes() < 512, "{}", work.parsed_bytes());
         assert_eq!(work.counts().identity_walks, 0);
@@ -163,7 +417,7 @@ fn installed_inline_note_edit_splices_only_its_track_and_matches_the_cold_path()
         assert_eq!(warm.source, cold.source);
         assert_eq!(
             warm.source.as_str(),
-            source.replace("E4 q // inline", "F4 1q // inline")
+            source.replace("E4 q // note", "F4 1q // note")
         );
         assert_eq!(warm.document.project, cold.document.project);
         assert_eq!(warm.prepared_score(), cold.prepared_score());
@@ -175,7 +429,7 @@ fn installed_inline_note_edit_splices_only_its_track_and_matches_the_cold_path()
 }
 
 #[test]
-fn linked_member_keeps_expression_and_sequential_controller_at_its_old_onset() {
+fn linked_member_keeps_expression_and_controller_at_its_old_onset() {
     let source = SONG
         .replace(
             "v=80",
@@ -231,7 +485,7 @@ fn linked_member_keeps_expression_and_sequential_controller_at_its_old_onset() {
     assert!(
         updated
             .source
-            .contains("cc1 32 // controller\r\n    rest q\r\n    D4 q\r\n")
+            .contains("@1 cc1 32 // controller\r\n    @1 rest q\r\n    @2 D4 q\r\n")
     );
 }
 
@@ -295,7 +549,7 @@ fn batch_splits_selected_members_and_keeps_unselected_notes_and_comments() {
 
 #[test]
 fn batch_updates_adjacent_events_at_their_old_onsets_and_keeps_whole_chords() {
-    let source = SONG.replace("    cc1 32 // controller\n    rest q\n", "");
+    let source = SONG.replace("    @1 cc1 32 // controller\n    @1 rest q\n", "");
     let doc = authored::parse(&source).unwrap();
     let old = first(&doc).events.clone();
     let updated = run(
@@ -313,28 +567,35 @@ fn batch_updates_adjacent_events_at_their_old_onsets_and_keeps_whole_chords() {
     let new = &first(&updated.document.project).events;
     assert_eq!(new.len(), old.len());
     assert_eq!(new[0].id, old[0].id);
-    assert_eq!(new[0].position, None);
+    assert_eq!(new[0].position, old[0].position);
     assert_eq!(length(&new[0].kind), gate("2q").unwrap());
     assert_eq!(new[1].id, old[1].id);
-    assert_eq!(new[1].position, Some(position("1q").unwrap()));
+    assert_eq!(new[1].position, old[1].position);
     assert_eq!(length(&new[1].kind), gate("1/2q").unwrap());
 }
 
 #[test]
-fn a_batch_refuses_if_splitting_would_move_a_tempo_dependent_sequential_event() {
-    let source = SONG.replace("[C4 E4]", "@0.25s [C4 E4]");
+fn splitting_a_chord_at_an_elapsed_onset_keeps_both_groups_and_later_events_in_place() {
+    let source = SONG.replace("@0 [C4 E4]", "@0.25s [C4 E4]");
     let doc = authored::parse(&source).unwrap();
-    let chord = first(&doc).events[0].id;
-    let issue = run(
+    let old = first(&doc).events.clone();
+    let edited = run(
         doc,
         &source,
         Scope::Linked,
         json!({"action":"batch", "changes":[
-            {"action":"update", "member":1, "event_id":chord, "duration":"2q"}
+            {"action":"update", "member":1, "event_id":old[0].id, "duration":"2q"}
         ]}),
     )
-    .unwrap_err();
-    assert_eq!(issue.code, "clip.cursor");
+    .unwrap()
+    .unwrap();
+    let events = &first(&edited.document.project).events;
+    assert_eq!(events.len(), old.len() + 1);
+    assert_eq!(events[0].position, old[0].position);
+    assert_eq!(events[1].position, old[0].position);
+    assert_eq!(&events[2..], &old[1..]);
+    assert_eq!(length(&events[0].kind), gate("q").unwrap());
+    assert_eq!(length(&events[1].kind), gate("2q").unwrap());
 }
 
 #[test]
@@ -343,7 +604,7 @@ fn batch_member_delete_and_pitch_edit_isolate_and_undo_together() {
     let state = AppState::new();
     let mut inner = state.lock_inner();
     inner.audio.set_automatic_preload(false);
-    let song = SONG.replace("    cc1 32 // controller\n", "");
+    let song = SONG.replace("    @1 cc1 32 // controller\n", "");
     let snap = crate::commands::install_clip_project(
         &mut inner,
         dir.path().join("Song.ocp"),
@@ -412,9 +673,9 @@ fn batch_inserts_paste_after_edits_on_one_instrument_as_one_undo_step() {
     let state = AppState::new();
     let mut inner = state.lock_inner();
     inner.audio.set_automatic_preload(false);
-    let song = SONG.replace("    cc1 32 // controller\n", "").replace(
-        "    D4 q\n",
-        "    D4 q\n  - y | preset: p\n    G4 q // other\n",
+    let song = SONG.replace("    @1 cc1 32 // controller\n", "").replace(
+        "    @2 D4 q\n",
+        "    @2 D4 q\n  - y | preset: p\n    @0 G4 q // other\n",
     );
     let snap = crate::commands::install_clip_project(
         &mut inner,
@@ -496,7 +757,7 @@ fn one_occurrence_is_one_undo_and_stale_snapshots_cannot_commit() {
     let state = AppState::new();
     let mut inner = state.lock_inner();
     inner.audio.set_automatic_preload(false);
-    let song = SONG.replace("    cc1 32 // controller\n", "");
+    let song = SONG.replace("    @1 cc1 32 // controller\n", "");
     let snap = crate::commands::install_clip_project(
         &mut inner,
         dir.path().join("Song.ocp"),
@@ -554,17 +815,19 @@ fn one_occurrence_is_one_undo_and_stale_snapshots_cannot_commit() {
 }
 
 #[test]
-fn inline_kit_edits_only_the_selected_pad_and_deletes_a_whole_chord() {
+fn placed_kit_edits_only_the_selected_pad_and_deletes_a_whole_chord() {
     let source = r#"@kit k
   pad tap | note: A3
   layer tap | low: 1, high: 127, sample: "tap.wav"
   pad hat | note: C4
   layer hat | low: 1, high: 127, sample: "hat.wav"
+@clip fill | length: 2q
+  - hand | preset: k
+    @0 [tap hat] q // pulse
+    @1 tap q
+
 @track drums
-  @clip fill [0 - 2] | length: 2q
-    - hand | preset: k
-      [tap hat] q // pulse
-      tap q
+  clip: fill [0 - 2]
 "#;
     let doc = authored::parse(source).unwrap();
     let id = first(&doc).events[0].id;
@@ -578,7 +841,7 @@ fn inline_kit_edits_only_the_selected_pad_and_deletes_a_whole_chord() {
     )
     .unwrap()
     .unwrap();
-    assert!(updated.document.project.clips.is_empty());
+    assert_eq!(updated.document.project.clips.len(), 1);
     let EventKind::Hits { pads, .. } = &first(&updated.document.project).events[0].kind else {
         panic!()
     };
@@ -591,7 +854,12 @@ fn inline_kit_edits_only_the_selected_pad_and_deletes_a_whole_chord() {
     )
     .unwrap()
     .unwrap();
-    assert!(deleted.source.contains("rest 1q // pulse"));
+    assert!(deleted.source.contains("// pulse"));
+    assert!(!deleted.source.contains("rest"));
+    assert_eq!(
+        first(&deleted.document.project).events[0].position,
+        Some(position("1q").unwrap())
+    );
     let inserted = run(
         deleted.document.project,
         &deleted.source,
@@ -603,8 +871,8 @@ fn inline_kit_edits_only_the_selected_pad_and_deletes_a_whole_chord() {
     .unwrap()
     .unwrap();
     let events = &first(&inserted.document.project).events;
-    assert_eq!(events.len(), 3);
-    let added = events[2].id;
+    assert_eq!(events.len(), 2);
+    let added = events[1].id;
     let removed = run(
         inserted.document.project,
         &inserted.source,
@@ -613,7 +881,7 @@ fn inline_kit_edits_only_the_selected_pad_and_deletes_a_whole_chord() {
     )
     .unwrap()
     .unwrap();
-    assert_eq!(first(&removed.document.project).events.len(), 2);
+    assert_eq!(first(&removed.document.project).events.len(), 1);
     let changed = run(
         removed.document.project,
         &removed.source,
@@ -655,47 +923,31 @@ fn refuses_incompatible_targets_and_invalid_values() {
 }
 
 #[test]
-fn fixed_step_uses_the_old_step_not_the_gate_and_clock_dependent_edits_refuse() {
-    let fixed = SONG.replace("@clip line", "@clip line | step: 1/3q");
-    let project = authored::parse(&fixed).unwrap();
-    let id = first(&project).events[0].id;
-    let changed = run(
+fn resizing_and_moving_one_event_keeps_musical_and_elapsed_followers() {
+    let source = SONG
+        .replace("@1 cc1", "@1/3q cc1")
+        .replace("@2 D4", "@1s D4");
+    let project = authored::parse(&source).unwrap();
+    let old = first(&project).events.clone();
+    let event = old[0].id;
+    let resized = run(
         project,
-        &fixed,
-        Scope::Linked,
-        json!({"action":"update", "event_id":id, "member":0, "duration":"2q"}),
-    )
-    .unwrap()
-    .unwrap();
-    assert!(
-        first(&changed.document.project).events[1]
-            .position
-            .is_none()
-    );
-    let moved = run(
-        changed.document.project,
-        &changed.source,
-        Scope::Linked,
-        json!({"action":"update", "event_id":id, "member":0, "start":"1/3q"}),
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(
-        first(&moved.document.project).events[1].position,
-        Some(position("1/3q").unwrap())
-    );
-
-    let elapsed = SONG.replace("[C4 E4]", "@0.25s [C4 E4]");
-    let project = authored::parse(&elapsed).unwrap();
-    let event = first(&project).events[0].id;
-    let issue = run(
-        project,
-        &elapsed,
+        &source,
         Scope::Linked,
         json!({"action":"update", "event_id":event, "member":0, "duration":"2q"}),
     )
-    .unwrap_err();
-    assert_eq!(issue.code, "clip.cursor");
+    .unwrap()
+    .unwrap();
+    assert_eq!(&first(&resized.document.project).events[1..], &old[1..]);
+    let moved = run(
+        resized.document.project,
+        &resized.source,
+        Scope::Linked,
+        json!({"action":"update", "event_id":event, "member":0, "start":"1/3q"}),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(&first(&moved.document.project).events[1..], &old[1..]);
 }
 
 #[test]
@@ -786,12 +1038,16 @@ fn a_local_note_edit_keeps_external_detectors_and_control_links() {
 fn installed_definition_note_gesture_retains_playback_only_without_placement_uses() {
     use crate::commands::install_clip_project;
 
-    let song = concat!(
-        "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
-        "@clip spare\n  - voice | preset: p\n    C4 q\n",
-        "@clip playing\n  - voice | preset: p\n    G4 q\n",
-        "@track row\n  clip: playing [0 - 1]\n",
-    );
+    let song = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip spare
+  - voice | preset: p
+    @0 C4 q
+@clip playing
+  - voice | preset: p
+    @0 G4 q
+@track row
+  clip: playing [0 - 1]
+"#;
     let dir = tempfile::tempdir().unwrap();
     for muted_use in [false, true] {
         let source = if muted_use {
@@ -864,10 +1120,10 @@ fn repeated_draw_resize_erase_does_not_leave_redundant_inferred_rests() {
     let original = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
 @clip line
   - Bell | preset: p
-    C4 q // bell
-    E4 q
+    @0 C4 q // bell
+    @1 E4 q
   - Pad | preset: p
-    [C3 G3] w // extent
+    @0 [C3 G3] w // extent
 @track row
   clip: line [0 - 4], name: a
   clip: line [4 - 8], name: b
@@ -954,8 +1210,8 @@ fn repeated_draw_resize_erase_does_not_leave_redundant_inferred_rests() {
     assert_eq!(first(&replaced.document.project).events.len(), 3);
 
     let commented = original.replace(
-        "    E4 q\n",
-        "    E4 q\n    @1q G3 3/2q // preserve this note comment\n",
+        "    @1 E4 q\n",
+        "    @1 E4 q\n    @1q G3 3/2q // preserve this note comment\n",
     );
     let project = authored::parse(&commented).unwrap();
     let event_id = first(&project).events[2].id;
@@ -970,7 +1226,7 @@ fn repeated_draw_resize_erase_does_not_leave_redundant_inferred_rests() {
     assert!(!deleted.source.contains("rest"));
     assert!(deleted.source.contains("// preserve this note comment"));
 
-    let only_note = original.replace("    E4 q\n", "");
+    let only_note = original.replace("    @1 E4 q\n", "");
     let project = authored::parse(&only_note).unwrap();
     let event_id = first(&project).events[0].id;
     let deleted = run(
@@ -997,8 +1253,8 @@ fn repeated_draw_resize_erase_does_not_leave_redundant_inferred_rests() {
 }
 
 #[test]
-fn generated_rests_keep_sequential_onsets_and_the_only_inferred_extent() {
-    let source = SONG.replace("    rest q\n    D4 q", "    @2q D4 q // until end");
+fn generated_rests_keep_only_the_inferred_extent_without_moving_the_controller() {
+    let source = SONG.replace("    @1 rest q\n    @2 D4 q", "    @2q D4 q // until end");
     let project = authored::parse(&source).unwrap();
     let events = &first(&project).events;
     let changes = json!({"action":"batch", "changes":[
@@ -1010,11 +1266,11 @@ fn generated_rests_keep_sequential_onsets_and_the_only_inferred_extent() {
         .unwrap()
         .unwrap();
     let events = &first(&deleted.document.project).events;
-    assert!(matches!(events[0].kind, EventKind::Rest { .. }));
-    assert!(matches!(events[1].kind, EventKind::Controller(_)));
-    assert!(events[1].position.is_none());
-    assert!(matches!(events[2].kind, EventKind::Rest { .. }));
-    assert_eq!(events[2].position, Some(position("2q").unwrap()));
+    assert_eq!(events.len(), 2);
+    assert!(matches!(events[0].kind, EventKind::Controller(_)));
+    assert_eq!(events[0].position, Some(position("1q").unwrap()));
+    assert!(matches!(events[1].kind, EventKind::Rest { .. }));
+    assert_eq!(events[1].position, Some(position("2q").unwrap()));
     assert!(deleted.source.contains("// until end"));
     assert_eq!(
         deleted
@@ -1032,10 +1288,10 @@ fn generated_rests_keep_sequential_onsets_and_the_only_inferred_extent() {
 #[test]
 fn mixed_batch_keeps_only_the_rest_that_defines_the_extent() {
     let source = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
-@clip line | step: q
+@clip line
   - Bell | preset: p
     @0q C4 q
-    D4 q
+    @1 D4 q
     @2q E4 q
     @3q F4 q // clip extent
     @3q G4 q // tied end
@@ -1081,7 +1337,7 @@ fn note_reply_carries_retired_event_slots_in_plain_and_packed_edits() {
     use crate::commands::{clip_reply::EditReply, install_clip_project};
 
     let source = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
-@clip line | step: q
+@clip line
   - Bell | preset: p
     @0q [C4 D4] q
     @1q E4 q

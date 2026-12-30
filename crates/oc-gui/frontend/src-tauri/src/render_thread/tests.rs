@@ -690,7 +690,7 @@ fn authored_auxiliary_insert_automation_reaches_the_streaming_graph() {
       - gain: factor=0.5
 @clip c
   - i | preset: p
-    C4 q
+    @0 C4 q
   - i."Bus 2" | routes: [return]
 @clip automation | automation: clip(c).i.out("Bus 2").fx1.factor, hold
   @0 0.25
@@ -749,11 +749,11 @@ fn authored_auxiliary_detector_ducks_only_the_selected_output() {
 @preset trigger | source: vst3, plugin: "test.fake.one_bus_unity"
 @clip program
   - i | preset: source, routes: [master: {{pan: -1, level: {program}}}]
-    C4 q
+    @0 C4 q
   - i.out2 | routes: [master: {{pan: 1, level: {program}}}]
 @clip key
   - i | preset: trigger, routes: [clip(program).i.out({receiver}).fx(duck).sidechain1: {key}]
-    C4 q
+    @0 C4 q
 @track t
   clip: program [0 - 1]
 @track k
@@ -2021,6 +2021,70 @@ fn a_backward_seek_rebuilds_only_a_lane_that_cannot_rewind() {
         assert_eq!(after[lane], ids[lane], "lane {lane} was rebuilt");
     }
     assert!(state.sounding.iter().all(|word| *word == 0));
+}
+
+#[test]
+fn authored_gestures_survive_a_stream_seek_and_reset_at_repeat() {
+    use super::*;
+    for (source, control, low) in [(9, "cc1", 0), (8, "pressure", 0), (28, "cc74", 64)] {
+        // Exact history carries a held key through the jump. Expired ordinary
+        // seeks release it, but must still restore the control before the
+        // destination's first NoteOn, including when we jump backwards.
+        for (budget, notes) in [
+            (
+                std::time::Duration::from_secs(60),
+                "@1 A3 h\n    @2 {control} 127",
+            ),
+            (
+                std::time::Duration::ZERO,
+                "@1.25 A3 8th\n    @2 {control} 127\n    @2.25 A3 8th",
+            ),
+        ] {
+            let notes = notes.replace("{control}", control);
+            let project = oc_dsl::authored::parse(&format!(
+            r#"@project
+  tempo: 120
+@preset p | source: builtin, plugin: "builtin.open_synth"
+  params: {{osc.a.waveform: 0, osc.a.unison: 1, osc.a.level: 1, osc.b.level: 0, osc.c.level: 0, amp.attack: 0.005s, amp.sustain: 1, amp.release: 0.005s, filter.cutoff: 3000Hz, mod.1.source: {source}, mod.1.destination: 1, mod.1.amount: 1, output.loudness_trim_db: 0}}
+@clip c
+  - keys | preset: p, ch: 3
+    @0 {control} {low}
+    {notes}
+@track t
+  clip: c [0 - 2], offset: 1q, x2"#,
+        )).unwrap().lower().unwrap();
+            let mut state = RenderState::new(8000);
+            state.preroll_budget = budget;
+            state.load_project(&project, PathBuf::new()).unwrap();
+            state.start_playing();
+            for (frame, expected) in [(5000, 440), (9000, 220), (13000, 440), (1000, 220)] {
+                state.seek_to(frame).unwrap();
+                if budget.is_zero() {
+                    assert_eq!(finish_seek_with_zero_budget(&mut state), 0);
+                } else {
+                    while state.seek_target.is_some() {
+                        assert!(state.preroll_chunk() > 0);
+                    }
+                }
+                let mut pcm = Vec::new();
+                while pcm.len() < 4000 {
+                    let count = CHUNK_FRAMES.min((4000 - pcm.len()) / 2);
+                    let chunk = state.render_chunk(count);
+                    assert_eq!(chunk.len(), count * 2);
+                    pcm.extend_from_slice(&chunk);
+                }
+                let hz = (2..pcm.len())
+                    .step_by(2)
+                    .filter(|&i| pcm[i - 2] <= 0.0 && pcm[i] > 0.0)
+                    .count() as i32
+                    * 4;
+                assert!(
+                    (hz - expected).abs() <= 8,
+                    "{control} ({budget:?}) at {frame}: {hz} Hz, expected {expected}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -4449,7 +4513,7 @@ fn instrument_placement_rest_survives_play_seek_and_shortening() {
 @preset keys | source: builtin, plugin: "builtin.open_synth"
 @clip line
   - voice | preset: keys
-    C4 q
+    @0 C4 q
 @track row
   clip: line [0 - 1]
   clip: line [1 - {end}]
@@ -4766,8 +4830,8 @@ fn streaming_and_offline_playback_agree_across_a_fast_tempo_change() {
   params: {frequency: 220, amplitude: 0.4}
 @clip line
   - voice | preset: tone
-    rest q
-    C4 q fff
+    @0 rest q
+    @1 C4 q fff
 @track tone
   clip: line [1:1 - 1:3]
 "#,

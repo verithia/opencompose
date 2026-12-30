@@ -23,7 +23,8 @@ fn fading_take(seconds: f64) -> Vec<f32> {
     samples
 }
 
-const AUTHORED: &str = "@track vocal\n  @clip take [1:1 - 11:1] | sample: \"take.wav\"\n";
+const AUTHORED: &str =
+    "@clip take | sample: \"take.wav\"\n\n@track vocal\n  clip: take [1:1 - 11:1]\n";
 
 const PROJECT: &str = r#"@project "Leveler bake CLI"
   tempo: 120
@@ -130,11 +131,13 @@ fn inspect_an_authored_main_insert_without_writing() {
   plugin: "builtin.open_synth"
   effects:
     - leveler: target=-18dB, speed=4, range=18
+@clip line
+  - keys | preset: tone
+    @0 C4 w mf
+    @4 G4 w f
+
 @track lead
-  @clip line [1:1 - 3:1]
-    - keys | preset: tone
-      C4 w mf
-      G4 w f
+  clip: line [1:1 - 3:1]
 "#;
     let path = dir.path().join("inspect.ocp");
     std::fs::write(&path, source).unwrap();

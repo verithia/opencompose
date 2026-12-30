@@ -260,11 +260,7 @@ mod tests {
         let (revision, epoch, placement) = {
             let mut inner = state.lock_inner();
             inner.audio.set_automatic_preload(false);
-            let source = concat!(
-                "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
-                "@clip c\n  - v | preset: p\n    C4 q\n",
-                "@track keys\n  clip: c [0 - 1]\n",
-            );
+            let source = "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip c\n  - v | preset: p\n    @0 C4 q\n@track keys\n  clip: c [0 - 1]\n";
             commands::install_clip_project(
                 &mut inner,
                 dir.path().join("Agent.ocp"),

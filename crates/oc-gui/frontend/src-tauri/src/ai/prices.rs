@@ -256,6 +256,7 @@ mod tests {
             provider,
             "gpt-6.1-sol",
             limits::ModelLimits {
+                audio_input: None,
                 context: 1_000_000,
                 max_output: 64_000,
                 input: limits::InputModalities {
@@ -289,6 +290,7 @@ mod tests {
         assert_eq!(price.cached_input, None);
         let mut catalog = Catalog {
             version: "fixture".into(),
+            audio_families: Vec::new(),
             providers: vec![catalog::CatalogProvider {
                 id: "p".into(),
                 name: "P".into(),
@@ -301,6 +303,8 @@ mod tests {
                 hosts: Vec::new(),
                 auth_providers: Vec::new(),
                 aliases: BTreeMap::new(),
+                audio_input: None,
+                audio_families: Vec::new(),
                 models: vec![catalog::CatalogModel {
                     audio_input: None,
                     id: "m".into(),

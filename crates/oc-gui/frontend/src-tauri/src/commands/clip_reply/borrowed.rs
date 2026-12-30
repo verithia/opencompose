@@ -296,9 +296,9 @@ mod tests {
         use serde_json::json;
 
         for (fields, output) in [
-            ("  - voice | preset: p, pan: -0\n    C4 q\n", false),
+            ("  - voice | preset: p, pan: -0\n    @0 C4 q\n", false),
             (
-                "  - voice | preset: p\n    C4 q\n  - voice.out2 | routes: [master: {pan: -0}]\n",
+                "  - voice | preset: p\n    @0 C4 q\n  - voice.out2 | routes: [master: {pan: -0}]\n",
                 true,
             ),
         ] {
@@ -453,13 +453,17 @@ mod tests {
         let state = AppState::new();
         let mut inner = state.lock_inner();
         inner.audio.set_automatic_preload(false);
-        let song = concat!(
-            "@project Song\n  tempo: 120\n    @2:1 60\n",
-            "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
-            "@clip melody | length: w\n  - voice | preset: p\n    C4 w\n",
-            "@track row\n  clip: melody [0 - 4], name: retained\n",
-            "  clip: melody [8 - 12], name: moving\n",
-        );
+        let song = r#"@project Song
+  tempo: 120
+    @2:1 60
+@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip melody | length: w
+  - voice | preset: p
+    @0 C4 w
+@track row
+  clip: melody [0 - 4], name: retained
+  clip: melody [8 - 12], name: moving
+"#;
         install_clip_project(
             &mut inner,
             dir.path().join("Move.ocp"),

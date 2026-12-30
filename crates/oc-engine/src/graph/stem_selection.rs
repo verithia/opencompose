@@ -28,11 +28,13 @@ impl StemCaptureSelection {
 
     /// Validate names before constructing any native instrument or effect.
     pub fn validate(&self, project: &Project) -> Result<(), String> {
-        if let Some(buses) = &self.buses {
-            for name in buses {
-                if !project.buses.iter().any(|bus| bus.name == *name) {
-                    return Err(format!("stem bus '{name}' does not exist"));
-                }
+        Self::validate_buses(project, self.buses.as_deref().unwrap_or_default())
+    }
+
+    pub(crate) fn validate_buses(project: &Project, buses: &[String]) -> Result<(), String> {
+        for name in buses {
+            if !project.buses.iter().any(|bus| bus.name == *name) {
+                return Err(format!("stem bus '{name}' does not exist"));
             }
         }
         Ok(())

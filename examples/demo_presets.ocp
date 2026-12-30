@@ -34,65 +34,73 @@
 
 @preset bass | source: soundfont, program: 33
 
+@clip melody
+  - piano | preset: bright_piano, vol: -3dB, pan: -0.1
+    @0 C4 q mf
+    @1 E4 q mf articulation=legato
+    @2 G4 h f
+    @4 A4 q. f
+    @5.5 G4 8th mf
+    @6 F4 h mp
+    @8 E4 q mp
+    @9 D4 q p
+    @10 C4 h p
+    @12 rest w
+
+@clip chords
+  - pads | preset: warm_pad, vol: -10dB, pan: 0
+    @0 C3 w pp articulation=sustained
+    @4 F3 w pp
+    @8 G3 w p // Dynamics from pp to p.
+    @12 C3 w pp
+
+@clip riff
+  - keys | preset: lofi_keys, vol: -6dB, pan: 0.15
+    @0 C4 8th mf articulation=staccato
+    @0.5 E4 8th mf articulation=staccato
+    @1 G4 q f
+    @2 E4 8th mf
+    @2.5 C4 8th mf
+    @3 G3 q mf
+    @4 rest w
+    @8 C4 8th mf articulation=staccato
+    @8.5 E4 8th mf articulation=staccato
+    @9 G4 q f
+    @10 E4 8th mf
+    @10.5 C4 8th mf
+    @11 G3 q mf
+    @12 rest w
+
+@clip bassline
+  - bass | preset: bass, vol: -2dB, pan: 0
+    @0 C2 q f
+    @1 rest q
+    @2 C2 8th mf
+    @2.5 rest 8th
+    @3 C2 q f
+    @4 F2 q f
+    @5 rest q
+    @6 F2 8th mf
+    @6.5 rest 8th
+    @7 F2 q f
+    @8 G2 q f
+    @9 rest q
+    @10 G2 8th mf
+    @10.5 rest 8th
+    @11 G2 q f
+    @12 C2 w f
+
 @track "piano"
-  @clip melody [1:1 - 5:1]
-    - piano | preset: bright_piano, vol: -3dB, pan: -0.1
-      C4 q mf
-      E4 q mf articulation=legato
-      G4 h f
-      A4 q. f
-      G4 8th mf
-      F4 h mp
-      E4 q mp
-      D4 q p
-      C4 h p
-      rest w
+  clip: melody [1:1 - 5:1]
 
 @track "pads"
-  @clip chords [1:1 - 5:1]
-    - pads | preset: warm_pad, vol: -10dB, pan: 0
-      C3 w pp articulation=sustained
-      F3 w pp
-      G3 w p // Dynamics from pp to p.
-      C3 w pp
+  clip: chords [1:1 - 5:1]
 
 @track "keys"
-  @clip riff [1:1 - 5:1]
-    - keys | preset: lofi_keys, vol: -6dB, pan: 0.15
-      C4 8th mf articulation=staccato
-      E4 8th mf articulation=staccato
-      G4 q f
-      E4 8th mf
-      C4 8th mf
-      G3 q mf
-      rest w
-      C4 8th mf articulation=staccato
-      E4 8th mf articulation=staccato
-      G4 q f
-      E4 8th mf
-      C4 8th mf
-      G3 q mf
-      rest w
+  clip: riff [1:1 - 5:1]
 
 @track "bass"
-  @clip bassline [1:1 - 5:1]
-    - bass | preset: bass, vol: -2dB, pan: 0
-      C2 q f
-      rest q
-      C2 8th mf
-      rest 8th
-      C2 q f
-      F2 q f
-      rest q
-      F2 8th mf
-      rest 8th
-      F2 q f
-      G2 q f
-      rest q
-      G2 8th mf
-      rest 8th
-      G2 q f
-      C2 w f
+  clip: bassline [1:1 - 5:1]
 
 @master
   effects:

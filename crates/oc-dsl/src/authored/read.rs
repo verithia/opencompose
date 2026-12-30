@@ -17,12 +17,14 @@ use std::{
 mod clips;
 mod edit;
 use edit::Owner;
-pub use edit::{EditSession, OwnedEditSession};
+pub use edit::{EditSession, FormOwner, IsolationReadback, OwnedEditSession};
 mod snapshot;
 pub(super) use snapshot::LocalPositions;
 mod events;
 mod mixer;
 mod samples;
+mod shorthand;
+pub use shorthand::{LoweredShorthand, MaterializedClip, ShorthandScope, lower_shorthand};
 mod values;
 use values::*;
 
@@ -52,6 +54,37 @@ pub fn parse_bytes(bytes: &[u8], limits: SourceLimits) -> Result<Document<'_>, D
 pub fn parse(source: &str) -> Result<Project, Diagnostic> {
     Ok(parse_document(source)?.project)
 }
+
+/// Parse one authored event with its existing identity. A local replacement
+/// owns the musical fields only. The containing source owns its comments.
+pub fn parse_event_line(text: &str, id: EventId) -> Result<InstrumentEvent, Diagnostic> {
+    let text = text.trim();
+    let tree = scan_source(text)?;
+    let [line] = tree.blocks.as_slice() else {
+        return Err(expected(text, "one event line").locate(text, &tree.blocks));
+    };
+    if line.text != text {
+        return Err(expected(text, "one event without comments").locate(text, &tree.blocks));
+    }
+    let mut event = Reader::new(text, SourceLimits::default())
+        .event(line)
+        .map_err(|e| e.locate(text, &tree.blocks))?;
+    event.id = id;
+    Ok(event)
+}
+
+/// Parse one automation value token using the authored numeric and unit rules.
+pub fn parse_automation_value(text: &str) -> Result<Value, Diagnostic> {
+    if let Some(excess) = SourceLimits::default().excess_scalar(text) {
+        return Err(Issue(excess, D::Limit).locate(text, &[]));
+    }
+    if text.is_empty() || text.chars().any(char::is_whitespace) {
+        return Err(expected(text, "one numeric automation value").locate(text, &[]));
+    }
+    events::numeric_value(&mut LengthSpellings::default(), text)
+        .map_err(|error| error.locate(text, &[]))
+}
+
 pub fn parse_document(source: &str) -> Result<Document<'_>, Diagnostic> {
     parse_with_limits(source, SourceLimits::default())
 }
@@ -90,6 +123,7 @@ const CACHED_POSITIONS: usize = 256;
 #[derive(Default)]
 struct Reader {
     index: Option<edit::Index>,
+    expand_shorthand: bool,
     local: HashMap<String, Position>,
     clock: ProjectProperties,
     timeline: ClockBuilder,
@@ -446,4 +480,32 @@ fn named(text: &str) -> Read<'_, (String, Option<&str>)> {
         .split_once(char::is_whitespace)
         .ok_or_else(|| expected(head, "a name"))?;
     Ok((name(n.trim())?, props))
+}
+
+#[test]
+fn automation_value_requires_one_complete_literal() {
+    assert_eq!(
+        parse_automation_value("-6dB").unwrap(),
+        Value::Level(Level::Db(-6.0))
+    );
+    let time = ExactDecimal::parse_decimal("1.123456789012345678").unwrap();
+    assert_eq!(
+        parse_automation_value("1.123456789012345678s").unwrap(),
+        Value::Seconds(time)
+    );
+    assert_eq!(
+        parse_automation_value("126ms").unwrap(),
+        Value::Seconds(ExactDecimal::new(126, 3).unwrap())
+    );
+    for invalid in [
+        "",
+        "NaN",
+        "0.2 unknown",
+        "0.2//comment",
+        "1s\n@2 0.4",
+        "1sjunk",
+        "1dB=2dB",
+    ] {
+        assert!(parse_automation_value(invalid).is_err(), "{invalid:?}");
+    }
 }

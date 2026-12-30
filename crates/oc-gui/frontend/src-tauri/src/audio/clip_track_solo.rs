@@ -94,12 +94,18 @@ mod tests {
             r#"@bus glue
   effects:
     - duck | compression: ratio=4:1
+@clip lead | sample: "Lead.wav", routes: [glue]
+
+@clip key | sample: "Key.wav", routes: [glue.fx(duck).sidechain1, master]
+
+@clip tail | sample: "Tail.wav"
+
 @track lead
-  @clip lead [0 - 1] | sample: "Lead.wav", routes: [glue]
+  clip: lead [0 - 1]
 @track key
-  @clip key [0 - 1] | sample: "Key.wav", routes: [glue.fx(duck).sidechain1, master]
+  clip: key [0 - 1]
 @track tail
-  @clip tail [3 - 5] | sample: "Tail.wav"
+  clip: tail [3 - 5]
 "#
             .to_owned(),
         )

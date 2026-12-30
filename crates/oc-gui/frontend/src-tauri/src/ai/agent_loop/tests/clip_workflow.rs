@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     agent_tools::clips,
-    commands::{self, RangeRequest},
+    commands,
     state::{AppState, UndoEdit, UndoScope, clip_document::Candidate},
     tool_registry::{self, ToolId},
 };
@@ -12,11 +12,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod continuity;
+
 const SOURCE: &str = include_str!("../../../../../src/ai/clip-example.ocp");
 
 impl Fake {
     pub(super) fn owner(&self) -> String {
-        format!("panel:{}", self.session)
+        crate::state::panel_batch_owner(Some(&self.session))
     }
 
     pub(super) fn edit_during_send(&self, source: String) {
@@ -48,6 +50,10 @@ impl Fake {
         let definition = tool_registry::panel_tool(tool).map_err(failure)?;
         tool_registry::validate_args(&definition, args).map_err(failure)?;
         let id = ToolId::parse(tool).unwrap();
+        // This host dispatches directly. Match the acting identity set by
+        // agent_api before a live panel call reaches the same dispatcher.
+        let _acting =
+            crate::edit_history::act_as(crate::edit_history::Author::from_caller(&self.owner()));
         let mut dispatched = if id == ToolId::TransactionBegin {
             crate::agent_api::transaction_begin(state, None, &self.owner())
                 .map_err(failure)?
@@ -57,39 +63,13 @@ impl Fake {
                 .map_err(failure)?
                 .into()
         } else if id == ToolId::AuditionRange {
-            let request = RangeRequest {
-                start_s: args["start"].as_f64(),
-                end_s: args["end"].as_f64(),
-                ..Default::default()
-            };
-            json!(
-                commands::audition_range_for_agent(
-                    args["path"].as_str().map(String::from),
-                    request,
-                    commands::AuditionChannel::Mono,
-                    16000,
-                    state,
-                    false
-                )
-                .map_err(failure)?
-            )
-            .into()
+            crate::agent_api::dispatch_audition(state, args, &self.owner(), None)
+                .map_err(|error| failure(error.to_string()))?
+                .into()
         } else if id == ToolId::RenderRange {
-            let request = RangeRequest {
-                start_s: args["start"].as_f64(),
-                end_s: args["end"].as_f64(),
-                ..Default::default()
-            };
-            json!(
-                commands::render_range_for_agent(
-                    args["path"].as_str().unwrap().into(),
-                    request,
-                    None,
-                    state
-                )
-                .map_err(failure)?
-            )
-            .into()
+            crate::agent_api::dispatch_render_range(state, args, Default::default())
+                .map_err(|error| failure(error.to_string()))?
+                .into()
         } else {
             clips::dispatch_with_changes(state, id, args, &self.owner(), true).unwrap()
         };
@@ -176,6 +156,48 @@ fn explicit_transaction_begin_admits_the_next_clip_proposal() {
 }
 
 #[test]
+fn independent_clip_edits_and_explicit_batches_get_separate_undo_entries() {
+    let fake = Fake::clip_fixture();
+    let state = fake.clips.as_ref().unwrap();
+    let base = state.lock_inner().revision;
+    let first = SOURCE.replace("C4", "D4");
+    let inside = SOURCE.replace("C4", "E4");
+    let batch = SOURCE.replace("C4", "F4");
+    let last = SOURCE.replace("C4", "G4");
+    fake.edit_clip("first", &first);
+    fake.queue("begin", "transaction_begin", json!({ "label": "Pair" }));
+    fake.edit_clip("inside", &inside);
+    fake.edit_clip("batch", &batch);
+    fake.queue("commit", "transaction_commit", json!({}));
+    fake.edit_clip("last", &last);
+
+    let outcome = block_on(fake.run(SessionPermission::Write));
+    assert!(!outcome.failed, "{outcome:?}");
+    assert_eq!(outcome.journal_entries.len(), 3);
+    let results = fake.results();
+    for (index, entry) in [0, 4, 5].into_iter().zip(&outcome.journal_entries) {
+        assert_eq!(results[index].1["journal_entry"], *entry, "{results:?}");
+        assert_eq!(results[index].1["provisional"], false);
+    }
+    assert_eq!(results[0].1["revision"], base + 1);
+    assert_eq!(results[2].1["revision"], base + 1);
+    assert_eq!(results[3].1["provisional"], true);
+    assert_eq!(results[4].1["revision"], base + 2);
+    assert_eq!(results[5].1["revision"], base + 3);
+    assert_eq!(
+        results[5].1["content_epoch"],
+        state.lock_inner().content_epoch
+    );
+    let mut inner = state.lock_inner();
+    assert_eq!(inner.undo.applied_level(), 3);
+    assert_eq!(inner.dsl_source, last);
+    for expected in [batch.as_str(), first.as_str(), SOURCE] {
+        inner.undo_step().unwrap();
+        assert_eq!(inner.dsl_source, expected);
+    }
+}
+
+#[test]
 fn a_delivered_clip_read_uses_the_turns_current_batch() {
     for steer in [false, true] {
         let fake = Fake::clip_fixture();
@@ -197,7 +219,7 @@ fn a_delivered_clip_read_uses_the_turns_current_batch() {
         let results = fake.results();
         assert_eq!(results[usize::from(steer)].1["dsl"], user);
         assert_eq!(results[2].1["applied"], true, "{results:?}");
-        assert_eq!(fake.world().committed, if steer { 2 } else { 1 });
+        assert_eq!(fake.world().committed, 1);
         let mut inner = fake.clips.as_ref().unwrap().lock_inner();
         assert_eq!(inner.dsl_source, fresh);
         inner.undo_step().unwrap();
@@ -233,12 +255,14 @@ fn a_reversed_clip_proposal_keeps_user_edits_and_redo_at_close_or_recovery() {
             let recovery = commands::recover_panel_batch(state).unwrap().unwrap();
             assert!(recovery.unsaved.is_none());
         } else {
+            fake.queue("begin", "transaction_begin", json!({}));
             fake.edit_clip("change", &proposal);
             fake.edit_clip("reverse", &user);
-            block_on(fake.run(SessionPermission::Write));
+            let outcome = block_on(fake.run(SessionPermission::Write));
             let results = fake.results();
-            assert_eq!(results[0].1["applied"], true);
             assert_eq!(results[1].1["applied"], true);
+            assert_eq!(results[2].1["applied"], true);
+            assert!(outcome.journal_entries.is_empty());
             assert_eq!(fake.world().committed, 1);
         }
         let mut inner = state.lock_inner();
@@ -348,7 +372,7 @@ fn steering_after_an_empty_batch_does_not_adopt_an_unseen_edit() {
         fake.edit_clip("stale", &SOURCE.replace("C4 q", "G4 q"));
         block_on(fake.run(SessionPermission::Write));
         let results = fake.results();
-        assert_eq!(fake.world().committed, 1);
+        assert_eq!(fake.world().committed, usize::from(explicit));
         assert!(
             results[1].1["error"]
                 .as_str()
@@ -374,6 +398,7 @@ fn a_rollback_after_steering_keeps_earlier_committed_edits_in_the_transcript() {
         ..Decision::default()
     }));
     fake.edit_clip("first", &retained);
+    fake.queue("begin", "transaction_begin", json!({}));
     fake.edit_clip("second", &SOURCE.replace("C4 q", "E4 q"));
     fake.queue("rollback", "transaction_rollback", json!({}));
     fake.world()
@@ -384,8 +409,8 @@ fn a_rollback_after_steering_keeps_earlier_committed_edits_in_the_transcript() {
     assert_eq!(stop.edits, 1);
     assert!(stop.committed);
     let results = fake.results();
-    assert_eq!(results[1].1["applied"], true);
-    assert_eq!(results[2].1["rolled_back"], true);
+    assert_eq!(results[2].1["applied"], true);
+    assert_eq!(results[3].1["rolled_back"], true);
     assert!(fake.saved().iter().any(|m| {
         m["content"]
             .as_str()
@@ -433,9 +458,9 @@ fn correction_renders_the_working_mix_and_reopens_the_evidence() {
         assert_eq!(rendered["path"], json!(path), "{rendered}");
         assert_eq!(
             rendered["clip_evidence"]["dsl_sha"],
-            crate::ai::sessions::dsl_digest(source)
+            crate::project_data::content_sha256_bytes(source.as_bytes()).unwrap()
         );
-        assert_eq!(rendered["clip_evidence"]["provisional"], index == 3);
+        assert_eq!(rendered["clip_evidence"]["provisional"], false);
         assert_eq!(
             rendered["clip_evidence"]["output_sha256"],
             crate::project_data::content_sha256(path).unwrap()
@@ -614,7 +639,7 @@ fn discovered_sample_pitch_and_crop_distinguish_renderable_audio_from_authored_s
         assert!(rendered["pre_encode"]["peak_dbfs"].is_number());
         assert_eq!(
             rendered["clip_evidence"]["dsl_sha"],
-            crate::ai::sessions::dsl_digest(&dsl)
+            crate::project_data::content_sha256_bytes(dsl.as_bytes()).unwrap()
         );
         let mut reader = hound::WavReader::open(path).unwrap();
         let rate = reader.spec().sample_rate as usize;
@@ -846,6 +871,51 @@ fn cancellation_keeps_committed_clip_edits_and_stops_the_next_edit() {
 }
 
 #[test]
+fn cancellation_discards_a_provisional_clip_write_or_an_uncommitted_explicit_batch() {
+    for explicit in [false, true] {
+        let fake = Fake::clip_fixture();
+        let state = fake.clips.as_ref().unwrap();
+        let (revision, placement) = {
+            let inner = state.lock_inner();
+            (
+                inner.revision,
+                inner.authored.as_ref().unwrap().project.tracks[0].placements[0].id,
+            )
+        };
+        let kept = SOURCE.replace("C4", "D4");
+        fake.edit_clip("keep", &kept);
+        if explicit {
+            fake.queue("begin", "transaction_begin", json!({}));
+            fake.edit_clip("pending", &SOURCE.replace("C4", "F4"));
+            fake.world().cancel_on = Some("project_get".into());
+            fake.queue("inspect", "project_get", json!({}));
+        } else {
+            fake.world().cancel_on = Some("clip_operation".into());
+            fake.queue("pending", "clip_operation", json!({
+                "action": "mute", "placement_id": placement.0, "expected_revision": revision + 1,
+            }));
+        }
+
+        let outcome = block_on(fake.run(SessionPermission::Write));
+        let stop = outcome.stop.unwrap();
+        assert!(stop.cancelled && stop.committed, "{stop:?}");
+        assert_eq!(stop.edits, 1);
+        assert_eq!(outcome.journal_entries.len(), 1);
+        if !explicit {
+            assert_eq!(fake.results()[1].1["rolled_back"], true);
+        }
+        let inner = state.lock_inner();
+        assert!(inner.transaction.is_none());
+        assert_eq!(inner.dsl_source, kept);
+        assert_eq!(inner.undo.applied_level(), 1);
+        assert_eq!(
+            fs::read_to_string(inner.file_path.as_ref().unwrap()).unwrap(),
+            kept
+        );
+    }
+}
+
+#[test]
 fn before_and_after_auditions_reopen_with_distinct_bounded_audio_and_full_rate_sources() {
     let fake = Fake::clip_fixture();
     let mut paths = vec![];
@@ -873,7 +943,7 @@ fn before_and_after_auditions_reopen_with_distinct_bounded_audio_and_full_rate_s
         results[0].1["clip_evidence"]["provisional"], false,
         "{results:?}"
     );
-    assert_eq!(results[2].1["clip_evidence"]["provisional"], true);
+    assert_eq!(results[2].1["clip_evidence"]["provisional"], false);
     for path in paths {
         fs::remove_file(path).unwrap();
     }
@@ -892,4 +962,425 @@ fn before_and_after_auditions_reopen_with_distinct_bounded_audio_and_full_rate_s
     }
     assert_eq!(sources.len(), 2);
     assert_ne!(sources[0], sources[1]);
+}
+
+#[test]
+fn identical_audio_at_distinct_taps_keeps_each_address_on_native_reads() {
+    let fake = Fake::clip_fixture();
+    // With one insert these taps must yield the same audio, even though
+    // adding another insert later would change just the post-FX signal.
+    fake.edit_during_send(SOURCE.replace(
+        "builtin.open_synth\"",
+        "builtin.test_tone\"\n  effects:\n    - gain: factor=0.5",
+    ));
+    let probes = [
+        ("insert", "track(Keys).tap(fx1).range(0s,0.25s)"),
+        ("output", "track(Keys).tap(post_fx).range(0s,0.25s)"),
+    ];
+    for (id, selector) in probes {
+        fake.queue(id, "audition_range", json!({"selector":selector}));
+    }
+    let outcome = block_on(fake.run(SessionPermission::Write));
+    assert!(!outcome.failed, "{outcome:?}");
+    let results = fake.results();
+    let [(a, left), (b, right)] = probes.map(|(id, selector)| {
+        let (_, receipt) = results.iter().find(|(key, _)| key == id).unwrap();
+        assert_eq!(receipt["clock"]["signal_selector"], selector);
+        let reference = receipt["native_reference"].as_str().unwrap();
+        let page = fake
+            .store
+            .terminal_native_audio(
+                &fake.session,
+                reference,
+                100,
+                512,
+                fake.cancel.flag().as_ref(),
+            )
+            .unwrap()
+            .into_artifact()
+            .unwrap();
+        assert_eq!(page["clock"], receipt["clock"]);
+        (
+            reference,
+            page["audio"]["base64"].as_str().unwrap().to_owned(),
+        )
+    });
+    assert_eq!(left, right);
+    assert_ne!(a, b);
+}
+
+#[test]
+fn loop_native_auditions_keep_revision_and_channels_for_explicit_analysis() {
+    let fake = Fake::clip_fixture();
+    fake.clips.as_ref().unwrap().lock_inner().audio.sample_rate = 48_000;
+    let request = json!({"start":0.0,"end":1.0,"channel":"stereo","clip_sample_rate":48000});
+    fake.queue("before", "audition_range", request.clone());
+    fake.edit_clip("edit", &SOURCE.replace("C4", "G4"));
+    let output = fake._root.path().join("candidate.wav");
+    let mut explicit = request;
+    explicit["path"] = json!(output);
+    fake.queue("after", "audition_range", explicit);
+    let mut spec = fake.spec(SessionPermission::Write);
+    spec.audio = Some(AudioShape {
+        channels: 1,
+        sample_rate: 16_000,
+    });
+    let outcome = block_on(run_turn(&fake, spec, fake.cancel.clone()));
+    assert!(!outcome.failed, "{outcome:?}");
+    assert!(
+        fake.world()
+            .calls
+            .iter()
+            .all(|tool| !tool.starts_with("audio_"))
+    );
+
+    let receipts = fake.results();
+    let (_, before) = receipts.iter().find(|(id, _)| id == "before").unwrap();
+    let (_, after) = receipts.iter().find(|(id, _)| id == "after").unwrap();
+    for receipt in [before, after] {
+        assert_eq!(receipt["native_reference_unavailable"], false, "{receipt}");
+        assert_eq!(
+            receipt["native_format"],
+            json!({"sample_rate":48000,"channels":2,"frames":48000,"encoding":"float32"})
+        );
+        assert_eq!(receipt["inline_audio_format"]["sample_rate"], 16_000);
+        assert_eq!(receipt["inline_audio_format"]["channels"], 1);
+        for field in [
+            "source_render",
+            "source_render_sha256",
+            "stereo_evidence",
+            "measurement_validity",
+        ] {
+            assert!(receipt[field].is_null(), "unexpected {field}: {receipt}");
+        }
+    }
+    assert!(before["path"].is_null());
+    assert_eq!(after["path"], json!(output));
+    assert!(
+        before["clock"]["revision"].as_u64().unwrap()
+            < after["clock"]["revision"].as_u64().unwrap()
+    );
+    let parent = before["native_reference"].as_str().unwrap();
+    let candidate = after["native_reference"].as_str().unwrap();
+    assert_ne!(parent, candidate);
+    let exported_hash = crate::project_data::content_sha256(&output).unwrap();
+    assert_eq!(after["clip_evidence"]["output_sha256"], exported_hash);
+    let native = fake
+        .store
+        .terminal_render(&fake.session, candidate)
+        .unwrap();
+    assert_ne!(
+        crate::project_data::content_sha256(&native).unwrap(),
+        exported_hash
+    );
+
+    let sent = fake.world().sent.clone();
+    for (id, reference) in [("before", parent), ("after", candidate)] {
+        assert!(sent.iter().flatten().any(|row| {
+            row["tool_call_id"] == id && row["content"].as_str().unwrap().contains(reference)
+        }));
+        let row = sent
+            .iter()
+            .flatten()
+            .find(|row| row["native_reference"] == reference)
+            .unwrap();
+        let listening =
+            oc_engine::analysis::read_wav(row["media"][0]["path"].as_str().unwrap()).unwrap();
+        assert_eq!(listening.sample_rate, 16_000);
+        assert_eq!(listening.channel_count(), 1);
+    }
+
+    let analyze = json!({"path":parent,"stereo_evidence":{"duration":0.5}});
+    let comparison = json!({"reference":parent,"candidate":candidate,"duration":0.5});
+    let foreign = fake
+        .store
+        .create(None, None, Some("Other session"), None)
+        .unwrap();
+    for (tool, args) in [("audio_analyze", &analyze), ("audio_compare", &comparison)] {
+        let refusal = host::dispatch_native_analysis(
+            &fake.store,
+            &foreign.id,
+            tool,
+            args,
+            fake.cancel.flag().as_ref(),
+        )
+        .unwrap()
+        .err()
+        .unwrap();
+        assert!(
+            refusal.contains("unavailable in this conversation"),
+            "{refusal}"
+        );
+        fake.queue(tool, tool, args.clone());
+    }
+    let outcome = block_on(fake.run(SessionPermission::Write));
+    assert!(!outcome.failed, "{outcome:?}");
+    let results = fake.results();
+    let (_, analysis) = results
+        .iter()
+        .find(|(id, _)| id == "audio_analyze")
+        .unwrap();
+    let stereo = analysis
+        .get("stereo_evidence")
+        .or_else(|| analysis.get("stereo_evidence_preview"))
+        .unwrap();
+    assert_eq!(stereo["source"]["sample_rate_hz"], 48_000);
+    assert_eq!(stereo["source"]["source_channels"], 2);
+    let (_, comparison) = results
+        .iter()
+        .find(|(id, _)| id == "audio_compare")
+        .unwrap();
+    let validity = comparison
+        .get("measurement_validity")
+        .or_else(|| comparison.get("measurement_validity_preview"))
+        .unwrap();
+    for side in ["reference", "candidate"] {
+        assert_eq!(validity[side]["sample_rate_hz"], 48_000);
+        assert_eq!(validity[side]["source_channels"], 2);
+    }
+    for report in [analysis, comparison] {
+        assert!(!report.to_string().contains("audition-renders"));
+    }
+}
+
+#[test]
+fn loop_native_audition_handoffs_are_kept_for_text_only_models() {
+    let fake = Fake::clip_fixture();
+    fake.queue("listen", "audition_range", json!({"start":0.0,"end":0.5}));
+    let outcome = block_on(fake.run(SessionPermission::Write));
+    assert!(!outcome.failed, "{outcome:?}");
+    let results = fake.results();
+    let reference = results[0].1["native_reference"].as_str().unwrap();
+    assert_eq!(fake.world().calls, ["audition_range"]);
+    let saved = fake.saved();
+    assert!(saved.iter().any(|row| row["native_reference"] == reference));
+    assert!(
+        saved
+            .iter()
+            .all(|row| row["media"].is_null() && row["input_audio"].is_null())
+    );
+}
+
+#[test]
+fn bulk_note_changes_obey_panel_approval_and_share_one_journal_entry() {
+    use crate::commands::clip_local::fixture::{WINDOW, passage, transform};
+    for (permission, approved) in [
+        (SessionPermission::Write, true),
+        (SessionPermission::Autoreview, true),
+        (SessionPermission::RequireApproval, true),
+        (SessionPermission::RequireApproval, false),
+    ] {
+        let mut fake = Fake::new(vec![]);
+        let path = fake._root.path().join("session.ocp");
+        let original = passage();
+        fs::write(&path, &original).unwrap();
+        fake.clips = Some(open(&path, false));
+        let state = fake.clips.as_ref().unwrap();
+        let query = json!({"op":"events","selector":WINDOW,"limit":2});
+        let page = fake.call_clips(state, "query", &query).unwrap().value;
+        let mut change = transform(&page);
+        change["make_unique"] = json!(true);
+        change["event_base"] = page["event_base"].clone();
+        change["changes"] = json!([{"op":"transpose","semitones":2},{"op":"invert_pitch","axis":63},{"op":"velocity_ramp","from":32,"to":120}]);
+        fake.queue("read", "query", query);
+        fake.queue("schema", "lookup_tools", json!({"names":["edit"]}));
+        fake.queue("phrase", "edit", change);
+        if matches!(permission, SessionPermission::RequireApproval) {
+            fake.world().decisions.push_back(Some(Decision {
+                approved,
+                ..Decision::default()
+            }));
+        }
+        let outcome = block_on(fake.run(permission));
+        let results = fake.results();
+        assert_eq!(
+            outcome.journal_entries.len(),
+            usize::from(approved),
+            "{results:?}"
+        );
+        let inner = state.lock_inner();
+        if approved {
+            assert!(inner.dsl_source.contains("[E4 C4] 1q v=32"));
+            assert!(inner.dsl_source.contains("D4 1/16q v=120"));
+            assert!(
+                inner
+                    .dsl_source
+                    .starts_with(original.split("@track").next().unwrap())
+            );
+        } else {
+            assert_eq!(results[2].1["declined"], true, "{results:?}");
+            assert_eq!(inner.dsl_source, original);
+            assert_eq!(fs::read_to_string(path).unwrap(), original);
+        }
+    }
+}
+
+#[test]
+fn local_edit_keeps_unrelated_material_off_the_provider_wire() {
+    use crate::commands::clip_local::fixture::{WINDOW, passage, transform};
+    let complete = wire::offered_tool_tokens(None, true, true);
+    for window in [32_768, 65_536] {
+        for variant in ["small", "unrelated", "shared"] {
+            let mut fake = Fake::new(vec![]);
+            fake.world().context_length = window;
+            let path = fake._root.path().join("session.ocp");
+            let mut source = passage();
+            if variant == "unrelated" {
+                source.push_str("@clip unrelated_material\n  - voice | preset: keys\n");
+                for index in 0..1280 {
+                    source.push_str(&format!("    @{index}q G3 q v=42\n"));
+                }
+            } else if variant == "shared" {
+                for index in 0..24 {
+                    source.push_str(&format!(
+                        "@track other{index}\n  clip: line [13:1 - 17:1]\n"
+                    ));
+                }
+            }
+            fs::write(&path, &source).unwrap();
+            fake.clips = Some(open(&path, false));
+            let state = fake.clips.as_ref().unwrap();
+            // Precompute the scripted provider's reply on the same base.
+            // The loop still has to deliver the live query before the edit.
+            let query = json!({"op":"events","selector":WINDOW,"limit":2,"resolved":true});
+            let page = fake.call_clips(state, "query", &query).unwrap().value;
+            let mut change = transform(&page);
+            change["make_unique"] = json!(true);
+            change["event_base"] = page["event_base"].clone();
+            fake.queue("page", "query", query);
+            fake.queue("change", "edit", change);
+            let work = oc_dsl::probe::scope();
+            let outcome = block_on(fake.run(SessionPermission::Write));
+            eprintln!(
+                "local work {variant} window={window} parsed={} passes={} receivers={} {:?}",
+                work.parsed_bytes(),
+                work.work(oc_dsl::probe::Stage::ScheduledPass),
+                work.work(oc_dsl::probe::Stage::AutomationTargets),
+                work.counts()
+            );
+            if oc_dsl::probe::ENABLED {
+                let counts = work.counts();
+                assert_eq!(
+                    (
+                        counts.validations,
+                        counts.identity_walks,
+                        counts.document_indexes,
+                        counts.renders
+                    ),
+                    (0, 0, 0, 0)
+                );
+                assert!(work.parsed_bytes() > 0);
+                if variant == "unrelated" {
+                    assert!(work.parsed_bytes() < source.len());
+                }
+            }
+            drop(work);
+            assert!(!outcome.failed, "{outcome:?}");
+            let results = fake.results();
+            assert_eq!(results[0].1["matched"], 128, "{results:?}");
+            assert_eq!(outcome.journal_entries.len(), 1, "{results:?}");
+            assert_eq!(state.lock_inner().dsl_source.matches("v=68").count(), 128);
+            let world = fake.world();
+            assert_eq!(world.sent.len(), 3);
+            let fixed = world.schema_tokens[0];
+            assert!(fixed < complete);
+            assert_eq!(world.schema_tokens, [fixed; 3]);
+            for names in &world.offered {
+                for required in [
+                    "query",
+                    "edit",
+                    "edit_subtree",
+                    "audition_range",
+                    "lookup_tools",
+                ] {
+                    assert!(names.iter().any(|name| name == required));
+                }
+            }
+            let budget = wire::TokenBudget::new(window, fixed).unwrap();
+            let mut estimates = Vec::new();
+            for wire in &world.sent {
+                let text = serde_json::to_string(wire).unwrap();
+                assert!(!text.contains("unrelated_material"));
+                assert!(!text.contains("other23"));
+                estimates.push(crate::ai::sessions::estimate_tokens(wire));
+            }
+            let input = world
+                .sent
+                .iter()
+                .map(|wire| budget.measure(wire))
+                .collect::<Vec<_>>();
+            eprintln!(
+                "local edit {variant} window={window} bytes={} conversation_estimates={estimates:?} full_tools={complete} tool_estimate={fixed} input_estimates={input:?}",
+                source.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn lookup_loads_the_requested_schema_only_for_this_turn() {
+    let fake = Fake::clip_fixture();
+    fake.world().text_protocol = false;
+    fake.queue("lookup", "lookup_tools", json!({"names":["project_get"]}));
+    fake.queue("use", "project_get", json!({"view":"summary"}));
+    let outcome = block_on(fake.run(SessionPermission::Write));
+    assert!(!outcome.failed, "{outcome:?}");
+    assert!(outcome.journal_entries.is_empty());
+    let records = fake.results();
+    assert_eq!(records[0].1, json!({"loaded":["project_get"]}));
+    assert!(records[1].1["error"].is_null(), "{records:?}");
+    let next = block_on(fake.run(SessionPermission::Write));
+    assert!(!next.failed, "{next:?}");
+    let world = fake.world();
+    let visible = world
+        .offered
+        .iter()
+        .map(|list| list.iter().any(|name| name == "project_get"))
+        .collect::<Vec<_>>();
+    assert_eq!(visible, [false, true, true, false]);
+    assert!(world.schema_tokens[1] > world.schema_tokens[0]);
+    assert_eq!(world.schema_tokens[0], world.schema_tokens[3]);
+}
+
+#[test]
+fn lookup_never_grants_a_disabled_tool_or_executes_a_requested_write() {
+    let fake = Fake::clip_fixture();
+    let old = fake.clips.as_ref().unwrap().lock_inner().dsl_source.clone();
+    fake.queue(
+        "mix",
+        "lookup_tools",
+        json!({"names":["project_get","sample_pull"]}),
+    );
+    fake.queue(
+        "allowed",
+        "lookup_tools",
+        json!({"names":["clip_operation"]}),
+    );
+    let mut spec = fake.spec(SessionPermission::Write);
+    spec.toolsets = Some(vec!["dsl-edit".to_string()]);
+    let out = block_on(run_turn(&fake, spec, fake.cancel.clone()));
+    assert!(out.journal_entries.is_empty());
+    let results = fake.results();
+    assert!(results[0].1["error"].is_string(), "{results:?}");
+    assert!(
+        results[1].1["tools"][0]["inputSchema"].is_object(),
+        "{results:?}"
+    );
+    assert_eq!(fake.clips.as_ref().unwrap().lock_inner().dsl_source, old);
+    let world = fake.world();
+    for offered in &world.offered {
+        assert!(
+            offered
+                .iter()
+                .all(|name| name != "project_get" && name != "sample_pull")
+        );
+    }
+    assert!(
+        world
+            .offered
+            .last()
+            .unwrap()
+            .iter()
+            .any(|name| name == "clip_operation")
+    );
 }

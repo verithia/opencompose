@@ -275,11 +275,94 @@ The envelope is a point curve, not an effect insert: the engine evaluates it per
 sample inside the clip mix, after `gain:` and the fades/crossfade, before track
 effects.
 
+## Comping recorded takes
+
+For Clip projects, the take planner reuses the existing placement split
+operation and its clock. The selector supplies all intersecting placements
+on one track. The planner checks coverage within the named group and
+preserves each fragment's source, take number and adjusted playback offset.
+The first fragment retains the placement name. Other groups are untouched.
+A timed transition uses two pairs of overlapping placement fades. The
+clock resolves the two boundaries independently so the same time in
+milliseconds can span different quarter-note durations across a tempo change.
+No rendered file is created. The ordinary edit batch stages the changed
+placement headers, then validates and publishes them together. Save As
+collects both active and muted sample definitions.
+
+When a shared sample row gains anonymous fragments, the editor can keep
+named placements bound to their existing identities. It resolves each
+fragment through the original track and checks the new overlap warnings
+with the same routine as a full project check. Changes to named bindings,
+linked groups or unresolved inputs can require a wider check.
+
 ## Bounce and consolidate
 
 Two edits turn rendered audio back into a clip. Both render offline, write one
 media file, and replace their source in a single undo entry. Both refuse with
 the reason in front of the change instead of publishing a half-applied edit.
+
+### Authored Clip projects
+
+The agent batch operations `consolidate` and `bounce` share the
+[Clip editing contract](../agent-surface.md#local-queries-and-edits).
+`commands/clip_print.rs` resolves whole placements, checks common output
+settings and pins source file stamps. The existing preview graph and
+contribution map select the pre-fader signal. Both the CLI and agent
+use `ExportScore::into_row_print`. The mixer records the bus slot and
+insert count before folding balance into the same stage. Without inserts
+the engine sums physical taps. With inserts the projection retains the
+source trim and actual insert buses, then stops before output balance,
+gain, sends and master. The existing exact range renderer sums those
+signals. The tail takes the longest serial source release and insert
+path, including lookahead and bounce-only decay. A returned stereo print
+uses the existing balance law even when its channels match. This prevents
+applying the mono centre attenuation twice. A dry branch and a detector
+input cannot be collapsed into this output without changing the graph.
+
+Rendering runs outside the document lock. A dry run prepares the graph
+and checks the proposed splice without writing or decoding the print.
+It cannot guarantee that a subsequent decode will succeed.
+
+The declaration batch owns the source splice and its inverse.
+`HandoffMedia` owns the WAV until the outer transaction commits. The host
+checks the project folder, input stamps and staged file before publication.
+Rollback withdraws only the file it still owns. A successful Undo retains
+the media for Redo. The print duration uses the project export rate when
+declared and otherwise the captured device rate.
+
+The committing edit owns a journal record for each generated WAV. It
+captures the selected placement IDs, operation, rate, frame count, size and
+SHA-256 of the complete file. The project-relative name is derived from two
+numeric IDs. A print record cannot supply an arbitrary source path.
+A failed outer transaction publishes no record.
+
+On Save As or Move to another folder, the Clip save captures live references
+and pins older Undo and newer Redo journal ranges. The save worker streams
+their reference fields without replaying patches. In-place saves skip that
+work. The existing collector stages each print once, checks its length and
+digest, and refuses a missing, redirected or replaced file before publishing
+the copy. A verified print can contain up to 128 MiB of stereo float PCM
+plus its WAV header. An ordinary file at the same path still has the 64 MiB
+limit. The shared 256 MiB and 1,024 file project limits still apply. The
+journal capture also limits the cold index snapshot to one million entries.
+Clearing history drops references without deleting audio from disk.
+
+For ordinary sample clips, each edit collects relative paths from replaced
+and inserted content in the forward and inverse deltas before compression.
+Only paths present on one side are recorded. A level edit keeps the same
+source and adds no path. The current document and these transitions cover
+the retained linear history, including states reached through checkpoints.
+No older unindexed entry is backfilled.
+
+A cross-folder copy deduplicates historical paths within 1,024 names and
+128 KiB of path text. Exceeding either budget stops the copy. Ordinary
+audio uses the project folder handle, refuses redirected paths, and must
+have a supported suffix and a readable audio header. The existing collector
+checks file budgets and includes required sample credits. Generated prints
+are verified first, even when a sample also references the print. Ordinary
+sample references do not archive earlier bytes at the same filename.
+
+The following desktop commands describe score projects.
 
 ### Bounce
 

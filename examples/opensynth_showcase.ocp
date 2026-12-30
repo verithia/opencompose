@@ -27,61 +27,67 @@
   plugin: "builtin.open_synth"
   params: {osc.a.waveform: 2, osc.a.level: 0.68, osc.a.pulse_width: 0.3, osc.b.waveform: 1, osc.b.level: 0.17, ring.level: 0.12, filter.mode: 1, filter.cutoff: 1800Hz, filter.resonance: 0.44, filter.env.amount: 4.6, filter_env.attack: 0s, filter_env.decay: 0.16s, filter_env.sustain: 0, filter_env.release: 0.12s, amp.attack: 0s, amp.decay: 0.22s, amp.sustain: 0.12, amp.release: 0.18s, quality.oversampling: 1}
 
+@clip bassline
+  - bass | preset: neon_bass, vol: -4dB, pan: 0
+    @0 C2 q f
+    @1 C3 8th mf
+    @1.5 G2 8th mf
+    @2 Bb2 q f
+    @3 G2 q mf
+    @4 Ab2 q f
+    @5 Eb2 q mf
+    @6 G2 h f
+    @8 C2 q f
+    @9 G2 q mf
+    @10 Bb2 q f
+    @11 C3 q ff
+    @12 G2 h mf
+    @14 C2 h f
+
+@clip harmony
+  - pad | preset: glass_pad, vol: -10dB, pan: 0
+    @0.0 C3 w mp
+    @0.0 Eb3 w mp
+    @0.0 G3 w mp
+    @4.0 Ab2 w mp
+    @4.0 C3 w mp
+    @4.0 Eb3 w mp
+    @8.0 Bb2 w mp
+    @8.0 D3 w mp
+    @8.0 F3 w mp
+    @12.0 C3 w mf
+    @12.0 Eb3 w mf
+    @12.0 G3 w mf
+
+@clip motif
+  - pluck | preset: pulse_pluck, vol: -7dB, pan: 0.2
+    @0 C5 8th mf
+    @0.5 G4 8th mp
+    @1 Eb5 8th mf
+    @1.5 G4 8th mp
+    @2 C5 8th mf
+    @2.5 G4 8th mp
+    @3 Bb4 q f
+    @4 Ab4 8th mf
+    @4.5 Eb5 8th f
+    @5 C5 q mf
+    @6 G4 h mp
+    @8 Bb4 8th mf
+    @8.5 F5 8th f
+    @9 D5 q mf
+    @10 G4 h mp
+    @12 C5 q f
+    @13 G4 q mf
+    @14 Eb5 h f
+
 @track "bass"
-  @clip bassline [1:1 - 5:1]
-    - bass | preset: neon_bass, vol: -4dB, pan: 0
-      C2 q f
-      C3 8th mf
-      G2 8th mf
-      Bb2 q f
-      G2 q mf
-      Ab2 q f
-      Eb2 q mf
-      G2 h f
-      C2 q f
-      G2 q mf
-      Bb2 q f
-      C3 q ff
-      G2 h mf
-      C2 h f
+  clip: bassline [1:1 - 5:1]
 
 @track "pad"
-  @clip harmony [1:1 - 5:1]
-    - pad | preset: glass_pad, vol: -10dB, pan: 0
-      @0.0 C3 w mp
-      @0.0 Eb3 w mp
-      @0.0 G3 w mp
-      @4.0 Ab2 w mp
-      @4.0 C3 w mp
-      @4.0 Eb3 w mp
-      @8.0 Bb2 w mp
-      @8.0 D3 w mp
-      @8.0 F3 w mp
-      @12.0 C3 w mf
-      @12.0 Eb3 w mf
-      @12.0 G3 w mf
+  clip: harmony [1:1 - 5:1]
 
 @track "pluck"
-  @clip motif [1:1 - 5:1]
-    - pluck | preset: pulse_pluck, vol: -7dB, pan: 0.2
-      C5 8th mf
-      G4 8th mp
-      Eb5 8th mf
-      G4 8th mp
-      C5 8th mf
-      G4 8th mp
-      Bb4 q f
-      Ab4 8th mf
-      Eb5 8th f
-      C5 q mf
-      G4 h mp
-      Bb4 8th mf
-      F5 8th f
-      D5 q mf
-      G4 h mp
-      C5 q f
-      G4 q mf
-      Eb5 h f
+  clip: motif [1:1 - 5:1]
 
 @master
   effects:

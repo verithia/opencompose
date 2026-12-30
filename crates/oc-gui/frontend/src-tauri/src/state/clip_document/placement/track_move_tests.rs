@@ -5,7 +5,7 @@ use crate::{
 };
 use oc_dsl::authored::{EditOwner, PlacementId, TrackId};
 
-fn move_grouped_inline(
+fn move_grouped_placement(
     previous: &Candidate,
     placement: PlacementId,
     track: TrackId,
@@ -32,7 +32,7 @@ fn move_grouped_inline(
         .unwrap()
         .into_candidate();
     let reference = request
-        .placement_operation(&previous.document.project)
+        .placement_operation(&previous.document.project, None)
         .unwrap()
         .stage_with::<Reference>(previous.document.project.clone(), None, &previous.source)
         .unwrap()
@@ -52,63 +52,52 @@ fn move_grouped_inline(
 }
 
 #[test]
-fn indexed_cross_track_move_preserves_inline_notes_groups_and_crlf_in_both_directions() {
-    let source = concat!(
-        "@preset p | source: builtin\r\n",
-        "@track A // origin\r\n",
-        "    // phrase 🎵\r\n",
-        "    @clip \"take [1]\" [0 - 4], name: one // take\r\n",
-        "        - hand | preset: p\r\n",
-        "            C4 q  // note\r\n",
-        "            // note tail\r\n",
-        "@track B // destination\r\n",
-        "  @clip tail [0 - 1], name: two | length: q\r\n",
-        "    // tail annotation\r\n",
-        "@track spare // untouched\r\n",
-        "@group pair | members: [one, two], link: [move] // group\r\n",
-    );
+fn indexed_cross_track_move_preserves_definitions_groups_and_crlf_in_both_directions() {
+    let source = "@preset p | source: builtin\r\n@clip \"take [1]\"\r\n    - hand | preset: p\r\n        @0 C4 q  // note\r\n\r\n@clip tail | length: q\r\n\r\n@track A // origin\r\n    // phrase 🎵\r\n    clip: \"take [1]\" [0 - 4], name: one // take\r\n            // note tail\r\n@track B // destination\r\n  clip: tail [0 - 1], name: two\r\n    // tail annotation\r\n@track spare // untouched\r\n@group pair | members: [one, two], link: [move] // group\r\n";
     let original = Candidate::parse(source.into()).unwrap();
     let project = &original.document.project;
     let origin = &project.tracks[0];
     let destination = &project.tracks[1];
     let placement = origin.placements[0].id;
 
-    let forward = move_grouped_inline(&original, placement, destination.id, "3:1");
+    let forward = move_grouped_placement(&original, placement, destination.id, "3:1");
     let moved = &forward.document.project;
     assert_eq!(moved.placement_slot(placement), Some((1, 1)));
     assert_eq!(moved.tracks[1].placements[0], destination.placements[0]);
     assert_eq!(moved.placement_groups, project.placement_groups);
-    assert!(forward.source.starts_with(concat!(
-        "@preset p | source: builtin\r\n",
+    let (definitions, _) = source.split_once("@track A").unwrap();
+    assert!(forward.source.starts_with(definitions));
+    assert!(forward.source.contains(concat!(
         "@track A // origin\r\n",
         "@track B // destination\r\n",
-        "  @clip tail [0 - 1], name: two | length: q\r\n",
+        "  clip: tail [0 - 1], name: two\r\n",
         "    // tail annotation\r\n",
         "  // phrase 🎵\r\n",
+        "  clip: \"take [1]\" ",
     )));
     assert!(forward.source.ends_with(concat!(
-        "          C4 q  // note\r\n",
-        "          // note tail\r\n",
         "@track spare // untouched\r\n",
         "@group pair | members: [one, two], link: [move] // group\r\n",
     )));
 
-    let reverse = move_grouped_inline(&forward, placement, origin.id, "5:1");
+    let reverse = move_grouped_placement(&forward, placement, origin.id, "5:1");
     let moved = &reverse.document.project;
     assert_eq!(moved.placement_slot(placement), Some((0, 0)));
     assert_eq!(moved.tracks[1].placements[0], destination.placements[0]);
     assert_eq!(moved.placement_groups, project.placement_groups);
-    assert!(reverse.source.starts_with(concat!(
-        "@preset p | source: builtin\r\n",
+    assert!(reverse.source.starts_with(definitions));
+    assert!(reverse.source.contains(concat!(
         "@track A // origin\r\n",
         "  // phrase 🎵\r\n",
-        "  @clip \"take [1]\" ",
+        "  clip: \"take [1]\" ",
     )));
+    assert_eq!(
+        reverse.source.matches("// note tail").count(),
+        source.matches("// note tail").count(),
+    );
     assert!(reverse.source.ends_with(concat!(
-        "          C4 q  // note\r\n",
-        "          // note tail\r\n",
         "@track B // destination\r\n",
-        "  @clip tail [0 - 1], name: two | length: q\r\n",
+        "  clip: tail [0 - 1], name: two\r\n",
         "    // tail annotation\r\n",
         "@track spare // untouched\r\n",
         "@group pair | members: [one, two], link: [move] // group\r\n",

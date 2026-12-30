@@ -1473,6 +1473,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             "gemini-wire-fixture",
             "gemini-wire-model",
             crate::ai::limits::ModelLimits {
+                audio_input: None,
                 context: 128_000,
                 max_output: 1_234,
                 input: crate::ai::limits::InputModalities {

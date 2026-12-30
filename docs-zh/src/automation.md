@@ -9,7 +9,7 @@
   params: {filter.cutoff: 1200Hz}
 @clip chord
   - keys | preset: pad
-    [D3 F3 A3] w mp
+    @0 [D3 F3 A3] w mp
 @clip brighten | automation: clip(chord).keys.filter.cutoff
   @0 1200Hz curve=smooth
   @2 4000Hz
@@ -44,7 +44,7 @@ OpenSynth 的归一化自动化覆盖每个参数的完整范围，包括选择�
 
 ## 时间点与归属
 
-曲线属性影响从该点出发的线段。例如 `curve=exponential curvature=-3` 会改变过渡快慢。使用 `step: follow` 时每个点都要指定时间。使用固定步长时，下一个隐式点前进一个步长。末点决定推算长度，不再多加一步。若只有零时刻的点，须给出正的 `length:`。
+曲线属性影响从该点出发的线段。例如 `curve=exponential curvature=-3` 会改变过渡快慢。每个点都要明确指定位置。末点决定推算长度。若只有零时刻的点，须给出正的 `length:`。
 
 普通放置结束时释放目标。加上 `hold` 可以保持末值，直到另一写入源接管。同一目标的写入时间应避免重叠。给某个乐器写局部音色自动化后，该次使用的音色参数都由局部控制。其他乐器仍可继承指向 `preset(pad)` 的自动化。
 
@@ -121,10 +121,11 @@ VST3 和 CLAP 保存的地址包含控件名称与原生编号（如 `clip(chord
 @bus routed
   effects:
     - multiband: band_count=four_bands
+@clip line
+  - lead | preset: voice, routes: [routed]
+    @0 C4 q
 @track Lead
-  @clip line [0 - 1q]
-    - lead | preset: voice, routes: [routed]
-      C4 q
+  clip: line [0 - 1q]
 @control_link sweep | from: cc(74, 1)
   -> target: bus(routed).fx1.crossover_1, formula: linear, smoothing: 20ms
 ```

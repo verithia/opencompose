@@ -5,7 +5,7 @@
 use super::wire::{MAX_READ_CHARS, MAX_SENT_CHARS};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// Results kept across every conversation; the oldest is evicted first.
 pub const MAX_STORED_RESULTS: usize = 64;
@@ -19,18 +19,19 @@ pub const MAX_STORED_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Default)]
 pub struct ResultStore {
-    entries: VecDeque<(String, String, String)>,
+    // A provider can reuse a call id. Only a saved result hash identifies the bytes.
+    entries: VecDeque<(String, String, Arc<str>)>,
 }
 
 impl ResultStore {
-    pub fn remember(&mut self, scope: &str, call: &str, text: String) {
+    pub fn remember(&mut self, scope: &str, sha: &str, text: Arc<str>) {
         if text.chars().count() > MAX_STORED_CHARS {
             return;
         }
         self.entries
-            .retain(|(owner, id, _)| !(owner == scope && id == call));
+            .retain(|(owner, id, _)| !(owner == scope && id == sha));
         self.entries
-            .push_back((scope.to_owned(), call.to_owned(), text));
+            .push_back((scope.to_owned(), sha.to_owned(), text));
         // The conversation's own oldest result goes first while it holds more
         // than its share of the count or of the memory, so one busy
         // conversation pays for its own results; then the oldest of all goes,
@@ -72,52 +73,47 @@ impl ResultStore {
         self.entries.iter().map(|(_, _, text)| text.len()).sum()
     }
 
-    /// One page of a stored result, or the refusal the model reads.
-    pub fn page(
-        &self,
-        scope: &str,
-        call: &str,
-        offset: Option<f64>,
-        limit: Option<f64>,
-    ) -> Result<Value, Value> {
-        let Some((_, _, text)) = self
-            .entries
-            .iter()
-            .find(|(owner, id, _)| owner == scope && id == call)
-        else {
-            return Err(json!({
-                "error": format!("No stored result for {call}. It may have been evicted; run a narrower query instead."),
-            }));
-        };
-        let chars: Vec<char> = text.chars().collect();
-        let whole = |value: Option<f64>| value.filter(|n| n.is_finite()).map(|n| n.trunc());
-        let start = whole(offset).unwrap_or(0.0).clamp(0.0, chars.len() as f64) as usize;
-        let size = whole(limit)
-            .filter(|n| *n >= 1.0)
-            .unwrap_or(MAX_SENT_CHARS as f64)
-            .min(MAX_READ_CHARS as f64) as usize;
-        let end = (start + size).min(chars.len());
-        Ok(json!({
-            "id": call,
-            "offset": start,
-            "limit": size,
-            "total": chars.len(),
-            "text": chars[start..end].iter().collect::<String>(),
-        }))
-    }
-
-    /// The whole stored result, for the view that renders it in full.
-    pub fn full(&self, scope: &str, call: &str) -> Option<String> {
+    /// Clone only the shared handle while holding the cache mutex.
+    pub fn full(&self, scope: &str, sha: &str) -> Option<Arc<str>> {
         self.entries
             .iter()
-            .find(|(owner, id, _)| owner == scope && id == call)
-            .map(|(_, _, text)| text.clone())
+            .find(|(owner, hash, _)| owner == scope && hash == sha)
+            .map(|(_, _, text)| Arc::clone(text))
     }
 
     /// Drops one conversation's results, for a revert that cuts its calls.
     pub fn forget(&mut self, scope: &str) {
         self.entries.retain(|(owner, _, _)| owner != scope);
     }
+}
+
+/// Slice on character boundaries, outside the lock and without an entire UTF-32 copy.
+pub fn page(
+    text: Option<&str>,
+    call: &str,
+    offset: Option<f64>,
+    limit: Option<f64>,
+) -> Result<Value, Value> {
+    let Some(text) = text else {
+        return Err(
+            json!({"error":format!("No stored result for {call}. Run a narrower query instead.")}),
+        );
+    };
+    let total = text.chars().count();
+    let whole = |value: Option<f64>| value.filter(|n| n.is_finite()).map(|n| n.trunc());
+    let start = whole(offset).unwrap_or(0.0).clamp(0.0, total as f64) as usize;
+    let size = whole(limit)
+        .filter(|n| *n >= 1.0)
+        .unwrap_or(MAX_SENT_CHARS as f64)
+        .min(MAX_READ_CHARS as f64) as usize;
+    let end = (start + size).min(total);
+    Ok(json!({
+        "id": call,
+        "offset": start,
+        "limit": size,
+        "total": total,
+        "text": text.chars().skip(start).take(end - start).collect::<String>(),
+    }))
 }
 
 pub static RESULTS: LazyLock<Mutex<ResultStore>> = LazyLock::new(Mutex::default);
@@ -137,9 +133,15 @@ mod tests {
     fn pages_are_scoped_bounded_and_evicted_oldest_first() {
         let mut store = ResultStore::default();
         store.remember("s1", "c1", "abcdef".into());
-        let page = store.page("s1", "c1", Some(2.0), Some(3.0)).unwrap();
+        let first = page(
+            store.full("s1", "c1").as_deref(),
+            "id",
+            Some(2.0),
+            Some(3.0),
+        )
+        .unwrap();
         assert_eq!(
-            (page["text"].as_str(), page["total"].as_u64()),
+            (first["text"].as_str(), first["total"].as_u64()),
             (Some("cde"), Some(6))
         );
         assert_eq!(store.full("s1", "c1").as_deref(), Some("abcdef"));
@@ -149,10 +151,16 @@ mod tests {
             "another conversation sees nothing"
         );
         assert!(
-            store.page("s2", "c1", None, None).is_err(),
+            page(store.full("s2", "c1").as_deref(), "id", None, None).is_err(),
             "another conversation reads nothing"
         );
-        let past = store.page("s1", "c1", Some(99.0), Some(1e9)).unwrap();
+        let past = page(
+            store.full("s1", "c1").as_deref(),
+            "id",
+            Some(99.0),
+            Some(1e9),
+        )
+        .unwrap();
         assert_eq!(
             (past["text"].as_str(), past["limit"].as_u64()),
             (Some(""), Some(MAX_READ_CHARS as u64))
@@ -160,9 +168,9 @@ mod tests {
         for index in 0..MAX_RESULTS_PER_CONVERSATION {
             store.remember("s1", &format!("n{index}"), "x".into());
         }
-        assert!(store.page("s1", "c1", None, None).is_err());
+        assert!(page(store.full("s1", "c1").as_deref(), "id", None, None).is_err());
         store.forget("s1");
-        assert!(store.page("s1", "n31", None, None).is_err());
+        assert!(store.full("s1", "n31").is_none());
     }
 
     #[test]
@@ -183,7 +191,7 @@ mod tests {
         );
         // Multi-byte text is counted in bytes, not characters.
         let mut store = ResultStore::default();
-        let wide = "\u{4e2d}".repeat(MAX_STORED_CHARS);
+        let wide: Arc<str> = "\u{4e2d}".repeat(MAX_STORED_CHARS).into();
         for index in 0..MAX_STORED_RESULTS {
             store.remember(&format!("s{index}"), "c", wide.clone());
         }
@@ -196,7 +204,7 @@ mod tests {
         let mut store = ResultStore::default();
         store.remember("quiet", "c", "small".into());
         // Six results of about 6 MB each pass the 32 MiB bound.
-        let large = "\u{4e2d}".repeat(MAX_STORED_CHARS);
+        let large: Arc<str> = "\u{4e2d}".repeat(MAX_STORED_CHARS).into();
         for index in 0..6 {
             store.remember("busy", &format!("c{index}"), large.clone());
         }

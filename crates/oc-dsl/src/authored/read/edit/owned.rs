@@ -4,8 +4,10 @@ use super::*;
 use crate::source_map::Sections;
 use splice::shifted;
 use std::sync::Weak;
+mod isolation;
 mod movement;
 mod slots;
+pub use isolation::IsolationReadback;
 use slots::Slots;
 
 #[derive(Clone, Debug)]
@@ -25,11 +27,59 @@ struct Snapshot {
     warnings: Vec<crate::ParseWarning>,
     limits: SourceLimits,
     index: Arc<[Entry]>,
+    form: Arc<FormBlocks>,
     clip_ids: Arc<HashMap<String, ClipId>>,
     remaining: bounds::Budget,
     identity: Arc<()>,
     previous: Option<RefreshOrigin>,
     transfer: Option<movement::Transfer>,
+    isolation: Option<isolation::Refresh>,
+}
+
+/// Form declarations do not allocate parser IDs. Index their block ordinals
+/// once on open. Owner-local refreshes and appended isolation clips preserve
+/// those ordinals, while the byte positions come from the current snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormOwner {
+    Header,
+    Section(usize),
+    Marker(usize),
+}
+
+#[derive(Debug, Default)]
+struct FormBlocks {
+    header: Option<usize>,
+    sections: Vec<usize>,
+    markers: Vec<usize>,
+}
+
+impl FormBlocks {
+    fn new(entries: &[Entry]) -> Self {
+        let mut result = Self::default();
+        for (i, entry) in entries.iter().enumerate() {
+            match entry.owner {
+                Owner::Header => result.header = Some(i),
+                Owner::Marker(n) => {
+                    debug_assert_eq!(n, result.markers.len());
+                    result.markers.push(i);
+                }
+                Owner::Section(n) => {
+                    debug_assert_eq!(n, result.sections.len());
+                    result.sections.push(i);
+                }
+                _ => {}
+            }
+        }
+        result
+    }
+
+    fn block(&self, owner: FormOwner) -> Option<usize> {
+        match owner {
+            FormOwner::Header => self.header,
+            FormOwner::Section(i) => self.sections.get(i).copied(),
+            FormOwner::Marker(i) => self.markers.get(i).copied(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -147,6 +197,32 @@ impl OwnedEditSession {
         &self.0.project
     }
 
+    /// Resolve the current row through the sparse parser index. Sample rows
+    /// cannot introduce instrument sidechain receivers or automation writers.
+    pub(in crate::authored) fn sample_row(&self, row: usize) -> bool {
+        let sample = |p: &Placement| {
+            let PlacedContent::Shared(reference) = &p.content else {
+                return None;
+            };
+            let id = reference.id?;
+            let (block, _) = self
+                .0
+                .location(usize::try_from(id.0.checked_sub(1)?).ok()?)?;
+            let Owner::Clip(index) = self.0.index.get(block)?.owner else {
+                return None;
+            };
+            let clip = self.project().clips.get(index)?;
+            (id == clip.id
+                && reference.name == clip.name
+                && matches!(clip.content, ClipContent::Sample(_)))
+            .then_some(())
+        };
+        self.project()
+            .tracks
+            .get(row)
+            .is_some_and(|track| track.placements.iter().all(|p| sample(p).is_some()))
+    }
+
     /// Number of live parser identities, the allocation floor on a fresh parse.
     /// A resized declaration can leave holes in the temporary line table.
     pub fn object_count(&self) -> usize {
@@ -228,6 +304,14 @@ impl OwnedEditSession {
         (std::ptr::eq(self.text(), text) || self.text() == text).then(|| self.0.bind_source(text))
     }
 
+    /// Exact declaration and children. Do not claim the final line's comment,
+    /// its line ending, or comments introducing the next declaration.
+    pub fn form_range(&self, owner: FormOwner) -> Option<Range<usize>> {
+        let block = self.0.blocks.get(self.0.form.block(owner)?)?;
+        let end = block.start.checked_add(block.nodes.last()?.span.end())?;
+        Some(block.start..end)
+    }
+
     /// Locate the export value in the installed declaration index. A document
     /// without a header gets one after its optional version declaration.
     pub fn export_settings_edit(
@@ -236,9 +320,8 @@ impl OwnedEditSession {
     ) -> Result<(Range<usize>, String), Diagnostic> {
         let header = self
             .0
-            .index
-            .iter()
-            .position(|e| matches!(e.owner, Owner::Header))
+            .form
+            .header
             .map(|i| self.0.blocks[i].bind(self.text()));
         let version = self
             .0
@@ -311,6 +394,91 @@ impl OwnedEditSession {
             .nodes
             .get(block.nodes[root].subtree_end.checked_sub(1)?)?;
         Some(block.start + span.start()..block.start + last.span.end())
+    }
+
+    /// Rebind one owner when inserting its first effect or adding an output group.
+    pub fn insert_owner_block(&self, chain: EffectChain) -> Option<Line<'_>> {
+        let i = match chain {
+            EffectChain::Master => self
+                .0
+                .index
+                .iter()
+                .position(|e| matches!(e.owner, Owner::Master))?,
+            EffectChain::Bus(index) => self.0.owner_block(EditOwner::Bus(index))?,
+            EffectChain::Preset { preset, .. } => {
+                let id = self.project().presets.get(preset)?.id.0;
+                self.0
+                    .location(usize::try_from(id.checked_sub(1)?).ok()?)?
+                    .0
+            }
+        };
+        Some(self.0.blocks[i].bind(self.text()))
+    }
+
+    /// An effect occupies a single leaf line with its own parser ID.
+    pub fn insert_line(&self, id: EffectId) -> Option<Line<'_>> {
+        self.header(id.0)
+    }
+
+    pub(in crate::authored) fn empty_insert_headers(
+        &self,
+        id: u64,
+        sole: bool,
+    ) -> Option<Vec<Range<usize>>> {
+        let (index, _) = self.0.location(usize::try_from(id.checked_sub(1)?).ok()?)?;
+        let block = &self.0.blocks[index];
+        let start = self.line_span(id)?.start().checked_sub(block.start)?;
+        let at = block
+            .nodes
+            .binary_search_by_key(&start, |n| n.span.start())
+            .ok()?;
+        let mut ranges = vec![];
+        for parent in block.nodes[..at]
+            .iter()
+            .rev()
+            .filter(|n| n.subtree_end > at)
+        {
+            let span = shifted(self.text(), parent.span, block.start as isize);
+            let header = span.text(self.text())?;
+            if header == "effects:" {
+                if sole {
+                    ranges.push(span.start()..span.end());
+                }
+                return Some(ranges);
+            }
+            if !header.starts_with("out(") {
+                return None;
+            }
+            ranges.push(span.start()..span.end());
+        }
+        None
+    }
+
+    pub(in crate::authored) fn control_link_blocks(
+        &self,
+    ) -> impl Iterator<Item = (usize, Line<'_>)> {
+        self.0.index.iter().enumerate().filter_map(|(i, entry)| {
+            let Owner::Link(link) = entry.owner else {
+                return None;
+            };
+            Some((link, self.0.blocks[i].bind(self.text())))
+        })
+    }
+
+    pub(in crate::authored) fn property(&self, id: u64, key: &str) -> Option<Range<usize>> {
+        let header = self.header(id)?;
+        if let Some(range) = header.property_range(key) {
+            return Some(range);
+        }
+        // A declaration can put a property on its own line.
+        let (index, _) = self.0.location(usize::try_from(id.checked_sub(1)?).ok()?)?;
+        let block = &self.0.blocks[index];
+        let start = header.span.start().checked_sub(block.start)?;
+        let at = block
+            .nodes
+            .binary_search_by_key(&start, |n| n.span.start())
+            .ok()?;
+        LineSpan::bind(&block.nodes, self.text(), block.start as isize, at).property_range(key)
     }
 
     fn header(&self, parser_id: u64) -> Option<Line<'_>> {
@@ -578,12 +746,14 @@ impl Snapshot {
             sections,
             warnings,
             limits: snapshot.limits,
+            form: Arc::clone(&snapshot.form),
             index: refreshed.index,
             clip_ids: Arc::clone(&snapshot.clip_ids),
             remaining: refreshed.remaining,
             text: text.into(),
             identity: Arc::new(()),
             transfer: None,
+            isolation: None,
             previous: Some(RefreshOrigin {
                 identity: Arc::downgrade(&snapshot.identity),
                 owner: snapshot.index[i].owner,
@@ -639,11 +809,13 @@ impl OwnedEditSession {
             sections,
             warnings,
             limits: session.limits,
+            form: Arc::new(FormBlocks::new(&session.index)),
             index: session.index,
             clip_ids: session.clip_ids,
             remaining: session.remaining,
             identity: Arc::new(()),
             transfer: None,
+            isolation: None,
             previous: None,
         }))
     }
@@ -682,7 +854,8 @@ impl Snapshot {
             EditOwner::Clip(slot) => self.project.clips.get(slot)?.id.0,
             EditOwner::Bus(index) => self.project.buses.get(index)?.id.0,
         };
-        self.id_block(usize::try_from(id.checked_sub(1)?).ok()?)
+        self.location(usize::try_from(id.checked_sub(1)?).ok()?)
+            .map(|(block, _)| block)
     }
 
     fn bind_blocks<'a>(&self, text: &'a str) -> Vec<Line<'a>> {
@@ -721,7 +894,7 @@ mod tests {
 
     #[test]
     fn indexed_track_and_placement_views_follow_parser_ordinals_across_refresh() {
-        let text = "@preset p | source: builtin\r\n@track other\r\n@track lead\r\n  @clip pad [0 - 4], name: \"🎵\" // alias\r\n    - keys | preset: p\r\n      C4 q\r\n  @clip tail [8 - 9] | length: q";
+        let text = "@preset p | source: builtin\r\n@clip pad\r\n  - keys | preset: p\r\n    @0 C4 q\r\n\r\n@clip tail | length: q\r\n\r\n@track other\r\n@track lead\r\n  clip: pad [0 - 4], name: \"🎵\" // alias\r\n  clip: tail [8 - 9]";
         let session = OwnedEditSession::open(text, SourceLimits::default()).unwrap();
         let moved = session
             .refresh(&text.replace("[8 - 9]", "[9 - 10]"))
@@ -729,7 +902,7 @@ mod tests {
         for reader in [&session, &moved] {
             let source = reader.source(reader.text()).unwrap();
             let row = reader.track_block(1).unwrap();
-            compare_lines(std::slice::from_ref(&row), &source.blocks[2..]);
+            compare_lines(std::slice::from_ref(&row), &source.blocks[4..]);
             for (slot, child) in row.children.iter().enumerate() {
                 let header = reader.placement_header(1, slot).unwrap();
                 assert_eq!((header.span, header.text), (child.span, child.text));
@@ -738,6 +911,26 @@ mod tests {
             assert!(reader.placement_header(0, 0).is_none());
             assert!(reader.placement_header(1, 2).is_none());
             assert!(reader.track_block(2).is_none());
+        }
+    }
+
+    #[test]
+    fn form_index_follows_a_local_edit_before_the_marker() {
+        let src = concat!(
+            "@project \"One\"\r\n  tempo: 90 // keep\r\n",
+            "@track line\r\n  // row\r\n",
+            "@marker tail @5:1 // keep\r\n@section outro [5:1 - 7:1]\r\n"
+        );
+        let reader = OwnedEditSession::open(src, SourceLimits::default()).unwrap();
+        let shifted = reader
+            .refresh(&src.replace("@track line", "@track longer_name"))
+            .unwrap();
+        for snapshot in [&reader, &shifted] {
+            let read = |owner| &snapshot.text()[snapshot.form_range(owner).unwrap()];
+            assert_eq!(read(FormOwner::Header), "@project \"One\"\r\n  tempo: 90");
+            assert_eq!(read(FormOwner::Marker(0)), "@marker tail @5:1");
+            assert_eq!(read(FormOwner::Section(0)), "@section outro [5:1 - 7:1]");
+            assert!(snapshot.form_range(FormOwner::Marker(1)).is_none());
         }
     }
 
@@ -1067,15 +1260,20 @@ mod tests {
         for i in 0..40 {
             writeln!(
                 filler,
-                "@clip pad_{i}\n  - v | preset: p\n    C4 q\n    D4 q\n    E4 q\n    G4 q"
+                "@clip pad_{i}\n  - v | preset: p\n    @0 C4 q\n    @1 D4 q\n    @2 E4 q\n    @3 G4 q"
             )
             .unwrap();
         }
         let source = format!(
-            "@preset p | source: builtin\n\
-             @clip wide_clip\n  - v | preset: p\n    C4 q1001:1~q1003:1\n\
-             {filler}\
-             @clip target\n  - v | preset: p\n    C4 q\n    D4 q\n"
+            r#"@preset p | source: builtin
+@clip wide_clip
+  - v | preset: p
+    @0 C4 q1001:1~q1003:1
+{filler}@clip target
+  - v | preset: p
+    @0 C4 q
+    @1 D4 q
+"#
         );
         let base = OwnedEditSession::open(&source, Default::default()).unwrap();
         assert!(

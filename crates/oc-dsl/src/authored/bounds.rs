@@ -94,8 +94,8 @@ mod tests {
         for last in [
             "@bus b | routes: [master]",
             "@clip c | sample: \"s\", routes: [master]",
-            "@clip c\n  - lead | preset: p, routes: [master]\n    C4",
-            "@clip c\n  - lead | preset: p\n    C4\n  - lead.out2 | routes: [master]",
+            "@clip c\n  - lead | preset: p, routes: [master]\n    @0 C4",
+            "@clip c\n  - lead | preset: p\n    @0 C4\n  - lead.out2 | routes: [master]",
         ] {
             limited(&format!("{text}{last}"), "master");
         }
@@ -129,7 +129,7 @@ mod tests {
             "{}1/130q~1/131q",
             "1/129q~".repeat(MAX_AUTHORING_WARNINGS - 1)
         );
-        let text = format!("@clip c\n  - lead | preset: p\n    C4 {tie}");
+        let text = format!("@clip c\n  - lead | preset: p\n    @0 C4 {tie}");
         let doc = parse_document(&text).unwrap();
         let (_, hints) = crate::position::parse_event_duration_with_warnings(&tie).unwrap();
         for (source, hints) in [(text.as_str(), doc.warnings), (tie.as_str(), hints)] {
@@ -238,7 +238,7 @@ mod tests {
         for field in [
             "@track t\n  clip: c [0 - 1], offset: ",
             "@track t\n  clip: c [0 - 1], loop: ",
-            "@clip c | length: q, step: ",
+            "@clip c | length: ",
             "@clip c | automation: master.vol, length: q, mode: lfo, period: ",
         ] {
             let text = format!("{prefix}{field}1/129q+q");
@@ -385,7 +385,7 @@ fn field_limit_is_per_owner_and_includes_unknown_child_properties() {
 #[test]
 fn chord_capacity_precedes_channel_errors_and_channel_precedes_pitch_errors() {
     use crate::{authored::*, source_map::SourceLimits};
-    let text = "@clip c\n  - d | preset: p\n    [C4 k] q ch=0";
+    let text = "@clip c\n  - d | preset: p\n    @0 [C4 k] q ch=0";
     let err = parse(text).unwrap_err();
     assert_eq!(err.kind, DiagnosticKind::Channel);
     assert_eq!(err.span.text(text), Some("0"));

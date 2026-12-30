@@ -195,8 +195,8 @@ pub(crate) struct PortsRequest {
     pub(super) receiver: Receiver,
 }
 
-pub(super) fn inspect(
-    app: &tauri::AppHandle,
+pub(super) fn inspect<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     base: Base,
     receiver: Receiver,
 ) -> Result<Ports, Issue> {

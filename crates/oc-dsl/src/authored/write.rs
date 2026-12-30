@@ -8,7 +8,7 @@ use std::{
 mod clips;
 mod comments;
 mod mixer;
-pub use comments::format_preserving_comments;
+pub use comments::{format_preserving_comments, splice_project_clock};
 
 /// Format a session-checked project and verify that the generated document
 /// can be reopened. Failure spans refer to the generated text. Semantic
@@ -59,7 +59,7 @@ fn reopen<T>(
     read: impl FnOnce(&str) -> Result<T, Diagnostic>,
 ) -> Result<(String, T), Diagnostic> {
     let mut out = Output::new(limits.max_source_bytes());
-    render(project, &mut out).map_err(|_| out.limit_error())?;
+    render(project, &mut out).map_err(|_| out.write_error())?;
     let result = read(&out.text)?;
     Ok((out.text, result))
 }
@@ -68,6 +68,7 @@ struct Output {
     text: String,
     limit: usize,
     line_bytes: usize,
+    expected: Option<&'static str>,
 }
 
 impl Output {
@@ -76,10 +77,15 @@ impl Output {
             text: String::new(),
             limit,
             line_bytes: 0,
+            expected: None,
         }
     }
 
-    fn limit_error(&self) -> Diagnostic {
+    fn write_error(&self) -> Diagnostic {
+        if let Some(expected) = self.expected {
+            return syntax::expected(&self.text[self.text.len()..], expected)
+                .locate(&self.text, &[]);
+        }
         let (at, _) = self
             .text
             .char_indices()
@@ -126,7 +132,7 @@ impl Write for Output {
 /// Use [`serialize_checked`] before publication when no other readback runs.
 pub fn serialize(p: &Project) -> String {
     let mut out = Output::new(usize::MAX);
-    render(p, &mut out).expect("unlimited string");
+    render(p, &mut out).expect("canonical structure on a validated project");
     out.text
 }
 
@@ -152,7 +158,7 @@ pub fn serialize_clip(project: &Project, index: usize) -> Result<String, Diagnos
         .clips
         .get(index)
         .ok_or_else(|| syntax::Issue("", DiagnosticKind::Unresolved("clip")).locate("", &[]))?;
-    fragment(|out| clips::clip(&project.length_spellings, out, clip, None))
+    fragment(|out| clips::clip(&project.length_spellings, out, clip))
 }
 
 /// Compare aligned automation point edits without writing each complete owner.
@@ -183,8 +189,7 @@ pub(super) fn canonical_automation_splice(
         return None;
     }
     let header = |clip| {
-        fragment(|out| clips::clip_with_points(&previous.length_spellings, out, clip, None, false))
-            .ok()
+        fragment(|out| clips::clip_with_points(&previous.length_spellings, out, clip, false)).ok()
     };
     let before_header = header(before)?;
     if before_header != header(after)? || before_header != header(candidate)? {
@@ -245,6 +250,11 @@ pub fn serialize_bus(project: &Project, index: usize) -> Result<String, Diagnost
     fragment(|out| render_bus(&project.length_spellings, out, bus))
 }
 
+/// Format a placement offset or boundary fade in this document's units.
+pub fn serialize_offset(project: &Project, value: ClipOffset) -> String {
+    offset(&project.length_spellings, value)
+}
+
 /// Write one track child, including its indentation and trailing newline.
 pub fn serialize_placement(project: &Project, placement: &Placement) -> Result<String, Diagnostic> {
     fragment(|out| clips::placement(&project.length_spellings, out, placement))
@@ -252,7 +262,7 @@ pub fn serialize_placement(project: &Project, placement: &Placement) -> Result<S
 
 fn fragment(write: impl FnOnce(&mut Output) -> fmt::Result) -> Result<String, Diagnostic> {
     let mut out = Output::new(SourceLimits::default().max_source_bytes());
-    write(&mut out).map_err(|_| out.limit_error())?;
+    write(&mut out).map_err(|_| out.write_error())?;
     Ok(out.text)
 }
 
@@ -356,16 +366,11 @@ fn render(p: &Project, out: &mut Output) -> fmt::Result {
         f.finish_header(out)?;
     }
     for marker in &p.markers {
-        writeln!(
-            out,
-            "\n@marker {} @{}",
-            name(&marker.name),
-            project_time(&marker.position)
-        )?;
+        writeln!(out, "\n{}", serialize_marker(marker))?;
     }
-    for c in &p.clips {
+    for c in p.definitions() {
         out.write_char('\n')?;
-        clips::clip(lengths, out, c, None)?;
+        clips::clip(lengths, out, c)?;
     }
     mixer::controls(lengths, out, &p.controls)?;
     let mut names = HashMap::new();
@@ -492,6 +497,15 @@ fn title(out: &mut Output, keyword: &str, title: Option<&str>) -> fmt::Result {
 fn quote(s: &str) -> String {
     serde_json::to_string(s).expect("string")
 }
+/// A single project marker without surrounding separators.
+pub fn serialize_marker(marker: &Marker) -> String {
+    format!(
+        "@marker {} @{}",
+        name(&marker.name),
+        project_time(&marker.position)
+    )
+}
+
 pub(super) fn project_time(p: &Position) -> String {
     if p.is_anchored() {
         p.canonical_project_text(None)
@@ -525,7 +539,8 @@ fn interval(v: Interval) -> String {
 fn bezier(Bezier([a, b, c, d]): Bezier) -> String {
     format!("bezier({a}, {b}, {c}, {d})")
 }
-fn level(v: Level) -> String {
+/// Format an authored gain without converting its unit or negative infinity.
+pub fn level(v: Level) -> String {
     match v {
         Level::Db(n) => format!("{n}dB"),
         Level::Percent(n) => format!("{n}%"),
@@ -567,15 +582,22 @@ fn value(lengths: &LengthSpellings, v: &Value) -> String {
 #[test]
 fn scoped_fragments_match_the_full_document() {
     let project = parse(
-        "@clip c | length: q\n\
-         @track row\n  clip: c [0 - 1], name: p\n  @clip b [1 - 2] | sample: \"b.wav\"\n\
-         @track other\n\
-         @group g | members: [p]\n",
+        r#"@clip c | length: q
+@clip b | sample: "b.wav"
+
+@track row
+  clip: c [0 - 1], name: p
+  clip: b [1 - 2]
+@track other
+@group g | members: [p]
+"#,
     )
     .unwrap();
     let full = serialize(&project);
     let (_, body) = full.split_once("\n\n").unwrap();
     let (clip, body) = body.split_once("\n\n").unwrap();
+    let (sample, body) = body.split_once("\n\n").unwrap();
+    assert_eq!(serialize_clip(&project, 1).unwrap(), format!("{sample}\n"));
     let (track, body) = body.split_once("\n\n").unwrap();
     let (other, group) = body.split_once("\n\n").unwrap();
 

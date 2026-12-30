@@ -1,5 +1,10 @@
 use super::*;
 
+mod isolation;
+mod takes;
+pub use isolation::{IsolatedPlacement, PlacementIsolation};
+pub use takes::TakeRegion;
+
 pub(super) fn affected(
     p: &Project,
     id: PlacementId,
@@ -42,6 +47,23 @@ pub(super) enum Change {
     Move(TrackId),
     Resize,
     Trim,
+}
+
+impl Project {
+    fn placement_edit_ids(&self, proof: &SessionProof, floor: u64) -> Result<(Ids, bool)> {
+        let base = proof.editor_base_ids(self, None);
+        let watermark = match base {
+            Some(ids) => ids.max(self.identity_high_water),
+            None => proof.last_id_for(self).ok_or(EditError::Invalid)?,
+        };
+        Ok((
+            Ids {
+                last: watermark.max(floor),
+                copies: CopyBudget(crate::source_map::SourceLimits::default().max_source_bytes()),
+            },
+            base.is_some(),
+        ))
+    }
 }
 
 fn position(q: Rational) -> Result<Position> {
@@ -89,6 +111,56 @@ fn loop_phase(distance: Rational, period: Rational) -> Result<Rational> {
     let ratio = distance.checked_div(period)?;
     let passes = Rational::from_i128(ratio.numerator().div_euclid(ratio.denominator()));
     Ok(distance.checked_sub(period.checked_mul(passes)?)?)
+}
+
+fn split_windows(
+    clock: &Clock,
+    original: &Placement,
+    at: &Position,
+    right_name: Option<String>,
+    ids: &mut Ids,
+) -> Result<(Placement, Placement)> {
+    let (start, period, total) = clock.span(original)?;
+    let split = clock.at(at)?;
+    let length = split.checked_sub(start)?;
+    let remaining = total.checked_sub(length)?;
+    if !length.is_positive() || !remaining.is_positive() {
+        return Err(EditError::Invalid);
+    }
+    if original.fades.crossfade.is_some() {
+        return Err(EditError::LoopWindow);
+    }
+    let phase = loop_phase(length, period)?;
+    ids.reserve(original)?;
+    let mut left = original.clone();
+    let mut right = left.clone();
+    right.id = PlacementId(ids.next()?);
+    right.name = right_name;
+    right.pass.start = at.clone();
+    if phase.is_zero() {
+        right.pass.end = position(split.checked_add(period)?)?;
+        right.loop_length = Some(PlaybackLength::Quarters(remaining));
+    } else {
+        // A partial first pass followed by a wrap needs a third window.
+        // A single right placement cannot express two different offsets.
+        if remaining > period.checked_sub(phase)? {
+            return Err(EditError::LoopWindow);
+        }
+        right.offset = Some(clock.shift_offset(&left, split.checked_sub(phase)?, split)?);
+        right.pass.end = position(split.checked_add(remaining)?)?;
+        right.loop_length = None;
+    }
+    if length <= period {
+        left.pass.end = at.clone();
+        left.loop_length = None;
+    } else {
+        left.loop_length = Some(PlaybackLength::Quarters(length));
+    }
+    left.fades.fade_out = None;
+    left.fades.fade_out_curve = None;
+    right.fades.fade_in = None;
+    right.fades.fade_in_curve = None;
+    Ok((left, right))
 }
 
 fn shift_delta(clock: &Clock, p: &Placement, change: Change, at: &Position) -> Result<Rational> {
@@ -306,11 +378,23 @@ impl Candidate {
         at: &Position,
         right_name: Option<String>,
     ) -> Result<()> {
+        let (row, slot) = self.snapshot.project.locate(id)?;
+        self.split_at(row, slot, at, right_name)
+    }
+
+    pub(super) fn split_at(
+        &mut self,
+        t: usize,
+        i: usize,
+        at: &Position,
+        right_name: Option<String>,
+    ) -> Result<()> {
         let doc = &mut self.snapshot.project;
-        if let Some(name) = doc.placed(id)?.name.clone() {
+        let original = &doc.tracks[t].placements[i];
+        if let Some(name) = original.name.as_ref() {
             let mut conflict = None;
             doc.visit_routes(|r| {
-                if matches!(&r.scope,Some(RouteScope::Placement(n)) if *n==name) {
+                if matches!(&r.scope,Some(RouteScope::Placement(n)) if n==name) {
                     conflict = Some(Dependency::Sidechain {
                         destination: r.destination.clone(),
                         scope: r.scope.clone().unwrap_or_default(),
@@ -322,55 +406,33 @@ impl Candidate {
                 return Err(EditError::Dependency(Box::new(dep)));
             }
         }
-        if matches!(doc.placed(id)?.content, PlacedContent::Inline(_)) {
-            doc.share(id)?
-        }
-        let (t, i) = doc.locate(id)?;
-        let left = &mut doc.tracks[t].make_mut().placements[i];
-        let (start, period, total) = self.clock.span(left)?;
-        let split = self.clock.at(at)?;
-        let length = split.checked_sub(start)?;
-        let remaining = total.checked_sub(length)?;
-        if !length.is_positive() || !remaining.is_positive() {
-            return Err(EditError::Invalid);
-        }
-        if left.fades.crossfade.is_some() {
-            return Err(EditError::LoopWindow);
-        }
-        let phase = loop_phase(length, period)?;
-        self.ids.reserve(left)?;
-        let mut right = left.clone();
-        right.id = PlacementId(self.ids.next()?);
-        right.name = right_name;
-        right.pass.start = at.clone();
-        if phase.is_zero() {
-            right.pass.end = position(split.checked_add(period)?)?;
-            right.loop_length = Some(PlaybackLength::Quarters(remaining));
-        } else {
-            // A partial first pass followed by a wrap needs a third window.
-            // A single right placement cannot express two different offsets.
-            if remaining > period.checked_sub(phase)? {
-                return Err(EditError::LoopWindow);
-            }
-            right.offset = Some(
-                self.clock
-                    .shift_offset(left, split.checked_sub(phase)?, split)?,
-            );
-            right.pass.end = position(split.checked_add(remaining)?)?;
-            right.loop_length = None;
-        }
-        if length <= period {
-            left.pass.end = at.clone();
-            left.loop_length = None;
-        } else {
-            left.loop_length = Some(PlaybackLength::Quarters(length))
-        }
-        left.fades.fade_out = None;
-        left.fades.fade_out_curve = None;
-        right.fades.fade_in = None;
-        right.fades.fade_in_curve = None;
-        doc.tracks[t].make_mut().placements.insert(i + 1, right);
+        let (left, right) = split_windows(&self.clock, original, at, right_name, &mut self.ids)?;
+        doc.tracks[t]
+            .make_mut()
+            .placements
+            .splice(i..=i, [left, right]);
         Ok(())
+    }
+
+    pub(super) fn duplicate_at(
+        &mut self,
+        row: usize,
+        i: usize,
+        delta: Rational,
+    ) -> Result<PlacementId> {
+        let doc = &mut self.snapshot.project;
+        self.ids.reserve(&doc.tracks[row].placements[i])?;
+        let mut copy = doc.tracks[row].placements[i].clone();
+        copy.id = PlacementId(self.ids.next()?);
+        if let Some(s) = &mut copy.name {
+            *s = format!("{s}_{}", copy.id.0)
+        }
+        for end in [&mut copy.pass.start, &mut copy.pass.end] {
+            *end = position(self.clock.at(end)?.checked_add(delta)?)?;
+        }
+        let new_id = copy.id;
+        doc.tracks[row].make_mut().placements.push(copy);
+        Ok(new_id)
     }
 
     pub(super) fn duplicate(
@@ -379,28 +441,14 @@ impl Candidate {
         delta: Rational,
         scope: Scope,
     ) -> Result<()> {
-        let doc = &mut self.snapshot.project;
-        let set = affected(doc, id, GroupOperation::Duplicate, scope)?;
+        let set = affected(&self.snapshot.project, id, GroupOperation::Duplicate, scope)?;
         let mut copies = BTreeMap::new();
         for id in &set {
-            let (row, i) = doc.locate(*id)?;
-            self.ids.reserve(&doc.tracks[row].placements[i])?;
-            let mut copy = doc.tracks[row].placements[i].clone();
-            copy.id = PlacementId(self.ids.next()?);
-            copies.insert(*id, copy.id);
-            if let Some(s) = &mut copy.name {
-                *s = format!("{s}_{}", copy.id.0)
-            }
-            if let PlacedContent::Inline(c) = &mut copy.content {
-                let name = format!("{}_{}", c.name, copy.id.0);
-                doc.copy_clip(c.make_mut(), &name, &mut self.ids)?;
-            }
-            for end in [&mut copy.pass.start, &mut copy.pass.end] {
-                *end = position(self.clock.at(end)?.checked_add(delta)?)?;
-            }
-            doc.tracks[row].make_mut().placements.push(copy)
+            let (row, i) = self.snapshot.project.locate(*id)?;
+            copies.insert(*id, self.duplicate_at(row, i, delta)?);
         }
         if scope == Scope::Linked {
+            let doc = &mut self.snapshot.project;
             let mut groups = vec![];
             for g in &doc.placement_groups {
                 if g.linked_operations.contains(&GroupOperation::Duplicate)

@@ -5,10 +5,14 @@ fn playback_borrows_the_arrangement_or_clip_solo_until_it_needs_ownership() {
     use std::borrow::Cow;
 
     let candidate = crate::state::clip_document::Candidate::parse(
-        r#"@track lead
-  @clip lead [0 - 1] | sample: "Lead.wav"
+        r#"@clip lead | sample: "Lead.wav"
+
+@clip tail | sample: "Tail.wav"
+
+@track lead
+  clip: lead [0 - 1]
 @track tail
-  @clip tail [3 - 5] | sample: "Tail.wav"
+  clip: tail [3 - 5]
 "#
         .into(),
     )

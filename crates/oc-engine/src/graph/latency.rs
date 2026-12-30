@@ -79,12 +79,23 @@ pub(crate) fn track_chain_tail_seconds_with_resources(
         },
         &linked,
     )?;
-    let rate = f64::from(sample_rate.max(1));
-    Ok(ChainTailSeconds {
-        latency: f64::from(chain.latency_samples()) / rate,
-        ring: f64::from(chain.tail_samples()) / rate,
-        bounce_ring: f64::from(chain.bounce_tail_samples()) / rate,
-    })
+    Ok(ChainTailSeconds::of(&chain, sample_rate))
+}
+
+impl ChainTailSeconds {
+    pub(crate) fn of(chain: &EffectChain, sample_rate: u32) -> Self {
+        let rate = f64::from(sample_rate.max(1));
+        Self {
+            latency: f64::from(chain.latency_samples()) / rate,
+            ring: f64::from(chain.tail_samples()) / rate,
+            bounce_ring: f64::from(chain.bounce_tail_samples()) / rate,
+        }
+    }
+
+    #[cfg(feature = "plugin-host")]
+    pub(crate) fn print_seconds(self) -> f64 {
+        self.latency + self.ring + self.bounce_ring
+    }
 }
 
 /// One route whose destination already carries more latency than its source.
@@ -633,6 +644,7 @@ impl AudioGraph {
                 .or_insert_with(|| StereoDelayCompensator::new(0))
                 .set_frames(delay);
         }
+        self.bus_output_latencies = bus_out;
         self.latency_diagnostics = diagnostics;
         self.latency_signature = self.current_latency_signature();
         for diagnostic in &self.latency_diagnostics {

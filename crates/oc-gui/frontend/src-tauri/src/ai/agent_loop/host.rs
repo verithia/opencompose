@@ -4,13 +4,14 @@
 //!
 //! A turn owns the backend's one provider slot from start to end, so nothing
 //! else (a second turn, a rewind, a revert) can write the conversation while
-//! it runs. Its project edits go into one batch owned by the conversation,
-//! which the loop commits on every ending.
+//! it runs. Clip edits and explicit batches retain the turn's journal identity.
 
 pub mod batch;
 pub mod questions;
 
-pub(crate) use batch::{begin_loop_batch, commit_batch_and_save, commit_stranded};
+pub(crate) use batch::commit_stranded;
+#[cfg(test)]
+pub(crate) use batch::{begin_loop_batch, commit_batch_and_save};
 
 pub use questions::{AnswerError, ReplyError, answer, pending_questions, reply};
 
@@ -32,7 +33,7 @@ use questions::{PENDING, Waiting, wait_for};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, atomic::AtomicBool};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::oneshot;
 
@@ -234,6 +235,7 @@ pub struct AppHost {
     provider: AiProviderEntry,
     request_id: String,
     session_id: String,
+    history_turn: String,
     owner: String,
     incarnation: Option<String>,
     toolsets: Option<Vec<String>>,
@@ -344,8 +346,87 @@ pub(super) enum EditPreparation {
     Clip(Box<PreparedProposal>),
 }
 
+/// Resolve only explicit native references here. The registry keeps the
+/// ordinary file-path routes and owns all analysis arguments.
+pub(super) fn dispatch_native_analysis(
+    store: &Store,
+    session: &str,
+    tool: &str,
+    args: &Value,
+    cancel: &AtomicBool,
+) -> Option<Result<Dispatched, String>> {
+    use crate::agent_tools::audio_analysis::dispatch_cancellable;
+    use crate::tool_registry::ToolId;
+
+    let native = |key: &str| {
+        args[key]
+            .as_str()
+            .filter(|path| path.starts_with("native:"))
+    };
+    match tool {
+        "audio_analyze" => {
+            let reference = native("path")?;
+            Some(
+                store.with_native_render(session, reference, cancel, |path| {
+                    let path = path.to_string_lossy();
+                    let mut scoped = args.clone();
+                    scoped["path"] = json!(path);
+                    let mut value =
+                        dispatch_cancellable(ToolId::AudioAnalyze, &scoped, Some(cancel))
+                            .map_err(|error| error.to_string().replace(path.as_ref(), reference))?;
+                    value["path"] = json!(reference);
+                    Ok(Dispatched::from(value))
+                }),
+            )
+        }
+        "audio_compare" => {
+            let reference = native("reference");
+            let candidate = native("candidate");
+            if reference.is_none() && candidate.is_none() {
+                return None;
+            }
+            let (Some(reference), Some(candidate)) = (reference, candidate) else {
+                return Some(Err(
+                    "Use two retained native references for this comparison".into(),
+                ));
+            };
+            Some(
+                store.with_native_render(session, reference, cancel, |left| {
+                    store.with_native_render(session, candidate, cancel, |right| {
+                        let left = left.to_string_lossy();
+                        let right = right.to_string_lossy();
+                        let mut scoped = args.clone();
+                        scoped["reference"] = json!(left);
+                        scoped["candidate"] = json!(right);
+                        let mut value =
+                            dispatch_cancellable(ToolId::AudioCompare, &scoped, Some(cancel))
+                                .map_err(|error| {
+                                    error
+                                        .to_string()
+                                        .replace(left.as_ref(), reference)
+                                        .replace(right.as_ref(), candidate)
+                                })?;
+                        value["reference"]["path"] = json!(reference);
+                        value["candidate"]["path"] = json!(candidate);
+                        Ok(Dispatched::from(value))
+                    })
+                }),
+            )
+        }
+        _ => None,
+    }
+}
+
 impl Host for AppHost {
     type PreparedEdit = PreparedEdit;
+
+    fn audio_token_rate(&self) -> Option<u32> {
+        crate::ai::limits::audio_token_rate(&self.provider)
+    }
+
+    fn listening_shape(&self, _initial: Option<AudioShape>) -> Option<AudioShape> {
+        audio_shape(&self.provider)
+    }
 
     fn checkpoint_steering(&self) -> bool {
         self.state().lock_inner().authored.is_some()
@@ -353,7 +434,13 @@ impl Host for AppHost {
     fn steering(&self) -> Option<&super::steering::Steering> {
         Some(&self.steering)
     }
-    async fn send(&self, wire: &[Value], round: usize) -> Result<Value, AiError> {
+    async fn send(
+        &self,
+        wire: &[Value],
+        round: usize,
+        tools: Vec<crate::ai::ToolSpec>,
+        output_limit: Option<u64>,
+    ) -> Result<Value, AiError> {
         let admitted = lock(&self.round_stats).clone();
         let stats = match admitted {
             Some(stats) => stats,
@@ -372,16 +459,12 @@ impl Host for AppHost {
                 stats
             }
         };
-        let clips = self.state().lock_inner().authored.is_some();
         let reply = crate::ai_service::send(
             self.provider.clone(),
             TurnRequest {
-                clips,
                 messages: Value::Array(wire.to_vec()),
-                use_tools: true,
-                toolsets: self.toolsets.as_deref(),
-                pager: true,
-                output_limit: None,
+                tools,
+                output_limit,
             },
             self.channels.clone(),
             &stats,
@@ -407,8 +490,17 @@ impl Host for AppHost {
         let owner = self.owner.clone();
         let label = label.to_owned();
         let session = self.session_id.clone();
+        let turn = self.history_turn.clone();
         let stranded = self
-            .blocking(move |app| begin_loop_batch(&app.state::<AppState>(), label, owner, &session))
+            .blocking(move |app| {
+                batch::begin_turn_batch(
+                    &app.state::<AppState>(),
+                    label,
+                    owner,
+                    &session,
+                    Some(turn),
+                )
+            })
             .await??;
         if let Some(stranded) = stranded {
             if let Err(reason) = stranded {
@@ -419,17 +511,38 @@ impl Host for AppHost {
         Ok(())
     }
 
-    async fn commit_batch(&self) -> Result<(), super::CommitError> {
+    async fn commit_batch(&self) -> batch::BatchClose {
         let owner = self.owner.clone();
-        let closed = self
-            .blocking(move |app| {
-                let state = app.state::<AppState>();
-                commit_batch_and_save(&state, &owner)
-            })
+        let (receipt, closed) = match self
+            .blocking(move |app| batch::commit(&app.state::<AppState>(), &owner))
             .await
-            .map_err(super::CommitError::commit)?;
-        self.publish(None, closed.publication);
-        closed.outcome
+        {
+            Ok(Ok(committed)) => committed,
+            Ok(Err(error)) => return batch::BatchClose::refused(error),
+            Err(error) => return batch::BatchClose::refused(super::CommitError::commit(error)),
+        };
+        self.publish(None, Some(closed.publication));
+        let saved = self
+            .blocking(move |app| batch::save(&app.state::<AppState>(), &receipt))
+            .await
+            .unwrap_or_else(|error| Err(super::CommitError::save(error)));
+        batch::BatchClose::committed(closed, saved)
+    }
+
+    async fn abort_batch(&self) -> Result<Value, String> {
+        let owner = self.owner.clone();
+        let (receipt, closed) = self
+            .blocking(move |app| {
+                crate::agent_api::transaction_close(
+                    &app.state::<AppState>(),
+                    &owner,
+                    crate::state::TransactionAction::Rollback,
+                    crate::state::TransactionBaseMode::Close,
+                )
+            })
+            .await??;
+        self.publish(None, Some(closed.publication));
+        Ok(receipt)
     }
 
     async fn batch_changes(&self) -> Option<oc_dsl::change::ChangeSet> {
@@ -459,6 +572,7 @@ impl Host for AppHost {
             self.prepare_publication();
         }
         let (tool, args, owner) = (tool.to_owned(), args.clone(), self.owner.clone());
+        let session = self.session_id.clone();
         let stop = cancel.flag();
         let toolsets = self.toolsets.clone();
         let result = self
@@ -471,6 +585,12 @@ impl Host for AppHost {
                 if tool == "separate_stems" {
                     return crate::agent_api::separate_stems_cancellable(&args, Some(&stop))
                         .map(Dispatched::from);
+                }
+                if matches!(tool.as_str(), "audio_analyze" | "audio_compare")
+                    && let Some(result) =
+                        dispatch_native_analysis(&Store::config(), &session, &tool, &args, &stop)
+                {
+                    return result;
                 }
                 crate::agent_api::dispatch_panel(
                     &app,
@@ -495,6 +615,36 @@ impl Host for AppHost {
             );
         }
         result
+    }
+
+    async fn archive_audition(
+        &self,
+        result: &mut Value,
+        delivery: &mut Value,
+        keep_listening: bool,
+        cancel: &Cancel,
+    ) -> Result<(), String> {
+        let session = self.session_id.clone();
+        let incarnation = self.incarnation.clone();
+        let stop = cancel.flag();
+        let mut receipt = std::mem::take(result);
+        let mut message = std::mem::take(delivery);
+        let (outcome, receipt, message) = self
+            .blocking(move |_| {
+                let outcome = Store::config().archive_loop_audition(
+                    &session,
+                    incarnation.as_deref(),
+                    &mut receipt,
+                    &mut message,
+                    keep_listening,
+                    &stop,
+                );
+                (outcome, receipt, message)
+            })
+            .await?;
+        *result = receipt;
+        *delivery = message;
+        outcome
     }
 
     async fn ask(&self, request: ApprovalRequest) -> Option<Decision> {
@@ -659,7 +809,9 @@ impl Host for AppHost {
             (
                 inner.dsl_source.clone(),
                 inner.file_path.clone(),
-                crate::ai::sessions::HistoryAt::of(&inner),
+                crate::ai::sessions::HistoryAt::of(&inner).map(|history| {
+                    history.for_turn(inner.authored.as_ref().map(|_| self.history_turn.as_str()))
+                }),
             )
         };
         self.blocking(move |_| {
@@ -865,12 +1017,12 @@ const MAX_SYSTEM_MESSAGES: usize = 8;
 
 /// The audio a provider's selected model takes in, or `None`.
 fn audio_shape(entry: &AiProviderEntry) -> Option<AudioShape> {
-    if !crate::ai::media::audio_supported(entry) {
+    let input = crate::ai::limits::audio_input(entry)?;
+    // The inline listening wire carries WAV. Refuse unsupported containers
+    // rather than attributing an undeliverable listen to the model.
+    if !input.formats.iter().any(|format| format == "wav") {
         return None;
     }
-    let input = crate::ai::catalog::model(entry.wire(), &entry.model)
-        .map(|model| model.audio_input())
-        .unwrap_or_default();
     Some(AudioShape {
         channels: input.channels,
         sample_rate: input.sample_rate,
@@ -1001,13 +1153,14 @@ async fn run_claimed(
         .ok_or_else(|| AiError::new("accounting_request", "The turn has no accounting owner"))?;
     let messages = Value::Array(start.messages.clone());
     let clips = app.state::<AppState>().lock_inner().authored.is_some();
-    let tool_tokens = super::wire::offered_tool_tokens(start.toolsets.as_deref(), true, clips);
+    let tools = super::projection::Projection::new(start.toolsets.as_deref(), clips);
+    let tool_tokens = tools.tokens();
     let permission = Store::config()
         .find(&start.session_id)
         .map(|(_, meta)| meta.permission)
         .unwrap_or_default();
     let permission = turn_permission(attended, permission);
-    let names = super::wire::offered_tool_names(start.toolsets.as_deref(), clips);
+    let names = tools.available_names();
     let surface = crate::ai::host_notice::ToolSurface { names, permission };
     // Preparation closes any round a dead turn left open, saves the new user
     // message with its snapshot, and compacts when the window needs it.
@@ -1035,12 +1188,26 @@ async fn run_claimed(
             return Err(error);
         }
     };
+    let history_turn = prepared
+        .messages
+        .as_array()
+        .and_then(|messages| {
+            let user = messages
+                .iter()
+                .rev()
+                .find(|row| row["role"] == "user" && row.get("history_at").is_some())?;
+            crate::ai::sessions::HistoryAt::from_saved(user.get("history_at")?)?.turn
+        })
+        .unwrap_or_else(|| {
+            crate::ai::sessions::HistoryAt::turn_key(&start.request_id, &incarnation)
+        });
     let host = AppHost {
         steering: control.steering,
         app: app.clone(),
         provider: provider.clone(),
         request_id: start.request_id.clone(),
         session_id: start.session_id.clone(),
+        history_turn,
         owner,
         incarnation: Some(incarnation),
         toolsets: start.toolsets.clone(),
@@ -1067,7 +1234,7 @@ async fn run_claimed(
         context_length: crate::ai::limits::context_length(provider),
         max_output: crate::ai::limits::max_output(provider),
     };
-    let outcome = super::run_turn(&host, spec, control.cancel).await;
+    let outcome = super::run_projected(&host, spec, control.cancel, tools).await;
     // A round cancelled mid-request, or a first round never sent, still
     // closes its accounting.
     let unfinished = lock(&host.round_stats).take();

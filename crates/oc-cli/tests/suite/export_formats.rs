@@ -12,9 +12,9 @@ const PROJECT: &str = r#"@project
 @preset lead | source: soundfont, program: 80
 @clip riff
   - notes | preset: lead
-    C4 q mf
-    E4 q mf
-    G4 h mf
+    @0 C4 q mf
+    @1 E4 q mf
+    @2 G4 h mf
 
 @track lead
   clip: riff [1:1 - 2:1]
@@ -190,4 +190,68 @@ fn serve_is_not_advertised_as_a_command() {
     assert!(help.status.success());
     let help = String::from_utf8_lossy(&help.stdout);
     assert!(!help.contains("Serve"), "{help}");
+}
+
+#[test]
+fn clip_controls_export_steps_at_entry_on_their_own_channels() {
+    let dir = temp_dir("gesture-events");
+    let ocp = dir.join("project.ocp");
+    let output = dir.join("controls.mid");
+    std::fs::write(
+        &ocp,
+        r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip line
+  - part | preset: p, ch: 3
+    @0 cc1 19
+    @0 cc74 78 ch=16
+    @1 pressure 31
+    @1 A3 h
+    @2 cc1 105
+@track keys
+  clip: line [0 - 2], offset: 1q, x2
+"#,
+    )
+    .unwrap();
+    let result = run(&["midi", "export", path(&ocp), "--out", path(&output)]);
+    assert!(result.status.success(), "{}", stderr(&result));
+    let bytes = std::fs::read(&output).unwrap();
+    let smf = Smf::parse(&bytes).unwrap();
+    let midly::Timing::Metrical(ppq) = smf.header.timing else {
+        panic!("expected musical clock")
+    };
+    let q = u32::from(ppq.as_int());
+    let mut writes = Vec::new();
+    for track in smf.tracks {
+        let mut tick = 0;
+        for e in track {
+            tick += e.delta.as_int();
+            if let TrackEventKind::Midi { channel, message } = e.kind {
+                let ch = channel.as_int() + 1;
+                match message {
+                    MidiMessage::Controller { controller, value }
+                        if matches!(controller.as_int(), 1 | 74) =>
+                    {
+                        writes.push((tick, ch, controller.as_int(), value.as_int()))
+                    }
+                    MidiMessage::ChannelAftertouch { vel } => {
+                        writes.push((tick, ch, 0, vel.as_int()))
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    writes.sort_unstable();
+    assert_eq!(
+        writes,
+        [
+            (0, 3, 0, 31),
+            (0, 3, 1, 19),
+            (0, 16, 74, 78),
+            (q, 3, 1, 105),
+            (2 * q, 3, 0, 31),
+            (2 * q, 3, 1, 19),
+            (3 * q, 3, 1, 105)
+        ]
+    );
 }

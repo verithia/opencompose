@@ -321,6 +321,26 @@ pub fn import_smf_authored(
         AuthoringProfile::Application { keep_empty } => !keep_empty,
         AuthoringProfile::Dataset => true,
     };
+    import_smf_authored_cancellable(
+        data,
+        name,
+        drop_empty,
+        vec![],
+        &AtomicBool::new(false),
+        &mut |_, _| {},
+    )
+}
+
+/// Keep physical key releases and independent channels until the final
+/// arrangement projection. A caller can name or explicitly skip a part.
+pub(super) fn import_smf_authored_cancellable(
+    data: &[u8],
+    name: Option<String>,
+    drop_empty: bool,
+    mappings: Vec<TrackMapping>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(ImportStage, f64),
+) -> Result<ImportResult, MidiError> {
     import_with_profile(
         data,
         name,
@@ -328,11 +348,12 @@ pub fn import_smf_authored(
             split_channels: true,
             expand_sustain: false,
             drop_empty,
+            mappings,
             ..Default::default()
         },
         None,
-        &AtomicBool::new(false),
-        &mut |_, _| {},
+        cancel,
+        progress,
         ImportConfiguration {
             profile: ImportProfile::Dataset,
             limits: ImportLimits::default(),

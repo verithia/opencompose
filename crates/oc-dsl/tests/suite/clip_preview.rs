@@ -27,9 +27,9 @@ fn replacement_preserves_independent_owners_and_never_edits_the_project() {
         r#"@preset p | source: builtin, plugin: "builtin.open_synth"
 @clip phrase
   - x | preset: p
-    C4 q
+    @0 C4 q
   - y | preset: p
-    E4 q
+    @0 E4 q
 @track a
   clip: phrase [0 - 1]
   clip: phrase [1 - 2]
@@ -79,12 +79,20 @@ fn replacement_preserves_independent_owners_and_never_edits_the_project() {
 #[test]
 fn muted_empty_and_disconnected_selections_request_silence() {
     let doc = parse(
-        r#"@track muted | mute
-  @clip a [0 - 1] | sample: "a.wav"
+        r#"@clip a | sample: "a.wav"
+
+@clip b | sample: "b.wav"
+
+@clip c | sample: "c.wav", routes: []
+
+@clip d | sample: "d.wav"
+
+@track muted | mute
+  clip: a [0 - 1]
 @track other
-  @clip b [0 - 1], mute | sample: "b.wav"
-  @clip c [1 - 2] | sample: "c.wav", routes: []
-  @clip d [2 - 3] | sample: "d.wav"
+  clip: b [0 - 1], mute
+  clip: c [1 - 2]
+  clip: d [2 - 3]
 @track empty"#,
     )
     .unwrap();
@@ -179,7 +187,7 @@ fn numbered_outputs_have_no_implicit_main_and_keep_parallel_sends() {
 @bus room
 @clip x
   - lead | preset: p
-    C4 q
+    @0 C4 q
   - lead.out2 | routes: [room: {name: one}, room: {name: two}]
   - lead.out3 | routes: []
 @track row
@@ -206,7 +214,7 @@ fn numbered_outputs_have_no_implicit_main_and_keep_parallel_sends() {
 
 #[test]
 fn stale_roots_cycles_and_over_budget_requests_do_not_fall_back_to_a_mix() {
-    let doc = parse("@track row\n  @clip x [0 - 1] | sample: \"x.wav\"").unwrap();
+    let doc = parse("@clip x | sample: \"x.wav\"\n\n@track row\n  clip: x [0 - 1]").unwrap();
     let track = doc.tracks[0].id;
     let stale = PlacementId(u64::MAX);
     assert_eq!(
@@ -268,7 +276,7 @@ fn preview_keeps_automation_independent_and_identifies_clip_detectors() {
 @bus key | routes: [clip(a).x.out(main).fx(duck).sidechain1]
 @clip a
   - x | preset: p
-    C4 q
+    @0 C4 q
 @track t
   clip: a [0 - 1]"#,
     )
@@ -296,14 +304,18 @@ fn preview_lowering_preserves_native_output_facts_and_selected_provenance() {
         r#"@preset hosted | source: clap, plugin: "example.instrument"
 @clip phrase
   - voice | preset: hosted
-    C4 q
+    @0 C4 q
   - voice.room | routes: [master]
+@clip hit | sample: "hit.wav"
+
+@clip other | sample: "other.wav"
+
 @track selected
   clip: phrase [0 - 1]
-  @clip hit [0 - 1] | sample: "hit.wav"
+  clip: hit [0 - 1]
 @track omitted
   clip: phrase [0 - 1]
-  @clip other [0 - 1] | sample: "other.wav""#,
+  clip: other [0 - 1]"#,
     )
     .unwrap();
     let selected = &project.tracks[0];

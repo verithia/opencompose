@@ -83,6 +83,23 @@ fn check_address(a: &Address) -> Check {
     Ok(())
 }
 
+fn track_owner_ids(
+    row: &TrackRow,
+    lengths: &LengthSpellings,
+    clips: &HashMap<&String, ClipId>,
+) -> Result<Ids, &'static str> {
+    let mut ids = Ids::default();
+    check_track(
+        row,
+        lengths,
+        clips,
+        &mut HashSet::new(),
+        &mut HashSet::new(),
+        &mut ids,
+    )?;
+    Ok(ids)
+}
+
 fn check_track<'a>(
     track: &'a TrackRow,
     lengths: &LengthSpellings,
@@ -98,55 +115,57 @@ fn check_track<'a>(
         if let Some(n) = &p.name {
             name(n)?;
         }
-        if let PlacedContent::Shared(r) = &p.content {
-            name(&r.name)?;
-        }
+        let PlacedContent::Shared(r) = &p.content else {
+            return Err("placement must reference a top-level clip");
+        };
+        name(&r.name)?;
         if let Some(n) = &p.name {
             if !names.insert(n.as_str()) {
                 return Err("duplicate placement name");
             }
             placed.insert(p.id);
         }
-        if let PlacedContent::Shared(r) = &p.content
-            && r.id != shared.get(&r.name).copied()
-        {
+        if r.id != shared.get(&r.name).copied() {
             return Err("mismatched shared clip identity");
         }
-        match p.loop_length {
-            Some(PlaybackLength::Quarters(q))
-                if !q.is_positive() || !lengths.supports_musical(q) =>
-            {
-                return Err("invalid loop length");
-            }
-            Some(PlaybackLength::Seconds(t))
-                if t.is_negative() || t.is_zero() || !lengths.supports_seconds(t) =>
-            {
-                return Err("invalid loop length");
-            }
-            _ => {}
+        check_placement_lengths(p, lengths)?;
+    }
+    Ok(())
+}
+
+pub(super) fn check_placement_lengths(p: &Placement, lengths: &LengthSpellings) -> Check {
+    match p.loop_length {
+        Some(PlaybackLength::Quarters(q)) if !q.is_positive() || !lengths.supports_musical(q) => {
+            return Err("invalid loop length");
         }
-        for offset in [
-            p.offset,
-            p.fades.fade_in,
-            p.fades.fade_out,
-            p.fades.crossfade,
-        ]
-        .into_iter()
-        .flatten()
+        Some(PlaybackLength::Seconds(t))
+            if t.is_negative() || t.is_zero() || !lengths.supports_seconds(t) =>
         {
-            let valid = match offset {
-                ClipOffset::Quarters(q) => !q.is_negative() && lengths.supports_musical(q),
-                ClipOffset::Seconds(t) => !t.is_negative() && lengths.supports_seconds(t),
-            };
-            if !valid {
-                return Err("invalid offset");
-            }
+            return Err("invalid loop length");
         }
-        if p.stereo_offset
-            .is_some_and(|t| !lengths.supports_seconds(t))
-        {
-            return Err("invalid stereo offset");
+        _ => {}
+    }
+    for offset in [
+        p.offset,
+        p.fades.fade_in,
+        p.fades.fade_out,
+        p.fades.crossfade,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let valid = match offset {
+            ClipOffset::Quarters(q) => !q.is_negative() && lengths.supports_musical(q),
+            ClipOffset::Seconds(t) => !t.is_negative() && lengths.supports_seconds(t),
+        };
+        if !valid {
+            return Err("invalid offset");
         }
+    }
+    if p.stereo_offset
+        .is_some_and(|t| !lengths.supports_seconds(t))
+    {
+        return Err("invalid stereo offset");
     }
     Ok(())
 }
@@ -168,7 +187,9 @@ fn check_definition<'a>(
     }
     match &c.content {
         ClipContent::Instrument(i) => {
-            lengths.step(i.step)?;
+            if i.step != StepMode::Follow {
+                return Err("instrument step must be expanded before publication");
+            }
             let mut instruments = HashSet::new();
             let mut instrument_names = HashSet::new();
             let mut ports = HashSet::new();
@@ -188,9 +209,7 @@ fn check_definition<'a>(
                 }
                 for event in &d.events {
                     ids.add(event.id.0)?;
-                    if let Some(p) = &event.position {
-                        positions.check(p)?;
-                    }
+                    positions.check(event.position.as_ref().ok_or("event without position")?)?;
                     lengths.event_fields(event)?;
                 }
             }
@@ -228,7 +247,9 @@ fn check_definition<'a>(
             if let Some(v) = &a.amount {
                 lengths.numeric(v)?;
             }
-            lengths.step(a.step)?;
+            if a.step != StepMode::Follow {
+                return Err("automation step must be expanded before publication");
+            }
             if let Some(t) = a.smoothing {
                 lengths.elapsed(t)?;
             }
@@ -237,11 +258,12 @@ fn check_definition<'a>(
                 if matches!(point.curve, Some(crate::ast::Curve::Bezier(_))) {
                     return Err("use the authored Bézier field");
                 }
-                if let Some(p) = &point.position {
-                    positions.check(p)?;
-                } else if a.step == StepMode::Follow {
-                    return Err("automation point without position or step");
-                }
+                positions.check(
+                    point
+                        .position
+                        .as_ref()
+                        .ok_or("automation point without position")?,
+                )?;
                 lengths.numeric(&point.value)?;
             }
         }
@@ -296,8 +318,6 @@ impl Project {
 
     fn checked_owner_ids(&self, owner: EditOwner) -> Result<Ids, &'static str> {
         let mut ids = Ids::default();
-        let mut names = HashSet::new();
-        let mut positions = read::LocalPositions::default();
         let lengths = &self.length_spellings;
         match owner {
             EditOwner::Clip(index) => {
@@ -307,20 +327,7 @@ impl Project {
             EditOwner::Track(index) => {
                 let row = self.tracks.get(index).ok_or("missing track owner")?;
                 let clip_ids = self.clips.iter().map(|c| (&c.name, c.id)).collect();
-                check_track(
-                    row,
-                    lengths,
-                    &clip_ids,
-                    &mut names,
-                    &mut HashSet::new(),
-                    &mut ids,
-                )?;
-                names.clear();
-                for placement in &row.placements {
-                    if let PlacedContent::Inline(clip) = &placement.content {
-                        check_definition(clip, lengths, &mut names, &mut positions, &mut ids)?;
-                    }
-                }
+                return track_owner_ids(row, lengths, &clip_ids);
             }
             EditOwner::Bus(index) => {
                 let bus = self.buses.get(index).ok_or("missing bus owner")?;
@@ -329,6 +336,28 @@ impl Project {
             EditOwner::Tracks(..) => return Err("expected one edit owner"),
         }
         Ok(ids)
+    }
+
+    // A typed split or copy inherits the validated shared reference. The
+    // editor allocates exactly one new ID above the admitted watermark.
+    pub(super) fn check_added_placement(
+        &self,
+        placement: &Placement,
+    ) -> Result<u64, ops::EditError> {
+        if let Some(label) = &placement.name {
+            name(label).map_err(|_| ops::EditError::Invalid)?;
+            if self
+                .tracks
+                .iter()
+                .flat_map(|row| &row.placements)
+                .any(|p| p.name.as_ref() == Some(label))
+            {
+                return Err(ops::EditError::Invalid);
+            }
+        }
+        check_placement_lengths(placement, &self.length_spellings)
+            .map_err(|_| ops::EditError::Invalid)?;
+        Ok(placement.id.0)
     }
 
     /// Walk every session identity and return the largest one in use.
@@ -569,6 +598,17 @@ impl SessionProof {
         tracks: &[usize],
         buses: &[usize],
     ) -> bool {
+        self.retains_owners_with_clip_prefix(project, &project.clips, clips, tracks, buses)
+    }
+
+    fn retains_owners_with_clip_prefix(
+        &self,
+        project: &Project,
+        clip_prefix: &[Shared<ClipDefinition>],
+        clips: &[usize],
+        tracks: &[usize],
+        buses: &[usize],
+    ) -> bool {
         fn retained<T>(old: &[Shared<T>], new: &[Shared<T>], slots: &[usize]) -> bool {
             old.len() == new.len()
                 && slots.iter().all(|&i| i < old.len())
@@ -581,10 +621,34 @@ impl SessionProof {
         let a = &self.checked;
         a.same_unshared(project, ProjectClockSpec::same_spelling)
             && a.same_metadata_spelling(project)
-            && retained(&a.clips, &project.clips, clips)
+            && retained(&a.clips, clip_prefix, clips)
             && retained(&a.tracks, &project.tracks, tracks)
             && retained(&a.presets, &project.presets, &[])
             && retained(&a.buses, &project.buses, buses)
+    }
+
+    pub(super) fn covers_isolation(
+        &self,
+        project: &Project,
+        base: &Weak<Project>,
+        row: usize,
+        expected_row: &Shared<TrackRow>,
+        expected_tail: &[Shared<ClipDefinition>],
+    ) -> bool {
+        let Some((prefix, tail)) = project.clips.split_at_checked(self.checked.clips.len()) else {
+            return false;
+        };
+        self.matches_base(base)
+            && project
+                .tracks
+                .get(row)
+                .is_some_and(|r| Shared::ptr_eq(r, expected_row))
+            && tail.len() == expected_tail.len()
+            && tail
+                .iter()
+                .zip(expected_tail)
+                .all(|(a, b)| Shared::ptr_eq(a, b))
+            && self.retains_owners_with_clip_prefix(project, prefix, &[], &[row], &[])
     }
 
     fn covered_track_move(
@@ -681,6 +745,29 @@ impl SessionProof {
             return (project.identity_high_water.max(self.ids) >= self.checked.identity_high_water)
                 .then_some(self.ids);
         }
+        // Only the refreshed track can differ. A split uses the already
+        // checked reference set. Consult all definitions only for a new name.
+        if let EditOwner::Track(i) = owner {
+            let old = self.checked.tracks.get(i)?;
+            let new = project.tracks.get(i)?;
+            let shared = old
+                .placements
+                .iter()
+                .filter_map(|p| {
+                    let PlacedContent::Shared(r) = &p.content else {
+                        return None;
+                    };
+                    Some((&r.name, r.id?))
+                })
+                .collect::<HashMap<_, _>>();
+            if new.placements.iter().all(
+                |p| matches!(&p.content, PlacedContent::Shared(r) if shared.contains_key(&r.name)),
+            ) {
+                let before = track_owner_ids(old, &self.checked.length_spellings, &shared).ok()?;
+                let after = track_owner_ids(new, &project.length_spellings, &shared).ok()?;
+                return self.reconciled_ids(before, after, project.identity_high_water);
+            }
+        }
         let after = project.checked_owner_ids(owner).ok()?;
         let before = self.checked.checked_owner_ids(owner).ok()?;
         self.reconciled_ids(before, after, project.identity_high_water)
@@ -708,53 +795,14 @@ impl SessionProof {
         self.track_ids(project, row, same_placement_before_mute)
     }
 
-    // A row edit can change passes and replace one inline instrument's body.
-    // The placement bindings and every other inline definition stay intact.
+    // A track edit changes placement metadata only. A note edit is proved
+    // separately against the clip definition, independent of placement count.
     pub(super) fn track_edit_ids(&self, project: &Project, row: usize) -> Option<u64> {
         let mut check_pass = project.placement_pass_checker();
-        let mut inline_ids = None;
         self.track_ids(project, row, |a, b| {
-            let same_pass = a.pass.same_spelling(&b.pass);
-            if !a.same_metadata_except_pass_and_mute(b)
-                || (!same_pass && check_pass(&b.pass).is_err())
-            {
-                return false;
-            }
-            if same_placed_content(&a.content, &b.content) {
-                return true;
-            }
-            if inline_ids.is_some() || !same_pass || a.muted != b.muted {
-                return false;
-            }
-            inline_ids = self.inline_edit_ids(project, &a.content, &b.content);
-            inline_ids.is_some()
-        })?;
-        Some(inline_ids.unwrap_or(self.ids))
-    }
-
-    fn inline_edit_ids(
-        &self,
-        project: &Project,
-        old: &PlacedContent,
-        new: &PlacedContent,
-    ) -> Option<u64> {
-        let (PlacedContent::Inline(old), PlacedContent::Inline(new)) = (old, new) else {
-            return None;
-        };
-        if old.id != new.id
-            || old.name != new.name
-            || old.color != new.color
-            || old.authored_length != new.authored_length
-            || !matches!(
-                (&old.content, &new.content),
-                (ClipContent::Instrument(_), ClipContent::Instrument(_))
-            )
-        {
-            return None;
-        }
-        let before = definition_ids(old, &self.checked.length_spellings).ok()?;
-        let after = definition_ids(new, &project.length_spellings).ok()?;
-        self.reconciled_ids(before, after, project.identity_high_water)
+            same_placement_outside_pass(a, b)
+                && (a.pass.same_spelling(&b.pass) || check_pass(&b.pass).is_ok())
+        })
     }
 
     fn track_ids(
@@ -851,7 +899,6 @@ fn same_placement_outside_pass(a: &Placement, b: &Placement) -> bool {
 fn same_placed_content(a: &PlacedContent, b: &PlacedContent) -> bool {
     match (a, b) {
         (PlacedContent::Shared(a), PlacedContent::Shared(b)) => a == b,
-        (PlacedContent::Inline(a), PlacedContent::Inline(b)) => Shared::ptr_eq(a, b),
         _ => false,
     }
 }
@@ -1047,12 +1094,6 @@ impl LengthSpellings {
         } else {
             Err("invalid musical duration")
         }
-    }
-    fn step(&self, s: StepMode) -> Check {
-        if let StepMode::Fixed(q) = s {
-            self.positive(q)?;
-        }
-        Ok(())
     }
     fn elapsed(&self, t: ExactDecimal) -> Check {
         if t.is_negative() || !self.supports_seconds(t) {
@@ -1254,7 +1295,7 @@ mod tests {
     #[test]
     fn local_clip_ids_reject_external_changes_and_colliding_ids() {
         let project = parse(
-            "@preset p | source: builtin\n@clip c\n  - d | preset: p\n    C4 q\n    D4 q\n@track t\n  clip: c [0 - 1]",
+            "@preset p | source: builtin\n@clip c\n  - d | preset: p\n    @0 C4 q\n    @1 D4 q\n@track t\n  clip: c [0 - 1]",
         ).unwrap();
         let proof = SessionProof::new(&project).unwrap();
         let mut changed = project.clone();
@@ -1282,7 +1323,7 @@ mod tests {
     #[test]
     fn local_clip_ids_accept_fresh_events_and_retire_a_consecutive_tail() {
         let mut project = parse(
-            "@preset p | source: builtin\n@clip c\n  - d | preset: p\n    C4 q\n    D4 q\n    E4 q",
+            "@preset p | source: builtin\n@clip c\n  - d | preset: p\n    @0 C4 q\n    @1 D4 q\n    @2 E4 q",
         )
         .unwrap();
         let retained_maximum = project.walk_ids().unwrap();
@@ -1348,7 +1389,7 @@ mod tests {
     #[test]
     fn local_clip_ids_defer_when_the_new_maximum_could_be_in_another_owner() {
         let mut project = parse(
-            "@preset p | source: builtin\n@clip c\n  - d | preset: p\n    C4 q\n    D4 q\n@track t\n  clip: c [0 - 1]",
+            "@preset p | source: builtin\n@clip c\n  - d | preset: p\n    @0 C4 q\n    @1 D4 q\n@track t\n  clip: c [0 - 1]",
         )
         .unwrap();
         let other_maximum = project.walk_ids().unwrap();
@@ -1383,7 +1424,7 @@ mod tests {
     #[test]
     fn track_header_reuses_identity_walk_only_for_supported_fields() {
         let project = parse(
-            "@preset p | source: builtin\n@track t\n  @clip c [0 - 1], name: a\n    - d | preset: p\n      C4 q\n@track other",
+            "@preset p | source: builtin\n@clip c\n  - d | preset: p\n    @0 C4 q\n\n@track t\n  clip: c [0 - 1], name: a\n@track other",
         )
         .unwrap();
         let proof = SessionProof::new(&project).unwrap();
@@ -1452,31 +1493,40 @@ mod tests {
     }
 
     #[test]
-    fn inline_track_subtree_checks_only_the_changed_definition_and_admits_fresh_ids() {
+    fn clip_subtree_checks_only_the_changed_definition_and_admits_fresh_ids() {
         use lowering::Checked;
 
         fn events(project: &mut Project, slot: usize) -> &mut Vec<InstrumentEvent> {
-            let PlacedContent::Inline(clip) =
-                &mut project.tracks[0].make_mut().placements[slot].content
-            else {
-                panic!("expected an inline clip");
-            };
+            let clip = &mut project.clips[slot];
             let ClipContent::Instrument(body) = &mut clip.make_mut().content else {
                 panic!("expected an instrument");
             };
             &mut body.instruments[0].events
         }
 
-        let mut base = parse(concat!(
-            "@preset p | source: builtin\n@track row\n",
-            "  @clip take [0 - 4]\n    - v | preset: p\n      C4 q\n      D4 q\n",
-            "  @clip other [4 - 5]\n    - v | preset: p\n      E4 q\n",
-            "@clip c | length: q\n@track outside\n  clip: c [0 - 1], trim: 0dB\n",
-        ))
+        let mut base = parse(
+            r#"@preset p | source: builtin
+@clip take
+  - v | preset: p
+    @0 C4 q
+    @1 D4 q
+
+@clip other
+  - v | preset: p
+    @0 E4 q
+
+@track row
+  clip: take [0 - 4]
+  clip: other [4 - 5]
+@clip c | length: q
+@track outside
+  clip: c [0 - 1], trim: 0dB
+"#,
+        )
         .unwrap();
         base.identity_high_water = base.checked_last_id().unwrap() + 4;
         let proof = SessionProof::new(&base).unwrap();
-        let owner = EditOwner::Track(0);
+        let owner = EditOwner::Clip(0);
         let mut changed = base.clone();
         let notes = events(&mut changed, 0);
         notes[0].kind = notes[1].kind.clone();
@@ -1525,12 +1575,7 @@ mod tests {
         use crate::probe::{self, Stage};
         use lowering::Checked;
 
-        let project = parse(concat!(
-            "@preset p | source: builtin\n@clip c\n  - d | preset: p\n    C4 q\n",
-            "@track left\n  clip: c [0 - 1], name: from\n",
-            "@track right\n  clip: c [2 - 3], name: to, trim: 0dB\n",
-            "@track outside\n",
-        ))
+        let project = parse("@preset p | source: builtin\n@clip c\n  - d | preset: p\n    @0 C4 q\n@track left\n  clip: c [0 - 1], name: from\n@track right\n  clip: c [2 - 3], name: to, trim: 0dB\n@track outside\n")
         .unwrap();
         let proof = SessionProof::new(&project).unwrap();
         let mut moved = project.clone();

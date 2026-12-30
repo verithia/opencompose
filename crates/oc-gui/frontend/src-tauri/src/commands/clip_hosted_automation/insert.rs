@@ -45,40 +45,7 @@ impl InsertTarget {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Chain {
-    Preset { preset: usize, group: usize },
-    Bus(usize),
-    Master,
-}
-
-impl Chain {
-    fn effects(self, project: &Project) -> Option<&[Effect]> {
-        match self {
-            Self::Preset { preset, group } => {
-                Some(&project.presets.get(preset)?.effects.get(group)?.chain)
-            }
-            Self::Bus(index) => Some(&project.buses.get(index)?.effects),
-            Self::Master => Some(&project.master.as_ref()?.effects),
-        }
-    }
-
-    fn effects_mut(self, project: &mut Project) -> Option<&mut [Effect]> {
-        match self {
-            Self::Preset { preset, group } => Some(
-                &mut project
-                    .presets
-                    .get_mut(preset)?
-                    .make_mut()
-                    .effects
-                    .get_mut(group)?
-                    .chain,
-            ),
-            Self::Bus(index) => Some(&mut project.buses.get_mut(index)?.make_mut().effects),
-            Self::Master => Some(&mut project.master.as_mut()?.effects),
-        }
-    }
-}
+use oc_dsl::authored::EffectChain as Chain;
 
 enum Owner<'a> {
     Clip {
@@ -342,7 +309,7 @@ mod tests {
     - plugin("clap:org.opencompose.cutoff"): // Keep this comment
 @clip melody
   - keys | preset: keys
-    C4 q
+    @0 C4 q
 @track music
   clip: melody [1:1 - 2:1]
 "#;
@@ -438,7 +405,7 @@ mod tests {
       - plugin("clap:org.opencompose.cutoff"): // Keep the secondary insert comment
 @clip melody
   - keys | preset: keys, routes: [master]
-    C4 q
+    @0 C4 q
   - keys.out2 | routes: [master]
 @track music
   clip: melody [1:1 - 2:1]

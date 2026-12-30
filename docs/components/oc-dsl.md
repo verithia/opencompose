@@ -21,8 +21,8 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   keeps precedence. The indexed variant retains the canonical reader when
   its text matches the edit exactly. A track and placement ordinal select
   the reader's own header span, even when the live project uses different
-  IDs. A placement header excludes inline content. Track metadata edits
-  borrow the syntax of the selected row.
+  IDs. A placement header contains the definition reference and placement
+  fields. Track metadata edits borrow the syntax of the selected row.
   For a known byte replacement, call `OwnedEditSession::refresh_splice` on
   the exact reader that supplied the span. The reader parses the containing
   declaration, preserves untouched syntax and updates byte offsets. Owned
@@ -34,9 +34,6 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   allocation. A later edit builds its own text and keeps older readers valid.
   A clip can grow or shrink without renumbering its siblings. The reader
   recycles vacant parser slots separately from the session's live IDs.
-  A track can resize an inline clip if the placement IDs and names retain
-  group bindings. A row that carries a transfer's relocated slots uses a
-  fresh read for another size change.
   New live IDs must be above the allocation watermark. A transfer between
   two rows uses `refresh_track_move` to move the parser slots with the
   placement. Both edits address the original source. Only the checked pair
@@ -48,10 +45,7 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   edited header, pass timing and automation dependencies all permit it.
   For an edit to an existing clip, check the owned ID set against its
   previous set and retain the external name and ID. Independent note edits
-  recheck local timing and transposed pitch bounds. An inline instrument can
-  reuse those checks when the selected placement's header is unchanged and
-  both splice spans stay inside its body. Its identity check shares the same
-  allocation rules as a top-level clip while verifying the containing row.
+  recheck local timing and transposed pitch bounds.
   Sample playback controls
   can reuse the report when routing, warp and gain points stay unchanged.
   A bus gain or existing send level can reuse the previous route checks
@@ -60,7 +54,7 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   stores the mix. Unproven dependencies or changed warnings require the
   normal validators. The edit probes count parser calls
   and parsed bytes separately. A single call can consume one declaration.
-- **Shared declarations.** Clips, track rows, presets, buses and inline clips
+- **Shared declarations.** Clips, track rows, presets and buses
   are held in `authored::Shared`, a copy-on-write handle. Copying a project
   shares every declaration; `make_mut` copies only the one being written.
   Equality compares handles before values, and serialization is that of the
@@ -193,6 +187,19 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   parameter list. Inheritance or repeated preset names produce an owned
   projection using the first declaration for each name. Both resolution
   APIs share the same overlay and report errors at the failing parent edge.
+
+### Channel state at placement entry
+
+The lowering pass owns the ordered stream of held controls. `ControlReceiver`
+selects supported messages for each instrument. `HeldControl` identifies a
+state slot together with the public MIDI channel. For each pass the last
+write before the local entry supplies its initial value. An exact-entry
+write takes precedence. Only the pedal receives a forced lift at placement
+end. Other values continue through release. The interpreter and SMF writer
+consume these discrete events, including channel overrides. The CLI keeps
+them intact when it converts unrelated controls to automation lanes.
+The bipolar CC74 mapping uses the MIDI domain's exact center so restoring a
+neutral value cannot detune a held patch.
 
 ## Key types
 

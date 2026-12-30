@@ -38,6 +38,7 @@ export interface ContextBreakdown {
   draft: number;
   attachments: number;
   attachmentBytes: number;
+  attachmentTokens?: number;
 }
 
 export function AiStats(props: {
@@ -114,7 +115,9 @@ export function AiStats(props: {
     if (parts.attachments > 0) {
       rows.push({
         label: i18n.t("ai.stats.contextAttachments"),
-        value: `${parts.attachments} · ${bytesText(parts.attachmentBytes)}`,
+        value: [parts.attachments, bytesText(parts.attachmentBytes),
+          parts.attachmentTokens ? formatTokens(parts.attachmentTokens) : null,
+        ].filter(value => value != null).join(" · "),
       });
     }
     return rows;

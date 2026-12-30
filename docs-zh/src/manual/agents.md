@@ -17,6 +17,8 @@
 
 `project_new` 与 `project_open` 用于创建和打开 `.ocp` 工程。可以让助手先用 `project_get` 读取概览、用 `project_extract` 提取目标乐段或对象、用 `project_insert` 添加新顶层定义、校验改动并对比修改前后的试听窗口。对单个放置可执行 `clip_operation`（支持 `mute`、`unmute`、`move`、`trim`、`split`、`duplicate` 和 `make_unique`）。在同一轮中发送追加引导消息后，后续修改会开启新的撤销分组。
 
+要局部修改和弦、音符力度或现有自动化关键帧，可以让助手使用 `query` 和 `edit`。请说明改动要应用于乐段的全部实例、某个实例的全部重复播放，还是仅其中一遍。需要拆分实例或复制乐段时，请明确授权。要新增自动化关键帧，请显式插入。[查询和编辑局部内容](../agent-surface.md#local-queries-and-edits)
+
 ### 采样乐段
 
 对于采样乐段，可通过 `project_get` 和 `project_extract` 查看目标，用 `audio_clip_transients` 检测瞬态切片，用 `audition_clip_source` 试听原始采样，并通过 `edit_subtree` 与 `clip_operation` 编辑速度、音高、共振峰、变速锚点、裁剪或输出路由（比例示例见 `align-and-stretch-audio` 技能）。编辑前后请试听同一区间。

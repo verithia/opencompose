@@ -8,12 +8,28 @@ panel additionally applies its exclusion policy; the range render, audition,
 analysis, compare, transaction and plugin program/state tools are enabled in
 the panel.
 
-The registry defines 131 MCP tools. The panel enables 103 of them and adds its
+The registry defines 133 MCP tools. The panel enables 105 of them and adds its
 local `edit_subtree`, `plan_update` and `ask_user` tools. Tool sets and the
-active workspace narrow that maximum of 106. See the [clip workflow](agent-surface.md#clip-projects)
+active workspace narrow that maximum of 108. See the [clip workflow](agent-surface.md#clip-projects)
 and [terminal sessions](terminal-sessions.md#clip-mode-session-tools) for the
 authored clip operations (`project_insert`, `clip_operation`, `audio_reference_attach`,
 and scoped `project_edit`).
+
+The Clip agent loop snapshots the allowed tools at admission. It sends a
+[small initial set](agent-surface.md#toolsets) plus a directory grouped by
+family. The loop handles `lookup_tools` itself. One lookup accepts one to four
+names. A failed lookup leaves the set unchanged. A successful lookup changes
+the next request and its context estimate together. The text protocol also
+returns the requested definitions in the result. The last four additional
+definitions stay available until the turn ends or newer lookups replace them.
+
+The session records the full allowed set for change notices. Loading a schema
+never grants execution rights. The dispatcher checks each call, even when the
+model knows a name without a lookup. Score turns retain their full tool list.
+The loop resolves `read_toolcall` against the newest matching answer in the
+current conversation and checks the original tool against the selected sets.
+Both the memory cache and the saved store use the session and result hash.
+Reusing a call ID cannot expose an older answer.
 
 Use `effects_set_bypass` for a reversible comparison of an existing insert.
 Read its original bypass state and chain index with `project_extract`. Pass
@@ -260,7 +276,9 @@ In authored clip documents, replaceable paths use target IDs from
 `project_get`: `project`, `clip:<id>`, `placement:<id>`, `instrument:<id>`,
 `preset:<id>`, `effect:<id>`, `track:<id>`, `bus:<id>`, `master`, and
 `sections`. Use `project_insert` to add new top-level definitions without
-rewriting `project`, and `clip_operation` for single-placement `move`,
+rewriting `project`. Anchor the insertion with `before` or `after` and a live
+track, clip, preset or bus path, or omit both to append. Use
+`clip_operation` for single-placement `move`,
 `make_unique`, `mute`, `unmute`, `trim`, `split`, or `duplicate`. Extract and
 replace take the same path language, so `project_extract` reads exactly what
 `edit_subtree` or `project_edit` replaces.
@@ -435,8 +453,8 @@ files that sum to pre-master.
 * **Stems.** `stems` without `tracks` is captured from the full mix, so stems
   and master are slices of the same render. With `tracks`, the stems come from
   the selected timeline. The result names each visible track and combines its
-  source taps. The request is refused if a shared sample cannot be attributed
-  to one row for a stem.
+  source taps. Each placement of a shared sample contributes to its own
+  row. Signals used only to drive a sidechain stay out of the dry stem.
 
 ### Limits
 
@@ -469,7 +487,8 @@ files that sum to pre-master.
 A model cannot open a path, so a render is only audible if the clip comes back
 with it. `audition_range` takes the same window arguments (and the same
 refusals) as `render_range`, renders through the same code path, writes the
-same full-rate WAV, and additionally returns a mono 16 kHz 16-bit WAV inline:
+same full-rate WAV, and returns a 16-bit WAV inline. This example uses
+a model whose profile calls for 16 kHz mono.
 
 ```json
 {
@@ -485,13 +504,9 @@ same full-rate WAV, and additionally returns a mono 16 kHz 16-bit WAV inline:
 * **Clip.** `channel` selects what the clip carries: `mono` (default) is the
   equal-weight downmix (`0.5 * (L + R)`), `left` and `right` isolate one side as
   a mono clip, and `stereo` keeps both when the model accepts two channels.
-  `clip_sample_rate` overrides the inline rate (8000–48000; default 16000). The
-  media-path windowed-sinc resampler at the live rung does the conversion. The provider's own audio pipeline
-  documents that multi-channel input is combined to one channel and the
-  resolution is downsampled, at 32 tokens per second, so the clip is prepared in
-  the shape that survives; a higher rate or a second channel would be discarded
-  upstream. OpenAI's `input_audio` documents `wav` and `mp3` but no rate, so it
-  resamples on its side as well. The full render is still written and named by
+  `clip_sample_rate` requests a delivery rate from 8,000 to 48,000 Hz.
+  The active model profile limits the delivery rate. A terminal client
+  without a profile defaults to 48 kHz. The full render stays at
   `path`. The session archive keeps the full render in the format selected in
   Preferences → Storage and preserves the bounded model excerpt as the exact WAV
   delivered to the model. The clip is capped at 30 s and 2 MiB
@@ -507,12 +522,47 @@ same full-rate WAV, and additionally returns a mono 16 kHz 16-bit WAV inline:
   describes the listening page and `source_render_format` describes the file
   addressed by `source_render`. The terminal session replaces the scratch
   path and its metadata with the retained archive file's path and metadata.
-* **What each provider accepts.** The clip is shaped for the model in front of
-  it. The row in the bundled catalog (`ai-catalog.json`) may carry an
-  `audio_input` block — `channels` (1 or 2, default 1), `sample_rate` (default
-  16000) and `formats` (default `wav` and `mp3`) — and the loop passes it to
-  `audition_range` as `channel` and `clip_sample_rate`; a model whose card says
-  nothing gets the default. `audio_in: false` skips the delivery entirely.
+  An authorized session can also receive a `native_reference` for the
+  exact scratch WAV of an authored project. Use it for measurements
+  when a storage conversion or delivery limit could change the result.
+  If `native_reference_unavailable` is true, check the available formats
+  before drawing conclusions. Only synchronized renders support
+  `project_clock` comparison.
+* **What each provider accepts.** Each listening call resolves a profile
+  for the active endpoint and model. A text-only model receives no audio.
+  A provider-specific model entry takes precedence. When a proxy has no
+  entry for the requested model, a known text-only ID on the same protocol
+  blocks audio even if the proxy advertises general audio support. A saved
+  per-model override can describe a different deployment. The proxy does
+  not inherit another provider's delivery format.
+  A supported model without a known rate defaults to 48 kHz mono. The
+  listening wire requires WAV. More restrictive channel and rate limits
+  apply to the listening copy only. The agent can ask for native measurements
+  separately. The host never infers an acoustic judgment from delivery.
+
+  The bundled `ai-catalog.json` supplies defaults. Update the optional
+  `ai/audio-catalog.json` in the config directory for a provider, model or
+  family. A model entry in this file contains the fields directly. For example,
+  replace the two identifiers below with the catalog provider and model.
+
+  ```json
+  {"providers":{"example":{"models":{"example-audio":{
+    "sample_rate":24000,"channels":1,"formats":["wav"]
+  }}}}}
+  ```
+
+  Saved-provider overrides in `ai/models.json` use
+  `provider_audio_input.<provider>` and `providers.<provider>.<model>.audio_input`.
+  Fields merge separately. Invalid updates keep the last good profile.
+  An update takes effect on the next listening call. An in-flight call
+  keeps its resolved settings. Optional `tokens_per_second` describes encoder
+  accounting separately from audio sample rate. Admission, compaction and
+  folding use this rate, defaulting to 32 positions per second. A final check
+  after media resolution includes the actual offered schemas, tool envelopes
+  and replayed provider state. The output cap respects both this check and
+  the loop's calibrated estimate. Summaries go through the same check. An
+  authentication retry reuses the prepared request and its input estimate.
+  The usage ledger records provider reports separately.
 
   | Provider | Audio in | Documented shape | What the clip does |
   |---|---|---|---|
@@ -651,7 +701,7 @@ For signed stereo measurements, call
 `audio_analyze({path, stereo_evidence: {start: 0.1, duration: 1}})`.
 Use a native-rate source file or the full-rate stereo file from `render_range`.
 Check the rate and channel count on the retained artifact if you use
-`source_render`. The default inline audition is a 16 kHz mono listening copy.
+`source_render`. The inline audition follows the delivery profile.
 The passage must fit in the source and last up to four seconds.
 
 The `stereo_evidence` payload uses `oc.audio_stereo_evidence.v1`. It reports
@@ -906,12 +956,14 @@ aligned overlap.
 
 ## 4. Transactions — one revision, one undo entry
 
-A clip project groups panel edits by user instruction. When a steering message
-arrives, the loop commits the preceding batch and saves the file before
-recording the message and its history position. The running turn continues
-and its next edit opens a fresh batch. A failed save is reported and the new
-instruction has no rewind position. A rewind checks both the position and the
-exact source captured for that message before cutting the conversation.
+Each independent edit in a Clip turn gets its own revision and undo entry.
+Use `transaction_begin` and `transaction_commit` to group several edits into
+one entry. The turn reports the resulting `journal_entries` in commit order.
+Steering adds a message to the same turn. A steering message outside an open
+transaction records the committed project and its history position. A message
+inside an explicit transaction has no provisional rewind point. A rewind
+checks both the history position and the exact source captured for the message
+before cutting the conversation.
 
 During a clip transaction, `content_epoch` changes for each working edit.
 Pass it as `expected_content_epoch` to `clip_operation` along with the base
@@ -937,15 +989,14 @@ the revision so stale `expected_revision` guards fail.
 * **Edits do not publish revisions individually.** Inside an open batch the
   first mutation marks the transaction; the revision stays at the base until
   commit. `expected_revision` accepts the base for every call in the batch.
-* **A refused mutation changes nothing and leaves the batch open.** `dispatch`
+* **A refused mutation leaves an explicit batch open.** `dispatch`
   wraps every mutation; if the handler returns an error, or the revision guard
   refuses the call first, the error is the result and the open transaction keeps
   the edits before it. The caller reads that error the way it reads any other
   tool result and may adapt, so a stale `expected_revision` costs one call
-  rather than the batch. Only an explicit `transaction_rollback` undoes a batch;
-  a cancel, a stop or a failed commit leaves it open for its owner, and an empty
-  batch commits nothing, so a turn whose writes were all refused publishes no
-  revision and leaves no undo entry.
+  rather than the batch. A failed commit leaves it open for its owner. A cancel
+  from the Clip loop rolls back its unpublished batch. An empty Clip batch
+  leaves the revision and undo history at their previous positions.
 * **No partial persistence.** `project_save` and `redo` refuse while a batch is
   open, so a crash cannot leave a half-applied edit on disk or replay a redo
   under the batch. When you call `project_save`, you can pass the
@@ -962,19 +1013,18 @@ the revision so stale `expected_revision` guards fail.
   puts back the history it found.
 * **Undo depth is one per transaction.** After commit, one `undo` restores the
   pre-batch project and one `redo` re-applies the whole batch.
-* **The turn reports its batch once.** The model's `transaction_commit` inside a
-  panel turn is answered without dispatch, so that saved row carries no facts.
-  When the turn ends, the loop describes the batch from its base to its final
-  document and returns those typed changes in the turn outcome. The panel shows
-  them once as "This turn changed: ..." instead of rewriting the saved row.
+* **The turn reports its committed changes.** A Clip tool result carries the
+  published `revision` and `content_epoch` after its independent edit or
+  `transaction_commit`. It carries `journal_entry` when the edit creates an
+  undo entry. The turn outcome groups those entries and the bounded typed
+  changes so the panel can report them together.
 * **Renders see the working state.** Every tool reads the project the batch has
   edited so far, and `render_range` renders it: a model can audition its own
   in-turn edit. The pre-batch render is kept while the batch is open, so
   `transaction_rollback` restores it and the next window is the same bytes with
   `cache_hit: true`; a commit drops it.
 
-`transaction_begin` is itself a mutation tool (it takes `expected_revision`)
-but is not counted as an edit.
+`transaction_begin` is a mutation tool. Opening the batch does not count as an edit.
 
 * **One owner per batch.** A batch records the caller that opened it: a panel
   turn is `panel:<conversation>`, a headless turn `turn:<request>:<conversation>`,
@@ -995,7 +1045,7 @@ but is not counted as an edit.
   null while a turn is running. A batch a client owns is left alone, and a call
   with no batch open is a no-op.
 
-### The panel turn is one transaction
+### Edits and batches in a panel turn
 
 The agent loop runs in the Rust backend and drives the panel and a headless
 caller alike. `ai_turn_start` starts a turn and answers with the outcome
@@ -1018,6 +1068,14 @@ contract. A batch that restores the same source can still advance the content
 epoch, so the desktop takes the new base for its next edit. The tool result
 carries the mutation receipt separately from the desktop publication. An
 unattached headless process retains its machine tool interface.
+
+The terminal receipt ledger keeps a bounded index for [request recovery](terminal-sessions.md#find-a-lost-request).
+Its pending record covers both storage accounting and the latest summary.
+When a replacement has the same length as the previous receipt, a digest
+distinguishes the published bytes after interruption. Reads of `recent`
+use the index without loading the transcript or enumerating receipts.
+The host rechecks the attachment, project and tool permissions before
+returning summaries. The per-request receipt remains authoritative.
 
 `ai_turn_answer` answers a question by call id with `{approved, target?,
 always}`. `ai_turn_questions` lists the open questions of a running turn so a
@@ -1052,58 +1110,32 @@ builds no prompt here, reads the provider's `native_tool_calling` capability.
 For a native model a text reply is an answer, and a call quoted in it never
 runs.
 
-A turn is one undo step. No stop discards it: cancel, provider failure, timeout
-and the round cap all keep the batch and report how many edits stayed. The
-stopped row offers Continue (and Retry when the last request failed), and the
-transcript points at the user message's context menu for a deliberate recall.
+In a Clip project, the loop opens a transaction after approving each
+independent mutation, including `edit_subtree`. It reviews the working edit,
+publishes it as one undo entry and saves the working file before the next
+provider round. A read-only turn opens no transaction. A declined, refused or
+unchanged edit adds no undo entry. A score turn keeps its turn-wide transaction.
 
-* **Opening the batch.** Every mutating call carries a `mutation` flag from the
-  registry, and `edit_subtree` is a write path too. The loop opens the batch
-  before the first such call. A turn that only reads opens no batch, so it
-  cannot disturb the undo or redo history.
-* **One entry.** The answer commits the batch with the turn's label (`AI edit`
-  by default; a headless caller's `label` replaces it). One undo restores the
-  pre-turn project, and the commit publishes one revision.
-* **The model cannot commit early.** While the turn's batch is open, the loop
-  answers a model `transaction_commit` with `committed: false`: the batch stays
-  open until the turn ends, so calls after the model's commit stay in the same
-  entry. A model `transaction_begin` is adopted when no batch is open and
-  answered with `active: true` when one is.
-* **A refused mutation does not stop the turn.** The backend returns the error
-  and keeps the batch, so the loop hands it back as an ordinary tool result and
-  the model may read it, retry with the current `revision`, or do something else
-  in the same turn. What already landed still commits once at the end, and a
-  refused call is not counted as an edit.
-* **Every stop keeps the batch.** Cancel, a provider or transport failure, a
-  timeout and the round cap all commit the open batch and report how many edits
-  were kept, so a stop cannot discard completed work. The row offers Continue,
-  which continues from the saved conversation where the loop stopped. A cancel
-  or a committed stop offers no Retry: the person chose to stop, or the edits
-  already landed; a kept failure or timeout offers Retry for the failed request.
-  A commit that fails leaves the batch open and says so; it is never rolled
-  back automatically, and the next turn commits it.
-  A working-file save failure is also reported, even if the in-memory batch
-  committed successfully: the stop carries `commit_failure` `save` (the edits
-  are committed in memory and in undo, and only the file is behind) or
-  `commit` (the batch did not commit), with the host's reason in
-  `commit_error`.
-  The notice points at the user message's context menu for a deliberate recall.
-* **The round cap is the same rule.** The cap is a budget stop, not a failure:
-  when the loop reaches its last round it commits the open batch like an answer
-  and says how many edits were kept, so an over-budget turn keeps the work that
-  landed as its one undo entry.
-* **A model rollback asks, then discards the batch.** `transaction_rollback`
-  asks first: it throws away the edits the turn already applied. Once it is
-  approved the loop drops its own record of the batch, so the turn end neither
-  commits nor rolls back again, and a mutation after it opens a fresh batch that
-  commits as the turn's new undo entry. A declined rollback never ran, so the
-  open batch and its edits stay and still commit once at the end.
+Use `transaction_begin` in a Clip turn to keep several mutations in one open
+batch. `transaction_commit` closes it and publishes one revision and undo
+entry. A later mutation can open its own transaction. An approved
+`transaction_rollback` discards the open batch. Earlier commits survive it.
+The model can continue after a refused mutation or a declined rollback.
+
+A completed Clip edit stays committed on cancellation, provider failure,
+timeout, or the round cap. Cancel discards unpublished edits in the active
+transaction. Other turn endings close an open explicit batch. A commit
+failure leaves the batch open for recovery. The stop reports
+`commit_failure: "commit"` for a failed commit and `commit_failure: "save"`
+when the file write failed after the edit was added to undo history. Both
+include `commit_error`. Continue uses the saved conversation, which retains
+the tool results received before the stop.
 
 ### A destructive call needs the user
 
 Some calls cannot be made right by reading the transcript. Deleting a track, bus,
 section, preset or effect removes an object the user built; replacing the whole
-project goes further; a rollback discards the batch the turn already applied.
+project goes further. A rollback discards the open batch.
 One undo restores the bytes, but not the object the user meant to keep, so these
 calls ask before they run.
 
@@ -1157,16 +1189,14 @@ writes only: a destructive call is a floor under all three.
   naming the tool and its arguments, and the turn continues. Silence is never an
   approval.
 * **Cancel while the card is open** settles the card as a decline and stops the
-  turn at the loop's own check: the batch keeps the edits that already landed,
-  like any other cancel, and the transcript's notice says what landed.
+  turn. The transcript reports the Clip edits that committed before the stop.
 
 ### A cancelled turn
 
-Cancel stops the loop at the next call boundary. A call that was already
-dispatched cannot be recalled, so it returns first and is counted; a call the
-loop had not dispatched yet never runs. The model's remaining calls in the
-interrupted round do not run. The batch keeps the edits that already landed and
-commits them as the turn's one undo entry.
+Cancel stops the loop at the next call boundary. A dispatched call returns
+first. Calls the loop has yet to dispatch do not run. In a Clip project,
+committed edits stay and the loop rolls back its open unpublished transaction.
+In a score project, the loop commits the turn's open batch.
 
 A completed call keeps its saved result; a call that was dispatched but whose
 result was lost reads `outcome unknown` when the conversation is next prepared;
@@ -1244,23 +1274,20 @@ the panel's provider layer decides that and the error carries `retryable`.
   turn's ask, the steering delivered after it, the latest compaction summary
   and the newest six call/result pairs stay whole. A cut lands only where the
   pairing rules allow a new message, never on a tool or text-protocol result
-  or a delivery, so a call is never separated from its result. A wire that
-  still exceeds the whole window is not sent; the turn fails with
-  `context_overflow`. The fold is reported as its own transcript line, the
+  or a delivery, so a call is never separated from its result. For a known
+  window, the loop caps generation at the smaller of the model output limit
+  and the space left after the final input estimate, including offered tools.
+  If no reply fits, the turn fails with `context_overflow` before sending. The fold is reported as its own transcript line, the
   summary row is marked `summary` without a checkpoint caption, and a Retry
   refolds the replayed conversation rather than sending the oversized one.
 * **No second question.** The store already holds the turn's user message; a
   request whose tail the conversation has appends nothing (`absorb` in
   `ai/sessions.rs`), so `sessions_load` keeps one user row for the turn.
-* **One entry per resumed turn.** Retry and Continue start a turn, not a
-  continuation of the stopped one: the loop opens a fresh batch before the first
-  mutating call and commits it when the resumed turn answers. A call the model
-  asks for again runs inside that batch, never outside it.
-* **A kept turn says so.** A failed or cancelled turn that applied edits commits
-  them before its row appears, and the row states how many edits were kept and
-  points at the message menu for a deliberate recall. A kept failure or timeout
-  still offers Retry: it sends the saved conversation again, with the applied
-  results already in it.
+* **Retry and Continue start a new turn.** Independent Clip edits commit when
+  their calls finish. Calls in an explicit batch share that batch's commit.
+* **The stopped row reports kept edits.** It reports how many edits were kept
+  and points at the message menu for a deliberate recall. Retry for a kept
+  failure or timeout sends the saved conversation with its recorded results.
 * **A stop can land mid-round.** The model may have asked for more calls than
   returned. Before resuming, the backend closes that round with one result per
   missing call: a call that was dispatched but whose result was lost reads
@@ -1309,26 +1336,23 @@ still the one that was chosen, so a compaction from another window refuses it
 with `conversation_changed` instead of cutting elsewhere. It also forgets that
 conversation's stored full results.
 
-Each admitted person message records `history_at` beside its snapshot: the
-canonical project file, the applied history level and the id of the entry at
-that level. **Recall message** leaves the project and its history untouched.
-**Recall message and undo edits** requires that position. When the cursor is
-ahead of the recorded level it moves the history cursor back to that level, as
-one history jump: no new entry is written, and a redo brings the edits back.
-Then it cuts the conversation. When the cursor is already at or behind the
-recorded level there is nothing to undo, so the action behaves like a plain
-recall. If the cut fails after the cursor moved, the cursor, the document, its
-text, the dirty flag and both history stacks are put back exactly, and the
-window receives the recovery delta under its new revision. The successful
-undo and failed-cut recovery both use the editor’s checked subtree reply.
-A missed base requires a fresh read without repeating the cut.
+Each admitted person message records `history_at` beside its snapshot with the
+canonical project file, applied history level and entry ID. **Recall message**
+leaves the project and its history untouched. **Recall message and undo edits**
+uses that position to rewind a Clip turn when it carries a turn identity. The
+host reverses the turn's still-applied entries after the message or steering
+checkpoint, newest first, and leaves independent edits in other owners intact.
+Changed source owners, identities or dependent clip uses can cause
+`edits_changed`. On refusal the conversation and project stay intact. A
+successful rewind adds one undo entry, so Undo restores the pre-rewind project.
 
-Undoing edits by anyone other than this conversation's own agent asks first.
-That call answers `needs_confirmation` with up to eight author groups, a count of additional edits and
-a token naming the applied level and newest entry it described, and changes
-nothing. A call with `confirmed: true` echoes that token and proceeds only while
-the history still matches it; otherwise it is refused with `edits_changed`, so
-edits made while the dialog was open are never undone unlisted. The answer is a tagged
+A score or an older conversation entry without turn identity uses a history
+cursor jump. A redo brings those edits back. The host asks before moving the
+cursor over other authors' edits. The confirmation lists up to eight author
+groups, a count of additional edits and a token for that history position.
+Echo the token with `confirmed: true`. An intervening edit causes
+`edits_changed`. If the conversation cut fails after a project change, the host
+restores the previous document and history. The answer is a tagged
 result: `{status: "recalled", kept, message: {content, media?}, snapshot?,
 unsaved?}`, `{status: "needs_confirmation", others: [{author, count}], more_edits?, token}` or
 `{status: "refused", reason}`. The reasons are `turn_running`, `batch_open`,
@@ -1336,7 +1360,7 @@ unsaved?}`, `{status: "needs_confirmation", others: [{author, count}], more_edit
 `not_a_person_message`, `conversation_changed`, `edits_changed` and
 `preview_open`; the panel localizes them. Undo edits are refused while an edit
 preview holds the document, before a confirmation can offer them.
-`snapshot` is present only when the cursor moved, and `unsaved` says why the
+`snapshot` is present when the project changed, and `unsaved` says why the
 project file was not written.
 
 A message saved before positions were recorded has no `history_at`, so it can
@@ -1346,12 +1370,9 @@ workspace are refused (`other_project`) rather than applied to the open one.
 Both actions are refused while any turn runs (`turn_running`) or a batch is
 open (`batch_open`).
 
-No other row offers recall; there is no per-call recall and no roll-back item
-for a turn. While a turn runs, its conversation also cannot be compacted, have
-its history dropped or be deleted: those would move the round the turn is
-writing. The check runs under the store lock every write of the turn takes, and
-a turn is registered as running before its first write, so a turn that starts
-during the command waits for the command and then reads what it left.
+Recall is available on the person's message. The host registers an active turn
+before it writes to the conversation and checks that registration under the
+store lock when another caller requests compaction, history removal or deletion.
 
 ## 5. `render_offline` — full-song export
 

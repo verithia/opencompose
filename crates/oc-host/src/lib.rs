@@ -905,25 +905,32 @@ pub fn find_plugin_info(plugin_id: &str, format: PluginFormat) -> Option<PluginI
 
 #[cfg(any(test, feature = "test-support"))]
 fn test_fixture_plugin_info(plugin_id: &str, format: PluginFormat) -> Option<PluginInfo> {
-    if format != PluginFormat::Vst2 {
-        return None;
-    }
-    let (id, name, category) = match plugin_id.trim().to_ascii_lowercase().as_str() {
-        "test.fixture.vst2.tone" => (
+    let (id, name, category) = match (format, plugin_id.trim().to_ascii_lowercase().as_str()) {
+        (PluginFormat::Clap, "test.fixture.clap.silent") => (
+            "test.fixture.clap.silent",
+            "Silent CLAP Fixture",
+            PluginCategory::Instrument,
+        ),
+        (PluginFormat::Vst2, "test.fixture.vst2.tone") => (
             "test.fixture.vst2.tone",
             "OpenCompose Tone Fixture",
             PluginCategory::Instrument,
         ),
-        "test.fixture.vst2.multi" => (
+        (PluginFormat::Vst2, "test.fixture.vst2.multi") => (
             "test.fixture.vst2.multi",
             "OpenCompose Multi Out Fixture",
             PluginCategory::Instrument,
         ),
-        "test.fixture.vst2.gain" => (
+        (PluginFormat::Vst2, "test.fixture.vst2.gain") => (
             "test.fixture.vst2.gain",
             "OpenCompose Gain Fixture",
             PluginCategory::Effect,
         ),
+        _ => return None,
+    };
+    let path = match format {
+        PluginFormat::Clap => test_support::clap_module_fixture()?.to_owned(),
+        PluginFormat::Vst2 => vst2::test_support::fixture_path(name)?,
         _ => return None,
     };
     Some(PluginInfo {
@@ -931,9 +938,7 @@ fn test_fixture_plugin_info(plugin_id: &str, format: PluginFormat) -> Option<Plu
         name: name.into(),
         vendor: "OpenCompose Tests".into(),
         format,
-        path: vst2::test_support::fixture_path(name)?
-            .to_string_lossy()
-            .into_owned(),
+        path: path.to_string_lossy().into_owned(),
         category,
         num_params: 0,
         version: None,

@@ -22,6 +22,21 @@ pub const DRUM_WIRE_CHANNEL: u8 = 9;
 pub const SEVEN_BIT_MIN: u8 = 0;
 /// Highest seven-bit MIDI value.
 pub const SEVEN_BIT_MAX: u8 = 127;
+/// Neutral position of a bipolar seven-bit control such as CC74.
+pub const SEVEN_BIT_CENTER: u8 = 64;
+
+/// Map both sides of the neutral detent independently. A single division
+/// by 127 would turn a reset to 64 into positive modulation.
+pub fn centered_control_fraction(value: u8) -> f64 {
+    let value = value.min(SEVEN_BIT_MAX);
+    if value <= SEVEN_BIT_CENTER {
+        0.5 * f64::from(value) / f64::from(SEVEN_BIT_CENTER)
+    } else {
+        0.5 + 0.5 * f64::from(value - SEVEN_BIT_CENTER)
+            / f64::from(SEVEN_BIT_MAX - SEVEN_BIT_CENTER)
+    }
+}
+
 /// Lowest signed 14-bit pitch-bend value.
 pub const PITCH_BEND_MIN: i16 = -8192;
 /// Highest signed 14-bit pitch-bend value.
@@ -102,6 +117,15 @@ pub fn cents_to_pitch_bend(cents: f64, range_semitones: f64) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn centered_control_has_exact_endpoints_and_neutral() {
+        assert_eq!(centered_control_fraction(0), 0.0);
+        assert_eq!(centered_control_fraction(64), 0.5);
+        assert_eq!(centered_control_fraction(127), 1.0);
+        assert_eq!(centered_control_fraction(255), 1.0);
+        assert!((1..=127).all(|v| centered_control_fraction(v - 1) < centered_control_fraction(v)));
+    }
 
     #[test]
     fn public_and_wire_channels_convert_exactly_once() {

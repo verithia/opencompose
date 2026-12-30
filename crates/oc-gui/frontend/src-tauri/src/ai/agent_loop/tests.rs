@@ -8,9 +8,24 @@ use crate::tool_registry::ToolId;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
+async fn run_turn<H: Host>(host: &H, spec: TurnSpec, cancel: Cancel) -> TurnOutcome {
+    let tools = Projection::new(
+        spec.toolsets.as_deref(),
+        host.refresh().await.epoch.is_some(),
+    );
+    run_projected(host, spec, cancel, tools).await
+}
+
+type ScriptedReply = Box<dyn FnMut(&Fake, &[Value]) -> Value + Send>;
+
 #[derive(Default)]
 struct World {
+    offered: Vec<Vec<String>>,
+    schema_tokens: Vec<u64>,
+    output_limits: Vec<Option<u64>>,
     replies: VecDeque<Result<Value, AiError>>,
+    scripted_reply: Option<ScriptedReply>,
+    history_turn: Option<String>,
     sent: Vec<Vec<Value>>,
     calls: Vec<String>,
     dsl: String,
@@ -187,6 +202,12 @@ impl Host for Fake {
     }
     async fn begin_batch(&self, label: &str) -> Result<(), String> {
         if let Some(state) = &self.clips {
+            if let Some(turn) = self.world().history_turn.clone() {
+                let mut inner = state.lock_inner();
+                inner.begin_transaction(label.into(), self.owner())?;
+                inner.transaction.as_mut().unwrap().turn = Some(turn);
+                return Ok(());
+            }
             return state
                 .begin_transaction(label.into(), self.owner())
                 .map(|_| ());
@@ -208,10 +229,10 @@ impl Host for Fake {
         self.world().turn_changes.clone()
     }
 
-    async fn commit_batch(&self) -> Result<(), CommitError> {
+    async fn commit_batch(&self) -> host::batch::BatchClose {
         if let Some(state) = &self.clips {
             self.world().committed += 1;
-            return host::commit_batch_and_save(state, &self.owner()).outcome;
+            return host::commit_batch_and_save(state, &self.owner());
         }
         let failure = self.world().commit_failure;
         if let Some(failure) = failure {
@@ -219,19 +240,42 @@ impl Host for Fake {
             if failure == CommitFailure::Save {
                 self.world().committed += 1;
             }
-            return Err(CommitError {
-                failure,
-                message: "the disk is full".into(),
-            });
+            return host::batch::BatchClose {
+                publication: None,
+                journal_entry: None,
+                outcome: Err(CommitError {
+                    failure,
+                    message: "the disk is full".into(),
+                }),
+            };
         }
-        self.call("transaction_commit", &json!({}), &Cancel::default())
+        let outcome = self
+            .call("transaction_commit", &json!({}), &Cancel::default())
             .await
             .map(|_| ())
-            .map_err(|refusal| CommitError::commit(refusal.to_string()))
+            .map_err(|refusal| CommitError::commit(refusal.to_string()));
+        host::batch::BatchClose {
+            publication: None,
+            journal_entry: None,
+            outcome,
+        }
     }
 
-    async fn send(&self, wire: &[Value], _round: usize) -> Result<Value, AiError> {
+    async fn send(
+        &self,
+        wire: &[Value],
+        _round: usize,
+        tools: Vec<crate::ai::ToolSpec>,
+        output_limit: Option<u64>,
+    ) -> Result<Value, AiError> {
         let mut world = self.world();
+        world
+            .schema_tokens
+            .push(tools.iter().map(crate::ai::sessions::tool_tokens).sum());
+        world
+            .offered
+            .push(tools.into_iter().map(|spec| spec.name).collect());
+        world.output_limits.push(output_limit);
         world.sent.push(wire.to_vec());
         if let Some(source) = world.clip_edit_during_send.take() {
             self.edit_during_send(source);
@@ -240,6 +284,12 @@ impl Host for Fake {
             world.steer_on_send = None;
             // The fake reads no receipt; the loop's delivery is checked on the wire.
             drop(self.steering.enqueue(json!({"role":"user", "content":"make the drop longer", "message_meta":message_meta(MessageKind::User)})).unwrap());
+        }
+        if let Some(mut model) = world.scripted_reply.take() {
+            drop(world);
+            let reply = model(self, wire);
+            self.world().scripted_reply = Some(model);
+            return Ok(reply);
         }
         world
             .replies
@@ -262,6 +312,15 @@ impl Host for Fake {
             world.edit_elsewhere_on = None;
             world.revision += 1;
             world.dsl = format!("@project r{}", world.revision);
+        }
+        if let Some(result) = host::dispatch_native_analysis(
+            &self.store,
+            &self.session,
+            tool,
+            args,
+            cancel.flag().as_ref(),
+        ) {
+            return result.map_err(|error| json!({"error":error}));
         }
         if let Some(state) = &self.clips {
             drop(world);
@@ -340,6 +399,23 @@ impl Host for Fake {
             }),
             clip_edit: None,
         })
+    }
+
+    async fn archive_audition(
+        &self,
+        result: &mut Value,
+        delivery: &mut Value,
+        keep_listening: bool,
+        cancel: &Cancel,
+    ) -> Result<(), String> {
+        self.store.archive_loop_audition(
+            &self.session,
+            None,
+            result,
+            delivery,
+            keep_listening,
+            cancel.flag().as_ref(),
+        )
     }
 
     async fn ask(&self, request: ApprovalRequest) -> Option<Decision> {
@@ -457,6 +533,9 @@ impl Host for Fake {
     ) -> Result<Edited, String> {
         let dsl = match prepared.0 {
             host::EditPreparation::Clip(proposal) => {
+                let _acting = crate::edit_history::act_as(
+                    crate::edit_history::Author::from_caller(&self.owner()),
+                );
                 return proposal.apply(self.clips.as_ref().unwrap(), expected);
             }
             host::EditPreparation::Score { dsl, .. } => dsl,
@@ -1182,7 +1261,54 @@ fn a_large_result_is_paged_only_inside_its_conversation() {
     let results = fake.results();
     assert_eq!(results[0].1["result_truncated"], true);
     assert_eq!(results[1].1["text"], "xxxxx");
-    assert!(results::with_results(|store| store.page("elsewhere", "big", None, None)).is_err());
+    assert!(results::with_results(|store| store.full("elsewhere", "big")).is_none());
+}
+
+#[test]
+fn paging_requires_the_current_answer_and_the_original_tool_grant() {
+    for scenario in ["rewound", "reused", "deselected", "granted"] {
+        let fake = Fake::new(vec![
+            round(&[("big", "big_read")]),
+            json!({"role":"assistant","content":"done"}),
+        ]);
+        block_on(fake.run(SessionPermission::Write));
+        let mut spec = fake.spec(SessionPermission::Write);
+        let mut wire = fake.saved();
+        let call = wire
+            .iter_mut()
+            .find(|row| row["tool_calls"].is_array())
+            .unwrap();
+        call["tool_calls"][0]["function"]["name"] = json!("project_get");
+        match scenario {
+            "rewound" => wire.clear(),
+            "reused" => {
+                wire.push(round(&[("big", "project_get")]));
+                wire.push(json!({"role":"tool","tool_call_id":"big","content":"{}"}));
+            }
+            "deselected" => spec.toolsets = Some(vec![]),
+            _ => spec.toolsets = Some(vec!["dsl-edit".into()]),
+        }
+        spec.wire.splice(1..1, wire);
+        let mut page = round(&[("p", "read_toolcall")]);
+        page["tool_calls"][0]["function"]["arguments"] =
+            json!(r#"{"id":"big","offset":10,"limit":5}"#);
+        fake.world().replies =
+            vec![Ok(page), Ok(json!({"role":"assistant","content":"done"}))].into();
+        block_on(run_turn(&fake, spec, fake.cancel.clone()));
+        let (_, result) = fake
+            .results()
+            .into_iter()
+            .find(|(id, _)| id == "p")
+            .unwrap();
+        if scenario == "granted" {
+            assert_eq!(result["text"], "xxxxx", "{result}");
+        } else {
+            assert!(
+                result["error"].is_string() && result.get("text").is_none(),
+                "{scenario} {result}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1368,8 +1494,14 @@ fn a_reply_after_cancel_is_saved_and_none_of_its_calls_run() {
     impl Host for CancelOnSend<'_> {
         type PreparedEdit = <Fake as Host>::PreparedEdit;
 
-        async fn send(&self, wire: &[Value], round: usize) -> Result<Value, AiError> {
-            let reply = self.0.send(wire, round).await;
+        async fn send(
+            &self,
+            wire: &[Value],
+            round: usize,
+            tools: Vec<crate::ai::ToolSpec>,
+            output_limit: Option<u64>,
+        ) -> Result<Value, AiError> {
+            let reply = self.0.send(wire, round, tools, output_limit).await;
             self.0.cancel.cancel();
             reply
         }
@@ -1385,7 +1517,7 @@ fn a_reply_after_cancel_is_saved_and_none_of_its_calls_run() {
         async fn compact(&self, cancel: &Cancel) -> Result<Vec<Value>, CompactionFailure> {
             self.0.compact(cancel).await
         }
-        async fn commit_batch(&self) -> Result<(), CommitError> {
+        async fn commit_batch(&self) -> host::batch::BatchClose {
             self.0.commit_batch().await
         }
         async fn call(
@@ -1686,6 +1818,34 @@ fn a_call_quoted_in_a_native_model_s_answer_never_runs() {
 }
 
 #[test]
+fn pinned_input_reserves_only_the_remaining_reply_space_after_folding() {
+    for window in [32_768, 65_536] {
+        for remaining in [0, 768] {
+            let fake = Fake::new(vec![]);
+            let mut spec = fake.spec(SessionPermission::Write);
+            spec.context_length = window;
+            spec.max_output = 4096;
+            let tools = Projection::new(Some(&[]), false);
+            let budget = wire::TokenBudget::new(window, tools.tokens()).unwrap();
+            spec.wire[0]["content"] = json!("");
+            let padding = window - remaining - budget.measure(&spec.wire);
+            spec.wire[0]["content"] = json!("abcd".repeat(padding as usize));
+            let result = block_on(run_projected(&fake, spec, fake.cancel.clone(), tools));
+            let world = fake.world();
+            if remaining == 0 {
+                assert_eq!(result.error.unwrap().kind, "context_overflow");
+                assert!(world.sent.is_empty());
+            } else {
+                assert!(!result.failed, "{result:?}");
+                assert_eq!(world.output_limits, [Some(remaining)]);
+                assert_eq!(budget.measure(&world.sent[0]), window - remaining);
+                assert_eq!(world.sent[0].last().unwrap()["content"], "make it");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_reported_input_past_the_window_stops_the_turn_before_the_next_send() {
     let window = wire::offered_tool_tokens(None, true, false) + 5_000;
     let mut first = round(&[("a", "project_get")]);
@@ -1860,4 +2020,31 @@ fn an_edit_result_carries_new_authoring_warnings_once() {
     fake.world().warning_once = Some("use an a/bq term".into());
     block_on(fake.run(SessionPermission::Write));
     assert_eq!(fake.results()[0].1["warnings"], json!(["use an a/bq term"]));
+}
+
+#[test]
+fn listening_profile_limits_only_the_delivered_copy() {
+    let profile = Some(AudioShape {
+        channels: 1,
+        sample_rate: 16_000,
+    });
+    let request = json!({"channel":"stereo","clip_sample_rate":48000,"listen":true});
+    let args = request.as_object().unwrap();
+    for name in ["audition_range", "audition_clip_source", "audio_compare"] {
+        let (wire, reply) = shape_audio(name, args, profile);
+        assert!(reply.is_none());
+        assert_eq!(wire["channel"], "mono");
+        assert_eq!(wire["clip_sample_rate"], 16000);
+    }
+    let (analysis, _) = shape_audio("audio_analyze", args, profile);
+    assert_eq!(&analysis, args);
+    let (fresh, _) = shape_audio(
+        "audition_range",
+        args,
+        Some(AudioShape {
+            channels: 2,
+            sample_rate: 48000,
+        }),
+    );
+    assert_eq!(&fresh, args);
 }

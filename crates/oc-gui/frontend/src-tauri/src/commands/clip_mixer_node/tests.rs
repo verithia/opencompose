@@ -6,8 +6,10 @@ const SOURCE: &str = r#"@bus drum | pan: 0.25, routes: [room: {level: -2dB}, roo
 @bus room // receiver
   effects:
     - duck | compression: ratio=4:1
+@clip hit | sample: "media/hit.wav"
+
 @track samples
-  @clip hit [0 - 4] | sample: "media/hit.wav" // hit
+  clip: hit [0 - 4] // hit
 "#;
 
 fn request(node: Value, change: Value) -> MixerNodeEdit {
@@ -57,7 +59,7 @@ fn addressed_sidechain_level_changes_without_changing_main_inputs_or_node_gain()
 }
 
 #[test]
-fn implicit_bus_and_inline_sample_sends_materialize_only_when_changed() {
+fn implicit_bus_and_sample_sends_materialize_only_when_changed() {
     let project = Candidate::parse(SOURCE.into()).unwrap().document.project;
     let bus = project.buses[1].id;
     let clip = project.definitions().next().unwrap().id;
@@ -99,7 +101,7 @@ fn implicit_bus_and_inline_sample_sends_materialize_only_when_changed() {
     .unwrap();
     assert!(
         next.source
-            .contains("| sample: \"media/hit.wav\" // hit\n    routes: [master: -2dB]\n")
+            .contains("| sample: \"media/hit.wav\"\n  routes: [master: -2dB]\n")
     );
     let clip = next.document.project.definitions().next().unwrap();
     let ClipContent::Sample(sample) = &clip.content else {
@@ -213,11 +215,13 @@ const SONG: &str = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
 @bus feed | routes: [clip(song).x.out(main).fx(duck).sidechain1: {level: -9dB, scope: placement(a)}, master] // scoped
 @clip song
   - x | preset: p, routes: [room: {level: -3dB}] // sends
-    C4 q // keep
+    @0 C4 q // keep
+@clip hit | sample: "media/hit.wav"
+
 @track row
   clip: song [0 - 1], name: a
   clip: song [1 - 2], name: b
-  @clip hit [2 - 3] | sample: "media/hit.wav"
+  clip: hit [2 - 3]
 "#;
 
 fn opened(source: &str, path: &std::path::Path) -> AppState {
@@ -318,7 +322,7 @@ fn instrument_faders_share_one_command_through_undo_redo_and_reopen() {
     assert_eq!(sends[0].scope, before[0].scope);
     assert_eq!(sends[1], before[1]);
     assert_eq!(scoped.tracks[0].placements.len(), 3);
-    assert_eq!(scoped.clips.len(), 1);
+    assert_eq!(scoped.clips.len(), project.clips.len());
 
     let edited = {
         let mut inner = state.lock_inner();
@@ -361,8 +365,8 @@ fn instrument_faders_share_one_command_through_undo_redo_and_reopen() {
 }
 
 #[test]
-fn inline_instrument_and_sample_outputs_have_their_own_faders() {
-    let text = format!("{SONG}  @clip lead [3 - 4]\n    - y | preset: p\n      D4 q\n");
+fn single_use_instrument_and_sample_outputs_have_their_own_faders() {
+    let text = format!("{SONG}  clip: lead [3 - 4]\n@clip lead\n  - y | preset: p\n    @0 D4 q\n");
     let directory = tempfile::tempdir().unwrap();
     let state = opened(&text, &directory.path().join("Inline.ocp"));
     let project = state
@@ -372,23 +376,23 @@ fn inline_instrument_and_sample_outputs_have_their_own_faders() {
         .unwrap()
         .project
         .clone();
-    let mut inline = None;
+    let mut lead = None;
     let mut sample = None;
     for clip in project.definitions() {
         match &clip.content {
             ClipContent::Instrument(score) if clip.name == "lead" => {
-                inline = Some((clip.id, score.instruments[0].id));
+                lead = Some((clip.id, score.instruments[0].id));
             }
             ClipContent::Sample(_) => sample = Some(clip.id),
             _ => {}
         }
     }
-    let (clip, part) = inline.unwrap();
+    let (clip, part) = lead.unwrap();
     let node = json!({"kind":"instrument","clip_id":clip,"instrument_id":part,"output_id":null});
     let project = submit(&state, node, json!({"kind":"gain","db":-2.0})).unwrap();
     let lead = project.definitions().find(|c| c.id == clip).unwrap();
     let ClipContent::Instrument(score) = &lead.content else {
-        panic!("expected the inline instrument")
+        panic!("expected the lead instrument")
     };
     let mix = score.instruments[0].main_mix.as_ref().unwrap();
     assert_eq!(mix.gain, Some(Level::Db(-2.0)));
@@ -424,11 +428,11 @@ fn mixer_edits_only_the_qualified_receiver_with_current_output_facts() {
       - duck | compression: ratio=4:1
 @clip drums
   - i | preset: p
-    C4 q
+    @0 C4 q
   - i.Snare
 @clip other
   - i | preset: p
-    C4 q
+    @0 C4 q
   - i.Snare
 @bus key | routes: [clip(drums).i.out(out2).fx1.sidechain1]
 @track row
@@ -595,4 +599,81 @@ async fn clip_manage_bus_creates_mutes_deletes_and_refuses_in_use_bus() {
             .iter()
             .any(|b| b.id == fx_bus_id)
     );
+}
+
+#[tokio::test]
+async fn bus_lifecycle_preserves_source_spelling_and_line_endings() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "// Project heading\r\n@bus \"A | B\"  | pan: -0, routes: [master]\r\n\r\n// End";
+    let state = opened(source, &dir.path().join("Source.ocp"));
+    let submit = |action| {
+        let base = Base::capture(&state.lock_inner());
+        let request = serde_json::from_value(json!({"base":base,"action":action})).unwrap();
+        clip_manage_bus_inner(&state, request)
+    };
+    submit(json!({"kind":"create","name":"Spare"}))
+        .await
+        .unwrap();
+    let created = format!("{source}\r\n@bus Spare\r\n");
+    let id = {
+        let inner = state.lock_inner();
+        assert_eq!(inner.dsl_source, created);
+        inner.authored.as_ref().unwrap().project.buses[1].id
+    };
+    submit(json!({"kind":"set_mute","bus_id":id,"muted":true}))
+        .await
+        .unwrap();
+    assert_eq!(
+        state.lock_inner().dsl_source,
+        format!("{source}\r\n@bus Spare | mute\r\n")
+    );
+    submit(json!({"kind":"delete","bus_id":id})).await.unwrap();
+    let mut inner = state.lock_inner();
+    assert_eq!(inner.dsl_source, format!("{source}\r\n"));
+    inner.undo_step().unwrap();
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, created);
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, source);
+}
+
+#[tokio::test]
+async fn bus_unmute_splices_only_the_flag_in_headers_and_fields() {
+    for (before, after) in [
+        ("@bus Spare | mute // flag", "@bus Spare // flag"),
+        (
+            "@bus \"A | B\"  | mute, pan: -0, routes: [master] // flag",
+            "@bus \"A | B\"  | pan: -0, routes: [master] // flag",
+        ),
+        (
+            "@bus Spare | pan: -0 , mute, routes: [master] // flag",
+            "@bus Spare | pan: -0, routes: [master] // flag",
+        ),
+        (
+            "@bus Spare\n  pan: -0, mute // flag\n  routes: [master]",
+            "@bus Spare\n  pan: -0 // flag\n  routes: [master]",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = format!("// Before\n{before}\n\n// End\n");
+        let state = opened(&source, &dir.path().join("Mute.ocp"));
+        let (base, id) = {
+            let inner = state.lock_inner();
+            (
+                Base::capture(&inner),
+                inner.authored.as_ref().unwrap().project.buses[0].id,
+            )
+        };
+        let req = serde_json::from_value(json!({
+            "base":base,
+            "action":{"kind":"set_mute","bus_id":id,"muted":false}
+        }))
+        .unwrap();
+        clip_manage_bus_inner(&state, req).await.unwrap();
+        let inner = state.lock_inner();
+        assert_eq!(inner.dsl_source, format!("// Before\n{after}\n\n// End\n"));
+        let bus = &inner.authored.as_ref().unwrap().project.buses[0];
+        assert_eq!(bus.id, id);
+        assert!(!bus.muted);
+    }
 }

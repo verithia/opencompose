@@ -302,18 +302,18 @@ pub(super) fn set_db(
 }
 
 #[tauri::command]
-pub(crate) async fn clip_detector_ports(
+pub(crate) async fn clip_detector_ports<R: tauri::Runtime>(
     request: detector::PortsRequest,
-    app: tauri::AppHandle,
+    app: tauri::AppHandle<R>,
 ) -> Result<Vec<String>, Issue> {
     detector::inspect(&app, request.base, request.receiver).map(|ports| ports.labels)
 }
 
 #[tauri::command]
-pub(crate) async fn clip_edit_output(
+pub(crate) async fn clip_edit_output<R: tauri::Runtime>(
     request: OutputEdit,
     state: tauri::State<'_, AppState>,
-    app: tauri::AppHandle,
+    app: tauri::AppHandle<R>,
 ) -> Result<super::clip_reply::EditReply, Issue> {
     if effects::handles(&request.action) {
         return effects::apply(&state, request).await;

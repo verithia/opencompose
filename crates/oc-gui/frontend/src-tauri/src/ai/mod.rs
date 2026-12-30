@@ -527,19 +527,34 @@ pub async fn run_with_thinking(
     emitted: &mut bool,
     stats: &timing::TurnStatsHandle,
 ) -> Result<Value, ProviderError> {
-    run_with_activity(provider, request, channel, thinking, &None, emitted, stats).await
+    let measured = MeasuredRequest {
+        request,
+        estimate: sessions::estimate_request(request, None),
+    };
+    run_with_activity(
+        provider, &measured, channel, thinking, &None, emitted, stats,
+    )
+    .await
 }
 
-pub async fn run_with_activity(
+/// Admission, retries and accounting share one measurement of the resolved request.
+pub(crate) struct MeasuredRequest<'a> {
+    pub request: &'a ProviderRequest,
+    pub estimate: sessions::RequestInputEstimate,
+}
+
+pub(crate) async fn run_with_activity(
     provider: &dyn Provider,
-    request: &ProviderRequest,
+    measured: &MeasuredRequest<'_>,
     channel: &Option<tauri::ipc::Channel<String>>,
     thinking: &Option<tauri::ipc::Channel<String>>,
     preparing: &Option<tauri::ipc::Channel<String>>,
     emitted: &mut bool,
     stats: &timing::TurnStatsHandle,
 ) -> Result<Value, ProviderError> {
+    let request = measured.request;
     let mut clock = timing::Clock::start(stats);
+    clock.input_estimate(measured.estimate);
     let mut usage: Option<timing::Usage> = None;
     let result = {
         let mut sink = |event: StreamEvent| match event {
@@ -613,10 +628,10 @@ pub async fn run_with_activity(
     }
 }
 
-/// Tool specs handed to the provider, narrowed by the conversation's toolsets;
-/// `None` keeps the whole panel surface.
+/// Provider fixtures without a bound clip document use the score surface.
+#[cfg(test)]
 pub fn tool_specs_for(selection: Option<&[String]>) -> Vec<ToolSpec> {
-    specs_from_panel(crate::tool_registry::panel_tools_for(selection))
+    agent_loop::wire::offered_tool_specs(selection, false, false)
 }
 
 fn specs_from_panel(tools: Vec<Value>) -> Vec<ToolSpec> {
@@ -654,16 +669,31 @@ pub fn openai_tools(tools: &[ToolSpec]) -> Value {
 /// a request carries its own selection.
 #[cfg(test)]
 pub fn legacy_tools() -> Value {
-    openai_tools(&tool_specs_for(None))
+    openai_tools(&specs_from_panel(crate::tool_registry::panel_tools_for(
+        None,
+    )))
 }
 
-/// Builds the request and resolves attachments. Returns the media notices so
-/// the caller can tell the UI that a file changed on disk since it was attached.
+#[cfg(test)]
 pub fn request_from_wire(
     entry: &AiProviderEntry,
     messages: Value,
     use_tools: bool,
     toolsets: Option<&[String]>,
+) -> Result<(ProviderRequest, Vec<media::MediaNotice>), ProviderError> {
+    let tools = if use_tools {
+        tool_specs_for(toolsets)
+    } else {
+        Vec::new()
+    };
+    request_with_tools(entry, messages, tools)
+}
+
+/// Resolve media for the precise tool surface advertised and budgeted by the host.
+pub(crate) fn request_with_tools(
+    entry: &AiProviderEntry,
+    messages: Value,
+    tools: Vec<ToolSpec>,
 ) -> Result<(ProviderRequest, Vec<media::MediaNotice>), ProviderError> {
     let mut turns = turns_from_wire(&messages)?;
     let system = system_text(&turns);
@@ -672,11 +702,7 @@ pub fn request_from_wire(
     let mut request = ProviderRequest {
         system,
         turns,
-        tools: if use_tools {
-            tool_specs_for(toolsets)
-        } else {
-            vec![]
-        },
+        tools,
         max_tokens: limits::max_output(entry),
         temperature: entry.temperature,
         thinking_level: entry.thinking_level.clone(),
@@ -1442,6 +1468,7 @@ mod tests {
 
     fn small_output() -> ModelLimits {
         ModelLimits {
+            audio_input: None,
             context: 64_000,
             max_output: 1_234,
             input: text_only(),

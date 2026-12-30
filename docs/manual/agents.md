@@ -38,8 +38,17 @@ assistant to inspect `project_get`, extract the target clip or owner with
 validate the change, and compare the same listening window before and after.
 Use `clip_operation` with `action: "mute"`, `"unmute"`, `"move"`, `"trim"`,
 `"split"`, `"duplicate"`, or `"make_unique"` for single-placement operations.
-Sending a follow-up steering message starts a new undo group for subsequent
-edits in the same turn.
+A duplicate starts immediately after the full placement. For example, a
+two-bar placement marked `x3` produces its copy six bars later in a steady
+meter. A split keeps the original line comment on the left piece.
+Each independent edit can be undone separately. Rewind acts on a whole turn.
+
+Ask the assistant to use `query` and `edit` for a local change to a chord,
+note velocities or existing automation keys. Specify whether the change
+should reach every use of the clip, one placement with all its repeats, or
+one repeat. A local change that needs a split or a copy requires explicit
+authorization. Use an explicit insertion to add an automation keyframe.
+[Local queries and edits](../agent-surface.md#local-queries-and-edits)
 
 ### Sample clips
 

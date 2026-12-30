@@ -11,50 +11,56 @@
 @preset round_bass | source: builtin, plugin: "builtin.open_synth"
   params: {osc.a.waveform: 0, osc.a.level: 0.7, osc.b.level: 0, osc.c.level: 0, amp.attack: 0.005, amp.release: 0.08, output.loudness_trim_db: -10}
 
+@clip melody
+  - Keys | preset: soft_keys, vol: -5dB, pan: -0.15
+    @0 E4 q mf
+    @1 G4 q mp
+    @2 C5 h mf
+    @4 D5 q mp
+    @5 C5 q mf
+    @6 A4 h mp
+    @8 G4 q mf
+    @9 E4 q mp
+    @10 D4 h mp
+    @12 E4 q mp
+    @13 G4 q mp
+    @14 C4 h mf
+
+@clip roots
+  - Bass | preset: round_bass, vol: -6dB, pan: 0
+    @0 C2 h mp
+    @2 G2 h mp
+    @4 A2 h mp
+    @6 E2 h mp
+    @8 F2 h mp
+    @10 C2 h mp
+    @12 G2 h mp
+    @14 C2 h mp
+
+@clip pulse
+  - Pulse | preset: soft_keys, vol: -12dB, pan: 0.2
+    @0 C4 q mp
+    @1 G4 q mp
+    @2 E4 q mp
+    @3 G4 q mp
+    @4 A3 q mp
+    @5 E4 q mp
+    @6 C4 q mp
+    @7 E4 q mp
+    @8 F3 q mp
+    @9 C4 q mp
+    @10 A3 q mp
+    @11 C4 q mp
+    @12 G3 q mp
+    @13 D4 q mp
+    @14 G3 q mp
+    @15 C4 q mp
+
 @track Keys
-  @clip melody [0 - 16]
-    - Keys | preset: soft_keys, vol: -5dB, pan: -0.15
-      E4 q mf
-      G4 q mp
-      C5 h mf
-      D5 q mp
-      C5 q mf
-      A4 h mp
-      G4 q mf
-      E4 q mp
-      D4 h mp
-      E4 q mp
-      G4 q mp
-      C4 h mf
+  clip: melody [0 - 16]
 
 @track Bass
-  @clip roots [0 - 16]
-    - Bass | preset: round_bass, vol: -6dB, pan: 0
-      C2 h mp
-      G2 h mp
-      A2 h mp
-      E2 h mp
-      F2 h mp
-      C2 h mp
-      G2 h mp
-      C2 h mp
+  clip: roots [0 - 16]
 
 @track Pulse
-  @clip pulse [0 - 16]
-    - Pulse | preset: soft_keys, vol: -12dB, pan: 0.2
-      C4 q mp
-      G4 q mp
-      E4 q mp
-      G4 q mp
-      A3 q mp
-      E4 q mp
-      C4 q mp
-      E4 q mp
-      F3 q mp
-      C4 q mp
-      A3 q mp
-      C4 q mp
-      G3 q mp
-      D4 q mp
-      G3 q mp
-      C4 q mp
+  clip: pulse [0 - 16]

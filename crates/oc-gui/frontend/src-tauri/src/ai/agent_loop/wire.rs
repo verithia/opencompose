@@ -307,18 +307,29 @@ pub fn bounded(result: &Value, failed: bool, call_id: &str) -> (String, bool) {
     }
     for key in [
         "revision",
+        "document_start",
+        "content_epoch",
+        "journal_entry",
+        "provisional",
+        "commit_failure",
+        "commit_error",
         "dirty",
         "track_count",
         "duration_seconds",
         "applied",
         "status",
         "error",
+        "native_reference",
+        "native_reference_unavailable",
     ] {
         match &result[key] {
             value @ (Value::Number(_) | Value::Bool(_)) => summary[key] = value.clone(),
             Value::String(text) if text.chars().count() <= 2000 => summary[key] = json!(text),
             _ => {}
         }
+    }
+    if result["native_reference"].is_string() {
+        summary["native_format"] = result["native_format"].clone();
     }
     if result.get("project").is_some() || result.get("project_ast_omitted").is_some() {
         summary["project_ast_omitted"] = json!(true);
@@ -432,6 +443,35 @@ fn audio_measurement_preview(result: &Value) -> Option<Value> {
                 "total_weight",
                 "eligible_count",
                 "silence_rule",
+            ],
+        );
+    }
+    // A large validity table must not hide the distinction between a
+    // measured lag and a shift applied to the samples.
+    if let Some(project) = result.get("project_clock") {
+        preview["project_clock"] =
+            preview_scalars(project, &["same_capture", "across_edits", "overlap_frames"]);
+        for role in ["reference", "candidate"] {
+            preview["project_clock"][role] = preview_scalars(
+                &project[role]["context"],
+                &[
+                    "capture_id",
+                    "revision",
+                    "content_epoch",
+                    "sample_rate",
+                    "channels",
+                ],
+            );
+            preview["project_clock"][role]["source"] =
+                preview_scalars(&project[role]["source"], &["tap", "owner_id", "validity"]);
+        }
+        preview["alignment"] = preview_scalars(
+            &result["alignment"],
+            &[
+                "measured_lag_samples",
+                "measured_lag_ms",
+                "applied_shift_samples",
+                "confidence",
             ],
         );
     }
@@ -574,81 +614,7 @@ pub struct Fold {
     pub ask: Option<usize>,
 }
 
-/// The token side of a wire's budget, sized from the model's context window
-/// with the same estimator the store's compaction uses.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TokenBudget {
-    /// The model's input window. A wire measured above it is not sent.
-    pub window: u64,
-    /// Tokens every request carries beside the wire: the tool list.
-    pub fixed: u64,
-    /// Reported over estimated input of the last request, at least 1, so a
-    /// provider whose tokenizer counts more than the estimate is measured by
-    /// what it reported.
-    pub scale: f64,
-    /// Output tokens the model may write; held back from the trigger.
-    pub max_output: u64,
-    /// Tokens the compaction prompt costs; held back from the trigger.
-    pub prompt_tokens: u64,
-}
-
-/// The highest scale a report may set; anything above is a broken report.
-const MAX_SCALE: f64 = 4.0;
-
-impl TokenBudget {
-    /// `None` when the window is unknown (0 or 1).
-    pub fn new(window: u64, fixed: u64) -> Option<Self> {
-        (window > 1).then_some(Self {
-            window,
-            fixed,
-            scale: 1.0,
-            max_output: 0,
-            prompt_tokens: 0,
-        })
-    }
-
-    /// The estimate before calibration: text, attachments and the fixed part.
-    fn estimate(&self, wire: &[Value]) -> u64 {
-        crate::ai::sessions::estimate_tokens(wire)
-            + crate::ai::sessions::media_tokens(wire)
-            + self.fixed
-    }
-
-    /// The wire's size in tokens: the estimate, or what the provider reported
-    /// for the same wire when that is larger.
-    pub fn measure(&self, wire: &[Value]) -> u64 {
-        (self.estimate(wire) as f64 * self.scale).ceil() as u64
-    }
-
-    /// Learns from a provider's reported input for exactly `wire`. A report
-    /// below the estimate leaves the estimate in charge.
-    pub fn calibrate(&mut self, wire: &[Value], reported: u64) {
-        let estimate = self.estimate(wire).max(1);
-        let scale = reported as f64 / estimate as f64;
-        if scale.is_finite() {
-            self.scale = scale.clamp(1.0, MAX_SCALE);
-        }
-    }
-
-    /// The size above which a wire compacts, from the same function the store
-    /// uses so admission and the loop never disagree.
-    pub fn limit(&self) -> u64 {
-        crate::ai::sessions::compaction_threshold(self.window, self.max_output, self.prompt_tokens)
-    }
-
-    /// Holds back the output the model may write and the compaction prompt, so
-    /// the trigger leaves room for both.
-    pub fn for_compaction(mut self, max_output: u64, prompt_tokens: u64) -> Self {
-        self.max_output = max_output;
-        self.prompt_tokens = prompt_tokens;
-        self
-    }
-
-    /// The share a fold aims for, so the next rounds do not fold again at once.
-    fn target(&self) -> u64 {
-        (self.window as f64 * crate::ai::sessions::AUTO_COMPACT_TARGET_FRACTION) as u64
-    }
-}
+pub use crate::ai::sessions::TokenBudget;
 
 /// The bounds a fold brings a wire under.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -668,7 +634,7 @@ impl FoldLimits {
         }
     }
 
-    fn fits_shape(&self, wire: &[Value]) -> bool {
+    pub(super) fn fits_shape(&self, wire: &[Value]) -> bool {
         let (rows, bytes) = wire_budget(wire);
         rows <= self.rows && bytes <= self.bytes
     }
@@ -687,13 +653,7 @@ impl FoldLimits {
 pub fn offered_tool_tokens(toolsets: Option<&[String]>, pager: bool, clips: bool) -> u64 {
     offered_tool_specs(toolsets, pager, clips)
         .iter()
-        .map(|spec| {
-            crate::ai::sessions::value_tokens(&json!({
-                "name": spec.name,
-                "description": spec.description,
-                "parameters": spec.parameters,
-            }))
-        })
+        .map(crate::ai::sessions::tool_tokens)
         .sum()
 }
 
@@ -714,6 +674,7 @@ pub fn offered_tool_specs(
 
 /// The sorted, deduplicated names a loop turn offers under a toolset
 /// selection. The transcript compares these names between turns.
+#[cfg(test)]
 pub fn offered_tool_names(toolsets: Option<&[String]>, clips: bool) -> Vec<String> {
     let mut names: Vec<String> = offered_tool_specs(toolsets, true, clips)
         .into_iter()
@@ -818,7 +779,10 @@ pub fn fold_wire(
         let mut folded = messages[..head].to_vec();
         folded.extend(kept.iter().map(|&index| messages[index].clone()));
         let from = folded.len();
-        folded.push(fold_summary(dropped, rows));
+        let context = (head..cut)
+            .filter(|&index| !pinned(index))
+            .map(|index| &messages[index]);
+        folded.push(fold_summary(dropped, rows, context));
         folded.extend_from_slice(&messages[cut..]);
         if (paired && turns::check_pairing(&folded[head..]).is_err()) || !limits.fits(&folded) {
             continue;
@@ -852,17 +816,32 @@ pub fn fold_wire(
     Some(fold)
 }
 
-fn fold_summary(dropped: usize, rows: usize) -> Value {
+fn fold_summary<'a>(
+    dropped: usize,
+    rows: usize,
+    context: impl DoubleEndedIterator<Item = &'a Value>,
+) -> Value {
+    use crate::ai::sessions::{
+        continuity,
+        message_protocol::{self, MessageMeta, SummaryMeta},
+    };
     let pairs = if dropped == 1 { "" } else { "s" };
     let messages = if rows == 1 { "" } else { "s" };
-    json!({
-        "role": "user",
-        "context": "summary",
-        "message_meta": message_meta(MessageKind::Summary),
-        "content": format!(
-            "Wire compaction: {rows} older message{messages} ({dropped} tool call/result pair{pairs} among them) were folded into this line so the request stays inside the provider's message budget. Their contents are out of context; run a narrower query if you still need that data."
-        ),
-    })
+    let mut content = format!(
+        "Wire compaction: {rows} older message{messages} ({dropped} tool call/result pair{pairs} among them) were folded into this line so the request stays inside the provider's message budget. Their full contents are out of context; run a narrower query if you still need that data."
+    );
+    let (user_excerpts, evidence) = continuity::collect(context);
+    continuity::append_context(&mut content, &user_excerpts, &evidence);
+    let mut summary = message_protocol::typed_row(
+        MessageMeta::Summary(SummaryMeta {
+            user_excerpts,
+            evidence,
+            ..Default::default()
+        }),
+        content,
+    );
+    summary["context"] = json!("summary");
+    summary
 }
 
 /// The pager over truncated results, offered beside the registry's tools.
@@ -1284,9 +1263,24 @@ mod tests {
             names.sort();
             assert_eq!(offered_tool_names(selection, true), names);
             assert!(!names.iter().any(|name| name == "redo"));
-            assert!(
-                offered_tool_tokens(selection, true, true)
-                    < offered_tool_tokens(selection, true, false)
+            for local in ["query", "edit"] {
+                assert!(names.iter().any(|name| name == local));
+                assert!(
+                    !offered_tool_names(selection, false)
+                        .iter()
+                        .any(|name| name == local)
+                );
+            }
+            let mut specs = crate::ai::specs_from_panel(crate::agent_tools::clips::panel_tools(
+                selection, true,
+            ));
+            specs.push(read_toolcall_spec());
+            assert_eq!(
+                offered_tool_tokens(selection, true, true),
+                specs
+                    .iter()
+                    .map(crate::ai::sessions::tool_tokens)
+                    .sum::<u64>()
             );
         }
         assert!(crate::agent_tools::clips::allowed(

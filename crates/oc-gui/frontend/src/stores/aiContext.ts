@@ -19,6 +19,8 @@
  * invisible when only message text was counted.
  */
 import { createSignal } from "solid-js";
+import type { MediaAttachment } from "../ai/media";
+import { tokenUnits } from "../utils/tokenEstimate";
 import { estimateTokens } from "./aiLimits";
 
 /** How much weight a new observation gets in the calibration average. */
@@ -36,6 +38,7 @@ const [overheadChars, setOverheadChars] = createSignal(0);
 /** The same overhead split for the context card. */
 const [systemChars, setSystemChars] = createSignal(0);
 const [toolChars, setToolChars] = createSignal(0);
+const [sourceUnits, setSourceUnits] = createSignal(0);
 /** The fraction of the model window that offers manual compaction. */
 export const DEFAULT_COMPACT_AT = 0.75;
 const COMPACT_AT_KEY = "opencompose.ai.compactAt";
@@ -73,11 +76,31 @@ export function observeUsage(reportedPrompt: number, estimatedPrompt: number): v
 }
 
 /** Declare the per-request text that is not part of the transcript. */
-export function setRequestOverhead(systemPrompt: string, tools: unknown): void {
-  const toolsChars = JSON.stringify(tools)?.length ?? 0;
-  setSystemChars(systemPrompt.length);
+export function setRequestOverhead(systemPrompt: string, tools: unknown, excerpt = ""): void {
+  const toolsChars = tokenUnits(JSON.stringify(tools) ?? "");
+  const promptUnits = tokenUnits(systemPrompt);
+  const project = tokenUnits(excerpt);
+  setSourceUnits(project);
+  setSystemChars(promptUnits - project);
   setToolChars(toolsChars);
-  setOverheadChars(systemPrompt.length + toolsChars);
+  setOverheadChars(promptUnits + toolsChars);
+}
+
+/** The panel estimates known durations without reading any files. The host
+ * resolves the actual attachments before the provider request. */
+export function attachmentPositions(
+  files: readonly MediaAttachment[], audio: boolean, images: boolean, rate = 32,
+): number {
+  let cost = 0;
+  for (const item of files) {
+    if (item.missing || item.local_reference) continue;
+    if (item.kind === "image") {
+      if (images) cost += 1_600;
+    } else if (audio && item.duration_secs != null && Number.isFinite(item.duration_secs)) {
+      cost += Math.ceil(Math.max(0, item.duration_secs) * rate);
+    }
+  }
+  return cost;
 }
 
 /** The calibrated estimate for a transcript plus its next message. */
@@ -121,6 +144,7 @@ export function resetContextMeter(): void {
   resetContextCalibration();
   setOverheadChars(0);
   setSystemChars(0);
+  setSourceUnits(0);
   setToolChars(0);
   setCompactAtSignal(DEFAULT_COMPACT_AT);
 }
@@ -131,6 +155,7 @@ export const contextMeter = {
   reported,
   overheadChars,
   systemChars,
+  sourceUnits,
   toolChars,
   compactAt,
 };

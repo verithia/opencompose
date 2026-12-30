@@ -209,8 +209,10 @@ Repeated placements and overlapping parts keep their timing and level.
 `bounce` writes a 32-bit float stereo WAV. Each signal is taken after the
 track inserts and before the fader. The engine processes the preceding
 audio to preserve instrument and effect state. Sends, buses and master
-processing are excluded. Instrument output effects can run on a downstream
-bus, so render the mix when you need those effects. `--from` and `--to` take
+processing are excluded. For authored Clips the file includes supported
+built-in main-output inserts. Keep a pre-FX split or an insert with an
+external detector live and render the mix for those cases.
+`--from` and `--to` take
 `bar:beat[:subdivision]`. The range includes its start and excludes its end.
 
 | Option | Meaning |

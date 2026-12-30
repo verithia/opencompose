@@ -11,6 +11,11 @@
 //! import retains source PPQ. Automation lanes carry an explicit `ppq` so
 //! tick positions survive the project model's quarter-beat grid.
 
+mod clip_export;
+mod clip_import;
+pub use clip_export::export_clip_smf;
+pub use clip_import::{authored_import, authored_import_with_channels, import_clip_rows};
+pub use gm::cc_to_lane as midi_lane;
 mod export;
 mod gm;
 mod import;

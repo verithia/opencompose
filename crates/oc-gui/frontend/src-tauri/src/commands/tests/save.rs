@@ -508,7 +508,7 @@ fn clip_save_as_collects_library_voices_and_publishes_the_same_source() {
     let original = dir.path().join("Source.ocp");
     let quoted = serde_json::to_string(&patch).unwrap();
     let source = format!(
-        "// Keep {quoted}\r\n@project \"Portable\"\r\n@preset voice | source: builtin, plugin: \"builtin.open_synth\"\r\n  params: {{open_synth_state_file: {quoted}}} // Voice\r\n@preset spare | source: builtin, plugin: \"builtin.open_synth\", params: {{open_synth_state_file: {quoted}}}\r\n@clip line\r\n  - lead | preset: voice\r\n    C4 q\r\n@track keys\r\n  clip: line [0 - 1]\r\n"
+        "// Keep {quoted}\r\n@project \"Portable\"\r\n@preset voice | source: builtin, plugin: \"builtin.open_synth\"\r\n  params: {{open_synth_state_file: {quoted}}} // Voice\r\n@preset spare | source: builtin, plugin: \"builtin.open_synth\", params: {{open_synth_state_file: {quoted}}}\r\n@clip line\r\n  - lead | preset: voice\r\n    @0 C4 q\r\n@track keys\r\n  clip: line [0 - 1]\r\n"
     );
     fs::write(&original, &source).unwrap();
     let open = |path: &Path| {

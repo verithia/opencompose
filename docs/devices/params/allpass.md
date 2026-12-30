@@ -20,10 +20,11 @@ ring-out separately from alignment latency.
 @preset phase | source: builtin, plugin: "builtin.open_synth"
   effects:
     - allpass: coefficient=0.5
+@clip line
+  - voice | preset: phase
+    @0 C4 q
 @track "Phase"
-  @clip line [1:1 - 2:1]
-    - voice | preset: phase
-      C4 q
+  clip: line [1:1 - 2:1]
 ```
 
 The GUI uses the shared device catalog and parameter control. Agents discover

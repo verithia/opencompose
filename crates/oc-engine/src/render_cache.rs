@@ -60,8 +60,11 @@ pub(crate) type StemBlockSink = Box<
 mod builtin;
 mod cache;
 mod clap_prepare;
+pub use clap_prepare::load_project_clap_instances;
 mod clock;
-pub use clock::{RangeClockTiming, RangeTrackTiming};
+pub use clock::{
+    MAX_EXPLICIT_TAPS, RangeClockTiming, RangeTrackTiming, SynchronizedRangeWithBuses,
+};
 mod direct_audio;
 mod eager_media;
 pub(crate) use eager_media::{EagerMedia, ForegroundMedia};
@@ -182,14 +185,41 @@ pub enum RangeWindowPath {
     Silent,
 }
 
+/// Offline files keep the graph's common lead-in. A project window starts
+/// on the authored frame after compensation, including for eager reads.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum RangeOrigin {
+    #[default]
+    OfflineFile,
+    Project,
+}
+
+impl RangeOrigin {
+    /// Bounded producers and readers must cover the same physical frames.
+    /// Master insert latency applies to both origins.
+    fn head_trim(self, graph: &AudioGraph) -> u64 {
+        u64::from(self.lead_in(graph.pre_master_latency_samples()))
+            + u64::from(graph.master_chain.latency_samples())
+    }
+
+    fn lead_in(self, pre_master: u32) -> u32 {
+        match self {
+            Self::OfflineFile => 0,
+            Self::Project => pre_master,
+        }
+    }
+}
+
 /// Frames and margins for one graph pass, derived from the instantiated graph.
 pub(super) struct MixLayout {
     /// Frames the graph runs on (track buffer length, master accumulator).
     pub(super) render_total: usize,
-    /// Frames kept after the master latency shift (program + PDC + tail).
+    /// Frames kept after removing the lead-in for the requested origin.
     pub(super) output_total: usize,
-    /// Latency of the master chain, in frames.
-    pub(super) master_latency: usize,
+    /// Frames to discard after the graph runs, including master insert latency.
+    pub(super) head_trim: usize,
+    /// File and project frame zero coincide exactly when this is zero.
+    pre_master: u32,
 }
 
 impl MixLayout {
@@ -221,8 +251,9 @@ impl MixLayout {
             .map_err(|_| "effect tail render length exceeds platform size".to_string())?
             .min(allowance)
         };
+        let pre_master = graph.pre_master_latency_samples();
         let output_total = program
-            .checked_add(graph.pre_master_latency_samples() as usize)
+            .checked_add(pre_master as usize)
             .and_then(|samples| samples.checked_add(tail))
             .ok_or_else(|| "PDC render length overflow".to_string())?;
         let master_latency = graph.master_chain.latency_samples() as usize;
@@ -232,8 +263,17 @@ impl MixLayout {
         Ok(Self {
             render_total,
             output_total,
-            master_latency,
+            head_trim: master_latency,
+            pre_master,
         })
+    }
+
+    /// The graph already covers the common latency. Move that many frames
+    /// from the retained output to the head crop without shortening the run.
+    fn align(&mut self, origin: RangeOrigin) {
+        let lead = origin.lead_in(self.pre_master) as usize;
+        self.head_trim += lead;
+        self.output_total -= lead;
     }
 
     /// Stereo sample count of `render_total`.
@@ -468,6 +508,9 @@ pub struct RenderCache {
     master_identity: Option<Box<master::MasterIdentity>>,
     stem_capture: Option<crate::graph::StemCapture>,
     range_clock: Option<clock::RangeClock>,
+    range_origin: RangeOrigin,
+    /// Proven by the graph that produced the retained master, never by a subset.
+    master_origins_match: bool,
     consume_source_buffers: bool,
     mix_pcm_budget: crate::render_memory::PcmBudget,
     eager_audition: bool,
@@ -505,6 +548,9 @@ pub struct RenderCache {
     audition_plan: Option<crate::graph::AuditionPlan>,
     direct_widths: Vec<Option<direct_audio::Evidence>>,
     track_channel_symmetry: Vec<oc_audio::ChannelSymmetry>,
+    /// Exclusive event cutoff admitted by the actual native prefix pass,
+    /// including any conservative guard or master-chain lookahead.
+    prefix_source_end: Option<u64>,
     prefix_width_inputs: Option<WidthInputs>,
     width_reference: Option<WidthReference>,
     bounded_range: Option<window::bounded::BoundedRange>,
@@ -592,6 +638,8 @@ impl RenderCache {
             master_identity: None,
             stem_capture: None,
             range_clock: None,
+            range_origin: RangeOrigin::OfflineFile,
+            master_origins_match: false,
             consume_source_buffers: false,
             mix_pcm_budget: crate::render_memory::PcmBudget::default(),
             eager_audition: false,
@@ -618,6 +666,7 @@ impl RenderCache {
             audition_plan: None,
             direct_widths: Vec::new(),
             track_channel_symmetry: Vec::new(),
+            prefix_source_end: None,
             prefix_width_inputs: None,
             width_reference: None,
             bounded_range: None,
@@ -734,6 +783,21 @@ impl RenderCache {
         self.pattern_previews = enabled;
     }
 
+    /// A prefix may have a different graph. Keep only a complete master
+    /// whose own graph proved there is no difference between origins.
+    pub fn set_range_origin(&mut self, origin: RangeOrigin) {
+        if self.range_origin != origin {
+            self.range_origin = origin;
+            self.bounded_range = None;
+            if self.master_origins_match && self.master_buffer.is_some() {
+                return;
+            }
+            self.master_buffer = None;
+            self.master_identity = None;
+            self.mix_dirty = true;
+        }
+    }
+
     /// Opt-in extra offline buffers. Disabled by default to avoid GUI memory overhead.
     pub fn capture_stems(&mut self, enabled: bool) {
         if enabled && self.stem_capture.is_some() {
@@ -752,6 +816,19 @@ impl RenderCache {
             ..Default::default()
         });
         self.mix_dirty = true;
+    }
+
+    /// Retain only the requested taps at their graph frame origins. In
+    /// contrast to stem export, the range reader owns any clock alignment.
+    pub fn capture_range_taps(&mut self, tracks: bool, buses: Vec<String>) {
+        self.capture_export_stems();
+        if let Some(capture) = &mut self.stem_capture {
+            capture.selection = crate::graph::StemCaptureSelection {
+                tracks,
+                buses: Some(buses),
+                ..Default::default()
+            };
+        }
     }
 
     /// Select retained export taps without pruning any routing or processor.
@@ -875,11 +952,19 @@ impl RenderCache {
         if !seconds.is_finite() || !(0.0..=600.0).contains(&seconds) {
             return Err("minimum render duration must be finite and within 0..600 seconds".into());
         }
+        self.update_minimum_duration(seconds);
+        Ok(())
+    }
+
+    pub(crate) fn include_print_tail(&mut self, floor: crate::render::PrintFloor) {
+        self.update_minimum_duration(self.minimum_duration_seconds.max(floor.seconds()));
+    }
+
+    fn update_minimum_duration(&mut self, seconds: f64) {
         if self.minimum_duration_seconds != seconds {
             self.minimum_duration_seconds = seconds;
             self.mark_all_dirty();
         }
-        Ok(())
     }
 
     /// Offline access checks the VST state files admitted by this render.

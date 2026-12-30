@@ -17,7 +17,7 @@ Inspect the active preset's bend range. For a two-semitone test use
 `bend_range: 2` on the preset and check all instruments that share it.
 Set the controller's bend range to match for live input. Use two sustained
 overlapping notes in the same patch. Give one note a clear positive test bend,
-for example `C4 q mf bend=100ct`, and leave the other unbent. Check the
+for example `@0 C4 q mf bend=100ct`, and leave the other unbent. Check the
 interpreter and patch on the actual output path before writing the real phrase.
 With a clean sine patch, play C4 and A4 together and bend only A4 by 100
 cents. Check for the fixed C4 near 262 Hz and the bent pitch near 466 Hz.

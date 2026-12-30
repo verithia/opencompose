@@ -26,14 +26,15 @@ For `Unknown path segment:`, `Unsupported replace path` or `Invalid track child 
 - `preset:<id>` owns the shared sound and insert chains. `bus:<id>` owns a return.
 - `effect:<id>` selects an insert. Check the chain owner before changing a shared effect.
 
+Define clips at the top level, reference them with `clip:` placements, and give each timed event an explicit position.
+Agent track writes can expand inline clips. Agent clip writes can expand fixed `step:` or `step: follow` into explicit positions. Use canonical syntax for full documents and read back the committed source after shorthand.
+
 ## Change one use
 Pass `expected_revision`, `expected_content_epoch` and `placement_id` from the latest inspection to `clip_operation`. The epoch advances for provisional edits too.
 Choose `action: "move"` with destination `track_id` and `start`. Moving the row assignment preserves the routing.
 Use `action: "mute"` or `"unmute"` for one placement, including its repeats. Other uses stay intact.
-A muted track still blocks output.
 For different notes on the second use, choose `action: "make_unique"` and a fresh `name`.
-Read the IDs again and edit the copied definition. Check the first use as a control.
-A copied clip can still reference the same preset. A repeated placement plays the same music each pass.
+Read the new IDs and edit the copied definition. Check the first use as a control. A copied clip can still reference the same preset.
 To change just one pass, separate it into its own placement first.
 
 ## Validate and apply

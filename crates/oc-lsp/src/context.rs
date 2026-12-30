@@ -122,6 +122,3 @@ pub fn keyword(text: &str) -> &str {
 pub fn symbol(text: &str) -> Option<String> {
     name(split(head(text), ' ').filter(|s| !s.is_empty()).nth(1)?)
 }
-pub fn is_clip(text: &str) -> bool {
-    matches!(keyword(text), "@clip" | "@phrase" | "@pattern")
-}

@@ -62,6 +62,7 @@ fn plain_graph(chain: EffectChain) -> AudioGraph {
         bus_route_delays: HashMap::new(),
         bus_order: vec![],
         bus_downstream_latencies: HashMap::new(),
+        bus_output_latencies: HashMap::new(),
         latency_signature: vec![],
         track_names: vec!["lane".into()],
         spectrum: None,

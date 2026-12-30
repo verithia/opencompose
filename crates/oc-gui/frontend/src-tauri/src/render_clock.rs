@@ -5,6 +5,7 @@ use oc_audio::bounded_file::BoundedRegularFile;
 use oc_engine::render_cache::{RangeClockTiming, RangeTrackTiming};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(crate) const ARTIFACT_SCHEMA: &str = "oc.project_clock_artifact.v1";
 pub(crate) const MANIFEST_SCHEMA: &str = "oc.render_range_manifest.v1";
 pub(crate) const MAX_ROWS: usize = 128;
+pub(crate) use oc_engine::render_cache::MAX_EXPLICIT_TAPS;
 pub(crate) const MAX_OUTPUTS: usize = 1024;
 const MAX_METADATA_BYTES: usize = 1024 * 1024;
 const WAV_HEADER_ALLOWANCE: usize = 4096;
@@ -38,6 +40,9 @@ pub(crate) struct RenderClock {
     pub revision: u64,
     pub content_epoch: u64,
     pub dsl_sha: String,
+    /// Captures can have identical lengths even when their beat maps differ.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub musical_clock_sha256: Option<String>,
     pub provisional: bool,
     pub dependency_scope: DependencyScope,
     pub sample_rate: u32,
@@ -58,6 +63,8 @@ pub(crate) struct RenderClock {
 pub(crate) enum RenderTap {
     MasterOutput,
     VisibleRowTrackOutputs,
+    BusOutput,
+    DetectorInput,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,10 +104,57 @@ pub(crate) struct RenderSource {
     pub tap: RenderTap,
     pub validity: RenderValidity,
     pub track_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bus: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detector: Option<String>,
     pub owner_id: Option<u64>,
     pub outputs: Vec<RenderOutput>,
     pub attribution_limits: Vec<AttributionLimit>,
     pub mix_sum_member: bool,
+}
+
+impl RenderSource {
+    pub(crate) fn bus_identity(&self) -> Option<(u64, &str)> {
+        if self.tap != RenderTap::BusOutput || self.track_index.is_some() || self.detector.is_some()
+        {
+            return None;
+        }
+        Some((
+            self.owner_id?,
+            self.bus.as_deref().filter(|name| !name.trim().is_empty())?,
+        ))
+    }
+
+    pub(crate) fn detector_identity(&self) -> Option<(u64, &str)> {
+        if self.tap != RenderTap::DetectorInput || self.track_index.is_some() || self.bus.is_some()
+        {
+            return None;
+        }
+        let address = self.detector.as_deref()?;
+        let route = oc_dsl::address::parse_route_destination(address).ok()?;
+        if !matches!(route, oc_dsl::address::RouteDestination::Sidechain { .. })
+            || route.canonical_text() != address
+        {
+            return None;
+        }
+        Some((self.owner_id?, address))
+    }
+
+    fn valid_identity(&self) -> bool {
+        match self.tap {
+            RenderTap::MasterOutput => {
+                self.track_index.is_none() && self.bus.is_none() && self.detector.is_none()
+            }
+            RenderTap::VisibleRowTrackOutputs => {
+                self.track_index.is_some_and(|index| index < MAX_ROWS)
+                    && self.bus.is_none()
+                    && self.detector.is_none()
+            }
+            RenderTap::BusOutput => self.bus_identity().is_some(),
+            RenderTap::DetectorInput => self.detector_identity().is_some(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -153,6 +207,24 @@ pub(crate) fn manifest_path(wav: &Path) -> PathBuf {
     adjacent_path(wav, ".range.json")
 }
 
+pub(crate) fn musical_clock_id(
+    properties: &oc_dsl::ast::ProjectProperties,
+) -> Result<String, String> {
+    let mut digest = Sha256::new();
+    serde_json::to_writer(
+        &mut digest,
+        &(
+            properties.tempo,
+            &properties.tempo_map,
+            &properties.time_signature,
+            &properties.time_sig_map,
+            &properties.picture_clock,
+        ),
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
 pub(crate) fn document_id(inner: &crate::state::AppStateInner) -> String {
     let key = format!("{}:{}", inner.session_id, inner.document_start);
     format!("{:x}", Sha256::digest(key))
@@ -176,10 +248,93 @@ pub(crate) fn read_manifest(path: &Path, expected_sha256: &str) -> Result<Render
     }
     let manifest: RenderManifest =
         serde_json::from_slice(&bytes).map_err(|_| "Invalid range render manifest")?;
-    if manifest.schema != MANIFEST_SCHEMA || manifest.artifacts.len() > MAX_ROWS + 1 {
+    if !valid_manifest(&manifest) {
         return Err("Invalid range render manifest".into());
     }
     Ok(manifest)
+}
+
+fn valid_manifest(manifest: &RenderManifest) -> bool {
+    if manifest.schema != MANIFEST_SCHEMA
+        || manifest.artifacts.len() > MAX_ROWS + MAX_EXPLICIT_TAPS + 1
+    {
+        return false;
+    }
+    let mut master = false;
+    let mut row_indices = HashSet::new();
+    let mut bus_names = HashSet::new();
+    let mut bus_owners = HashSet::new();
+    let mut detector_addresses = HashSet::new();
+    let mut files = HashSet::new();
+    for entry in &manifest.artifacts {
+        if !entry.source.valid_identity() {
+            return false;
+        }
+        match entry.source.tap {
+            RenderTap::MasterOutput => {
+                if master || entry.file.is_none() {
+                    return false;
+                }
+                master = true;
+            }
+            RenderTap::VisibleRowTrackOutputs => {
+                if !row_indices.insert(entry.source.track_index) {
+                    return false;
+                }
+            }
+            RenderTap::BusOutput => {
+                let Some((owner, name)) = entry.source.bus_identity() else {
+                    return false;
+                };
+                if !bus_names.insert(name) || !bus_owners.insert(owner) {
+                    return false;
+                }
+            }
+            RenderTap::DetectorInput => {
+                let Some((_, address)) = entry.source.detector_identity() else {
+                    return false;
+                };
+                // One effect can receive multiple different detector inputs.
+                if !detector_addresses.insert(address) {
+                    return false;
+                }
+            }
+        }
+        if bus_names.len() + detector_addresses.len() > MAX_EXPLICIT_TAPS {
+            return false;
+        }
+        if matches!(
+            entry.source.tap,
+            RenderTap::BusOutput | RenderTap::DetectorInput
+        ) {
+            let has_file = entry.file.is_some();
+            let consistent_file = match entry.source.validity {
+                RenderValidity::Present | RenderValidity::Silent => has_file,
+                RenderValidity::Absent => !has_file,
+                RenderValidity::Muted | RenderValidity::Partial => true,
+            };
+            if !consistent_file {
+                return false;
+            }
+        }
+        match (&entry.file, &entry.output_sha256, entry.encoded_bytes) {
+            (None, None, None) => {}
+            (Some(file), Some(_), Some(_))
+                if Path::new(file).file_name().and_then(|name| name.to_str())
+                    == Some(file.as_str())
+                    && files.insert(file) =>
+            {
+                if manifest
+                    .clock_for(entry)
+                    .is_none_or(|clock| validate(&clock).is_err())
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    master
 }
 
 pub(crate) fn read(wav: &Path) -> Result<ArtifactClock, String> {
@@ -208,6 +363,11 @@ fn validate(clock: &ArtifactClock) -> Result<(), String> {
         })
         .unwrap_or(false);
     if clock.schema != ARTIFACT_SCHEMA
+        || !clock.source.valid_identity()
+        || context
+            .musical_clock_sha256
+            .as_deref()
+            .is_some_and(|id| !crate::project_data::is_sha256(id))
         || context.channels != 2
         || context.file_start_frame != 0
         || context.project_origin_frame != 0

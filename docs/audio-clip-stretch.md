@@ -6,9 +6,10 @@ Write a positive `stretch:` ratio on the sample definition. A ratio of 1.25 make
 
 ```ocp
 @project "Stretch"
+@clip intro | sample: "media/intro.flac"
+  stretch: 1.25
 @track "Tape"
-  @clip intro [0s - 5s] | sample: "media/intro.flac"
-    stretch: 1.25
+  clip: intro [0s - 5s]
 ```
 
 The playback offset reads the processed media. A pitch shift such as `pitch: -2st` composes with the ratio. The renderer checks the combined ratio against its supported range. See [Audio clips](audio-clip.md) for supported source settings.

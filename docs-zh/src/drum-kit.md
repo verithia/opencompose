@@ -14,19 +14,19 @@
   layer snare | low: 1, high: 63, sample: "samples/soft-b.wav"
   layer snare | low: 64, high: 127, sample: "samples/hard.wav"
 
-@clip beat | step: 8th
+@clip beat
   - drums | preset: basic, ch: 10
-    [kick closed] 8th f
-    open_hat 8th mp
-    [snare closed] 8th v=96
-    snare 8th v=42
+    @0 [kick closed] 8th f
+    @0.5 open_hat 8th mp
+    @1 [snare closed] 8th v=96
+    @1.5 snare 8th v=42
     @2 kick q f
     @3 snare q v=45
 @track "Drums"
   clip: beat [1:1 - 2:1], x4
 ```
 
-第一拍同时触发两个鼓垫。半个四分音符后触发开镲。第二拍的闭镲将其截断。最后两击使用显式局部时间点。放置范围让整小节重复，包括短音之后的空隙。
+第一拍同时触发两个鼓垫。半个四分音符后触发开镲。第二拍的闭镲将其截断。每次敲击的位置都相对于乐段起点。放置范围让整小节重复，包括短音之后的空隙。
 
 ## 鼓垫设置
 

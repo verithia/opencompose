@@ -4,6 +4,16 @@ use super::*;
 use crate::block_workers::BlockWorkers;
 use crate::render_memory::PcmBudget;
 
+/// Resident and block mixers report one admitted interval per pass. Track
+/// counts are evaluated only when the caller opted into diagnostics.
+#[cfg(feature = "perf-log")]
+pub(super) fn report_mix_work(frames: usize, inputs: impl FnOnce() -> usize) {
+    if oc_diag::perf_enabled() {
+        oc_diag::counter_in("render.cache.mix_inputs", "tracks").add(inputs() as u64);
+        oc_diag::counter_in("render.cache.mix_frames", "frames").add(frames as u64);
+    }
+}
+
 pub(super) fn permits_offline_flow(graph: &AudioGraph, budget: PcmBudget, frames: usize) -> bool {
     fits_offline_flow(
         budget,
@@ -589,8 +599,11 @@ impl RenderCache {
                 || (audition.is_some() && cache_prefix && self.can_spool_mix(project)))
         {
             let graph = self.graph_for(project, sample_rate, None)?;
-            let latency = u64::from(graph.master_chain.latency_samples());
-            let needed = end.saturating_add(latency);
+            let lead = u64::from(
+                self.range_origin
+                    .lead_in(graph.pre_master_latency_samples()),
+            );
+            let needed = end.saturating_add(self.range_origin.head_trim(&graph));
             // Source inserts run outside the mixer. Never assume an unknown
             // processor starts from silence, or guess its latency from a tail.
             if let Some(start) = audition
@@ -598,7 +611,8 @@ impl RenderCache {
                 && self.can_spool_mix(project)
                 && self.spill_retain_window.is_some()
                 && source_chains.iter().all(|chain| chain.effects.is_empty())
-                && let Some(plan) = graph.audition_plan(start, end)
+                && let Some(plan) =
+                    graph.audition_plan(start.saturating_add(lead), end.saturating_add(lead))
                 && plan.end == needed
                 && plan.end <= window.end_sample
             {
@@ -711,6 +725,10 @@ impl RenderCache {
         } else {
             scope
         };
+        self.prefix_source_end = scope
+            .window()
+            .filter(|_| cache_prefix)
+            .map(|window| window.end_sample);
         // Source batches keep the origin prefix's lookahead boundary. The
         // SoundFont job can still consume the complete lane for width evidence.
         let prefix_end = prefix_graph
@@ -1221,20 +1239,11 @@ impl RenderCache {
                 }
             }
         }
-        let lane_dirty: Vec<bool> = targets
-            .iter()
-            .map(|&track| self.track_dirty[track])
-            .collect();
-
-        // Re-render dirty tracks
-        let dirty_count: usize = self.track_dirty.iter().filter(|&&d| d).count();
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            if scope.is_full() {
-                self.counters.full_render_calls += 1;
-            }
-            self.counters.source_renders += lane_dirty.iter().filter(|dirty| **dirty).count();
-        }
+        // The final decision lives on the target track after propagation
+        // and subset selection. Read it while classifying the lanes.
+        let dirty_count = self.track_dirty.iter().filter(|&&d| d).count();
+        #[cfg(any(test, feature = "test-support", feature = "perf-log"))]
+        let mut dirty_sources = 0usize;
         if dirty_count > 0 {
             log::info!(
                 "Incremental render: {}/{} tracks dirty, duration={:.1}s, total_samples={}",
@@ -1273,8 +1282,12 @@ impl RenderCache {
         let mut builtin_tracks: Vec<usize> = Vec::new();
 
         for (i, track) in lane_project.tracks.iter().enumerate() {
-            if !lane_dirty[i] {
+            if !self.track_dirty[targets[i]] {
                 continue;
+            }
+            #[cfg(any(test, feature = "test-support", feature = "perf-log"))]
+            {
+                dirty_sources += 1;
             }
 
             let preset_name = track.preset.as_deref();
@@ -1360,6 +1373,28 @@ impl RenderCache {
             } else {
                 soundfont_tracks.push(i);
             }
+        }
+
+        // Report the delta, never the lifetime total. A scratch pass
+        // can contribute to a parent cache later.
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            if scope.is_full() {
+                self.counters.full_render_calls += 1;
+            }
+            self.counters.source_renders += dirty_sources;
+        }
+        #[cfg(feature = "perf-log")]
+        if oc_diag::perf_enabled() {
+            let scheduled = soundfont_tracks.len()
+                + clap_tracks.len()
+                + vst3_tracks.len()
+                + vst2_tracks.len()
+                + au_tracks.len()
+                + lv2_tracks.len()
+                + builtin_tracks.len();
+            oc_diag::counter_in("render.cache.source_renders", "sources").add(dirty_sources as u64);
+            oc_diag::counter_in("render.cache.instrument_lanes", "lanes").add(scheduled as u64);
         }
 
         // Width witnesses never mix a master. Preserve the reference timeline
@@ -2478,6 +2513,7 @@ impl RenderCache {
                 && !self.consume_source_buffers
                 && matches!(target, RenderTarget::Cache)
             {
+                self.master_origins_match = layout.pre_master == 0;
                 self.master_buffer = Some(master);
                 RenderedMaster::Cached
             } else {
@@ -2607,26 +2643,39 @@ impl RenderCache {
         crate::processing_failure::graph(&graph, self.cancel.as_ref())
             .map_err(|error| error.to_string())?;
         let mix_start = std::time::Instant::now();
-        let layout = MixLayout::through(
+        let mut layout = MixLayout::through(
             &graph,
             sample_rate,
             total_samples,
             &self.track_source_tails,
             tail_end,
         )?;
+        if let Some(clock) = &mut self.range_clock {
+            let buses = stems
+                .as_ref()
+                .and_then(|capture| capture.selection.buses.as_deref())
+                .unwrap_or_default();
+            clock.capture(&graph, &mut layout, timeline_start, total_samples, buses)?;
+        }
         log::info!(
             target: "oc_engine::render_clock",
             "offline mix clock: timeline_start_frame={timeline_start} sample_rate={sample_rate} \
              program_frames={total_samples} pre_master_alignment_frames={} \
              master_insert_latency_frames={} output_frames={}",
             graph.pre_master_latency_samples(),
-            layout.master_latency,
+            layout.head_trim,
             layout.output_total,
         );
-        self.master_latency_samples = layout.master_latency as u32;
-        if let Some(clock) = &mut self.range_clock {
-            clock.capture(&graph, &layout, timeline_start, total_samples);
-        }
+        // The synchronized clock records the untrimmed graph above. Apply
+        // the common crop once, before choosing a resident or spilled mix.
+        let origin = if self.range_clock.is_some() {
+            RangeOrigin::Project
+        } else {
+            self.range_origin
+        };
+        layout.align(origin);
+        self.master_latency_samples = layout.head_trim as u32;
+
         #[cfg(test)]
         if selection.is_some()
             && self.render_horizon_samples > 0
@@ -2692,6 +2741,18 @@ impl RenderCache {
                     }
                 }
                 graph.admit_offline_pcm(&mut mix_memory, layout.render_total, stems.as_ref())?;
+                if let (Some(clock), Some(capture)) = (&self.range_clock, stems.as_ref()) {
+                    // The full capture stays alive while building the result slices.
+                    // A bus-only capture does not also allocate a slice per track.
+                    let selection = &capture.selection;
+                    let tracks = if selection.tracks {
+                        project.tracks.len()
+                    } else {
+                        0
+                    };
+                    let buses = selection.buses.as_ref().map_or(0, Vec::len);
+                    mix_memory.stereo(clock.output_frames, 1 + tracks + buses)?;
+                }
             }
             Ok(mix_memory)
         };
@@ -2740,6 +2801,13 @@ impl RenderCache {
             }
             track_bufs.push(samples);
         }
+        #[cfg(feature = "perf-log")]
+        report_mix_work(layout.render_total, || {
+            track_bufs
+                .iter()
+                .filter(|samples| !samples.is_empty())
+                .count()
+        });
         // The DAG consumes the working copies in place. Snapshot windows, stems
         // and auxiliary captures still require separate pre-routing buffers.
         // Hosted inserts need per-thread teardown and offline main-loop service.
@@ -2995,7 +3063,7 @@ impl RenderCache {
         crate::stage_log::push("mix + buses + master", mix_start);
         // Master PDC: drop the chain latency from the head of the aligned
         // buffer; the extra input frames keep the program end intact.
-        let master_shift = layout.master_latency * 2;
+        let master_shift = layout.head_trim * 2;
         if master_shift > 0 && master_buf.len() > master_shift {
             master_buf.copy_within(master_shift.., 0);
         }
@@ -3005,11 +3073,6 @@ impl RenderCache {
             "Mix + effects took {:.2}s",
             mix_start.elapsed().as_secs_f64()
         );
-        #[cfg(feature = "test-support")]
-        if oc_diag::perf_enabled() {
-            oc_diag::counter_in("render.cache.source_renders", "sources")
-                .add(self.counters.source_renders as u64);
-        }
         Ok(GraphMixOutput {
             master: master_buf,
             layout,
@@ -3076,7 +3139,16 @@ impl RenderCache {
         audition: bool,
     ) -> Result<RangeRenderOutput, String> {
         self.admit_project_version(project)?;
-        let frames = validate_range(project, &request)?;
+        let buses = self
+            .range_clock
+            .as_ref()
+            .and(self.stem_capture.as_ref())
+            .and_then(|capture| capture.selection.buses.as_ref())
+            .map_or(0, Vec::len);
+        let frames = validate_range_outputs(project, &request, buses)?;
+        if let Some(clock) = &mut self.range_clock {
+            clock.output_frames = frames;
+        }
         if self.eager_audition
             && (!audition
                 || request.tracks.is_some()
@@ -3205,13 +3277,7 @@ impl RenderCache {
             Err(error) => return Err(error.into()),
         };
         let cache_hit = matches!(master, RenderedMaster::Reused);
-        // The common master inserts already had their latency removed. The
-        // synchronized capture also removes the upstream PDC reference.
-        let master_start = request.start_sample.saturating_add(u64::from(
-            self.range_clock
-                .as_ref()
-                .map_or(0, |clock| clock.timing.pre_master_alignment_frames),
-        ));
+        let master_start = request.start_sample;
         let (audio, owned_master) = match master {
             RenderedMaster::Cached | RenderedMaster::Reused => (
                 slice_stereo_range(
@@ -3260,6 +3326,7 @@ impl RenderCache {
         {
             let full_frames = (master.len() / 2) as u64;
             let mut holder = RenderCache::new();
+            holder.range_origin = self.range_origin;
             holder.sample_rate = sample_rate;
             holder.native_state_stamps = self.native_state_stamps.clone();
             holder.master_buffer = Some(master);
@@ -3367,6 +3434,14 @@ pub(super) fn validate_range(
     project: &Project,
     request: &RangeRenderRequest,
 ) -> Result<usize, String> {
+    validate_range_outputs(project, request, 0)
+}
+
+fn validate_range_outputs(
+    project: &Project,
+    request: &RangeRenderRequest,
+    buses: usize,
+) -> Result<usize, String> {
     if request.end_sample <= request.start_sample {
         return Err("range end must be after range start".into());
     }
@@ -3388,6 +3463,7 @@ pub(super) fn validate_range(
     if request.stems {
         memory.stereo(frames, project.tracks.len())?;
     }
+    memory.stereo(frames, buses)?;
     Ok(frames)
 }
 

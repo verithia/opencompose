@@ -214,6 +214,7 @@ fn recall_with(
         return Ok(RecallOutcome::refused(RecallRefusal::PreviewOpen));
     }
     let mut before = None;
+    let mut selective = false;
     if request.undo_edits {
         let Some(recorded) = point.history_at.as_ref() else {
             return Ok(RecallOutcome::refused(RecallRefusal::NoRecordedPosition));
@@ -242,7 +243,58 @@ fn recall_with(
         if (request.confirmed || request.token.is_some()) && request.token != Some(token) {
             return Ok(RecallOutcome::refused(RecallRefusal::EditsChanged));
         }
-        if applied > level {
+        if let Some(turn) = recorded
+            .turn
+            .as_deref()
+            .filter(|_| inner.authored.is_some())
+        {
+            selective = true;
+            let current = inner
+                .authored
+                .as_ref()
+                .expect("the turn belongs to a Clip document");
+            let staged = match inner.undo.rewind_clip_turn(
+                current,
+                &inner.dsl_source,
+                session_id,
+                turn,
+                recorded.max_id.max(recorded.at.unwrap_or_default()),
+            ) {
+                Ok(staged) => staged,
+                Err(error) => {
+                    log::info!("[history] selective rewind refused: {error}");
+                    return Ok(RecallOutcome::refused(RecallRefusal::EditsChanged));
+                }
+            };
+            if let Some((next, reversed)) = staged {
+                let mut edit = crate::state::UndoEdit::new(
+                    "Rewind agent turn",
+                    crate::state::UndoScope::Project,
+                );
+                edit.turn.reversed = reversed;
+                let stamp = DocumentBase::capture(&inner);
+                let dirty = inner.dirty;
+                let discard_pending = inner.discard_pending;
+                let solo = inner.audio.clip_track_solo.clone();
+                let history = inner.undo.take_copy();
+                let revision = inner.revision;
+                let document = match inner.commit_clip(next, edit, revision, None) {
+                    Ok(document) => document,
+                    Err(error) => {
+                        log::info!("[history] selective rewind refused: {error}");
+                        return Ok(RecallOutcome::refused(RecallRefusal::EditsChanged));
+                    }
+                };
+                before = document.map(|document| RewindBase {
+                    stamp,
+                    dirty,
+                    discard_pending,
+                    history,
+                    solo,
+                    document,
+                });
+            }
+        } else if applied > level {
             if !request.confirmed {
                 let mut others: Vec<RecallOther> = Vec::new();
                 let mut more_edits = 0;
@@ -288,6 +340,7 @@ fn recall_with(
     // was chosen, so a compaction in between cannot move it.
     let cut_result = (|| {
         if request.undo_edits
+            && !selective
             && (inner.authored.is_some()
                 || point
                     .history_at
@@ -403,12 +456,24 @@ mod tests {
     /// Records a person's message from the state's current document, with the
     /// history position beside it.
     fn record_user(state: &AppState, store: &Store, id: &str, text: &str) -> HistoryAt {
+        record_user_for_turn(state, store, id, text, None)
+    }
+
+    fn record_user_for_turn(
+        state: &AppState,
+        store: &Store,
+        id: &str,
+        text: &str,
+        turn: Option<&str>,
+    ) -> HistoryAt {
         let (dsl, project, history) = {
             let inner = state.lock_inner();
             (
                 inner.dsl_source.clone(),
                 inner.file_path.clone(),
-                HistoryAt::of(&inner).expect("the fixture has a project file"),
+                HistoryAt::of(&inner)
+                    .expect("the fixture has a project file")
+                    .for_turn(turn),
             )
         };
         let sha = store.snapshot_dsl(id, &dsl).unwrap();
@@ -425,6 +490,141 @@ mod tests {
             )
             .unwrap();
         history
+    }
+
+    #[test]
+    fn a_clip_turn_rewind_preserves_independent_work_and_refuses_dependent_work() {
+        use crate::{
+            commands::clip_operation::{Action, ClipOperation},
+            state::{UndoEdit, UndoScope, clip_document::Candidate},
+            tool_registry::arguments::ProjectRevision,
+        };
+
+        fn install(path: &std::path::Path, source: String, create: bool) -> AppState {
+            let state = AppState::new();
+            let mut inner = state.lock_inner();
+            inner.audio.set_automatic_preload(false);
+            crate::commands::install_clip_project(
+                &mut inner,
+                path.into(),
+                Candidate::parse(source).unwrap(),
+                create,
+            )
+            .unwrap();
+            drop(inner);
+            state
+        }
+
+        fn change(state: &AppState, row: usize, action: Action, owner: Option<&str>) {
+            let mut inner = state.lock_inner();
+            let current = inner.authored.as_ref().unwrap();
+            let track = &current.project.tracks[row];
+            let moving = matches!(action, Action::Move);
+            let operation = ClipOperation {
+                action,
+                placement_id: track.placements[0].id.0,
+                track_id: moving.then_some(track.id.0),
+                start: moving.then(|| "16q".to_owned()),
+                edge: None,
+                position: None,
+                name: None,
+                delta_quarters: None,
+                expected_revision: ProjectRevision(inner.revision),
+                expected_content_epoch: Some(inner.content_epoch),
+            };
+            let next = operation
+                .stage_in_session(
+                    current.project.clone(),
+                    current.session.as_ref(),
+                    &inner.dsl_source,
+                )
+                .unwrap()
+                .into_candidate();
+            assert!(next.document.local_edit_from(current).is_some());
+            let revision = inner.revision;
+            let edit = UndoEdit::new("Change placement", UndoScope::Project);
+            let edit = owner.map_or_else(
+                || edit.clone(),
+                |owner| edit.clone().by(Author::from_caller(owner)),
+            );
+            inner.commit_clip(next, edit, revision, owner).unwrap();
+        }
+
+        for dependent in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let _history = crate::edit_history::journal::test_root(root.path().join("history"));
+            let file = root.path().join("song.ocp");
+            let store = Store::new(root.path().join("sessions"));
+            let session = store
+                .create(None, None, Some("Clip rewind"), None)
+                .unwrap()
+                .id;
+            let turn = "fixture-turn";
+            let source = format!(
+                "@ocp \"{}\"\n@clip c | length: 4q\n@track one\n  clip: c [0q - 4q]\n@track two\n  clip: c [4q - 8q]\n@track three\n  clip: c [8q - 12q]\n",
+                oc_dsl::DSL_VERSION
+            );
+            let state = install(&file, source, true);
+            record_user_for_turn(&state, &store, &session, "make two changes", Some(turn));
+            let owner = crate::state::panel_batch_owner(Some(&session));
+            let apply_agent = |row| {
+                {
+                    let mut inner = state.lock_inner();
+                    inner
+                        .begin_transaction("Agent change".into(), owner.clone())
+                        .unwrap();
+                    inner.transaction.as_mut().unwrap().turn = Some(turn.to_owned());
+                }
+                change(&state, row, Action::Mute, Some(&owner));
+                crate::agent_api::transaction_commit(&state, &owner).unwrap();
+            };
+            apply_agent(0);
+            if dependent {
+                change(&state, 0, Action::Move, None);
+            } else {
+                change(&state, 1, Action::Mute, None);
+            }
+            apply_agent(2);
+            crate::commands::publish_restored(&mut state.lock_inner()).unwrap();
+            let prior = state.lock_inner().dsl_source.clone();
+            drop(state);
+
+            let state = install(&file, std::fs::read_to_string(&file).unwrap(), false);
+            let conversation = store.view(&session).unwrap();
+            let history = state.lock_inner().undo.mark();
+            let request = RecallRequest {
+                index: 0,
+                undo_edits: true,
+                confirmed: false,
+                token: None,
+            };
+            let result = recall_in(&Default::default(), &state, &store, &session, request).unwrap();
+            let mut inner = state.lock_inner();
+            if dependent {
+                assert!(matches!(
+                    result,
+                    RecallOutcome::Refused {
+                        reason: RecallRefusal::EditsChanged
+                    }
+                ));
+                assert_eq!(inner.dsl_source, prior);
+                assert_eq!(inner.undo.mark(), history);
+                assert_eq!(store.view(&session).unwrap(), conversation);
+            } else {
+                assert!(
+                    matches!(result, RecallOutcome::Recalled { unsaved: None, .. }),
+                    "{result:?}"
+                );
+                let tracks = &inner.authored.as_ref().unwrap().project.tracks;
+                assert!(!tracks[0].placements[0].muted);
+                assert!(tracks[1].placements[0].muted);
+                assert!(!tracks[2].placements[0].muted);
+                assert_eq!(inner.undo.applied_level(), 4);
+                assert!(store.view(&session).unwrap().is_empty());
+                inner.undo_step().unwrap();
+                assert_eq!(inner.dsl_source, prior);
+            }
+        }
     }
 
     fn apply_edit(state: &AppState, source: &str) {
@@ -876,11 +1076,7 @@ mod tests {
         let store = Store::new(root.path().join("sessions"));
         let id = store.create(None, None, Some("Recall"), None).unwrap().id;
         let state = AppState::new();
-        let source = concat!(
-            "@preset keys | source: builtin, plugin: \"builtin.open_synth\"\n",
-            "@clip line\n  - voice | preset: keys\n    C4 q\n",
-            "@track original\n  clip: line [0 - 1]\n",
-        );
+        let source = "@preset keys | source: builtin, plugin: \"builtin.open_synth\"\n@clip line\n  - voice | preset: keys\n    @0 C4 q\n@track original\n  clip: line [0 - 1]\n";
         {
             let mut inner = state.lock_inner();
             inner.audio.set_automatic_preload(false);
@@ -896,7 +1092,7 @@ mod tests {
         let (tracks, edited, applied) = {
             let mut inner = state.lock_inner();
             let current = inner.authored.as_ref().unwrap();
-            let start = source.find("    C4 q").unwrap();
+            let start = source.find("    @0 C4 q").unwrap();
             let patch =
                 SourcePatch::new(source, vec![(start..start, "    // review\n".into())]).unwrap();
             let next = Candidate::parse_edit_in_session(
@@ -968,7 +1164,7 @@ mod tests {
         let store = Store::new(root.path().join("sessions"));
         let id = store.create(None, None, Some("Recall"), None).unwrap().id;
         let state = AppState::new();
-        let source = "@preset keys | source: builtin, plugin: \"builtin.open_synth\"\n@clip line\n  - voice | preset: keys\n    C4 q\n@track original\n  clip: line [0 - 1]\n";
+        let source = "@preset keys | source: builtin, plugin: \"builtin.open_synth\"\n@clip line\n  - voice | preset: keys\n    @0 C4 q\n@track original\n  clip: line [0 - 1]\n";
         let path = root.path().join("Clip.ocp");
         {
             let mut inner = state.lock_inner();

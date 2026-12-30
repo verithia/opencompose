@@ -204,7 +204,8 @@ export function stepActivity(tool: string): string | null {
     case "content_libraries": case "soundfonts_list": case "plugins_list":
       return i18n.t("ai.step.catalog");
     case "tracks_list": return i18n.t("ai.step.tracks");
-    case "clip_operation": return i18n.t("ai.step.clip");
+    case "query": return i18n.t("ai.step.query");
+    case "clip_operation": case "edit": return i18n.t("ai.step.clip");
     case "edit_subtree": case "project_edit": return i18n.t("ai.step.edit");
     case "project_validate": return i18n.t("ai.step.check");
     case "audition_range": return i18n.t("ai.step.audition");
@@ -258,6 +259,15 @@ export function activitySummary(tool: ToolRow, result?: string, options?: Change
 
   // Mutations name the object they touch, so the row reads without the JSON.
   switch (tool.name) {
+    case "query":
+      if (args.op === "overview" || args.op === "placements") return i18n.t("ai.activity.inspectPlacements");
+      if (args.op === "events") return i18n.t("ai.activity.inspectClipEvents");
+      return i18n.t("ai.step.query");
+    case "edit":
+      if (args.dry_run === true) return i18n.t("ai.activity.checkClipEdit");
+      if (args.op === "transform_notes") return i18n.t("ai.activity.editNotes");
+      if (args.op === "transform_points") return i18n.t("ai.activity.editAutomationPoints");
+      return i18n.t("ai.step.clip");
     case "sample_search": return sampleSearchLabel(args, resultOf(result ?? tool.result));
     case "sample_pull": return name("id")
       ? i18n.t("ai.activity.pullSample", { id: name("id") })
@@ -341,7 +351,8 @@ export function appendThinking(previous: string, delta: string): string {
 /** Partial tool names are progress hints, never executable calls. */
 export function preparingActivity(name: string): string {
   const value = name.replace(/^functions\./, "");
-  if (value === "clip_operation") return i18n.t("ai.preparing.clip");
+  if (value === "query") return i18n.t("ai.preparing.query");
+  if (value === "clip_operation" || value === "edit") return i18n.t("ai.preparing.clip");
   if (value === "project_validate") return i18n.t("ai.preparing.check");
   if (value === "audition_range" || value === "audition_clip_source") return i18n.t("ai.preparing.audition");
   if (value === "render_range") return i18n.t("ai.preparing.render");

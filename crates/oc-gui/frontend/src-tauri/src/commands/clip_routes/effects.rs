@@ -18,7 +18,6 @@ use oc_dsl::{
         ClipContent, Effect, EffectId, InstrumentId, OutputEffects, OutputSelector, Project,
         SessionProof, Value,
         ops::{Edit, Editor},
-        parse_document,
         routing::PortCatalog,
         validation::Capabilities,
     },
@@ -281,19 +280,14 @@ fn stage(
         if owner != preset {
             clip_scoped::preset_reference_source(source, canonical, source_selection, part)
         } else {
-            let old = match session
-                .and_then(|session| session.readback(source))
-                .and_then(|reader| reader.document(source))
-            {
-                Some(old) => old,
-                None => parse_document(source)?,
-            };
+            let old = session
+                .and_then(|s| s.readback(source))
+                .ok_or_else(target)?;
             clip_scoped::effect_source(
-                &old,
+                old,
                 canonical,
                 EffectSlot {
-                    preset,
-                    group,
+                    chain: oc_dsl::authored::EffectChain::Preset { preset, group },
                     slot,
                 },
             )

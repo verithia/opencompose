@@ -724,10 +724,12 @@ mod tests {
         let source = r#"@project "MPE Test"
 @preset lead | source: builtin, plugin: "builtin.open_synth"
   params: {mpe.lower_first: 2, mpe.lower_last: 8, mpe.upper_first: 9, mpe.upper_last: 15}
+@clip c
+  - v | preset: lead
+    @0 C4 q
+
 @track T1
-  @clip c [0 - 4]
-    - v | preset: lead
-      C4 q
+  clip: c [0 - 4]
 "#;
         let (_dir, state, base) = open_state(source);
         let (before, undo) = {
@@ -831,10 +833,12 @@ mod tests {
   params: {filter.cutoff: 2000Hz}
 @kit drums | max_voices: 16
   pad kick | note: C2
+@clip c
+  - v | preset: lead
+    @0 C4 q
+
 @track T1
-  @clip c [0 - 4]
-    - v | preset: lead
-      C4 q
+  clip: c [0 - 4]
 "#;
         let (_dir, state, base) = open_state(source);
 
@@ -916,10 +920,12 @@ mod tests {
   tempo: 120
 @preset lead | source: builtin, plugin: "builtin.open_synth"
   params: {filter.cutoff: 2000Hz}
+@clip c
+  - v | preset: lead
+    @0 C4 q
+
 @track T1
-  @clip c [0 - 4]
-    - v | preset: lead
-      C4 q
+  clip: c [0 - 4]
 "#;
         let (_dir, state, base) = open_state(source);
 

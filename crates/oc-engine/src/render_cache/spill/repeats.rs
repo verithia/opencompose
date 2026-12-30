@@ -592,7 +592,7 @@ mod tests {
     fn routed_media_and_cancelled_plans_never_borrow_a_lane() {
         let mut score = fixture("noise.level: 0.01");
         let media = oc_dsl::authored::parse(
-            "@project\n@track bed\n  @clip hit [0q - 1q] | sample: \"hit.wav\"\n",
+            "@project\n@clip hit | sample: \"hit.wav\"\n\n@track bed\n  clip: hit [0q - 1q]\n",
         )
         .unwrap()
         .lower()

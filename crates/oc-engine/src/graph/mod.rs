@@ -309,6 +309,7 @@ pub struct AudioGraph {
     bus_route_delays: HashMap<(String, String), StereoDelayCompensator>,
     bus_order: Vec<String>,
     bus_downstream_latencies: HashMap<String, u32>,
+    bus_output_latencies: HashMap<String, u32>,
     latency_signature: Vec<(String, u32)>,
     track_names: Vec<String>,
     /// Live analyser tap; allocated only while a panel is listening.
@@ -2527,6 +2528,7 @@ impl AudioGraph {
             bus_route_delays: HashMap::new(),
             bus_order: Vec::new(),
             bus_downstream_latencies: HashMap::new(),
+            bus_output_latencies: HashMap::new(),
             latency_signature: Vec::new(),
             track_names,
             spectrum: None,
@@ -2860,6 +2862,11 @@ impl AudioGraph {
     /// Force the next render block to rebuild PDC (send topology changed).
     fn invalidate_latency_plan(&mut self) {
         self.latency_signature.clear();
+    }
+
+    /// Nominal latency at the return output, before outgoing route delays.
+    pub(crate) fn bus_output_latency(&self, name: &str) -> u32 {
+        self.bus_output_latencies.get(name).copied().unwrap_or(0)
     }
 
     fn bus_path_latency(&self, bus_name: &str) -> u32 {

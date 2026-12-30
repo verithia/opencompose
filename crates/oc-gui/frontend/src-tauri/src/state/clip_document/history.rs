@@ -760,6 +760,9 @@ impl UndoEntry {
         Self {
             id: fresh_entry_id(),
             author: edit.author.unwrap_or_else(crate::edit_history::acting),
+            turn: edit.turn,
+            prints: Vec::new(),
+            samples: Default::default(),
             cause: edit.cause,
             forward,
             inverse,
@@ -809,6 +812,53 @@ impl CollectedClip {
 }
 
 impl UndoStack {
+    /// Stage the live effects of a saved Clip turn without moving the cursor.
+    /// Owner proofs protect any independent project state retained by replay.
+    pub(crate) fn rewind_clip_turn(
+        &self,
+        current: &ClipDocument,
+        source: &str,
+        session: &str,
+        turn: &str,
+        after: u64,
+    ) -> Result<Option<(Candidate, Vec<u64>)>, String> {
+        let entries = self.turn_inverses(after, session, turn)?;
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let mut replay = Replay::live(current, source);
+        let mut reversed = Vec::with_capacity(entries.len());
+        for (entry, inverse) in entries {
+            let (bytes, _) = entry_parts(&inverse)?;
+            delta::rewind_cached(
+                bytes,
+                &mut replay.project,
+                &mut replay.source,
+                &mut replay.proof,
+            )
+            .map_err(|error| format!("Cannot rewind history entry {entry}: {error}"))?;
+            reversed.push(entry);
+        }
+        replay.retain_written_header(current.project.version.as_deref())?;
+        replay.project.revision = current.project.revision;
+        replay.project.identity_high_water = replay
+            .project
+            .identity_high_water
+            .max(current.project.identity_high_water);
+        let next = Candidate::from_splice_reusing(
+            replay.project,
+            current.session.as_deref(),
+            replay.source,
+        )
+        .map_err(|issue| issue.message)?;
+        if next.document.playback_gap.is_some()
+            && next.document.playback_gap != current.playback_gap
+        {
+            return Err("The rewind would introduce a playback gap".into());
+        }
+        Ok(Some((next, reversed)))
+    }
+
     pub(in crate::state) fn clip_entry(
         &self,
         before: (&ClipDocument, &str),
@@ -828,6 +878,8 @@ impl UndoStack {
         let computed;
         let (owner, ranges) = if let Some((owner, ranges)) = after.0.local_edit_from(before.0) {
             (Some(owner), ranges)
+        } else if let Some((_, ranges)) = after.0.isolation_edit_from(before.0) {
+            (None, ranges)
         } else {
             computed = owner
                 .and_then(|owner| {
@@ -873,12 +925,21 @@ impl UndoStack {
             let proofs = (before.0.integrity()?, after.0.integrity()?);
             delta::local_pair(old, new, ranges, owner, proofs, mode)
         });
+        let isolation = || {
+            let (shape, _) = after.0.isolation_edit_from(before.0)?;
+            let proofs = (before.0.integrity()?, after.0.integrity()?);
+            delta::isolation_pair(old, new, ranges, shape, proofs, mode)
+        };
         let delta::EncodedPair {
             forward,
             inverse,
             provisional,
-        } = local.unwrap_or_else(|| delta::pair_with_ranges(old, new, ranges, mode))?;
-        let entry = UndoEntry::from_clip_edit(edit, forward, inverse);
+            samples,
+        } = local
+            .or_else(isolation)
+            .unwrap_or_else(|| delta::pair_with_ranges(old, new, ranges, mode))?;
+        let mut entry = UndoEntry::from_clip_edit(edit, forward, inverse);
+        entry.samples = samples;
         Ok(PreparedClipEntry { entry, provisional })
     }
 
