@@ -952,7 +952,7 @@
   left: 0;
   right: 0;
   bottom: 0;
-  height: 7px;
+  height: var(--loop-strip-height);
   cursor: crosshair;
   border-top: 1px solid var(--border-light);
   background: color-mix(in srgb, var(--accent) 6%, transparent);

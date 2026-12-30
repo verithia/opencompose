@@ -17,6 +17,7 @@
   /* ── Spacing (4px grid) ── */
   --toolbar-height:     48px;
   --ruler-height:       32px;
+  --loop-strip-height:   7px;
   --track-header-width: 200px;
   /* Webview zoom, published by uiScaleStore; 1 until the app mounts. */
   --ui-scale: 1;

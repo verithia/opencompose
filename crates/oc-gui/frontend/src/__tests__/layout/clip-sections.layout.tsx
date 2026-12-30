@@ -42,6 +42,9 @@ for (const engine of [chromium, webkit]) {
     try {
       const page = await browser.newPage({ viewport: { width: 940, height: 290 } });
       await page.setContent(`<!doctype html><html lang="en"><style>${styles}</style><body>${markup}</body></html>`);
+      const beat = (await page.locator(".clip-ticks .clip-beat-tick").first().boundingBox())!;
+      const stripTop = (await page.locator(".timeline-loop-strip").boundingBox())!.y;
+      expect(beat.y).toBeGreaterThanOrEqual(stripTop);
       let initialX = 0;
       for (const offset of [0, 100]) {
         await page.locator(".clip-scroll").evaluate((el, n) => el.scrollTo(n, n), offset);
@@ -59,6 +62,17 @@ for (const engine of [chromium, webkit]) {
         expect(cue.width).toBeCloseTo(placement.width, 0);
         const bar = await rect(".clip-ticks span:nth-of-type(3)");
         expect(cue.x).toBeCloseTo(bar.x, 0);
+        // Compare the rendered pixels with the playhead at the origin and over
+        // the label. It must move across the tracks without painting on a cue.
+        const line = page.locator(".clip-lines b");
+        const strip = { x: gutter.width - 6, y: lane.y, width: 570, height: lane.height };
+        const tracks = { ...strip, y: lane.y + lane.height, height: 42 };
+        const before = await page.screenshot({ clip: strip });
+        const body = await page.screenshot({ clip: tracks });
+        await line.evaluate((el, x) => { el.style.left = x + "px"; }, cue.x - gutter.width + offset + 18);
+        expect(before.equals(await page.screenshot({ clip: strip }))).toBe(true);
+        expect(body.equals(await page.screenshot({ clip: tracks }))).toBe(false);
+        await line.evaluate(el => { el.style.left = "0px"; });
         if (!offset) initialX = cue.x;
         expect(cue.x).toBeCloseTo(initialX - offset, 0);
       }

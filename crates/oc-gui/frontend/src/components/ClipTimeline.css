@@ -73,7 +73,7 @@
   position: absolute; bottom: 0; height: 100%; width: 1px;
   background: var(--border); opacity: .5; pointer-events: none;
 }
-.clip-ticks .clip-beat-tick { height: 30%; opacity: .8; }
+.clip-ticks .clip-beat-tick { height: calc(var(--loop-strip-height) - 1px); opacity: .8; }
 .clip-ticks span {
   position: absolute; bottom: 0; height: 75%; font-size: 11px; padding-left: 5px;
   border-left: 1px solid var(--border); font-variant-numeric: tabular-nums; color: var(--text-secondary);
@@ -84,7 +84,9 @@
 }
 .clip-lines i, .clip-lines b { position: absolute; height: 100%; width: 1px; background: var(--border); }
 .clip-lines b {
-  z-index: 11; width: 1.5px; transform: translateX(-50%); background: var(--accent);
+  /* Above placements and drop targets, below the sticky section and track headers.
+     The triangle has its own layer so it can straddle the first bar. */
+  z-index: 8; width: 1.5px; transform: translateX(-50%); background: var(--accent);
   box-shadow: 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent), 0 0 6px var(--accent-glow);
 }
 .clip-cursor-head {
