@@ -8,7 +8,10 @@ use FindingKind as F;
 use synth_control::SynthControl;
 use values::ValueRule;
 
-use crate::authored::routing::{OutputLookup, RouteIssue, resolve_effect as effect};
+use crate::authored::{
+    hosted_receiver::HostedInsertParameter,
+    routing::{OutputLookup, RouteIssue, resolve_effect as effect},
+};
 
 fn has_send(mix: Option<&OutputMix>, control: &MixControl) -> bool {
     let MixControl::To { destination } = control else {
@@ -215,10 +218,17 @@ impl<'a> Context<'a> {
                             rule = Some(ValueRule::Effect(param));
                         }
                     }
-                    CanonicalParameter::Hosted(_)
-                        if !matches!(fx.device, EffectType::Plugin(_)) =>
-                    {
-                        return Err(bad());
+                    CanonicalParameter::Hosted(id) => {
+                        if !matches!(fx.device, EffectType::Plugin(_)) {
+                            return Err(bad());
+                        }
+                        let binding =
+                            HostedInsertParameter::resolve(&fx.device, *id).ok_or_else(|| {
+                                Box::new(F::UnsupportedHostedInsertParameter { target: a.clone() })
+                            })?;
+                        if matches!(binding, HostedInsertParameter::Vst2 { .. }) {
+                            rule = Some(ValueRule::NormalizedHosted);
+                        }
                     }
                     _ => {}
                 }
@@ -440,6 +450,15 @@ impl<'a> Context<'a> {
                 eq_lanes.push((site, &a.target, eq, bounds));
             }
             if let Some(rule) = rule {
+                if matches!(rule, ValueRule::NormalizedHosted) && !a.supports_hosted_playback() {
+                    r.issue(
+                        site,
+                        F::HostedInsertEnvelope {
+                            target: a.target.clone(),
+                        },
+                    )?;
+                    continue;
+                }
                 let mut warned = false;
                 for point in &a.points {
                     let issue = if !rule.accepts(&point.value) {

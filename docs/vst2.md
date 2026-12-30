@@ -60,7 +60,12 @@ Windows loads the `.dll`, Linux the `.so`.
   without selecting a different program.
   A restored insert receives one silent frame with the transport stopped before
   the mixer plans delay compensation. The host resets its processing history
-  before it receives project audio.
+  before it receives project audio. Explicit insert controls take precedence
+  over bank settings. They apply before the probe and again after reactivation,
+  including a value of zero. An unknown or ambiguous control fails preparation.
+  When two installations share a scan ID or display name, choose the full
+  plug-in path to disambiguate them. Rewinding restores the explicit mixer
+  controls before automation resumes.
 - Host time through `audioMasterGetTime`: sample position, tempo at the start of
   the block, quarter-note position, bar start, meter and transport state. Tempo
   maps are honored the same way they are for VST3/CLAP.

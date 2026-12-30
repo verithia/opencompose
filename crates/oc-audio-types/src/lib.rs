@@ -444,6 +444,10 @@ pub trait AudioEffect: Send {
         self.process(buffer, sample_rate);
     }
 
+    /// Publish the segment clock before immediate automation callbacks.
+    /// Queued, sample-offset events already travel with their process block.
+    fn begin_parameter_segment(&mut self, _transport: Option<&PluginTransport>) {}
+
     /// Process with a detector/key input. Plugins with an auxiliary audio bus
     /// override this; ordinary effects retain their one-input behavior.
     fn process_with_sidechain(

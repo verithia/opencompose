@@ -370,6 +370,9 @@ impl AudioEffect for RoutedEffect {
     fn max_block_frames(&self) -> u32 {
         self.inner.max_block_frames()
     }
+    fn begin_parameter_segment(&mut self, transport: Option<&PluginTransport>) {
+        self.inner.begin_parameter_segment(transport);
+    }
     fn set_param(&mut self, name: &str, value: f64) {
         self.inner.set_param(name, value);
     }

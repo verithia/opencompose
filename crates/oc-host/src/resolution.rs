@@ -100,31 +100,52 @@ pub(super) fn resolve_candidates<'a>(
         );
     }
 
-    if let Some(found) = candidates.clone().find(|plugin| plugin.id == query.raw) {
+    // A VST2 scan ID can derive from a display name. An ambiguous match
+    // must stop the search before a weaker alias selects another installation.
+    let strict = candidates.clone().next()?.format == PluginFormat::Vst2;
+    let exact = |predicate: &dyn Fn(&PluginInfo) -> bool| {
+        let mut matches = candidates.clone().filter(|p| predicate(p));
+        if strict {
+            same_installation(matches)
+        } else {
+            Ok(matches.next())
+        }
+    };
+    if let Some(found) = exact(&|p| p.id == query.raw).ok()? {
         return Some(found);
     }
-    if let Some(found) = candidates.clone().find(|plugin| plugin.name == query.raw) {
+    if let Some(found) = exact(&|p| p.name == query.raw).ok()? {
         return Some(found);
     }
-    // A basename or bundle id names the bundle; default to its instrument class.
-    if let Some(found) = preferred(candidates.clone().filter(|plugin| {
-        let path = Path::new(&plugin.path);
-        path.file_name().and_then(|name| name.to_str()) == Some(query.raw())
-            || path.file_stem().and_then(|stem| stem.to_str()) == Some(query.raw())
-    })) {
+    let bundles = candidates.clone().filter(|p| {
+        let path = Path::new(&p.path);
+        path.file_name().and_then(|n| n.to_str()) == Some(query.raw())
+            || path.file_stem().and_then(|n| n.to_str()) == Some(query.raw())
+    });
+    if let Some(found) = if strict {
+        same_installation(bundles).ok()?
+    } else {
+        preferred(bundles)
+    } {
         return Some(found);
     }
-    if let Some(found) = unique_normalized_match(candidates.clone(), query) {
-        return Some(found);
+    let normalized = same_installation(
+        candidates
+            .clone()
+            .filter(|p| plugin_matches_query(p, query)),
+    );
+    match normalized {
+        Ok(Some(found)) => return Some(found),
+        Err(()) if strict => return None,
+        _ => {}
     }
-    if query.bundle_identifier.is_some()
-        && let Some(found) = preferred(
-            candidates.filter(|plugin| bundle_identifier_matches(Path::new(&plugin.path), query)),
-        )
-    {
-        return Some(found);
+    query.bundle_identifier.as_ref()?;
+    let bundles = candidates.filter(|p| bundle_identifier_matches(Path::new(&p.path), query));
+    if strict {
+        same_installation(bundles).ok()?
+    } else {
+        preferred(bundles)
     }
-    None
 }
 
 pub(super) fn resolve_vst3<'a>(
@@ -283,16 +304,17 @@ pub(super) fn bundle_identifier_matches(bundle: &Path, query: &PluginQuery) -> b
             .is_some_and(|actual| normalized_bundle_identifier(&actual) == expected)
 }
 
-fn unique_normalized_match<'a>(
-    plugins: impl Iterator<Item = &'a PluginInfo>,
-    query: &PluginQuery,
-) -> Option<&'a PluginInfo> {
-    let mut matches = plugins.filter(|plugin| plugin_matches_query(plugin, query));
-    let first = matches.next()?;
-    let (id, path) = (&first.id, &first.path);
-    matches
-        .all(|plugin| &plugin.id == id && &plugin.path == path)
-        .then_some(first)
+fn same_installation<'a>(
+    mut matches: impl Iterator<Item = &'a PluginInfo>,
+) -> Result<Option<&'a PluginInfo>, ()> {
+    let Some(first) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.all(|p| p.id == first.id && p.path == first.path) {
+        Ok(Some(first))
+    } else {
+        Err(())
+    }
 }
 
 pub(super) fn normalize_key(value: &str) -> String {
@@ -418,6 +440,33 @@ mod tests {
         }
         assert_eq!(resolve(&second.id).unwrap().unwrap().path, second.path);
         assert_eq!(resolve(&entries[0].id).unwrap().unwrap().path, first.path);
+    }
+
+    #[test]
+    fn vst2_ambiguous_installations_require_an_explicit_path() {
+        let mut a = plugin("vst2:gain", "Gain", "/a/Gain.dll");
+        a.format = PluginFormat::Vst2;
+        let mut b = a.clone();
+        b.path = "/b/Gain.dll".into();
+        for entries in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
+            for name in ["Gain", "vst2:gain", "Gain.dll", "GAIN"] {
+                assert!(
+                    resolve_plugin(
+                        &entries,
+                        &PluginQuery::parse(name).unwrap(),
+                        PluginFormat::Vst2
+                    )
+                    .is_none()
+                );
+            }
+            let chosen = resolve_plugin(
+                &entries,
+                &PluginQuery::parse(&b.path).unwrap(),
+                PluginFormat::Vst2,
+            )
+            .unwrap();
+            assert_eq!(chosen.path, b.path);
+        }
     }
 
     #[test]

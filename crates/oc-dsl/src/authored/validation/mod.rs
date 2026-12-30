@@ -327,6 +327,10 @@ pub enum FindingKind {
     StaticEffectParameter { target: Address },
     #[error("automation for '{target}' is inactive because its plug-in receiver changed")]
     HostedReceiverChanged { target: Address },
+    #[error("'{target}' has no supported insert receiver for this parameter ID")]
+    UnsupportedHostedInsertParameter { target: Address },
+    #[error("'{target}' requires a held envelope without an LFO or value mapping")]
+    HostedInsertEnvelope { target: Address },
     #[error("output {} needs the loaded device's port names", selector.canonical_text())]
     OutputFacts { selector: OutputSelector },
     #[error("inactive Dynamic EQ automation target '{target}': {kind}")]
@@ -511,6 +515,16 @@ impl Finding {
                 "authored.hosted_receiver_changed",
                 Automation,
                 "Restore the original plug-in or capture a control from the current one.",
+            ),
+            UnsupportedHostedInsertParameter { .. } => (
+                "authored.unsupported_hosted_insert_parameter",
+                Automation,
+                "Use an explicit VST2 insert and a valid index, or a canonical VST3 or CLAP insert selector.",
+            ),
+            HostedInsertEnvelope { .. } => (
+                "authored.hosted_insert_envelope",
+                Automation,
+                "Add hold and use a normalized envelope without an LFO or value mapping.",
             ),
             InactiveDynamicEq { .. } => (
                 "authored.inactive_dynamic_eq",

@@ -5,9 +5,32 @@ use oc_audio::{PreparedParameterError, PreparedParameterHandle, PreparedParamete
 
 impl Vst2Instance {
     pub(super) fn invalidate_prepared_parameters(&mut self) {
+        self.insert_overrides = None;
         if let Some(owner) = &mut self.prepared_parameters {
             owner.invalidate();
         }
+    }
+
+    pub(super) fn bind_prepared_index(&self, index: i32) -> Option<PreparedParameterHandle> {
+        if !(0..self.num_params).contains(&index) {
+            return None;
+        }
+        self.prepared_parameters.as_ref()?.bind(index as u32)
+    }
+
+    pub(super) fn resolve_prepared_index(
+        &self,
+        handle: PreparedParameterHandle,
+    ) -> Result<i32, PreparedParameterError> {
+        let index = self
+            .prepared_parameters
+            .as_ref()
+            .ok_or(PreparedParameterError::Invalidated)?
+            .resolve(handle)?;
+        i32::try_from(index)
+            .ok()
+            .filter(|index| (0..self.num_params).contains(index))
+            .ok_or(PreparedParameterError::OutOfBounds)
     }
 
     /// Name resolution and recovery belong to graph preparation, not processing.
@@ -17,10 +40,7 @@ impl Vst2Instance {
     ) -> Option<PreparedParameterHandle> {
         self.check_callback_route().ok()?;
         let index = self.param_index(name)?;
-        if !(0..self.num_params).contains(&index) {
-            return None;
-        }
-        let handle = self.prepared_parameters.as_ref()?.bind(index as u32)?;
+        let handle = self.bind_prepared_index(index)?;
         if matches!(
             self.process_error,
             Some(Vst2ProcessError::PreparedParameter(_))
@@ -39,16 +59,9 @@ impl Vst2Instance {
         if self.process_error.is_some() {
             return PreparedParameterOutcome::Failed;
         }
-        let index = self
-            .prepared_parameters
-            .as_ref()
-            .map_or(Err(PreparedParameterError::Invalidated), |owner| {
-                owner.resolve(handle)
-            });
-        let index = match index {
-            Ok(index) if index < self.num_params.max(0) as u32 => index as i32,
-            result => {
-                let error = result.err().unwrap_or(PreparedParameterError::OutOfBounds);
+        let index = match self.resolve_prepared_index(handle) {
+            Ok(index) => index,
+            Err(error) => {
                 self.note_process_error(Vst2ProcessError::PreparedParameter(error));
                 return PreparedParameterOutcome::Invalidated(error);
             }
@@ -63,7 +76,12 @@ impl Vst2Instance {
             self.note_process_error(error);
             return PreparedParameterOutcome::Failed;
         }
-        self.write_admitted_parameter(index, value.clamp(0.0, 1.0) as f32);
+        if !self.write_admitted_parameter(index, value.clamp(0.0, 1.0) as f32) {
+            self.note_process_error(self.check_callback_route().err().unwrap_or(
+                Vst2ProcessError::PreparedParameter(PreparedParameterError::Invalidated),
+            ));
+            return PreparedParameterOutcome::Failed;
+        }
         if let Err(error) = self.check_callback_route() {
             self.note_process_error(error);
             return PreparedParameterOutcome::Failed;

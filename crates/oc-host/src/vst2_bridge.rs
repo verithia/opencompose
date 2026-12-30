@@ -15,7 +15,7 @@ use oc_audio::{
 };
 use serde::{Deserialize, Serialize};
 
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const VST3_VERSION: u32 = 4;
 const FRAMES: usize = 512;
 const MAX_OUTPUT_PAIRS: usize = crate::vst2::MAX_OUTPUT_PAIRS;
@@ -159,7 +159,7 @@ impl MidiPacket {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct Timing {
     sample: u64,
     tempo: f64,
@@ -186,12 +186,41 @@ impl Timing {
         }
     }
 
-    fn to_transport(&self, rate: u32) -> PluginTransport {
+    fn to_transport(self, rate: u32) -> PluginTransport {
         let mut stamp = PluginTransport::new(self.sample, rate, self.tempo)
             .with_time_signature(self.numerator, self.denominator)
             .with_musical_position(self.quarter, self.bar_start, self.bar);
         stamp.playing = self.playing;
         stamp
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum ParameterTiming {
+    Live,
+    /// The insert can have a scheduled write even without a transport stamp.
+    Segment(Option<Timing>),
+}
+
+impl ParameterTiming {
+    fn apply(
+        self,
+        plugin: &mut crate::vst2::Vst2Instance,
+        rate: u32,
+        name: &str,
+        value: f64,
+    ) -> bool {
+        match self {
+            Self::Live => {
+                plugin.begin_parameter_segment(None);
+                plugin.set_live_parameter_by_name(name, value)
+            }
+            Self::Segment(timing) => {
+                let transport = timing.map(|clock| clock.to_transport(rate));
+                plugin.begin_parameter_segment(transport.as_ref());
+                plugin.set_param_by_name(name, value)
+            }
+        }
     }
 }
 
@@ -205,6 +234,7 @@ enum Request {
         outputs: u32,
     },
     Parameter {
+        timing: ParameterTiming,
         name: String,
         value: f64,
     },
@@ -356,6 +386,7 @@ pub struct BridgedVst2 {
     read_timeout: Duration,
     pre_roll_until: Option<Instant>,
     midi: Vec<MidiPacket>,
+    parameter_time: ParameterTiming,
     fault: Option<String>,
     reported: Cell<bool>,
     scratch: [u8; FRAMES * 8],
@@ -456,6 +487,7 @@ impl BridgedVst2 {
             },
             pre_roll_until: None,
             midi: Vec::with_capacity(capacity),
+            parameter_time: ParameterTiming::Live,
             fault: None,
             reported: Cell::new(false),
             scratch: [0; FRAMES * 8],
@@ -532,6 +564,7 @@ impl BridgedVst2 {
             return Err(error.clone());
         }
         self.control(Request::Parameter {
+            timing: self.parameter_time,
             name: name.into(),
             value,
         })
@@ -731,28 +764,25 @@ impl AudioEffect for BridgedVst2 {
         self.process_with_input(buffer, Some(key), rate, transport);
     }
 
+    fn begin_parameter_segment(&mut self, transport: Option<&PluginTransport>) {
+        self.parameter_time = ParameterTiming::Segment(transport.map(Timing::from_transport));
+    }
+
     fn set_param(&mut self, name: &str, value: f64) {
         if self.fault.is_none() {
             self.fault = self.change_parameter(name, value).err();
             if self.fault.is_none()
-                && let Some((_, v)) = self
-                    .metadata
-                    .parameters
-                    .iter_mut()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                && let Some(index) = self.parameter_slot(name)
             {
-                *v = value;
+                self.metadata.parameters[index].1 = value;
             }
         }
     }
     fn get_param(&self, name: &str) -> Option<f64> {
-        self.metadata
-            .parameters
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| *v)
+        Some(self.metadata.parameters[self.parameter_slot(name)?].1)
     }
     fn reset(&mut self) {
+        self.parameter_time = ParameterTiming::Live;
         self.midi.clear();
         if self.fault.is_none() {
             self.fault = self.control(Request::Reset).err();
@@ -780,6 +810,18 @@ impl AudioEffect for BridgedVst2 {
 }
 
 impl BridgedVst2 {
+    fn parameter_slot(&self, name: &str) -> Option<usize> {
+        if let Some(index) = crate::vst2::literal_parameter_index(name.trim()) {
+            return usize::try_from(index)
+                .ok()
+                .filter(|i| *i < self.metadata.parameters.len());
+        }
+        self.metadata
+            .parameters
+            .iter()
+            .position(|(key, _)| key.eq_ignore_ascii_case(name))
+    }
+
     fn process_with_input(
         &mut self,
         buffer: &mut [f32],
@@ -787,6 +829,7 @@ impl BridgedVst2 {
         rate: u32,
         transport: Option<PluginTransport>,
     ) {
+        self.parameter_time = ParameterTiming::Live;
         if self.fault.is_none() && !buffer.is_empty() {
             self.fault = if rate == self.rate {
                 self.process_block(buffer, key, transport).err()
@@ -817,20 +860,22 @@ fn load_plugin(
     if !state.is_empty() {
         plugin.set_state_bytes(&state)?;
     }
-    let prepare_insert =
-        init.role == Role::Insert && (!state.is_empty() || !init.parameters.is_empty());
-    for (name, value) in init.parameters {
-        if !value.is_finite() || !plugin.set_param_by_name(&name, value) {
-            return Err(format!("Invalid VST2 bridge control: {name}"));
-        }
-    }
-    if prepare_insert {
+    if init.role == Role::Insert {
         let transport = init
             .insert_transport
             .as_ref()
             .map(|stamp| stamp.to_transport(init.sample_rate));
-        plugin.prepare_restored_insert(transport.as_ref())?;
+        plugin.prepare_insert_controls(
+            &init.parameters,
+            !state.is_empty() || !init.parameters.is_empty(),
+            transport.as_ref(),
+        )?;
     } else {
+        for (name, value) in init.parameters {
+            if !value.is_finite() || !plugin.set_param_by_name(&name, value) {
+                return Err(format!("Invalid VST2 bridge control: {name}"));
+            }
+        }
         plugin
             .prepare_block_buffers(FRAMES)
             .map_err(|_| "Intel VST2 plugin reported an unsupported audio layout")?;
@@ -1000,8 +1045,12 @@ pub fn run_helper() -> io::Result<()> {
                 continue;
             }
             Request::Process { .. } => Err("Invalid VST2 bridge frame count".to_string()),
-            Request::Parameter { name, value } => {
-                if value.is_finite() && plugin.set_param_by_name(&name, value) {
+            Request::Parameter {
+                name,
+                value,
+                timing,
+            } => {
+                if timing.apply(&mut plugin, rate, &name, value) {
                     Ok(())
                 } else {
                     Err(format!("Invalid VST2 bridge control: {name}"))
@@ -1169,6 +1218,59 @@ mod tests {
         effect.process_with_sidechain(&mut audio, &key, 48_000, None);
         assert_eq!(audio, [1.25, 0.0, 0.25, -0.75]);
         assert!(!effect.processing_failed());
+    }
+
+    #[test]
+    fn helper_reset_keeps_live_edits_separate_from_timed_and_untimed_writes() {
+        let plugin = crate::vst2::test_support::fixture_path("OpenCompose Gain Fixture")
+            .expect("controlled VST2 gain fixture must build");
+        let init = Init {
+            version: VERSION,
+            role: Role::Insert,
+            plugin,
+            sample_rate: 48000,
+            state_bytes: 0,
+            parameters: vec![("Gain".into(), 0.25)],
+            insert_transport: None,
+            vst3: None,
+        };
+        let (_peer, mut stream) = UnixStream::pair().unwrap();
+        let (mut plugin, _) = load_plugin(init, &mut stream).unwrap();
+        let write = |plugin: &mut crate::vst2::Vst2Instance, timing, value| {
+            let mut packet = Vec::new();
+            let request = Request::Parameter {
+                timing,
+                name: "#0".into(),
+                value,
+            };
+            write_header_bytes(&mut packet, &encode_header(&request).unwrap()).unwrap();
+            let Request::Parameter {
+                timing,
+                name,
+                value,
+            } = read_header(&mut packet.as_slice()).unwrap()
+            else {
+                panic!("expected a parameter packet");
+            };
+            assert!(timing.apply(plugin, 48000, &name, value));
+        };
+        let gain = |plugin: &mut crate::vst2::Vst2Instance| {
+            let mut samples = [0.5; 2];
+            plugin
+                .process_effect_into(&mut samples, 48000, None)
+                .unwrap();
+            samples[0]
+        };
+        let stamp = Timing::from_transport(&PluginTransport::new(4, 48000, 120.0));
+        write(&mut plugin, ParameterTiming::Segment(Some(stamp)), 1.0);
+        assert_eq!(gain(&mut plugin), 1.0);
+        plugin.reset();
+        assert_eq!(gain(&mut plugin), 0.25);
+        write(&mut plugin, ParameterTiming::Live, 0.75);
+        write(&mut plugin, ParameterTiming::Segment(None), 1.0);
+        assert_eq!(gain(&mut plugin), 1.0);
+        plugin.reset();
+        assert_eq!(gain(&mut plugin), 0.75);
     }
 
     #[test]

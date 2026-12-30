@@ -267,9 +267,15 @@ jobs:
         timeout-minutes: 10
         run: cargo test -p oc-host --test vst3_rt_alloc --features test-support --locked -- --owned-lifecycle
 
-      - name: Clip cache lifecycle
+      - name: Native VST2 insert lifecycle and binding
+        run: >-
+          cargo test -p oc-host -p oc-dsl --lib --locked --
+          vst2::authored_parameters::tests:: vst2_insert_tests:: vst2_ambiguous_installations
+
+      - name: Clip cache lifecycle and insert automation
         run: >-
           cargo test -p oc-engine --lib --locked --
+          effect_automation::tests::
           clip_pcm::tests::
           derived_cache::tests::cooperating_processes
           derived_cache::tests::a_clear_from_another_process

@@ -679,6 +679,7 @@ pub struct Vst2Instance {
     param_defaults: Vec<f64>,
     param_can_automate: Vec<bool>,
     prepared_parameters: Option<oc_audio::PreparedParameterOwner>,
+    insert_overrides: Option<authored_parameters::PreparedInsertOverrides>,
     #[cfg(test)]
     parameter_name_lookups: std::cell::Cell<usize>,
     sample_rate: u32,
@@ -991,6 +992,7 @@ impl Vst2Instance {
             param_defaults: Vec::new(),
             param_can_automate: Vec::new(),
             prepared_parameters: oc_audio::PreparedParameterOwner::new(),
+            insert_overrides: None,
             #[cfg(test)]
             parameter_name_lookups: std::cell::Cell::new(0),
             sample_rate,
@@ -1466,8 +1468,7 @@ impl Vst2Instance {
         let Some(index) = self.param_index(name) else {
             return false;
         };
-        self.set_param_index(index, value);
-        true
+        value.is_finite() && self.write_admitted_parameter(index, value.clamp(0.0, 1.0) as f32)
     }
 
     pub fn set_param_index(&mut self, index: i32, value: f64) {
@@ -1487,14 +1488,17 @@ impl Vst2Instance {
     }
 
     /// Write a normalized value after route and index admission.
-    fn write_admitted_parameter(&self, index: i32, value: f32) {
+    fn write_admitted_parameter(&self, index: i32, value: f32) -> bool {
         // SAFETY: Callback admission succeeded and this retained live descriptor remains borrowed while its setter pointer is copied.
-        if let Some(set) = unsafe { (*self.effect).set_parameter } {
-            self.write_parameter_callback(set, index, value);
+        let Some(set) = (unsafe { (*self.effect).set_parameter }) else {
+            return false;
+        };
+        self.write_parameter_callback(set, index, value);
+        if self.is_owned() && self.host.failure.failed() {
+            return false;
         }
-        if !self.is_owned() || !self.host.failure.failed() {
-            self.host.store_value(index, value);
-        }
+        self.host.store_value(index, value);
+        true
     }
 
     /// Bank state blob (`effGetChunk` index 0).
@@ -2125,6 +2129,9 @@ impl Vst2Instance {
         self.pending_midi.clear();
         self.deactivate();
         self.activate();
+        if let Err(error) = self.restore_insert_overrides() {
+            self.note_process_error(error);
+        }
         for channel in &mut self.output_channels {
             channel.fill(0.0);
         }
@@ -2657,8 +2664,12 @@ impl AudioEffect for Vst2Instance {
         let _ = self.process_effect_with_key_into(buffer, key, sample_rate, transport);
     }
 
+    fn begin_parameter_segment(&mut self, transport: Option<&PluginTransport>) {
+        self.host.set_time(transport);
+    }
+
     fn set_param(&mut self, name: &str, value: f64) {
-        self.set_param_by_name(name, value);
+        self.set_live_parameter_by_name(name, value);
     }
 
     fn prepare_parameter(&mut self, name: &str) -> Option<oc_audio::PreparedParameterHandle> {
@@ -2755,7 +2766,8 @@ fn trim_c_string(buffer: &[u8]) -> String {
     String::from_utf8_lossy(&buffer[..end]).trim().to_string()
 }
 
-fn literal_parameter_index(name: &str) -> Option<i32> {
+/// Parse a literal `#index` address. The caller checks it against the loaded inventory.
+pub fn literal_parameter_index(name: &str) -> Option<i32> {
     name.strip_prefix('#')?.parse().ok()
 }
 
