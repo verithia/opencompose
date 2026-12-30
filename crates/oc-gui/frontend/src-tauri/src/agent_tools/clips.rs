@@ -24,6 +24,7 @@ mod projection;
 pub(crate) use projection::TOO_LARGE as RESULT_TOO_LARGE;
 
 mod targets;
+pub(crate) mod trials;
 #[cfg(test)]
 pub(crate) use targets::{BEFORE_WALK, WALKS};
 
@@ -242,7 +243,12 @@ pub(crate) fn panel_tools(selection: Option<&[String]>, clips: bool) -> Vec<Valu
     if clips {
         tools.retain(|tool| tool["name"].as_str().is_some_and(offers));
     } else {
-        tools.retain(|tool| !matches!(tool["name"].as_str(), Some("query" | "edit")));
+        tools.retain(|tool| {
+            let id = tool["name"].as_str().and_then(ToolId::parse);
+            !id.is_some_and(|id| {
+                matches!(id, ToolId::ClipQuery | ToolId::ClipEdit) || id.is_trial()
+            })
+        });
     }
     for tool in &mut tools {
         super::project_query::scope_schema(tool, clips);
@@ -283,6 +289,10 @@ pub(crate) fn allowed(id: ToolId) -> bool {
             | ClipQuery
             | ClipEdit
             | ClipOperation
+            | TrialPrepare
+            | TrialCompare
+            | TrialAdopt
+            | TrialDiscard
             | Undo
             | Redo
             | UndoState
@@ -520,6 +530,12 @@ fn execute<'a>(
         use crate::commands::clip_local::{QueryArgs, QueryOp};
         let request = QueryArgs::decode(args).map_err(invalid)?;
         inspect::selection::check_base(ClipStamp::capture(&inner), &request)?;
+        if matches!(request.op, QueryOp::EffectiveAutomation) != request.at.is_some() {
+            return Err(Issue::refusal(
+                "clip.arguments",
+                "Supply an exact project position with at only for effective_automation.",
+            ));
+        }
         if matches!(request.op, QueryOp::PresetLibrary) {
             let offset = request.offset.unwrap_or_default();
             let limit = request.limit.unwrap_or(24);
@@ -588,9 +604,31 @@ fn execute<'a>(
             ));
         }
         let input = ClipInput::capture(&inner).unwrap();
+        use inspect::selection::ReceiverRead;
+        if matches!(request.op, QueryOp::EffectiveAutomation) {
+            return inspect::selection::read(
+                &input,
+                request,
+                Some(ReceiverRead::Effective(
+                    &inner.project,
+                    inner.audio.sample_rate,
+                )),
+            )
+            .map(Dispatched::from);
+        }
+        let route_facts = matches!(request.op, QueryOp::IncomingRoutes)
+            .then(|| crate::state::clip_document::RouteFactsRead::capture(&inner));
         drop(inner);
-        let result = inspect::selection::read(&input, request)?;
-        input.current(&state.lock_inner())?;
+        let result = inspect::selection::read(
+            &input,
+            request,
+            route_facts.as_ref().map(ReceiverRead::Routes),
+        )?;
+        let inner = state.lock_inner();
+        input.current(&inner)?;
+        if let Some(facts) = route_facts {
+            facts.check(&inner)?;
+        }
         return Ok(result.into());
     }
     let media =

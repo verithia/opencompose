@@ -52,9 +52,9 @@ pub struct ClipDocument {
     /// A wire projection or a plain source read has no such receipt.
     #[serde(skip)]
     pub(crate) canonical_digest: Option<[u8; 32]>,
-    /// Shared by snapshots of this document, and built only for inspection.
+    /// Shared by snapshots of this document, and populated by inspection.
     #[serde(skip)]
-    pub(crate) inspection_targets: Arc<std::sync::OnceLock<inspection::TargetIndex>>,
+    pub(crate) inspection: Arc<inspection::Cache>,
     /// None means the engine can attempt preparation. Resource loading and
     /// rendering are separate checks and can still fail.
     pub playback_gap: Option<PlaybackGap>,
@@ -101,10 +101,13 @@ impl RouteFactsStamp {
             && self == Self::capture(inner)
             && !capabilities.native_outputs.is_empty()
         {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static GENERATION: AtomicU64 = AtomicU64::new(1);
             inner.route_facts = Some(Arc::new(PreparedRouteFacts {
                 stamp: self,
                 capabilities: Arc::clone(capabilities),
                 validated,
+                generation: GENERATION.fetch_add(1, Ordering::Relaxed),
             }));
         }
     }
@@ -152,6 +155,7 @@ pub(crate) struct PreparedRouteFacts {
     stamp: RouteFactsStamp,
     capabilities: Arc<Capabilities>,
     validated: bool,
+    generation: u64,
 }
 
 impl PreparedRouteFacts {
@@ -185,6 +189,16 @@ impl RouteFactsRead {
             .as_ref()
             .map(|receipt| receipt.capabilities.as_ref())
             .unwrap_or(&UNKNOWN)
+    }
+
+    /// A route page is bound to this native inventory and device rate.
+    pub(crate) fn read_epoch(&self) -> (u32, u64) {
+        (
+            self.stamp.sample_rate,
+            self.receipt
+                .as_ref()
+                .map_or(0, |receipt| receipt.generation),
+        )
     }
 
     /// Reuse native validation for a gain or level change on the same output.
@@ -315,7 +329,7 @@ impl ClipDocument {
         Self {
             project,
             canonical_digest: None,
-            inspection_targets: Default::default(),
+            inspection: Default::default(),
             session: None,
             playback_gap,
             dormant_hosted_automation,
@@ -349,7 +363,8 @@ impl ClipDocument {
     }
 
     pub(crate) fn inspection_targets(&self) -> &inspection::TargetIndex {
-        self.inspection_targets
+        self.inspection
+            .targets
             .get_or_init(|| inspection::TargetIndex::new(&self.project))
     }
 
@@ -442,7 +457,7 @@ impl From<Finding> for Issue {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Candidate {
     pub document: ClipDocument,
     /// A scoped edit may prove that it retains the installed score.

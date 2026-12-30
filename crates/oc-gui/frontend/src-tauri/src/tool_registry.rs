@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 pub(crate) mod arguments;
 mod identity;
+pub(crate) mod operation;
 pub(crate) use identity::directory;
 pub use identity::{Handler, ToolId, ToolMetadata};
 
@@ -376,10 +377,10 @@ pub fn catalog() -> Vec<ToolSpec> {
         ),
         // project
         arguments::tool::<crate::commands::clip_local::QueryArgs>(
-            "Read placement intervals or local DSL by selector. Use declaration for an owner and its edit guards, or preset_library for a workspace project. For preset_check use clip(name).instrument(part) and preset=preset(name). Use the returned document_start, revision and content_epoch for edits and subsequent pages.",
+            "Read placement intervals or local DSL by selector. Use effective_automation with at for authored target values at one project position. Use incoming_routes for direct sends and detector feeds. Use declaration for an owner and its edit guards, or preset_library for a workspace project. For preset_check use clip(name).instrument(part) and preset=preset(name). Use the returned document_start, revision and content_epoch for edits and subsequent pages.",
         ),
         arguments::tool::<crate::commands::clip_local::EditArgs>(
-            "Transform notes or set, insert and delete automation points. For one Undo and final validation use op=batch, selector=project. Combine insert (top-level DSL), remove (whole owner), replace (whole owner or one instrument onset range using clip-local DSL rows), move_effect/remove_effect (one-based slots, once per chain), comp_take (choose a recorded pass over a track range), and sample_settings/transform_notes/transform_points (selector and changes). Set make_unique on operations needing placement isolation. For a guarded batch, echo the event or declaration guard on each entry. Use move_range or duplicate_range for exact slices and insert_bars or delete_bars for whole bars. Use randomize_preset or macro_learn on OpenSynth presets. Use make_preset_unique for a private sound. Use copy_preset alone to copy or bind from another workspace project. Use one consolidate or bounce change alone to print whole placements to project media. Preview with dry_run.",
+            "Transform notes or move, reshape, set, insert and delete automation points. Moving and reshaping points returns their neighbors for a direct transform. For one Undo and final validation use op=batch, selector=project. Combine insert (top-level DSL), remove (whole owner), replace (whole owner or one instrument onset range using clip-local DSL rows), move_effect/remove_effect (one-based slots, once per chain), comp_take (choose a recorded pass over a track range), and sample_settings/transform_notes/transform_points (selector and changes). Set make_unique on operations needing placement isolation. For a guarded batch, echo the event or declaration guard on each entry. Use move_range or duplicate_range for exact slices and insert_bars or delete_bars for whole bars. Use randomize_preset or macro_learn on OpenSynth presets. Use make_preset_unique for a private sound. Use copy_preset alone to copy or bind from another workspace project. Use one consolidate or bounce change alone to print whole placements to project media. Preview with dry_run.",
         ),
         arguments::tool::<crate::commands::clip_operation::ClipOperation>(
             "Edit one placement in a clip workspace. Use expected_revision and placement_id from project_get. Move takes track_id and start. Trim takes edge and position. Make_unique takes name. Mute and unmute take no other action fields. Refresh target IDs after editing.",
@@ -681,6 +682,18 @@ pub fn catalog() -> Vec<ToolSpec> {
             "List the undo stack in order — index, label, scopes, timestamp and whether each entry is applied (levels above `applied` are redo) — so you can tell the user what changed and in which order. Read-only: it never moves the cursor; undo and redo do that. Returns the entries plus the applied and redoable counts.",
         ),
         // sampler
+        arguments::tool::<crate::agent_tools::clips::trials::PrepareArgs>(
+            "Prepare two private Clip project alternatives from the same current base. Each alternative accepts a nonempty batch of declaration changes. Both arrays together accept up to 16 changes. This does not edit the project. A trial lasts 10 minutes and requires a saved conversation.",
+        ),
+        arguments::tool::<crate::agent_tools::clips::trials::CompareArgs>(
+            "Listen to both trial candidates on the same project clock and tap. Returns aligned measurements and two level-matched WAV excerpts. The live parent and its media must still match. The listening result is transient.",
+        ),
+        arguments::tool::<crate::agent_tools::clips::trials::AdoptArgs>(
+            "Apply candidate a or b from a verified trial comparison as one Undo entry. Supply the current expected_revision. The parent, media and permission must still match. This closes the trial.",
+        ),
+        arguments::tool::<crate::agent_tools::clips::trials::DiscardArgs>(
+            "Close a private trial and release both candidates without editing the project.",
+        ),
         arguments::tool::<crate::agent_tools::misc::SamplerAssetsArgs>(
             "List bundled sampler assets (soundfonts, kits, etc.).",
         ),
@@ -887,7 +900,7 @@ mod tests {
     #[test]
     fn mcp_surface_is_pinned() {
         let tools = mcp_tools();
-        assert_eq!(tools.len(), 133);
+        assert_eq!(tools.len(), 137);
         assert_eq!(tools[0]["name"], "system_capabilities");
         for tool in &tools {
             let mut keys: Vec<_> = tool.as_object().unwrap().keys().cloned().collect();
@@ -1824,7 +1837,7 @@ mod tests {
         }
         assert_eq!(enabled, panel_daw_names().len());
         assert_eq!(enabled + excluded, catalog().len());
-        assert_eq!(enabled, 105);
+        assert_eq!(enabled, 109);
         assert_eq!(excluded, 28);
         let unique: std::collections::HashSet<_> = panel_daw_names().into_iter().collect();
         assert_eq!(unique.len(), enabled);

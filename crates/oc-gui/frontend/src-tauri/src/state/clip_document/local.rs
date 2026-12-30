@@ -112,6 +112,13 @@ impl Deref for ClipSession {
 }
 
 impl ClipSession {
+    pub(crate) fn automation_writes(
+        &self,
+        owner: authored::lowering::AutomationReadOwner,
+    ) -> Option<&[authored::lowering::AutomationRead]> {
+        self.proof.automation_writes(owner)
+    }
+
     pub(crate) fn readback(&self, text: &str) -> Option<&authored::OwnedEditSession> {
         let reader = &self.snapshot.as_ref()?.reader;
         (std::ptr::eq(reader.text(), text) || reader.text() == text).then_some(reader)

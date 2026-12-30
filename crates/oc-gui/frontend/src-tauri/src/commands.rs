@@ -49,7 +49,7 @@ pub(crate) mod plugin_host;
 mod preferences;
 pub(crate) mod preview;
 mod project;
-mod render;
+pub(crate) mod render;
 mod sample_add;
 mod sample_market;
 pub(crate) use sample_market::unique_name;

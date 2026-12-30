@@ -141,8 +141,8 @@ describe("panel system prompt", () => {
   it("distinguishes the Clip tool directory from a native request and the model copy from the source", () => {
     const clip = { ...ctx, clips: true };
     const hearing = { ...capabilities, audioIn: true };
-    const prompt = buildSystemPrompt(clip, { ...hearing, nativeToolCalling: true }, tools());
-    expect(prompt).toContain("lookup_tools");
+    const prompt = buildSystemPrompt(clip, { ...hearing, nativeToolCalling: true }, [...tools(), def("lookup_tools", "project")]);
+    expect(prompt).toContain('{"names":["edit"],"op":"transform_points.set_curve"}');
     expect(prompt).toContain("separate Undo entries");
     expect(prompt).not.toContain("transaction_commit is deferred");
     expect(prompt).toContain("inline_audio_format");
@@ -151,6 +151,7 @@ describe("panel system prompt", () => {
     expect(prompt).not.toContain("render_range(path,");
     const text = buildSystemPrompt(clip, { ...hearing, nativeToolCalling: false }, tools());
     expect(text).toContain("render_range(path,");
+    expect(text).not.toContain("lookup_tools");
     expect(buildSystemPrompt(clip, capabilities, [])).not.toContain("lookup_tools");
   });
 

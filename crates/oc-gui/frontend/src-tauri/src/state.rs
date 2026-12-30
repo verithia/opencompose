@@ -1194,6 +1194,7 @@ pub struct AppState {
     pub ab: crate::ab_audition::AbController,
     /// Serialises agent range renders without blocking the editor or UI render.
     pub range_render_lock: Mutex<()>,
+    pub(crate) trials: Mutex<crate::agent_tools::clips::trials::Trials>,
     pub(crate) eager: Arc<oc_engine::eager::EagerAuditions>,
     /// Serialises plugin instantiation so two loads do not race for the same module.
     pub plugin_load_lock: Mutex<()>,
@@ -1953,6 +1954,7 @@ impl AppState {
             preview_focus: crate::preview_focus::PreviewFocus::default(),
             patch_load: PatchLoadGate::default(),
             range_render_lock: Mutex::new(()),
+            trials: Mutex::default(),
             eager: Arc::clone(&eager),
             plugin_load_lock: Mutex::new(()),
             range_cache: Mutex::new(None),

@@ -340,6 +340,14 @@ impl Receipt {
         }
     }
 
+    pub(super) fn finish_transient(mut self, reply: Value) -> Result<Value> {
+        // A replay must never return trial audio or an expired preparation ID.
+        self.record.reply = Some(Error::ResultExpired.reply());
+        self.write_with_summary(false, Some(&reply))
+            .map_err(|_| Error::Indeterminate)?;
+        Ok(reply)
+    }
+
     pub fn finish(mut self, reply: Value) -> Result<Value> {
         let bytes = serde_json::to_vec(&reply).map_err(|_| Error::Indeterminate)?;
         if self.cacheable && bytes.len() > INLINE {

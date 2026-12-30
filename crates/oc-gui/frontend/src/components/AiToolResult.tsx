@@ -8,6 +8,7 @@ import { toolResultLabelKeys } from "../stores/locales/toolResultCopy";
 import { aiApi } from "../stores/api";
 import { store } from "../stores/project";
 import { previewAudioFile, type PreviewAudio } from "../stores/api";
+import { trialAlternative } from "../ai/activity";
 import { pcmPreviewWaveform } from "../utils/pcmPreviewWaveform";
 import { AiToolContent, CodeBlock } from "./AiToolContent";
 import { PreviewAudioPlayer } from "./PreviewAudioPlayer";
@@ -107,6 +108,10 @@ const fieldLabels: Readonly<Record<string, string>> = {
   true_peak_dbfs: "true peak",
   duration_beats: "beats",
   dsl_source: "DSL",
+  at: "position",
+  op: "operation",
+  selector: "selection",
+  trial_id: "trial ID",
 };
 
 function label(key: string): string {
@@ -1634,7 +1639,7 @@ function GenericTool(props: { name: string; value: RecordValue; args?: string })
   }
 }
 
-export function AiToolArguments(props: { content: string }) {
+export function AiToolArguments(props: { content: string; tool?: string }) {
   const [raw, setRaw] = createSignal(false);
   const object = createMemo(() => {
     try {
@@ -1650,7 +1655,10 @@ export function AiToolArguments(props: { content: string }) {
           <For each={Object.entries(object()!).filter(([key]) => !isCodeKey(key))}>{(entry) => (
             <div class="ai-tool-arg">
               <span class="ai-tool-arg-key">{label(entry[0])}</span>
-              <span class="ai-tool-arg-value">{cell(entry[1])}</span>
+              <span class="ai-tool-arg-value">{
+                props.tool === "trial_adopt" && entry[0] === "candidate"
+                  ? trialAlternative(entry[1]) ?? cell(entry[1]) : cell(entry[1])
+              }</span>
             </div>
           )}</For>
         </div>

@@ -123,3 +123,4 @@ project_path                             Saved conversation project-file field, 
 
 project_in_use                          An HTTP error kind, not an agent tool
 session_in_use                          An HTTP error kind, not an agent tool
+trial_id                                Temporary identifier shared by the four trial operations

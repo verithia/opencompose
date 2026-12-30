@@ -116,20 +116,26 @@ pub(crate) fn event_base(
                     &lane.lfo,
                 ),
             )?;
+            let mut next = 0;
             for point in &group.events {
-                append(
-                    &mut digest,
-                    &(
-                        point.source_start,
-                        point.project_start,
-                        lane.points.get(point.ordinal).ok_or_else(missing)?,
-                        event_line(
-                            source,
-                            reader,
-                            parsed.points.get(point.ordinal).ok_or_else(missing)?.id.0,
-                        )?,
-                    ),
-                )?;
+                append(&mut digest, &(point.source_start, point.project_start))?;
+                // A point move or outgoing curve edit also depends on the
+                // immediately adjacent endpoints, even outside the range.
+                let end = (point.ordinal + 2).min(lane.points.len());
+                for ordinal in next.max(point.ordinal.saturating_sub(1))..end {
+                    append(
+                        &mut digest,
+                        &(
+                            lane.points.get(ordinal).ok_or_else(missing)?,
+                            event_line(
+                                source,
+                                reader,
+                                parsed.points.get(ordinal).ok_or_else(missing)?.id.0,
+                            )?,
+                        ),
+                    )?;
+                }
+                next = end;
             }
         }
         _ => return Err(missing()),

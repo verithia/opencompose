@@ -523,6 +523,7 @@ impl CheckedProject<'_> {
                 purpose,
                 preview,
                 validated: self.validated && capabilities.is_unknown(),
+                reads: fill.as_deref_mut().map(|fill| &mut fill.automation),
             },
         )?;
         for (i, instance) in plan.instances.values().enumerate() {

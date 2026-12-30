@@ -23,6 +23,7 @@ const DEFAULT: &[ToolId] = &[
 #[serde(deny_unknown_fields)]
 struct Request {
     names: Vec<String>,
+    op: Option<String>,
 }
 
 struct Schema {
@@ -88,7 +89,7 @@ fn resident_edit(full: &ToolSpec) -> Option<ToolSpec> {
     Some(ToolSpec {
         name: full.name.clone(),
         description: format!(
-            "Apply ordered changes to selected events. For batch edits and {deferred} call lookup_tools with names=[\"edit\"] first."
+            "Apply ordered changes to selected events. For batch edits and {deferred} use lookup_tools with names=[\"edit\"] and optional op, e.g. move_range."
         ),
         parameters,
     })
@@ -98,6 +99,7 @@ pub(crate) struct Projection {
     persistent: Vec<Schema>,
     deferred: Vec<Schema>,
     recent: Vec<usize>,
+    focused: Option<Schema>,
 }
 
 impl Projection {
@@ -133,10 +135,10 @@ impl Projection {
             );
             persistent.push(Schema::new(ToolSpec {
                 name: LOOKUP.into(),
-                description: format!("Load 1–{WINDOW} operation schemas by exact name for the next request. Use the returned tools normally. Only the last {WINDOW} extra tools stay loaded in this turn. No operation is executed.\n{directory}"),
+                description: format!("Load 1–{WINDOW} operation schemas by exact name for the next request. Use the returned tools normally. Only the last {WINDOW} extra tools stay loaded in this turn. For one query or edit variant, pass one name and op such as move_range or transform_points.insert. The next successful lookup clears this focus. No operation is executed.\n{directory}"),
                 parameters: json!({
                     "type":"object","properties":{"names":{"type":"array","minItems":1,
-                        "maxItems":WINDOW,"items":{"type":"string"}}},
+                        "maxItems":WINDOW,"items":{"type":"string"}}, "op":{"type":"string"}},
                     "required":["names"],"additionalProperties":false
                 }),
             }));
@@ -145,6 +147,7 @@ impl Projection {
             persistent,
             deferred,
             recent: Vec::new(),
+            focused: None,
         }
     }
 
@@ -159,6 +162,12 @@ impl Projection {
                     .any(|&i| self.deferred[i].spec.name == entry.spec.name)
             })
             .chain(self.recent.iter().map(|&index| &self.deferred[index]))
+            .filter(|entry| {
+                self.focused
+                    .as_ref()
+                    .is_none_or(|one| one.spec.name != entry.spec.name)
+            })
+            .chain(self.focused.iter())
     }
 
     pub(super) fn tokens(&self) -> u64 {
@@ -198,6 +207,36 @@ impl Projection {
             return Err(invalid);
         }
         let request: Request = serde_json::from_value(args).map_err(|_| invalid)?;
+        if let Some(op) = request.op {
+            let [name] = request.names.as_slice() else {
+                return Err(invalid);
+            };
+            // Resolve against the offered set, even if an earlier lookup hid
+            // the compact form. No catalog-wide lookup can expand this grant.
+            let source = self
+                .deferred
+                .iter()
+                .chain(&self.persistent)
+                .find(|s| s.spec.name == *name)
+                .ok_or(invalid)?;
+            let one=tool_registry::operation::project(ToolId::parse(name).ok_or(invalid)?,&source.spec.parameters,&op)
+                .ok_or("Choose a query or edit operation. Qualify ambiguous names, e.g. batch.insert or transform_points.insert.")?;
+            let spec = ToolSpec {
+                name: name.clone(),
+                description: one.description,
+                parameters: one.schema,
+            };
+            let mut result = json!({"loaded":request.names,"op":op,"example":one.example});
+            if text_protocol {
+                result["tools"] = json!([{"name":spec.name,"description":spec.description,"inputSchema":spec.parameters}]);
+            }
+            self.recent.retain(|&i| self.deferred[i].spec.name != *name);
+            if self.recent.len() == WINDOW {
+                self.recent.remove(0);
+            }
+            self.focused = Some(Schema::new(spec));
+            return Ok(result);
+        }
         // Stage the complete request. An unavailable name must not evict
         // or install any other schema in a partially valid lookup.
         let mut next = self.recent.clone();
@@ -212,6 +251,7 @@ impl Projection {
             next.push(index);
         }
         next.drain(..next.len().saturating_sub(WINDOW));
+        self.focused = None;
         self.recent = next;
         let mut result = json!({"loaded": request.names});
         // Text-only adapters may not serialize native function declarations.
@@ -234,6 +274,41 @@ impl Projection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focused_lookup_is_temporary_and_preserves_the_grants_on_rejection() {
+        let mut deck = Projection::new(None, true);
+        let original = deck.specs();
+        let grants = deck.available_names();
+        let reply = deck
+            .lookup(json!({"names":["edit"],"op":"move_range"}), true)
+            .unwrap();
+        assert_eq!(reply["example"]["changes"][0]["op"], "move_range");
+        let spec = &reply["tools"][0];
+        assert_eq!(
+            spec["inputSchema"]["properties"]["changes"]["items"]["properties"]["op"]["enum"],
+            json!(["move_range"])
+        );
+        assert!(spec["inputSchema"].get("definitions").is_none());
+        let visible = deck.specs();
+        assert_eq!(visible.iter().filter(|s| s.name == "edit").count(), 1);
+        for bad in [
+            json!({"names":["edit"],"op":"insert"}),
+            json!({"names":["edit","query"],"op":"move_range"}),
+            json!({"names":["plugins_open_gui"],"op":"move_range"}),
+        ] {
+            assert!(deck.lookup(bad, false).is_err());
+            assert_eq!(visible, deck.specs());
+        }
+        let query = deck
+            .lookup(json!({"names":["query"],"op":"preset_check"}), false)
+            .unwrap();
+        assert!(query.get("tools").is_none());
+        assert!(query["example"].get("preset").is_some());
+        assert_eq!(grants, deck.available_names());
+        deck.lookup(json!({"names":["query"]}), false).unwrap();
+        assert_eq!(original, deck.specs());
+    }
 
     #[test]
     fn full_edit_schema_shadows_only_the_resident_copy_until_eviction() {

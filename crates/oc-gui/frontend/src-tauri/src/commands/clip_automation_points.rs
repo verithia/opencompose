@@ -12,11 +12,11 @@ use oc_dsl::{
     },
     position::{Position, PositionContext, parse_position},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 mod transform;
 
-pub(crate) use transform::{PointTransform, PointTransformStats};
+pub(crate) use transform::{PointReadback, PointTransform, PointTransformStats, adjacent_points};
 pub(super) use transform::{PreparedPointTransform, prepare_point_transform};
 
 #[derive(Deserialize)]
@@ -49,17 +49,35 @@ enum Change {
     },
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Shape {
-    #[serde(deserialize_with = "Deserialize::deserialize")]
+pub(crate) struct Shape {
+    /// Shape of the outgoing segment: linear, stairs, half_sine, smooth or exponential.
+    #[schemars(with = "Option<String>")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     curve: Option<Curve>,
+    /// Signed curvature for an exponential curve.
+    #[serde(skip_serializing_if = "Option::is_none")]
     curvature: Option<f64>,
+    /// Smooth curve blend from 0 to 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
     tension: Option<f64>,
+    /// Unit cubic control coordinates [x1, y1, x2, y2] in 0..=1.
+    #[schemars(with = "Option<[f64; 4]>")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     bezier: Option<Bezier>,
 }
 
 impl Shape {
+    fn from_point(point: &AutomationPoint) -> Self {
+        Self {
+            curve: point.curve,
+            curvature: point.curvature,
+            tension: point.tension,
+            bezier: point.bezier,
+        }
+    }
+
     fn validate(&self) -> Result<(), Issue> {
         let invalid = |message| Issue::refusal("clip.curve", message);
         if matches!(self.curve, Some(Curve::Bezier(_))) {
@@ -72,6 +90,21 @@ impl Shape {
                 ));
             }
             AutomationBezier::try_from(handles).map_err(invalid)?;
+        }
+        if let Some(curvature) = self.curvature
+            && (self.curve != Some(Curve::Exponential)
+                || !oc_device_schema::automation_curves::valid_curvature(curvature))
+        {
+            return Err(invalid(
+                "Curvature requires an exponential curve and a supported finite value.",
+            ));
+        }
+        if let Some(tension) = self.tension
+            && (self.curve != Some(Curve::Smooth) || !(0.0..=1.0).contains(&tension))
+        {
+            return Err(invalid(
+                "Tension requires a smooth curve and a value in 0..=1.",
+            ));
         }
         Ok(())
     }
@@ -156,7 +189,7 @@ fn delete_point(lane: &mut AutomationClip, at: usize) -> Result<(), Issue> {
     Ok(())
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct PointUpdate {
     position: Option<Position>,
     value: Option<Value>,

@@ -1080,6 +1080,46 @@
     "handler": "backend"
   },
   {
+    "name": "trial_prepare",
+    "area": "undo",
+    "mutation": false,
+    "approval": "automatic",
+    "panel": {
+      "enabled": true
+    },
+    "handler": "backend"
+  },
+  {
+    "name": "trial_compare",
+    "area": "undo",
+    "mutation": false,
+    "approval": "automatic",
+    "panel": {
+      "enabled": true
+    },
+    "handler": "backend"
+  },
+  {
+    "name": "trial_adopt",
+    "area": "undo",
+    "mutation": true,
+    "approval": "automatic",
+    "panel": {
+      "enabled": true
+    },
+    "handler": "backend"
+  },
+  {
+    "name": "trial_discard",
+    "area": "undo",
+    "mutation": false,
+    "approval": "automatic",
+    "panel": {
+      "enabled": true
+    },
+    "handler": "backend"
+  },
+  {
     "name": "sampler_assets",
     "area": "devices",
     "mutation": false,

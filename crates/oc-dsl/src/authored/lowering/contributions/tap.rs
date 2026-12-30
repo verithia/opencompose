@@ -10,6 +10,18 @@ pub enum TapPoint {
     PostFx,
 }
 
+impl TapPoint {
+    /// Number of authored insert slots upstream of the tap, including bypassed slots.
+    pub fn insert_count(self, total: usize) -> std::result::Result<usize, PrintError> {
+        match self {
+            Self::Source => Ok(0),
+            Self::PostFx => Ok(total),
+            Self::AfterInsert(n) if n.get() <= total => Ok(n.get()),
+            Self::AfterInsert(_) => Err(PrintError::Insert),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputTap {
     pub point: TapPoint,
@@ -131,12 +143,7 @@ pub(super) fn cut(
     count: usize,
     point: TapPoint,
 ) -> std::result::Result<(), PrintError> {
-    let keep = match point {
-        TapPoint::Source => 0,
-        TapPoint::PostFx => count,
-        TapPoint::AfterInsert(n) if n.get() <= count => n.get(),
-        TapPoint::AfterInsert(_) => return Err(PrintError::Insert),
-    };
+    let keep = point.insert_count(count)?;
     if bus.effects.len() < count {
         return Err(LowerError::InvalidProject.into());
     }

@@ -662,6 +662,11 @@ impl Client<'_> {
             commit.reply["result"] = result;
             return Ok(receipt.acknowledge(commit, true));
         }
+        let transient_trial = !batch
+            && calls
+                .first()
+                .and_then(policy::Call::identity)
+                .is_some_and(|id| matches!(id, ToolId::TrialPrepare | ToolId::TrialCompare));
         let operation = receipt.operation();
         let mut entries: Vec<_> = calls
             .iter()
@@ -728,6 +733,9 @@ impl Client<'_> {
             &entries,
             receipt.recovering,
         );
+        if transient_trial && reply["ok"] == true {
+            return receipt.finish_transient(reply);
+        }
         receipt.finish(reply)
     }
 
@@ -786,6 +794,19 @@ impl Client<'_> {
                     .to_owned()
             })
         };
+        if id.is_trial() {
+            return crate::agent_tools::clips::trials::dispatch(
+                self.state,
+                id,
+                args,
+                owner,
+                false,
+                Arc::clone(cancel),
+            )
+            .map_err(|issue| {
+                DispatchFailure::tool("trial", Some(issue.code.to_owned()), issue.message)
+            });
+        }
         match id {
             ToolId::MidiImportHandoff => {
                 use crate::tool_registry::arguments::ToolArguments;
@@ -1333,6 +1354,8 @@ impl Client<'_> {
                     "created_placements",
                     "created_clip_id",
                     "readback_selector",
+                    "trial_id",
+                    "candidate",
                 ] {
                     if let Some(value) = result.get_mut(key) {
                         receipt[key] = value.take();

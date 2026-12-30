@@ -50,7 +50,7 @@ mod dispatch_policy;
 mod edit_publication;
 mod http_activity;
 mod mutation_reply;
-mod project_clock_comparison;
+pub(crate) mod project_clock_comparison;
 mod window;
 use dispatch_policy::{DispatchOptions, InstallPolicy};
 pub(crate) use edit_publication::describe_edit;
@@ -1723,7 +1723,7 @@ pub(crate) fn dispatch_panel(
     args: &Value,
     caller: &str,
     toolsets: Option<&[String]>,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<crate::ai::agent_loop::Dispatched, String> {
     dispatch_with_policy(
         app,
@@ -3592,13 +3592,28 @@ fn dispatch_tool(
             });
         }
     };
+    if id.is_trial() {
+        let dispatched = crate::agent_tools::clips::trials::dispatch(
+            &state(app),
+            id,
+            args,
+            caller,
+            options.attach_changes,
+            options.cancel.cloned().unwrap_or_default(),
+        )
+        .map_err(|issue| ToolError::new(issue.code, issue.message))?;
+        return Ok(RoutedTool {
+            dispatched,
+            transaction_base: None,
+        });
+    }
     let dispatched = match crate::agent_tools::clips::dispatch_controlled(
         &state(app),
         id,
         args,
         caller,
         options.attach_changes,
-        options.cancel,
+        options.cancel.map(Arc::as_ref),
     ) {
         Some(result) => result,
         None => dispatch_builtin_tool(
@@ -3607,7 +3622,7 @@ fn dispatch_tool(
             args,
             caller,
             options.install_policy,
-            options.cancel,
+            options.cancel.map(Arc::as_ref),
         )?
         .into(),
     };
@@ -3678,9 +3693,13 @@ fn dispatch_builtin_tool(
     cancel: Option<&AtomicBool>,
 ) -> Result<Value, ToolError> {
     match id {
-        ToolId::ClipOperation | ToolId::ClipEdit | ToolId::ClipQuery => {
-            Err("Open a clip project first.".into())
-        }
+        ToolId::ClipOperation
+        | ToolId::ClipEdit
+        | ToolId::ClipQuery
+        | ToolId::TrialPrepare
+        | ToolId::TrialCompare
+        | ToolId::TrialAdopt
+        | ToolId::TrialDiscard => Err("Open a clip project first.".into()),
         ToolId::ListSkills | ToolId::ReadSkill => dispatch_skill(id, args)
             .ok_or_else(|| format!("No reference handler for '{}'", id.name()))?
             .map_err(ToolError::from),
@@ -7261,6 +7280,10 @@ providers:
             "transport_state",
             "transport_stop",
             "transport_unmute",
+            "trial_adopt",
+            "trial_compare",
+            "trial_discard",
+            "trial_prepare",
             "undo",
             "undo_history",
             "undo_state",

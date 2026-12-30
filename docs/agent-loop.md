@@ -8,9 +8,9 @@ panel additionally applies its exclusion policy; the range render, audition,
 analysis, compare, transaction and plugin program/state tools are enabled in
 the panel.
 
-The registry defines 133 MCP tools. The panel enables 105 of them and adds its
-local `edit_subtree`, `plan_update` and `ask_user` tools. Tool sets and the
-active workspace narrow that maximum of 108. See the [clip workflow](agent-surface.md#clip-projects)
+The panel enables catalog tools according to its policy and adds its local
+`edit_subtree`, `plan_update` and `ask_user` tools. Tool sets and the active
+workspace narrow the offered list. See the [clip workflow](agent-surface.md#clip-projects)
 and [terminal sessions](terminal-sessions.md#clip-mode-session-tools) for the
 authored clip operations (`project_insert`, `clip_operation`, `audio_reference_attach`,
 and scoped `project_edit`).
@@ -22,6 +22,10 @@ names. A failed lookup leaves the set unchanged. A successful lookup changes
 the next request and its context estimate together. The text protocol also
 returns the requested definitions in the result. The last four additional
 definitions stay available until the turn ends or newer lookups replace them.
+For a single `query` or `edit` variant, provide one name and `op`. The host
+projects the registry schema and reachable definitions for that variant and
+returns a validated example. The next successful lookup clears the variant
+focus. The same projection serves named terminal schema queries.
 
 The session records the full allowed set for change notices. Loading a schema
 never grants execution rights. The dispatcher checks each call, even when the
@@ -953,6 +957,24 @@ and a warning when it resamples. Set `allow_mismatch: false` to require equal
 sample rates and frame counts. Whole-file comparisons use that strict rule
 by default. Set `allow_mismatch: true` to allow conversion and compare the
 aligned overlap.
+
+### Private trials on a live Clip project
+
+A `trial_prepare` call stages two scoped batches from the checked parent.
+A trial belongs to the saved conversation and the current project
+installation. `trial_compare` renders from that parent using the [same
+synchronized tap](architecture.md#inspecting-a-signal) on each candidate.
+The tool returns the project-clock comparison and two level-matched excerpts.
+The model receives transient WAV excerpts in its delivery profile. The
+terminal reply carries the inline excerpts directly.
+
+The host checks the live document base, rate and media before adoption.
+`trial_adopt` uses the normal scoped publication path with the conversation's
+current permission and one Undo entry. `trial_discard` releases both staged
+candidates. Trial audio is transient and an expired trial requires fresh
+preparation. See [Compare alternatives from one
+parent](agent-surface.md#compare-alternatives-from-one-parent) for tool
+arguments and limits.
 
 ## 4. Transactions — one revision, one undo entry
 

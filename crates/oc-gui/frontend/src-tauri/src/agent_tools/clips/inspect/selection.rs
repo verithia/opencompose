@@ -2,7 +2,7 @@
 use super::super::{ClipInput, target_index_unavailable};
 use super::{Page, detail, label};
 use crate::{
-    commands::clip_local::{QueryArgs, QueryOp},
+    commands::clip_local::{QueryArgs, QueryOp, adjacent_points},
     state::clip_document::{
         Issue,
         selector::{ResolvedRoot, Selector},
@@ -11,6 +11,9 @@ use crate::{
 use oc_dsl::authored::{ClipContent, ClipDefinition};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+
+mod receivers;
+pub(in crate::agent_tools::clips) use receivers::ReceiverRead;
 
 fn add_take_fields(
     row: &mut Value,
@@ -78,8 +81,10 @@ pub(in crate::agent_tools::clips) fn check_base(
 pub(in crate::agent_tools::clips) fn read(
     input: &ClipInput,
     args: QueryArgs,
+    receiver_read: Option<ReceiverRead<'_>>,
 ) -> Result<Value, Issue> {
     let offset = args.offset.unwrap_or(0);
+    let route_epoch = receiver_read.as_ref().map(ReceiverRead::epoch);
     // Revision fixes source order. Bind the next ordinal to this projection,
     // so a cursor from another range cannot silently skip its first events.
     let cursor = |index: usize| -> Result<String, Issue> {
@@ -93,6 +98,8 @@ pub(in crate::agent_tools::clips) fn read(
                 input.stamp.epoch,
                 &args.op,
                 &args.selector,
+                &args.at,
+                route_epoch,
                 args.resolved,
                 index,
             ),
@@ -115,6 +122,22 @@ pub(in crate::agent_tools::clips) fn read(
         more: false,
         rows: Vec::new(),
     };
+    let finish = |page: Page, matched, details: Option<Value>| -> Result<Value, Issue> {
+        let next = page.more.then(|| offset + page.rows.len());
+        let mut result = json!({"document_start":input.stamp.document_start,"revision":input.stamp.revision,
+            "content_epoch":input.stamp.epoch,"matched":matched,"items":page.rows,"next_offset":next});
+        if let Some(next) = next {
+            result["next_cursor"] = json!(cursor(next)?);
+        }
+        if let Some(Value::Object(details)) = details {
+            result.as_object_mut().unwrap().extend(details);
+        }
+        Ok(result)
+    };
+    if let Some(receiver_read) = receiver_read {
+        let (count, details) = receiver_read.read(input, &args, &mut page)?;
+        return finish(page, count, Some(details));
+    }
     if matches!(args.op, QueryOp::Declaration) {
         if offset != 0 {
             return Err(Issue::refusal(
@@ -157,7 +180,11 @@ pub(in crate::agent_tools::clips) fn read(
     let missing = target_index_unavailable;
     let mut event_base = None;
     let count = match args.op {
-        QueryOp::Declaration | QueryOp::PresetCheck | QueryOp::PresetLibrary => {
+        QueryOp::Declaration
+        | QueryOp::PresetCheck
+        | QueryOp::PresetLibrary
+        | QueryOp::EffectiveAutomation
+        | QueryOp::IncomingRoutes => {
             unreachable!("checked on the borrowed document")
         }
         QueryOp::Form => {
@@ -196,20 +223,20 @@ pub(in crate::agent_tools::clips) fn read(
                 let track = &project.tracks[item.row];
                 let placement = &track.placements[item.slot];
                 page.push(|| {
-                    let mut row = json!({
-                        "track_id": item.track, "track": label(&track.name),
-                        "placement_id": item.placement, "name": placement.name.as_deref().map(label),
-                        "clip_id": clip.id, "clip": label(&clip.name),
-                        "start_q": item.start.to_string(), "end_q": item.end.to_string(),
-                        "continues_from_left": item.start < item.clipped_start,
-                        "continues_to_right": item.clipped_end < item.end,
-                        "clipped_start_q": item.clipped_start.to_string(),
-                        "clipped_end_q": item.clipped_end.to_string(),
-                        "pass": item.pass, "pass_count": item.pass_count
-                    });
-                    add_take_fields(&mut row, project, placement, track.muted, clip);
-                    row
+                let mut row = json!({
+                    "track_id": item.track, "track": label(&track.name),
+                    "placement_id": item.placement, "name": placement.name.as_deref().map(label),
+                    "clip_id": clip.id, "clip": label(&clip.name),
+                    "start_q": item.start.to_string(), "end_q": item.end.to_string(),
+                    "continues_from_left": item.start < item.clipped_start,
+                    "continues_to_right": item.clipped_end < item.end,
+                    "clipped_start_q": item.clipped_start.to_string(),
+                    "clipped_end_q": item.clipped_end.to_string(),
+                    "pass": item.pass, "pass_count": item.pass_count
                 });
+                add_take_fields(&mut row, project, placement, track.muted, clip);
+                row
+            });
             }
             rows.len()
         }
@@ -252,42 +279,40 @@ pub(in crate::agent_tools::clips) fn read(
                         .and_then(|s| s.text(reader.text()))
                         .ok_or_else(missing)?;
                     page.push(|| {
-                        let mut row=json!({"clip_id":live.id,"instrument_id":group.instrument,"uses":uses,"index":event.ordinal});
-                        row[if group.instrument.is_some(){"event_id"}else{"point_id"}]=json!(id);
-                        if let Some(at)=group.occurrence{
-                            row["placement_id"]=json!(at.placement);
-                            row["pass"]=json!(at.pass);
-                            row["track_id"]=json!(at.track);
-                            if args.resolved{
-                                row["pass_start_q"]=json!(at.start.to_string());
-                                row["pass_end_q"]=json!(at.end.to_string());
-                                row["clip_origin_q"]=json!(at.origin.to_string());
-                            }
-                        }
+                    let mut row=json!({"clip_id":live.id,"instrument_id":group.instrument,"uses":uses,"index":event.ordinal});
+                    row[if group.instrument.is_some(){"event_id"}else{"point_id"}]=json!(id);
+                    if let Some(at)=group.occurrence{
+                        row["placement_id"]=json!(at.placement);
+                        row["pass"]=json!(at.pass);
+                        row["track_id"]=json!(at.track);
                         if args.resolved{
-                            row["start_q"]=json!(event.source_start.to_string());
-                            row["end_q"]=json!(event.source_end.map(|q|q.to_string()));
-                            row["written_project_start_q"]=json!(event.written_project_start.map(|q|q.to_string()));
-                            row["project_start_q"]=json!(event.project_start.map(|q|q.to_string()));
-                            row["project_end_q"]=json!(event.project_end.map(|q|q.to_string()));
+                            row["pass_start_q"]=json!(at.start.to_string());
+                            row["pass_end_q"]=json!(at.end.to_string());
+                            row["clip_origin_q"]=json!(at.origin.to_string());
                         }
-                        detail(row,"dsl",&line)
-                    });
+                    }
+                    if args.resolved{
+                        row["start_q"]=json!(event.source_start.to_string());
+                        row["end_q"]=json!(event.source_end.map(|q|q.to_string()));
+                        row["written_project_start_q"]=json!(event.written_project_start.map(|q|q.to_string()));
+                        row["project_start_q"]=json!(event.project_start.map(|q|q.to_string()));
+                            row["project_end_q"]=json!(event.project_end.map(|q|q.to_string()));
+                            if let ClipContent::Automation(lane) = &live.content {
+                                row["neighbors"] = json!(adjacent_points(lane, event.ordinal));
+                            }
+                    }
+                    detail(row,"dsl",&line)
+                });
                 }
             }
             groups.iter().map(|group| group.events.len()).sum()
         }
     };
-    let mut result = json!({"document_start":input.stamp.document_start,"revision":input.stamp.revision,
-        "content_epoch":input.stamp.epoch,"matched":count,"items":page.rows,
-        "next_offset":page.more.then(||offset+page.rows.len())});
-    if page.more {
-        result["next_cursor"] = json!(cursor(offset + page.rows.len())?);
-    }
-    if let Some(base) = event_base {
-        result["event_base"] = json!(base);
-    }
-    Ok(result)
+    finish(
+        page,
+        count,
+        event_base.map(|base| json!({"event_base": base})),
+    )
 }
 
 fn form(
@@ -398,6 +423,37 @@ mod tests {
         state::{AppState, clip_document::Candidate},
         tool_registry::ToolId,
     };
+
+    #[test]
+    fn incoming_route_continuations_reuse_the_checked_receiver_scan() {
+        use crate::state::clip_document::inspection::ROUTE_WALKS;
+        let state = AppState::new();
+        let source =
+            "@bus receiver\n@bus first | routes: [receiver]\n@bus second | routes: [receiver]\n";
+        let candidate = Candidate::parse(source.into()).unwrap();
+        {
+            let mut inner = state.lock_inner();
+            inner.dsl_source = candidate.source;
+            inner.authored = Some(candidate.document);
+        }
+        let query = |args: Value| {
+            crate::agent_tools::clips::dispatch(&state, ToolId::ClipQuery, &args, "agent").unwrap()
+        };
+        let before = ROUTE_WALKS.get();
+        let page = query(json!({"op":"incoming_routes", "selector":"bus(receiver)", "limit":1}));
+        assert_eq!(page["matched"], 2, "{page}");
+        let next = query(
+            json!({"op":"incoming_routes", "selector":"bus(receiver)", "limit":1,
+            "cursor":page["next_cursor"],"offset":page["next_offset"],"document_start":page["document_start"],
+            "expected_revision":page["revision"],"expected_content_epoch":page["content_epoch"]}),
+        );
+        assert_eq!(next["matched"], 2, "{next}");
+        assert_ne!(
+            page["items"][0]["source"]["bus_id"],
+            next["items"][0]["source"]["bus_id"]
+        );
+        assert_eq!(ROUTE_WALKS.get(), before + 1);
+    }
 
     #[test]
     fn unused_clip_pages_count_muted_references_and_keep_definition_order() {

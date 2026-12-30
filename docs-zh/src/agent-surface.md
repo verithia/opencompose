@@ -53,7 +53,7 @@ agent_api::dispatch  ◄──  POST /call, POST /mcp tools/call, panel calls
 
 要排查哪个环节改变了音色，可以给同一段演奏选择不同的取音点。`placement(a).instrument(lead).tap(source)` 取摆放增益之后、输出效果器之前的信号。`.tap(fx1)` 取第一个效果器之后的信号，`.tap(post_fx)` 取整条效果器链之后、声像和推子之前的信号。鼓组的第二个输出可以写成 `placement(a).instrument(kit).out(out2).tap(post_fx)`。只允许选择一条明确的演奏或总线，不能同时要求分轨或干声。用 `clip_evidence.signal_selector` 核对取音点。要分析单独渲染的音频，可以同时启用 `float_wav` 和 `retain_audio`，再传入返回的 `source_render`。
 
-`bus(room).tap(source).range(0s,2s)` 取总线的输入总和。`bus(room).tap(post_fx).range(0s,2s)` 取总线推子之前的处理结果。Bounce 可以显式指定 `.tap(post_fx)`，打印会补偿处理延迟。只想听中间某个效果器的输出时，请用 `audition_range` 或 `render_range`。
+`bus(room).tap(source).range(0s,2s)` 取总线的输入总和。`bus(room).tap(post_fx).range(0s,2s)` 取总线推子之前的处理结果。Bounce 打印会补偿处理延迟。要只试听某个效果器之后的信号，可用 `audition_range` 或 `render_range`。
 
 要单独听一条总线的返回信号，可以给 `audition_range` 或 `render_range` 传入选择器 `bus(room).range(0s,2s)`。取样点在总线推子之后，侧链输入会保留。宿主沿用同步捕获的延迟补偿和工程导出采样率。工程未指定采样率时使用设备采样率。刻意加入的延时和回声会保留。试听副本可以降低采样率。要比较时序，请使用同一次同步捕获的音频引用。
 
@@ -75,7 +75,7 @@ AI 助手、`/call` 和 MCP 共用同一套编辑回执。提交后可用顶层�
 
 ## 工具目录 {#the-catalog}
 
-<!-- tool-registry: mcp=133 panel=105 -->
+<!-- tool-registry: mcp=137 panel=109 -->
 
 工具目录中每个 MCP 工具对应一条记录。内置 AI 助手另外增加三个本地工具，它们的处理函数在智能体循环中，不在 `dispatch` 中：
 
@@ -183,6 +183,11 @@ AI 助手排除以下工具：
 
 用默认的 `onset` 模式选中已有事件。要只编辑某一遍播放，可指定 `placement(a).pass(2).instrument(voice).range(5:1,5:2)`，需要隔离时在该项加上 `make_unique: true`。此时选择器使用工程时间，写入的每行事件仍须明确标出乐段内的位置，换算后必须落在所选区间内。自动化关键帧用 `transform_points` 编辑。
 
+用 `query` 检查单个接收端的自动化和输入。
+
+- `{"op":"effective_automation","selector":"bus(room)","at":"2:1"}` 返回在该工程位置生效的自动化写入。一起读取 `target_value.value` 和 `target_value.domain`，这里的值是运行时平滑和调制之前的目标值。支持 `master`、总线和摆放上的指定乐器，例如 `placement(a).instrument(voice)`。无法求值时，查看返回状态和工程的播放诊断。
+- `{"op":"incoming_routes","selector":"bus(room)"}` 返回总线或主输出的直接输入，包括侧链检测信号。要查询摆放上的侧链输入，可选中该摆放，也可再指定乐器。并行路由拥有不同的 `index`。回执会标记隐含的主输出路由，并列出发送取音点和显式的发送量与声像。翻页时沿用相同的接收端和查询参数。
+
 替换乐器前，用 `query` 查询 `{"op":"preset_check","selector":"clip(line).instrument(voice)","preset":"preset(keys)"}`。这一步只比较一个候选预置，不修改工程。返回 `needs_mapping` 时，先核对缺少的鼓垫、变化的 MIDI 音高和目标鼓垫。长列表要检查截断标记。工程有变化时重新查询。
 
 在批次里用 `{"op":"randomize_preset","selector":"preset(keys)","seed":42}` 随机调整 OpenSynth 音色。初始音色和种子相同时，结果相同。用 `{"op":"macro_learn","selector":"preset(keys)","macro_index":1,"control":"filter.cutoff"}` 绑定宏，编号为 1–8。每个预置在同一批次只能调整一次。重复学习同一映射会解除绑定，重试前先查看 `macro_results`。目标不支持或矩阵已满时，预置保持不变。
@@ -214,7 +219,9 @@ AI 助手排除以下工具：
 保存乐段工程后，可以在工程批次里单独提交一项音频写入操作。沿用当前修订号、文档起点和内容版本。
 
 - `{"op":"consolidate","selector":"track(Hits).range(1,4)"}` 按起点选取同轨的采样摆放，合并时保留完整重复和中间的空隙。
-- `{"op":"bounce","selector":"placement(key)"}` 将选中的摆放渲染到新轨，只静音原摆放。也可以选择音轨。支持采样乐段、独立的 OpenSynth 声部、直接引用音频文件的内置采样器，以及使用分层采样的鼓组。任一分层文件缺失都会阻止渲染。默认包含释音，设置 `cut_exactly: true` 会在最后一个摆放末尾截断。支持渲染主输出的内置插入效果器。查看 `print.includes_port_inserts` 可确认是否已包含插入效果，避免重复处理。效果前发送需要保留干声。插入效果器的侧链、外部插件、外部状态文件和 SFZ 依赖可能阻止渲染。
+- `{"op":"bounce","selector":"placement(key)"}` 将选中的摆放渲染到新轨，只静音原摆放。也可以选择音轨。支持采样乐段、独立的 OpenSynth 声部、直接引用音频文件的内置采样器，以及使用分层采样的鼓组。任一分层文件缺失都会阻止渲染。默认包含释音，设置 `cut_exactly: true` 会在最后一个摆放末尾截断。支持渲染主输出的内置插入效果器。查看 `print.includes_port_inserts` 确认文件是否已包含插入效果。插入效果器的侧链、外部插件、外部状态文件和 SFZ 依赖可能阻止渲染。
+
+要在更早的位置 Bounce，请选择主输出上只有一个乐器的完整摆放。`.tap(source)` 取摆放增益之后、插入效果之前的信号，`.tap(fx1)` 则包含第一个插入效果。生成的总线接管之后的插入效果以及原有声像、推子和发送，使剩余效果只处理一次。查看回执中的 `print.tap`、`print.insert_bus` 和 `print.remaining_inserts`。在效果器链中间取音时，若原输出还有效果前发送，就无法提供所需的干声。源信号取音可以在保留剩余效果的同时继续提供干声发送。
 
 两种操作都在推子前取音，保留原有的输出混音和路由。输出设置不同的声部需要分别处理。静音、编组、录音条次、显式输出端口或相关乐段自动化可能阻止写入。一次最多选择 256 个摆放，生成的双声道 32 位浮点音频上限为 128 MiB。
 先用 `dry_run` 查看 `print` 里的摆放、帧数、采样率和尾音时长。提交后 `print.file` 返回 `media/` 下的相对路径。撤销恢复原编排，保留文件供重做使用。比较前后波形时请使用相同采样率的同步浮点分轨。普通试听可能采用设备采样率。
@@ -264,9 +271,21 @@ AI 助手排除以下工具：
 
 空区间不会自动产生关键点。要显式添加一个点，在 `changes` 中填写 `{"op":"insert","position":"2q","value":"35%"}`。位置相对于乐段起点，省略 `@`。用秒数定位时应选择具体的摆放实例。新增点必须落在所选区间内，含起点、不含终点。要添加右侧边界点，可以扩大选区或直接选择整个乐段。插入后重新查询关键点 ID。
 
+移动已有关键点时，传入 `{"op":"move","point_id":42,"position":"3/2q"}`，新位置需落在选区内并保持在相邻点之间。用 `{"op":"set_curve","point_id":42,"shape":{"curve":"smooth","tension":0.5}}` 设置从此点开始的曲线。`shape: {}` 清除该点的覆盖设置。贝塞尔曲线用 `shape.bezier` 传入四个单位坐标 `[x1,y1,x2,y2]`，控制点需按从左到右的顺序排列。同一次编辑可移动关键点并调整曲线。`transform.point_neighborhoods` 显示变更前后该点与相邻点的信息，最多列出八组。`point_neighborhoods_truncated` 为真时，请重新查询自动化乐段。
+
 编辑共享的 `clip(...)` 会影响它的全部实例。不带区间或 `.pass(n)` 的 `placement(...)` 选中整个实例，跨多个重复播放段匹配到同一条源码事件时只改一次。用 `.pass(n)` 只改其中一遍。更窄的工程区间必须限定到一遍播放和一个事件序列。编辑需要拆分实例或复制乐段时，用 `make_unique: true` 明确授权。提交后，用回执中的乐段和实例编号查询新的事件或关键帧编号。没有匹配项的编辑会返回 `clip.empty`。`dry_run: true` 会校验同一个请求并报告预期改动，工程和撤销记录保持原样。
 
 单独修改摆放实例后，如果回执中有 `transform.readback_selector`，可把它直接传给新的事件查询，获取修改后的事件或关键点编号。拆分重复段后，原来的第二遍可能已经独立成一个实例。例如，`placement(153).instrument("voice").range(5:1,7:1)`。只有乐段或摆放实例可以指定 `.instrument(...)`，区间或段落写在最后。
+
+### 在同一工程版本上比较方案 {#compare-alternatives-from-one-parent}
+
+在已保存的乐段工程对话中，用 `project_get` 或 `project_dsl` 读取当前 `base`，然后将它连同 `a`、`b` 两个数组传给 `trial_prepare`。数组采用 `edit` 批次中 `changes` 的声明操作格式，每个方案至少包含一项，两组共计最多 16 项。两个方案都从同一个当前工程版本开始。保存回执中的 `trial_id`。
+
+调用 `trial_compare` 时带上该 ID，按工程秒数指定 `start` 和 `end`。试听区间最多八秒，需位于工程前 120 秒内。默认取音点为 `master`。`track(Keys)` 取该轨道行的输出，`bus(room)` 取处理后的总线返回，`detector(bus(room).fx1.sidechain1)` 取汇总后的侧链检测输入。读取 `comparison` 查看按原生帧对齐的测量结果，读取 `listening` 获取响度匹配的两段 WAV。试听文件默认使用 24 kHz 立体声，也可用 `channel` 和 `clip_sample_rate` 更改交付格式。
+
+试听后，单独调用 `trial_adopt`。传入 ID、`candidate: "a"` 或 `candidate: "b"`，以及当前 `expected_revision`。宿主核对工程版本、媒体和编辑权限，将选中的方案写成一条撤销记录。要结束试验并保留当前工程与历史，调用 `trial_discard` 并传入该 ID。
+
+每个当前打开的工程只能保留一组试验，十分钟后过期。每份工程源码最多 512 KiB，每次试验最多支持 32 行音轨、32 条物理渲染轨和共计不超过 32 MiB 的 32 个 WAV 文件。通过工程目录内的相对路径引用 WAV，使用状态可独立重建的内置乐器和最高 48 kHz 的原生采样率。宿主会核对取音点、采样率、音乐时钟和渲染设置。工程或媒体发生变化后请重新准备试验。无法验证设备、输入或取音点时，宿主会拒绝比较。试听片段只在本次调用中交付。可参考[终端示例](../terminal-sessions.html#compare-alternatives-from-one-parent)。
 
 ## 工具集 {#toolsets}
 
@@ -274,9 +293,11 @@ AI 助手排除以下工具：
 
 内置工具集划分了 AI 助手的全部工具，所以每个工具都能被用到。`~/.opencompose/ai/toolsets.json` 可以添加你自己的工具集，但不能重新定义内置 id。如果该文件损坏，AI 助手仍会使用内置工具集正常打开，并记录这个问题。选择只能缩小策略范围：被排除的工具即使出现在某个工具集中，也仍然被排除。
 
-面板中常驻的 `edit` 参数说明包括单个音高、事件行、力度缩放和自动化关键点。调用 `lookup_tools` 并传入 `{"names":["edit"]}` 可加载完整的乐句变换和批量编辑参数。完整说明在本轮结束或被另外四个工具替换后收起。权限和参数校验始终不变，终端查询始终返回完整说明。
+面板中常驻的 `edit` 参数说明包括单个音高、事件行、力度缩放和自动化关键点。调用 `lookup_tools` 并传入 `{"names":["edit"]}` 可加载完整的乐句变换和批量编辑参数。完整说明在本轮结束或被另外四个工具替换后收起。权限和参数校验始终不变。
 
 在乐段工程中，助手每轮默认载入已获准的 `query`、`edit`、`project_extract`、`edit_subtree`、`project_insert` 和 `audition_range` 的参数说明。长结果可以用 `read_toolcall` 分页读取。其他可用工具按类别列在 `lookup_tools` 中。传入 `{"names":["audio_compare"]}` 后，下一次请求就会带上比较工具的参数说明。实际比较仍需单独调用。
+
+要查看某一项操作，可调用 `lookup_tools` 并传入 `{"names":["edit"],"op":"transform_points.insert"}`，或传入 `{"names":["query"],"op":"effective_automation"}`。结果包含 `example`，下一次发给模型的请求会附上该操作的参数说明。下一次查找成功后退出这项聚焦。用当前查询中的 ID 和校验字段替换示例里的值。操作名有歧义时，请写成 `batch.insert` 或 `transform_points.insert`。在终端中可以用 `session schema edit --op transform_points.insert` 获取同样的说明，省略 `--op` 则获取整个工具的说明。
 
 在同一个配置文件中设置 `clip_resident` 并重启应用，可以更改每轮常驻的工具。例如 `{"version":1,"clip_resident":["query","edit"]}` 只预先载入这两项，且仍受已选工具集限制。空数组表示所有工程工具均按需载入。省略该字段可恢复默认设置。配置文件最大为 1 MiB。
 

@@ -25,6 +25,7 @@ mod midi;
 mod native_archive;
 mod placement_transport;
 mod recent;
+mod trials;
 
 const CLIPS: &str = include_str!("../../../../src/ai/clip-example.ocp");
 const SCORE: &str = "@ocp \"0.1.0\"\n@project \"Score\"\n  tempo: 120\n";

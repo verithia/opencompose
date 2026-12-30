@@ -12,6 +12,7 @@ consumes the JSON. The guide reflects the current host, project kind and edit
 policy. Regular status polls omit it. Run discovery again if you need it.
 Use the directory in the guide to find available operations by family.
 Read `session schema NAME` for the arguments of an unfamiliar tool.
+For one `query` or `edit` operation, use `session schema NAME --op OP`.
 For the full inventory, run `session tools` and use entries with
 `available: true`. The terminal client chooses which schemas to load.
 
@@ -216,8 +217,12 @@ replace the example's `changes` array with
 The host applies both changes to every match, including later pages.
 
 For timing changes and seeded variation see [the edit operations](agent-surface.md).
-The terminal returns the full schema for `edit`. If an authored project
-has an unsupported playback feature, check `playback_gap` for its owner,
+Use `session schema edit --op transform_points.insert` for the schema and
+example for inserting one automation point. `session schema query --op
+incoming_routes` returns the arguments for inspecting one receiver. Read the
+example from `.tool.example` and the schema from `.tool.inputSchema`. Omit
+`--op` for the full definition. If an authored project has an unsupported
+playback feature, check `playback_gap` for its owner,
 form and explanation, alongside `playback_gap_code`. A successful edit
 can preserve an existing playback limitation. Verify the sound separately.
 
@@ -575,9 +580,16 @@ returned `source_render` to analysis. For an audition, prefer its
 `native_reference` over the lower-rate clip. When you audition with a
 selector, both the receipt and each native audio page carry the address
 in `clock.signal_selector`. Two taps can have identical samples and distinct
-references. Independent reads do not grant a synchronized comparison clock. Bounce accepts `.tap(post_fx)`
-for a complete supported placement or row. It rejects earlier cuts because
-reinsertion would drop the rest of the chain.
+references. Use a synchronized capture when comparing signals on the
+project clock.
+
+Bounce defaults to `.tap(post_fx)` for supported complete placements. Use
+`placement(a).tap(source)` to print before output inserts or
+`placement(a).tap(fx1)` to print through the first insert. Earlier cuts
+require one placement on a supported main output and carry the remaining
+inserts and sends on a live bus. A cut after an insert can be refused when
+an output also sends the dry signal. Check `print.tap`, `print.insert_bus`
+and `print.remaining_inserts` before committing your dry run.
 
 For synchronized float WAV captures the declared export sample rate takes
 precedence over the device rate. Set `retain_tracks` to up to 16 distinct
@@ -629,6 +641,51 @@ case the receipt includes `playback_gap_code` and a bounded `playback_gap`
 explanation for the final revision. Its `owner` and `form` identify the
 unsupported feature when known. Intermediate batch steps are omitted.
 Absence of a gap does not guarantee that media or plug-ins are available.
+
+## Compare alternatives from one parent
+
+In a saved Clip conversation, prepare two independent batches against the
+same current `base`. This example uses the `session` helper and the `line`
+clip from the earlier example project. Each candidate changes the written
+pitches of the same instrument by a different interval.
+
+```sh
+base=$(session call project_dsl --id ab-base <<< '{}' | jq -c .result.base)
+trial=$(jq -n --argjson base "$base" '{
+  $base,
+  a:[{op:"transform_notes", selector:"clip(line).instrument(voice)",
+      changes:[{op:"transpose", semitones:2}]}],
+  b:[{op:"transform_notes", selector:"clip(line).instrument(voice)",
+      changes:[{op:"transpose", semitones:5}]}]
+}' | session call trial_prepare --id ab-prepare)
+trial_id=$(jq -r .result.trial_id <<< "$trial")
+comparison=$(jq -n --arg trial_id "$trial_id" '{
+  $trial_id, tap:"master", start:0, end:2
+}' | session call trial_compare --id ab-compare)
+```
+
+The reply contains aligned measurements in `.result.comparison` and the two
+WAV excerpts in `.result.listening.reference_audio` and
+`.result.listening.candidate_audio`. Read the excerpts from this reply. A
+replay of a successful prepare or compare returns `result_expired`. A trial
+uses the same verified tap and clock for both candidates. Preparation and
+comparison leave the project, its file and its Undo history intact.
+
+Choose a candidate and submit the adoption in its own request. Reuse the
+parent revision from the preparation receipt while the project is unchanged.
+
+```sh
+jq -n --arg trial_id "$trial_id" \
+  --argjson expected_revision "$(jq .revision <<< "$trial")" \
+  '{$trial_id, candidate:"b", $expected_revision}' |
+  session call trial_adopt --id ab-adopt
+```
+
+To abandon the alternatives, call `trial_discard` with `trial_id`. Adoption
+requires the session's current edit permission and records one Undo entry.
+If the project or its media changes, read the new parent and prepare again.
+For supported taps, devices and limits see
+[Compare alternatives from one parent](agent-surface.md#compare-alternatives-from-one-parent).
 
 ## Attach to an open desktop
 

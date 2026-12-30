@@ -1,5 +1,6 @@
 import type { I18nKey } from "../stores/i18n";
 import type { Project } from "../types/project";
+import { trialAlternative } from "./activity";
 
 /**
  * What the approval card shows about one destructive call. The loop decides
@@ -36,6 +37,10 @@ export function approvalTarget(tool: string, args: Record<string, unknown>, proj
       return project.name;
     case "project_open":
       return name(args.path);
+    case "edit":
+      return name(args.selector);
+    case "trial_adopt":
+      return trialAlternative(args.candidate);
     default:
       // Every other DSL-modifying call names the subtree or object it touches in
       // one of these fields; a call that names nothing keeps the generic line.

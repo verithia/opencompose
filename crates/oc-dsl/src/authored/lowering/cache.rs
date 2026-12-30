@@ -15,6 +15,7 @@ pub struct LoweringCache {
     rows: Arc<BTreeMap<TrackId, Arc<ScheduleRow>>>,
     clock: Option<Arc<ProjectClockSpec>>,
     validation: crate::validator::ScoreValidation,
+    automation: Arc<lanes::ReadIndex>,
 }
 
 impl LoweringCache {
@@ -25,6 +26,10 @@ impl LoweringCache {
 
     pub fn is_empty(&self) -> bool {
         self.fragments.is_empty()
+    }
+
+    pub(in crate::authored) fn automation(&self, owner: AutomationReadOwner) -> &[AutomationRead] {
+        self.automation.get(&owner).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -237,6 +242,7 @@ pub(in crate::authored) struct Refill<'a> {
     pub(super) next: BTreeMap<PerformanceId, Arc<Fragment>>,
     pub(super) rows: BTreeMap<TrackId, Arc<ScheduleRow>>,
     validation: crate::validator::ScoreValidation,
+    pub(super) automation: lanes::ReadIndex,
 }
 
 impl<'a> Refill<'a> {
@@ -255,6 +261,7 @@ impl<'a> Refill<'a> {
             next: BTreeMap::new(),
             rows: BTreeMap::new(),
             validation: Default::default(),
+            automation: Default::default(),
         }
     }
 
@@ -265,6 +272,7 @@ impl<'a> Refill<'a> {
             rows: Arc::new(self.rows),
             clock: Some(self.clock),
             validation: self.validation,
+            automation: Arc::new(self.automation),
         }
     }
 

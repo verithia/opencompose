@@ -1,10 +1,76 @@
 //! Inline and shared clip declarations and the placements that use them.
 
 use oc_dsl::authored::{self, ClipContent, OutputSelector, PlacedContent, Project, TrackRow};
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    sync::{Arc, OnceLock},
+use oc_dsl::authored::{
+    InstrumentId,
+    preview::{
+        IncomingSourceSlot, IncomingTarget, MAX_PREVIEW_ITEMS, Node, PreviewError, RouteRef,
+        visit_incoming,
+    },
 };
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    sync::{Arc, Mutex, OnceLock},
+};
+
+#[derive(Debug, Default)]
+pub(crate) struct Cache {
+    pub(super) targets: OnceLock<TargetIndex>,
+    incoming: Mutex<VecDeque<RoutePage>>,
+}
+
+type Inputs = Arc<[(IncomingSourceSlot, RouteRef)]>;
+
+#[derive(Debug)]
+struct RoutePage {
+    receiver: (Node, Option<InstrumentId>),
+    facts: (u32, u64),
+    inputs: Inputs,
+}
+
+impl Cache {
+    /// Keep a small set of receiver views on this document. Their coordinates
+    /// borrow the source on each page; names and route text remain on the owner.
+    pub(crate) fn incoming(
+        &self,
+        project: &Project,
+        facts: &super::RouteFactsRead,
+        receiver: IncomingTarget<'_>,
+    ) -> Result<Inputs, PreviewError> {
+        let mut pages = self
+            .incoming
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let key = receiver.key();
+        let epoch = facts.read_epoch();
+        if let Some(index) = pages
+            .iter()
+            .position(|page| page.receiver == key && page.facts == epoch)
+        {
+            let page = pages.remove(index).unwrap();
+            let inputs = Arc::clone(&page.inputs);
+            pages.push_back(page);
+            return Ok(inputs);
+        }
+        #[cfg(test)]
+        ROUTE_WALKS.set(ROUTE_WALKS.get() + 1);
+        let mut inputs = Vec::new();
+        visit_incoming(project, facts.capabilities(), receiver, |source, route| {
+            inputs.push((source, route));
+        })?;
+        let inputs: Inputs = inputs.into();
+        let mut count = pages.iter().map(|page| page.inputs.len()).sum::<usize>();
+        while pages.len() >= 2 || count + inputs.len() > MAX_PREVIEW_ITEMS {
+            count -= pages.pop_front().unwrap().inputs.len();
+        }
+        pages.push_back(RoutePage {
+            receiver: key,
+            facts: epoch,
+            inputs: Arc::clone(&inputs),
+        });
+        Ok(inputs)
+    }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -12,6 +78,7 @@ thread_local! {
     pub(crate) static CLIP_USE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static DETAIL_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static BEFORE_INDEX_BUILD: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    pub(crate) static ROUTE_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) struct Count {
@@ -276,25 +343,26 @@ pub(crate) struct IndexedTarget {
 /// Only the project and its cache are needed for index creation off the lock.
 pub(crate) struct TargetInput {
     project: Option<Project>,
-    index: Arc<OnceLock<TargetIndex>>,
+    cache: Arc<Cache>,
 }
 
 impl TargetInput {
     pub(crate) fn capture(document: &super::ClipDocument) -> Self {
         Self {
             project: document
-                .inspection_targets
+                .inspection
+                .targets
                 .get()
                 .is_none()
                 .then(|| document.project.clone()),
-            index: Arc::clone(&document.inspection_targets),
+            cache: Arc::clone(&document.inspection),
         }
     }
 
     pub(crate) fn index(&self) -> Option<&TargetIndex> {
         match self.project.as_ref() {
-            Some(project) => Some(self.index.get_or_init(|| TargetIndex::new(project))),
-            None => self.index.get(),
+            Some(project) => Some(self.cache.targets.get_or_init(|| TargetIndex::new(project))),
+            None => self.cache.targets.get(),
         }
     }
 }

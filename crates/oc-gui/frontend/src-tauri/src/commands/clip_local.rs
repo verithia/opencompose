@@ -6,8 +6,10 @@ pub(crate) mod fixture;
 pub(crate) mod range_write;
 mod takes;
 
+pub(crate) use super::clip_automation_points::adjacent_points;
+
 use super::{
-    clip_automation_points::{self, PointTransform, PointTransformStats},
+    clip_automation_points::{self, PointReadback, PointTransform, PointTransformStats},
     clip_notes::{self, EventTransform, TransformStats},
     clip_scoped::{self, pass, target},
 };
@@ -38,6 +40,8 @@ pub(crate) enum QueryOp {
     PresetCheck,
     PresetLibrary,
     Form,
+    EffectiveAutomation,
+    IncomingRoutes,
 }
 
 #[derive(Debug, serde::Deserialize, JsonSchema)]
@@ -137,7 +141,7 @@ pub(crate) enum DeclarationChange {
     },
     /// Use alone in a batch. Print compatible whole sample placements on track(name).range(a,b) to one project WAV. Keep gaps and the common output mix live.
     Consolidate { selector: String },
-    /// Print whole placements at their common pre-fader output onto a new track. Mute only the originals. Use alone. Include release unless cut_exactly is true.
+    /// Print whole placements before the fader onto a new track and mute the originals. For one placement with one source, append .tap(source) or .tap(fx1) to print earlier and keep the remaining inserts live. Use alone. Include release unless cut_exactly is true.
     Bounce {
         selector: String,
         #[serde(default)]
@@ -286,15 +290,17 @@ typed_arguments! {
     pub(crate) struct QueryArgs => ClipQuery {
         #[schemars(schema_with="query_op")]
         pub op: QueryOp,
-        /// For example track(Keys).range(5:1,7:1,overlap) or placement(first).pass(2).instrument(voice). Selection uses [start,end) and defaults to onset. Use project with unused_clips or form. For one form declaration use header, section(name) or marker(name).
+        /// For example track(Keys).range(5:1,7:1,overlap) or placement(first).pass(2).instrument(voice). Selection uses [start,end) and defaults to onset. Use project with unused_clips or form. For one form declaration use header, section(name) or marker(name). Use bus(name), master or placement(name).instrument(name) for effective_automation and incoming_routes.
         pub selector: String,
+        /// Exact project position for effective_automation, such as 2:1 or 4q. Use without @.
+        pub at: Option<String>,
         /// Only for preset_check. Compare preset(name) against the selected clip or placement instrument.
         pub preset: Option<String>,
         /// Only for preset_library. Choose a workspace-relative .ocp file.
         pub source_project: Option<String>,
         /// Only for preset_library. Echo the source_sha256 from the first page on later reads.
         pub source_sha256: Option<String>,
-        /// Include exact source and project times in quarters for events.
+        /// Include exact source and project times in quarters and adjacent automation anchors for events.
         #[serde(default)]
         pub resolved: bool,
         /// Echo next_cursor with next_offset and the same query and read guards.
@@ -343,6 +349,8 @@ pub(crate) struct TransformSummary {
     created_placements: Vec<PlacementId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     readback_selector: Option<String>,
+    #[serde(flatten)]
+    point_readback: PointReadback,
 }
 pub(crate) struct Staged {
     pub candidate: Option<Candidate>,
@@ -403,51 +411,20 @@ impl EditArgs {
         document: &ClipDocument,
         source: &str,
         stale: bool,
-        mut check_declaration: impl FnMut(&str, (u64, u64, u64), &str, bool, bool) -> Result<(), Issue>,
+        check_declaration: impl FnMut(&str, (u64, u64, u64), &str, bool, bool) -> Result<(), Issue>,
     ) -> Result<(), Issue> {
-        let witness = |change: &DeclarationChange| {
-            change.event_witness().is_some() || change.declaration_witness().is_some()
-        };
-        if !stale && !changes.iter().any(witness) {
-            return Ok(());
-        }
-        let stamp = (
-            self.document_start,
-            self.expected_revision.0,
-            self.expected_content_epoch,
-        );
-        for change in changes {
-            match (change.event_witness(), change.declaration_witness()) {
-                (Some((selector, expected)), None) => {
-                    let resolved = Selector::parse(selector)?.resolve(document)?;
-                    if matches!(change, DeclarationChange::Replace { .. })
-                        && !range_write::is_local(&resolved)
-                    {
-                        return Err(Issue::refusal(
-                            "clip.scope",
-                            "Use declaration_base for a whole declaration.",
-                        ));
-                    }
-                    check_event_base(
-                        document,
-                        source,
-                        selector,
-                        (expected, stamp),
-                        &resolved.events()?,
-                    )?;
-                }
-                (None, Some((selector, expected, insert))) => {
-                    check_declaration(selector, stamp, expected, insert, stale)?;
-                }
-                _ => {
-                    return Err(Issue::refusal(
-                        "clip.stale",
-                        "Pass one matching query witness on each operation in a guarded batch.",
-                    ));
-                }
-            }
-        }
-        Ok(())
+        check_batch_base(
+            changes,
+            document,
+            source,
+            (
+                self.document_start,
+                self.expected_revision.0,
+                self.expected_content_epoch,
+            ),
+            stale,
+            check_declaration,
+        )
     }
 
     pub(crate) fn stage(&self, document: &mut ClipDocument, source: &str) -> Result<Staged, Issue> {
@@ -491,7 +468,9 @@ impl EditArgs {
         } else {
             let session = document.session.as_ref().ok_or_else(target)?;
             let project = std::mem::take(&mut document.project);
-            let apply = move |p: &mut _, id, ids: &mut _| prepared.apply(p, id, ids);
+            let apply = |p: &mut _, id, ids: &mut _| {
+                prepared.apply(p, id, ids, Some(&mut summary.point_readback))
+            };
             if let Some(request) = request {
                 let edited =
                     pass::stage(project, session, source, request, apply)?.ok_or_else(target)?;
@@ -545,10 +524,11 @@ impl Prepared {
         project: &mut Project,
         id: ClipId,
         ids: &mut clip_scoped::Ids,
+        point_readback: Option<&mut PointReadback>,
     ) -> Result<(), Issue> {
         match self {
             Self::Notes(op) => op.apply(project, id, ids),
-            Self::Points(op, origin) => op.apply(project, id, ids, origin),
+            Self::Points(op, origin) => op.apply(project, id, ids, origin, point_readback),
         }
     }
 }
@@ -638,6 +618,19 @@ fn prepare(
         .iter()
         .map(|event| (event.ordinal, event.source_start))
         .collect::<Vec<_>>();
+    if whole
+        && matches!(&changes, Transform::Points(items) if items.iter().any(|change| matches!(change, PointTransform::Move { .. })))
+        && group.occurrence.is_some()
+        && resolved
+            .placements()?
+            .first()
+            .is_some_and(|item| item.pass_count > 1)
+    {
+        return Err(Issue::refusal(
+            "clip.ambiguous",
+            "Select one placement pass to move an automation point in a repeat.",
+        ));
+    }
     for other in matches {
         if !whole || group.clip != other.clip || group.instrument != other.instrument {
             return Err(Issue::refusal(
@@ -682,7 +675,9 @@ fn prepare(
         }
         (Transform::Points(changes), None) => {
             for change in changes {
-                if let PointTransform::Insert { position, .. } = change {
+                if let PointTransform::Insert { position, .. }
+                | PointTransform::Move { position, .. } = change
+                {
                     resolved.check_new_onset(group.occurrence, position)?;
                 }
             }
@@ -697,7 +692,7 @@ fn prepare(
         _ => {
             return Err(Issue::refusal(
                 "clip.arguments",
-                "Use transform_notes with note changes or transform_points with point values.",
+                "Use transform_notes with note changes or transform_points with automation point changes.",
             ));
         }
     };
@@ -710,6 +705,7 @@ fn prepare(
         placement: None,
         created_placements: Vec::new(),
         readback_selector: None,
+        point_readback: PointReadback::default(),
     };
 
     let request = group.occurrence.map(|occurrence| pass::Request {
@@ -763,6 +759,54 @@ pub(crate) fn has_query_base(args: &serde_json::Value) -> bool {
         });
     }
     args["event_base"].is_string()
+}
+
+pub(crate) fn check_batch_base(
+    changes: &[DeclarationChange],
+    document: &ClipDocument,
+    source: &str,
+    stamp: (u64, u64, u64),
+    stale: bool,
+    mut check_declaration: impl FnMut(&str, (u64, u64, u64), &str, bool, bool) -> Result<(), Issue>,
+) -> Result<(), Issue> {
+    let witness = |change: &DeclarationChange| {
+        change.event_witness().is_some() || change.declaration_witness().is_some()
+    };
+    if !stale && !changes.iter().any(witness) {
+        return Ok(());
+    }
+    for change in changes {
+        match (change.event_witness(), change.declaration_witness()) {
+            (Some((selector, expected)), None) => {
+                let resolved = Selector::parse(selector)?.resolve(document)?;
+                if matches!(change, DeclarationChange::Replace { .. })
+                    && !range_write::is_local(&resolved)
+                {
+                    return Err(Issue::refusal(
+                        "clip.scope",
+                        "Use declaration_base for a whole declaration.",
+                    ));
+                }
+                check_event_base(
+                    document,
+                    source,
+                    selector,
+                    (expected, stamp),
+                    &resolved.events()?,
+                )?;
+            }
+            (None, Some((selector, expected, insert))) => {
+                check_declaration(selector, stamp, expected, insert, stale)?;
+            }
+            _ => {
+                return Err(Issue::refusal(
+                    "clip.stale",
+                    "Pass one matching query witness on each operation in a guarded batch.",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl DeclarationChange {
@@ -894,7 +938,7 @@ impl DeclarationChange {
                 source,
                 summary.original_clip,
                 request,
-                move |p, id, ids| prepared.apply(p, id, ids),
+                move |p, id, ids| prepared.apply(p, id, ids, None),
             )?
         } else {
             Default::default()

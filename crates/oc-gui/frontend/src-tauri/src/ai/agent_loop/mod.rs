@@ -1250,6 +1250,13 @@ impl<H: Host> Turn<'_, H> {
         if self.independent && matches!(name, "transaction_begin" | "transaction_commit") {
             return self.explicit_transaction(call, args, ran).await;
         }
+        if name == "trial_adopt" && self.explicit_batch {
+            return Ok(Ran {
+                result: json!({"ok":false,"code":"trial.busy","error":"Close the explicit batch before adopting a trial."}),
+                failed: true,
+                ..ran
+            });
+        }
         if gate.modifies
             && !transaction
             && let Err(refusal) = self.open_batch().await
@@ -1262,7 +1269,7 @@ impl<H: Host> Turn<'_, H> {
         }
         if matches!(
             name,
-            "audition_range" | "audition_clip_source" | "audio_compare"
+            "audition_range" | "audition_clip_source" | "audio_compare" | "trial_compare"
         ) {
             self.spec.audio = self.host.listening_shape(self.spec.audio);
         }
@@ -1800,7 +1807,7 @@ impl<H: Host> Turn<'_, H> {
             (Some(audio), Some(_)) => deliveries.push(audio),
             (None, _) => {}
         }
-        if name == "audio_compare" && self.spec.audio.is_some() {
+        if matches!(name, "audio_compare" | "trial_compare") && self.spec.audio.is_some() {
             deliveries.extend(wire::delivered_comparison(&result));
         }
         deliveries.extend(rows);
@@ -2069,7 +2076,13 @@ fn shape_audio(
         None if paired => {
             shaped.insert("listen".into(), json!(false));
         }
-        Some(shape) if paired || name == "audition_range" || name == "audition_clip_source" => {
+        Some(shape)
+            if paired
+                || matches!(
+                    name,
+                    "audition_range" | "audition_clip_source" | "trial_compare"
+                ) =>
+        {
             let default = if shape.channels == 2 {
                 "stereo"
             } else {
