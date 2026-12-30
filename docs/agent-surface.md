@@ -178,7 +178,10 @@ edits the open document.
 2. Choose a `path` from the targets. The supported kinds are `clip`,
    `placement`, `instrument`, `preset`, `effect`, `track` and `bus`.
    `project_extract` takes this path, for example `clip:2` when the current
-   ID is 2. Use `project_insert` to append or insert new top-level definitions
+   ID is 2. The extract includes the final inline comment. Keep it on
+   its original line when adding children. Separate comment lines after
+   the declaration stay outside the edit.
+   Use `project_insert` to append or insert new top-level definitions
    without rewriting `project`; it returns the newly allocated target IDs. Use
    `project` only for a complete replacement.
 3. Use [`query` and `edit`](#local-queries-and-edits) to inspect and transform

@@ -328,7 +328,16 @@ pub(in crate::agent_tools::clips) fn declarations(
         warnings.extend(patches.warnings);
         pending.extend(patches.added);
     }
-    let eol = std::cell::LazyCell::new(|| splice::newline(source));
+    let eol = std::cell::LazyCell::new(|| {
+        document
+            .session
+            .as_ref()
+            .and_then(|session| session.readback(source))
+            .map_or_else(
+                || splice::newline(source),
+                authored::OwnedEditSession::newline,
+            )
+    });
     let mut replacements = HashMap::new();
     for (index, mut region) in owners {
         match &changes[index] {
@@ -342,9 +351,9 @@ pub(in crate::agent_tools::clips) fn declarations(
                     return checked_receipt(next, created, 0, macro_results);
                 }
                 let lowered = lower_region(document, &region, dsl, &pending)?;
-                let text = replacement_text(source, &mut region.bytes, &lowered.source)?;
+                let text = replacement_text(source, &mut region.bytes, &lowered.source, *eol)?;
                 replacements.insert(region.bytes.clone(), (region.slot, region.id));
-                edits.push((region.bytes, text.to_owned()));
+                edits.push((region.bytes, text.into_owned()));
                 pending.extend(lowered.declarations);
             }
             DeclarationChange::RandomizePreset { seed, .. } => {
