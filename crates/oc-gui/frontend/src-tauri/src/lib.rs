@@ -346,7 +346,7 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             commands::network_diagnose,
             commands::network_save,
             commands::network_test,
-            commands::clear_sample_cache,
+            commands::review_project_media,
             commands::clear_clip_pcm_cache,
             commands::remove_project_data,
             commands::clear_audition_archive,

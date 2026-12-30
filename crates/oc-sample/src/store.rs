@@ -36,7 +36,7 @@ pub const INDEX_SCHEMA: &str = "opencompose.samples.v1";
 pub const SIDECAR_SCHEMA: &str = "opencompose.sample.v1";
 /// Name of the receipt index inside a sample directory.
 pub const INDEX_FILE: &str = "index.json";
-const MAX_INDEX_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_INDEX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_VERSION_ATTEMPTS: u64 = 4_096;
 /// Maximum encoded provenance per portable sample.
 pub const MAX_SIDECAR_BYTES: usize = 64 * 1024;
@@ -135,7 +135,15 @@ impl SampleStore {
             Err(ReadError::Io(_, message)) => return Err(SampleError::failed(message)),
         };
         let bytes = file.read().map_err(SampleError::failed)?;
-        let index: Index = serde_json::from_slice(&bytes).map_err(|error| {
+        Self::decode_receipts(&path, &bytes)
+    }
+
+    /// Decode an index already read from a pinned project directory.
+    pub fn decode_receipts(path: &Path, bytes: &[u8]) -> Result<Vec<SampleReceipt>, SampleError> {
+        if bytes.len() > MAX_INDEX_BYTES {
+            return Err(index_too_large());
+        }
+        let index: Index = serde_json::from_slice(bytes).map_err(|error| {
             SampleError::failed(format!(
                 "invalid sample index '{}': {error}",
                 path.display()

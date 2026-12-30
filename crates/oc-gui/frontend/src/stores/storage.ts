@@ -56,19 +56,27 @@ async function clearClipPcmCache(): Promise<void> {
   }
 }
 
-/** Delete the open project's sample cache and adopt the new counts. */
-async function clearSamples(): Promise<boolean> {
+/** A review belongs to one project, media kind and set of file identities. */
+async function reviewMedia(
+  kind: api.CleanupKind,
+  confirm: (preview: api.CleanupPreview) => Promise<boolean>,
+): Promise<void> {
+  if (clearing()) return;
   setClearing(true);
+  setError(null);
+  setStatus(null);
   try {
-    const next = await api.clearSampleCache();
-    if (!isReport(next)) throw new Error("the backend answered without storage counts");
-    setReport(next);
-    setError(null);
+    const preview = await api.reviewProjectMedia(kind);
+    if (preview.files === 0) {
+      setStatus("media-empty");
+      return;
+    }
+    if (!preview.review || !await confirm(preview)) return;
+    await api.reviewProjectMedia(kind, preview.review);
     setStatus("cleared");
-    return true;
+    if (kind === "samples") await scan("samples");
   } catch (failure) {
     setError(String(failure));
-    return false;
   } finally {
     setClearing(false);
   }
@@ -209,7 +217,7 @@ export const storageStore = {
   error,
   status,
   load,
-  clearSamples,
+  reviewMedia,
   clearClipPcmCache,
   clearAuditions,
   clearOldSessionHistory,

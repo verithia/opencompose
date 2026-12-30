@@ -155,14 +155,13 @@ export function StoragePage(props: {
     if (confirmed) await storageStore.clearClipPcmCache();
   };
 
-  /** Clears the sample cache only after the operator accepts the loss. */
-  const clearSamples = async () => {
-    const confirmed = await ask(
-      i18n.t("preferences.storage.clearSamplesConfirm"),
-      { title: i18n.t("preferences.storage.clear"), kind: "warning" },
-    );
-    if (confirmed) await storageStore.clearSamples();
-  };
+  const reviewMedia = (kind: "samples" | "prints") =>
+    storageStore.reviewMedia(kind, ({ files, bytes }) => ask(
+      i18n.t(kind === "prints"
+        ? "preferences.storage.clearPrintsConfirm"
+        : "preferences.storage.clearSamplesConfirm", { files, size: bytesText(bytes) }),
+      { title: i18n.t("preferences.storage.delete"), kind: "warning" },
+    ));
 
   return (
     <>
@@ -596,9 +595,20 @@ export function StoragePage(props: {
                           class="toolbar-btn text-btn preferences-clear-samples"
                           disabled={storageStore.clearing() || loaded().samples.files === 0}
                           {...useTooltip(() => i18n.t("preferences.storage.clearHint"))}
-                          onClick={() => void clearSamples()}
+                          onClick={() => void reviewMedia("samples")}
                         >{i18n.t("preferences.storage.clear")}</button>
                       </div>
+                      <div class="preferences-path-row">
+                        <button
+                          type="button"
+                          class="toolbar-btn text-btn preferences-review-prints"
+                          disabled={storageStore.clearing()}
+                          onClick={() => void reviewMedia("prints")}
+                        >{i18n.t("preferences.storage.reviewPrints")}</button>
+                      </div>
+                      <Show when={storageStore.status() === "media-empty"}>
+                        <p class="preferences-hint" role="status">{i18n.t("preferences.storage.mediaEmpty")}</p>
+                      </Show>
                     </>
                   )}
                 </Show>

@@ -76,14 +76,14 @@ function mockStorage(initial: StorageReport = report()) {
   cleared = false;
   clearedAuditions = false;
   clearedHistory = false;
-  invokeMock.mockImplementation(async (cmd: string) => {
+  invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
     if (cmd === "storage_report") return initial;
-    if (cmd === "clear_sample_cache") {
-      cleared = true;
-      return {
-        ...initial,
-        samples: { ...initial.samples, files: 0, bytes: 0 },
-      };
+    if (cmd === "review_project_media") {
+      if (args?.confirmation === "checked") cleared = true;
+      return { files: 3, bytes: 1024, review: "checked" };
+    }
+    if (cmd === "storage_scan" && args?.section === "samples") {
+      return { ...initial.samples, files: 0, bytes: 0 };
     }
     if (cmd === "clear_audition_archive") {
       clearedAuditions = true;
@@ -268,12 +268,50 @@ describe("the Storage page", () => {
     fireEvent.click(container.querySelector(".preferences-clear-samples")!);
     await vi.waitFor(() => expect(askDialogMock).toHaveBeenCalled());
     expect(askDialogMock.mock.calls[0][0]).toBe(
-      i18n.t("preferences.storage.clearSamplesConfirm"),
+      i18n.t("preferences.storage.clearSamplesConfirm", { files: 3, size: "1.0 KiB" }),
     );
     expect(cleared).toBe(false);
     expect(
-      invokeMock.mock.calls.some(([command]) => command === "clear_sample_cache"),
+      invokeMock.mock.calls.some(([command, args]) => command === "review_project_media" && !!args?.confirmation),
     ).toBe(false);
+  });
+
+  it("does not ask for confirmation when there are no candidates", async () => {
+    const { container } = await renderPage();
+    invokeMock.mockResolvedValueOnce({ files: 0, bytes: 0, review: "empty" });
+    fireEvent.click(container.querySelector(".preferences-review-prints")!);
+    await vi.waitFor(() => expect(container.textContent).toContain(i18n.t("preferences.storage.mediaEmpty")));
+    expect(askDialogMock).not.toHaveBeenCalled();
+    expect(cleared).toBe(false);
+  });
+
+  it("reports a stale confirmation without retrying the deletion", async () => {
+    const { container } = await renderPage();
+    askDialogMock.mockResolvedValueOnce(true);
+    invokeMock.mockResolvedValueOnce({ files: 3, bytes: 1024, review: "old" })
+      .mockRejectedValueOnce(new Error("Review unused files again."));
+    fireEvent.click(container.querySelector(".preferences-clear-samples")!);
+    await vi.waitFor(() => expect(container.querySelector(".preferences-error")?.textContent)
+      .toContain("Review unused files again."));
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "review_project_media")).toHaveLength(2);
+    expect(storageStore.clearing()).toBe(false);
+    expect(cleared).toBe(false);
+  });
+
+  it("reviews generated prints separately and submits only the confirmed review", async () => {
+    askDialogMock.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const { container } = await renderPage();
+    const review = container.querySelector<HTMLButtonElement>(".preferences-review-prints")!;
+    fireEvent.click(review);
+    await vi.waitFor(() => expect(askDialogMock).toHaveBeenCalledTimes(1));
+    expectInvoked("review_project_media", { kind: "prints", confirmation: null });
+    expect(askDialogMock.mock.calls[0][0]).toBe(
+      i18n.t("preferences.storage.clearPrintsConfirm", { files: 3, size: "1.0 KiB" }),
+    );
+    expect(cleared).toBe(false);
+    fireEvent.click(review);
+    await vi.waitFor(() => expectInvoked("review_project_media", { kind: "prints", confirmation: "checked" }));
+    expect(invokeMock).not.toHaveBeenCalledWith("storage_scan", { section: "samples" });
   });
 
   it("clears old conversation history after confirming", async () => {

@@ -1,9 +1,7 @@
-//! The Storage page: what this build keeps on disk, and the one safe deletion.
-//!
-//! Every count is read from the filesystem, so the page reports what is there
-//! rather than what a project claims to use. The clear action deletes files
-//! inside the open project's `media/samples` directory only; it never walks
-//! outside it and never touches the project file.
+//! Storage reports and explicit, separately confirmed cleanup actions.
+//! Only the open project can authorize a project media review.
+mod cleanup;
+pub use cleanup::*;
 
 use std::path::{Path, PathBuf};
 
@@ -300,7 +298,16 @@ fn samples_report_at(dir: Option<&Path>) -> SampleStorage {
             bytes: 0,
         };
     };
-    let (files, bytes) = dir_usage(dir, 0);
+    let (files, bytes) = if dir
+        .parent()
+        .and_then(crate::project_ownership::open_directory_handle)
+        .is_some()
+        && crate::project_ownership::open_directory_handle(dir).is_some()
+    {
+        dir_usage(dir, 0)
+    } else {
+        (0, 0)
+    };
     SampleStorage {
         dir: Some(dir.display().to_string()),
         files,
@@ -593,34 +600,6 @@ pub async fn clear_clip_pcm_cache() -> Result<ClipPcmStorage, String> {
         Ok(clip_pcm_report())
     })
     .await
-}
-
-/// Delete the open project's sample cache and report what is left.
-#[tauri::command]
-pub fn clear_sample_cache(state: State<AppState>) -> Result<StorageReport, String> {
-    let Some(dir) = samples_dir(&state) else {
-        return Err(
-            "Save the project first: its media folder lives beside the project file.".into(),
-        );
-    };
-    match std::fs::read_dir(&dir) {
-        Ok(entries) => {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let removed = if path.is_dir() {
-                    std::fs::remove_dir_all(&path)
-                } else {
-                    std::fs::remove_file(&path)
-                };
-                if let Err(error) = removed {
-                    return Err(format!("cannot remove '{}': {error}", path.display()));
-                }
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("cannot read '{}': {error}", dir.display())),
-    }
-    Ok(report(&state))
 }
 
 /// Delete every archived audition file, referenced or not, and report what is
