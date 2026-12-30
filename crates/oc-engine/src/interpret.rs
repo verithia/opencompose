@@ -194,6 +194,7 @@ fn try_interpret_with_setup(
     let mut settings = settings.clone();
     settings.mpe = project.properties.mpe;
     let mut events = Vec::new();
+    let mut curve_keys = std::collections::HashSet::new();
     let mut pitch_budget = automation::pitch_lanes::PitchBudget::default();
     let clock = oc_dsl::timing::ProjectClock::new(&project.properties)?;
     let project_swing = project.properties.swing;
@@ -231,6 +232,7 @@ fn try_interpret_with_setup(
             profile: &profile,
         };
         let curved = curve_pitches(track, project);
+        curve_keys.extend(curved.iter().map(|&note| (track_idx, note)));
 
         let preset = track
             .preset
@@ -465,12 +467,12 @@ fn try_interpret_with_setup(
         eprintln!("{dump}");
     }
 
-    // Curve events need native per-note expression, never silent GM fallback.
-    let curve_tracks: std::collections::HashSet<_> = events
+    // Both release ownership and pitch curves require a native receiver.
+    let native_tracks: std::collections::HashSet<_> = events
         .iter()
         .filter_map(|e| matches!(&e.event, MidiMessage::NativeVoice(_)).then_some(e.track_index))
         .collect();
-    for ti in &curve_tracks {
+    for ti in &native_tracks {
         let native = project.tracks[*ti]
             .preset
             .as_ref()
@@ -490,7 +492,11 @@ fn try_interpret_with_setup(
                 ..
             }) = e.event
             {
-                Some((e.track_index, channel, note))
+                curve_keys.contains(&(e.track_index, note)).then_some((
+                    e.track_index,
+                    channel,
+                    note,
+                ))
             } else {
                 None
             }
@@ -500,7 +506,7 @@ fn try_interpret_with_setup(
     // here are keyswitches, triggers or drum hits, which pitch alone cannot name.
     for e in events
         .iter()
-        .filter(|e| curve_tracks.contains(&e.track_index))
+        .filter(|e| native_tracks.contains(&e.track_index))
     {
         match e.event {
             MidiMessage::NoteOn { channel, note, .. } => {

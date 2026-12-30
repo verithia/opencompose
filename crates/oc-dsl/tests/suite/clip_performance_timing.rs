@@ -73,12 +73,28 @@ fn authored_swing_refuses_unrepresentable_windows_and_checks_shifted_ownership()
             "{events} in {placement}",
         );
     };
-    check(
-        66,
+    let shifted = song(
+        "@project\n  swing: 66%",
         "@0.5q A4 0.2q\n    @0.75q A4 0.2q",
         "[0q - 1q]",
-        PlaybackGap::OverlappingKey,
+        "",
     );
+    let score = parse(&shifted).unwrap().lower().unwrap();
+    assert_eq!(
+        score.tracks[0].phrases[0].identified_notes.as_slice(),
+        [true, true]
+    );
+    let hosted = shifted.replace(
+        r#"source: builtin, plugin: "builtin.open_synth""#,
+        r#"source: clap, plugin: "instrument""#,
+    );
+    assert!(matches!(
+        parse(&hosted).unwrap().lower(),
+        Err(LowerError::NotYetPlayable {
+            form: PlaybackGap::OverlappingKey,
+            ..
+        })
+    ));
     check(33, "@0 A4 0.5q", "[0.5q - 1q]", PlaybackGap::SwingWindow);
     check(
         66,

@@ -6005,7 +6005,7 @@ impl OpenSynth {
             voice.release_with(damping, now_frame, sample_rate as f64);
         }
         if let Some(player) = &mut self.sample_player {
-            player.note_off(channel, note);
+            player.note_off_owned(channel, note, id);
         }
         if !self
             .voices

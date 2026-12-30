@@ -387,7 +387,7 @@ fn dormant_detector_has_identity_without_a_live_receiver() {
 #[test]
 fn failed_full_performance_cannot_publish_a_partial_map() {
     let doc = parse(
-        r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+        r#"@preset p | source: clap, plugin: "instrument"
 @clip a
   - x | preset: p, routes: []
     @0 A4 h

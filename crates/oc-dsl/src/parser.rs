@@ -4288,6 +4288,7 @@ fn parse_phrase(pair: Pair, env: &ParseEnv) -> Result<Phrase, ParseError> {
     check_gliss_successors(&events, &positions, "phrase")?;
 
     Ok(Phrase {
+        identified_notes: Default::default(),
         name,
         playlist_lane,
         time_range,

@@ -67,6 +67,7 @@ impl Project {
                 mix: MixState::default(),
                 effects: Vec::new(),
                 phrases: vec![Phrase {
+                    identified_notes: Default::default(),
                     name: phrase_name.into(),
                     playlist_lane: None,
                     time_range: Some(TimeRange {
@@ -2029,6 +2030,10 @@ impl EffectType {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct Phrase {
+    /// Per-event release ownership derived from clip playback spans. Empty
+    /// unless two notes overlap on one key. Not part of authored clip DSL.
+    #[serde(default, skip_serializing_if = "EventList::is_empty")]
+    pub identified_notes: EventList<bool>,
     pub name: String,
     /// One-based playlist row, independent of the instrument track.
     #[serde(default, skip_serializing_if = "Option::is_none")]

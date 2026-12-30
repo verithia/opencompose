@@ -2038,6 +2038,7 @@ fn multi_block_remove_is_one_undo_step_and_restores_everything() {
     let mut inner = test_state();
     let mut keys = make_track("keys");
     keys.phrases.push(ast::Phrase {
+        identified_notes: Default::default(),
         playlist_lane: None,
         name: "main".into(),
         time_range: Some(ast::TimeRange {
@@ -2051,6 +2052,7 @@ fn multi_block_remove_is_one_undo_step_and_restores_everything() {
         channel: None,
     });
     keys.phrases.push(ast::Phrase {
+        identified_notes: Default::default(),
         playlist_lane: None,
         name: "intro".into(),
         time_range: Some(ast::TimeRange {

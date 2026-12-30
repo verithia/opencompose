@@ -250,7 +250,12 @@ pub(super) fn interpret_phrase(
 
         for segment in segments {
             let note = segment.pitch.to_midi();
-            let identified = curved.contains(&note);
+            let identified = curved.contains(&note)
+                || phrase
+                    .identified_notes
+                    .get(note_ordinal)
+                    .copied()
+                    .unwrap_or(false);
             let abs_beat = phrase_offset
                 + note_event.start_beat
                 + arpeggio_offsets[note_ordinal]

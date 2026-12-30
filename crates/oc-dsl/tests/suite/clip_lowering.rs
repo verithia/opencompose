@@ -851,7 +851,7 @@ fn separate_controlled_placements_keep_independent_sustain_streams() {
 
 #[test]
 fn disconnected_voice_keeps_its_schedule_and_automation_but_emits_no_notes() {
-    let source = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+    let source = r#"@preset p | source: clap, plugin: "instrument"
 @clip a
   - x | preset: p, routes: []
     @0 A4 h
@@ -1499,4 +1499,32 @@ fn unsupported_receiver_and_duplicate_control_writes_cannot_disappear() {
             ..
         })
     ));
+}
+
+#[test]
+fn native_release_ownership_does_not_escape_to_midi_or_mono() {
+    let source = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip a
+  - x | preset: p
+    @0 [C4 E4] h
+    @1 C4 q
+@track t
+  clip: a [0 - 2]"#;
+    let doc = parse(source).unwrap();
+    let score = doc.lower().unwrap();
+    let track = &score.tracks[0];
+    assert_eq!(
+        track.phrases[0].identified_notes.as_slice(),
+        [true, false, true]
+    );
+    let mono = parse(&source.replace("@clip a", "  params: {voice.mono: 1}\n@clip a")).unwrap();
+    for result in [doc.lower_for(ScorePurpose::Midi), mono.lower()] {
+        assert!(matches!(
+            result,
+            Err(LowerError::NotYetPlayable {
+                form: PlaybackGap::OverlappingKey,
+                ..
+            })
+        ));
+    }
 }

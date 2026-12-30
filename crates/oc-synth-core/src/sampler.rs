@@ -2146,16 +2146,21 @@ impl Sampler {
 
     /// Release a note on a channel.
     pub fn note_off(&mut self, channel: u8, note: u8) {
-        self.release_keys(channel, Some(note));
+        self.release_keys(channel, Some(note), None);
     }
 
-    fn release_keys(&mut self, channel: u8, note: Option<u8>) {
+    pub(crate) fn note_off_owned(&mut self, channel: u8, note: u8, owner: u64) {
+        self.release_keys(channel, Some(note), Some(owner));
+    }
+
+    fn release_keys(&mut self, channel: u8, note: Option<u8>, owner: Option<u64>) {
         let channel = channel.min(15);
         let sustain = self.sustain[channel as usize];
         let sample_rate = f64::from(self.sample_rate.max(1));
         for voice in &mut self.voices {
             if voice.channel != channel
                 || note.is_some_and(|note| voice.note != note)
+                || owner.is_some_and(|id| voice.owner != id)
                 || !voice.key_down
             {
                 continue;
@@ -2218,7 +2223,7 @@ impl Sampler {
 
     /// Release every held key on a channel, respecting the sustain pedal.
     pub fn all_notes_off(&mut self, channel: u8) {
-        self.release_keys(channel, None);
+        self.release_keys(channel, None, None);
     }
 
     /// Stop every voice on a channel immediately.
@@ -3459,6 +3464,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn releasing_an_owned_sample_respects_its_sibling_and_the_pedal() {
+        let dir = TempDir::new("owned-release");
+        let path = dir.join("tone.wav");
+        write_tone(&path, 220.0, 8_820, 0.8);
+        let mut region = region(path, 0, 127);
+        region.ampeg.release = 0.005;
+        let mut sampler = Sampler::from_patch(&patch_with_regions(vec![region])).unwrap();
+        sampler.note_on_owned(0, 60, 100, 3);
+        sampler.note_on_owned(0, 60, 100, 4);
+        sampler.set_sustain(0, true);
+        sampler.note_off_owned(0, 60, 4);
+        for _ in 0..1000 {
+            sampler.next_stereo(44_100);
+        }
+        assert_eq!(sampler.voices.len(), 2);
+        sampler.set_sustain(0, false);
+        for _ in 0..1000 {
+            sampler.next_stereo(44_100);
+        }
+        assert_eq!(sampler.voices.len(), 1);
+        assert_eq!(sampler.voices[0].owner, 3);
+        sampler.note_off_owned(0, 60, 3);
+        for _ in 0..1000 {
+            sampler.next_stereo(44_100);
+        }
+        assert!(!sampler.is_active());
     }
 
     #[test]
