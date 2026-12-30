@@ -189,10 +189,10 @@ export function createPlacementSelection(options: {
     if (picks().single) return [id];
     return [...expand(trim ? [id] : [...picks().ids, id], trim ? "Range" : "Move")];
   }
-  function move(id: number, track: number, start: string, revision: number) {
+  function move(id: number, track: number, start: string | undefined, revision: number) {
     const {ids,single} = picks();
-    if (single || (ids.length <= 1 && !belongs(id))) return store.movePlacement(id,track,start,revision);
-    return submit({kind:"move",anchor:id,track,start},id,[...new Set([...ids,id])],false,revision);
+    if (start != null && (single || (ids.length <= 1 && !belongs(id)))) return store.movePlacement(id,track,start,revision);
+    return submit({kind:"move",anchor:id,track,start},id,[...new Set([...ids,id])],single,revision);
   }
   function trim(id:number, edge:"start"|"end", position:string, revision:number) {
     if (picks().single || !belongs(id)?.some(g => g.linked_operations.includes("Range")))

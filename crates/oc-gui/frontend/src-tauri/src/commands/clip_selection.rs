@@ -41,7 +41,7 @@ enum Action {
     },
     Move {
         anchor: PlacementId,
-        start: String,
+        start: Option<String>,
         track: TrackId,
     },
     Trim {
@@ -134,7 +134,7 @@ async fn execute(state: &AppState, request: SelectionRequest) -> Result<Selectio
                     track,
                 } => SelectionAction::Move {
                     anchor,
-                    start: at(&start)?,
+                    start: start.as_deref().map(at).transpose()?,
                     to: track,
                 },
                 Trim {
@@ -230,7 +230,7 @@ mod tests {
                 Action::Move {
                     anchor: picks[0],
                     track,
-                    start: "4q".into(),
+                    start: Some("4q".into()),
                 },
             )
         };

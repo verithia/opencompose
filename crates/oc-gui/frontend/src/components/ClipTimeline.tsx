@@ -616,8 +616,8 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
           }
           if (row?.id === end.row && p.start === end.start) return;
           // Vertical motion must preserve the source expression, including exact time.
-          const text = p.start === end.start ? p.startExpression : snappedQuarterText(end.start, division);
-          if (text) void edit(p.id, () => selection.move(p.id, end.row, text, revision));
+          const text = p.start === end.start ? undefined : snappedQuarterText(end.start, division);
+          void edit(p.id, () => selection.move(p.id, end.row, text, revision));
         } finally { releaseDrag?.(); }
       },
     });
@@ -685,11 +685,11 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
       label: t("clipEditor.addInstrument"), disabled: blocked() || picker.blocked(),
       onSelect: () => { if (current() && !blocked() && picker.open(p.id)) tabOpener = opener; },
     });
-    if (p.startExpression && rows().length > 1) items.push({
+    if (rows().length > 1) items.push({
       type: "group", label: t("arrangement.moveTo"), disabled: blocked(),
       items: rows().filter(other => other !== row).map(other => ({
         label: other.name, onSelect: () => {
-          if (current()) void edit(p.id, () => selection.move(p.id, other.id, p.startExpression!, revision));
+          if (current()) void edit(p.id, () => selection.move(p.id, other.id, undefined, revision));
         },
       })),
     });

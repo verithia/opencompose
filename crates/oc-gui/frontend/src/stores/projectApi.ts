@@ -399,7 +399,7 @@ export const manageClipBus = (base: ClipBase, action: ClipBusAction) =>
 
 export type PlacementAction =
   | { kind: "group" | "ungroup" | "delete" | "copy" | "cut" | "duplicate" }
-  | { kind: "move"; anchor: number; track: number; start: string }
+  | { kind: "move"; anchor: number; track: number; start?: string }
   | { kind: "trim"; anchor: number; edge: "start" | "end"; position: string }
   | { kind: "paste"; track?: number; start: string }
   | { kind: "split"; position: string };

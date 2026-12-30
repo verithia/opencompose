@@ -25,7 +25,7 @@ pub enum SelectionAction<'a> {
     Ungroup,
     Move {
         anchor: PlacementId,
-        start: Position,
+        start: Option<Position>,
         to: TrackId,
     },
     Trim {
@@ -256,7 +256,10 @@ impl Project {
             Move { anchor, start, to } => {
                 let (from, p) = anchor_slot(anchor)?;
                 let shift = track(to)? as isize - from as isize;
-                let delta = shift_delta(&clock, p, Change::Move(to), &start)?;
+                // A vertical drag has no new time. Keep the stored expressions
+                // on every member, including exact offsets and loop periods.
+                let start = start.as_ref().unwrap_or(&p.pass.start);
+                let delta = shift_delta(&clock, p, Change::Move(to), start)?;
                 for (&(row, slot), &before) in &slots {
                     let target = row
                         .checked_add_signed(shift)
@@ -271,7 +274,7 @@ impl Project {
                             &clock,
                             &mut p,
                             Change::Move(to),
-                            (before.id == anchor).then_some(&start),
+                            (before.id == anchor).then_some(start),
                             delta,
                         )?;
                     }

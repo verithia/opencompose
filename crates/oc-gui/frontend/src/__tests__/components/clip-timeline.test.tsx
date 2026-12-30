@@ -636,8 +636,10 @@ it("moves only on release, targets the authored ID and preserves a vertical move
     pointer(placement(4), "down", 10);
     pointer(window, "move", 10, 49);
     expect(edits()).toEqual([]);
+    invokeMock.mockResolvedValueOnce({ edit: fixture(2), selected: [4] });
     pointer(window, "up", 10, 49);
-    expect(edits()).toEqual([{ action: "move", placement_id: 4, track_id: 7, start: "1:1+0s", expected_revision: 1 }]);
+    expect(selectionCalls()).toMatchObject([{ ids: [4], action: {kind: "move", anchor: 4, track: 7} }]);
+    expect(selectionCalls()[0].action.start).toBeUndefined();
     await waitFor(() => expect(store.documentRevision()).toBe(2));
   } finally {
     Reflect.deleteProperty(document, "elementFromPoint");

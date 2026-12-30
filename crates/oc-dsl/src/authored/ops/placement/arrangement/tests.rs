@@ -309,7 +309,7 @@ fn selection_links_follow_the_action_and_stop_at_unlinked_edges() {
     };
     let shift = || SelectionAction::Move {
         anchor: b,
-        start: position(q(3)).unwrap(),
+        start: Some(position(q(3)).unwrap()),
         to: row.id,
     };
     let moved = plan(Scope::Linked, shift()).unwrap().edit.unwrap();
@@ -350,4 +350,28 @@ fn selection_links_follow_the_action_and_stop_at_unlinked_edges() {
     assert!(deleted.project.placement_groups.is_empty());
     assert!(deleted.project.tracks[0].placements.is_empty());
     assert_eq!(deleted.project.clips.len(), 1);
+}
+
+#[test]
+fn vertical_moves_keep_the_stored_expression_including_elapsed_time() {
+    let p = parse("@clip hit | sample: \"hit.wav\"\n@track row\n  clip: hit [1:1+0.25s - 2:1]\n@track empty\n").unwrap();
+    let orig = &p.tracks[0].placements[0];
+    let proof = SessionProof::new(&p).unwrap();
+    let moved = p
+        .plan_selection(
+            &proof,
+            &[orig.id],
+            Scope::Linked,
+            SelectionAction::Move {
+                anchor: orig.id,
+                start: None,
+                to: p.tracks[1].id,
+            },
+            |_| Some((0, 0)),
+        )
+        .unwrap()
+        .edit
+        .unwrap();
+    assert!(moved.project.tracks[0].placements.is_empty());
+    assert_eq!(&moved.project.tracks[1].placements[0], orig);
 }
