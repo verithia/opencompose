@@ -460,10 +460,16 @@ impl Host {
             guide.push(r#"Call project_get with {"view":"summary"}, then {"view":"targets","expected_revision":R,"expected_content_epoch":E}. Page with next_offset or narrow by owner. Use the returned IDs. Changes to a shared clip affect all its placements."#);
         }
         if can(ToolId::ClipQuery) {
-            guide.push("Use query with op overview for all intersecting placements, placements for selected intervals or events for local DSL. Find unreferenced definitions with unused_clips on project. Read the project header, sections and markers with form on project. Use declaration for one owner and its edit guards. Use preset_library to inspect a workspace project. To continue a page, echo next_cursor as cursor with next_offset as offset and the original read guards. Use range(start,end) for attacks and range(start,end,overlap) for crossing material. Put the range last. Only clips and placements accept .instrument(name).");
+            guide.push("Use schema query --op events for a read example. Inspect live controls with effective_automation and inputs with incoming_routes. Use query with op overview for all intersecting placements, placements for selected intervals or events for local DSL. Find unreferenced definitions with unused_clips on project. Read the project header, sections and markers with form on project. Use declaration for one owner and its edit guards. Use preset_library to inspect a workspace project. To continue a page, echo next_cursor as cursor with next_offset as offset and the original read guards. Use range(start,end) for attacks and range(start,end,overlap) for crossing material. Put the range last. Only clips and placements accept .instrument(name).");
         }
         if can(ToolId::ClipEdit) {
-            guide.push("Use edit with the same selector, document_start, expected_revision and expected_content_epoch from query. To preserve unrelated edits, guard each local operation with event_base or declaration_base. For insert after an owner, pass its insert_base as declaration_base. Replace one instrument onset range with event rows in clip-local time. A clip targets all uses. To change one repeat use placement(id).pass(n), and authorize isolation with make_unique: true. For exact slices use move_range or duplicate_range. Only insert_bars and delete_bars may carry clock changes. Use make_preset_unique to isolate a sound or copy_preset to reuse one from a workspace project. To verify a placement edit, query events using transform.readback_selector from its receipt.");
+            guide.push("Use schema edit --op move_range or schema edit --op transform_points.insert for a focused dry-run example. Use edit with the same selector, document_start, expected_revision and expected_content_epoch from query. To preserve unrelated edits, guard each local operation with event_base or declaration_base. For insert after an owner, pass its insert_base as declaration_base. Replace one instrument onset range with event rows in clip-local time. A clip targets all uses. To change one repeat use placement(id).pass(n), and authorize isolation with make_unique: true. For exact slices use move_range or duplicate_range. Only insert_bars and delete_bars may carry clock changes. Use make_preset_unique to isolate a sound or copy_preset to reuse one from a workspace project. To verify a placement edit, query events using transform.readback_selector from its receipt.");
+        }
+        if can(ToolId::TrialPrepare) && can(ToolId::TrialCompare) && can(ToolId::TrialDiscard) {
+            guide.push("Use trial_prepare to stage two alternatives on one base, trial_compare to hear them at the same tap, and trial_discard to release them without a write.");
+            if can(ToolId::TrialAdopt) {
+                guide.push("After listening, use trial_adopt to apply one candidate as a single undoable change.");
+            }
         }
         if can(ToolId::ClipOperation) {
             guide.push("For placement changes use clip_operation with placement_id, expected_revision and expected_content_epoch. Use make_unique before changing one use of a shared clip.");
@@ -558,6 +564,7 @@ enum Action {
     Schema {
         binding: Binding,
         tool: String,
+        op: Option<String>,
     },
     Invoke {
         binding: Binding,
@@ -921,15 +928,21 @@ impl Client<'_> {
             }
             Action::Shutdown { .. } => unreachable!(),
             Action::Tools { .. } | Action::Schema { .. } => {
-                let name = if let Action::Schema { tool, .. } = action {
-                    Some(tool.replace('.', "_"))
+                let (name, op) = if let Action::Schema { tool, op, .. } = action {
+                    (Some(tool.replace('.', "_")), op)
                 } else {
-                    None
+                    (None, None)
                 };
                 let clips = inner.authored.is_some();
                 drop(inner);
                 drop(control);
-                policy::catalog(&meta, clips, self.host.edits, name.as_deref())
+                policy::catalog(
+                    &meta,
+                    clips,
+                    self.host.edits,
+                    name.as_deref(),
+                    op.as_deref(),
+                )
             }
             Action::Recent { .. } | Action::Progress { .. } | Action::Artifact { .. } => {
                 let clips = inner.authored.is_some();

@@ -28,6 +28,11 @@ const ACTIVITY_KEYS: Partial<Record<string, I18nKey>> = {
   devices_catalog: "ai.activity.devices_catalog",
   presets_list: "ai.activity.presets_list",
   plugins_list: "ai.activity.plugins_list",
+  trial_prepare: "ai.activity.prepareTrial",
+  trial_compare: "ai.activity.compareTrial",
+  trial_adopt: "ai.activity.adoptTrial",
+  trial_discard: "ai.activity.discardTrial",
+  lookup_tools: "ai.activity.lookupTools",
 };
 
 function argString(args: Record<string, unknown>, ...keys: string[]): string {
@@ -211,6 +216,8 @@ export function stepActivity(tool: string): string | null {
     case "audition_range": return i18n.t("ai.step.audition");
     case "audition_clip_source": return i18n.t("ai.step.source");
     case "render_range": return i18n.t("ai.step.render");
+    case "trial_prepare": case "trial_compare": case "trial_adopt": case "trial_discard":
+    case "lookup_tools": return i18n.t(ACTIVITY_KEYS[tool]!);
     default: return null;
   }
 }
@@ -247,7 +254,6 @@ function targetLabel(label: string, args: Record<string, unknown>, key = "select
 
 const SCOPED_EDITS = new Map<string, I18nKey>([
   ["transform_notes", "ai.activity.editNotes"],
-  ["transform_points", "ai.activity.editAutomationPoints"],
   ["insert", "ai.activity.insertContent"],
   ["remove", "ai.activity.removeSelection"],
   ["replace", "ai.activity.replaceSelection"],
@@ -257,10 +263,20 @@ const SCOPED_EDITS = new Map<string, I18nKey>([
   ["delete_bars", "ai.activity.deleteBars"],
   ["make_preset_unique", "ai.activity.makePresetUnique"],
   ["copy_preset", "ai.activity.copyPreset"],
+  ["bounce", "ai.activity.bouncePlacement"],
 ]);
 
+function pointEditLabel(changes: unknown): I18nKey {
+  if (Array.isArray(changes) && changes.length > 0) {
+    if (changes.every(change => asRecord(change)?.op === "move")) return "ai.activity.moveAutomationPoint";
+    if (changes.every(change => asRecord(change)?.op === "set_curve")) return "ai.activity.reshapeAutomationCurve";
+  }
+  return "ai.activity.editAutomationPoints";
+}
+
 function scopedEditLabel(args: Record<string, unknown>): string {
-  const key = typeof args.op === "string" ? SCOPED_EDITS.get(args.op) : undefined;
+  const key = args.op === "transform_points" ? pointEditLabel(args.preview_truncated === true ? null : args.changes)
+    : typeof args.op === "string" ? SCOPED_EDITS.get(args.op) : undefined;
   return targetLabel(i18n.t(key ?? "ai.step.clip"), args);
 }
 
@@ -304,6 +320,8 @@ export function activitySummary(tool: ToolRow, result?: string, options?: Change
       if (args.op === "events") label = i18n.t("ai.activity.inspectClipEvents");
       if (args.op === "declaration") label = i18n.t("ai.activity.inspectDeclaration");
       if (args.op === "preset_library") label = i18n.t("ai.activity.presets_list");
+      if (args.op === "effective_automation") label = targetLabel(i18n.t("ai.activity.inspectEffectiveAutomation"), args, "at");
+      if (args.op === "incoming_routes") label = i18n.t("ai.activity.inspectIncomingRoutes");
       return options?.external ? targetLabel(label, args) : label;
     }
     case "edit":
@@ -313,8 +331,23 @@ export function activitySummary(tool: ToolRow, result?: string, options?: Change
         : scopedEditLabel(args);
       if (args.dry_run === true) return i18n.t("ai.activity.checkClipEdit");
       if (args.op === "transform_notes") return i18n.t("ai.activity.editNotes");
-      if (args.op === "transform_points") return i18n.t("ai.activity.editAutomationPoints");
+      if (args.op === "transform_points") return i18n.t(pointEditLabel(args.changes));
       return i18n.t("ai.step.clip");
+    case "lookup_tools": {
+      const operation = name("op");
+      return operation
+        ? targetLabel(i18n.t("ai.activity.lookupOperation"), args, "op")
+        : i18n.t("ai.activity.lookupTools");
+    }
+    case "trial_compare": {
+      const label = i18n.t("ai.activity.compareTrial");
+      return targetLabel(range ? `${label} · ${range}` : label, args, "tap");
+    }
+    case "trial_adopt": {
+      const candidate = trialAlternative(args.candidate);
+      const label = i18n.t("ai.activity.adoptTrial");
+      return candidate ? `${label} · ${candidate}` : label;
+    }
     case "sample_search": return sampleSearchLabel(args, resultOf(result ?? tool.result));
     case "sample_pull": return name("id")
       ? i18n.t("ai.activity.pullSample", { id: name("id") })
@@ -375,6 +408,10 @@ export function activitySummary(tool: ToolRow, result?: string, options?: Change
   return i18n.t("ai.activity.run", { name: oneLine(tool.name, 72) });
 }
 
+export function trialAlternative(value: unknown): string | null {
+  return value === "a" || value === "b" ? i18n.t("ai.activity.trialAlternative", { name: value.toUpperCase() }) : null;
+}
+
 /** The one-line preview of a reasoning stream, with Markdown marks removed. */
 export function thinkingPreview(text: string): string {
   return oneLine(
@@ -408,6 +445,11 @@ export function preparingActivity(name: string): string {
   if (value === "project_validate") return i18n.t("ai.preparing.check");
   if (value === "audition_range" || value === "audition_clip_source") return i18n.t("ai.preparing.audition");
   if (value === "render_range") return i18n.t("ai.preparing.render");
+  if (value === "lookup_tools") return i18n.t("ai.activity.lookupTools");
+  if (value === "trial_compare") return i18n.t("ai.preparing.audio");
+  if (value === "trial_prepare" || value === "trial_adopt" || value === "trial_discard") {
+    return i18n.t(ACTIVITY_KEYS[value]!);
+  }
   const key: I18nKey = /^(edit_subtree|replace_project|dsl_|patterns_|notes_|clips_|tracks_add)/.test(value)
     ? "ai.preparing.edit"
     : /^sample_search/.test(value) ? "ai.preparing.samples"

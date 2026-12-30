@@ -7,6 +7,8 @@ use contributions::ContributionMap;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+pub use lanes::{AutomationRead, AutomationReadOwner, AutomationScoreSlot};
+
 /// A disconnected audio output still owns its MIDI performance and can
 /// still be requested explicitly as an isolated source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

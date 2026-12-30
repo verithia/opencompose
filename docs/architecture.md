@@ -137,8 +137,21 @@ ordinary mix cache. The original document and its mix graph stay intact.
 
 Bounce uses the same insert boundary and compensates the common graph
 latency before placing the printed samples at their project time. It also
-checks whether a single replacement preserves routing. A listening tap can
-observe an externally keyed insert even when that replacement is unsafe.
+checks whether a single replacement preserves routing. An earlier print
+keeps the remaining insert chain and output mix on a generated bus. The
+replacement clip feeds the bus at unity. A source cut keeps dry routes
+available at the input of the surviving chain. An insert cut that needs the
+dry input is refused. The publication owns the rendered file evidence and
+the structural changes together so Undo and Redo use the same source bytes.
+
+An A/B trial lowers both candidates through the same range path. Each runs
+with a fresh offline render cache, a common frame origin and synchronized
+tap dependency evidence. Linked WAV reads use the project's pinned media
+directory. The render reads private copies of verified bytes so both
+candidates see the same inputs. The verified native PCM feeds the
+project-clock comparator. Listening copies can use a separate delivery
+rate. The live graph and its render cache are outside the trial. The
+comparison releases the private copies when it completes.
 
 ### Signal order
 

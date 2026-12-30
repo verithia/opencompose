@@ -12,7 +12,12 @@ use crate::{
     },
 };
 use oc_dsl::{
-    authored::{self, ClipId, PlacementId, lowering::contributions::RowPrint},
+    address::{OutputSelector, RouteDestination, RouteTap},
+    authored::{
+        self, ClipId, PlacementId,
+        lowering::contributions::{PrintError, RowPrint, TapPoint},
+        routing::PortCatalog,
+    },
     position::Position,
     timing::ProjectClock,
     units::Rational,
@@ -31,8 +36,12 @@ pub(crate) struct Receipt {
     tail_seconds: f64,
     sample_rate: u32,
     frames: u64,
-    tap: &'static str,
+    tap: String,
     includes_port_inserts: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    insert_bus: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remaining_inserts: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     file: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -80,15 +89,11 @@ pub(crate) fn prepare(
     };
     let project = &document.project;
     let (selector, tap) = Selector::parse_signal(selector)?;
-    if let Some(tap) = tap
-        && (mode == Mode::Consolidate
-            || tap.point != authored::lowering::contributions::TapPoint::PostFx
-            || tap.port.is_some())
-    {
-        return Err(refuse(
-            "Bounce replaces a complete post-FX output. Use render_range for a different tap.",
-        ));
-    }
+    let point = match tap {
+        Some(tap) if mode != Mode::Consolidate && tap.port.is_none() => tap.point,
+        Some(_) => return Err(refuse("Only Bounce can choose a main output tap.")),
+        None => TapPoint::PostFx,
+    };
     let target = selector.resolve(document)?;
     let row = match target.root {
         ResolvedRoot::Track { row, .. } => row,
@@ -107,6 +112,9 @@ pub(crate) fn prepare(
             "Choose 1 to 256 whole placements on an audible track.",
         ));
     }
+    if point != TapPoint::PostFx && intervals.len() != 1 {
+        return Err(refuse("Choose one whole placement for this earlier tap."));
+    }
     intervals.sort_by_key(|p| (p.start, p.slot));
     let start = intervals[0].start;
     let end = intervals.iter().map(|p| p.end).max().unwrap();
@@ -123,35 +131,38 @@ pub(crate) fn prepare(
         .canonical_destination_root()
         .map_err(refuse)?
         .ok_or_else(|| refuse("Save the project before printing."))?;
-    let inputs = inspect_inputs(project, &intervals, mode, &root)?;
+    let Inputs {
+        mut output,
+        sources,
+    } = inspect_inputs(project, &intervals, mode, point, &root)?;
     let render = PrintPlan::resolve(
         project,
         project.tracks[row].id,
         &selected,
         start..end,
-        mode,
+        (mode, point),
         rate,
         &root,
     )?;
-    let includes_port_inserts = render.print.taps.includes_port_inserts();
+    let includes_port_inserts =
+        point != TapPoint::Source && render.print.taps.includes_port_inserts();
+    output.stereo_balance |= includes_port_inserts;
+    let remaining_inserts = output.live_inserts.map(<[authored::Effect]>::len);
     let (staged, file, sha256) = if dry {
         (None, "media/print-preview.wav".to_owned(), None)
     } else {
-        let (mut staged, file) = render.stage(state, media, &root, inputs.sources)?;
+        let (mut staged, file) = render.stage(state, media, &root, sources)?;
         let digest = staged
             .record_print(rate, render.frames, mode != Mode::Consolidate, &selected)
             .map_err(refuse)?;
         (Some(staged), file, Some(digest))
     };
-    let (name, new_track, changes) = declarations(
-        project,
-        &intervals,
-        mode,
-        inputs.mix,
-        includes_port_inserts || inputs.stereo_balance,
-        &file,
-        start..render.end,
-    )?;
+    let Declarations {
+        name,
+        new_track,
+        insert_bus,
+        changes,
+    } = declarations(project, &intervals, mode, output, &file, start..render.end)?;
     Ok(Some(Prepared {
         changes,
         media: staged,
@@ -162,18 +173,31 @@ pub(crate) fn prepare(
             clip: name,
             sample_rate: rate,
             frames: render.frames,
-            tap: "post_fx_pre_fader",
+            tap: match point {
+                TapPoint::Source => "source".into(),
+                TapPoint::AfterInsert(slot) => format!("fx{slot}"),
+                TapPoint::PostFx => "post_fx_pre_fader".into(),
+            },
             includes_port_inserts,
+            insert_bus,
+            remaining_inserts,
             file: (!dry).then_some(file),
             sha256,
         },
     }))
 }
 
-struct Inputs {
+struct Inputs<'a> {
+    output: PrintOutput<'a>,
+    sources: Vec<(PathBuf, FileStamp)>,
+}
+
+struct PrintOutput<'a> {
     stereo_balance: bool,
     mix: authored::OutputMix,
-    sources: Vec<(PathBuf, FileStamp)>,
+    /// An insert output uses bus balance and distinct send taps even when the
+    /// chosen cut leaves an empty suffix.
+    live_inserts: Option<&'a [authored::Effect]>,
 }
 
 /// Stage no I/O until the full selection has passed the routing and device
@@ -236,12 +260,13 @@ fn inspect_instrument(
     }
 }
 
-fn inspect_inputs(
-    project: &authored::Project,
+fn inspect_inputs<'a>(
+    project: &'a authored::Project,
     intervals: &[PlacementInterval],
     mode: Mode,
+    point: TapPoint,
     root: &Path,
-) -> Result<Inputs, Issue> {
+) -> Result<Inputs<'a>, Issue> {
     let mut common = None;
     let mut balance = None;
     let presets = std::cell::LazyCell::new(|| {
@@ -266,6 +291,7 @@ fn inspect_inputs(
     let mut names = HashSet::new();
     let mut inspected = HashSet::new();
     let mut sources = HashSet::new();
+    let mut live_inserts = None;
     for interval in intervals {
         let placement = &project.tracks[interval.row].placements[interval.slot];
         if placement.muted || placement.take_group.is_some() || placement.take.is_some() {
@@ -286,12 +312,26 @@ fn inspect_inputs(
                 if !part.outputs.is_empty() {
                     return Err(refuse("Print explicit output ports separately."));
                 }
+                if point != TapPoint::PostFx && part.instruments.len() != 1 {
+                    return Err(refuse(
+                        "Choose a placement with one instrument for this earlier tap.",
+                    ));
+                }
                 for inst in &part.instruments {
                     let preset = presets
                         .get(inst.preset.as_str())
                         .ok_or_else(|| refuse("Missing instrument preset."))?;
                     if inspected.insert(preset.id) {
                         inspect_instrument(root, preset, &mut sources)?;
+                    }
+                    if point != TapPoint::PostFx {
+                        let catalog = PortCatalog::for_preset(preset, &Default::default());
+                        let main = catalog
+                            .resolve(preset.id, &OutputSelector::Main)
+                            .map_err(refuse)?;
+                        let chain = catalog.chain(preset, &main).unwrap_or_default();
+                        let keep = point.insert_count(chain.len()).map_err(refuse)?;
+                        live_inserts = (!chain.is_empty()).then_some(&chain[keep..]);
                     }
                     accept_mix(inst.main_mix.as_ref().unwrap_or(&Default::default()), false)?;
                 }
@@ -303,10 +343,20 @@ fn inspect_inputs(
                 ));
             }
         };
+        point.insert_count(0).map_err(refuse)?;
         accept_mix(&sample.mix, sample.stereo_balance)?;
         require_sample(&mut sources, root, &sample.sample)?;
     }
     let mix = common.ok_or_else(|| refuse("No output mix."))?;
+    if matches!(point, TapPoint::AfterInsert(_))
+        && mix
+            .routes
+            .effective()
+            .iter()
+            .any(|route| route.tap == Some(RouteTap::PreFx))
+    {
+        return Err(refuse(PrintError::DryRoute));
+    }
     if project.definitions().any(|clip| match &clip.content {
         authored::ClipContent::Automation(a) => a
             .target
@@ -319,8 +369,11 @@ fn inspect_inputs(
         ));
     }
     Ok(Inputs {
-        stereo_balance: balance.unwrap_or_default(),
-        mix,
+        output: PrintOutput {
+            stereo_balance: balance.unwrap_or_default(),
+            mix,
+            live_inserts,
+        },
         sources: sources
             .into_iter()
             .map(inspect_sample)
@@ -343,7 +396,7 @@ impl PrintPlan {
         id: authored::TrackId,
         selected: &[PlacementId],
         range: std::ops::Range<Rational>,
-        mode: Mode,
+        (mode, point): (Mode, TapPoint),
         rate: u32,
         root: &Path,
     ) -> Result<Self, Issue> {
@@ -362,7 +415,7 @@ impl PrintPlan {
         let (_, export) = preview.lower_with_contributions().map_err(refuse)?;
         let print = export
             .ok_or_else(|| refuse("No audible source taps."))?
-            .into_row_print(id)
+            .into_row_print_at(id, point)
             .map_err(refuse)?;
         let mut tail_seconds = if mode == (Mode::Bounce { cut_exactly: false }) {
             oc_engine::render::row_print_tail_seconds(&print, rate, &HashMap::new(), Some(root))
@@ -448,15 +501,21 @@ impl PrintPlan {
     }
 }
 
+struct Declarations {
+    name: String,
+    new_track: Option<String>,
+    insert_bus: Option<String>,
+    changes: Vec<Change>,
+}
+
 fn declarations(
     project: &authored::Project,
     intervals: &[PlacementInterval],
     mode: Mode,
-    mix: authored::OutputMix,
-    stereo_balance: bool,
+    output: PrintOutput<'_>,
     file: &str,
     range: std::ops::Range<Rational>,
-) -> Result<(String, Option<String>, Vec<Change>), Issue> {
+) -> Result<Declarations, Issue> {
     let std::ops::Range { start, end } = range;
     let row = intervals[0].row;
     let names: HashSet<_> = project
@@ -473,9 +532,51 @@ fn declarations(
         |name| names.contains(name),
     );
     let mut snippet = authored::Project::default();
+    let mut changes = Vec::new();
+    let (insert_bus, mix) = match output.live_inserts {
+        None => (None, output.mix),
+        Some(effects) => {
+            let bus = super::sample_market::unique_name("Bounce inserts", |name| {
+                project.buses.iter().any(|bus| bus.name == name)
+            });
+            // The print feeds a unity input. The suffix and original split
+            // send stages belong to the same bus, in their authored order.
+            snippet.buses.push(
+                authored::Bus {
+                    id: authored::BusId(4),
+                    name: bus.clone(),
+                    muted: false,
+                    mix: output.mix,
+                    effects: effects.to_vec(),
+                }
+                .into(),
+            );
+            changes.push(Change::Insert {
+                after: None,
+                declaration_base: None,
+                dsl: authored::serialize_bus(&snippet, 0).map_err(Issue::from)?,
+            });
+            let route = authored::Route {
+                destination: RouteDestination::Bus(bus.clone()),
+                level: None,
+                pan: None,
+                tap: None,
+                scope: None,
+                layout: None,
+                name: None,
+            };
+            (
+                Some(bus),
+                authored::OutputMix {
+                    routes: authored::AuthoredRoutes::Explicit(vec![route]),
+                    ..Default::default()
+                },
+            )
+        }
+    };
     let mut content = super::sample_add::sample_content(file.to_owned(), mix);
     if let authored::ClipContent::Sample(sample) = &mut content {
-        sample.stereo_balance = stereo_balance;
+        sample.stereo_balance = output.stereo_balance || insert_bus.is_some();
     }
     snippet.clips.push(
         authored::ClipDefinition {
@@ -498,11 +599,11 @@ fn declarations(
             end: Position::from_quarters(end),
         },
     );
-    let mut changes = vec![Change::Insert {
+    changes.push(Change::Insert {
         after: None,
         declaration_base: None,
         dsl: authored::serialize_clip(&snippet, 0).map_err(Issue::from)?,
-    }];
+    });
     let new_track = if mode == Mode::Consolidate {
         let line = authored::serialize_placement(&snippet, &placement).map_err(Issue::from)?;
         changes.push(Change::Replace {
@@ -547,5 +648,10 @@ fn declarations(
         }
         Some(name.clone())
     };
-    Ok((name, new_track, changes))
+    Ok(Declarations {
+        name,
+        new_track,
+        insert_bus,
+        changes,
+    })
 }

@@ -23,6 +23,7 @@ use crate::state::{AppState, AudioExport, ExportAdmission, clip_document::RouteF
 mod range_clock;
 mod range_files;
 mod range_rows;
+pub(crate) mod trial;
 use range_rows::{RangeRows, RangeSource};
 
 use super::audition_scratch::ScratchRender;

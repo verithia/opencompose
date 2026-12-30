@@ -33,7 +33,7 @@ struct ClockEvidence<'a> {
 }
 
 #[derive(Serialize)]
-struct DependencyChanges<'a> {
+pub(crate) struct DependencyChanges<'a> {
     added_media: Vec<&'a MediaDependency>,
     removed_media: Vec<&'a MediaDependency>,
 }
@@ -183,7 +183,7 @@ fn check_context<'a>(
     Ok(dependency_changes)
 }
 
-fn compare_dependencies<'a>(
+pub(crate) fn compare_dependencies<'a>(
     before: &'a TapDependencies,
     after: &'a TapDependencies,
 ) -> Result<DependencyChanges<'a>, ToolError> {

@@ -1,4 +1,4 @@
-//! Project the already resolved sources onto a common post-insert output.
+//! Project resolved sources onto a pre-fader stage of their output.
 //! An ordinary score track tap stops before an authored port's insert bus.
 use super::*;
 
@@ -31,6 +31,8 @@ pub enum PrintError {
     Detector,
     #[error("This print needs a built-in insert without external state.")]
     ExternalInsert,
+    #[error("Automation targets an insert that would need to move with this print.")]
+    LiveInsertAutomation,
     #[error("Choose the main output without auxiliary ports for this print.")]
     Auxiliary,
     #[error("Separate tracks with different pan laws or pre-fader sends before printing.")]
@@ -51,9 +53,23 @@ impl ExportScore {
     /// Preserve the compiler's placement trim and real insert bus. Cut at
     /// the recorded boundary, before any coalesced pan, fader or send.
     pub fn into_row_print(self, row: TrackId) -> std::result::Result<RowPrint, PrintError> {
+        self.into_row_print_at(row, TapPoint::PostFx)
+    }
+
+    /// On an earlier cut, the caller must reinsert the result through the
+    /// same output's remaining inserts before applying its mix and sends.
+    pub fn into_row_print_at(
+        self,
+        row: TrackId,
+        point: TapPoint,
+    ) -> std::result::Result<RowPrint, PrintError> {
         let tracks = self.row_sources(row)?;
+        let earlier = point != TapPoint::PostFx;
         if tracks.is_empty() {
             return Err(PrintError::Empty);
+        }
+        if earlier && tracks.len() != 1 {
+            return Err(PrintError::Ambiguous);
         }
         let Self {
             mut score,
@@ -63,6 +79,7 @@ impl ExportScore {
             .iter()
             .any(|i| map.inserts.contains_key(&MixOwner::Main(*i)))
         {
+            point.insert_count(0)?;
             return Ok(RowPrint {
                 score,
                 taps: RowTaps::Physical(tracks),
@@ -94,29 +111,35 @@ impl ExportScore {
                 ..Default::default()
             };
             let insert = if let Some(&(slot, count)) = map.inserts.get(&MixOwner::Main(index)) {
-                // A split insert means the dry path also has a consumer.
-                if matches!(map.stages.get(slot), Some(Stage::Inserts { .. })) {
-                    return Err(PrintError::DryRoute);
+                // At Source the media still carries the independent dry path.
+                let input = match map.stages.get(slot) {
+                    Some(Stage::Inserts { input }) if point == TapPoint::Source => *input,
+                    Some(Stage::Inserts { .. }) => return Err(PrintError::DryRoute),
+                    _ => slot,
+                };
+                if score.buses.get(input).map(|bus| &bus.name) != track.mix.output.as_ref() {
+                    return Err(LowerError::InvalidProject.into());
                 }
                 let bus = score
                     .buses
                     .get_mut(slot)
                     .ok_or(LowerError::InvalidProject)?;
-                if bus.effects.len() < count || track.mix.output.as_ref() != Some(&bus.name) {
-                    return Err(LowerError::InvalidProject.into());
-                }
-                tap::cut(bus, count, TapPoint::PostFx)?;
+                let inserts = bus.effects.get(..count).ok_or(LowerError::InvalidProject)?;
                 if !bus.input_routes.is_empty()
-                    || bus.effects.iter().any(|e| e.sidechain_source.is_some())
+                    || inserts.iter().any(|e| e.sidechain_source.is_some())
                 {
                     return Err(PrintError::Detector);
                 }
-                if bus
-                    .effects
+                if inserts
                     .iter()
                     .any(|e| matches!(e.effect_type, score::EffectType::Plugin(_)))
                 {
                     return Err(PrintError::ExternalInsert);
+                }
+                let automations = bus.automation.len();
+                tap::cut(bus, count, point)?;
+                if earlier && bus.automation.len() != automations {
+                    return Err(PrintError::LiveInsertAutomation);
                 }
                 mix.output = Some(bus.name.clone());
                 buses.push(score::Bus {

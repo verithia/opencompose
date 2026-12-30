@@ -109,7 +109,7 @@ fn prepared_point_values_change_only_frozen_existing_anchors_and_undo_together()
                 let stats = transform.stats();
                 let candidate =
                     clip_scoped::stage_prepared(prepared, session, source, |project, id, ids| {
-                        transform.apply(project, id, ids, Rational::zero())
+                        transform.apply(project, id, ids, Rational::zero(), None)
                     })?;
                 Ok((candidate, stats))
             },
@@ -860,7 +860,7 @@ fn prepared_point_changes_preserve_existing_ids_and_explicit_anchors() {
         doc.session.as_ref(),
         SOURCE,
         clip_scoped::Target::Definition(clip.id),
-        move |project, clip, ids| transform.apply(project, clip, ids, Rational::zero()),
+        move |project, clip, ids| transform.apply(project, clip, ids, Rational::zero(), None),
     )
     .unwrap()
     .unwrap();
@@ -913,7 +913,13 @@ fn prepared_insert_orders_elapsed_positions_at_the_selected_repeat_origin() {
         )
         .unwrap();
         transform
-            .apply(&mut staged.project, id, &mut staged.ids, window.origin)
+            .apply(
+                &mut staged.project,
+                id,
+                &mut staged.ids,
+                window.origin,
+                None,
+            )
             .unwrap();
         assert_eq!(points(&staged.project, 0)[index].value, Value::Number(0.4));
     }

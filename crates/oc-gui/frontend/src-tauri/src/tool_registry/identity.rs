@@ -192,6 +192,10 @@ tool_ids! {
     Redo => ("redo", "undo", Panel::Enabled, true, Automatic, Backend),
     UndoState => ("undo_state", "undo", Panel::Enabled, false, Automatic, Backend),
     UndoHistory => ("undo_history", "undo", Panel::Enabled, false, Automatic, Backend),
+    TrialPrepare => ("trial_prepare", "undo", Panel::Enabled, false, Automatic, Backend),
+    TrialCompare => ("trial_compare", "undo", Panel::Enabled, false, Automatic, Backend),
+    TrialAdopt => ("trial_adopt", "undo", Panel::Enabled, true, Automatic, Backend),
+    TrialDiscard => ("trial_discard", "undo", Panel::Enabled, false, Automatic, Backend),
     SamplerAssets => ("sampler_assets", "devices", Panel::Excluded("lists filesystem paths"), false, Automatic, Backend),
     MeterSnapshot => ("meter_snapshot", "analysis", Panel::Enabled, false, Automatic, Backend),
     DevicesCatalog => ("devices_catalog", "devices", Panel::Enabled, false, Automatic, Backend),
@@ -224,12 +228,20 @@ tool_ids! {
 }
 
 impl ToolId {
+    pub(crate) fn is_trial(self) -> bool {
+        matches!(
+            self,
+            Self::TrialPrepare | Self::TrialCompare | Self::TrialAdopt | Self::TrialDiscard
+        )
+    }
+
     /// Navigation only. Which of these operations is available is determined
     /// by the caller's existing panel or session policy, never by this label.
     pub(crate) fn family(self) -> &'static str {
         use ToolId::*;
         match self {
-            Undo | Redo | UndoHistory | UndoState => "history",
+            Undo | Redo | UndoHistory | UndoState | TrialPrepare | TrialCompare | TrialAdopt
+            | TrialDiscard => "history",
             AuditionRange | AuditionClipSource => "audition",
             RenderRange | RenderOffline | RenderStems | MidiExportHandoff | MidiExport
             | PresetBundleExport => "export",

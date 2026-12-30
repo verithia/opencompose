@@ -3,6 +3,8 @@ use super::*;
 
 use crate::commands::clip_local::fixture::{WINDOW, passage, transform};
 
+mod automation_detail;
+mod bounce_stages;
 mod timing;
 
 // A Save As copy retains the original author. A newly attached agent

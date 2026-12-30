@@ -13,6 +13,9 @@ use routing::{
 };
 use std::collections::BTreeMap;
 
+mod incoming;
+pub use incoming::{IncomingSource, IncomingSourceSlot, IncomingTarget, visit_incoming};
+
 /// Cap the request before deduplication, then independently cap the graph
 /// expanded across uses of shared definitions.
 pub const MAX_PREVIEW_ITEMS: usize = MAX_EDGES;
@@ -136,6 +139,7 @@ impl<'a> Receivers<'a> {
         instrument: Option<InstrumentId>,
         output: Option<OutputConfigurationId>,
         mix: Option<&OutputMix>,
+        target: Option<IncomingTarget<'_>>,
     ) -> Result<()> {
         let implicit = RouteRef {
             instrument,
@@ -146,6 +150,9 @@ impl<'a> Receivers<'a> {
             receiver: None,
         };
         let Some(AuthoredRoutes::Explicit(routes)) = mix.map(|m| &m.routes) else {
+            if target.is_some_and(|wanted| !matches!(wanted, IncomingTarget::Master)) {
+                return Ok(());
+            }
             if paths.len() >= MAX_PREVIEW_ITEMS {
                 return Err(PreviewError::Limit);
             }
@@ -157,6 +164,9 @@ impl<'a> Receivers<'a> {
         }
         let bus = |name: &str| self.buses.get(name).copied().ok_or(PreviewError::Invalid);
         for (index, route) in routes.iter().enumerate() {
+            if target.is_some_and(|wanted| !wanted.matches_destination(&route.destination)) {
+                continue;
+            }
             let entry = RouteRef {
                 index: Some(index),
                 ..implicit
@@ -180,15 +190,13 @@ impl<'a> Receivers<'a> {
                             input: *input,
                             scope: route.scope.as_ref(),
                             layout: route.layout.as_deref(),
-                            expansion: ReceiverExpansion::Uses,
+                            expansion: target
+                                .map_or(ReceiverExpansion::Uses, IncomingTarget::expansion),
                         })
                         .map_err(|issue| match issue {
                             routing::RouteIssue::NeedsOutputFacts => PreviewError::NeedsOutputFacts,
                             _ => PreviewError::Invalid,
                         })?;
-                    if receivers.len() > MAX_PREVIEW_ITEMS - paths.len() {
-                        return Err(PreviewError::Limit);
-                    }
                     for receiver in receivers {
                         let (to, performance, effect) = match receiver {
                             DetectorReceiver::Master { effect, .. } => (Node::Master, None, effect),
@@ -213,7 +221,7 @@ impl<'a> Receivers<'a> {
                             ),
                             _ => return Err(PreviewError::Invalid),
                         };
-                        paths.push(RouteRef {
+                        let resolved = RouteRef {
                             to,
                             receiver: performance,
                             detector: Some(Detector {
@@ -221,7 +229,13 @@ impl<'a> Receivers<'a> {
                                 input: *input,
                             }),
                             ..entry
-                        });
+                        };
+                        if target.is_none_or(|wanted| wanted.matches_receiver(&resolved)) {
+                            if paths.len() >= MAX_PREVIEW_ITEMS {
+                                return Err(PreviewError::Limit);
+                            }
+                            paths.push(resolved);
+                        }
                     }
                 }
             }
@@ -229,10 +243,17 @@ impl<'a> Receivers<'a> {
         Ok(())
     }
 
-    fn clip(&self, clip: &ClipDefinition) -> Result<Vec<RouteRef>> {
+    fn clip(
+        &self,
+        clip: &ClipDefinition,
+        target: Option<IncomingTarget<'_>>,
+    ) -> Result<Vec<RouteRef>> {
+        if target.is_some_and(|target| !target.may_receive_from(clip)) {
+            return Ok(Vec::new());
+        }
         let mut paths = Vec::new();
         match &clip.content {
-            ClipContent::Sample(s) => self.mix(&mut paths, None, None, Some(&s.mix))?,
+            ClipContent::Sample(s) => self.mix(&mut paths, None, None, Some(&s.mix), target)?,
             ClipContent::Instrument(c) => {
                 for instrument in &c.instruments {
                     let preset = *self
@@ -249,6 +270,7 @@ impl<'a> Receivers<'a> {
                             Some(instrument.id),
                             output.configuration,
                             output.mix,
+                            target,
                         )?;
                     }
                 }
@@ -465,7 +487,7 @@ pub fn resolve_targets_with(
     }
     for bus in &project.buses {
         let mut routes = Vec::new();
-        receivers.mix(&mut routes, None, None, Some(&bus.mix))?;
+        receivers.mix(&mut routes, None, None, Some(&bus.mix), None)?;
         graph.add(Node::Bus(bus.id), bus.muted, &routes)?;
         if controls.buses.contains(&bus.id) {
             controlled.push(Node::Bus(bus.id));
@@ -499,7 +521,7 @@ pub fn resolve_targets_with(
             let routes = match templates.entry(clip.id) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(receivers.clip(clip)?)
+                    entry.insert(receivers.clip(clip, None)?)
                 }
             };
             let node = Node::Placement(p.id);

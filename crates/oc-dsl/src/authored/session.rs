@@ -511,6 +511,15 @@ impl SubtreeProof {
 }
 
 impl SessionProof {
+    /// Authored writers selected during the same lowering as the playback score.
+    /// These coordinates are valid only for the matching score.
+    pub fn automation_writes(
+        &self,
+        owner: super::lowering::AutomationReadOwner,
+    ) -> Option<&[super::lowering::AutomationRead]> {
+        self.playable.then(|| self.lowering.automation(owner))
+    }
+
     pub(super) fn checked_project(&self) -> &Project {
         &self.checked
     }

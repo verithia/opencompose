@@ -71,7 +71,9 @@ pub(super) struct Checked {
 pub(super) fn access(id: ToolId, meta: &SessionMeta, clips: bool, edits: bool) -> Result<()> {
     use ToolId::*;
     if (clips && !crate::agent_tools::clips::allowed(id))
-        || (!clips && matches!(id, ClipOperation | ClipEdit | ClipQuery | ProjectInsert))
+        || (!clips
+            && (matches!(id, ClipOperation | ClipEdit | ClipQuery | ProjectInsert)
+                || id.is_trial()))
     {
         return Err(Error::Unavailable);
     }
@@ -100,7 +102,12 @@ pub(super) fn access(id: ToolId, meta: &SessionMeta, clips: bool, edits: bool) -
         return Ok(());
     }
     match id {
-        MidiImportHandoff | MidiExportHandoff if clips => Ok(()),
+        MidiImportHandoff | MidiExportHandoff | TrialPrepare | TrialCompare | TrialAdopt
+        | TrialDiscard
+            if clips =>
+        {
+            Ok(())
+        }
         ProjectGet | ProjectDsl | ProjectContext | ProjectValidate | ProjectExtract
         | ProjectDiff | ProjectSearch | PictureTimecode | ListSkills | ReadSkill
         | DevicesCatalog | DevicePresetsList | UndoState | UndoHistory | ContentLibraries
@@ -284,6 +291,7 @@ pub(super) fn catalog(
     clips: bool,
     edits: bool,
     name: Option<&str>,
+    op: Option<&str>,
 ) -> Result<Value> {
     let catalog = tool_registry::catalog();
     if let Some(name) = name {
@@ -291,7 +299,18 @@ pub(super) fn catalog(
             .iter()
             .find(|spec| spec.name == name)
             .ok_or(Error::Unavailable)?;
-        return Ok(json!({"ok":true,"tool":describe(spec,meta,clips,edits)}));
+        if op.is_some() {
+            access(spec.id, meta, clips, edits)?;
+        }
+        let mut tool = describe(spec, meta, clips, edits);
+        if let Some(op) = op {
+            let single = tool_registry::operation::project(spec.id, &tool["inputSchema"], op)
+                .ok_or(Error::Arguments)?;
+            tool["inputSchema"] = single.schema;
+            tool["description"] = json!(single.description);
+            tool["example"] = single.example;
+        }
+        return Ok(json!({"ok":true,"tool":tool}));
     }
     Ok(
         json!({"ok":true,"tools":catalog.iter().map(|spec|describe(spec,meta,clips,edits)).collect::<Vec<_>>()}),
@@ -331,10 +350,10 @@ pub(super) fn check(
                     "tool": id.name(), "reason": reason, "message": message, "field": field
                 }))
             };
-            if batch && (!spec.mutation || matches!(id, ToolId::Undo | ToolId::Redo)) {
+            if batch && (!spec.mutation || matches!(id, ToolId::Undo | ToolId::Redo | ToolId::TrialAdopt)) {
                 return Err(invalid(
                     "batch_edit_required",
-                    "Batch accepts project edits only. Use a single call for reads, undo, or redo."
+                    "Batch accepts project edits only. Use a single call for reads, history moves, or trial adoption."
                         .into(),
                     None,
                 ));

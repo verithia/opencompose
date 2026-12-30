@@ -11,6 +11,10 @@ use crate::{
     },
 };
 
+mod readback;
+pub(super) use readback::ReadIndex;
+pub use readback::{AutomationRead, AutomationReadOwner, AutomationScoreSlot};
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
 enum Owner {
     Track(usize),
@@ -386,6 +390,7 @@ impl<'a> Targets<'a, '_> {
 
 struct Write {
     placement: PlacementId,
+    clip: ClipId,
     window: Window,
     lane: AutomationLane,
 }
@@ -529,6 +534,7 @@ pub(super) struct Projection<'a> {
     pub preview: Option<&'a projection::Scope<'a>>,
     /// The caller's proof that validation with these capabilities found no error.
     pub validated: bool,
+    pub reads: Option<&'a mut ReadIndex>,
 }
 
 pub(super) fn project(
@@ -545,6 +551,7 @@ pub(super) fn project(
         purpose,
         preview,
         validated,
+        reads,
     } = options;
     let (input, horizon) = preview.map_or((input, plan.horizon), |scope| {
         (scope.original, scope.omitted_end.max(plan.horizon))
@@ -648,10 +655,14 @@ pub(super) fn project(
             groups.entry(binding).or_default().push(Write {
                 window: w,
                 placement: pass.placement.id,
+                clip: pass.clip.id,
                 lane,
             });
         }
     }
+    let mut readback = reads
+        .filter(|_| !groups.is_empty())
+        .map(|index| readback::Writers::new(index, input, plan, nodes, groups.keys()));
     for (binding, mut writes) in groups {
         writes.sort_by_key(|w| w.window.start);
         let mut writes = writes.into_iter().peekable();
@@ -669,6 +680,9 @@ pub(super) fn project(
             let stop = next.map_or(horizon, |other| other.window.start);
             let end = if w.lane.hold { stop } else { w.window.end };
             w.lane.time_range = Some(range(w.window.start, end));
+            if let Some(readback) = &mut readback {
+                readback.record(output, &binding, &w, end);
+            }
             if binding.parameter.is_empty() {
                 gain(output, binding.owner, w.lane)?;
                 continue;

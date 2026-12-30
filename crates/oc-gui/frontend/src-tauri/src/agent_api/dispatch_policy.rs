@@ -4,7 +4,7 @@ pub(super) struct DispatchOptions<'a> {
     pub(super) toolsets: Option<&'a [String]>,
     pub(super) install_policy: InstallPolicy,
     pub(super) attach_changes: bool,
-    pub(super) cancel: Option<&'a std::sync::atomic::AtomicBool>,
+    pub(super) cancel: Option<&'a std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

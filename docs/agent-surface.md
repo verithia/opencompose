@@ -144,7 +144,7 @@ example frame when the report requires paging. [Stereo measurement definitions](
 
 ## The catalog
 
-<!-- tool-registry: mcp=133 panel=105 -->
+<!-- tool-registry: mcp=137 panel=109 -->
 
 The catalog has one entry per MCP tool. The built-in panel adds three
 panel-local tools whose handlers live in the agent loop and not in `dispatch`:
@@ -394,6 +394,22 @@ project time for a pass. Each new row still needs an explicit clip-local
 position that falls inside the selected window. Use `transform_points`
 to change automation keys.
 
+Use `query` to inspect the controls and inputs of one receiver.
+
+- `{"op":"effective_automation","selector":"bus(room)","at":"2:1"}`
+  returns the authored writers in effect at that exact project position.
+  Inspect `target_value.value` together with `target_value.domain`.
+  The value represents the target before runtime smoothing and modulation.
+  The query accepts `master`, a bus or an instrument on a placement, for
+  example `placement(a).instrument(voice)`. If you cannot evaluate the
+  target, check the returned status and the project's playback diagnostics.
+- `{"op":"incoming_routes","selector":"bus(room)"}` returns the direct
+  sources of a bus or master, including detector inputs. You can also
+  select a placement and optionally one of its instruments to inspect
+  incoming detector routes. Parallel routes have separate `index` values.
+  The result identifies implicit master routes, the send tap and any explicit
+  level and pan. Keep the same receiver and lookup fields when paging.
+
 Before changing an instrument, ask `query` for
 `{"op":"preset_check","selector":"clip(line).instrument(voice)","preset":"preset(keys)"}`.
 It compares a single candidate with the current preset without editing.
@@ -541,17 +557,25 @@ with the current revision, document start and content epoch.
   lengths and any gaps. The range selects onsets. A repeat stays whole.
 - `{"op":"bounce","selector":"placement(key)"}` creates a new track and
   mutes the original placement. `placement(key).tap(post_fx)` names the
-  same boundary explicitly. For an earlier insert, use `render_range`
-  without replacing the performance. Bounce also accepts a track selector. Sources
+  same boundary explicitly. Bounce also accepts a track selector. Sources
   can be sample clips, self-contained OpenSynth voices, built-in samplers
   with a direct audio file, or drum kits with sample layers. Each file
   must be readable. A missing layer blocks the print even if playback
   could skip it. The print includes supported built-in main-output inserts.
   Check `print.includes_port_inserts` before adding effects to the new clip.
-  A pre-FX branch needs the original dry signal. Keep it live. Insert
-  sidechains, hosted inserts, external state and SFZ trees can block a print.
+  Insert sidechains, hosted inserts, external state and SFZ trees can block
+  a print.
   Bounce includes the declared release by default. Set `cut_exactly` to true
   to stop at the last selected placement boundary.
+
+For an earlier Bounce, choose one whole placement with a single instrument
+on its main output. Use `.tap(source)` to capture the signal after placement
+trim and before inserts, or `.tap(fx1)` to include the first insert. Inserts
+from the next slot onward run once on a generated bus. The bus carries the
+original output balance and sends. Check `print.tap`, `print.insert_bus` and
+`print.remaining_inserts` in the receipt. A cut inside the chain requires
+an output with no pre-FX send because that send needs the source signal.
+The source cut can keep that dry send live with the remaining inserts.
 
 Both print the common pre-fader signal. The new clip keeps the output mix
 and routes live. Separate incompatible outputs first. A muted source, take,
@@ -695,6 +719,17 @@ requires a placement clock. The new key must lie inside the selected window,
 including the start and excluding the end. To insert the right boundary key,
 extend the window or select the entire clip. Read again for new point IDs.
 
+To move an existing point, pass `{"op":"move","point_id":42,"position":"3/2q"}`.
+The new point stays within the selected window and between its neighbors.
+To change the segment leaving the point, pass
+`{"op":"set_curve","point_id":42,"shape":{"curve":"smooth","tension":0.5}}`.
+Use `shape: {}` to clear point overrides. For an explicit Bézier segment,
+pass `shape.bezier` as unit coordinates `[x1,y1,x2,y2]` in left-to-right order.
+A move and a curve change on the same point can share a call. Inspect
+`transform.point_neighborhoods` for before and after anchors, including the
+adjacent points. The receipt shows up to eight neighborhoods. Query the lane
+again if `point_neighborhoods_truncated` is true.
+
 An edit to a shared `clip(...)` changes its definition for all uses. A
 `placement(...)` selector without a range or a pass targets the whole
 placement and transforms each matched source event once across its repeats.
@@ -708,6 +743,40 @@ example, selecting the second pass may yield
 clips. Only a clip or placement accepts `.instrument(...)`. The range or
 section comes last. `dry_run: true` validates the same request and reports predicted changes
 without publishing an edit or adding an undo entry.
+
+### Compare alternatives from one parent
+
+Use a saved Clip conversation for an A/B trial. Read the project's exact
+`base` from `project_get` or `project_dsl`. Send it to `trial_prepare` with
+arrays `a` and `b`. Each array contains declaration changes in the same
+format as the `changes` of an `edit` batch. Give each candidate at least one
+change and use up to 16 changes across the pair. Both candidates start from
+the same live source. Keep the returned `trial_id`.
+
+Use `trial_compare` with the ID and `start` and `end` in project seconds.
+Choose up to eight seconds within the first 120 seconds. The default tap
+is `master`. `track(Keys)` captures the visible row's output,
+`bus(room)` captures the processed return and
+`detector(bus(room).fx1.sidechain1)` captures the summed detector input.
+Read `comparison` for the aligned native-frame measurements and `listening`
+for the two level-matched WAV excerpts. The excerpts use stereo at 24 kHz
+by default. `channel` and `clip_sample_rate` change the listening copy.
+
+After listening, send `trial_adopt` with the ID, `candidate: "a"` or
+`candidate: "b"`, and the current `expected_revision`. Submit adoption on
+its own. The host checks the current base, media and edit permission and
+publishes one Undo entry. Use `trial_discard` with the ID to release the
+alternatives while leaving the project and its history intact.
+
+Keep one active trial per project installation. It expires after ten minutes.
+Each source may contain up to 512 KiB. A trial supports up to 32 authored rows,
+32 physical render tracks, and 32 project-relative linked WAV files totaling
+up to 32 MiB. Use self-contained built-in instrument state and a native rate
+of at most 48 kHz. The host checks the tap, rate, musical clock and render
+settings. Changes to the parent or its linked bytes require a fresh trial.
+An unverifiable device, dependency or tap causes refusal. The comparison
+excerpts are transient. See the
+[terminal example](terminal-sessions.md#compare-alternatives-from-one-parent).
 
 ## What the panel may call
 
@@ -761,8 +830,16 @@ The starting `edit` schema covers individual pitches, event lines, velocity
 scaling and automation points. Call `lookup_tools` with `{"names":["edit"]}`
 to see other phrase changes and batch arguments. The full definition
 replaces the compact one until four other tools displace it or the turn
-ends. This changes the visible parameters only. The same grant and argument
-checks apply on each call. Terminal schema queries return the full definition.
+ends. For one variant, call `lookup_tools` with
+`{"names":["edit"],"op":"transform_points.insert"}` or
+`{"names":["query"],"op":"effective_automation"}`. The response includes
+an `example`, and the next provider request includes that variant's schema.
+The next successful lookup clears the focus. Replace example IDs and guards
+with your current query values. Use qualified names when `op` is ambiguous,
+for example `batch.insert` and `transform_points.insert`. The same grant
+and argument checks apply on each call. In a terminal, use
+`session schema edit --op transform_points.insert` for the same projection.
+Omit `--op` to retrieve the full tool definition.
 
 To change the starting list, set `clip_resident` in the same file and restart
 the host. For example, `{"version":1,"clip_resident":["query","edit"]}`

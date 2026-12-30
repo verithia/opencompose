@@ -116,7 +116,7 @@ function projectInspection(ctx: AiContext, tools: ToolDef[], offered: ReadonlySe
 
   const instructions: string[] = [];
   if (ctx.clips && offered.has("query")) {
-    instructions.push("Use `query` with op overview for intersecting placements or events for local source. Ranges are [start,end). Default onset selects attacks in the range. Use range(start,end,overlap) for notes held into it. Follow next_offset with the same selector and projection. Pass document_start, expected_revision and expected_content_epoch from the read's document_start, revision and content_epoch.");
+    instructions.push("Use `query` with op overview for intersecting placements or events for local source. Use effective_automation with at for a receiver's authored target at one project position, or incoming_routes for main and detector inputs. Ranges are [start,end). Default onset selects attacks in the range. Use range(start,end,overlap) for notes held into it. Follow next_offset with the same selector and projection. Pass document_start, expected_revision and expected_content_epoch from the read's document_start, revision and content_epoch.");
   }
   if (offered.has("project_get")) {
     instructions.push(ctx.clips
@@ -149,7 +149,7 @@ ${listening(capabilities, tools)}
 ${approvals(tools)}${asking(tools)}${searching(tools, true)}${hostNotices()}
 Declare each clip at the top level with \`@clip\`. Place it on a track with \`clip: name [start - end]\`. A clip definition affects all uses.
 Give every timed Clip event an explicit \`@position\`, including notes, hits, rests, controller events and automation points. Use one onset for a chord or grouped hit. Keep step and follow shorthand out of project files.
-${offered.has("edit") ? "Use `edit` with the checked selector and document_start, expected_revision and expected_content_epoch from the read. Use transform_notes with scale_velocity or set_pitch (event_id, zero-based member, written MIDI pitch). For transpose, invert_pitch, velocity_ramp or reset_velocity, timing changes and batch, load the full edit schema via lookup_tools when available. Use transform_points with set_value (matched point_id and an authored value string like \"35%\"). For new keys use explicit insertion. A whole placement includes all repeats. Use placement(id).pass(n) for one repeat, starting at 1. Set make_unique: true when authorized to isolate a shared placement or repeat. Use dry_run: true to check the change before committing." : ""}
+${offered.has("edit") ? "Use `edit` with the checked selector and document_start, expected_revision and expected_content_epoch from the read. Use transform_notes with scale_velocity or set_pitch (event_id, zero-based member, written MIDI pitch). For transpose, invert_pitch, velocity_ramp or reset_velocity, timing changes and batch, look up the operation schema when available. Use transform_points with set_value (matched point_id and an authored value string like \"35%\"), move (clip-local position), or set_curve (outgoing shape). For new keys use explicit insertion. A whole placement includes all repeats. Use placement(id).pass(n) for one repeat, starting at 1. Set make_unique: true when authorized to isolate a shared placement or repeat. Use dry_run: true to check the change before committing." : ""}
 ${offered.has("clip_operation") ? "To silence or restore a single placement including its repeats, use clip_operation with mute or unmute, placement_id, expected_revision and expected_content_epoch. For one occurrence, use clip_operation with make_unique, placement_id, name, expected_revision and expected_content_epoch. Read the new IDs before editing. Move one use with move, placement_id, track_id and start." : ""}
 ${offered.has("project_validate") ? "Validate a complete replacement with project_validate (path, dsl)." : ""}
 ${offered.has("edit_subtree") ? "Propose edit_subtree (path, new_dsl) and check applied. On refusal preserve the user's changes and read again." : ""}
@@ -418,8 +418,8 @@ function buildToolDocs(tools: ToolDef[], clips: boolean, native: boolean): strin
         : AREA_NOTES[area];
     return `### ${AREA_LABELS[area] ?? area}\n${names}${note ? `\n${note}` : ""}`;
   });
-  const lookup = clips
-    ? 'When lookup_tools is offered, call it with {"names":["NAME"]} to load a missing definition for the next request. This does not run the tool.\n'
+  const lookup = clips && tools.some(tool => tool.name === "lookup_tools")
+    ? 'Use lookup_tools {"names":["NAME"]} to load a missing tool for the next request. Add op to get a single operation and an example, such as {"names":["edit"],"op":"transform_points.set_curve"}. This only loads a schema.\n'
     : "";
   return `${lookup}${sections.join("\n\n")}
 

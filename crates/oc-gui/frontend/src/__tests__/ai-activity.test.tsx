@@ -3,6 +3,7 @@ import { fireEvent, render } from "@solidjs/testing-library";
 import { AiThinking } from "../components/AiThinking";
 import { activitySummary, preparingActivity, preparingToolFromText, appendThinking, stepActivity, THINKING_DISPLAY_LIMIT, thinkingPreview } from "../ai/activity";
 import { i18n } from "../stores/i18n";
+import { AiToolArguments } from "../components/AiToolResult";
 
 describe("concise AI activity", () => {
   afterEach(() => i18n.setLocale("en"));
@@ -78,6 +79,33 @@ describe("concise AI activity", () => {
     expect(activitySummary({
       name: "tracks_add", args: '{"name":"Keys"}', changes: { changes: [], more: 0 },
     })).toBe("Add track “Keys”");
+  });
+
+  it.each(i18n.locales)("labels detailed operations and trial activity in %s", locale => {
+    i18n.setLocale(locale);
+    const activity = (name: string, args: object = {}) => activitySummary({ name, args: JSON.stringify(args) });
+    expect(activity("edit", { op: "transform_points", changes: [{ op: "move" }] }))
+      .toBe(i18n.t("ai.activity.moveAutomationPoint"));
+    expect(activity("edit", { op: "transform_points", changes: [{ op: "set_curve" }] }))
+      .toBe(i18n.t("ai.activity.reshapeAutomationCurve"));
+    expect(activity("query", { op: "effective_automation", at: "2:1" }))
+      .toBe(`${i18n.t("ai.activity.inspectEffectiveAutomation")} · 2:1`);
+    expect(activity("query", { op: "incoming_routes" })).toBe(i18n.t("ai.activity.inspectIncomingRoutes"));
+    expect(activity("lookup_tools", { names: ["edit"], op: "transform_points.move" }))
+      .toBe(`${i18n.t("ai.activity.lookupOperation")} · transform_points.move`);
+    expect(stepActivity("trial_prepare")).toBe(i18n.t("ai.activity.prepareTrial"));
+    expect(stepActivity("trial_compare")).toBe(i18n.t("ai.activity.compareTrial"));
+    expect(stepActivity("trial_discard")).toBe(i18n.t("ai.activity.discardTrial"));
+    expect(activity("trial_adopt", { candidate: "a", trial_id: "internal-id" }))
+      .toBe(`${i18n.t("ai.activity.adoptTrial")} · ${i18n.t("ai.activity.trialAlternative", { name: "A" })}`);
+  });
+
+  it("shows the candidate and trial identity in the argument disclosure", () => {
+    i18n.setLocale("en");
+    const view = render(() => <AiToolArguments tool="trial_adopt" content={'{"candidate":"b","trial_id":"example"}'} />);
+    expect(view.getByText("Alternative B")).toBeInTheDocument();
+    expect(view.getByText("Trial ID")).toBeInTheDocument();
+    expect(view.getByText("example")).toBeInTheDocument();
   });
 
   it("names scoped declarations, preset actions and timeline cuts without exposing the library path", () => {

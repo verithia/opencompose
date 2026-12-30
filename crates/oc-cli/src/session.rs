@@ -58,6 +58,9 @@ enum Action {
     Tools,
     Schema {
         tool: String,
+        /// Inspect one query or edit operation, for example move_range or transform_points.insert.
+        #[arg(long)]
+        op: Option<String>,
     },
     /// Pass the arguments object on standard input or in --file.
     Call {
@@ -452,7 +455,13 @@ impl Session {
             Action::Status => json!({"action":"status"}),
             Action::Recent => json!({"action":"recent"}),
             Action::Tools => json!({"action":"tools"}),
-            Action::Schema { tool } => json!({"action":"schema","tool":tool}),
+            Action::Schema { tool, op } => {
+                let mut request = json!({"action":"schema","tool":tool});
+                if let Some(op) = op {
+                    request["op"] = json!(op);
+                }
+                request
+            }
             Action::Call {
                 tool,
                 description,

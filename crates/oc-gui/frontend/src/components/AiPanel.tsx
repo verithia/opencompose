@@ -2987,7 +2987,7 @@ export function AiPanel(props: { onClose?: () => void }) {
                           <span class="ai-tool-call-id" title={msg.tool!.call_id}>{msg.tool!.call_id}</span>
                         </Show>
                       </div>
-                      <Show when={msg.tool!.args}><div>{i18n.t("ai.activity.arguments")}</div><AiToolArguments content={msg.tool!.args!} /></Show>
+                      <Show when={msg.tool!.args}><div>{i18n.t("ai.activity.arguments")}</div><AiToolArguments content={msg.tool!.args!} tool={msg.tool!.name} /></Show>
                       <Show when={msg.content}>
                         <div>{i18n.t("ai.activity.result")}</div><AiToolResult tool={msg.tool!.name} content={msg.content} args={msg.tool!.args} sessionId={openId() ?? undefined} resultSha={msg.resultSha} />
                       </Show>

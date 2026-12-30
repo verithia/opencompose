@@ -56,7 +56,7 @@ impl Patch {
                 buses: columns.buses.selected(&project.buses),
                 clips: columns.definitions.selected(&project.clips),
             },
-            inspection_targets: Default::default(),
+            inspection: Default::default(),
             session: None,
             playback_gap: doc.playback_gap.clone(),
             dormant_hosted_automation: if self.reuse_dormant {

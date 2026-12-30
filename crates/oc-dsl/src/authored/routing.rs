@@ -588,6 +588,8 @@ pub enum ReceiverExpansion {
     Structural,
     /// Every matching placement use, with its own mute state.
     Uses,
+    /// Resolve only one checked placement slot.
+    Placement { row: usize, slot: usize },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -840,6 +842,11 @@ impl<'a> OutputLookup<'a> {
             if owner != Some(definition.id) {
                 return Err(RouteIssue::UnknownRoute);
             }
+            if let ReceiverExpansion::Placement { row, slot: wanted } = expansion
+                && slot != (row, wanted)
+            {
+                return Ok(Vec::new());
+            }
             return Ok(vec![UseEntry {
                 id: UseId::Placement {
                     placement: placement.id,
@@ -857,6 +864,24 @@ impl<'a> OutputLookup<'a> {
         };
         let uses = match expansion {
             ReceiverExpansion::Structural => vec![definition_use],
+            ReceiverExpansion::Placement { row, slot } => {
+                let track = self.tracks.get(row).ok_or(RouteIssue::UnknownRoute)?;
+                let placement = track.placements.get(slot).ok_or(RouteIssue::UnknownRoute)?;
+                let id = match &placement.content {
+                    PlacedContent::Inline(clip) => Some(clip.id),
+                    PlacedContent::Shared(reference) => reference.id,
+                };
+                if id != Some(definition.id) {
+                    return Ok(Vec::new());
+                }
+                vec![UseEntry {
+                    id: UseId::Placement {
+                        placement: placement.id,
+                        instrument,
+                    },
+                    active: !track.muted && !placement.muted,
+                }]
+            }
             ReceiverExpansion::Uses => self
                 .placements
                 .get_or_init(|| {
@@ -979,6 +1004,11 @@ impl<'a> OutputLookup<'a> {
                     .ok_or(RouteIssue::UnknownRoute)?;
                 let preset = self.preset(&part.preset).ok_or(RouteIssue::UnknownRoute)?;
                 let uses = self.uses_for(definition, part.id, request.scope, request.expansion)?;
+                if uses.is_empty()
+                    && matches!(request.expansion, ReceiverExpansion::Placement { .. })
+                {
+                    return Ok(Vec::new());
+                }
                 let port = self
                     .catalog
                     .canonical(preset.id, output)

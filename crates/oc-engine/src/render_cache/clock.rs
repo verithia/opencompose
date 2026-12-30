@@ -188,7 +188,7 @@ impl RenderCache {
         buses: &[String],
         prove_dependencies: bool,
     ) -> Result<(SynchronizedRangeWithBuses, Option<RangeDependencies>), String> {
-        if request.tracks.is_some() || (!request.stems && buses.is_empty()) {
+        if request.tracks.is_some() || (!prove_dependencies && !request.stems && buses.is_empty()) {
             return Err(
                 "A synchronized range requires the full graph and a track or bus tap".into(),
             );
