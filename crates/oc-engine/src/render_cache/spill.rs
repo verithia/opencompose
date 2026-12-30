@@ -821,6 +821,23 @@ impl RenderCache {
                             self.sample_rate,
                             cancel,
                         )?;
+                    } else if let Some(dependencies) = self
+                        .range_clock
+                        .as_mut()
+                        .and_then(|clock| clock.dependencies.as_mut())
+                        && !clip.muted
+                    {
+                        let key = crate::audio_clip::mix_into_track_observed(
+                            crate::media_cache::shared(),
+                            crate::derived_cache::shared(),
+                            (min_start as u64, &mut span_buf),
+                            expanded,
+                            clip,
+                            self.sample_rate,
+                            self.resource_root.as_deref(),
+                            true,
+                        )?;
+                        dependencies.observe_clip(index, &clip.file, key);
                     } else {
                         crate::audio_clip::mix_into_track_window(
                             &mut span_buf,
@@ -854,7 +871,8 @@ impl RenderCache {
             .iter()
             .enumerate()
             .filter(|(index, track_def)| {
-                tracks[*index].is_none()
+                !plan.program.prove_dependencies
+                    && tracks[*index].is_none()
                     && plan.program.single_lane(*index).is_some()
                     && is_direct_drumkit_track(expanded, track_def)
             })
@@ -955,8 +973,23 @@ impl RenderCache {
             if batch.is_empty() {
                 continue;
             }
-            scratch
-                .render_source_batch(requested, expanded, soundfont, &mut plan, &graph, &batch)?;
+            // Move the report through the source renderer so all batches
+            // share the timing observations and media evidence budget.
+            if let Some(dependencies) = self
+                .range_clock
+                .as_mut()
+                .and_then(|clock| clock.dependencies.take())
+            {
+                scratch.range_clock = Some(clock::RangeClock::for_source_batch(dependencies));
+            }
+            let rendered = scratch
+                .render_source_batch(requested, expanded, soundfont, &mut plan, &graph, &batch);
+            if let (Some(clock), Some(batch_clock)) =
+                (&mut self.range_clock, scratch.range_clock.take())
+            {
+                clock.dependencies = batch_clock.dependencies;
+            }
+            rendered?;
             let spool_start = std::time::Instant::now();
             for index in batch {
                 let mut samples = scratch.track_buffers[index]
@@ -1044,6 +1077,9 @@ impl RenderCache {
             MixLayout::new(&graph, self.sample_rate, frames, &self.track_source_tails)?
         };
         let origin = if let Some(clock) = &mut self.range_clock {
+            if let Some(dependencies) = &mut clock.dependencies {
+                dependencies.graph(&graph, expanded);
+            }
             clock.capture(&graph, &mut layout, 0, frames, &[])?;
             RangeOrigin::Project
         } else {
@@ -1061,6 +1097,13 @@ impl RenderCache {
                 track.timeline.start = track.timeline.start.max(input.start as usize);
                 track.timeline.end = track.timeline.end.min(input.end as usize);
             }
+        }
+        // A synchronized evidence pass never publishes a reusable mix.
+        // Seal its sources before mixing. CaptureDependencies::finish checks
+        // the observed files after mixing and disqualifies affected taps if
+        // a file changed, preserving the PCM already captured for listening.
+        if self.proving_dependencies() && !self.render_states_current(&self.native_state_stamps) {
+            return Err("Render source files changed during the spill pass".into());
         }
         let sources = MixInputs::spooled(spool.finish()?, tracks);
         let master = self.mix_input_blocks(
@@ -1106,6 +1149,13 @@ impl RenderCache {
             let track =
                 TrackPcm::append(&mut spool, &mut file_frame, &samples, self.cancel.as_ref())?;
             tracks.push(track);
+        }
+        // A synchronized evidence pass never publishes a reusable mix.
+        // Seal its sources before mixing. CaptureDependencies::finish checks
+        // the observed files after mixing and disqualifies affected taps if
+        // a file changed, preserving the PCM already captured for listening.
+        if self.proving_dependencies() && !self.render_states_current(&self.native_state_stamps) {
+            return Err("Render source files changed during the spill pass".into());
         }
         let sources = MixInputs::spooled(spool.finish()?, tracks);
         // The spool owns the source PCM during playback. Clear cache products
@@ -1374,7 +1424,7 @@ impl RenderCache {
         }
         crate::stage_log::push("block mix", mix_start);
         crate::processing_failure::graph(&graph, cancel).map_err(|error| error.to_string())?;
-        if !self.render_states_current(&self.native_state_stamps) {
+        if !self.proving_dependencies() && !self.render_states_current(&self.native_state_stamps) {
             return Err("Render source files changed during the spill pass".into());
         }
         // The scratch mix can prove its pan law even after releasing source

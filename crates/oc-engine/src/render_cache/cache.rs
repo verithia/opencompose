@@ -1023,6 +1023,7 @@ impl RenderCache {
             .try_for_each(|&frames| source_memory.stereo(frames, 1));
         // The same bounded block mixer serves sparse seeks and PCM spill.
         let window_capture = self.stem_window.is_some();
+        let prove_dependencies = self.proving_dependencies();
         if admission.is_err() || self.audition_plan.is_some() || window_capture {
             let spillable_prefix = self.spill_retain_window.is_some()
                 && scope
@@ -1052,6 +1053,7 @@ impl RenderCache {
                 .with_synth_assets(&inputs.synth_assets)
                 .with_sample_pool(Arc::clone(&inputs.sample_pool))
                 .with_prefix_end(prefix_end.filter(|_| requested_taps.is_none()));
+                program.prove_dependencies = prove_dependencies;
                 if self.eager_audition {
                     let limit = u64::from(sample_rate) * window::EAGER_HISTORY_SECONDS * 64;
                     program.eager_work_budget = Some(std::sync::Mutex::new(limit as f64));
@@ -1119,7 +1121,8 @@ impl RenderCache {
                                 .is_some_and(|w| !w.includes(track))
                                 || prepared.borrows_pcm(track)
                                 || spill::is_direct_audio_clip_track(def)
-                                || spill::is_direct_drumkit_track(project, def)
+                                || (!prove_dependencies
+                                    && spill::is_direct_drumkit_track(project, def))
                             {
                                 0
                             } else {
@@ -1314,9 +1317,13 @@ impl RenderCache {
             .as_mut()
             .and_then(|clock| clock.dependencies.as_mut());
         if let Some(dependencies) = dependencies.as_deref_mut() {
-            dependencies.prepare_tracks(&self.track_dirty);
+            if batch.is_none() {
+                dependencies.prepare_tracks(&self.track_dirty);
+            }
             for (i, track) in lane_project.tracks.iter().enumerate() {
-                if !source_chains[i].effects.is_empty() {
+                if !source_chains[i].effects.is_empty()
+                    && (batch.is_none() || self.track_dirty[targets[i]])
+                {
                     dependencies
                         .source_inserts(targets[i], &crate::source_lanes::effects(project, track));
                 }
@@ -3318,12 +3325,8 @@ impl RenderCache {
             && self.master_buffer.is_some()
             && !self.is_dirty();
         let full = request.tracks.is_none() || selected.len() == timeline.tracks.len();
-        // The stem window owns standalone track taps. Explicit signal
-        // observers and their dependency evidence share the resident pass.
-        let track_taps_only = self
-            .range_clock
-            .as_ref()
-            .is_some_and(|clock| stages == 0 && buses == 0 && clock.dependencies.is_none());
+        // Explicit bus and stage observers share the resident pass.
+        let track_taps_only = self.range_clock.is_some() && stages == 0 && buses == 0;
         if request.stems
             && (self.stem_capture.is_none() || track_taps_only)
             && (full || !ready)

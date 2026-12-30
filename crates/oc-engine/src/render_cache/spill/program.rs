@@ -61,6 +61,7 @@ pub(in crate::render_cache) struct Program<'a> {
     pub(in crate::render_cache) source_windows: Option<Vec<Option<DryWindow>>>,
     /// Resident spool capacity charged to each batch, in stereo frames.
     pub(in crate::render_cache) spool_frames: usize,
+    pub(in crate::render_cache) prove_dependencies: bool,
     /// Oscillator work shared by all batches of one speculative render.
     pub(in crate::render_cache) eager_work_budget: Option<Mutex<f64>>,
     by_lane: Vec<Vec<MidiEvent>>,
@@ -97,6 +98,7 @@ impl<'a> Program<'a> {
             prefix_end: None,
             source_windows: None,
             spool_frames: 0,
+            prove_dependencies: false,
             eager_work_budget: None,
             pool: Arc::default(),
             chains: inputs.chains,

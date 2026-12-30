@@ -777,7 +777,7 @@ impl RenderCache {
                     request,
                     selected,
                     project.tracks.len(),
-                    self.range_clock.is_some(),
+                    self.range_clock.as_ref(),
                 )?;
                 if selected.len() == project.tracks.len() {
                     RenderScope::Full

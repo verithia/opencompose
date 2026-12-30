@@ -99,7 +99,12 @@ advances from the origin through the compensated end. Workers can process
 the prefix without copying taps. Blocks that overlap the window supply the
 master and track taps in the same pass, including bus sidechains. A
 synchronized request uses the graph's pre-master alignment for the mix and
-each track's own trim for its tap. The budget includes zero padding after
+each track's own trim for its tap. When the caller requests dependency
+evidence, the source batches share one observation budget. Each source
+reports its own files, even for repeated performances. The final graph
+determines which observations reach each tap. A file replaced after source
+preparation disqualifies the affected proof while the recorded audio
+remains available. The budget includes zero padding after
 the tail. An ordinary range can retain its exact stereo interval in the
 bounded cache. A synchronized capture has a distinct origin and cannot
 answer ordinary mix requests. Neither publishes a full-length cache.

@@ -219,7 +219,8 @@ pub(super) fn plan(
             };
             windows[lane] = Some(DryWindow { range, history });
         }
-        if has_gain || !reusable {
+        // Each source must observe its own media for synchronized evidence.
+        if has_gain || !reusable || program.prove_dependencies {
             continue;
         }
         let setup = &events[..events.len() - notes.len()];

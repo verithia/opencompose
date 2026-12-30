@@ -190,3 +190,48 @@ fn a_late_stem_window_reuses_only_its_covered_mix_on_the_same_clock() {
     assert_eq!(hit.audio, capture.audio[6..406]);
     assert!(!render(8204, 8408, false).cache_hit);
 }
+
+#[test]
+fn track_window_collects_dependency_evidence_across_source_batches() {
+    use std::fmt::Write;
+    let root = tempfile::tempdir().unwrap();
+    window_sample(root.path(), 8000, 0.2, 0);
+    let mut source = String::from(
+        r#"@project
+  tempo: 120
+@preset sampler | source: builtin, plugin: "builtin.sampler"
+  params: {sampler.sample_file: "voice.wav"}
+"#,
+    );
+    // The full track outputs alone exceed this budget. Each distinct
+    // performance references the same media in two distant sections.
+    for i in 0..12 {
+        writeln!(
+            source,
+            "@clip line{i}
+  - voice | preset: sampler
+    @0 C4 1q
+    @{} E4 1q
+@track row{i}
+  clip: line{i} [0 - 32q]",
+            i + 16
+        )
+        .unwrap();
+    }
+    let mut cache = RenderCache::new();
+    cache.set_resource_root(Some(root.path().into()));
+    cache.mix_pcm_budget = crate::render_memory::PcmBudget::with_limit(4 * 1024 * 1024);
+    let ((output, _, clocks, _), proof) = synchronized_sample_proof(&mut cache, &source, 2000);
+    assert_eq!(
+        (clocks.len(), output.stems.len(), proof.tracks.len()),
+        (12, 12, 12)
+    );
+    assert!(proof.master.deterministic, "{:?}", proof.master.issues);
+    assert_eq!(proof.master.media.len(), 1);
+    for (i, _, samples) in output.stems {
+        assert_eq!(samples.len(), 4000);
+        assert!(samples.iter().any(|v| v.abs() > 0.001));
+        assert_eq!(proof.tracks[i], proof.master);
+    }
+    assert!(!cache.has_master_audio());
+}

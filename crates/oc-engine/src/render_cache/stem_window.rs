@@ -108,7 +108,7 @@ impl RenderCache {
         request: &RangeRenderRequest,
         selected: &[usize],
         count: usize,
-        synchronized: bool,
+        clock: Option<&RangeClock>,
     ) -> Result<(), String> {
         let end =
             usize::try_from(request.end_sample).map_err(|_| "Stem window exceeds platform size")?;
@@ -121,7 +121,7 @@ impl RenderCache {
             selected: mask,
             tracks: Vec::new(),
         });
-        self.range_clock = synchronized.then(RangeClock::default);
+        self.range_clock = clock.map(RangeClock::for_track_window);
         self.capture_export_stems();
         if let Some(taps) = &mut self.stem_capture {
             taps.selection.buses = Some(Vec::new());
