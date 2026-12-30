@@ -32,6 +32,7 @@ pub(crate) enum QueryOp {
     Placements,
     Events,
     UnusedClips,
+    PresetCheck,
     Form,
 }
 
@@ -54,6 +55,23 @@ enum Changes {
 #[derive(Debug, serde::Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum DeclarationChange {
+    /// Copy one preset by name from a workspace-relative OCP file, including supported dependencies. Use alone.
+    CopyPreset {
+        source_project: String,
+        preset: String,
+    },
+    /// Generate a repeatable OpenSynth patch on preset(name).
+    RandomizePreset {
+        selector: String,
+        seed: u64,
+    },
+    /// Toggle one OpenSynth macro binding on preset(name). Use a native control such as filter.cutoff.
+    MacroLearn {
+        selector: String,
+        #[schemars(range(min = 1, max = 8))]
+        macro_index: usize,
+        control: String,
+    },
     /// Select a recorded sample pass inside track(name).range(a,b,overlap). Keep the originals. Optional trim_db replaces its placement trim. Optional crossfade_ms fades at both ends inside the range.
     CompTake {
         selector: String,
@@ -201,6 +219,8 @@ typed_arguments! {
         pub op: QueryOp,
         /// For example track(Keys).range(5:1,7:1,overlap) or placement(first).pass(2).instrument(voice). Selection uses [start,end) and defaults to onset. Use project with unused_clips or form. For one form declaration use header, section(name) or marker(name).
         pub selector: String,
+        /// Only for preset_check. Compare preset(name) against the selected clip or placement instrument.
+        pub preset: Option<String>,
         /// Include exact source and project times in quarters for events.
         #[serde(default)]
         pub resolved: bool,
@@ -260,24 +280,29 @@ pub(crate) struct Staged {
 impl EditArgs {
     /// Host notices only keep an argument preview. Keep reproducible seeds
     /// in the receipt even when a variation is the final change of a batch.
-    pub(crate) fn variation_seeds(&self) -> Vec<u32> {
-        fn seeds(ops: &[EventTransform]) -> impl Iterator<Item = u32> + '_ {
+    pub(crate) fn variation_seeds(&self) -> Vec<u64> {
+        fn seeds(ops: &[EventTransform]) -> impl Iterator<Item = u64> + '_ {
             ops.iter().filter_map(|op| match op {
-                EventTransform::Humanize { seed, .. } => Some(*seed),
+                EventTransform::Humanize { seed, .. } => Some(u64::from(*seed)),
                 _ => None,
             })
         }
         match &self.changes {
             Changes::Notes(ops) => seeds(ops).collect(),
             Changes::Points(_) => Vec::new(),
-            Changes::Declarations(ops) => ops
-                .iter()
-                .filter_map(|op| match op {
-                    DeclarationChange::TransformNotes { changes, .. } => Some(changes),
-                    _ => None,
-                })
-                .flat_map(|ops| seeds(ops))
-                .collect(),
+            Changes::Declarations(ops) => {
+                let mut result = Vec::new();
+                for op in ops {
+                    match op {
+                        DeclarationChange::TransformNotes { changes, .. } => {
+                            result.extend(seeds(changes))
+                        }
+                        DeclarationChange::RandomizePreset { seed, .. } => result.push(*seed),
+                        _ => {}
+                    }
+                }
+                result
+            }
         }
     }
 

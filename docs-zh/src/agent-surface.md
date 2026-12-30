@@ -155,6 +155,12 @@ AI 助手排除以下工具：
 
 用 `edit` 将声明编辑和事件变换合成一次改动，设置 `op: "batch"` 和 `selector: "project"`，并在外层请求中传入当前的 `document_start`、`expected_revision` 和 `expected_content_epoch`。每项 `replace` 或 `remove` 用独立的选择器指定完整对象，例如 `preset(keys)`、`clip(line).instrument(voice)`、`track(Keys)`、`placement(first)` 或 `bus(room)`。`replace` 和 `insert` 需要提供完整的 `dsl`。插入会将顶层声明追加到文件末尾，前面的改动可以引用稍后才添加的名称。
 
+替换乐器前，用 `query` 查询 `{"op":"preset_check","selector":"clip(line).instrument(voice)","preset":"preset(keys)"}`。这一步只比较一个候选预置，不修改工程。返回 `needs_mapping` 时，先核对缺少的鼓垫、变化的 MIDI 音高和目标鼓垫。长列表要检查截断标记。工程有变化时重新查询。
+
+在批次里用 `{"op":"randomize_preset","selector":"preset(keys)","seed":42}` 随机调整 OpenSynth 音色。初始音色和种子相同时，结果相同。用 `{"op":"macro_learn","selector":"preset(keys)","macro_index":1,"control":"filter.cutoff"}` 绑定宏，编号为 1–8。每个预置在同一批次只能调整一次。重复学习同一映射会解除绑定，重试前先查看 `macro_results`。目标不支持或矩阵已满时，预置保持不变。
+
+跨工程复用时，批次中只放 `{"op":"copy_preset","source_project":"library/keys.ocp","preset":"Borrowed"}`。源路径相对于当前工作区。涉及外部文件时先保存目标工程。支持的采样会复制到目标工程的媒体目录，原工程离线后仍可使用。无法安全解析的依赖（包括不透明的插件状态）会被拒绝。重名时以 `copied_preset.name` 为准，文件数见 `copied_preset.asset_count`。用 `dry_run` 验证时不会创建文件。复制成功后再把新预置分配给乐器。
+
 在批次里用 `{"op":"move_effect","selector":"bus(room)","from":1,"to":2}` 移动效果器，用 `{"op":"remove_effect","selector":"master","index":1}` 移除效果器。槽位从 1 开始计数。`preset(keys)` 可以加从 1 开始的 `output` 指定输出，默认选主输出。每批对同一条链只能调整一次顺序。自动化、控制映射和侧链会跟随原效果器，按名称引用的标签保持不变。工程版本已变化或无法确认接收端时会拒绝提交。移除效果器时，可以在同一批中删除或替换引用它的自动化乐段和侧链发送方的声明，顺序不限。替换后的声明必须解除引用或改绑到其他目标。只改曲线或发送量会保留旧槽位，整批操作都会被拒绝。控制映射需要提前解绑。
 
 在批次里使用 `{"op":"sample_settings","selector":"placement(hit).pass(2)","make_unique":true,"changes":{"reverse":true,"gain_db":-6,"source_tempo":null}}` 可以只倒放第二遍，降低 6 dB 并清除源速度。宿主按需隔离这一遍，保留摆放长度和原始文件。要修改所有引用，选择 `clip(name)` 并省略 `make_unique`。这里不接受时间范围和乐器选择器。省略字段会保留原值，写入 0 dB 或 `false` 均有效。只有 `source_tempo` 可以用 `null` 清除。其他参数包括 `speed`、`stretch`、`invert`、`pitch_st`、`keep_pitch`、`tempo_follow`、`formant`、`preserve_formants` 和 `bypass_processing`。

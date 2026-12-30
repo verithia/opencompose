@@ -340,6 +340,31 @@ as `preset(keys)`, `clip(line).instrument(voice)`, `track(Keys)`,
 `dsl`. An insert appends top-level declarations. A later insertion can supply
 a name referenced by an earlier operation.
 
+Before changing an instrument, ask `query` for
+`{"op":"preset_check","selector":"clip(line).instrument(voice)","preset":"preset(keys)"}`.
+It compares a single candidate with the current preset without editing.
+For `needs_mapping`, check the missing pads and MIDI note changes against
+the destination pads before replacing the instrument. Check truncation flags
+before relying on a long list. Use a new query if the project changes.
+
+For OpenSynth, use a batch entry such as
+`{"op":"randomize_preset","selector":"preset(keys)","seed":42}` or
+`{"op":"macro_learn","selector":"preset(keys)","macro_index":1,"control":"filter.cutoff"}`.
+Each preset can be targeted once per batch. The same seed and starting patch
+give the same result. Macro slots run from 1 to 8. Check `macro_results`
+before repeating a request. Learning an existing binding removes it.
+An unsupported destination or full matrix leaves the preset unchanged.
+
+To reuse a preset, pass
+`{"op":"copy_preset","source_project":"library/keys.ocp","preset":"Borrowed"}`
+as the only batch entry. The source path is relative to the active workspace.
+Use a saved destination for file dependencies. Supported samples are copied
+into project media, so the copy can be used after the source goes offline.
+The tool refuses dependencies it cannot safely resolve, including opaque
+plug-in state. Read `copied_preset.name` for the new name after any naming
+conflict and `copied_preset.asset_count` for the file count. Use `dry_run` to
+check without creating files. Bind the new preset in a subsequent edit.
+
 To reorder a chain use a batch entry such as
 `{"op":"move_effect","selector":"bus(room)","from":1,"to":2}`.
 To remove an insert use

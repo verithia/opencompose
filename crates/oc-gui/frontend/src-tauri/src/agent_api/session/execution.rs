@@ -1209,6 +1209,8 @@ impl Client<'_> {
                     "declaration_count",
                     "transform_count",
                     "variation_seeds",
+                    "macro_results",
+                    "copied_preset",
                     "created_count",
                     "placement_id",
                     "created_placements",

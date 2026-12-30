@@ -16,6 +16,7 @@ use std::{
 };
 
 mod batch;
+mod preset_actions;
 mod slots;
 pub(super) use batch::declarations;
 

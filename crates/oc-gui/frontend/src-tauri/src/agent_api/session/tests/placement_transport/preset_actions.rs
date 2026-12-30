@@ -201,3 +201,77 @@ fn desktop_macro_learn_publishes_the_route_and_its_removal_to_agent_readers() {
         assert_eq!(patch_readback(&rig, surface, "unlearned"), initial);
     }
 }
+
+#[test]
+fn agent_patch_actions_share_desktop_parameters_and_restore_original_source() {
+    let desktop = tempfile::tempdir().unwrap();
+    let (_history, reference) = Surface::Desktop.rig(desktop.path(), SOURCE);
+    desktop_randomize(&reference, snapshot(&reference).0, "lead", 42).unwrap();
+    let expected = patch_readback(&reference, Surface::Panel, "reference");
+    drop(reference);
+    drop(_history);
+    for surface in [Surface::Standalone, Surface::Attached, Surface::Panel] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_history, rig) = surface.rig(dir.path(), SOURCE);
+        let learn = json!({"op":"batch","selector":"project","changes":[
+            {"op":"macro_learn","selector":"preset(lead)","macro_index":1,"control":"filter.cutoff"}
+        ]});
+        let bound = surface.edit(&rig, "bind", learn.clone());
+        assert_eq!(
+            bound["macro_results"][0]["status"], "bound",
+            "{surface:?} {bound}"
+        );
+        assert_eq!(bound["macro_results"][0]["slot"], 1);
+        assert!(rig.source().contains("mod.1.amount"));
+        let removed = surface.edit(&rig, "unbind", learn);
+        assert_eq!(removed["macro_results"][0]["status"], "unbound");
+        assert!(!rig.source().contains("mod.1."));
+        let previous = rig.source();
+        let result = surface.edit(
+            &rig,
+            "random",
+            json!({"op":"batch","selector":"project","changes":[
+                {"op":"randomize_preset","selector":"preset(lead)","seed":42}
+            ]}),
+        );
+        assert_eq!(result["variation_seeds"], json!([42]));
+        assert_eq!(patch_readback(&rig, surface, "edited"), expected);
+        let after = rig.source();
+        assert_eq!(snapshot(&rig).2, 3);
+        surface.invoke(
+            &rig,
+            "undo-seed",
+            ToolId::Undo,
+            json!({"expected_revision":rig.revision()}),
+        );
+        assert_eq!(rig.source(), previous);
+        surface.invoke(
+            &rig,
+            "redo-seed",
+            ToolId::Redo,
+            json!({"expected_revision":rig.revision()}),
+        );
+        assert_eq!(rig.source(), after);
+    }
+}
+
+#[test]
+fn preset_batch_refuses_two_writers_even_when_the_parameters_are_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = SOURCE.replace("  params: {filter.cutoff: 2kHz, filter.model: 0}\n", "");
+    let (_history, rig) = Surface::Standalone.rig(dir.path(), &source);
+    let base = Surface::Standalone.invoke(&rig,"base",ToolId::ClipQuery,
+        json!({"op":"preset_check","selector":"clip(line).instrument(voice)","preset":"preset(lead)"}));
+    let args = json!({
+        "op":"batch","selector":"project","document_start":base["document_start"],
+        "expected_revision":base["revision"],"expected_content_epoch":base["content_epoch"],
+        "changes":[
+            {"op":"randomize_preset","selector":"preset(lead)","seed":42},
+            {"op":"macro_learn","selector":"preset(lead)","macro_index":2,"control":"filter.cutoff"}
+        ]
+    });
+    let refused = rig.call("overlap", "edit", args);
+    assert_eq!(refused["tool_code"], "clip.overlapping_owners", "{refused}");
+    assert_eq!(rig.source(), source);
+    assert_eq!(snapshot(&rig).2, 0);
+}

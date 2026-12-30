@@ -14,7 +14,7 @@ mod clip_clock;
 mod clip_create;
 mod clip_effects;
 mod clip_hosted_automation;
-mod clip_instruments;
+pub(crate) mod clip_instruments;
 mod clip_labels;
 pub(crate) mod clip_local;
 mod clip_mixer_node;

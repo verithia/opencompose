@@ -215,3 +215,128 @@ fn agent_preset_authoring_with_project_local_sfz_saves_and_reopens() {
         project.lower().unwrap();
     }
 }
+
+#[test]
+fn agent_copied_preset_resolves_all_regions_after_the_original_is_gone() {
+    for surface in [Surface::Standalone, Surface::Attached, Surface::Panel] {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("library");
+        fs::create_dir_all(library.join("tones")).unwrap();
+        fs::write(
+            library.join("keys.ocp"),
+            r#"@ocp "0.1.0"
+@preset Borrowed | source: sample, file: "keys.sfz"
+"#,
+        )
+        .unwrap();
+        fs::write(library.join("keys.sfz"),
+            "<control> default_path=tones/\n<region> sample=first.wav key=60\n<region> sample=second.wav key=62\n").unwrap();
+        let wav = [0.125, 0.25]
+            .map(|level| oc_engine::wav::mono_wav_bytes(&vec![level; 480], 48000).unwrap());
+        fs::write(library.join("tones/first.wav"), &wav[0]).unwrap();
+        fs::write(library.join("tones/second.wav"), &wav[1]).unwrap();
+        let (_history, rig) = surface.rig(dir.path(), CLIPS);
+        let original = rig.source();
+        let reply = surface.edit(
+            &rig,
+            "copy-keys",
+            json!({
+                "op":"batch","selector":"project","changes":[
+                    {"op":"copy_preset","source_project":"library/keys.ocp","preset":"Borrowed"}
+                ]
+            }),
+        );
+        let edited = rig.source();
+        assert!(!edited.contains("library/"));
+        assert_eq!(
+            reply["copied_preset"],
+            json!({"name":"Borrowed","asset_count":3})
+        );
+        assert_eq!(rig.state().lock_inner().undo.applied_level(), 1);
+        fs::remove_dir_all(library).unwrap();
+        surface.invoke(
+            &rig,
+            "undo-copy",
+            ToolId::Undo,
+            json!({"expected_revision":rig.revision()}),
+        );
+        assert_eq!(rig.source(), original);
+        surface.invoke(
+            &rig,
+            "redo-copy",
+            ToolId::Redo,
+            json!({"expected_revision":rig.revision()}),
+        );
+        assert_eq!(rig.source(), edited);
+        if !matches!(surface, Surface::Standalone) {
+            crate::commands::save_document(None, rig.state(), None).unwrap();
+        }
+        drop(rig);
+        let reopened = Rig::new(dir.path(), true, None);
+        assert_eq!(reopened.source(), edited);
+        let inner = reopened.state().lock_inner();
+        let presets = &inner.authored.as_ref().unwrap().project.presets;
+        let preset = presets.iter().find(|p| p.name == "Borrowed").unwrap();
+        let PresetSource::Device {
+            file: Some(path), ..
+        } = &preset.source
+        else {
+            panic!("expected sampler")
+        };
+        assert!(std::path::Path::new(path).is_relative());
+        let patch = oc_synth::sampler::patch_from_sfz_file(&dir.path().join(path), &[]).unwrap();
+        assert_eq!(patch.regions.len(), 2);
+        for (region, bytes) in patch.regions.iter().zip(wav) {
+            assert_eq!(fs::read(&region.sample).unwrap(), bytes);
+        }
+    }
+}
+
+#[test]
+fn copying_a_preset_requires_edits_and_a_dry_run_creates_no_media() {
+    for writable in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let _history = journal::test_root(dir.path().join("history"));
+        fs::write(dir.path().join("Two voices Ω.ocp"), CLIPS).unwrap();
+        fs::write(
+            dir.path().join("other.ocp"),
+            r#"@ocp "0.1.0"
+@preset Sound | source: sample, file: "click.wav"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("click.wav"),
+            oc_engine::wav::mono_wav_bytes(&[0.0; 96], 48000).unwrap(),
+        )
+        .unwrap();
+        let mut rig = Rig::new(dir.path(), true, None);
+        rig.host.edits = writable;
+        let base = Surface::Standalone.invoke(
+            &rig,
+            "base",
+            ToolId::ClipQuery,
+            json!({"op":"overview","selector":"project"}),
+        );
+        let response = rig.call(
+            "attempt-copy",
+            "edit",
+            json!({
+                "op":"batch","selector":"project","document_start":base["document_start"],
+                "expected_revision":base["revision"],"expected_content_epoch":base["content_epoch"],
+                "changes":[{"op":"copy_preset","source_project":"other.ocp","preset":"Sound"}],
+                "dry_run":writable
+            }),
+        );
+        assert_eq!(response["ok"], writable, "{response}");
+        if writable {
+            assert_eq!(
+                response["result"]["copied_preset"]["asset_count"], 1,
+                "{response}"
+            );
+        }
+        assert_eq!(rig.source(), CLIPS);
+        assert_eq!(rig.state().lock_inner().undo.applied_level(), 0);
+        assert!(!dir.path().join("media").exists());
+    }
+}

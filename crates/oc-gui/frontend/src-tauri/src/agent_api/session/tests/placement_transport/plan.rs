@@ -239,3 +239,45 @@ fn preset_replacement_reuses_the_selected_kit_and_stages_a_new_synth_across_surf
         }
     }
 }
+
+#[test]
+fn agent_replacement_check_reports_the_desktop_policy_without_editing() {
+    for surface in [Surface::Standalone, Surface::Attached, Surface::Panel] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_history, rig) = surface.rig(dir.path(), SOURCE);
+        let revision = rig.revision();
+        for (name, status) in [
+            ("original", "current"),
+            ("compatible", "compatible"),
+            ("replacement", "needs_mapping"),
+            ("old", "incompatible"),
+            ("bound", "bound"),
+        ] {
+            let result = surface.invoke(
+                &rig,
+                name,
+                ToolId::ClipQuery,
+                json!({
+                    "op":"preset_check","selector":"clip(groove).instrument(drums)",
+                    "preset":format!("preset({name})")
+                }),
+            );
+            assert_eq!(result["status"], status, "{surface:?} {result}");
+            assert_eq!(result["affected_notes"], 2);
+            assert_eq!(result["current_preset_name"], "original");
+            assert_eq!(result["revision"], revision);
+            if status == "needs_mapping" {
+                assert_eq!(result["target_pads"], json!(["bd", "snare"]));
+                assert_eq!(
+                    result["mismatched_pads"],
+                    json!([
+                        {"pad":"kick","note":36,"reason":{"kind":"missing"},"note_count":1},
+                        {"pad":"snare","note":38,"reason":{"kind":"note_changed","to_note":40},"note_count":1}
+                    ])
+                );
+            }
+        }
+        assert_eq!(rig.source(), SOURCE);
+        assert_eq!(rig.state().lock_inner().undo.applied_level(), 0);
+    }
+}

@@ -14,6 +14,9 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+mod workspace_copy;
+pub(crate) use workspace_copy::prepare_copy;
+
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ExternalAsset {
     pub(crate) field: String,
@@ -311,12 +314,7 @@ pub(super) fn stage_external_preset(
             format!("External project could not be parsed: {err}"),
         )
     })?;
-    let Some(found) = external.presets.iter().find(|p| p.name == preset_name) else {
-        return Err(Issue::refusal(
-            "clip.external_preset",
-            format!("Preset '{preset_name}' was not found in the selected project."),
-        ));
-    };
+    let found = find_preset(&external, preset_name)?;
 
     let assets = collect_preset_assets(source_dir, found);
     let missing: Vec<&str> = assets
@@ -335,10 +333,9 @@ pub(super) fn stage_external_preset(
         ));
     }
 
-    let mut copied = (**found).clone();
-    // Strip source-only provenance fields (`create_from: file(...)` becomes self-contained).
+    let mut copied = found.clone();
     let needs_files = !assets.is_empty();
-    let mut staged_paths = Vec::new();
+    let mut staged_paths = StagedFiles::empty();
     if needs_files {
         let dest_dir = dest_project_path.and_then(Path::parent).ok_or_else(|| {
             Issue::refusal(
@@ -357,7 +354,7 @@ pub(super) fn stage_external_preset(
         let copy_one = |src: &Path,
                         rel_hint: &Path,
                         copied_map: &mut HashMap<PathBuf, PathBuf>,
-                        staged: &mut Vec<PathBuf>|
+                        staged: &mut StagedFiles|
          -> Result<String, Issue> {
             let canonical_src = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
             if let Some(existing_rel) = copied_map.get(&canonical_src) {
@@ -394,7 +391,7 @@ pub(super) fn stage_external_preset(
                     format!("Failed to copy asset '{}': {err}", src.display()),
                 )
             })?;
-            staged.push(abs_dest);
+            staged.0.push(abs_dest);
             copied_map.insert(canonical_src, candidate_rel.clone());
             Ok(to_posix(&candidate_rel))
         };
@@ -460,7 +457,21 @@ pub(super) fn stage_external_preset(
         }
     }
 
-    Ok((copied, StagedFiles(staged_paths)))
+    Ok((copied, staged_paths))
+}
+
+fn find_preset<'a>(project: &'a Project, name: &str) -> Result<&'a PresetDefinition, Issue> {
+    project
+        .presets
+        .iter()
+        .find(|preset| preset.name == name)
+        .map(|preset| &**preset)
+        .ok_or_else(|| {
+            Issue::refusal(
+                "clip.external_preset",
+                "The selected preset was not found in the external project.",
+            )
+        })
 }
 
 pub(super) async fn list_presets(path: String) -> Result<ExternalProjectCatalog, Issue> {

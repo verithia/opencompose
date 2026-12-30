@@ -104,6 +104,7 @@ pub(in crate::agent_tools::clips) struct Batch {
     pub candidate: Option<Candidate>,
     pub created: Vec<Hit>,
     pub transform_count: usize,
+    pub macro_results: Vec<crate::commands::MacroLearnResult>,
 }
 
 fn overlapping() -> Issue {
@@ -158,6 +159,7 @@ pub(in crate::agent_tools::clips) fn declarations(
     changes: &[DeclarationChange],
     media: Option<&crate::commands::shared::ProjectMedia>,
 ) -> Result<Batch, Issue> {
+    let mut macro_results = Vec::new();
     let mut owners: Vec<(usize, EditRegion)> = Vec::with_capacity(changes.len());
     let mut orders = Vec::new();
     let mut form = Vec::new();
@@ -165,6 +167,12 @@ pub(in crate::agent_tools::clips) fn declarations(
     let mut transforms = Vec::new();
     for (index, change) in changes.iter().enumerate() {
         let region = match change {
+            DeclarationChange::CopyPreset { .. } => {
+                return Err(Issue::refusal(
+                    "clip.copy_preset",
+                    "Use copy_preset alone in its own batch.",
+                ));
+            }
             DeclarationChange::Consolidate { .. } | DeclarationChange::Bounce { .. } => {
                 return Err(Issue::refusal(
                     "clip.print",
@@ -187,6 +195,14 @@ pub(in crate::agent_tools::clips) fn declarations(
             } => {
                 orders.push(effect_order(document, selector, *output, *index, None)?);
                 continue;
+            }
+            DeclarationChange::MacroLearn { selector, .. }
+            | DeclarationChange::RandomizePreset { selector, .. } => {
+                let target = Selector::parse(selector)?.resolve(document)?;
+                if !matches!(target.root, ResolvedRoot::Preset(_)) {
+                    return Err(Issue::refusal("clip.preset", "Choose preset(name)."));
+                }
+                owner(document, source, &target)?
             }
             DeclarationChange::Replace { selector, .. }
             | DeclarationChange::Remove { selector } => {
@@ -267,7 +283,7 @@ pub(in crate::agent_tools::clips) fn declarations(
             let text = splice::render_splices(source, patches)?;
             let candidate =
                 Candidate::from_splice_reusing(next, document.session.as_deref(), text)?;
-            return checked_receipt(candidate, Vec::new(), 0);
+            return checked_receipt(candidate, Vec::new(), 0, macro_results);
         }
         edits.extend(patches);
         ordered_base = Some((next, guard));
@@ -323,7 +339,7 @@ pub(in crate::agent_tools::clips) fn declarations(
                     let path = format!("{}:{}", target.kind, target.id);
                     let (next, _, created) =
                         replacement_with_created(document, source, &path, dsl)?;
-                    return checked_receipt(next, created, 0);
+                    return checked_receipt(next, created, 0, macro_results);
                 }
                 let lowered = lower_region(document, &region, dsl, &pending)?;
                 let text = replacement_text(source, &mut region.bytes, &lowered.source)?;
@@ -331,8 +347,27 @@ pub(in crate::agent_tools::clips) fn declarations(
                 edits.push((region.bytes, text.to_owned()));
                 pending.extend(lowered.declarations);
             }
+            DeclarationChange::RandomizePreset { seed, .. } => {
+                let Slot::Preset(preset) = region.slot else {
+                    return Err(scope());
+                };
+                edits.extend(preset_actions::randomize(document, source, preset, *seed)?);
+            }
+            DeclarationChange::MacroLearn {
+                macro_index,
+                control,
+                ..
+            } => {
+                let Slot::Preset(preset) = region.slot else {
+                    return Err(scope());
+                };
+                let (patches, result) =
+                    preset_actions::macro_learn(document, source, preset, *macro_index, control)?;
+                edits.extend(patches);
+                macro_results.push(result);
+            }
             DeclarationChange::Remove { .. } => edits.push((region.bytes, String::new())),
-            _ => unreachable!("only structural replacements and removals have an owner here"),
+            _ => unreachable!("only whole declarations have an owner here"),
         }
     }
     // Normalize the additions together so generated names cannot collide
@@ -369,6 +404,7 @@ pub(in crate::agent_tools::clips) fn declarations(
             candidate: None,
             created: Vec::new(),
             transform_count,
+            macro_results,
         });
     }
     // Distinguish conflicting operations from a missing source-map owner.
@@ -443,7 +479,7 @@ pub(in crate::agent_tools::clips) fn declarations(
     };
     candidate.warnings.extend(warnings);
     let created = materialized_hits(&candidate.document, &pending, true);
-    checked_receipt(candidate, created, transform_count)
+    checked_receipt(candidate, created, transform_count, macro_results)
 }
 
 // Check names on the final graph so simultaneous renames can exchange names.
@@ -501,6 +537,7 @@ fn checked_receipt(
     candidate: Candidate,
     created: Vec<Hit>,
     transform_count: usize,
+    macro_results: Vec<crate::commands::MacroLearnResult>,
 ) -> Result<Batch, Issue> {
     const MAX_CREATED: usize = 64;
     const MAX_CREATED_BYTES: usize = 64 * 1024;
@@ -515,6 +552,7 @@ fn checked_receipt(
         candidate: Some(candidate),
         created,
         transform_count,
+        macro_results,
     })
 }
 
