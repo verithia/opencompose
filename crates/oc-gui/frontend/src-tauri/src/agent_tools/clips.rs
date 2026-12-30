@@ -532,7 +532,12 @@ fn execute<'a>(
                     "Supply preset(name) without paging or resolved for preset_check.",
                 ));
             };
-            return preset_check::read(&inner, &request.selector, preset).map(Dispatched::from);
+            let stamp = ClipStamp::capture(&inner);
+            let inspection = preset_check::capture(&inner, &request.selector, preset)?;
+            drop(inner);
+            let result = inspection.read()?;
+            stamp.current(&state.lock_inner())?;
+            return Ok(result.into());
         }
         if request.preset.is_some() {
             return Err(Issue::refusal(

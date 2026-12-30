@@ -3,19 +3,40 @@
 use super::{AppStateInner, Issue, inspect::label};
 use crate::{
     ai::agent_loop::wire::MAX_SENT_CHARS,
-    commands::clip_instruments::plan::inspect_existing_replacement,
+    commands::clip_instruments::plan::{ProjectView, inspect_existing_replacement},
     state::clip_document::{
         ClipSession,
         selector::{ResolvedRoot, Selector},
     },
 };
-use oc_dsl::authored::ClipContent;
+use oc_dsl::authored::{ClipContent, ClipDefinition, PlacementId, PresetDefinition, Shared};
 use serde::Serialize;
 use serde_json::{Value, json};
 
 const MAX_PAD_ROWS: usize = 32;
 
-pub(super) fn read(inner: &AppStateInner, selector: &str, preset: &str) -> Result<Value, Issue> {
+#[cfg(test)]
+thread_local! {
+    static BEFORE_READ: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) struct Preflight {
+    project: ProjectView<'static>,
+    clip: Shared<ClipDefinition>,
+    ordinal: usize,
+    current: Shared<PresetDefinition>,
+    candidate: Shared<PresetDefinition>,
+    placement_id: Option<PlacementId>,
+    document_start: u64,
+    revision: u64,
+    content_epoch: u64,
+}
+
+pub(super) fn capture(
+    inner: &AppStateInner,
+    selector: &str,
+    preset: &str,
+) -> Result<Preflight, Issue> {
     let document = inner.authored.as_ref().ok_or_else(retry)?;
     let project = &document.project;
 
@@ -59,51 +80,88 @@ pub(super) fn read(inner: &AppStateInner, selector: &str, preset: &str) -> Resul
     }
     let candidate = project.presets.get(candidate_slot).ok_or_else(retry)?;
     let current = &project.presets[document.named_preset_slot(&part.preset)?];
-    let impact = inspect_existing_replacement(project, clip, part, current, candidate);
+    Ok(Preflight {
+        project: ProjectView::for_candidate(project).into_owned(),
+        clip: clip.clone(),
+        ordinal,
+        current: current.clone(),
+        candidate: candidate.clone(),
+        placement_id,
+        document_start: inner.document_start,
+        revision: inner.revision,
+        content_epoch: inner.content_epoch,
+    })
+}
 
-    let mut reply = json!({
-        "ok": true,
-        "document_start": inner.document_start,
-        "revision": inner.revision,
-        "content_epoch": inner.content_epoch,
-        "clip_id": clip.id,
-        "instrument_id": part.id,
-        "instrument_name": label(&part.name),
-        "current_preset_id": current.id,
-        "current_preset_name": label(&current.name),
-        "preset_id": candidate.id,
-        "preset_name": label(&candidate.name),
-        "status": impact.status,
-        "reason": impact.reason.as_deref().map(label),
-        "affected_notes": impact.affected_notes,
-        "family_change": impact.family_change,
-        "has_aux_outputs": impact.has_aux_outputs,
-        "has_aux_effects": impact.has_aux_effects,
-        "has_automation": impact.has_automation,
-        "has_control_links": impact.has_control_links,
-        "has_incoming_sidechains": impact.has_incoming_sidechains,
-        "mismatched_pad_count": impact.mismatched_pads.len(),
-        "mismatched_pads": [],
-        "mismatched_pads_truncated": false,
-        "target_pad_count": impact.target_pads.len(),
-        "target_pads": [],
-        "target_pads_truncated": false,
-    });
-    if let Some(placement_id) = placement_id {
-        reply["placement_id"] = json!(placement_id);
+impl Preflight {
+    pub(super) fn read(self) -> Result<Value, Issue> {
+        #[cfg(test)]
+        if let Some(before_read) = BEFORE_READ.take() {
+            before_read();
+        }
+
+        let Self {
+            project,
+            clip,
+            ordinal,
+            current,
+            candidate,
+            placement_id,
+            document_start,
+            revision,
+            content_epoch,
+        } = self;
+        let ClipContent::Instrument(body) = &clip.content else {
+            return Err(retry());
+        };
+        let part = body.instruments.get(ordinal).ok_or_else(retry)?;
+        let impact = inspect_existing_replacement(&project, &clip, part, &current, &candidate);
+
+        let mut reply = json!({
+            "ok": true,
+            "document_start": document_start,
+            "revision": revision,
+            "content_epoch": content_epoch,
+            "clip_id": clip.id,
+            "instrument_id": part.id,
+            "instrument_name": label(&part.name),
+            "current_preset_id": current.id,
+            "current_preset_name": label(&current.name),
+            "preset_id": candidate.id,
+            "preset_name": label(&candidate.name),
+            "status": impact.status,
+            "reason": impact.reason.as_deref().map(label),
+            "affected_notes": impact.affected_notes,
+            "family_change": impact.family_change,
+            "has_aux_outputs": impact.has_aux_outputs,
+            "has_aux_effects": impact.has_aux_effects,
+            "has_automation": impact.has_automation,
+            "has_control_links": impact.has_control_links,
+            "has_incoming_sidechains": impact.has_incoming_sidechains,
+            "mismatched_pad_count": impact.mismatched_pads.len(),
+            "mismatched_pads": [],
+            "mismatched_pads_truncated": false,
+            "target_pad_count": impact.target_pads.len(),
+            "target_pads": [],
+            "target_pads_truncated": false,
+        });
+        if let Some(placement_id) = placement_id {
+            reply["placement_id"] = json!(placement_id);
+        }
+
+        // Reserve room for the envelope and compare JSON-encoded bytes. Pad
+        // names are exact mapping keys, so omit a row if its spelling will not fit.
+        let bytes_per_list = (MAX_SENT_CHARS - 256).saturating_sub(reply.to_string().len()) / 2;
+        let mismatches = bounded_pads(&impact.mismatched_pads, |pad| &pad.pad, bytes_per_list);
+        let targets = bounded_pads(&impact.target_pads, String::as_str, bytes_per_list);
+        reply["mismatched_pads_truncated"] =
+            json!(mismatches.len() != impact.mismatched_pads.len());
+        reply["mismatched_pads"] = Value::Array(mismatches);
+        reply["target_pads_truncated"] = json!(targets.len() != impact.target_pads.len());
+        reply["target_pads"] = Value::Array(targets);
+
+        Ok(reply)
     }
-
-    // Reserve room for the envelope and compare JSON-encoded bytes. Pad
-    // names are exact mapping keys, so omit a row if its spelling will not fit.
-    let bytes_per_list = (MAX_SENT_CHARS - 256).saturating_sub(reply.to_string().len()) / 2;
-    let mismatches = bounded_pads(&impact.mismatched_pads, |pad| &pad.pad, bytes_per_list);
-    let targets = bounded_pads(&impact.target_pads, String::as_str, bytes_per_list);
-    reply["mismatched_pads_truncated"] = json!(mismatches.len() != impact.mismatched_pads.len());
-    reply["mismatched_pads"] = Value::Array(mismatches);
-    reply["target_pads_truncated"] = json!(targets.len() != impact.target_pads.len());
-    reply["target_pads"] = Value::Array(targets);
-
-    Ok(reply)
 }
 
 fn bounded_pads<T: Serialize>(
@@ -255,6 +313,46 @@ mod tests {
         assert_eq!(different["content_epoch"], inner.content_epoch);
         assert_eq!(different["document_start"], inner.document_start);
         assert_eq!(work.counts(), oc_dsl::probe::Counts::default());
+    }
+
+    #[test]
+    fn preset_check_reports_bindings_on_the_candidate_without_affecting_other_choices() {
+        let source = format!(
+            "{SONG}@clip spare_curve | automation: preset(spare).filter.cutoff\n  @0 200Hz\n  @1q 300Hz\n\
+            @control_link spare_control | from: cc(1, 1)\n  -> target: preset(spare).filter.cutoff, formula: linear\n"
+        );
+        let state = state(&source);
+        let work = oc_dsl::probe::scope();
+        let keys = "clip(bound_phrase).instrument(keys)";
+        let current = query(&state, keys, "preset(lead)");
+        assert_eq!(current["status"], "current");
+        assert_eq!(current["has_automation"], true);
+        assert_eq!(current["has_control_links"], false);
+
+        let candidate = query(&state, keys, "preset(spare)");
+        assert_eq!(candidate["status"], "bound");
+        assert_eq!(candidate["has_automation"], true);
+        assert_eq!(candidate["has_control_links"], true);
+        assert_eq!(
+            candidate["reason"],
+            "Has automation, control links bound to this instrument or preset."
+        );
+        assert_eq!(work.counts(), oc_dsl::probe::Counts::default());
+    }
+
+    #[test]
+    fn preset_check_comparison_releases_the_document_and_checks_its_stamp() {
+        let state = std::sync::Arc::new(state(SONG));
+        let captured = state.clone();
+        BEFORE_READ.set(Some(Box::new(move || {
+            let mut inner = captured
+                .try_lock_inner()
+                .expect("preset comparison must release the document");
+            inner.content_epoch += 1;
+        })));
+
+        let result = query(&state, "clip(groove).instrument(drums)", "preset(same)");
+        assert_eq!(result["code"], "clip.stale");
     }
 
     #[test]

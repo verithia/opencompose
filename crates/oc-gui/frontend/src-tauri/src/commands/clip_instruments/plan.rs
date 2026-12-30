@@ -1,11 +1,16 @@
 //! Shared preset replacement compatibility and impact inspection.
 //! Used identically by the UI picker, backend commit path, and agent tools.
 use super::*;
-use oc_dsl::{
-    address::{Address, RouteDestination, SidechainOwner},
-    authored::{AuthoredRoutes, ClipDefinition, EventKind, OutputEffects, OutputMix},
-};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use crate::state::clip_document::ClipSession;
+use oc_dsl::authored::{ClipDefinition, EventKind, OutputEffects, Shared};
+use std::collections::{BTreeMap, BTreeSet};
+
+mod analysis;
+pub(crate) use analysis::ProjectView;
+use analysis::{Analysis, Candidate, Candidates};
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,12 +37,12 @@ pub(crate) struct PadImpact {
     pub(crate) note_count: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub(crate) struct ReplacementImpact {
     pub(crate) status: ReplacementStatus,
     pub(crate) reason: Option<String>,
     pub(crate) affected_notes: usize,
-    pub(crate) used_pads: Vec<String>,
+    pub(crate) used_pads: Shared<Vec<String>>,
     pub(crate) mismatched_pads: Vec<PadImpact>,
     pub(crate) target_pads: Vec<String>,
     pub(crate) family_change: bool,
@@ -79,18 +84,6 @@ pub(crate) struct InspectReply {
     pub(crate) create_kit_impact: ReplacementImpact,
 }
 
-pub(super) fn preset_use_count(project: &Project, preset_name: &str) -> usize {
-    project
-        .definitions()
-        .filter_map(|clip| match &clip.content {
-            ClipContent::Instrument(score) => Some(&score.instruments),
-            _ => None,
-        })
-        .flatten()
-        .filter(|part| part.preset == preset_name)
-        .count()
-}
-
 pub(super) fn preset_kind_and_detail(preset: &PresetDefinition) -> (&'static str, String) {
     match &preset.source {
         PresetSource::Kit { pads, .. } => ("kit", format!("{} pads", pads.len())),
@@ -114,115 +107,33 @@ pub(super) fn preset_kind_and_detail(preset: &PresetDefinition) -> (&'static str
     }
 }
 
-struct Bindings {
-    automation: bool,
-    control_links: bool,
-    incoming_sidechains: bool,
-}
-
-fn inspect_bindings(
-    project: &Project,
-    clip: &str,
-    part: &InstrumentDefinition,
-    to_name: Option<&str>,
-) -> Bindings {
-    let matches_control = |target: &Address| {
-        target
-            .preset_name()
-            .is_some_and(|name| name == part.preset || to_name == Some(name))
-            || matches!(
-                target,
-                Address::ClipParameter {
-                    clip: c,
-                    instrument,
-                    ..
-                } | Address::ClipOutputEffect {
-                    clip: c,
-                    instrument,
-                    ..
-                } if c == clip && instrument == &part.name
-            )
-    };
-    let matches_incoming = |mix: &OutputMix| {
-        matches!(&mix.routes, AuthoredRoutes::Explicit(routes) if routes.iter().any(|send| {
-            matches!(&send.destination, RouteDestination::Sidechain {
-                owner: SidechainOwner::Clip { clip: c, instrument, .. }, ..
-            } if c == clip && instrument == &part.name)
-        }))
-    };
-
-    let control_links = project
-        .controls
-        .links
-        .iter()
-        .flat_map(|link| &link.targets)
-        .any(|t| matches_control(&t.target));
-
-    let mut automation = false;
-    let mut incoming_sidechains = project.buses.iter().any(|bus| matches_incoming(&bus.mix));
-    for def in project.definitions() {
-        match &def.content {
-            ClipContent::Automation(lane) => {
-                automation |= matches_control(&lane.target);
-            }
-            ClipContent::Sample(sample) => {
-                incoming_sidechains |= matches_incoming(&sample.mix);
-            }
-            ClipContent::Instrument(score) => {
-                incoming_sidechains |= score
-                    .instruments
-                    .iter()
-                    .filter_map(|i| i.main_mix.as_ref())
-                    .any(matches_incoming)
-                    || score.outputs.iter().any(|o| matches_incoming(&o.mix));
-            }
+impl ReplacementImpact {
+    fn compatible() -> Self {
+        Self {
+            status: ReplacementStatus::Compatible,
+            reason: None,
+            affected_notes: 0,
+            used_pads: Shared::default(),
+            mismatched_pads: Vec::new(),
+            target_pads: Vec::new(),
+            family_change: false,
+            has_aux_outputs: false,
+            has_aux_effects: false,
+            has_automation: false,
+            has_control_links: false,
+            has_incoming_sidechains: false,
         }
     }
-
-    Bindings {
-        automation,
-        control_links,
-        incoming_sidechains,
-    }
-}
-
-fn event_usage(part: &InstrumentDefinition) -> (usize, BTreeMap<String, usize>) {
-    let mut total_notes = 0usize;
-    let mut pad_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for event in &part.events {
-        match &event.kind {
-            EventKind::Notes { pitches, .. } => {
-                total_notes += pitches.len();
-            }
-            EventKind::Hits { pads, .. } => {
-                total_notes += pads.len();
-                for pad in pads {
-                    *pad_counts.entry(pad.clone()).or_insert(0) += 1;
-                }
-            }
-            EventKind::Rest { .. } | EventKind::Controller(_) => {}
-        }
-    }
-    (total_notes, pad_counts)
 }
 
 pub(crate) fn inspect_existing_replacement(
-    project: &Project,
+    project: &ProjectView<'_>,
     clip: &ClipDefinition,
     part: &InstrumentDefinition,
     old: &PresetDefinition,
     candidate: &PresetDefinition,
 ) -> ReplacementImpact {
-    inspect_replacement(
-        project,
-        clip,
-        part,
-        old,
-        Some(candidate.id),
-        Some(&candidate.name),
-        &candidate.source,
-        &candidate.effects,
-    )
+    inspect_candidate(project, clip, part, old, candidate.into())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -236,253 +147,34 @@ pub(super) fn inspect_replacement(
     new_source: &PresetSource,
     new_effects: &[OutputEffects],
 ) -> ReplacementImpact {
-    let ClipContent::Instrument(score) = &clip.content else {
-        return ReplacementImpact {
+    inspect_candidate(
+        &ProjectView::from(project),
+        clip,
+        part,
+        old,
+        Candidate {
+            id: new_id,
+            name: new_name,
+            source: new_source,
+            effects: new_effects,
+        },
+    )
+}
+
+fn inspect_candidate(
+    project: &ProjectView<'_>,
+    clip: &ClipDefinition,
+    part: &InstrumentDefinition,
+    old: &PresetDefinition,
+    candidate: Candidate<'_>,
+) -> ReplacementImpact {
+    match Analysis::new(project, clip, part, old, Candidates::Single(candidate.name)) {
+        Some(analysis) => analysis.compare(candidate),
+        None => ReplacementImpact {
             status: ReplacementStatus::Incompatible,
             reason: Some("Selected clip is not an instrument clip.".into()),
-            affected_notes: 0,
-            used_pads: Vec::new(),
-            mismatched_pads: Vec::new(),
-            target_pads: Vec::new(),
-            family_change: false,
-            has_aux_outputs: false,
-            has_aux_effects: false,
-            has_automation: false,
-            has_control_links: false,
-            has_incoming_sidechains: false,
-        };
-    };
-
-    let (affected_notes, pad_counts) = event_usage(part);
-    let used_pads: Vec<String> = pad_counts.keys().cloned().collect();
-    let target_pads: Vec<String> = match new_source {
-        PresetSource::Kit { pads, .. } => pads.iter().map(|p| p.name.clone()).collect(),
-        PresetSource::Device { .. } => Vec::new(),
-    };
-
-    let bindings = inspect_bindings(project, &clip.name, part, new_name);
-    let has_aux_outputs = score
-        .outputs
-        .iter()
-        .any(|o| o.instrument == part.id && !o.selector.is_main_port());
-    let has_aux_effects = old
-        .effects
-        .iter()
-        .chain(new_effects)
-        .any(|group| !group.selector.is_main_port());
-    let family_change = matches!(
-        (&old.source, new_source),
-        (PresetSource::Device { .. }, PresetSource::Kit { .. })
-            | (PresetSource::Kit { .. }, PresetSource::Device { .. })
-    );
-
-    if new_id == Some(old.id) || new_name == Some(part.preset.as_str()) {
-        return ReplacementImpact {
-            status: ReplacementStatus::Current,
-            reason: Some("Currently assigned preset.".into()),
-            affected_notes,
-            used_pads,
-            mismatched_pads: Vec::new(),
-            target_pads,
-            family_change: false,
-            has_aux_outputs,
-            has_aux_effects,
-            has_automation: bindings.automation,
-            has_control_links: bindings.control_links,
-            has_incoming_sidechains: bindings.incoming_sidechains,
-        };
-    }
-
-    if bindings.automation || bindings.control_links || bindings.incoming_sidechains {
-        let mut parts = Vec::new();
-        if bindings.automation {
-            parts.push("automation");
-        }
-        if bindings.control_links {
-            parts.push("control links");
-        }
-        if bindings.incoming_sidechains {
-            parts.push("incoming sidechains");
-        }
-        return ReplacementImpact {
-            status: ReplacementStatus::Bound,
-            reason: Some(format!(
-                "Has {} bound to this instrument or preset.",
-                parts.join(", ")
-            )),
-            affected_notes,
-            used_pads,
-            mismatched_pads: Vec::new(),
-            target_pads,
-            family_change,
-            has_aux_outputs,
-            has_aux_effects,
-            has_automation: bindings.automation,
-            has_control_links: bindings.control_links,
-            has_incoming_sidechains: bindings.incoming_sidechains,
-        };
-    }
-
-    if has_aux_outputs || has_aux_effects {
-        return ReplacementImpact {
-            status: ReplacementStatus::Incompatible,
-            reason: Some(
-                "Uses auxiliary output ports or per-port effects that cannot be remapped automatically."
-                    .into(),
-            ),
-            affected_notes,
-            used_pads,
-            mismatched_pads: Vec::new(),
-            target_pads,
-            family_change,
-            has_aux_outputs,
-            has_aux_effects,
-            has_automation: false,
-            has_control_links: false,
-            has_incoming_sidechains: false,
-        };
-    }
-
-    if family_change {
-        // Switching between a melodic device and a drum kit on a non-empty part
-        // would invalidate notes or pad hits; refuse unless the instrument has no events.
-        if affected_notes > 0 {
-            return ReplacementImpact {
-                status: ReplacementStatus::Incompatible,
-                reason: Some(format!(
-                    "Switches between melodic instrument and drum kit ({affected_notes} note(s) would not transfer)."
-                )),
-                affected_notes,
-                used_pads,
-                mismatched_pads: Vec::new(),
-                target_pads,
-                family_change: true,
-                has_aux_outputs: false,
-                has_aux_effects: false,
-                has_automation: false,
-                has_control_links: false,
-                has_incoming_sidechains: false,
-            };
-        }
-        return ReplacementImpact {
-            status: ReplacementStatus::Compatible,
-            reason: None,
-            affected_notes: 0,
-            used_pads,
-            mismatched_pads: Vec::new(),
-            target_pads,
-            family_change: true,
-            has_aux_outputs: false,
-            has_aux_effects: false,
-            has_automation: false,
-            has_control_links: false,
-            has_incoming_sidechains: false,
-        };
-    }
-
-    if let (PresetSource::Kit { pads: old_pads, .. }, PresetSource::Kit { pads: new_pads, .. }) =
-        (&old.source, new_source)
-    {
-        let old_map: HashMap<&str, Option<u8>> = old_pads
-            .iter()
-            .map(|p| (p.name.as_str(), p.note.checked_to_midi()))
-            .collect();
-        let new_map: HashMap<&str, Option<u8>> = new_pads
-            .iter()
-            .map(|p| (p.name.as_str(), p.note.checked_to_midi()))
-            .collect();
-
-        // Check every pad actually used in this clip's events; when the clip has no
-        // pad hits yet, check the kit's defined pads so empty clips still surface layout diffs.
-        let mut mismatched = Vec::new();
-        if !pad_counts.is_empty() {
-            for (pad, count) in &pad_counts {
-                let old_note = old_map.get(pad.as_str()).copied().flatten();
-                match new_map.get(pad.as_str()) {
-                    None => mismatched.push(PadImpact {
-                        pad: pad.clone(),
-                        note: old_note,
-                        reason: PadMismatchKind::Missing,
-                        note_count: *count,
-                    }),
-                    Some(&new_note) if old_note.is_some() && new_note != old_note => {
-                        mismatched.push(PadImpact {
-                            pad: pad.clone(),
-                            note: old_note,
-                            reason: PadMismatchKind::NoteChanged { to_note: new_note },
-                            note_count: *count,
-                        });
-                    }
-                    Some(_) => {}
-                }
-            }
-        } else {
-            for pad in old_pads {
-                let old_note = pad.note.checked_to_midi();
-                match new_map.get(pad.name.as_str()) {
-                    None => mismatched.push(PadImpact {
-                        pad: pad.name.clone(),
-                        note: old_note,
-                        reason: PadMismatchKind::Missing,
-                        note_count: 0,
-                    }),
-                    Some(&new_note) if new_note != old_note => mismatched.push(PadImpact {
-                        pad: pad.name.clone(),
-                        note: old_note,
-                        reason: PadMismatchKind::NoteChanged { to_note: new_note },
-                        note_count: 0,
-                    }),
-                    Some(_) => {}
-                }
-            }
-        }
-
-        if !mismatched.is_empty() {
-            let status = if new_pads.is_empty() {
-                ReplacementStatus::Incompatible
-            } else {
-                ReplacementStatus::NeedsMapping
-            };
-            let missing_names: Vec<&str> =
-                mismatched.iter().take(4).map(|m| m.pad.as_str()).collect();
-            let suffix = if mismatched.len() > 4 {
-                format!(" (+{} more)", mismatched.len() - 4)
-            } else {
-                String::new()
-            };
-            return ReplacementImpact {
-                status,
-                reason: Some(format!(
-                    "Kit pads differ: {}{suffix}. Map pads before replacing.",
-                    missing_names.join(", ")
-                )),
-                affected_notes,
-                used_pads,
-                mismatched_pads: mismatched,
-                target_pads,
-                family_change: false,
-                has_aux_outputs: false,
-                has_aux_effects: false,
-                has_automation: false,
-                has_control_links: false,
-                has_incoming_sidechains: false,
-            };
-        }
-    }
-
-    ReplacementImpact {
-        status: ReplacementStatus::Compatible,
-        reason: None,
-        affected_notes,
-        used_pads,
-        mismatched_pads: Vec::new(),
-        target_pads,
-        family_change: false,
-        has_aux_outputs: false,
-        has_aux_effects: false,
-        has_automation: false,
-        has_control_links: false,
-        has_incoming_sidechains: false,
+            ..ReplacementImpact::compatible()
+        },
     }
 }
 
@@ -537,15 +229,97 @@ pub(super) fn apply_pad_map(part: &mut InstrumentDefinition, pad_map: &BTreeMap<
     }
 }
 
+enum Inspection<'a> {
+    Catalog {
+        project: ProjectView<'a>,
+        clip: Shared<ClipDefinition>,
+    },
+    Isolate {
+        project: Box<Project>,
+        session: Option<ClipSession>,
+        selection: clip_scoped::Target,
+    },
+}
+
+impl<'a> Inspection<'a> {
+    fn capture(
+        project: &'a Project,
+        session: Option<&ClipSession>,
+        request: &InspectRequest,
+    ) -> Result<Self, Issue> {
+        let selection = clip_scoped::Target::request(
+            request.placement_id,
+            Some(request.clip_id),
+            request.scope,
+        )?;
+        let target = selection.resolve(project, session)?;
+        if target.requires_isolation(project, session) {
+            return Ok(Self::Isolate {
+                project: Box::new(project.clone()),
+                session: session.cloned(),
+                selection,
+            });
+        }
+        let clip = target
+            .definition
+            .get(project)
+            .ok_or_else(clip_scoped::target)?;
+        Ok(Self::Catalog {
+            project: ProjectView::from(project),
+            clip: clip.clone(),
+        })
+    }
+
+    fn into_owned(self) -> Inspection<'static> {
+        match self {
+            Self::Catalog { project, clip } => Inspection::Catalog {
+                project: project.into_owned(),
+                clip,
+            },
+            Self::Isolate {
+                project,
+                session,
+                selection,
+            } => Inspection::Isolate {
+                project,
+                session,
+                selection,
+            },
+        }
+    }
+
+    fn inspect(self, request: &InspectRequest) -> Result<InspectReply, Issue> {
+        match self {
+            Self::Catalog { project, clip } => inspect_catalog(&project, &clip, request),
+            Self::Isolate {
+                project,
+                session,
+                selection,
+            } => {
+                // A shared occurrence reports bindings and usage counts from
+                // the isolation preview.
+                let prepared = clip_scoped::prepare(*project, session.as_ref(), selection)?;
+                let clip = prepared.ids.original_definition(&prepared.project)?;
+                inspect_catalog(&ProjectView::from(&prepared.project), clip, request)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) fn inspect(
     project: &Project,
-    session: Option<&crate::state::clip_document::ClipSession>,
+    session: Option<&ClipSession>,
     request: &InspectRequest,
 ) -> Result<InspectReply, Issue> {
-    let selection =
-        clip_scoped::Target::request(request.placement_id, Some(request.clip_id), request.scope)?;
-    let prepared = clip_scoped::prepare(project.clone(), session, selection)?;
-    let clip = prepared.ids.original_definition(&prepared.project)?;
+    Inspection::capture(project, session, request)?.inspect(request)
+}
+
+fn inspect_catalog(
+    project: &ProjectView<'_>,
+    clip: &ClipDefinition,
+    request: &InspectRequest,
+) -> Result<InspectReply, Issue> {
     let ClipContent::Instrument(score) = &clip.content else {
         return Err(clip_scoped::target());
     };
@@ -554,60 +328,46 @@ pub(super) fn inspect(
         .iter()
         .find(|i| i.id == request.instrument_id)
         .ok_or_else(clip_scoped::target)?;
-    let old = prepared
-        .project
+    let old = project
         .presets
         .iter()
         .find(|p| p.name == part.preset)
         .ok_or_else(clip_scoped::target)?;
+    let analysis = Analysis::new(project, clip, part, old, Candidates::Catalog)
+        .ok_or_else(clip_scoped::target)?;
 
-    let presets = prepared
-        .project
+    let presets = project
         .presets
         .iter()
         .map(|preset| {
             let (kind, detail) = preset_kind_and_detail(preset);
             let effect_count = preset.effects.iter().map(|g| g.chain.len()).sum();
-            let use_count = preset_use_count(&prepared.project, &preset.name);
-            let impact = inspect_existing_replacement(&prepared.project, clip, part, old, preset);
             ProjectPresetSummary {
                 id: preset.id,
                 name: preset.name.clone(),
                 kind,
                 detail,
                 effect_count,
-                use_count,
-                impact,
+                use_count: analysis.use_count(&preset.name),
+                impact: analysis.compare(preset.as_ref().into()),
             }
         })
         .collect();
 
-    let synth_source = device(
+    let create_impact = |source: &PresetSource| {
+        analysis.compare(Candidate {
+            id: None,
+            name: None,
+            source,
+            effects: &[],
+        })
+    };
+    let create_device_impact = create_impact(&device(
         DeviceKind::Builtin,
         Some(oc_synth::synth::PLUGIN_ID.into()),
         None,
-    );
-    let kit_source = kit();
-    let create_device_impact = inspect_replacement(
-        &prepared.project,
-        clip,
-        part,
-        old,
-        None,
-        None,
-        &synth_source,
-        &[],
-    );
-    let create_kit_impact = inspect_replacement(
-        &prepared.project,
-        clip,
-        part,
-        old,
-        None,
-        None,
-        &kit_source,
-        &[],
-    );
+    ));
+    let create_kit_impact = create_impact(&kit());
 
     Ok(InspectReply {
         base: request.base,
@@ -624,13 +384,13 @@ pub(super) async fn inspect_command(
     state: &AppState,
 ) -> Result<InspectReply, Issue> {
     let base = request.base;
-    let (project, session) = {
+    let inspection = {
         let inner = state.lock_inner();
         base.check(&inner)?;
         let document = inner.authored.as_ref().ok_or_else(clip_scoped::target)?;
-        (document.project.clone(), document.session.clone())
+        Inspection::capture(&document.project, document.session.as_ref(), &request)?.into_owned()
     };
-    let reply = run_blocking(move || Ok(inspect(&project, session.as_ref(), &request)))
+    let reply = run_blocking(move || Ok(inspection.inspect(&request)))
         .await
         .map_err(clip_scoped::publication)??;
     let inner = state.lock_inner();

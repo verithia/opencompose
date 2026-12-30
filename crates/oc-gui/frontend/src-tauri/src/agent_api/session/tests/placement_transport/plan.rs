@@ -100,7 +100,7 @@ fn inspect_and_refuse_on_desktop(rig: &Rig) {
         let impact = &by_name(name).impact;
         assert_eq!(json!(impact.status), status, "{name}");
         assert_eq!(impact.affected_notes, 2, "{name}");
-        assert_eq!(impact.used_pads, ["kick", "snare"], "{name}");
+        assert_eq!(impact.used_pads.as_slice(), ["kick", "snare"], "{name}");
     }
     assert!(by_name("bound").impact.has_control_links);
     assert!(by_name("old").impact.family_change);

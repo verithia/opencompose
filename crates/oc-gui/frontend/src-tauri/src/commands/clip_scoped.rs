@@ -56,6 +56,72 @@ impl Target {
             _ => Err(target()),
         }
     }
+
+    pub(super) fn resolve(
+        self,
+        project: &Project,
+        session: Option<&ClipSession>,
+    ) -> Result<ResolvedTarget, Issue> {
+        let (source, definition, isolate) = match self {
+            Self::Definition(id) => {
+                let definition = ClipSession::definition_slot(session, project, id)
+                    .filter(|slot| matches!(slot, DefinitionSlot::TopLevel { .. }))
+                    .ok_or_else(target)?;
+                (definition.into(), definition, false)
+            }
+            Self::Placement { id, clip, isolate } => {
+                let (row, slot) =
+                    ClipSession::placement_slot(session, project, id).ok_or_else(target)?;
+                let definition = ClipSession::placed_clip_slot(session, project, row, slot)
+                    .ok_or_else(target)?;
+                if clip.is_some_and(|clip| clip != definition.id()) {
+                    return Err(target());
+                }
+                (Source::Placement { row, slot }, definition, isolate)
+            }
+        };
+        Ok(ResolvedTarget {
+            source,
+            definition,
+            isolate,
+        })
+    }
+}
+
+pub(super) struct ResolvedTarget {
+    source: Source,
+    pub(super) definition: DefinitionSlot,
+    isolate: bool,
+}
+
+struct Isolation {
+    index: usize,
+    id: PlacementId,
+}
+
+impl ResolvedTarget {
+    fn isolation(&self, project: &Project, session: Option<&ClipSession>) -> Option<Isolation> {
+        let Source::Placement { row, slot } = self.source else {
+            return None;
+        };
+        let DefinitionSlot::TopLevel { index, .. } = self.definition else {
+            return None;
+        };
+        if !self.isolate {
+            return None;
+        }
+        let id = project.tracks[row].placements[slot].id;
+        shares_definition(project, session, self.definition, row, id)
+            .then_some(Isolation { index, id })
+    }
+
+    pub(super) fn requires_isolation(
+        &self,
+        project: &Project,
+        session: Option<&ClipSession>,
+    ) -> bool {
+        self.isolation(project, session).is_some()
+    }
 }
 
 pub(super) use super::shared::DocumentBase as Base;
@@ -275,57 +341,36 @@ pub(super) fn prepare_with<T>(
 ) -> Result<(Prepared, T), Issue> {
     let mut last = session.and_then(|session| session.last_id_for(&project));
     let indexed = session.filter(|_| last.is_some());
-    let (source, definition, isolate) = match selection {
-        Target::Definition(id) => {
-            let definition = project.top_level_clip_slot(id).ok_or_else(target)?;
-            (definition.into(), definition, false)
-        }
-        Target::Placement { id, clip, isolate } => {
-            let (row, slot) =
-                ClipSession::placement_slot(indexed, &project, id).ok_or_else(target)?;
-            let definition =
-                ClipSession::placed_clip_slot(indexed, &project, row, slot).ok_or_else(target)?;
-            if clip.is_some_and(|clip| clip != definition.id()) {
-                return Err(target());
-            }
-            (Source::Placement { row, slot }, definition, isolate)
-        }
-    };
+    let resolved = selection.resolve(&project, indexed)?;
+    let definition = resolved.definition;
     let admitted = preflight(&project, definition.get(&project).ok_or_else(target)?)?;
     let original = definition.id();
     let mut selected = definition;
-    if isolate
-        && let Source::Placement { row, slot } = source
-        && let DefinitionSlot::TopLevel { index, .. } = definition
-    {
-        let id = project.tracks[row].placements[slot].id;
-        if shares_definition(&project, indexed, definition, row, id) {
-            let names: BTreeSet<_> = project.definitions().map(|c| c.name.as_str()).collect();
-            let stem = format!("{}_{}", project.clips[index].name, id.0);
-            let name = (0..=names.len())
-                .map(|n| {
-                    if n == 0 {
-                        stem.clone()
-                    } else {
-                        format!("{stem}_{n}")
-                    }
-                })
-                .find(|name| !names.contains(name.as_str()))
-                .ok_or_else(target)?;
-            let editor =
-                Editor::with_proof(project, 1, indexed.map(|s| &**s)).map_err(operation)?;
-            let mut gesture = editor.begin();
-            gesture
-                .push(Edit::MakeClipUnique { id, name })
-                .map_err(operation)?;
-            project = editor.preview(&gesture).map_err(operation)?;
-            let index = project.clips.len().checked_sub(1).ok_or_else(target)?;
-            selected = DefinitionSlot::TopLevel {
-                index,
-                id: project.clips[index].id,
-            };
-            last = None;
-        }
+    if let Some(Isolation { index, id }) = resolved.isolation(&project, indexed) {
+        let names: BTreeSet<_> = project.definitions().map(|c| c.name.as_str()).collect();
+        let stem = format!("{}_{}", project.clips[index].name, id.0);
+        let name = (0..=names.len())
+            .map(|n| {
+                if n == 0 {
+                    stem.clone()
+                } else {
+                    format!("{stem}_{n}")
+                }
+            })
+            .find(|name| !names.contains(name.as_str()))
+            .ok_or_else(target)?;
+        let editor = Editor::with_proof(project, 1, indexed.map(|s| &**s)).map_err(operation)?;
+        let mut gesture = editor.begin();
+        gesture
+            .push(Edit::MakeClipUnique { id, name })
+            .map_err(operation)?;
+        project = editor.preview(&gesture).map_err(operation)?;
+        let index = project.clips.len().checked_sub(1).ok_or_else(target)?;
+        selected = DefinitionSlot::TopLevel {
+            index,
+            id: project.clips[index].id,
+        };
+        last = None;
     }
     // An isolated copy has new declarations, so the proof no longer covers it.
     let last = match last {
@@ -341,7 +386,7 @@ pub(super) fn prepare_with<T>(
                 last,
                 definitions: Some((definition, selected)),
             },
-            source,
+            source: resolved.source,
         },
         admitted,
     ))
