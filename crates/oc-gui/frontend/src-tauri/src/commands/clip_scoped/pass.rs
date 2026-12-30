@@ -1,14 +1,13 @@
 //! Stage one placement or repeat edit against the installed source snapshot.
 use super::splice::Changes;
 use super::*;
-use crate::state::clip_document::splice::{header_updates, partition, render_splices};
+use crate::state::clip_document::splice::{append_copy, header_updates, partition};
 use oc_dsl::{
     authored::{
         IsolationReadback, OwnedEditSession, Placement,
         ops::{IsolatedPlacement, PlacementIsolation},
     },
     position::Position,
-    source_map::SourceLimits,
 };
 use std::{num::NonZeroU64, ops::Range};
 
@@ -336,28 +335,4 @@ fn placement_patches(
         before,
         parts,
     )
-}
-
-fn append_copy(
-    source: &str,
-    newline: &str,
-    changes: Vec<(Range<usize>, String)>,
-    copy: &str,
-) -> Result<(String, usize), Issue> {
-    let mut output = render_splices(source, changes)?;
-    let append_at = output.len();
-    let copy = copy
-        .strip_suffix("\r\n")
-        .or_else(|| copy.strip_suffix('\n'))
-        .unwrap_or(copy);
-    let separator = if output.ends_with('\n') { "" } else { newline };
-    let ending = if source.ends_with('\n') { newline } else { "" };
-    let added = separator.len() + copy.len() + ending.len();
-    if output.len().saturating_add(added) > SourceLimits::default().max_source_bytes() {
-        return Err(Issue::refusal("authored.limit", "Source limit exceeded."));
-    }
-    output.push_str(separator);
-    output.push_str(copy);
-    output.push_str(ending);
-    Ok((output, append_at))
 }

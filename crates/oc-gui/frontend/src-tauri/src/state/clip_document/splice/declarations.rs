@@ -675,3 +675,125 @@ pub(crate) fn isolation_patches(
     dependencies(old, new, &mut changes)?;
     Ok(changes)
 }
+
+/// The explicit Make Unique command changes the binding and dependencies
+/// but leaves the definition body untouched. Copy the same source bytes as
+/// a scoped edit with no note, point or sample changes.
+pub(in crate::state::clip_document) fn make_unique(
+    old: &Document<'_>,
+    new: &Document<'_>,
+    row: usize,
+    slot: usize,
+) -> Result<String, Issue> {
+    let original = old
+        .project
+        .placed_clip_slot(row, slot, None)
+        .and_then(|owner| owner.get(&old.project))
+        .ok_or_else(missing)?;
+    let added = new
+        .project
+        .clips
+        .get(old.project.clips.len())
+        .ok_or_else(missing)?;
+    let source = old.source.text;
+    let copy = copy_definition(
+        source,
+        line(old, original.id.0)?,
+        new.source.text,
+        line(new, added.id.0)?,
+        Vec::new(),
+    )?;
+    let patches = isolation_patches(old, new, row, slot)?;
+    append_copy(source, newline(source), patches, &copy).map(|(output, _)| output)
+}
+
+/// Keep the authored body, including event spelling and owned comments,
+/// when lifting inline content or renaming a shared definition.
+pub(crate) fn copy_definition(
+    source: &str,
+    block: &Line<'_>,
+    canonical: &str,
+    updated: &Line<'_>,
+    mut edits: Vec<Patch>,
+) -> Result<String, Issue> {
+    let start = block.span.start();
+    let margin = margin(source, block);
+    let end = definition_end(source, end(block), margin.len());
+    if block.text.starts_with("@clip") {
+        edits.push((
+            definition_symbol(source, block).ok_or_else(missing)?,
+            canonical[definition_symbol(canonical, updated).ok_or_else(missing)?].to_owned(),
+        ));
+    } else {
+        // The original placement still owns its header comment.
+        let after = block.span.end();
+        let stop = source[after..]
+            .find(['\r', '\n'])
+            .map_or(source.len(), |offset| after + offset);
+        edits.push((start..stop, updated.text.to_owned()));
+    }
+    for (range, _) in &mut edits {
+        if range.start < start || range.end > end {
+            return Err(missing());
+        }
+        *range = range.start - start..range.end - start;
+    }
+    let copy = render_splices(&source[start..end], edits)?;
+    if margin.is_empty() {
+        return Ok(copy);
+    }
+    let mut lines = copy.split_inclusive('\n');
+    let mut lifted = String::with_capacity(copy.len());
+    lifted.push_str(lines.next().ok_or_else(missing)?);
+    for line in lines {
+        lifted.push_str(line.strip_prefix(margin).unwrap_or(line));
+    }
+    Ok(lifted)
+}
+
+fn definition_symbol(source: &str, line: &Line<'_>) -> Option<Range<usize>> {
+    let header = line.header_range()?;
+    let name = source
+        .get(header.clone())?
+        .split_once(char::is_whitespace)?
+        .1
+        .trim_start();
+    Some(header.end - name.len()..header.end)
+}
+
+fn definition_end(source: &str, last_token: usize, indent: usize) -> usize {
+    let mut end = after_line(source, last_token);
+    let mut cursor = end;
+    for line in source[end..].split_inclusive('\n') {
+        cursor += line.len();
+        let text = line.trim_start();
+        if text.starts_with("//") && line.len() - text.len() > indent {
+            end = cursor;
+        } else if !text.is_empty() {
+            break;
+        }
+    }
+    end
+}
+
+pub(crate) fn append_copy(
+    source: &str,
+    newline: &str,
+    changes: Vec<Patch>,
+    copy: &str,
+) -> Result<(String, usize), Issue> {
+    let mut output = render_splices(source, changes)?;
+    let append_at = output.len();
+    let copy = copy
+        .strip_suffix("\r\n")
+        .or_else(|| copy.strip_suffix('\n'))
+        .unwrap_or(copy);
+    let separator = if output.ends_with('\n') { "" } else { newline };
+    let ending = if source.ends_with('\n') { newline } else { "" };
+    let added = separator.len() + copy.len() + ending.len();
+    bounded_len(output.len(), added)?;
+    output.push_str(separator);
+    output.push_str(copy);
+    output.push_str(ending);
+    Ok((output, append_at))
+}

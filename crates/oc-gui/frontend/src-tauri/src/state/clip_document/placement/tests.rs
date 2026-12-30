@@ -219,9 +219,10 @@ fn placement_comments_survive_unique_sidechains_and_control_links() {
     let next = operation(&doc, Action::MakeUnique, 0)
         .stage(doc.document.project, source)
         .unwrap();
-    for comment in [
-        "shared", "note", "first", "second", "target", "all", "scoped",
-    ] {
+    for comment in ["shared", "note"] {
+        assert_eq!(next.source.matches(&format!("// {comment}")).count(), 2);
+    }
+    for comment in ["first", "second", "target", "all", "scoped"] {
         assert_eq!(next.source.matches(&format!("// {comment}")).count(), 1);
     }
     assert!(
@@ -412,4 +413,42 @@ fn duplicate_advances_by_the_complete_exact_window_and_keeps_the_source() {
         req.action = Action::Mute;
         assert_eq!(run(&req).unwrap_err().code, "clip.arguments");
     }
+}
+
+#[test]
+fn split_second_pass_and_make_unique_keep_local_source_and_window() {
+    let source = concat!(
+        "@preset keys | source: builtin\r\n",
+        "@clip line | length: 16q\r\n",
+        "  - voice | preset: keys, routes: [master, bus(room): -18dB]\r\n",
+        "    @0q [C4 E4] q v=80 // chord\r\n",
+        "    @8q G4 q v=80 // outside\r\n",
+        "  // tail\r\n",
+        "@track row\r\n",
+        "  clip: line [1:1 - 5:1], name: a, x2 // repeat\r\n",
+        "@bus room",
+    );
+    let doc = Candidate::parse(source.into()).unwrap();
+    let mut split = operation(&doc, Action::Split, 0);
+    split.position = Some("5:1".into());
+    let halves = split.stage(doc.document.project, source).unwrap();
+    let second = &halves.document.project.tracks[0].placements[1];
+    assert!(second.loop_length.is_none());
+    let mut copy = operation(&halves, Action::MakeUnique, 0);
+    copy.placement_id = second.id.0;
+    let copied = copy.stage(halves.document.project, &halves.source).unwrap();
+    let body = source
+        .split_once("@clip line")
+        .unwrap()
+        .1
+        .split_once("@track")
+        .unwrap()
+        .0;
+    assert!(
+        copied
+            .source
+            .ends_with(&format!("@clip copy{}", body.trim_end()))
+    );
+    assert_eq!(copied.source.matches("// repeat").count(), 1);
+    assert_eq!(copied.source.matches("// outside").count(), 2);
 }

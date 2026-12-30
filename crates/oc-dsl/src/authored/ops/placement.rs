@@ -143,7 +143,7 @@ fn split_windows(
     right.pass.start = at.clone();
     if phase.is_zero() {
         right.pass.end = position(split.checked_add(period)?)?;
-        right.loop_length = Some(PlaybackLength::Quarters(remaining));
+        right.loop_length = (remaining != period).then_some(PlaybackLength::Quarters(remaining));
     } else {
         // A partial first pass followed by a wrap needs a third window.
         // A single right placement cannot express two different offsets.

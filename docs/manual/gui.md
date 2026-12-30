@@ -276,6 +276,9 @@ it.
 - **Rename clip…** and the color swatches affect every use of the clip. The
   menu shows its name and use count. Existing placement labels stay in place.
   To change the clip for only one placement, choose **Make unique…** first.
+  The copy preserves the clip's text and comments. To edit one repeat, split
+  at its boundaries first, then make that placement unique. Each menu action
+  has its own undo step.
 - Right-click a placement to **Split** at the playhead, **Duplicate**
   (**Mod+D**), copy, cut, paste, or delete (**Mod+Z** restores a deleted block).
 
