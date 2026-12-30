@@ -389,3 +389,318 @@ fn copying_hosted_state_reports_unverified_dependencies_without_loading_the_plug
         assert_eq!(fs::read(dir.path().join(relative)).unwrap(), state);
     }
 }
+
+const PRESET_FORK: &str = r#"@ocp "0.1.0"
+@preset p | source: builtin, plugin: "builtin.open_synth"
+  effects:
+    - trim | gain: factor=0.8
+@clip first
+  - voice | preset: p
+    @0 C4 q // authored note
+@clip sibling
+  - voice | preset: p
+    @0 E4 q
+@clip shared | automation: preset(p).filter.cutoff, hold
+  @0 220Hz
+  @1 660Hz
+@clip unplaced | automation: preset(p).amp.sustain, hold
+  @1 75%
+@clip shadow | automation: clip(first).voice.amp.sustain, hold
+  @1 50%
+@track Controls
+  clip: shared [0 - 1], name: writer // authored automation
+@track Parts
+  clip: first [4 - 6]
+  clip: sibling [6 - 8]
+"#;
+
+#[test]
+fn preset_isolation_only_warns_for_effective_inheritance_and_copies_writers_on_request() {
+    for (surface, shadowed, copy_automation) in [
+        (Surface::Standalone, false, false),
+        (Surface::Attached, true, false),
+        (Surface::Panel, false, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        // A muted local lane still owns the clip's sound parameters.
+        let source = if shadowed {
+            PRESET_FORK.replace(
+                "  clip: shared [0 - 1], name: writer // authored automation",
+                "  clip: shared [0 - 1], name: writer // authored automation\n  clip: shadow [2 - 3], mute",
+            )
+        } else {
+            PRESET_FORK.replace(
+                "@clip shadow | automation: clip(first).voice.amp.sustain, hold\n  @1 50%\n",
+                "",
+            )
+        };
+        let (_history, rig) = surface.rig(dir.path(), &source);
+        let before = rig
+            .state()
+            .lock_inner()
+            .authored
+            .as_ref()
+            .unwrap()
+            .project
+            .clone();
+        let args = json!({
+            "op":"batch","selector":"project","changes":[{
+                "op":"make_preset_unique","selector":"clip(first).instrument(voice)",
+                "name":"Private","copy_automation":copy_automation
+            }]
+        });
+        let mut preview = args.clone();
+        preview["dry_run"] = json!(true);
+        let dry = surface.edit(&rig, "fork-preview", preview);
+        let receipt = surface.edit(&rig, "fork-apply", args);
+        for reply in [&dry, &receipt] {
+            let lost: Vec<_> = reply["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|issue| issue["code"] == "clip.preset_automation_lost")
+                .collect();
+            assert_eq!(
+                lost.len(),
+                usize::from(!shadowed && !copy_automation),
+                "{reply}"
+            );
+            if let [issue] = lost.as_slice() {
+                assert_eq!(issue["owner"], "preset(p).filter.cutoff");
+            }
+        }
+        let saved = rig.source();
+        assert!(saved.contains("@0 C4 q // authored note"));
+        assert!(saved.contains("name: writer // authored automation"));
+        assert_eq!(rig.state().lock_inner().undo.applied_level(), 1);
+        {
+            let inner = rig.state().lock_inner();
+            let after = &inner.authored.as_ref().unwrap().project;
+            assert_eq!(after.presets[0], before.presets[0]);
+            assert_eq!(after.clips[1], before.clips[1]);
+            assert_eq!(after.clips[2], before.clips[2]);
+            assert_eq!(
+                after.tracks[0].placements[0],
+                before.tracks[0].placements[0]
+            );
+            assert_eq!(
+                after.tracks[0].placements.len(),
+                before.tracks[0].placements.len() + usize::from(copy_automation)
+            );
+            let score = after.lower().unwrap();
+            let automation = |name: &str| {
+                score
+                    .tracks
+                    .iter()
+                    .find(|track| track.name.starts_with(name))
+                    .unwrap()
+                    .automation_count()
+            };
+            assert_eq!(automation("clip.first."), usize::from(copy_automation));
+            assert_eq!(automation("clip.sibling."), 1);
+            assert_eq!(
+                after.presets[1].effects[0].chain[0].attributes,
+                before.presets[0].effects[0].chain[0].attributes
+            );
+        }
+        surface.invoke(
+            &rig,
+            "fork-undo",
+            ToolId::Undo,
+            json!({"expected_revision":rig.revision()}),
+        );
+        assert_eq!(rig.source(), source);
+        surface.invoke(
+            &rig,
+            "fork-redo",
+            ToolId::Redo,
+            json!({"expected_revision":rig.revision()}),
+        );
+        assert_eq!(rig.source(), saved);
+        if !matches!(surface, Surface::Standalone) {
+            crate::commands::save_document(None, rig.state(), None).unwrap();
+        }
+        drop(rig);
+        let reopened = Rig::new(dir.path(), true, None);
+        assert_eq!(reopened.source(), saved);
+        assert_eq!(
+            reopened
+                .state()
+                .lock_inner()
+                .authored
+                .as_ref()
+                .unwrap()
+                .project
+                .lower()
+                .unwrap()
+                .tracks
+                .iter()
+                .find(|track| track.name.starts_with("clip.first."))
+                .unwrap()
+                .automation_count(),
+            usize::from(copy_automation)
+        );
+    }
+}
+
+#[test]
+fn library_preset_copy_and_bind_checks_source_and_keeps_host_processing_through_reopen() {
+    for surface in [Surface::Standalone, Surface::Attached, Surface::Panel] {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("library");
+        fs::create_dir(&folder).unwrap();
+        let source_file = folder.join("sounds.ocp");
+        let library = r#"@ocp "0.1.0"
+@preset Borrowed | source: sample, file: "tone.wav"
+  effects:
+    - gain: factor=0.25
+@preset Other | source: builtin, plugin: "builtin.open_synth"
+"#;
+        fs::write(&source_file, library).unwrap();
+        fs::write(
+            folder.join("tone.wav"),
+            oc_engine::wav::mono_wav_bytes(&[0.25; 128], 48000).unwrap(),
+        )
+        .unwrap();
+        let source = r#"@ocp "0.1.0"
+@preset p | source: builtin, plugin: "builtin.open_synth"
+  effects:
+    - trim | gain: factor=0.8
+    - tame | compression: ratio=4:1, bypass=true
+@clip phrase
+  - voice | preset: p
+    @0 C4 q
+@clip motion | automation: preset(p).filter.cutoff, hold
+  @0 220Hz
+  @1 660Hz
+@clip unplaced | automation: preset(p).amp.sustain, hold
+  @1 75%
+@track A
+  clip: phrase [0 - 1], name: selected
+@track B
+  clip: phrase [2 - 3], name: original
+@track Automation
+  clip: motion [0 - 1], name: preset_motion
+"#;
+        let (_history, rig) = surface.rig(dir.path(), source);
+        let catalog = surface.invoke(&rig, "preset-library", ToolId::ClipQuery,
+            json!({"op":"preset_library","selector":"project","source_project":"library/sounds.ocp","limit":1}));
+        assert_eq!(
+            catalog["presets"][0],
+            json!({"name":"Borrowed","kind":"device","effect_count":1})
+        );
+        assert_eq!(catalog["next_offset"], 1);
+        let second = surface.invoke(
+            &rig,
+            "preset-library-page",
+            ToolId::ClipQuery,
+            json!({
+                "op":"preset_library","selector":"project","source_project":"library/sounds.ocp",
+                "source_sha256":catalog["source_sha256"],"offset":catalog["next_offset"],"limit":1,
+                "document_start":catalog["document_start"],"expected_revision":catalog["revision"],
+                "expected_content_epoch":catalog["content_epoch"]
+            }),
+        );
+        assert_eq!(second["presets"][0]["name"], "Other");
+        assert!(second["next_offset"].is_null());
+        let operation = json!({
+            "op":"batch","selector":"project","document_start":catalog["document_start"],
+            "expected_revision":catalog["revision"],"expected_content_epoch":catalog["content_epoch"],
+            "changes":[{"op":"copy_preset","source_project":"library/sounds.ocp","preset":"Borrowed",
+                "source_sha256":catalog["source_sha256"],"selector":"placement(selected).instrument(voice)","make_unique":true}]
+        });
+        if matches!(surface, Surface::Standalone) {
+            fs::write(&source_file, format!("{library}// changed\n")).unwrap();
+            let refused = rig.call("preset-source-changed", "edit", operation.clone());
+            assert_eq!(refused["ok"], false, "{refused}");
+            assert_eq!(refused["tool_code"], "clip.external_stale", "{refused}");
+            assert_eq!(rig.source(), source);
+            fs::write(&source_file, library).unwrap();
+        }
+        let mut dry = operation.clone();
+        dry["dry_run"] = json!(true);
+        let dry = surface.edit(&rig, "preset-bind-preview", dry);
+        assert_eq!(dry["copied_preset"]["name"], "Borrowed");
+        assert_eq!(rig.source(), source);
+        assert!(!dir.path().join("media").exists());
+        let committed = surface.edit(&rig, "preset-bind", operation);
+        assert_eq!(committed["copied_preset"]["asset_count"], 1);
+        for reply in [&dry, &committed] {
+            let lost = reply["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|issue| issue["code"] == "clip.preset_automation_lost")
+                .map(|issue| issue["owner"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(lost, ["preset(p).filter.cutoff"], "{reply}");
+        }
+        let saved = rig.source();
+        assert_eq!(rig.state().lock_inner().undo.applied_level(), 1);
+        fs::remove_dir_all(folder).unwrap();
+        surface.invoke(
+            &rig,
+            "bind-undo",
+            ToolId::Undo,
+            json!({"expected_revision":rig.revision()}),
+        );
+        assert_eq!(rig.source(), source);
+        surface.invoke(
+            &rig,
+            "bind-redo",
+            ToolId::Redo,
+            json!({"expected_revision":rig.revision()}),
+        );
+        assert_eq!(rig.source(), saved);
+        if !matches!(surface, Surface::Standalone) {
+            crate::commands::save_document(None, rig.state(), None).unwrap();
+        }
+        drop(rig);
+        let reopened = Rig::new(dir.path(), true, None);
+        assert_eq!(reopened.source(), saved);
+        let inner = reopened.state().lock_inner();
+        let project = &inner.authored.as_ref().unwrap().project;
+        let old = &project.presets[0];
+        let imported = &project.presets[1];
+        let effects = |preset: &authored::PresetDefinition| {
+            preset
+                .effects
+                .iter()
+                .flat_map(|group| &group.chain)
+                .map(|effect| {
+                    (
+                        effect.label.clone(),
+                        effect.device.clone(),
+                        effect.attributes.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(effects(imported), effects(old));
+        for (row, expected) in ["Borrowed", "p"].into_iter().enumerate() {
+            let definition = project
+                .placed_clip_slot(row, 0, None)
+                .unwrap()
+                .get(project)
+                .unwrap();
+            let ClipContent::Instrument(score) = &definition.content else {
+                panic!("expected instrument")
+            };
+            assert_eq!(score.instruments[0].preset, expected);
+        }
+        let PresetSource::Device {
+            file: Some(path), ..
+        } = &imported.source
+        else {
+            panic!("expected copied sample")
+        };
+        assert!(dir.path().join(path).is_file());
+        let score = project.lower().unwrap();
+        let original = score
+            .tracks
+            .iter()
+            .find(|track| track.name.starts_with("clip.phrase."))
+            .unwrap();
+        assert_eq!(original.automation_count(), 1);
+    }
+}

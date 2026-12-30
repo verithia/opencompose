@@ -55,6 +55,11 @@ const rows = {
   "clipEditor.empty": ["Select a clip on the timeline.", "在时间线上选择一个乐段。", "在時間軸上選取一個樂段。", "タイムラインでクリップを選択します。", "Selecciona un clip en la línea de tiempo."],
   "clipEditor.shared": ["Shared clip", "共享乐段", "共用樂段", "共有クリップ", "Clip compartido"],
   "clipEditor.fxScope": ["Instrument Preset scope", "乐器预设编辑范围", "樂器預設編輯範圍", "楽器プリセットの編集範囲", "Ámbito del preset de instrumento"],
+  "clipEditor.fxCopyAutomation": ["Copy preset automation", "复制预设自动化", "複製預設自動化", "プリセットのオートメーションをコピー", "Copiar automatización del preset"],
+  "clipEditor.fxAutomationLost": [
+    "This instrument no longer inherits {targets}.", "此乐器不再继承 {targets}。", "此樂器不再繼承 {targets}。",
+    "この楽器は {targets} を継承しなくなりました。", "Este instrumento ha dejado de heredar {targets}.",
+  ],
   "clipEditor.fxAll": ["All preset uses", "所有使用此预设的乐器", "所有使用此預設的樂器", "このプリセットの全使用箇所", "Todos los usos del preset"],
   "clipEditor.addFx": ["+ FX", "+ FX", "+ FX", "+ FX", "+ FX"],
   "clipEditor.fxAppend": ["Add {name}", "添加 {name}", "新增 {name}", "{name} を追加", "Añadir {name}"],

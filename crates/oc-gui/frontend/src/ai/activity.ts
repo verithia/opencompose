@@ -251,6 +251,12 @@ const SCOPED_EDITS = new Map<string, I18nKey>([
   ["insert", "ai.activity.insertContent"],
   ["remove", "ai.activity.removeSelection"],
   ["replace", "ai.activity.replaceSelection"],
+  ["move_range", "ai.activity.moveRange"],
+  ["duplicate_range", "ai.activity.duplicateRange"],
+  ["insert_bars", "ai.activity.insertBars"],
+  ["delete_bars", "ai.activity.deleteBars"],
+  ["make_preset_unique", "ai.activity.makePresetUnique"],
+  ["copy_preset", "ai.activity.copyPreset"],
 ]);
 
 function scopedEditLabel(args: Record<string, unknown>): string {
@@ -296,6 +302,8 @@ export function activitySummary(tool: ToolRow, result?: string, options?: Change
       let label = i18n.t("ai.step.query");
       if (args.op === "overview" || args.op === "placements") label = i18n.t("ai.activity.inspectPlacements");
       if (args.op === "events") label = i18n.t("ai.activity.inspectClipEvents");
+      if (args.op === "declaration") label = i18n.t("ai.activity.inspectDeclaration");
+      if (args.op === "preset_library") label = i18n.t("ai.activity.presets_list");
       return options?.external ? targetLabel(label, args) : label;
     }
     case "edit":

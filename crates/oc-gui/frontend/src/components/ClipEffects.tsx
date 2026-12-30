@@ -1,4 +1,4 @@
-import { createMemo, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, on, Show } from "solid-js";
 import { devicesCatalog, findDevice, findParam } from "../devices/catalog";
 import type { DraftReader } from "../stores/documentAdmission";
 import { i18n } from "../stores/i18n";
@@ -22,7 +22,11 @@ export function ClipEffects(props: {
   };
 }) {
   const scope = () => props.target.scope === "definition" ? "definition" : props.fxScope;
+  const [copyAutomation, setCopyAutomation] = createSignal(false);
+  const automationCopy = () => scope() === "occurrence" && copyAutomation() ? { copy_automation: true } : {};
   const preset = () => props.preset;
+  createEffect(on([scope, () => props.target.placement_id, () => props.target.clip_id, () => props.output.instrument, () => preset()?.id],
+    () => setCopyAutomation(false), { defer: true }));
   const selector = () => props.output.selector;
   const chain = () => props.fx.chain;
   const names = createMemo(() => chain().map(clipEffectName));
@@ -47,14 +51,15 @@ export function ClipEffects(props: {
   }));
   function captureAppend() {
     const expectedScope = scope();
+    const automation = automationCopy();
     const presetId = preset()?.id;
     const commit = props.capture(expectedScope);
     const available = () => !blocked() && canAppend() && scope() === expectedScope &&
-      preset()?.id === presetId && commit.available();
+      preset()?.id === presetId && automation.copy_automation === automationCopy().copy_automation && commit.available();
     return {
       available,
       apply: (device: "gain" | "compression") => {
-        if (presetId != null && available()) void commit.apply({ kind: "append_effect", preset_id: presetId, device });
+        if (presetId != null && available()) void commit.apply({ kind: "append_effect", preset_id: presetId, device, ...automation });
       },
     };
   }
@@ -99,20 +104,25 @@ export function ClipEffects(props: {
             <option value="occurrence">{t("clipEditor.single")}</option>
           </select>
         </Show>
+        <Show when={scope() === "occurrence"}>
+          <label><input type="checkbox" checked={copyAutomation()} disabled={blocked()}
+            onChange={event => setCopyAutomation(event.currentTarget.checked)} />{t("clipEditor.fxCopyAutomation")}</label>
+        </Show>
       </div>
       <For each={chain()}>{(effect, index) => {
         const name = () => names()[index()];
         const bypass = attribute(effect, "bypass")?.Bool ?? false;
         const capture = (owner?: DraftReader) => {
           const expectedScope = scope();
+          const automation = automationCopy();
           const commit = props.capture(expectedScope, owner);
           const presetId = preset()!.id!;
-          const sameScope = () => expectedScope === scope() && !props.disabled(owner);
+          const sameScope = () => expectedScope === scope() && automation.copy_automation === automationCopy().copy_automation && !props.disabled(owner);
           return {
             available: () => sameScope() && commit.available(),
             apply: (setting: EffectSetting) => {
               if (!sameScope()) return false;
-              return commit.apply({ kind: "effect", preset_id: presetId, effect_id: effect.id!, setting });
+              return commit.apply({ kind: "effect", preset_id: presetId, effect_id: effect.id!, setting, ...automation });
             },
           };
         };
@@ -145,7 +155,7 @@ export function ClipEffects(props: {
                   value={attribute(effect, "factor")?.Number ?? range().default} format={value => String(value)}
                   range={{ min: range().min, max: range().max, default: range().default, step: 0.01,
                     curve: "linear", accepts: { kind: "within", min: range().min, max: range().max } }}
-                  disabled={false} draftBlocked={props.disabled} interruptOn={scope}
+                  disabled={false} draftBlocked={props.disabled} interruptOn={() => scope() + Boolean(automationCopy().copy_automation)}
                   capture={owner => {
                     const { apply } = capture(owner);
                     return value => value === undefined ? undefined : apply({ kind: "factor", value });

@@ -327,6 +327,7 @@ fn track_insertion_keeps_the_anchor_across_surfaces() {
     }
 }
 
+mod arrangement;
 mod clock;
 mod create;
 mod effects;

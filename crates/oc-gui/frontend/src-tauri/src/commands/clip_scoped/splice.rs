@@ -511,15 +511,21 @@ fn local_clip(
     let clip = previous.clip(reader.project()).ok_or_else(target)?;
     let block = match previous {
         Source::Definition(index) => reader.clip_block(index),
-        Source::Placement { row, .. } => {
-            let start = reader.line_span(clip.id.0).ok_or_else(target)?.start();
-            reader.track_block(row).and_then(|track| {
-                track
-                    .children
-                    .into_iter()
-                    .find(|line| line.span.start() == start)
-            })
-        }
+        Source::Placement { row, slot } => match reader.project().placed_clip_slot(row, slot, None)
+        {
+            Some(oc_dsl::authored::DefinitionSlot::TopLevel { index, .. }) => {
+                reader.clip_block(index)
+            }
+            _ => {
+                let start = reader.line_span(clip.id.0).ok_or_else(target)?.start();
+                reader.track_block(row).and_then(|track| {
+                    track
+                        .children
+                        .into_iter()
+                        .find(|line| line.span.start() == start)
+                })
+            }
+        },
     }
     .ok_or_else(target)?;
     Ok((clip, block))
@@ -732,13 +738,38 @@ fn insert_after(
     (at..at, content)
 }
 
-pub(in crate::commands) fn preset_reference_source(
-    source: &str,
+pub(in crate::commands) fn unique_preset_source(
+    reader: &OwnedEditSession,
     canonical: &Document<'_>,
     selection: Source,
     instrument: usize,
+    isolated: bool,
 ) -> Result<String, Issue> {
-    Changes::Instruments(vec![Change::Preset(instrument)]).merge(source, canonical, selection)
+    use crate::state::clip_document::splice::{
+        append_definitions, appended_placement_patches, isolation_patches,
+    };
+    let source = reader.text();
+    let mut patches = if isolated {
+        let Source::Placement { row, slot } = selection else {
+            return Err(target());
+        };
+        let old = reader.document(source).ok_or_else(target)?;
+        isolation_patches(&old, canonical, row, slot)?
+    } else {
+        Changes::Instruments(vec![Change::Preset(instrument)])
+            .local_patches(reader, canonical, selection, selection)?
+    };
+    let old = reader.project();
+    if old
+        .tracks
+        .iter()
+        .zip(&canonical.project.tracks)
+        .any(|(prior, next)| prior.placements.len() != next.placements.len())
+    {
+        patches.extend(appended_placement_patches(reader, canonical)?);
+    }
+    let output = render_splices(source, patches)?;
+    append_definitions(output, canonical, old.presets.len(), old.clips.len(), false)
 }
 
 pub(crate) struct EffectSlot {

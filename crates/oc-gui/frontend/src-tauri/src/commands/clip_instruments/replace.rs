@@ -38,6 +38,58 @@ fn bound() -> Issue {
     )
 }
 
+pub(super) fn check_impact(
+    impact: &plan::ReplacementImpact,
+    pad_map: &BTreeMap<String, String>,
+) -> Result<(), Issue> {
+    match impact.status {
+        ReplacementStatus::Current => Err(clip_scoped::target()),
+        ReplacementStatus::Bound => Err(bound()),
+        ReplacementStatus::Incompatible => Err(incompatible()),
+        ReplacementStatus::NeedsMapping => validate_pad_map(impact, pad_map),
+        ReplacementStatus::Compatible => Ok(()),
+    }
+}
+
+pub(super) fn append_and_bind(
+    project: &mut Project,
+    selected: ClipId,
+    ids: &mut Ids,
+    index: usize,
+    mut preset: PresetDefinition,
+    pad_map: &BTreeMap<String, String>,
+) -> Result<(), Issue> {
+    preset.id = PresetId(ids.next()?);
+    for effect in preset.effects.iter_mut().flat_map(|group| &mut group.chain) {
+        effect.id = oc_dsl::authored::EffectId(ids.next()?);
+    }
+    let name = preset.name.clone();
+    project.presets.push(preset.into());
+    bind(project, selected, ids, index, name, pad_map)
+}
+
+fn bind(
+    project: &mut Project,
+    selected: ClipId,
+    ids: &Ids,
+    index: usize,
+    name: String,
+    pad_map: &BTreeMap<String, String>,
+) -> Result<(), Issue> {
+    let ClipContent::Instrument(score) =
+        &mut ids.selected_definition_mut(project, selected)?.content
+    else {
+        return Err(clip_scoped::target());
+    };
+    let part = score
+        .instruments
+        .get_mut(index)
+        .ok_or_else(clip_scoped::target)?;
+    part.preset = name;
+    apply_pad_map(part, pad_map);
+    Ok(())
+}
+
 enum PlannedTarget {
     Existing {
         index: usize,
@@ -97,18 +149,6 @@ pub(super) async fn apply(state: &AppState, request: Request) -> Result<EditRepl
                         .find(|p| p.id == request.from_preset_id && p.name == part.preset)
                         .ok_or_else(target)?;
 
-                    let check_impact = |impact: &plan::ReplacementImpact| -> Result<(), Issue> {
-                        match impact.status {
-                            ReplacementStatus::Current => Err(target()),
-                            ReplacementStatus::Bound => Err(bound()),
-                            ReplacementStatus::Incompatible => Err(incompatible()),
-                            ReplacementStatus::NeedsMapping => {
-                                validate_pad_map(impact, &request.pad_map)
-                            }
-                            ReplacementStatus::Compatible => Ok(()),
-                        }
-                    };
-
                     match &chosen_source {
                         Source::Reuse { preset_id } => {
                             let new = project
@@ -126,7 +166,7 @@ pub(super) async fn apply(state: &AppState, request: Request) -> Result<EditRepl
                                 &new.source,
                                 &new.effects,
                             );
-                            check_impact(&impact)?;
+                            check_impact(&impact, &request.pad_map)?;
                             Ok(PlannedTarget::Existing {
                                 index,
                                 name: new.name.clone(),
@@ -153,7 +193,7 @@ pub(super) async fn apply(state: &AppState, request: Request) -> Result<EditRepl
                                 &preset.source,
                                 &preset.effects,
                             );
-                            check_impact(&impact)?;
+                            check_impact(&impact, &request.pad_map)?;
                             staged_for_edit
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -168,37 +208,18 @@ pub(super) async fn apply(state: &AppState, request: Request) -> Result<EditRepl
                 })?;
 
             clip_scoped::stage_prepared(prepared, session, source_text, |project, selected, ids| {
-                let (index, name, pad_map) = match planned {
+                match planned {
                     PlannedTarget::Existing {
                         index,
                         name,
                         pad_map,
-                    } => (index, name, pad_map),
+                    } => bind(project, selected, ids, index, name, &pad_map),
                     PlannedTarget::Create {
                         index,
-                        mut preset,
+                        preset,
                         pad_map,
-                    } => {
-                        preset.id = PresetId(ids.next()?);
-                        for group in &mut preset.effects {
-                            for fx in &mut group.chain {
-                                fx.id = oc_dsl::authored::EffectId(ids.next()?);
-                            }
-                        }
-                        let name = preset.name.clone();
-                        project.presets.push(oc_dsl::authored::Shared::new(preset));
-                        (index, name, pad_map)
-                    }
-                };
-                let ClipContent::Instrument(score) =
-                    &mut ids.selected_definition_mut(project, selected)?.content
-                else {
-                    return Err(target());
-                };
-                let part = score.instruments.get_mut(index).ok_or_else(target)?;
-                part.preset = name;
-                apply_pad_map(part, &pad_map);
-                Ok(())
+                    } => append_and_bind(project, selected, ids, index, preset, &pad_map),
+                }
             })
         },
         move |_| {

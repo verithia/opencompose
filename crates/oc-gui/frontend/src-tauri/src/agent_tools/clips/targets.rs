@@ -19,7 +19,9 @@ use std::{
 mod batch;
 mod preset_actions;
 mod slots;
-pub(super) use batch::declarations;
+mod witness;
+pub(super) use batch::{Batch, declarations, finish_preset_unique};
+pub(super) use witness::{check_declaration_base, read_declaration};
 
 #[derive(Serialize)]
 pub(super) struct Hit {
@@ -1179,12 +1181,14 @@ fn scoped_replacement_preserves_final_comment_multiplicity_and_crlf() {
             DeclarationChange::Replace {
                 make_unique: false,
                 event_base: None,
+                declaration_base: None,
                 selector: "track(Keys)".into(),
                 dsl: dsl.into(),
             },
             DeclarationChange::Replace {
                 make_unique: false,
                 event_base: None,
+                declaration_base: None,
                 selector: "track(Anchor)".into(),
                 dsl: "@track Anchor\r\n  clip: c [3q - 4q]".into(),
             },

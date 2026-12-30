@@ -3,8 +3,9 @@
 use super::{Action, OutputEdit, read_facts, resolve_output};
 use crate::{
     commands::{
+        clip_instruments::isolate::unique_project,
         clip_reply::EditReply,
-        clip_scoped::{self, EffectSlot, Ids, Scope, Target, operation, target},
+        clip_scoped::{self, EffectSlot, Ids, Scope, Target, target},
     },
     state::{
         AppState,
@@ -16,10 +17,7 @@ use oc_dsl::{
     ast::EffectType,
     authored::{
         ClipContent, Effect, EffectId, InstrumentId, OutputEffects, OutputSelector, Project,
-        SessionProof, Value,
-        ops::{Edit, Editor},
-        routing::PortCatalog,
-        validation::Capabilities,
+        SessionProof, Value, routing::PortCatalog, validation::Capabilities,
     },
 };
 use serde::Deserialize;
@@ -123,18 +121,15 @@ fn copy(
     id: InstrumentId,
     name: &str,
     proof: Option<&SessionProof>,
-) -> Result<Project, Issue> {
+    capabilities: &Capabilities,
+    copy_automation: bool,
+) -> Result<(Project, Vec<Issue>), Issue> {
     let used: HashSet<_> = project.presets.iter().map(|p| p.name.as_str()).collect();
     let name = (2..=used.len() + 2)
         .map(|n| format!("{name} {n}"))
         .find(|n| !used.contains(n.as_str()))
         .ok_or_else(target)?;
-    let editor = Editor::with_proof(project, 1, proof).map_err(operation)?;
-    let mut gesture = editor.begin();
-    gesture
-        .push(Edit::MakePresetUnique { id, name })
-        .map_err(operation)?;
-    editor.preview(&gesture).map_err(operation)
+    unique_project(project, id, name, copy_automation, proof, capabilities)
 }
 
 pub(super) fn handles(action: &Action) -> bool {
@@ -149,8 +144,17 @@ fn stage(
     request: OutputEdit,
     capabilities: &Capabilities,
 ) -> Result<Option<Candidate>, Issue> {
-    let preset_id = match &request.action {
-        Action::Effect { preset_id, .. } | Action::AppendEffect { preset_id, .. } => *preset_id,
+    let (preset_id, copy_automation) = match &request.action {
+        Action::Effect {
+            preset_id,
+            copy_automation,
+            ..
+        }
+        | Action::AppendEffect {
+            preset_id,
+            copy_automation,
+            ..
+        } => (*preset_id, *copy_automation),
         _ => return Err(target()),
     };
     let proof = session.map(|session| &**session);
@@ -236,9 +240,12 @@ fn stage(
         }
         _ => return Err(target()),
     };
+    let mut warnings = Vec::new();
+    let mut isolated = false;
     let owner = if matches!(request.scope, Scope::Occurrence) {
         let prepared = clip_scoped::prepare(project, session, selection)?;
         let selected = prepared.selected;
+        isolated = selected != original;
         project = prepared.project;
         if selected != original || shared(&project, &name) {
             let id = project
@@ -250,7 +257,7 @@ fn stage(
                     _ => None,
                 })
                 .ok_or_else(target)?;
-            project = copy(project, id, &name, proof)?;
+            (project, warnings) = copy(project, id, &name, proof, capabilities, copy_automation)?;
             project.presets.len().checked_sub(1).ok_or_else(target)?
         } else {
             preset
@@ -276,9 +283,12 @@ fn stage(
             }
         }
     }
-    Candidate::from_edit_reusing(project, proof, |canonical| {
+    let mut candidate = Candidate::from_edit_reusing(project, proof, |canonical| {
         if owner != preset {
-            clip_scoped::preset_reference_source(source, canonical, source_selection, part)
+            let old = session
+                .and_then(|s| s.readback(source))
+                .ok_or_else(target)?;
+            clip_scoped::unique_preset_source(old, canonical, source_selection, part, isolated)
         } else {
             let old = session
                 .and_then(|s| s.readback(source))
@@ -292,8 +302,9 @@ fn stage(
                 },
             )
         }
-    })
-    .map(Some)
+    })?;
+    candidate.warnings.extend(warnings);
+    Ok(Some(candidate))
 }
 
 pub(super) async fn apply(state: &AppState, request: OutputEdit) -> Result<EditReply, Issue> {
@@ -305,21 +316,30 @@ pub(super) async fn apply(state: &AppState, request: OutputEdit) -> Result<EditR
     let selection = Target::request(request.placement_id, Some(request.clip_id), request.scope)?;
     let facts = read_facts(state, request.base)?;
     let captured = facts.clone();
-    clip_scoped::edit_staged(
+    let (reply, warnings) = clip_scoped::edit_staged_with_result(
         state,
         request.base,
         label,
         move |project, session, source, _| {
-            stage(
+            let staged = stage(
                 project,
                 session,
                 source,
                 selection,
                 request,
                 captured.capabilities(),
-            )
+            )?;
+            let warnings = staged
+                .as_ref()
+                .into_iter()
+                .flat_map(|candidate| &candidate.warnings)
+                .filter(|warning| warning.code == "clip.preset_automation_lost")
+                .cloned()
+                .collect::<Vec<_>>();
+            Ok((staged, warnings))
         },
         move |inner| facts.check(inner),
     )
-    .await
+    .await?;
+    Ok(reply.with_warnings(warnings))
 }

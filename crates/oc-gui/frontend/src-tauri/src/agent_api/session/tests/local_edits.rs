@@ -1800,3 +1800,104 @@ fn mixed_local_batch_rebases_disjoint_changes_and_refuses_intersections() {
     assert_eq!(refused["tool_code"], "clip.stale", "{refused}");
     assert_eq!(rig.source(), current);
 }
+
+#[test]
+fn structural_batch_rebases_exact_declarations_and_rejects_changed_anchors() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = concat!(
+        "@project\r\n",
+        "@track Draft // rename me\r\n",
+        "@track Anchor\r\n",
+        "@track Keep // human edits this\r\n",
+        "@track Old // delete me\r\n",
+        "@track Tail",
+    );
+    fs::write(dir.path().join("Two voices Ω.ocp"), original).unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let declare = |id: &str, selector: &str| {
+        let reply = rig.call(id, "query", json!({"op":"declaration","selector":selector}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        reply["result"].clone()
+    };
+    let request = |read: &Value, changes: Value| {
+        json!({
+            "op": "batch", "selector": "project",
+            "document_start": read["document_start"], "expected_revision": read["revision"],
+            "expected_content_epoch": read["content_epoch"], "changes": changes,
+        })
+    };
+    let rename = declare("read-draft", "track(Draft)");
+    assert_eq!(rename["items"][0]["dsl"], "@track Draft // rename me");
+    let anchor = declare("read-anchor", "track(Anchor)");
+    let remove = declare("read-old", "track(Old)");
+    let proposed = request(
+        &rename,
+        json!([
+            {"op":"replace", "selector":"track(Draft)", "dsl":"@track Final // rename me",
+                "declaration_base":rename["declaration_base"]},
+            {"op":"insert", "after":"track(Anchor)", "dsl":"@track Added",
+                "declaration_base":anchor["insert_base"]},
+            {"op":"remove", "selector":"track(Old)", "declaration_base":remove["declaration_base"]},
+        ]),
+    );
+
+    let keep = declare("read-keep", "track(Keep)");
+    let independent = rig.call("human-outside", "edit", request(&keep, json!([
+        {"op":"replace", "selector":"track(Keep)", "dsl":"@track Keep | mute // human edits this"}
+    ])));
+    assert_eq!(independent["changed"], true, "{independent}");
+    let current = rig.source();
+    let applied = rig.call("merge-structural", "edit", proposed.clone());
+    assert_eq!(applied["changed"], true, "{applied}");
+    let merged = rig.source();
+    assert!(merged.contains("@track Final // rename me\r\n"));
+    assert!(merged.contains("@track Anchor\r\n@track Added\r\n@track Keep | mute"));
+    assert!(!merged.contains("@track Old"));
+    let removed = rig.call(
+        "read-removed",
+        "query",
+        json!({"op":"declaration","selector":"track(Old)"}),
+    );
+    assert_eq!(removed["ok"], false, "{removed}");
+    assert_eq!(
+        declare("read-final", "track(Final)")["items"][0]["id"],
+        rename["items"][0]["id"]
+    );
+
+    let stale = rig.call("changed-structural", "edit", proposed);
+    assert_eq!(stale["tool_code"], "clip.stale", "{stale}");
+    assert_eq!(rig.source(), merged);
+
+    let now = declare("read-anchor-with-neighbor", "track(Anchor)");
+    let pending = request(
+        &now,
+        json!([
+            {"op":"insert", "after":"track(Anchor)", "dsl":"@track Concurrent",
+                "declaration_base":now["insert_base"]}
+        ]),
+    );
+    assert_eq!(
+        rig.call(
+            "undo-structural",
+            "undo",
+            json!({"expected_revision":rig.revision()})
+        )["changed"],
+        true
+    );
+    assert_eq!(rig.source(), current);
+    let stale = rig.call("changed-gap", "edit", pending);
+    assert_eq!(stale["tool_code"], "clip.stale", "{stale}");
+    assert_eq!(rig.source(), current);
+    assert_eq!(
+        rig.call(
+            "redo-structural",
+            "redo",
+            json!({"expected_revision":rig.revision()})
+        )["changed"],
+        true
+    );
+    assert_eq!(rig.source(), merged);
+
+    drop(rig);
+    assert_eq!(Rig::new(dir.path(), true, None).source(), merged);
+}

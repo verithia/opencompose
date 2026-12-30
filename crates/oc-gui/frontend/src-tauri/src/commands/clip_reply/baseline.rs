@@ -307,6 +307,7 @@ impl CommittingClipReply {
                 self.duration,
             ),
             edit_patch: Some(self.patch),
+            warnings: Vec::new(),
         })
     }
 }

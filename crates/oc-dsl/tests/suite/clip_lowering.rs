@@ -758,6 +758,7 @@ fn unresolved_symbols_cannot_become_bound_by_renaming_or_copying() {
         Edit::MakePresetUnique {
             id: c.instruments[0].id,
             name: "other".into(),
+            copy_automation: false,
         },
         Edit::Rename {
             target: Target::Definition(Definition::Preset(p.presets[0].id)),

@@ -51,6 +51,8 @@ A curve attribute shapes the segment leaving that point. For example, `curve=exp
 
 An ordinary placement releases its target at the end. Add `hold` to retain its last value until another writer takes over. Avoid overlapping writers for the same target. A local sound lane on one instrument takes ownership of its sound parameters for the whole use. Other instruments can still inherit lanes addressed to `preset(pad)`.
 
+When you edit an output effect for one placement, the Clip editor can give its instrument a private copy of the preset. Select **Copy preset automation** before editing to give the new preset its own copies of the automation clips at their original positions. Without that option, the editor reports any inherited automation the instrument loses. The original preset keeps its control links. A clip-local lane stays with the clip.
+
 | To change | Address example |
 |---|---|
 | OpenSynth parameter | `clip(chord).keys.filter.cutoff` |

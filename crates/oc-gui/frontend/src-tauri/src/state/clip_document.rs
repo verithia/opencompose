@@ -1,7 +1,7 @@
 //! A clip workspace owns its source and identities. Only a checked, disposable
 //! playback projection reaches the engine. History pairs authored changes
 //! with exact source changes so reopening keeps session identities.
-use super::{AppState, AppStateInner};
+use super::{AppState, AppStateInner, SourceEdit};
 use crate::commands::DocumentBase;
 use oc_dsl::{
     ast,
@@ -450,6 +450,7 @@ pub(crate) struct Candidate {
     score: Option<ast::Project>,
     pub source: authored::Shared<String>,
     pub warnings: Vec<Issue>,
+    structural_ranges: Option<(authored::OwnedEditSession, Vec<SourceEdit>)>,
 }
 
 pub(crate) struct PreparedClip {
@@ -492,6 +493,18 @@ impl VerifiedSource {
 type Session = Result<Checked, Box<authored::Project>>;
 
 impl Candidate {
+    pub(crate) fn retain_structural_ranges(
+        &mut self,
+        previous: Option<&authored::OwnedEditSession>,
+        ranges: Vec<SourceEdit>,
+    ) {
+        if !ranges.is_empty()
+            && let Some(reader) = previous
+        {
+            self.structural_ranges = Some((reader.clone(), ranges));
+        }
+    }
+
     pub(crate) fn with_saved_header(
         mut project: authored::Project,
         source: String,
@@ -644,12 +657,14 @@ impl Candidate {
             Some(snapshot) => snapshot,
             None => Self::open_snapshot(patch.render(original))?,
         };
-        Self::read_replacement(
+        let mut next = Self::read_replacement(
             snapshot,
             &previous.project,
             previous.session.as_deref(),
             |parsed| Ok(locate(parsed)?.into_iter().collect()),
-        )
+        )?;
+        next.retain_structural_ranges(prior, patch.ranges);
+        Ok(next)
     }
 
     /// Bind the exact declaration starts recorded by the splice renderer.
@@ -735,6 +750,24 @@ impl Candidate {
         Ok(verified.prepare(project, previous))
     }
 
+    /// A typed batch can reuse the declaration readback for disjoint edits.
+    pub(crate) fn from_splice_readback(
+        project: authored::Project,
+        previous: Option<&SessionProof>,
+        readback: splice::BatchReadback,
+    ) -> Result<Self, Issue> {
+        match readback {
+            splice::BatchReadback::Indexed(snapshot) => {
+                let verified =
+                    Self::verify_splice_snapshot(snapshot, &authored::serialize(&project))?;
+                Ok(verified.prepare(project, previous))
+            }
+            splice::BatchReadback::Text(source) => {
+                Self::from_splice_reusing(project, previous, source)
+            }
+        }
+    }
+
     /// Validate the reopened edit once. The editor's own validation runs
     /// only when this fails, so its refusal keeps precedence.
     pub(crate) fn from_preview(
@@ -810,7 +843,14 @@ impl Candidate {
     }
 
     fn verify_splice(source: String, canonical: &str) -> Result<VerifiedSource, Issue> {
-        let (snapshot, result) = Self::open_snapshot(source)?.with_document(Self::validated_reader);
+        Self::verify_splice_snapshot(Self::open_snapshot(source)?, canonical)
+    }
+
+    fn verify_splice_snapshot(
+        snapshot: authored::OwnedEditSession,
+        canonical: &str,
+    ) -> Result<VerifiedSource, Issue> {
+        let (snapshot, result) = snapshot.with_document(Self::validated_reader);
         let (warnings, validation) = result?;
         Self::check_roundtrip(
             snapshot.shared_text(),
@@ -942,6 +982,7 @@ impl Candidate {
             score: Some(score),
             source,
             warnings,
+            structural_ranges: None,
         }
     }
 

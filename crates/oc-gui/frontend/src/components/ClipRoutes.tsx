@@ -154,7 +154,7 @@ export function ClipRoutes(props: Props) {
     const sourceLabel = label();
     setError("");
     try {
-      const ok = await store.editOutput(revision, { ...editTarget, ...routeTarget(), action }, owner);
+      const ok = await store.editOutput(revision, { ...editTarget, ...routeTarget(), action }, owner, part);
       if (!ok) {
         if (live && same()) setError(t("dsl.stale"));
         return false;
@@ -319,6 +319,9 @@ export function ClipRoutes(props: Props) {
         <strong>{t("clip.info.effects")}</strong>
         <ClipEffects output={output!} preset={props.preset} target={props.target} disabled={levelBlocked} capture={captureEffect}
           fxScope={props.fxScope!} setFxScope={props.setFxScope!} fx={props.fx!} refreshPorts={props.refreshPorts} />
+        <Show when={store.outputAutomationLoss(placement_id, part).length}>
+          <small role="status">{t("clipEditor.fxAutomationLost", { targets: store.outputAutomationLoss(placement_id, part).join(", ") })}</small>
+        </Show>
         <For each={props.hostPlacement === undefined ? [] : hostedInserts()}>{effect => {
           return <details class="cr-hosted-insert">
             <summary>{effect.label ?? effect.plugin} · {effect.slot + 1}</summary>

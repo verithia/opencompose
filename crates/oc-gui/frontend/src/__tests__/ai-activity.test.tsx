@@ -80,6 +80,19 @@ describe("concise AI activity", () => {
     })).toBe("Add track “Keys”");
   });
 
+  it("names scoped declarations, preset actions and timeline cuts without exposing the library path", () => {
+    i18n.setLocale("en");
+    const summary = (name: string, args: object) =>
+      activitySummary({ name, args: JSON.stringify(args) }, undefined, { external: true });
+    expect(summary("query", { op: "declaration", selector: "track(Keys)" })).toBe("Read declaration · track(Keys)");
+    expect(summary("query", { op: "preset_library", selector: "project", source_project: "studio/other.ocp" }))
+      .toBe("Browse presets");
+    expect(summary("edit", { op: "batch", changes: [
+      { op: "duplicate_range", selector: "track(Keys).range(1:1,3:1)", at: "5:1" },
+      { op: "make_preset_unique", selector: "clip(line).instrument(voice)" },
+    ] })).toBe("Batch edit · Duplicate range · track(Keys).range(1:1,3:1) · Make preset independent · clip(line).instrument(voice)");
+  });
+
   it("uses scoped external labels and makes a truncated batch preview explicit", () => {
     i18n.setLocale("en");
     const external = { external: true };

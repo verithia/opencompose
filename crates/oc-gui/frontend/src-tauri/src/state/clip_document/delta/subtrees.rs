@@ -10,6 +10,9 @@ use oc_dsl::{
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, hash::Hash};
 
+mod rewind;
+pub(super) use rewind::RewindPlan;
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 enum ListEdit<T, P = T> {

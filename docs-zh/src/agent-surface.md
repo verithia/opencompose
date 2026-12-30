@@ -187,7 +187,19 @@ AI 助手排除以下工具：
 
 在批次里用 `{"op":"randomize_preset","selector":"preset(keys)","seed":42}` 随机调整 OpenSynth 音色。初始音色和种子相同时，结果相同。用 `{"op":"macro_learn","selector":"preset(keys)","macro_index":1,"control":"filter.cutoff"}` 绑定宏，编号为 1–8。每个预置在同一批次只能调整一次。重复学习同一映射会解除绑定，重试前先查看 `macro_results`。目标不支持或矩阵已满时，预置保持不变。
 
-跨工程复用时，批次中只放 `{"op":"copy_preset","source_project":"library/keys.ocp","preset":"Borrowed"}`。源路径相对于当前工作区。涉及外部文件时先保存目标工程。支持的采样会复制到目标工程的媒体目录，原工程离线后仍可使用。已保存的插件状态也可一并复制。工具无需加载插件即可检查声明的格式，以及 OpenCompose 状态封装内的标识和完整性信息。若 `copied_preset.plugin_dependencies_unverified` 为真，请确认目标环境已安装该插件及其内部引用的音色库。路径不安全或状态归属不明确时会拒绝复制。重名时以 `copied_preset.name` 为准，文件数见 `copied_preset.asset_count`。用 `dry_run` 验证时不会创建文件。复制成功后再把新预置分配给乐器。
+让乐器单独使用一份预置时，在批次中加入 `{"op":"make_preset_unique","selector":"clip(line).instrument(voice)","name":"Glass"}`。这会影响 `line` 的所有实例。只改一个实例时，改用 `placement(a).instrument(voice)`，并用 `make_unique: true` 授权拆分共享引用。其他乐器继续使用原预置。默认只复制音色定义。如果乐器会失去原本生效的自动化，宿主会提示。要把预置的自动化乐段和摆放一起复制并指向新预置，请加 `copy_automation: true`。同一批次中还可以紧跟一条 `randomize_preset` 或 `macro_learn`，用新名称指向刚刚创建的预置。
+
+用 `query` 浏览工作区内已保存的工程，传入 `{"op":"preset_library","selector":"project","source_project":"library/keys.ocp","limit":20}`。`presets` 列出名称、类型和效果器数量。用 `next_offset` 作为下一页的 `offset`，直到返回空值。翻页时带上首页的 `source_sha256`、`document_start` 和对应的 `expected_revision`、`expected_content_epoch`，以检查两个工程是否发生变化。
+
+跨工程复用而不立即分配给乐器时，批次中只放 `{"op":"copy_preset","source_project":"library/keys.ocp","preset":"Borrowed"}`。源路径相对于当前工作区。涉及外部文件时先保存目标工程。支持的采样会复制到目标工程的媒体目录，原工程离线后仍可使用。已保存的插件状态也可一并复制。工具无需加载插件即可检查声明的格式，以及 OpenCompose 状态封装内的标识和完整性信息。若 `copied_preset.plugin_dependencies_unverified` 为真，请确认目标环境已安装该插件及其内部引用的音色库。路径不安全或状态归属不明确时会拒绝复制。重名时以 `copied_preset.name` 为准，文件数见 `copied_preset.asset_count`。用 `dry_run` 验证时不会创建文件。
+
+如果希望一次撤销复制和分配两个操作，在同一条 `copy_preset` 中加入乐器的 `selector` 和查询返回的 `source_sha256`。鼓垫名称不同时，用 `pad_map` 指定映射。默认保留目标乐器的宿主效果器链，显式设置 `replace_effects: true` 才会替换。源工程发生变化时要重新查询。
+
+要精确复制一段编排，可用 `{"op":"duplicate_range","selector":"track(Keys).range(1:1,3:1)","at":"5:1","to_track":"track(Echo)"}`。省略 `to_track` 就复制到原音轨。跨全部音轨用 `project.range(1:1,3:1)`，也可用 `project.section(verse)` 指定已命名的区间。`duplicate_range` 和 `move_range` 都取实例与左闭右开区间的交集，包含在区间之前就已开始的实例。互不冲突的区间操作可以放入同一批次。整小节操作要单独提交。移动时保留原位置上区间外的部分。其他实例不会被推移。目标处的速度和拍号生效，七个四分音符的长度保持不变，跨越的小节数可以改变。
+
+跨所有音轨插入空小节可用 `{"op":"insert_bars","selector":"project.range(1:1,3:1)","at":"5:1","make_unique":true}`。源区间决定插入的小节数。要删除整小节，可用 `{"op":"delete_bars","selector":"project.range(5:1,7:1)","make_unique":true}`。这两种操作都会移动后续内容，边界必须在小节起点。只有这两种操作支持 `carry_clock: true`。开启后，插入会复制源区间的速度和拍号变化，删除会移除对应的变化，接回后续内容时恢复其原有的速度和拍号。
+
+先用 `dry_run` 检查切口。拆分已有实例需要在该项中用 `make_unique: true` 授权。拆出的各段仍能共享乐段。切在持续音中间可能会重新触发起音。无法保留联动关系或侧链路由时，宿主会拒绝修改。
 
 在批次里用 `{"op":"move_effect","selector":"bus(room)","from":1,"to":2}` 移动效果器，用 `{"op":"remove_effect","selector":"master","index":1}` 移除效果器。槽位从 1 开始计数。`preset(keys)` 可以加从 1 开始的 `output` 指定输出，默认选主输出。每批对同一条链只能调整一次顺序。自动化、控制映射和侧链会跟随原效果器，按名称引用的标签保持不变。工程版本已变化或无法确认接收端时会拒绝提交。移除效果器时，可以在同一批中删除或替换引用它的自动化乐段和侧链发送方的声明，顺序不限。替换后的声明必须解除引用或改绑到其他目标。只改曲线或发送量会保留旧槽位，整批操作都会被拒绝。控制映射需要提前解绑。
 
@@ -215,9 +227,17 @@ AI 助手排除以下工具：
 
 更换采样文件后请保留旧文件。跨目录另存时，应用也会复制撤销和重做所需的相对路径采样。若缺失，请先在原路径恢复文件。绝对路径仍指向原位置。
 
-每项 `transform_notes` 或 `transform_points` 都有自己的 `selector` 和嵌套的 `changes`，写法与单独调用事件变换时相同。需要隔离实例或某一遍重复播放时，在该项中传入 `make_unique: true`。外层不传 `make_unique` 和 `event_base`。如果整批只含局部事件替换、音符变换和自动化关键帧变换，可在同一版本查询各个选择器，并在每一项传入对应的 `event_base`。这样宿主可以保留其他地方的并发修改。任一目标有变化时整批拒绝。其他批次统一省略 `event_base`，使用当前版本提交。
+每项 `transform_notes` 或 `transform_points` 都有自己的 `selector` 和嵌套的 `changes`，写法与单独调用事件变换时相同。需要隔离实例或某一遍重复播放时，在该项中传入 `make_unique: true`。外层不传 `make_unique` 和 `event_base`。要保留工程其他位置的并发修改，应在同一版本上读取所有目标，并为批次中的每一项提供对应的校验信息。
 
-宿主按编辑前的工程解析所有选择器。将针对同一对象的一组改动写在同一项中。声明编辑和事件变换覆盖相同源码，或两项声明编辑的范围重叠时，`clip.overlapping_owners` 会给出两项从 1 开始的序号。每批最多 16 项，参数合计不超过 1 MiB。宿主统一校验最终工程，整批可一次撤销。在外层传入 `dry_run: true` 可以只做校验。试运行和提交回执都会在 `declaration_count` 中报告声明编辑的项数，在 `transform_count` 中报告事件变换的项数。
+| 操作 | 查询 | 写入字段 |
+| --- | --- | --- |
+| 局部替换事件、变换音符或关键帧 | `events` | `event_base` |
+| 替换或删除声明 | `declaration` | `declaration_base` |
+| 在顶层声明后插入 | 用 `after` 指向的选择器查询 `declaration` | 把 `insert_base` 填入 `declaration_base` |
+
+例如，先查询 `{"op":"declaration","selector":"track(Keys)"}`。替换前检查 `items[0].dsl`。若返回 `oversized`，请改查更小的目标。要在它后面插入音轨，可用 `{"op":"insert","after":"track(Keys)","dsl":"@track Bass","declaration_base":"…"}`，填入返回的 `insert_base`。目标或插入位置发生冲突时整批拒绝。当 `declaration_base_scope` 为 `current_revision` 时（工程头、预置或总线），替换或删除该声明前如有其他修改，必须重新读取。在末尾追加或没有校验信息时，也要用最新版本提交。
+
+除紧跟预置独立操作、指向新预置的操作外，宿主按编辑前的工程解析选择器。将针对同一对象的一组改动写在同一项中。声明编辑和事件变换覆盖相同源码，或两项声明编辑的范围重叠时，`clip.overlapping_owners` 会给出两项从 1 开始的序号。每批最多 16 项，参数合计不超过 1 MiB。宿主统一校验最终工程，整批可一次撤销。在外层传入 `dry_run: true` 可以只做校验。试运行和提交回执都会在 `declaration_count` 中报告声明编辑的项数，在 `transform_count` 中报告事件变换的项数。
 
 音轨简写和隔离操作可以生成乐段定义。`created_count` 报告实际或预计生成的数量。提交回执的 `created` 列出各乐段的名称、编号、路径和受影响的实例数量。试运行只报告数量，提交后才可使用生成的编号。如果生成的乐段列表会超过 64 项或 64 KiB，请拆成较小的批次。
 

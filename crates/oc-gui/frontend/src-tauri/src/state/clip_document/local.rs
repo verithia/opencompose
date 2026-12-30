@@ -246,21 +246,31 @@ use authored::EditOwner as Owner;
 impl super::ClipDocument {
     /// Count uses for a slot admitted by this document's exact reader.
     pub(crate) fn indexed_clip_uses(&self, slot: authored::DefinitionSlot) -> Option<usize> {
+        let authored::DefinitionSlot::TopLevel { id, .. } = slot else {
+            slot.get(&self.project)?;
+            return Some(1);
+        };
+        Some(super::inspection::clip_uses_in_rows(
+            self.indexed_clip_use_rows(slot)?,
+            id,
+        ))
+    }
+
+    pub(crate) fn indexed_clip_use_rows(
+        &self,
+        slot: authored::DefinitionSlot,
+    ) -> Option<impl Iterator<Item = &authored::TrackRow>> {
         let snapshot = self.session.as_ref()?.snapshot.as_ref()?;
         slot.get(&self.project)?;
-        let authored::DefinitionSlot::TopLevel { index, id } = slot else {
-            // Inline definitions belong to exactly one placement.
-            return Some(1);
+        let authored::DefinitionSlot::TopLevel { index, .. } = slot else {
+            return None;
         };
         let rows = snapshot.integrity.as_ref()?.referencing_rows(index)?;
         let tracks = &self.project.tracks;
         if rows.last().is_some_and(|&row| row >= tracks.len()) {
             return None;
         }
-        Some(super::inspection::clip_uses_in_rows(
-            rows.into_iter().map(|row| tracks[row].as_ref()),
-            id,
-        ))
+        Some(rows.into_iter().map(|row| tracks[row].as_ref()))
     }
 
     pub(super) fn retains_playback_from(&self, previous: &Self) -> bool {
@@ -841,6 +851,7 @@ impl Candidate {
                 score: None,
                 source,
                 warnings,
+                structural_ranges: None,
             }
         } else {
             Self::prepare_checked(

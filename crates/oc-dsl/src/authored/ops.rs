@@ -9,6 +9,9 @@ use std::{
 };
 mod definitions;
 mod placement;
+pub use placement::{
+    ArrangementEdit, ArrangementPlan, ArrangementRange, RangeTransfer, TransferKind,
+};
 pub use placement::{IsolatedPlacement, PlacementIsolation, TakeRegion};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +90,7 @@ pub enum Edit {
     MakePresetUnique {
         id: InstrumentId,
         name: String,
+        copy_automation: bool,
     },
     Rename {
         target: Target,
@@ -136,6 +140,8 @@ pub enum EditError {
     Limit,
     #[error("operation cannot preserve the selected loop window")]
     LoopWindow,
+    #[error("{0}")]
+    Arrangement(&'static str),
     #[error("make_unique: true is required to isolate this edit")]
     IsolationRequired,
     #[error("cannot preserve dependency {0:?}")]
@@ -720,7 +726,11 @@ impl Candidate {
             Edit::Split { id, at, right_name } => self.split(*id, at, right_name.clone())?,
             Edit::Duplicate { id, delta, scope } => self.duplicate(*id, *delta, *scope)?,
             Edit::MakeClipUnique { id, name } => p.unique_clip(*id, name, &mut self.ids)?,
-            Edit::MakePresetUnique { id, name } => p.unique_preset(*id, name, &mut self.ids)?,
+            Edit::MakePresetUnique {
+                id,
+                name,
+                copy_automation,
+            } => p.unique_preset(*id, name, *copy_automation, &mut self.ids)?,
             Edit::Rename { target, name } => match target {
                 Target::Placement(id) => {
                     p.rename_placement_bounded(*id, name, &mut self.ids.copies.0)?

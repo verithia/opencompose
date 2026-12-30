@@ -25,7 +25,7 @@ pub(super) use source::take_diff_bytes;
 pub(crate) use source::{MAX_TEXT_EDITS, source_edits};
 
 mod subtrees;
-use subtrees::{LocalEdit, ProjectEdit, StagedEdit};
+use subtrees::{LocalEdit, ProjectEdit, RewindPlan, StagedEdit};
 mod users;
 pub(crate) use subtrees::{same_clip, same_placement, same_position};
 
@@ -254,6 +254,7 @@ fn encode_edit<'a, P: Serialize + subtrees::SampleChanges>(
     groups: impl IntoIterator<Item = (AnchoredSpan, AnchoredSpan, &'a [SourceEdit])>,
     local: bool,
     anchors: Option<(&Anchors, &Anchors)>,
+    rewind: Option<RewindPlan>,
 ) -> Result<EncodedEdit> {
     let mut paths = crate::edit_history::SamplePaths::default();
     forward
@@ -275,6 +276,7 @@ fn encode_edit<'a, P: Serialize + subtrees::SampleChanges>(
                 reversible::HEADER
             },
             anchors,
+            rewind,
         )?,
         samples: paths.changed_refs(previous),
     })
@@ -352,9 +354,13 @@ pub(super) fn edit_with_ranges(
         scope: None,
         isolation: None,
     };
+    let reverse = direction(to, from, b, a, empty_description());
+    let rewind = anchors
+        .as_ref()
+        .and_then(|_| reverse.project.rewind_plan(b));
     encode_edit(
         direction(from, to, a, b, super::changes(a, b)),
-        direction(to, from, b, a, empty_description()),
+        reverse,
         (before, after),
         [(
             AnchoredSpan {
@@ -369,6 +375,7 @@ pub(super) fn edit_with_ranges(
         )],
         false,
         anchors.as_ref().map(|(a, b)| (a, b)),
+        rewind,
     )
 }
 
@@ -458,6 +465,17 @@ pub(super) fn local_edit<'a>(
     owner: EditOwner,
     proofs: (&Proof, &Proof),
 ) -> Option<Result<EncodedEdit>> {
+    // A declaration rename follows its stable ID if an independent edit
+    // changes its ordinal. The structural record carries that relocation.
+    let renamed = match owner {
+        EditOwner::Track(i) => old.0.tracks.get(i)?.name != new.0.tracks.get(i)?.name,
+        EditOwner::Clip(i) => old.0.clips.get(i)?.name != new.0.clips.get(i)?.name,
+        EditOwner::Bus(i) => old.0.buses.get(i)?.name != new.0.buses.get(i)?.name,
+        EditOwner::Tracks(..) => false,
+    };
+    if renamed {
+        return None;
+    }
     let spans = local_spans(old, new, owner, proofs)?;
     let split = local_split(ranges, &spans, (old.1, new.1))?;
     let direction = |from, to, a, b, proof: &Proof, next: &Proof, description| {
@@ -523,6 +541,7 @@ pub(super) fn local_edit<'a>(
             (old.1, new.1),
             groups,
             true,
+            None,
             None,
         )
     })())
@@ -620,6 +639,7 @@ pub(super) fn isolation_edit<'a>(
             ],
             false,
             None,
+            None,
         )
     })())
 }
@@ -685,26 +705,46 @@ pub(super) fn apply_cached(
         changes.apply(source);
         return Ok(Some(hint));
     }
-    let cold;
     let delta = if bytes.starts_with(reversible::HEADER) {
         let record = reversible::decode::<ProjectEdit>(bytes, reversible::HEADER)?;
-        let proof = match (proof.as_ref(), record.isolation().is_some()) {
-            (None, true) => {
-                cold = cold_proof(project, source)?;
-                Some(&cold)
-            }
-            (proof, _) => proof,
-        };
-        let anchors = structural_anchors(project, source, proof, &record)?;
-        let delta = record.orient(direction, project, source, proof, anchors.as_ref())?;
-        delta.project.validate_watermark()?;
-        delta
+        orient_structural(record, direction, project, source, proof.as_ref())?
     } else {
         decode(bytes)?
     };
+    apply_structural_delta(delta, project, source, proof)?;
+    Ok(None)
+}
+
+fn orient_structural(
+    record: reversible::Record<String, ProjectEdit>,
+    direction: Direction,
+    project: &Project,
+    source: &str,
+    proof: Option<&Proof>,
+) -> std::result::Result<Delta<String>, ReplayError> {
+    let cold;
+    let proof = match (proof, record.isolation().is_some()) {
+        (None, true) => {
+            cold = cold_proof(project, source)?;
+            Some(&cold)
+        }
+        (proof, _) => proof,
+    };
+    let anchors = structural_anchors(project, source, proof, &record)?;
+    let delta = record.orient(direction, project, source, proof, anchors.as_ref())?;
+    delta.project.validate_watermark()?;
+    Ok(delta)
+}
+
+fn apply_structural_delta(
+    delta: Delta<String>,
+    project: &mut Project,
+    source: &mut String,
+    proof: &mut Option<Proof>,
+) -> std::result::Result<(), ReplayError> {
     if let Some(isolation) = delta.isolation {
         apply_isolation(delta, isolation, project, source, proof)?;
-        return Ok(None);
+        return Ok(());
     }
     if delta.from != stamp(project, source) {
         return Err(ReplayError::BaseChanged);
@@ -723,7 +763,7 @@ pub(super) fn apply_cached(
     *source = staged_source;
     *project = staged_project;
     *proof = None;
-    Ok(None)
+    Ok(())
 }
 
 /// Verify the exact base and stage the changed row and EOF tail before
@@ -963,6 +1003,32 @@ pub(super) fn rewind_cached(
 ) -> std::result::Result<(), ReplayError> {
     let revision = project.revision;
     let watermark = project.identity_high_water;
+    if bytes.starts_with(reversible::HEADER) {
+        let record = reversible::decode::<ProjectEdit>(bytes, reversible::HEADER)?;
+        if record.can_rewind() {
+            let owned;
+            let reader = match cache.as_ref().and_then(Proof::reader) {
+                Some(reader) if reader.text() == source => reader,
+                _ => {
+                    owned = OwnedEditSession::open(source, Default::default())
+                        .map_err(|error| error.to_string())?;
+                    &owned
+                }
+            };
+            let (next, edits) = record.rewind(project, source, reader)?;
+            let mut text = source.clone();
+            apply_text(edits, &mut text)?;
+            *project = next;
+            *source = text;
+            *cache = None;
+            return Ok(());
+        }
+        let delta = orient_structural(record, Direction::Reverse, project, source, cache.as_ref())?;
+        apply_structural_delta(delta, project, source, cache)?;
+        project.revision = revision;
+        project.identity_high_water = watermark.max(project.identity_high_water);
+        return Ok(());
+    }
     if !is_local(bytes) {
         apply_cached(bytes, Direction::Reverse, project, source, cache)?;
         project.revision = revision;

@@ -86,6 +86,41 @@ impl Slots {
         Some(())
     }
 
+    /// A complete declaration shifts the block ordinals stored by sparse slots.
+    pub(super) fn splice_block(
+        &mut self,
+        block: usize,
+        removed: usize,
+        inserted: usize,
+    ) -> Option<()> {
+        let remove = removed != 0;
+        let change = if remove { -1 } else { 1 };
+        let relocate = |entry: &mut (usize, usize)| {
+            if entry.0 > block || !remove && entry.0 == block {
+                entry.0 = entry.0.checked_add_signed(change).expect("block ordinal");
+                true
+            } else {
+                entry.0 != block
+            }
+        };
+        if !self.moved.is_empty() {
+            Arc::make_mut(&mut self.moved).retain(|_, entry| relocate(entry));
+        }
+        if !self.spill.owners.is_empty() {
+            let spill = Arc::make_mut(&mut self.spill);
+            for (slot, owner) in spill.owners.iter_mut().enumerate() {
+                if let Some(entry) = owner
+                    && !relocate(entry)
+                {
+                    *owner = None;
+                    spill.free.push(slot);
+                }
+            }
+        }
+        self.count = self.count.checked_sub(removed)?.checked_add(inserted)?;
+        Some(())
+    }
+
     pub(super) fn resize(
         &mut self,
         previous: &Snapshot,

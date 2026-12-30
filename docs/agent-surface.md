@@ -409,7 +409,25 @@ give the same result. Macro slots run from 1 to 8. Check `macro_results`
 before repeating a request. Learning an existing binding removes it.
 An unsupported destination or full matrix leaves the preset unchanged.
 
-To reuse a preset, pass
+To give an instrument its own sound, use a batch entry such as
+`{"op":"make_preset_unique","selector":"clip(line).instrument(voice)","name":"Glass"}`.
+This changes every placement of `line`. For just one placement, use
+`placement(a).instrument(voice)` and allow the host to isolate it with
+`make_unique: true`. The original preset keeps its other users. By default
+the new preset gets the definition alone. Check warnings for controls
+the instrument would lose. Set `copy_automation: true` to copy and retarget
+the preset's automation clips and placements too. You can follow
+`make_preset_unique` in the same batch with one `randomize_preset` or
+`macro_learn` targeting the new preset by name.
+
+To browse a saved project in your workspace, call `query` with
+`{"op":"preset_library","selector":"project","source_project":"library/keys.ocp","limit":20}`.
+Read the names, kinds and effect counts in `presets`. Pass `next_offset` as
+`offset` until it is null. On later pages pass `source_sha256` along
+with `document_start`, `expected_revision` and `expected_content_epoch`
+from the first read. This checks both projects.
+
+To copy a preset without assigning it, pass
 `{"op":"copy_preset","source_project":"library/keys.ocp","preset":"Borrowed"}`
 as the only batch entry. The source path is relative to the active workspace.
 Use a saved destination for file dependencies. Supported samples are copied
@@ -421,7 +439,39 @@ is true, check that the destination has the plug-in and any libraries it
 references internally. Unsafe paths and ambiguous state bindings are refused.
 Read `copied_preset.name` for the new name after any naming
 conflict and `copied_preset.asset_count` for the file count. Use `dry_run` to
-check without creating files. Bind the new preset in a subsequent edit.
+check without creating files.
+
+To copy and assign in one Undo, add `selector` and the returned
+`source_sha256` to the same `copy_preset` entry. Select a whole instrument as
+above. Include a `pad_map` for drum names that differ. The host keeps the
+destination's insert chain unless you request `replace_effects: true`.
+If the project changed on disk, browse it again before retrying.
+
+To copy an exact window, use
+`{"op":"duplicate_range","selector":"track(Keys).range(1:1,3:1)","at":"5:1","to_track":"track(Echo)"}`.
+Omit `to_track` to stay on the same row. Use `project.range(1:1,3:1)` for
+all tracks or `project.section(verse)` for a named window. Both
+`duplicate_range` and `move_range` take the intersection with the half-open
+window, even for placements that started earlier. Group disjoint transfers
+in one batch. Keep whole-bar edits and other changes separate. A move keeps the portions
+outside the window. Neither shifts unrelated placements. The destination
+tempo and meter apply. A seven-quarter slice stays seven quarters even if
+it spans a different number of bars.
+
+To open a gap across all tracks, use
+`{"op":"insert_bars","selector":"project.range(1:1,3:1)","at":"5:1","make_unique":true}`.
+The source supplies the number of empty bars. To close a gap, use
+`{"op":"delete_bars","selector":"project.range(5:1,7:1)","make_unique":true}`.
+These operations shift following material. Boundaries must fall on bar
+starts. Only these two operations accept `carry_clock: true`. With it,
+insertion also copies the source tempo and meter changes. Deletion removes
+the corresponding clock interval. The old downstream clock resumes at
+the join.
+
+Use `dry_run` to inspect a cut. To split an existing placement, authorize
+`make_unique: true` on that change. The pieces can still share their clip.
+A cut inside a held note may retrigger its attack. If a link or a detector
+route cannot be preserved, the host refuses the edit.
 
 To reorder a chain use a batch entry such as
 `{"op":"move_effect","selector":"bus(room)","from":1,"to":2}`.
@@ -539,13 +589,27 @@ Give a `transform_notes` or `transform_points` entry its own `selector`
 and nested `changes`, using the same syntax as a standalone transform.
 When a transform needs to isolate a placement or repeat, pass
 `make_unique: true` on that entry. Keep both `make_unique` and `event_base`
-off the outer request. A batch of local event replacements, note transforms
-and point transforms can survive an unrelated edit. Query each selector at
-the same revision and pass the matching `event_base` on **every** entry.
-If any target has changed, the entire batch is refused. For other batches
-omit all witnesses and use the current revision.
+off the outer request. To preserve unrelated edits, read all targets at the
+same revision. Include the matching guard on **every** batch entry.
 
-The host resolves all selectors against the original document. Use one
+| Change | Query | Field on the change |
+| --- | --- | --- |
+| Replace local events, transform notes or points | `events` | `event_base` |
+| Replace or remove a declaration | `declaration` | `declaration_base` |
+| Insert after a top-level declaration | `declaration` for the `after` selector | Put `insert_base` in `declaration_base` |
+
+For example, query `{"op":"declaration","selector":"track(Keys)"}`.
+Inspect `items[0].dsl` before replacing it. If the row is marked
+`oversized`, query a smaller target. To insert a sibling, pass
+`{"op":"insert","after":"track(Keys)","dsl":"@track Bass","declaration_base":"…"}`
+with the returned `insert_base`. A conflicting target or insertion point
+rejects the whole batch. If `declaration_base_scope` is `current_revision`
+(project header, preset or bus), refresh the read after any intervening
+edit before replacing or removing that declaration. Unanchored appends
+and changes without a guard also need the current revision.
+
+Except for an operation on a newly isolated preset, the host resolves
+selectors against the original document. Use one
 entry for a set of changes to the same owner. If a declaration edit and a
 transform cover the same source, or declarations overlap,
 `clip.overlapping_owners` identifies their one-based change numbers. A batch

@@ -269,9 +269,14 @@ impl AppStateInner {
             None => (current, self.dsl_source.as_str()),
         };
         let owner = local.as_ref().map(|(owner, _)| *owner);
+        let exact_ranges = next.structural_ranges.take().and_then(|(base, ranges)| {
+            let live = current.session.as_ref()?.readback(&self.dsl_source)?;
+            live.same_snapshot(&base).then_some(ranges)
+        });
         let ranges = local
             .map(|(_, ranges)| ranges)
             .or_else(|| isolated.as_ref().map(|(_, ranges)| ranges.clone()))
+            .or(exact_ranges)
             .unwrap_or_else(|| source_edits(&self.dsl_source, &next.source));
         // An unchanged epoch means the pending row is also the immediate
         // reversal. Retain a single copy until a second step replaces it.

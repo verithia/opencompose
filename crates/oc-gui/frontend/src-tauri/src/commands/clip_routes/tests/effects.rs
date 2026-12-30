@@ -156,7 +156,7 @@ fn append_on_an_auxiliary_port_preserves_main_and_all_other_port_settings() {
 }
 
 #[test]
-fn append_keeps_positional_and_named_automation_and_rejects_an_unsafe_copy() {
+fn append_keeps_positional_and_named_automation_and_copies_only_the_preset_by_default() {
     let source = GAIN.to_owned()
         + r#"@clip first | automation: preset(p).out(main).fx(amp).factor
   @0 0.5
@@ -168,9 +168,22 @@ fn append_keeps_positional_and_named_automation_and_rejects_an_unsafe_copy() {
     let (_dir, state) = opened(&source);
     let mut local = append_request(&state, "gain");
     local.scope = Scope::Occurrence;
-    assert!(submit(&state, local).is_err());
-    assert_eq!(state.lock_inner().dsl_source, source);
-    assert_eq!(state.lock_inner().undo.applied_level(), 0);
+    let reply = tauri::async_runtime::block_on(apply(&state, local)).unwrap();
+    assert!(
+        serde_json::to_value(reply)
+            .unwrap()
+            .get("warnings")
+            .is_none()
+    );
+    {
+        let mut inner = state.lock_inner();
+        let project = &inner.authored.as_ref().unwrap().project;
+        assert_eq!(project.presets.len(), 2);
+        assert_eq!(project.clips.len(), 4);
+        assert_eq!(inner.undo.applied_level(), 1);
+        inner.undo_step().unwrap();
+        assert_eq!(inner.dsl_source, source);
+    }
     let original = state
         .lock_inner()
         .authored
@@ -357,7 +370,7 @@ fn a_sole_placement_sharing_a_preset_retargets_only_the_selected_part() {
 #[test]
 fn a_different_output_and_an_unsupported_dependency_never_publish_a_copy() {
     let source = GAIN.to_owned()
-        + "@clip curve | automation: preset(p).out(main).fx(amp).factor\n  @0 0.5\n  @1q 0.75\n";
+        + "@clip curve | automation: clip(song).x.out(main).fx(amp).factor\n  @0 0.5\n  @1q 0.75\n";
     let (_dir, state) = opened(&source);
     let make = || fx_request(&state, 0, json!({"kind":"bypass","value":true}));
     let mut wrong = make();
@@ -467,7 +480,7 @@ fn unplaced_preset_effects_share_the_definition_edit_and_keep_other_source() {
 }
 
 #[test]
-fn a_sole_placement_preset_copy_keeps_control_links_on_both_recipes() {
+fn a_sole_placement_preset_copy_keeps_control_links_on_the_original_recipe() {
     let source = GAIN
         .replace("  clip: song [1 - 2]\n", "")
         .replace("@track row", "  - y | preset: p\n    @0 D4 q\n@track row")
@@ -488,12 +501,8 @@ fn a_sole_placement_preset_copy_keeps_control_links_on_both_recipes() {
     assert_eq!(project.clips.len(), 1);
     assert_eq!(project.presets.len(), 2);
     let targets = &project.controls.links[0].targets;
-    assert_eq!(targets.len(), 2);
+    assert_eq!(targets.len(), 1);
     assert_eq!(targets[0].target.preset_name(), Some("p"));
-    assert_eq!(
-        targets[1].target.preset_name(),
-        Some(project.presets[1].name.as_str())
-    );
     let mut inner = state.lock_inner();
     assert_eq!(inner.dsl_source.matches("// original link").count(), 1);
     inner.undo_step().unwrap();

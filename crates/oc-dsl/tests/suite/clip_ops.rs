@@ -386,6 +386,7 @@ fn clones_remap_owned_ids_control_targets_and_sidechain_scopes() {
         vec![Edit::MakePresetUnique {
             id: instrument,
             name: "sound".into(),
+            copy_automation: false,
         }],
     );
     let plan = e.project().schedule().unwrap();
@@ -408,31 +409,41 @@ fn clones_remap_owned_ids_control_targets_and_sidechain_scopes() {
 }
 
 #[test]
-fn single_target_automation_blocks_lossy_copies_with_exact_identity() {
-    for target in ["clip(song).x.filter.cutoff", "preset(p).filter.cutoff"] {
-        let mut e = editor(&format!(
-            "{SHARED}@clip lane | automation: {target}\n  @1 45%"
-        ));
-        let placement = first(&e).id;
-        let ClipContent::Instrument(c) = &e.project().clips[0].content else {
-            panic!()
-        };
-        let id = c.instruments[0].id;
-        let op = if target.starts_with("clip") {
-            Edit::MakeClipUnique {
-                id: placement,
-                name: "v".into(),
-            }
-        } else {
-            Edit::MakePresetUnique {
-                id,
-                name: "v".into(),
-            }
-        };
-        let expected = Dependency::Automation(e.project().clips[1].id);
-        let g = gesture(&e, vec![op]);
-        assert_eq!(reject(&mut e, g), EditError::Dependency(Box::new(expected)));
-    }
+fn single_target_automation_blocks_clip_copy_but_leaves_preset_copy_editable() {
+    let mut editor_clip = editor(&format!(
+        "{SHARED}@clip lane | automation: clip(song).x.filter.cutoff\n  @1 45%"
+    ));
+    let g = gesture(
+        &editor_clip,
+        vec![Edit::MakeClipUnique {
+            id: first(&editor_clip).id,
+            name: "v".into(),
+        }],
+    );
+    let expected = Dependency::Automation(editor_clip.project().clips[1].id);
+    assert_eq!(
+        reject(&mut editor_clip, g),
+        EditError::Dependency(Box::new(expected))
+    );
+
+    let mut editor_preset = editor(&format!(
+        "{SHARED}@clip lane | automation: preset(p).filter.cutoff\n  @1 45%"
+    ));
+    let ClipContent::Instrument(score) = &editor_preset.project().clips[0].content else {
+        panic!()
+    };
+    let id = score.instruments[0].id;
+    let lane = editor_preset.project().clips[1].clone();
+    apply(
+        &mut editor_preset,
+        vec![Edit::MakePresetUnique {
+            id,
+            name: "v".into(),
+            copy_automation: false,
+        }],
+    );
+    assert_eq!(editor_preset.project().clips[1], lane);
+    assert_eq!(editor_preset.project().presets.len(), 2);
 }
 #[test]
 fn meter_specific_resize_changes_the_resolved_end() {

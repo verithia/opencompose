@@ -115,12 +115,51 @@ pub(in crate::agent_tools::clips) fn read(
         more: false,
         rows: Vec::new(),
     };
+    if matches!(args.op, QueryOp::Declaration) {
+        if offset != 0 {
+            return Err(Issue::refusal(
+                "clip.arguments",
+                "A declaration query returns one owner.",
+            ));
+        }
+        let read = super::super::targets::read_declaration(
+            &input.document,
+            &input.source,
+            &args.selector,
+            (
+                input.stamp.document_start,
+                input.stamp.revision,
+                input.stamp.epoch,
+            ),
+        )?;
+        let mut item = json!({"kind": read.kind, "name": label(read.name)});
+        if let Some(id) = read.id {
+            item["id"] = json!(id);
+            item["path"] = json!(format!("{}:{id}", read.kind));
+        }
+        let item = detail(item, "dsl", &read.dsl);
+        let mut result = json!({
+            "document_start": input.stamp.document_start,
+            "revision": input.stamp.revision,
+            "content_epoch": input.stamp.epoch,
+            "matched": 1,
+            "items": [item],
+            "declaration_base": read.declaration_base,
+            "declaration_base_scope": if read.current_revision_only { "current_revision" } else { "owner" },
+        });
+        if let Some(insert_base) = read.insert_base {
+            result["insert_base"] = json!(insert_base);
+        }
+        return Ok(result);
+    }
     let selected = Selector::parse(&args.selector)?.resolve(&input.document)?;
     let project = &input.document.project;
     let missing = target_index_unavailable;
     let mut event_base = None;
     let count = match args.op {
-        QueryOp::PresetCheck => unreachable!("checked on the borrowed document"),
+        QueryOp::Declaration | QueryOp::PresetCheck | QueryOp::PresetLibrary => {
+            unreachable!("checked on the borrowed document")
+        }
         QueryOp::Form => {
             let scope = match selected.root {
                 ResolvedRoot::Project if selected.range.is_none() => None,

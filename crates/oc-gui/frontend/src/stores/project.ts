@@ -1491,17 +1491,35 @@ function reserveHistoryStep() {
 // Only an isolated output edit guarantees an identical performance with
 // fresh event IDs. A revision number alone can belong to another project.
 const outputOccurrences = new WeakMap<NonNullable<ProjectSnapshot["authored"]>, number>();
+const [outputAutomationNotice, setOutputAutomationNotice] = createSignal<{
+  generation: number; revision: number; placement: number; part: string; targets: string[];
+}>();
 function outputOccurrence(source: ProjectSnapshot["authored"]) {
   return source && outputOccurrences.get(source);
 }
 
-function editOutput(expected: number, request: api.OutputEdit, owner?: DraftReader) {
-  return scopedEdit(expected, async base => {
+function outputAutomationLoss(placement?: number, part?: string) {
+  const notice = outputAutomationNotice();
+  if (notice && notice.generation === documentIdentity().generation && notice.revision === documentRevision() &&
+    notice.placement === placement && notice.part === part) return notice.targets;
+  return [];
+}
+
+async function editOutput(expected: number, request: api.OutputEdit, owner?: DraftReader, part?: string) {
+  const generation = documentIdentity().generation;
+  let notice: ReturnType<typeof outputAutomationNotice> = undefined;
+  const committed = await scopedEdit(expected, async base => {
     const snapshot = await api.editOutput(base, request);
-    if (request.scope === "occurrence")
+    if (request.scope === "occurrence") {
       associateEditAuthored(snapshot, authored => outputOccurrences.set(authored, request.placement_id));
+      const targets = snapshot.warnings?.flatMap(warning => warning.code === "clip.preset_automation_lost" && warning.owner
+        ? [warning.owner] : []) ?? [];
+      if (part !== undefined && targets.length) notice = { generation, revision: snapshot.revision, placement: request.placement_id, part, targets };
+    }
     return snapshot;
   }, owner);
+  if (committed && notice) setOutputAutomationNotice(notice);
+  return committed;
 }
 
 async function routeOptions(expected: number, request: api.RouteOptionsRequest) {
@@ -3128,6 +3146,7 @@ export const store = {
   clipEditBlocked,
   outputOccurrence,
   editOutput,
+  outputAutomationLoss,
   documentBase,
   routeOptions,
   captureLabelEdit,

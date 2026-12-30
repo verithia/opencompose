@@ -263,6 +263,24 @@ edit. A replacement keeps the selected owner's identity in this session,
 even when another change moves its source position. Unedited references
 still resolve by name. After reopening the project, query fresh IDs.
 
+For an insertion that can survive an unrelated edit, read the anchor and
+pass its insertion guard back on the change.
+
+```sh
+echo '{"op":"declaration","selector":"track(Keys)"}' |
+  session call query --id read-keys |
+  jq '.result | {
+    op:"batch", selector:"project", document_start,
+    expected_revision:.revision, expected_content_epoch:.content_epoch,
+    changes:[{op:"insert", after:"track(Keys)", declaration_base:.insert_base,
+              dsl:"@track Bass"}]
+  }' | session call edit --id add-bass
+```
+
+Use `declaration_base` from the same query for a replacement or removal.
+See the [agent tools](agent-surface.md) for exact range edits, whole bars
+and copying a preset into an instrument.
+
 The outer terminal `batch` groups multiple calls and can still require valid
 intermediate results.
 

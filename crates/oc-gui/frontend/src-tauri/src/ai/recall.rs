@@ -627,6 +627,187 @@ mod tests {
         }
     }
 
+    #[test]
+    fn structural_turn_rewind_reopens_with_stable_anchors_and_refuses_dependencies() {
+        use crate::state::clip_document::Candidate;
+        use crate::tool_registry::ToolId;
+
+        fn install(path: &std::path::Path, source: String, create: bool) -> AppState {
+            let state = AppState::new();
+            let mut inner = state.lock_inner();
+            inner.audio.set_automatic_preload(false);
+            crate::commands::install_clip_project(
+                &mut inner,
+                path.into(),
+                Candidate::parse(source).unwrap(),
+                create,
+            )
+            .unwrap();
+            drop(inner);
+            state
+        }
+
+        for conflict in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let _history = crate::edit_history::journal::test_root(root.path().join("history"));
+            let file = root.path().join("song.ocp");
+            let store = Store::new(root.path().join("sessions"));
+            let session = store
+                .create(None, None, Some("Structural rewind"), None)
+                .unwrap()
+                .id;
+            let turn = "structural-turn";
+            let source = format!(
+                "@ocp \"{}\"\n@track Draft\n@track Anchor\n@clip old | length: 4q\n@track Keep\n@track Tail\n",
+                oc_dsl::DSL_VERSION,
+            );
+            let state = install(&file, source.clone(), true);
+            let original = state
+                .lock_inner()
+                .authored
+                .as_ref()
+                .unwrap()
+                .project
+                .clone();
+            record_user_for_turn(&state, &store, &session, "rearrange", Some(turn));
+            let owner = crate::state::panel_batch_owner(Some(&session));
+            let staging = |change: Value| {
+                let _author = crate::edit_history::act_as(Author::from_caller(&owner));
+                let base = crate::agent_tools::clips::dispatch_with_changes(
+                    &state,
+                    ToolId::ClipQuery,
+                    &json!({"op":"overview","selector":"project"}),
+                    &owner,
+                    false,
+                )
+                .unwrap()
+                .value;
+                {
+                    let mut inner = state.lock_inner();
+                    inner
+                        .begin_transaction("Agent structural change".into(), owner.clone())
+                        .unwrap();
+                    inner.transaction.as_mut().unwrap().turn = Some(turn.to_owned());
+                }
+                let result = crate::agent_tools::clips::dispatch_with_changes(
+                    &state, ToolId::ClipEdit, &json!({
+                        "op":"batch", "selector":"project", "document_start":base["document_start"],
+                        "expected_revision":base["revision"], "expected_content_epoch":base["content_epoch"],
+                        "changes":[change],
+                    }), &owner, false,
+                ).unwrap().value;
+                assert_eq!(result["ok"], true, "{result}");
+                let committed = crate::agent_api::transaction_commit(&state, &owner).unwrap();
+                assert!(committed["journal_entry"].is_number(), "{committed}");
+            };
+            staging(json!({"op":"replace","selector":"track(Draft)","dsl":"@track Final"}));
+            staging(
+                json!({"op":"insert","after":"track(Anchor)","dsl":"@clip added | length: 4q"}),
+            );
+            staging(json!({"op":"remove","selector":"clip(old)"}));
+            let independent = if conflict {
+                "@track Keep\n  clip: added [0q - 4q]"
+            } else {
+                "@track Keep | mute"
+            };
+            let current = state
+                .lock_inner()
+                .dsl_source
+                .replace("@track Keep", independent);
+            let current = if conflict {
+                current
+            } else {
+                current.replace("@track Final", "@track Human\n@track Final")
+            };
+            {
+                use crate::state::{UndoEdit, UndoScope};
+                let mut inner = state.lock_inner();
+                let next =
+                    Candidate::parse_edit(current, &inner.authored.as_ref().unwrap().project)
+                        .unwrap();
+                let revision = inner.revision;
+                inner
+                    .commit_clip(
+                        next,
+                        UndoEdit::new("Independent human edit", UndoScope::Project),
+                        revision,
+                        None,
+                    )
+                    .unwrap();
+            }
+            crate::project_persist::flush_exit(&state);
+            let prior = state.lock_inner().dsl_source.clone();
+            let live = state
+                .lock_inner()
+                .authored
+                .as_ref()
+                .unwrap()
+                .project
+                .clone();
+            drop(state);
+
+            let state = install(&file, std::fs::read_to_string(&file).unwrap(), false);
+            let reopened = state
+                .lock_inner()
+                .authored
+                .as_ref()
+                .unwrap()
+                .project
+                .clone();
+            assert_eq!(
+                live.clips
+                    .iter()
+                    .map(|clip| (&clip.name, clip.id))
+                    .collect::<Vec<_>>(),
+                reopened
+                    .clips
+                    .iter()
+                    .map(|clip| (&clip.name, clip.id))
+                    .collect::<Vec<_>>(),
+                "reopened clip identities",
+            );
+            let conversation = store.view(&session).unwrap();
+            let history = state.lock_inner().undo.mark();
+            let request = RecallRequest {
+                index: 0,
+                undo_edits: true,
+                confirmed: false,
+                token: None,
+            };
+            let result = recall_in(&Default::default(), &state, &store, &session, request).unwrap();
+            let mut inner = state.lock_inner();
+            if conflict {
+                assert!(
+                    matches!(
+                        result,
+                        RecallOutcome::Refused {
+                            reason: RecallRefusal::EditsChanged
+                        }
+                    ),
+                    "{result:?}"
+                );
+                assert_eq!(inner.dsl_source, prior);
+                assert_eq!(inner.undo.mark(), history);
+                assert_eq!(store.view(&session).unwrap(), conversation);
+            } else {
+                assert!(
+                    matches!(result, RecallOutcome::Recalled { unsaved: None, .. }),
+                    "{result:?}"
+                );
+                let expected = source
+                    .replace("@track Keep", independent)
+                    .replace("@track Draft", "@track Human\n@track Draft");
+                assert_eq!(inner.dsl_source, expected.as_str());
+                let current = &inner.authored.as_ref().unwrap().project;
+                assert_eq!(current.clips[0].id, original.clips[0].id);
+                assert_eq!(current.tracks[1].id, original.tracks[0].id);
+                assert!(store.view(&session).unwrap().is_empty());
+                inner.undo_step().unwrap();
+                assert_eq!(inner.dsl_source, prior);
+            }
+        }
+    }
+
     fn apply_edit(state: &AppState, source: &str) {
         let mut inner = state.lock_inner();
         crate::commands::update_dsl_inner(source.to_string(), &mut inner).unwrap();
