@@ -663,6 +663,11 @@ struct ReviewRefusal {
     intervening_change: bool,
 }
 
+struct SavedToolResult<'a> {
+    call_id: String,
+    sha: &'a str,
+}
+
 struct Turn<'a, H: Host> {
     host: &'a H,
     spec: TurnSpec,
@@ -792,7 +797,7 @@ impl<H: Host> Turn<'_, H> {
                 budget.audio_rate = self.host.audio_token_rate();
             }
             self.compact_saved().await?;
-            let output_limit = self.fit_wire()?;
+            let output_limit = self.fit_wire().await?;
             let visible = self.wire.len();
             // A native reply can contain several calls. Its author has not
             // seen the reads from that reply until this next request, and
@@ -987,13 +992,14 @@ impl<H: Host> Turn<'_, H> {
             (Some(index), Some(row)) => self.wire[index] = row,
             (Some(index), None) => {
                 self.wire.remove(index);
+                self.ask = self.ask.map(|ask| ask - usize::from(index < ask));
             }
             (None, Some(row)) => {
-                crate::ai::session_state::insert_after_system(&mut self.wire, row);
+                let index = crate::ai::session_state::insert_after_system(&mut self.wire, row);
+                self.ask = self.ask.map(|ask| ask + usize::from(index <= ask));
             }
             (None, None) => {}
         }
-        self.ask = wire::turn_ask(&self.wire);
     }
 
     async fn deliver_steering(&mut self, boundary: steering::Boundary) -> Result<bool, Ending> {
@@ -1124,8 +1130,8 @@ impl<H: Host> Turn<'_, H> {
             return Ok(());
         }
         self.wire = wire;
-        self.refresh_state_context().await;
         self.ask = wire::turn_ask(&self.wire);
+        self.refresh_state_context().await;
         Ok(())
     }
 
@@ -1133,7 +1139,7 @@ impl<H: Host> Turn<'_, H> {
     /// rows into one summary row: the row and byte bounds the request
     /// validator enforces, and the model's window measured as the larger of
     /// the estimate and what the provider reported for the last round.
-    fn fit_wire(&mut self) -> Result<Option<u64>, Ending> {
+    async fn fit_wire(&mut self) -> Result<Option<u64>, Ending> {
         let limits = wire::FoldLimits::round(self.budget);
         let measured = self
             .budget
@@ -1150,33 +1156,40 @@ impl<H: Host> Turn<'_, H> {
         // meet, so the shape-only fold is the fallback.
         let fold = wire::fold_wire(&mut self.wire, &limits, self.ask)
             .or_else(|| wire::fold_wire(&mut self.wire, &wire::FoldLimits::round(None), self.ask));
-        let output_limit = Self::reply_space(if fold.is_some() {
-            self.budget
-                .map(|budget| (budget, budget.measure(&self.wire)))
+        let ((after_rows, after_bytes), measured) = if let Some(fold) = &fold {
+            self.ask = fold.ask;
+            // A fold carries evidence in a summary after any pinned plan in
+            // its prefix. Resolve on the plan's side of the cut again before
+            // showing an observation or counting the outgoing request.
+            self.refresh_state_context().await;
+            self.stop_if_cancelled()?;
+            (
+                wire::wire_budget(&self.wire),
+                self.budget
+                    .map(|budget| (budget, budget.measure(&self.wire))),
+            )
         } else {
-            measured
-        })?;
-        let Some(fold) = fold else {
-            if rows <= crate::ai::MAX_WIRE_MESSAGES && bytes <= crate::ai::LIMIT {
-                return Ok(output_limit);
-            }
+            ((rows, bytes), measured)
+        };
+        let output_limit = Self::reply_space(measured)?;
+        if after_rows > crate::ai::MAX_WIRE_MESSAGES || after_bytes > crate::ai::LIMIT {
             return Err(Ending::Failed(AiError::new(
                 "config",
                 format!(
-                    "the request wire is {rows} messages and {bytes} bytes; folding it cannot bring it under the provider's limits"
+                    "the request wire is {after_rows} messages and {after_bytes} bytes after attempting to fit the provider's limits"
                 ),
             )));
-        };
-        self.ask = fold.ask;
-        let (after_rows, after_bytes) = wire::wire_budget(&self.wire);
-        self.host.emit(TurnEvent::WireFolded {
-            before_rows: rows,
-            before_bytes: bytes,
-            after_rows,
-            after_bytes,
-            folded: fold.dropped,
-            kept: fold.pairs,
-        });
+        }
+        if let Some(fold) = fold {
+            self.host.emit(TurnEvent::WireFolded {
+                before_rows: rows,
+                before_bytes: bytes,
+                after_rows,
+                after_bytes,
+                folded: fold.dropped,
+                kept: fold.pairs,
+            });
+        }
         Ok(output_limit)
     }
 
@@ -1503,22 +1516,28 @@ impl<H: Host> Turn<'_, H> {
     }
 
     async fn read_toolcall(&self, args: &Map<String, Value>, mut ran: Ran) -> Ran {
-        let id = args.get("id").and_then(Value::as_str).unwrap_or_default();
+        let stored = args
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(results::CallSelector::parse)
+            .and_then(|selector| self.saved_result(selector));
+        let Some(SavedToolResult { call_id, sha }) = stored else {
+            ran.failed = true;
+            ran.result = results::unavailable();
+            return ran;
+        };
         let scope = &self.spec.scope;
-        let mut text = None;
-        if let Some(sha) = self.saved_result_sha(id) {
-            text = results::with_results(|store| store.full(scope, sha));
-            if text.is_none()
-                && let Some(body) = self.host.stored_result(id, sha).await
-            {
-                let body: Arc<str> = body.into();
-                results::with_results(|store| store.remember(scope, sha, body.clone()));
-                text = Some(body);
-            }
+        let mut text = results::with_results(|store| store.full(scope, sha));
+        if text.is_none()
+            && let Some(body) = self.host.stored_result(&call_id, sha).await
+        {
+            let body: Arc<str> = body.into();
+            results::with_results(|store| store.remember(scope, sha, body.clone()));
+            text = Some(body);
         }
         let page = results::page(
             text.as_deref(),
-            id,
+            &call_id,
             args.get("offset").and_then(Value::as_f64),
             args.get("limit").and_then(Value::as_f64),
         );
@@ -1743,28 +1762,34 @@ impl<H: Host> Turn<'_, H> {
         })
     }
 
-    /// The hash a saved result row recorded for `id`, if the row is still in
-    /// the wire the turn holds.
-    fn saved_result_sha(&self, id: &str) -> Option<&str> {
+    /// The original provider ID and hash of the selected answer in this view.
+    fn saved_result(&self, selector: results::CallSelector<'_>) -> Option<SavedToolResult<'_>> {
         use crate::ai::sessions::turns::{answered_call, calls_of};
         // Resolve the latest answer first. A small result with the same id
         // shadows older pages, including pages still in the session cache.
-        let at = self
+        let (at, call_id) = self
             .wire
             .iter()
-            .rposition(|row| answered_call(row).as_deref() == Some(id))?;
+            .enumerate()
+            .rev()
+            .find_map(|(index, row)| {
+                let call_id = answered_call(row)?;
+                selector.matches(&call_id).then_some((index, call_id))
+            })?;
         let sha = self.wire[at][RESULT_SHA].as_str()?;
         let origin = self.wire[..at]
             .iter()
             .rev()
             .find(|row| row["role"] == "assistant")?;
-        let (_, name) = calls_of(origin).into_iter().find(|(call, _)| call == id)?;
+        let (_, name) = calls_of(origin)
+            .into_iter()
+            .find(|(call, _)| call == &call_id)?;
         if let Some(selection) = self.spec.toolsets.as_deref()
             && !crate::ai::toolsets::offers(&name, selection)
         {
             return None;
         }
-        Some(sha)
+        Some(SavedToolResult { call_id, sha })
     }
 
     async fn finish_call(
@@ -1923,10 +1948,12 @@ impl<H: Host> Turn<'_, H> {
             // Providers can hide their native tool-call envelope from the
             // model. The result body supplies the same bounded label on both
             // protocols without exposing opaque provider state.
-            let label = plan_evidence::receipt_tool(name)
-                .then(|| crate::ai::sessions::continuity::call_label(call.id.clone()));
-            let (content, keep) =
-                wire::bounded_with_evidence(&shaped, failed, &call.id, label.as_deref());
+            let (content, keep) = wire::bounded_with_evidence(
+                &shaped,
+                failed,
+                &call.id,
+                plan_evidence::receipt_tool(name),
+            );
             if keep {
                 full = Some(shaped.to_string());
             }

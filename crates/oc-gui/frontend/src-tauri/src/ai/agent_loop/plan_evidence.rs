@@ -124,8 +124,8 @@ fn resolve(
                     _ => None,
                 });
                 let direct = answered_call(row).and_then(|id| {
-                    let label = continuity::call_label(id.clone());
-                    if label != *call {
+                    let label = continuity::call_label(id.as_str());
+                    if label.as_ref() != call.as_str() {
                         return None;
                     }
                     let digest = continuity::receipt_digest(row);

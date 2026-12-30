@@ -3,6 +3,7 @@ use super::{MessageKind, message_protocol, native_audio};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 const MAX_EXCERPTS: usize = 64;
@@ -11,7 +12,7 @@ const MAX_EXCERPT_TOTAL: usize = 3_072;
 const MAX_EVIDENCE: usize = 8;
 const MAX_UNRESOLVED: usize = crate::ai::MAX_TOOL_CALLS_PER_BATCH;
 const MAX_CALL_ID: usize = 128;
-const CALL_DIGEST: &str = "sha256:";
+pub(in crate::ai) const CALL_DIGEST: &str = "sha256:";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::ai) enum ResultStatus {
@@ -103,13 +104,14 @@ pub(in crate::ai) fn valid_call(call: &str) -> bool {
     !call.is_empty() && call.len() <= MAX_CALL_ID && !call.chars().any(char::is_control)
 }
 
-pub(in crate::ai) fn call_label(call: String) -> String {
+pub(in crate::ai) fn call_label<'a>(call: impl Into<Cow<'a, str>>) -> Cow<'a, str> {
     // Some providers put a large opaque signature in their call id. Keep a
     // bounded label for matching historical evidence without replaying it.
+    let call = call.into();
     if valid_call(&call) && !call.starts_with(CALL_DIGEST) {
         call
     } else {
-        format!("{CALL_DIGEST}{:x}", Sha256::digest(call.as_bytes()))
+        format!("{CALL_DIGEST}{:x}", Sha256::digest(call.as_bytes())).into()
     }
 }
 
@@ -135,7 +137,7 @@ fn unresolved_calls(rows: &[Value]) -> impl Iterator<Item = String> {
             && serde_json::from_str::<Value>(text)
                 .is_ok_and(|value| result_status(&value) == ResultStatus::Unknown)
         {
-            vec![call_label(call)]
+            vec![call_label(call).into_owned()]
         } else {
             Vec::new()
         }
@@ -259,7 +261,7 @@ impl EvidenceReference {
                     match result_status(&value) {
                         ResultStatus::Unknown => {
                             return Some(Self::Indeterminate {
-                                call: call_label(call),
+                                call: call_label(call).into_owned(),
                                 result_sha: Some(receipt_digest(row)),
                                 tool,
                             });
@@ -271,7 +273,7 @@ impl EvidenceReference {
                     }
                 }
                 let result = Self::ToolResult {
-                    call: call_label(call),
+                    call: call_label(call).into_owned(),
                     result_sha: Some(receipt_digest(row)),
                     tool,
                 };

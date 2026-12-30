@@ -3,6 +3,7 @@
 //! folding an over-budget wire. Nothing here touches the project or the store.
 
 use crate::ai::host_notice::HostNotice;
+use crate::ai::sessions::continuity::call_label;
 use crate::ai::sessions::message_protocol::{self, MessageMeta};
 use crate::ai::sessions::{MessageKind, message_meta, turns};
 use serde_json::{Map, Value, json};
@@ -280,12 +281,13 @@ pub(super) fn bounded_with_evidence(
     result: &Value,
     failed: bool,
     call_id: &str,
-    evidence_call: Option<&str>,
+    include_evidence: bool,
 ) -> (String, bool) {
     let text = result.to_string();
     let chars = text.chars().count();
+    let evidence_call = include_evidence.then(|| call_label(call_id));
     if chars <= MAX_SENT_CHARS {
-        if let Some(label) = evidence_call.filter(|_| result.is_object()) {
+        if let Some(label) = evidence_call.as_deref().filter(|_| result.is_object()) {
             let mut display = result.clone();
             display["evidence_call"] = json!(label);
             let display = display.to_string();
@@ -296,14 +298,15 @@ pub(super) fn bounded_with_evidence(
             return (text, false);
         }
     }
+    let label = evidence_call.unwrap_or_else(|| call_label(call_id));
     let mut summary = json!({
         "result_truncated": true,
-        "tool_call_id": call_id,
+        "tool_call_id": label,
         "original_characters": chars,
         "tool_failed": failed,
         "note": "The result is truncated here. Read the rest with read_toolcall {id: tool_call_id, offset, limit}; do not repeat a successful mutation to retrieve it.",
     });
-    if let Some(label) = evidence_call {
+    if include_evidence {
         summary["evidence_call"] = json!(label);
     }
     if let Some(validity) = audio_measurement_preview(result) {
@@ -372,7 +375,7 @@ pub(super) fn bounded_with_evidence(
 
 #[cfg(test)]
 pub(crate) fn bounded(result: &Value, failed: bool, call_id: &str) -> (String, bool) {
-    bounded_with_evidence(result, failed, call_id, None)
+    bounded_with_evidence(result, failed, call_id, false)
 }
 
 /// Keep the two clocks independent even when dependency lists require paging.
@@ -784,9 +787,15 @@ pub fn offered_tool_names(toolsets: Option<&[String]>, clips: bool) -> Vec<Strin
 /// The turn's ask: the newest message a person wrote that is not steering.
 /// User-kind rows after it are steering delivered into the running turn.
 pub fn turn_ask(messages: &[Value]) -> Option<usize> {
-    messages.iter().rposition(|message| {
-        message["role"] == "user" && message_kind(message) == Some(MessageKind::User)
-    })
+    messages
+        .iter()
+        .rposition(message_protocol::is_turn_ask)
+        // A saved summary may leave only a steer in the visible conversation.
+        .or_else(|| {
+            messages.iter().rposition(|message| {
+                message["role"] == "user" && message_kind(message) == Some(MessageKind::User)
+            })
+        })
 }
 
 /// Where a fold may resume the wire: a person's message or an assistant
@@ -967,7 +976,7 @@ pub fn read_toolcall_spec() -> crate::ai::ToolSpec {
     crate::ai::ToolSpec {
         name: super::READ_TOOLCALL.into(),
         description: format!(
-            "Read a tool result that was truncated in the transcript. Every truncated result carries tool_call_id, its original character count and a preview; call this with that id and an optional character offset and limit (max {MAX_READ_CHARS}) to read more. Prefer a narrower query when you only need a few fields."
+            "Read a tool result that was truncated in the transcript. Use the tool_call_id shown in the result preview. Pass an optional character offset and limit (max {MAX_READ_CHARS}) to read more. Prefer a narrower query when you only need a few fields."
         ),
         parameters: serde_json::json!({
             "type": "object",
@@ -1060,7 +1069,7 @@ mod tests {
     #[test]
     fn a_large_result_becomes_a_paged_preview_with_its_key_fields() {
         let result = json!({"revision": 7, "applied": true, "rows": "x".repeat(20_000), "dsl_source": "@project"});
-        let (text, keep) = bounded_with_evidence(&result, false, "call-9", Some("call-9"));
+        let (text, keep) = bounded_with_evidence(&result, false, "call-9", true);
         assert!(keep);
         let summary: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(summary["tool_call_id"], "call-9");
@@ -1074,6 +1083,25 @@ mod tests {
         assert!(text.chars().count() <= MAX_READ_CHARS);
         let (small, keep) = bounded(&json!({"ok": true}), false, "c");
         assert_eq!((small.as_str(), keep), (r#"{"ok":true}"#, false));
+    }
+
+    #[test]
+    fn a_truncated_result_uses_the_same_bounded_label_for_paging_and_evidence() {
+        let signed = "signed-tool-call-".repeat(30);
+        let (text, keep) = bounded_with_evidence(
+            &json!({"rows":"x".repeat(MAX_SENT_CHARS)}),
+            false,
+            &signed,
+            true,
+        );
+        assert!(keep);
+        let preview: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            preview["tool_call_id"],
+            call_label(signed.as_str()).as_ref()
+        );
+        assert_eq!(preview["evidence_call"], preview["tool_call_id"]);
+        assert!(!text.contains(signed.as_str()));
     }
 
     #[test]
@@ -1228,7 +1256,7 @@ mod tests {
                 wire.push(steer);
             }
         }
-        let ask = turn_ask(&wire[..4]);
+        let ask = turn_ask(&wire);
         assert_eq!(ask, Some(3));
         let fold = fold_wire(&mut wire, &FoldLimits::round(None), ask).unwrap();
         let texts: Vec<&str> = wire

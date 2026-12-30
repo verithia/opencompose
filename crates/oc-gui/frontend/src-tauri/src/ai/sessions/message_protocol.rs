@@ -463,6 +463,12 @@ pub(in crate::ai) fn summary_evidence(message: &Value) -> Option<Vec<EvidenceRef
     }
 }
 
+pub(in crate::ai) fn is_turn_ask(message: &Value) -> bool {
+    message["role"] == "user"
+        && legacy(message)
+            .is_some_and(|meta| meta.kind() == MessageKind::User && meta.steer_id().is_none())
+}
+
 /// New messages may use structural markers, but never prose to acquire host authority.
 fn role_kind(message: &Value) -> Option<MessageKind> {
     match message["role"].as_str()? {

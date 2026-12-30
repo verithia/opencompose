@@ -3,6 +3,7 @@
 //! page is never read from another conversation's calls.
 
 use super::wire::{MAX_READ_CHARS, MAX_SENT_CHARS};
+use crate::ai::sessions::continuity::{CALL_DIGEST, call_label};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -16,6 +17,33 @@ pub const MAX_RESULTS_PER_CONVERSATION: usize = 32;
 pub const MAX_STORED_CHARS: usize = 2_000_000;
 /// The memory every kept result shares, in bytes of text.
 pub const MAX_STORED_BYTES: usize = 32 * 1024 * 1024;
+
+/// The page selector as shown to the model. Legacy previews may name the raw
+/// provider ID outside the reserved alias namespace.
+#[derive(Clone, Copy)]
+pub(super) enum CallSelector<'a> {
+    Raw(&'a str),
+    Alias(&'a str),
+}
+
+impl<'a> CallSelector<'a> {
+    pub(super) fn parse(id: &'a str) -> Option<Self> {
+        if let Some(hash) = id.strip_prefix(CALL_DIGEST) {
+            (crate::project_data::is_sha256(hash)
+                && !hash.bytes().any(|byte| byte.is_ascii_uppercase()))
+            .then_some(Self::Alias(id))
+        } else {
+            (!id.is_empty()).then_some(Self::Raw(id))
+        }
+    }
+
+    pub(super) fn matches(self, raw: &str) -> bool {
+        match self {
+            Self::Raw(id) => raw == id,
+            Self::Alias(alias) => !raw.is_empty() && call_label(raw) == alias,
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct ResultStore {
@@ -95,9 +123,7 @@ pub fn page(
     limit: Option<f64>,
 ) -> Result<Value, Value> {
     let Some(text) = text else {
-        return Err(
-            json!({"error":format!("No stored result for {call}. Run a narrower query instead.")}),
-        );
+        return Err(unavailable());
     };
     let total = text.chars().count();
     let whole = |value: Option<f64>| value.filter(|n| n.is_finite()).map(|n| n.trunc());
@@ -108,12 +134,16 @@ pub fn page(
         .min(MAX_READ_CHARS as f64) as usize;
     let end = (start + size).min(total);
     Ok(json!({
-        "id": call,
+        "id": call_label(call),
         "offset": start,
         "limit": size,
         "total": total,
         "text": text.chars().skip(start).take(end - start).collect::<String>(),
     }))
+}
+
+pub(super) fn unavailable() -> Value {
+    json!({"error":"No stored result for this tool call. Run a narrower query instead."})
 }
 
 pub static RESULTS: LazyLock<Mutex<ResultStore>> = LazyLock::new(Mutex::default);
