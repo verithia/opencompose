@@ -159,7 +159,7 @@ AI 助手排除以下工具：
 
 在批次里用 `{"op":"randomize_preset","selector":"preset(keys)","seed":42}` 随机调整 OpenSynth 音色。初始音色和种子相同时，结果相同。用 `{"op":"macro_learn","selector":"preset(keys)","macro_index":1,"control":"filter.cutoff"}` 绑定宏，编号为 1–8。每个预置在同一批次只能调整一次。重复学习同一映射会解除绑定，重试前先查看 `macro_results`。目标不支持或矩阵已满时，预置保持不变。
 
-跨工程复用时，批次中只放 `{"op":"copy_preset","source_project":"library/keys.ocp","preset":"Borrowed"}`。源路径相对于当前工作区。涉及外部文件时先保存目标工程。支持的采样会复制到目标工程的媒体目录，原工程离线后仍可使用。无法安全解析的依赖（包括不透明的插件状态）会被拒绝。重名时以 `copied_preset.name` 为准，文件数见 `copied_preset.asset_count`。用 `dry_run` 验证时不会创建文件。复制成功后再把新预置分配给乐器。
+跨工程复用时，批次中只放 `{"op":"copy_preset","source_project":"library/keys.ocp","preset":"Borrowed"}`。源路径相对于当前工作区。涉及外部文件时先保存目标工程。支持的采样会复制到目标工程的媒体目录，原工程离线后仍可使用。已保存的插件状态也可一并复制。工具无需加载插件即可检查声明的格式，以及 OpenCompose 状态封装内的标识和完整性信息。若 `copied_preset.plugin_dependencies_unverified` 为真，请确认目标环境已安装该插件及其内部引用的音色库。路径不安全或状态归属不明确时会拒绝复制。重名时以 `copied_preset.name` 为准，文件数见 `copied_preset.asset_count`。用 `dry_run` 验证时不会创建文件。复制成功后再把新预置分配给乐器。
 
 在批次里用 `{"op":"move_effect","selector":"bus(room)","from":1,"to":2}` 移动效果器，用 `{"op":"remove_effect","selector":"master","index":1}` 移除效果器。槽位从 1 开始计数。`preset(keys)` 可以加从 1 开始的 `output` 指定输出，默认选主输出。每批对同一条链只能调整一次顺序。自动化、控制映射和侧链会跟随原效果器，按名称引用的标签保持不变。工程版本已变化或无法确认接收端时会拒绝提交。移除效果器时，可以在同一批中删除或替换引用它的自动化乐段和侧链发送方的声明，顺序不限。替换后的声明必须解除引用或改绑到其他目标。只改曲线或发送量会保留旧槽位，整批操作都会被拒绝。控制映射需要提前解绑。
 

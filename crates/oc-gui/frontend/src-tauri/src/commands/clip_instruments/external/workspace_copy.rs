@@ -18,6 +18,8 @@ use oc_synth::{
     synth::{self, document::PatchDocument},
 };
 
+mod hosted;
+
 const MAX_FILES: usize = 128;
 const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SFZ_BYTES: usize = 4 * 1024 * 1024;
@@ -27,6 +29,7 @@ const MAX_PRESET_NAME_BYTES: usize = 1024;
 pub(crate) struct PreparedCopy {
     pub(crate) preset_name: String,
     pub(crate) asset_count: usize,
+    pub(crate) plugin_dependencies_unverified: bool,
     pub(crate) changes: Vec<DeclarationChange>,
     pub(crate) media: Option<HandoffMedia>,
 }
@@ -87,6 +90,8 @@ pub(crate) fn prepare_copy(
         pin,
         name,
         bytes: 0,
+        state_bytes_checked: 0,
+        plugin_dependencies_unverified: false,
         assets: HashMap::new(),
         files: Vec::new(),
     };
@@ -108,6 +113,7 @@ pub(crate) fn prepare_copy(
     Ok(PreparedCopy {
         preset_name: preset.name,
         asset_count,
+        plugin_dependencies_unverified: package.plugin_dependencies_unverified,
         changes: vec![DeclarationChange::Insert {
             dsl: dsl.trim().to_owned(),
         }],
@@ -178,6 +184,7 @@ enum Format {
     Plain,
     Sfz,
     OpenSynth,
+    PluginState,
 }
 
 #[derive(Clone, Copy)]
@@ -191,7 +198,9 @@ struct Package<'a> {
     pin: fs::File,
     name: String,
     bytes: usize,
-    assets: HashMap<(PathBuf, Format), String>,
+    state_bytes_checked: usize,
+    plugin_dependencies_unverified: bool,
+    assets: HashMap<(PathBuf, Format), usize>,
     files: Vec<(String, Vec<u8>)>,
 }
 
@@ -205,6 +214,7 @@ impl Package<'_> {
         preset: &mut PresetDefinition,
         source_dir: &Path,
     ) -> Result<(), Issue> {
+        let mut hosted = false;
         let opensynth = match &mut preset.source {
             PresetSource::Device {
                 kind, plugin, file, ..
@@ -214,6 +224,26 @@ impl Package<'_> {
                     .is_some_and(|plugin| plugin.contains(['/', '\\']))
                 {
                     return Err(unsupported());
+                }
+                if let Some(format) = hosted::format(*kind) {
+                    hosted = true;
+                    self.plugin_dependencies_unverified = true;
+                    if file.is_some() {
+                        return Err(unsupported());
+                    }
+                    self.rewrite_plugin_state(
+                        &mut preset.params,
+                        source_dir,
+                        &preset.name,
+                        Some(format),
+                        plugin.as_deref(),
+                    )?;
+                } else if *kind == DeviceKind::Sample
+                    && plugin
+                        .as_deref()
+                        .is_some_and(|selector| selector.eq_ignore_ascii_case("sfizz"))
+                {
+                    self.plugin_dependencies_unverified = true;
                 }
                 if let Some(path) = file {
                     let original = source_dir.join(portable_path(path)?);
@@ -257,15 +287,20 @@ impl Package<'_> {
         {
             return Err(unsupported());
         }
-        self.rewrite_parameters(preset, source_dir)?;
+        if !hosted {
+            self.rewrite_parameters(preset, source_dir)?;
+        }
         for effect in preset.effects.iter_mut().flat_map(|group| &mut group.chain) {
-            if let EffectType::Plugin(selector) = &effect.device
-                && (selector.contains(['/', '\\'])
-                    || effect.attributes.iter().any(|(key, _)| {
-                        media::plugin_state_parameter(&key.canonical_text()).is_some()
-                    }))
-            {
-                return Err(unsupported());
+            if let EffectType::Plugin(reference) = &effect.device {
+                self.plugin_dependencies_unverified = true;
+                let (format, selector) = oc_host::effect_plugin_selector(reference);
+                self.rewrite_plugin_state(
+                    &mut effect.attributes,
+                    source_dir,
+                    &preset.name,
+                    format,
+                    Some(selector),
+                )?;
             }
             if effect.device == EffectType::TransferShaper {
                 for (key, value) in &mut effect.attributes {
@@ -341,8 +376,10 @@ impl Package<'_> {
         format: Format,
         extra_roots: &[PathBuf],
     ) -> Result<String, Issue> {
-        self.try_copy(path, format, extra_roots)?
-            .ok_or_else(asset_refusal)
+        let index = self
+            .try_copy(path, format, extra_roots)?
+            .ok_or_else(asset_refusal)?;
+        Ok(self.files[index].0.clone())
     }
 
     fn try_copy(
@@ -350,13 +387,14 @@ impl Package<'_> {
         path: PathBuf,
         format: Format,
         extra_roots: &[PathBuf],
-    ) -> Result<Option<String>, Issue> {
+    ) -> Result<Option<usize>, Issue> {
         let key = (path, format);
-        if let Some(name) = self.assets.get(&key) {
-            return Ok(Some(name.clone()));
+        if let Some(&index) = self.assets.get(&key) {
+            return Ok(Some(index));
         }
         let file_limit = match format {
             Format::Sfz => MAX_SFZ_BYTES,
+            Format::PluginState => oc_host::plugin_state_io::MAX_PLUGIN_STATE_BYTES,
             Format::OpenSynth | Format::Plain => MAX_FILE_BYTES,
         };
         let limit = file_limit.min(MAX_TOTAL_BYTES - self.bytes);
@@ -376,7 +414,7 @@ impl Package<'_> {
         let raw = file.read().map_err(|_| asset_refusal())?;
         let parent = key.0.parent().ok_or_else(asset_refusal)?;
         let bytes = match format {
-            Format::Plain => raw,
+            Format::Plain | Format::PluginState => raw,
             Format::Sfz => {
                 let source = String::from_utf8(raw).map_err(|_| asset_refusal())?;
                 let absolute_roots = [parent.to_path_buf()]
@@ -404,7 +442,8 @@ impl Package<'_> {
         if self.files.len() >= MAX_FILES {
             return Err(asset_refusal());
         }
-        let number = self.files.len() + 1;
+        let index = self.files.len();
+        let number = index + 1;
         let ext = key
             .0
             .extension()
@@ -415,9 +454,9 @@ impl Package<'_> {
             |ext| format!("asset-{number}.{ext}"),
         );
         self.bytes = total;
-        self.files.push((name.clone(), bytes));
-        self.assets.insert(key, name.clone());
-        Ok(Some(name))
+        self.files.push((name, bytes));
+        self.assets.insert(key, index);
+        Ok(Some(index))
     }
 
     fn rewrite_sfz(
@@ -458,16 +497,16 @@ impl Package<'_> {
         if let Some(default_path) = default_path.filter(|path| !path.is_empty()) {
             let default_path = portable_path(default_path)?;
             for root in roots {
-                if let Some(name) =
+                if let Some(index) =
                     self.try_copy(root.join(&default_path).join(&sample), Format::Plain, &[])?
                 {
-                    return Ok(name);
+                    return Ok(self.files[index].0.clone());
                 }
             }
         }
         for root in roots {
-            if let Some(name) = self.try_copy(root.join(&sample), Format::Plain, &[])? {
-                return Ok(name);
+            if let Some(index) = self.try_copy(root.join(&sample), Format::Plain, &[])? {
+                return Ok(self.files[index].0.clone());
             }
         }
         Err(asset_refusal())
@@ -490,6 +529,8 @@ fn normalized_key(key: &str) -> String {
 mod tests {
     use super::*;
     use crate::state::clip_document::Candidate;
+
+    mod hosted;
 
     const DESTINATION: &str = "@preset \"10\" | source: builtin, plugin: \"builtin.open_synth\"\n\
 @preset \"10 2\" | source: builtin, plugin: \"builtin.open_synth\"\n";
@@ -537,6 +578,7 @@ mod tests {
             assert!(copy.media.is_none());
             assert_eq!(copy.preset_name, "10 3");
             assert_eq!(copy.asset_count, 2);
+            assert!(!copy.plugin_dependencies_unverified);
             assert!(!root.join("media").exists());
             let [DeclarationChange::Insert { dsl }] = copy.changes.as_slice() else {
                 panic!("Expected one preset insertion.");

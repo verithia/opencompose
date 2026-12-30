@@ -723,6 +723,9 @@ fn execute<'a>(
                     copied_preset = Some(CopiedPreset {
                         name: prepared.preset_name,
                         asset_count: prepared.asset_count,
+                        plugin_dependencies_unverified: prepared
+                            .plugin_dependencies_unverified
+                            .then_some(true),
                     });
                     staged_media = prepared.media;
                     expanded = prepared.changes;
@@ -946,6 +949,8 @@ impl PlacementChange {
 struct CopiedPreset {
     name: String,
     asset_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plugin_dependencies_unverified: Option<bool>,
 }
 
 #[derive(serde::Serialize)]

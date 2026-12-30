@@ -606,7 +606,8 @@ pub(super) fn resolve_state_hex<'a>(
     state_alias(params, [format_key, "pluginstatehex", "statehex"])
 }
 
-pub(crate) fn decode_plugin_state_hex(format: &str, hex: &str) -> Result<Vec<u8>, String> {
+/// Decode authored processor state without exceeding the shared state limit.
+pub fn decode_plugin_state_hex(format: &str, hex: &str) -> Result<Vec<u8>, String> {
     hex::decode(format, hex)
 }
 

@@ -363,8 +363,12 @@ To reuse a preset, pass
 as the only batch entry. The source path is relative to the active workspace.
 Use a saved destination for file dependencies. Supported samples are copied
 into project media, so the copy can be used after the source goes offline.
-The tool refuses dependencies it cannot safely resolve, including opaque
-plug-in state. Read `copied_preset.name` for the new name after any naming
+Saved plug-in state can travel with the preset. The tool checks the declared
+format and any identity and integrity data in the OpenCompose state envelope
+without loading the plug-in. When `copied_preset.plugin_dependencies_unverified`
+is true, check that the destination has the plug-in and any libraries it
+references internally. Unsafe paths and ambiguous state bindings are refused.
+Read `copied_preset.name` for the new name after any naming
 conflict and `copied_preset.asset_count` for the file count. Use `dry_run` to
 check without creating files. Bind the new preset in a subsequent edit.
 

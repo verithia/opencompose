@@ -340,3 +340,52 @@ fn copying_a_preset_requires_edits_and_a_dry_run_creates_no_media() {
         assert!(!dir.path().join("media").exists());
     }
 }
+
+#[test]
+fn copying_hosted_state_reports_unverified_dependencies_without_loading_the_plugin() {
+    for surface in [Surface::Standalone, Surface::Attached, Surface::Panel] {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("library");
+        fs::create_dir(&library).unwrap();
+        let state = oc_host::encode_plugin_state(
+            oc_host::PluginFormat::Clap,
+            "org.example.voice",
+            b"voice state",
+        );
+        fs::write(library.join("voice.bin"), &state).unwrap();
+        fs::write(
+            library.join("voice.ocp"),
+            r#"@ocp "0.1.0"
+@preset Hosted | source: clap, plugin: "org.example.voice"
+  params: {clap_state_file: "voice.bin"}
+"#,
+        )
+        .unwrap();
+        let (_history, rig) = surface.rig(dir.path(), CLIPS);
+        for dry in [true, false] {
+            let reply = surface.edit(
+                &rig,
+                if dry { "check-hosted" } else { "copy-hosted" },
+                json!({
+                    "op":"batch","selector":"project","dry_run":dry,"changes":[
+                        {"op":"copy_preset","source_project":"library/voice.ocp","preset":"Hosted"}
+                    ]
+                }),
+            );
+            assert_eq!(
+                reply["copied_preset"],
+                json!({"name":"Hosted","asset_count":1,"plugin_dependencies_unverified":true})
+            );
+            if dry {
+                assert_eq!(rig.source(), CLIPS);
+                assert!(!dir.path().join("media").exists());
+            }
+        }
+        fs::remove_dir_all(library).unwrap();
+        let edited = rig.source();
+        let (_, suffix) = edited.split_once("clap_state_file:").unwrap();
+        let relative = suffix.split('"').nth(1).unwrap();
+        assert!(std::path::Path::new(relative).is_relative());
+        assert_eq!(fs::read(dir.path().join(relative)).unwrap(), state);
+    }
+}
