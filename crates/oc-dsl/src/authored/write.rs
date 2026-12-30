@@ -161,6 +161,22 @@ pub fn serialize_clip(project: &Project, index: usize) -> Result<String, Diagnos
     fragment(|out| clips::clip(&project.length_spellings, out, clip))
 }
 
+/// Write one preset declaration with the source project's length spellings.
+pub fn serialize_preset(
+    project: &Project,
+    preset: &PresetDefinition,
+) -> Result<String, Diagnostic> {
+    fragment(|out| mixer::preset(&project.length_spellings, out, preset))
+}
+
+/// Write just a preset's parameter map, including its braces.
+pub fn serialize_preset_params(
+    project: &Project,
+    params: &[(ParameterIdentity, Value)],
+) -> Result<String, Diagnostic> {
+    fragment(|out| mixer::preset_params(&project.length_spellings, out, params))
+}
+
 /// Compare aligned automation point edits without writing each complete owner.
 pub(super) fn canonical_automation_splice(
     previous: &Project,
@@ -644,6 +660,33 @@ fn scoped_fragments_reject_missing_declarations_and_overlong_lines() {
     assert_eq!(
         serialize_track(&project, 0).unwrap_err().kind,
         DiagnosticKind::Limit
+    );
+}
+
+#[test]
+fn scoped_preset_param_fragment_matches_the_full_document() {
+    let project = parse(concat!(
+        "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
+        "  params: {filter.cutoff: 2kHz, amp.attack: 0.015s}\n"
+    ))
+    .unwrap();
+    let params = &project.presets[0].params;
+    let text = serialize(&project);
+    let canonical = text
+        .lines()
+        .find_map(|line| line.strip_prefix("  params: "))
+        .unwrap();
+    assert_eq!(
+        serialize_preset_params(&project, params).unwrap(),
+        canonical
+    );
+    assert_eq!(serialize_preset_params(&project, &[]).unwrap(), "{}");
+    let oversized = [(params[0].0.clone(), Value::Text("x".repeat(MAX_LINE_BYTES)))];
+    assert_eq!(
+        serialize_preset_params(&project, &oversized)
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::Limit,
     );
 }
 

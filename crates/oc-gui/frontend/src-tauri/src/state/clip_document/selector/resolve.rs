@@ -32,13 +32,7 @@ impl Selector {
                     oc_dsl::authored::PresetId(*id),
                 )
                 .ok_or_else(|| missing("preset"))?,
-                Address::Name(name) => declarations::named(
-                    "preset",
-                    index.map(|d| &d.presets),
-                    &project.presets,
-                    name,
-                    |r| (&r.name, Some(r.id.0)),
-                )?,
+                Address::Name(name) => document.named_preset_slot(name)?,
             }),
             Root::Bus(address) => ResolvedRoot::Bus(match address {
                 Address::Id(id) => ClipSession::bus_slot(
@@ -142,6 +136,18 @@ impl Selector {
             clock,
             instrument,
         })
+    }
+}
+
+impl ClipDocument {
+    pub(crate) fn named_preset_slot(&self, name: &str) -> Result<usize, Issue> {
+        declarations::named(
+            "preset",
+            self.integrity().map(|i| &i.declarations.presets),
+            &self.project.presets,
+            name,
+            |r| (&r.name, Some(r.id.0)),
+        )
     }
 }
 

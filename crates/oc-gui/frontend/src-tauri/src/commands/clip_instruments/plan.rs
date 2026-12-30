@@ -206,6 +206,25 @@ fn event_usage(part: &InstrumentDefinition) -> (usize, BTreeMap<String, usize>) 
     (total_notes, pad_counts)
 }
 
+pub(crate) fn inspect_existing_replacement(
+    project: &Project,
+    clip: &ClipDefinition,
+    part: &InstrumentDefinition,
+    old: &PresetDefinition,
+    candidate: &PresetDefinition,
+) -> ReplacementImpact {
+    inspect_replacement(
+        project,
+        clip,
+        part,
+        old,
+        Some(candidate.id),
+        Some(&candidate.name),
+        &candidate.source,
+        &candidate.effects,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn inspect_replacement(
     project: &Project,
@@ -550,16 +569,7 @@ pub(super) fn inspect(
             let (kind, detail) = preset_kind_and_detail(preset);
             let effect_count = preset.effects.iter().map(|g| g.chain.len()).sum();
             let use_count = preset_use_count(&prepared.project, &preset.name);
-            let impact = inspect_replacement(
-                &prepared.project,
-                clip,
-                part,
-                old,
-                Some(preset.id),
-                Some(&preset.name),
-                &preset.source,
-                &preset.effects,
-            );
+            let impact = inspect_existing_replacement(&prepared.project, clip, part, old, preset);
             ProjectPresetSummary {
                 id: preset.id,
                 name: preset.name.clone(),

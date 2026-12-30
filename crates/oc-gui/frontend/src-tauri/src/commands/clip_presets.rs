@@ -14,7 +14,7 @@ use crate::state::{
     clip_document::{Candidate, ClipSession, Issue},
 };
 use oc_dsl::{
-    address::{ParameterIdentity, SchemaPath},
+    address::ParameterIdentity,
     ast::{ParamValue, Pitch},
     authored::{
         Effect, EffectId, Layer, Level, OutputEffects, OutputSelector, Pad, PresetDefinition,
@@ -24,6 +24,9 @@ use oc_dsl::{
 };
 use serde::{Deserialize, Serialize};
 use tauri::State;
+
+mod synth_actions;
+pub(crate) use synth_actions::{macro_learn_preset_params, randomized_preset_params};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -473,137 +476,19 @@ pub(super) fn stage(
             *slot = file;
         }
         Action::Randomize { seed } => {
-            if !is_opensynth_preset(&project.presets[pos]) {
-                return Err(Issue::refusal(
-                    "clip.preset_kind",
-                    "Randomisation requires an OpenSynth preset.",
-                ));
-            }
-            let current_params: Vec<(String, ParamValue)> = project.presets[pos]
-                .params
-                .iter()
-                .filter_map(|(k, v)| authored_to_param_value(v).map(|pv| (k.canonical_text(), pv)))
-                .collect();
-            let next_params = oc_synth::synth::random::randomize_params(&current_params, seed);
-            let preset = project.presets[pos].make_mut();
-            preset.params.clear();
-            for (k, pv) in &next_params {
-                let id = param_identity(k)?;
-                let val = param_value_to_authored(pv)?;
-                preset.params.push((id, val));
-            }
+            let params = randomized_preset_params(&project.presets[pos], seed)?;
+            project.presets[pos].make_mut().params = params;
         }
         Action::MacroLearn {
             macro_index,
             control,
         } => {
-            if !is_opensynth_preset(&project.presets[pos]) {
-                return Err(Issue::refusal(
-                    "clip.preset_kind",
-                    "Macro learn requires an OpenSynth preset.",
-                ));
-            }
-            if !(1..=8).contains(&macro_index) {
-                return Err(Issue::refusal(
-                    "clip.invalid_param",
-                    format!("Macro {macro_index} out of range (1..=8)."),
-                ));
-            }
-            let Some(destination) = oc_engine::dsp::schema::synth::learn_destination(&control)
-            else {
-                return Ok((
-                    None,
-                    Some(MacroLearnResult {
-                        status: MacroLearnStatus::Unsupported,
-                        slot: None,
-                        destination: None,
-                        source: None,
-                    }),
-                ));
+            let learned = macro_learn_preset_params(&project.presets[pos], macro_index, &control)?;
+            learn_result = Some(learned.result);
+            let Some(params) = learned.params else {
+                return Ok((None, learn_result));
             };
-            let source = oc_synth::synth::macro_mod_source(macro_index - 1).ok_or_else(|| {
-                Issue::refusal(
-                    "clip.invalid_param",
-                    format!("Macro {macro_index} out of range (1..=8)."),
-                )
-            })?;
-            let source_id = usize::from(oc_synth::synth::mod_source_value(source));
-            let preset = project.presets[pos].make_mut();
-
-            // Scan slots 1..=64 for an existing binding or first free slot.
-            let mut existing_slot = None;
-            let mut free_slot = None;
-            for slot in 1..=oc_synth::synth::MAX_MOD_ROUTES {
-                let s_key = format!("mod.{slot}.source");
-                let d_key = format!("mod.{slot}.destination");
-                let src_val = preset
-                    .params
-                    .iter()
-                    .find(|(k, _)| k.canonical_text() == s_key)
-                    .and_then(|(_, v)| authored_to_param_value(v))
-                    .and_then(|pv| pv.as_f64())
-                    .map(|n| n.round() as usize)
-                    .unwrap_or(0);
-                let dst_val = preset
-                    .params
-                    .iter()
-                    .find(|(k, _)| k.canonical_text() == d_key)
-                    .and_then(|(_, v)| authored_to_param_value(v))
-                    .and_then(|pv| pv.as_f64())
-                    .map(|n| n.round() as usize)
-                    .unwrap_or(0);
-                if src_val == source_id && dst_val == destination {
-                    existing_slot = Some(slot);
-                    break;
-                }
-                if free_slot.is_none() && src_val == 0 && dst_val == 0 {
-                    free_slot = Some(slot);
-                }
-            }
-
-            if let Some(slot) = existing_slot {
-                for suffix in ["source", "destination", "amount", "bipolar", "aux"] {
-                    let key = ParameterIdentity::SchemaPath(
-                        SchemaPath::new(vec!["mod".into(), slot.to_string(), suffix.into()])
-                            .map_err(|_| target())?,
-                    );
-                    remove_param(&mut preset.params, &key);
-                }
-                learn_result = Some(MacroLearnResult {
-                    status: MacroLearnStatus::Unbound,
-                    slot: Some(slot),
-                    destination: Some(destination),
-                    source: Some(source_id),
-                });
-            } else if let Some(slot) = free_slot {
-                for (suffix, val) in [
-                    ("source", Value::Number(source_id as f64)),
-                    ("destination", Value::Number(destination as f64)),
-                    ("amount", Value::Number(0.5)),
-                ] {
-                    let key = ParameterIdentity::SchemaPath(
-                        SchemaPath::new(vec!["mod".into(), slot.to_string(), suffix.into()])
-                            .map_err(|_| target())?,
-                    );
-                    upsert_param(&mut preset.params, key, val);
-                }
-                learn_result = Some(MacroLearnResult {
-                    status: MacroLearnStatus::Bound,
-                    slot: Some(slot),
-                    destination: Some(destination),
-                    source: Some(source_id),
-                });
-            } else {
-                return Ok((
-                    None,
-                    Some(MacroLearnResult {
-                        status: MacroLearnStatus::Full,
-                        slot: None,
-                        destination: Some(destination),
-                        source: Some(source_id),
-                    }),
-                ));
-            }
+            project.presets[pos].make_mut().params = params;
         }
     }
 

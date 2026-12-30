@@ -217,10 +217,11 @@ pub fn visit_preset_samples(
     }
 }
 
-/// How the engine reads one instrument parameter, or `None` when it never
-/// opens the value.
-fn param_kind(key: &str) -> Option<MediaKind> {
+/// How the engine reads one instrument parameter, including kit layer
+/// samples. A parameter without a file or directory dependency returns `None`.
+pub fn instrument_parameter_media(key: &str) -> Option<MediaKind> {
     normalized_param_kind(&normalized(key))
+        .or_else(|| is_kit_layer_sample(key).then_some(MediaKind::File))
 }
 
 fn normalized_param_kind(key: &str) -> Option<MediaKind> {
@@ -259,10 +260,8 @@ fn push_param(
     value: &ParamValue,
 ) {
     let optional = is_kit_layer_sample(key);
-    let kind = match param_kind(key) {
-        Some(kind) => kind,
-        None if optional => MediaKind::File,
-        None => return,
+    let Some(kind) = instrument_parameter_media(key) else {
+        return;
     };
     let ParamValue::String(path) = value else {
         return;

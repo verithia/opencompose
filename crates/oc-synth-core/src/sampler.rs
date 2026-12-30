@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -726,6 +727,7 @@ fn sample_unison_voice_gain(count: u32) -> f64 {
 struct RawRegion {
     region_line: usize,
     sample_line: Option<usize>,
+    sample_span: Option<Range<usize>>,
     sample: Option<String>,
     key: Option<u8>,
     lokey: Option<u8>,
@@ -752,6 +754,7 @@ struct RawRegion {
     ampeg_release: Option<f64>,
     ampeg_release_shape: Option<f64>,
     default_path: Option<String>,
+    default_path_span: Option<Range<usize>>,
 }
 
 impl RawRegion {
@@ -819,6 +822,62 @@ pub fn patch_from_sfz_text(text: &str, roots: &[PathBuf]) -> SamplerPatch {
 }
 
 fn try_patch_from_sfz_text(text: &str, roots: &[PathBuf]) -> Result<SamplerPatch, String> {
+    parse_sfz_text(text, |sample, _, control| {
+        resolve_default_path(sample, control.default_path.as_deref(), roots)
+    })
+}
+
+/// Move the sample references used by the built-in sampler without opening
+/// files. The caller resolves each sample and returns its new relative name.
+pub fn rewrite_sfz_sample_paths(
+    text: &str,
+    mut relocate: impl FnMut(&str, Option<&str>) -> Option<String>,
+) -> Result<String, String> {
+    if text.lines().any(|line| line.trim_start().starts_with('#')) {
+        return Err("SFZ preprocessor directives are unsupported".into());
+    }
+    let mut replacements = Vec::new();
+    let mut cleared_default = None;
+    let patch = parse_sfz_text(text, |sample, span, control| {
+        let destination = relocate(sample, control.default_path.as_deref())?;
+        if destination.contains(['"', '\r', '\n']) {
+            return None;
+        }
+        if let Some(default_span) = &control.default_path_span
+            && cleared_default != Some(default_span.start)
+        {
+            replacements.push((default_span.clone(), r#""""#.to_owned()));
+            cleared_default = Some(default_span.start);
+        }
+        replacements.push((span.clone(), format!(r#""{destination}""#)));
+        Some(PathBuf::from(destination))
+    })?;
+    if patch.regions.is_empty() || !patch.missing_samples.is_empty() {
+        return Err("SFZ samples could not be relocated".into());
+    }
+    replacements.sort_unstable_by_key(|(span, _)| span.start);
+    replacements.dedup_by(|(left, _), (right, _)| left == right);
+    let mut result = String::new();
+    let mut rest = 0;
+    for (span, value) in replacements {
+        if result.len() + span.start - rest + value.len() > MAX_SFZ_BYTES {
+            return Err("SFZ text exceeds 4 MiB".into());
+        }
+        result.push_str(&text[rest..span.start]);
+        result.push_str(&value);
+        rest = span.end;
+    }
+    if result.len() + text.len() - rest > MAX_SFZ_BYTES {
+        return Err("SFZ text exceeds 4 MiB".into());
+    }
+    result.push_str(&text[rest..]);
+    Ok(result)
+}
+
+fn parse_sfz_text(
+    text: &str,
+    mut resolve: impl FnMut(&str, &Range<usize>, &RawRegion) -> Option<PathBuf>,
+) -> Result<SamplerPatch, String> {
     if text.len() > MAX_SFZ_BYTES {
         return Err("SFZ text exceeds 4 MiB".into());
     }
@@ -840,6 +899,7 @@ fn try_patch_from_sfz_text(text: &str, roots: &[PathBuf]) -> Result<SamplerPatch
         if line.is_empty() {
             continue;
         }
+        let offset = line.as_ptr().addr() - text.as_ptr().addr();
         if !line.starts_with('<') {
             // SFZ opcodes normally continue on their own lines after a header.
             let target = match section {
@@ -850,7 +910,7 @@ fn try_patch_from_sfz_text(text: &str, roots: &[PathBuf]) -> Result<SamplerPatch
                 Section::None => None,
             };
             match target {
-                Some(target) => apply_opcodes(line, target, &mut diagnostics, line_number)?,
+                Some(target) => apply_opcodes(line, target, &mut diagnostics, line_number, offset)?,
                 None => diagnostics.push(format!(
                     "line {line_number}: opcodes outside a header ignored"
                 )),
@@ -863,30 +923,25 @@ fn try_patch_from_sfz_text(text: &str, roots: &[PathBuf]) -> Result<SamplerPatch
         };
         let header = line[1..end].trim().to_ascii_lowercase();
         let rest = &line[end + 1..];
+        let offset = offset + end + 1;
         if let Some(region) = current.take() {
-            finish_region(
-                region,
-                roots,
-                control.default_path.as_deref(),
-                &mut patch,
-                &mut diagnostics,
-            );
+            finish_region(region, &control, &mut resolve, &mut patch, &mut diagnostics);
         }
         section = match header.as_str() {
             "control" => {
                 // `<control>` only carries document defaults (sample paths).
                 control = RawRegion::default();
-                apply_opcodes(rest, &mut control, &mut diagnostics, line_number)?;
+                apply_opcodes(rest, &mut control, &mut diagnostics, line_number, offset)?;
                 Section::Control
             }
             "global" => {
                 global = RawRegion::default();
-                apply_opcodes(rest, &mut global, &mut diagnostics, line_number)?;
+                apply_opcodes(rest, &mut global, &mut diagnostics, line_number, offset)?;
                 Section::Global
             }
             "group" => {
                 group = RawRegion::default();
-                apply_opcodes(rest, &mut group, &mut diagnostics, line_number)?;
+                apply_opcodes(rest, &mut group, &mut diagnostics, line_number, offset)?;
                 Section::Group
             }
             "region" => {
@@ -896,7 +951,7 @@ fn try_patch_from_sfz_text(text: &str, roots: &[PathBuf]) -> Result<SamplerPatch
                 region.sample = None;
                 region.sample_line = None;
                 region.region_line = line_number;
-                apply_opcodes(rest, &mut region, &mut diagnostics, line_number)?;
+                apply_opcodes(rest, &mut region, &mut diagnostics, line_number, offset)?;
                 current = Some(region);
                 Section::Region
             }
@@ -909,13 +964,7 @@ fn try_patch_from_sfz_text(text: &str, roots: &[PathBuf]) -> Result<SamplerPatch
         };
     }
     if let Some(region) = current {
-        finish_region(
-            region,
-            roots,
-            control.default_path.as_deref(),
-            &mut patch,
-            &mut diagnostics,
-        );
+        finish_region(region, &control, &mut resolve, &mut patch, &mut diagnostics);
     }
     patch.diagnostics.extend(diagnostics);
     Ok(patch)
@@ -956,8 +1005,8 @@ fn read_sfz(path: &Path) -> Result<String, String> {
 
 fn finish_region(
     raw: RawRegion,
-    roots: &[PathBuf],
-    default_path: Option<&str>,
+    control: &RawRegion,
+    resolve: &mut impl FnMut(&str, &Range<usize>, &RawRegion) -> Option<PathBuf>,
     patch: &mut SamplerPatch,
     diagnostics: &mut Vec<String>,
 ) {
@@ -971,7 +1020,11 @@ fn finish_region(
         diagnostics.push(format!("line {line_number}: <region> has no sample="));
         return;
     };
-    let Some(sample) = resolve_default_path(raw_sample, default_path, roots) else {
+    let Some(sample) = raw
+        .sample_span
+        .as_ref()
+        .and_then(|span| resolve(raw_sample, span, control))
+    else {
         diagnostics.push(format!(
             "line {line_number}: sample '{raw_sample}' was not found under any search root"
         ));
@@ -1061,6 +1114,7 @@ fn apply_opcodes(
     target: &mut RawRegion,
     diagnostics: &mut Vec<String>,
     line_number: usize,
+    offset: usize,
 ) -> Result<(), String> {
     let bytes = text.as_bytes();
     let mut index = 0usize;
@@ -1097,6 +1151,7 @@ fn apply_opcodes(
         while index < bytes.len() && bytes[index].is_ascii_whitespace() {
             index += 1;
         }
+        let value_start = index;
         let value = if index < bytes.len() && matches!(bytes[index], b'"' | b'\'') {
             let quote = bytes[index];
             index += 1;
@@ -1141,6 +1196,13 @@ fn apply_opcodes(
             }
             text[start..index].to_string()
         };
+        let value_end = value_start + text[value_start..index].trim_end().len();
+        let span = offset + value_start..offset + value_end;
+        match key.as_str() {
+            "sample" => target.sample_span = Some(span),
+            "default_path" => target.default_path_span = Some(span),
+            _ => {}
+        }
         match set_opcode(&key, &value, target, line_number) {
             Ok(Some(message)) => diagnostics.push(format!("line {line_number}: {message}")),
             Ok(None) => {}
@@ -3437,6 +3499,43 @@ mod tests {
             .iter()
             .fold(0.0f32, |peak, value| peak.max(value.abs()));
         assert!(peak > 0.05, "FLAC fixture rendered silence");
+    }
+
+    #[test]
+    fn relocating_sfz_uses_runtime_region_tokens_and_clears_search_paths() {
+        let text = concat!(
+            "// preserved comment\r\n",
+            "<control> default_path='first folder'\r\n",
+            "<region> key=60 sample=old.wav sample='piano C.wav' pan=-10\r\n",
+            "<region> sample=piano D.wav key=62\r\n",
+            "<control> default_path=second/\r\n",
+            "<region> SAMPLE=bell.wav KEY=65\r\n",
+        );
+        let mut seen = Vec::new();
+        let rewritten = rewrite_sfz_sample_paths(text, |sample, default_path| {
+            seen.push((sample.to_owned(), default_path.unwrap().to_owned()));
+            Some(format!("asset-{}.wav", seen.len()))
+        })
+        .unwrap();
+        assert_eq!(
+            seen,
+            [
+                ("piano C.wav".into(), "first folder".into()),
+                ("piano D.wav".into(), "first folder".into()),
+                ("bell.wav".into(), "second/".into()),
+            ]
+        );
+        assert_eq!(
+            rewritten,
+            concat!(
+                "// preserved comment\r\n",
+                "<control> default_path=\"\"\r\n",
+                "<region> key=60 sample=old.wav sample=\"asset-1.wav\" pan=-10\r\n",
+                "<region> sample=\"asset-2.wav\" key=62\r\n",
+                "<control> default_path=\"\"\r\n",
+                "<region> SAMPLE=\"asset-3.wav\" KEY=65\r\n",
+            ),
+        );
     }
 
     #[test]
