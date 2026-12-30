@@ -18,7 +18,7 @@ pub(crate) enum PlacementOperation {
     Mute { id: PlacementId, muted: bool },
 }
 
-/// A repeated mute has no candidate to lower, install or journal.
+/// An unchanged placement has no candidate to lower, install or journal.
 pub(crate) enum PlacementEdit {
     Prepared(Box<Candidate>),
     Unchanged(Vec<Issue>),
@@ -104,6 +104,32 @@ impl PlacementOperation {
         let op = gesture
             .single_edit()
             .ok_or_else(unsupported_placement_edit)?;
+        if let Edit::Move { to, start, .. } = op
+            && let Some((row, slot)) = ClipSession::placement_slot(session, editor.project(), id)
+            && let Some(track) = editor
+                .project()
+                .tracks
+                .get(row)
+                .filter(|track| track.id == *to)
+            && let Some(placement) = track
+                .placements
+                .get(slot)
+                .filter(|placement| placement.id == id)
+            && let Some(clock) = editor.project().prepared_clock()
+            && let Ok(span) = clock.placement_span(placement)
+            && clock
+                .project_position(start)
+                .is_ok_and(|target| target == span.start)
+        {
+            let warnings = match session
+                .filter(|_| editor.has_bound_proof())
+                .and_then(|session| session.installed_warnings_for(source))
+            {
+                Some(warnings) => warnings,
+                None => Candidate::validated_reader(&authored::parse_document(source)?)?.0,
+            };
+            return Ok(PlacementEdit::Unchanged(warnings));
+        }
         if P::LOCAL
             && !matches!(op, Edit::MakeClipUnique { .. })
             && let Some(session) = session

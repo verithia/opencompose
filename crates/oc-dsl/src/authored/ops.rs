@@ -228,6 +228,11 @@ impl Editor {
         )
     }
 
+    /// The active document retains the source proof supplied at admission.
+    pub fn has_bound_proof(&self) -> bool {
+        self.active.bound_proof.is_some()
+    }
+
     pub fn with_capabilities(
         project: Project,
         history_capacity: usize,

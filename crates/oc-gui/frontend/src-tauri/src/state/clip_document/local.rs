@@ -170,6 +170,15 @@ impl ClipSession {
         Candidate::report_warnings(diagnostics, snapshot.reader.text()).ok()
     }
 
+    pub(super) fn installed_warnings_for(&self, source: &str) -> Option<Vec<Issue>> {
+        let snapshot = self.snapshot.as_ref()?;
+        if std::ptr::eq(snapshot.reader.text(), source) {
+            self.installed_warnings()
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn validated_source(&self, text: &authored::Shared<String>) -> bool {
         self.snapshot.as_ref().is_some_and(|snapshot| {
             snapshot.validation.is_some()

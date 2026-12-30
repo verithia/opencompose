@@ -28,6 +28,34 @@ fn operation(doc: &Candidate, action: Action, row: usize) -> ClipOperation {
 }
 
 #[test]
+fn placement_move_to_its_own_position_is_unchanged_with_and_without_an_index() {
+    use super::PlacementEdit;
+
+    let source =
+        "@clip line | length: 4q\n@track Keys\n  clip: line [1:1 - 2:1], name: intro // keep\n";
+    let doc = Candidate::parse(source.to_owned()).unwrap();
+    let mut request = operation(&doc, Action::Move, 0);
+    for start in ["1:1", "0"] {
+        request.start = Some(start.into());
+        for session in [doc.document.session.as_ref(), None] {
+            let project = doc.document.project.clone();
+            let probe = oc_dsl::probe::scope();
+            assert!(matches!(
+                request
+                    .stage_in_session(project, session, doc.source.as_str())
+                    .unwrap(),
+                PlacementEdit::Unchanged(_)
+            ));
+            if session.is_some() {
+                assert_eq!(probe.counts().parses, 0);
+                assert_eq!(probe.counts().validations, 0);
+                assert_eq!(probe.counts().lowerings, 0);
+            }
+        }
+    }
+}
+
+#[test]
 fn trim_preserves_the_loop_window_until_a_partial_final_pass_is_all_that_remains() {
     let source = r#"@preset p | source: builtin
 @clip beat | length: 8q
