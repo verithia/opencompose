@@ -695,6 +695,50 @@ fn external_description_is_part_of_terminal_request_identity_but_not_tool_args()
 }
 
 #[test]
+fn audition_marker_failure_leaves_the_session_archive_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let (session, _) = rig.host.store.find(&rig.binding.session).unwrap();
+    let terminal = session.join("terminal");
+    let backup = dir.path().join("saved-receipt");
+    let before = rig.host.store.view(&rig.binding.session).unwrap().len();
+    let request = json!({
+        "action":"invoke", "binding":rig.binding, "id":"marker-failed",
+        "calls":[{"tool":"audition_range", "args":{"start":0.0,"end":0.5}}]
+    });
+    let receipt = std::rc::Rc::new(std::cell::OnceCell::new());
+    let replaced = receipt.clone();
+    let saved = backup.clone();
+    execution::BEFORE_AUDITION_MARKER.set(Some(Box::new(move || {
+        let path = fs::read_dir(terminal)
+            .unwrap()
+            .map(|item| item.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(crate::project_data::is_sha256)
+            })
+            .unwrap();
+        fs::rename(&path, saved).unwrap();
+        fs::create_dir(&path).unwrap();
+        replaced.set(path).unwrap();
+    })));
+    let failure = rig.send(request.clone());
+    assert_eq!(failure["code"], "indeterminate", "{failure}");
+    assert_eq!(
+        rig.host.store.view(&rig.binding.session).unwrap().len(),
+        before
+    );
+
+    let blocked = receipt.get().unwrap();
+    fs::remove_dir(blocked).unwrap();
+    fs::rename(&backup, blocked).unwrap();
+    let retried = rig.send(request);
+    assert_eq!(retried["ok"], true, "{retried}");
+    assert_eq!(retried["outcome"]["archived"]["state"], "done");
+}
+
+#[test]
 fn standalone_owns_history_and_persisted_audio_across_restarts() {
     let dir = tempfile::tempdir().unwrap();
     let rig = Rig::new(dir.path(), true, None);

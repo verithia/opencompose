@@ -1,4 +1,4 @@
-//! Discovery hints share the accounting ledger's atomic publication boundary.
+//! The ledger indexes recent IDs. An active reservation publishes its state with the receipt.
 //! The individual receipt remains authoritative for progress and retries.
 use super::{
     Binding, Error, Phase, Receipt, Result, Store, ToolId, Value, directory, ledger, scope,
@@ -6,9 +6,9 @@ use super::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum State {
+pub(super) enum State {
     Reserved,
     Started,
     Committed,
@@ -24,7 +24,7 @@ pub(super) struct Summary {
     scope: String,
     tools: Vec<String>,
     pub(super) edit: bool,
-    state: State,
+    pub(super) state: State,
 }
 
 impl Summary {
