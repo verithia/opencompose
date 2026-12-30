@@ -134,6 +134,7 @@ impl Gzip {
 pub(super) struct PackedReply<'a> {
     snapshot: &'a ProjectSnapshot,
     gzip: Gzip,
+    warnings: &'a [super::Issue],
 }
 
 impl Serialize for PackedReply<'_> {
@@ -185,11 +186,18 @@ impl Serialize for PackedReply<'_> {
         map.serialize_entry("settled_transport", settled_transport)?;
         map.serialize_entry("build_generation", build_generation)?;
         map.serialize_entry("packed_edit", &self.gzip)?;
+        if !self.warnings.is_empty() {
+            map.serialize_entry("warnings", self.warnings)?;
+        }
         map.end()
     }
 }
 
-pub(super) fn pack<'a>(snapshot: &'a ProjectSnapshot, patch: &Patch) -> Option<PackedReply<'a>> {
+pub(super) fn pack<'a>(
+    snapshot: &'a ProjectSnapshot,
+    patch: &Patch,
+    warnings: &'a [super::Issue],
+) -> Option<PackedReply<'a>> {
     let payload = Payload {
         project: &snapshot.project,
         authored: snapshot.authored.as_ref(),
@@ -216,6 +224,7 @@ pub(super) fn pack<'a>(snapshot: &'a ProjectSnapshot, patch: &Patch) -> Option<P
     }
     Some(PackedReply {
         snapshot,
+        warnings,
         gzip: Gzip {
             codec: Codec::Gzip,
             raw_bytes,

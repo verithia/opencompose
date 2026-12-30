@@ -46,12 +46,7 @@ fn resident_edit(full: &ToolSpec) -> Option<ToolSpec> {
     let mut parameters = full.parameters.clone();
     let definitions = parameters.as_object_mut()?.remove("definitions")?;
     let mut direct = Vec::new();
-    let mut more = vec![
-        "batch (including local DSL replace)",
-        "move_effect",
-        "remove_effect",
-        "sample_settings",
-    ];
+    let mut listed = std::collections::BTreeSet::new();
     for (key, common) in [
         (
             "EventTransform",
@@ -63,8 +58,7 @@ fn resident_edit(full: &ToolSpec) -> Option<ToolSpec> {
             let op = variant.pointer("/properties/op/enum/0")?.as_str()?;
             if common.contains(&op) {
                 direct.push(variant.clone());
-            } else {
-                more.push(op);
+                listed.insert(op);
             }
         }
     }
@@ -76,6 +70,16 @@ fn resident_edit(full: &ToolSpec) -> Option<ToolSpec> {
         .pointer_mut("/op/enum")?
         .as_array_mut()?
         .retain(|op| op != "batch");
+    // The flattened edit schema also owns the batch vocabulary. Keep names
+    // discoverable when the full parameter sets are deferred to lookup.
+    let mut more = Vec::new();
+    for variant in properties.pointer("/changes/items/oneOf")?.as_array()? {
+        let op = variant.pointer("/properties/op/enum/0")?.as_str()?;
+        if listed.insert(op) {
+            more.push(op);
+        }
+    }
+    let deferred = more.join(", ");
     *properties.pointer_mut("/changes/items/oneOf")? = Value::Array(direct);
     properties
         .get_mut("changes")?
@@ -84,8 +88,7 @@ fn resident_edit(full: &ToolSpec) -> Option<ToolSpec> {
     Some(ToolSpec {
         name: full.name.clone(),
         description: format!(
-            "Apply ordered changes to selected events. For {} call lookup_tools with names=[\"edit\"] first.",
-            more.join(", ")
+            "Apply ordered changes to selected events. For batch edits and {deferred} call lookup_tools with names=[\"edit\"] first."
         ),
         parameters,
     })
@@ -243,6 +246,16 @@ mod tests {
         let edit = original.iter().find(|s| s.name == "edit").unwrap();
         let short = &edit.parameters;
         assert!(edit.description.contains("humanize") && edit.description.contains("lookup_tools"));
+        for op in [
+            "make_preset_unique",
+            "copy_preset",
+            "move_range",
+            "duplicate_range",
+            "insert_bars",
+            "delete_bars",
+        ] {
+            assert!(edit.description.contains(op), "missing deferred edit {op}");
+        }
         assert!(short.get("definitions").is_none());
         assert!(short.to_string().contains("set_pitch"));
         assert!(!short.to_string().contains("stretch_time"));

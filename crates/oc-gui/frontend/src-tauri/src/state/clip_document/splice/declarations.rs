@@ -11,7 +11,9 @@ use oc_dsl::authored::{
 };
 use std::ops::Range;
 
+mod arrangement;
 mod partition;
+pub(crate) use arrangement::arrangement_patches;
 pub(crate) use partition::{header_updates, partition};
 mod labels;
 pub(crate) use labels::{labels, track_metadata};
@@ -242,6 +244,35 @@ pub(crate) fn append_placement(
         return render_splices(source, vec![patch]);
     }
     splice_track(source, &old, new, row)
+}
+
+pub(crate) fn appended_placement_patches(
+    old: &OwnedEditSession,
+    new: &Document<'_>,
+) -> Result<Vec<Patch>, Issue> {
+    let canonical = new.source.text;
+    let mut edits = Vec::new();
+    for (row, (before, after)) in old
+        .project()
+        .tracks
+        .iter()
+        .zip(&new.project.tracks)
+        .enumerate()
+    {
+        let added = after
+            .placements
+            .get(before.placements.len()..)
+            .ok_or_else(missing)?;
+        if let [first, ..] = added {
+            let parent = old.track_block(row).ok_or_else(missing)?;
+            let first = line(new, first.id.0)?;
+            let last = line(new, added.last().ok_or_else(missing)?.id.0)?;
+            let indent = margin(canonical, first).len();
+            let block = &canonical[first.span.start() - indent..end(last)];
+            edits.push(insert(old.text(), &parent, block, indent)?);
+        }
+    }
+    Ok(edits)
 }
 
 pub(crate) fn append_definitions(
@@ -605,16 +636,42 @@ pub(crate) fn isolate(
     index: usize,
 ) -> Result<String, Issue> {
     let source = old.source.text;
+    let (row, _) = placed(&old.project, index)?;
+    let slot = index
+        - old.project.tracks[..row]
+            .iter()
+            .map(|track| track.placements.len())
+            .sum::<usize>();
+    let output = render_splices(source, isolation_patches(old, new, row, slot)?)?;
+    append_definitions(
+        output,
+        new,
+        new.project.presets.len(),
+        old.project.clips.len(),
+        false,
+    )
+}
+
+pub(crate) fn isolation_patches(
+    old: &Document<'_>,
+    new: &Document<'_>,
+    row: usize,
+    slot: usize,
+) -> Result<Vec<Patch>, Issue> {
     let canonical = new.source.text;
-    let (_, original) = selected(old, index)?;
-    let (_, updated) = selected(new, index)?;
+    let placement = |doc: &Document<'_>| {
+        doc.project
+            .tracks
+            .get(row)
+            .and_then(|track| track.placements.get(slot))
+            .map(|placement| placement.id.0)
+            .ok_or_else(missing)
+    };
+    let original = line(old, placement(old)?)?;
+    let updated = line(new, placement(new)?)?;
     let (name, _) = original.placement_tokens().ok_or_else(missing)?;
     let (replacement, _) = updated.placement_tokens().ok_or_else(missing)?;
     let mut changes = vec![(name, canonical[replacement].to_owned())];
     dependencies(old, new, &mut changes)?;
-    let mut output = render_splices(source, changes)?;
-    let clip = line(new, new.project.clips.last().ok_or_else(missing)?.id.0)?;
-    let nl = newline(source);
-    append_canonical_block(&mut output, &canonical[clip.span.start()..end(clip)], nl)?;
-    Ok(output)
+    Ok(changes)
 }

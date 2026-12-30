@@ -43,6 +43,25 @@ to the same document revision. The native command validates each edit and
 records the history change. The frontend reconciles published subtrees before
 updating the timeline and editor. See [Desktop edit publications](components/oc-gui.md#desktop-edit-publications).
 
+For a structural edit, resolve every source selector on the checked base.
+Use the existing declaration index for a local replacement or a supported
+single-block insertion or removal. If the index cannot establish a safe
+boundary, validate the candidate with the full reader. Keep the exact
+source ranges with the candidate only while the reader still matches the
+installed snapshot. A changed byte offset alone does not identify an owner.
+
+On turn Rewind, match the recorded owner identity and content before
+applying the inverse. To restore a deleted declaration, check its surviving
+neighbors and the insertion gap. Replay the selected edits in reverse on a
+private candidate, then check its references and playback before publishing.
+If another edit now depends on a removed owner, leave both the project and
+the conversation intact.
+
+Use the placement clock for range edits. Split at pass boundaries when a
+single offset would shift a later repeat. A whole-bar clock change maps
+meter by bar and tempo by musical position. Check the downstream join on
+the resulting clock. Ordinary transfers leave the destination clock in place.
+
 Native close and quit handlers try the document lock without waiting.
 A busy document goes through the same panel decision as unsaved edits.
 Preparation, discard and exit approval can wait on the blocking pool.

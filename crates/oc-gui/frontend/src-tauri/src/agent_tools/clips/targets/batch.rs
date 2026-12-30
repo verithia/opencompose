@@ -10,14 +10,16 @@ use crate::{
     tool_registry::arguments::within_json_budget,
 };
 
-fn scope() -> Issue {
+mod arrangement;
+
+pub(super) fn scope() -> Issue {
     Issue::refusal(
         "clip.scope",
         "Select a whole declaration, or replace the event rows of one instrument in an onset range or placement pass.",
     )
 }
 
-fn owner(
+pub(super) fn owner(
     document: &ClipDocument,
     source: &str,
     target: &crate::state::clip_document::selector::ResolvedSelector<'_>,
@@ -56,6 +58,13 @@ fn owner(
         id: target.id,
         slot,
     })
+}
+
+pub(super) fn removal_range(source: &str, bytes: Range<usize>) -> Range<usize> {
+    let start = bytes.start;
+    let indent = source[..start].rsplit('\n').next().unwrap_or_default();
+    let end = splice::declaration_range(source, bytes, indent).end;
+    start - indent.len()..end
 }
 
 fn form_replacement(owner: authored::FormOwner, text: &str, source: &str) -> Result<String, Issue> {
@@ -103,8 +112,66 @@ fn replacement_header(slot: Slot, text: &str) -> Result<(), Issue> {
 pub(in crate::agent_tools::clips) struct Batch {
     pub candidate: Option<Candidate>,
     pub created: Vec<Hit>,
+    pub created_total: usize,
     pub transform_count: usize,
     pub macro_results: Vec<crate::commands::MacroLearnResult>,
+}
+
+impl Batch {
+    pub(in crate::agent_tools::clips) fn staged(
+        candidate: Candidate,
+        name: &str,
+    ) -> Result<Self, Issue> {
+        let preset =
+            &candidate.document.project.presets[candidate.document.named_preset_slot(name)?];
+        let hit = Hit::new("preset", preset.id.0, &preset.name, 0);
+        Ok(Self {
+            candidate: Some(candidate),
+            created: vec![hit],
+            created_total: 1,
+            transform_count: 0,
+            macro_results: Vec::new(),
+        })
+    }
+}
+
+pub(in crate::agent_tools::clips) fn finish_preset_unique(
+    mut candidate: Candidate,
+    name: &str,
+    changes: &[DeclarationChange],
+    media: Option<&crate::commands::shared::ProjectMedia>,
+) -> Result<Batch, Issue> {
+    let unsupported = || {
+        Issue::refusal(
+            "clip.preset_unique",
+            "Follow make_preset_unique with at most one randomize_preset or macro_learn operation on the new preset.",
+        )
+    };
+    let ([DeclarationChange::RandomizePreset { selector, .. }]
+    | [DeclarationChange::MacroLearn { selector, .. }]) = changes
+    else {
+        return Err(unsupported());
+    };
+    let target = Selector::parse(selector)?.resolve(&candidate.document)?;
+    let slot = candidate.document.named_preset_slot(name)?;
+    if !matches!(target.root, ResolvedRoot::Preset(index) if index == slot)
+        || target.range.is_some()
+    {
+        return Err(unsupported());
+    }
+    let staged = declarations(&candidate.document, &candidate.source, changes, media)?;
+    if let Some(mut edited) = staged.candidate {
+        edited.warnings.extend(
+            candidate
+                .warnings
+                .into_iter()
+                .filter(|warning| warning.code == "clip.preset_automation_lost"),
+        );
+        candidate = edited;
+    }
+    let mut result = Batch::staged(candidate, name)?;
+    result.macro_results = staged.macro_results;
+    Ok(result)
 }
 
 fn overlapping() -> Issue {
@@ -159,18 +226,33 @@ pub(in crate::agent_tools::clips) fn declarations(
     changes: &[DeclarationChange],
     media: Option<&crate::commands::shared::ProjectMedia>,
 ) -> Result<Batch, Issue> {
+    if changes.iter().any(DeclarationChange::is_arrangement) {
+        return arrangement::stage(document, source, changes);
+    }
     let mut macro_results = Vec::new();
     let mut owners: Vec<(usize, EditRegion)> = Vec::with_capacity(changes.len());
     let mut orders = Vec::new();
     let mut form = Vec::new();
-    let mut insertions = Vec::new();
+    let mut insertions = std::collections::BTreeMap::<usize, Vec<&str>>::new();
     let mut transforms = Vec::new();
     for (index, change) in changes.iter().enumerate() {
         let region = match change {
+            DeclarationChange::MoveRange { .. }
+            | DeclarationChange::DuplicateRange { .. }
+            | DeclarationChange::InsertBars { .. }
+            | DeclarationChange::DeleteBars { .. } => {
+                unreachable!("arrangement changes are staged above")
+            }
             DeclarationChange::CopyPreset { .. } => {
                 return Err(Issue::refusal(
                     "clip.copy_preset",
                     "Use copy_preset alone in its own batch.",
+                ));
+            }
+            DeclarationChange::MakePresetUnique { .. } => {
+                return Err(Issue::refusal(
+                    "clip.preset_unique",
+                    "The batch must start with one make_preset_unique operation.",
                 ));
             }
             DeclarationChange::Consolidate { .. } | DeclarationChange::Bounce { .. } => {
@@ -205,7 +287,7 @@ pub(in crate::agent_tools::clips) fn declarations(
                 owner(document, source, &target)?
             }
             DeclarationChange::Replace { selector, .. }
-            | DeclarationChange::Remove { selector } => {
+            | DeclarationChange::Remove { selector, .. } => {
                 let target = Selector::parse(selector)?.resolve(document)?;
                 if let DeclarationChange::Replace { make_unique, .. } = change {
                     if range_write::is_local(&target) {
@@ -250,8 +332,12 @@ pub(in crate::agent_tools::clips) fn declarations(
                 transforms.push(change);
                 continue;
             }
-            DeclarationChange::Insert { dsl } => {
-                insertions.push(dsl.as_str());
+            DeclarationChange::Insert { dsl, after, .. } => {
+                let at = match after {
+                    Some(selector) => super::witness::insert_after(document, source, selector)?,
+                    None => source.len(),
+                };
+                insertions.entry(at).or_default().push(dsl.as_str());
                 continue;
             }
         };
@@ -384,15 +470,17 @@ pub(in crate::agent_tools::clips) fn declarations(
                 edits.extend(patches);
                 macro_results.push(result);
             }
-            DeclarationChange::Remove { .. } => edits.push((region.bytes, String::new())),
+            DeclarationChange::Remove { .. } => {
+                edits.push((removal_range(source, region.bytes), String::new()));
+            }
             _ => unreachable!("only whole declarations have an owner here"),
         }
     }
-    // Normalize the additions together so generated names cannot collide
-    // across the individual insert operations.
+    // Normalize additions at the same anchor together. Materialized names
+    // from an earlier anchor also reserve their place in this batch.
     let mut blocks = String::new();
-    if !insertions.is_empty() {
-        let snippet = insertions
+    for (at, snippets) in insertions {
+        let snippet = snippets
             .into_iter()
             .map(insertion_text)
             .collect::<Result<Vec<_>, _>>()?
@@ -407,7 +495,14 @@ pub(in crate::agent_tools::clips) fn declarations(
                 .chain(pending.iter().map(|clip| clip.name.as_str())),
         )
         .map_err(|d| Issue::from(d).located(&snippet))?;
-        blocks = normalized.source;
+        if at == source.len() {
+            blocks = normalized.source;
+        } else {
+            edits.push((
+                at..at,
+                insertion_block(&source[..at], &normalized.source, *eol),
+            ));
+        }
         pending.extend(normalized.declarations);
     }
     let appended = merge_declarations(blocks, &pending)?;
@@ -421,6 +516,7 @@ pub(in crate::agent_tools::clips) fn declarations(
         return Ok(Batch {
             candidate: None,
             created: Vec::new(),
+            created_total: 0,
             transform_count,
             macro_results,
         });
@@ -475,11 +571,12 @@ pub(in crate::agent_tools::clips) fn declarations(
             .as_ref()
             .map_or(&document.project, |(project, _)| project);
         let mut starts = HashMap::new();
-        let readback = splice::batch_readback(source, prior, edits, |span, offset| {
-            if let Some(binding) = replacements.remove(span) {
-                starts.insert(offset, binding);
-            }
-        })?;
+        let (readback, ranges) =
+            splice::batch_readback_with_ranges(source, prior, edits, |span, offset| {
+                if let Some(binding) = replacements.remove(span) {
+                    starts.insert(offset, binding);
+                }
+            })?;
         let locate = |parsed: &authored::Document<'_>| {
             let mut anchors = Vec::with_capacity(starts.len());
             if starts.is_empty() {
@@ -502,12 +599,13 @@ pub(in crate::agent_tools::clips) fn declarations(
             }
             Ok(anchors)
         };
-        let candidate = match readback {
+        let mut candidate = match readback {
             splice::BatchReadback::Indexed(reader) => {
                 Candidate::read_replacement(reader, base, document.session.as_deref(), locate)
             }
             splice::BatchReadback::Text(text) => Candidate::parse_batch(text, base, locate),
         }?;
+        candidate.retain_structural_ranges(prior, ranges);
         validate_form(&document.project, &candidate.document.project)?;
         if let Some((_, guard)) = ordered_base {
             guard.check(&candidate.document.project)?;
@@ -587,6 +685,7 @@ fn checked_receipt(
     }
     Ok(Batch {
         candidate: Some(candidate),
+        created_total: created.len(),
         created,
         transform_count,
         macro_results,
@@ -630,6 +729,8 @@ fn mixed_insert_batch_tracks_both_receivers_and_rejects_intersecting_owners() {
     let changes = [
         order(),
         DeclarationChange::Insert {
+            after: None,
+            declaration_base: None,
             dsl: "@bus new_return".into(),
         },
     ];
@@ -646,6 +747,7 @@ fn mixed_insert_batch_tracks_both_receivers_and_rejects_intersecting_owners() {
     let conflict = [
         order(),
         DeclarationChange::Remove {
+            declaration_base: None,
             selector: "bus(b)".into(),
         },
     ];
@@ -666,12 +768,14 @@ fn mixed_insert_removal_checks_surviving_receivers_in_the_final_document() {
     let route = |target: &str| DeclarationChange::Replace {
         make_unique: false,
         event_base: None,
+        declaration_base: None,
         selector: "bus(key)".into(),
         dsl: format!("@bus key | routes: [{target}]"),
     };
     let lane = |target: &str| DeclarationChange::Replace {
         make_unique: false,
         event_base: None,
+        declaration_base: None,
         selector: "clip(lane)".into(),
         dsl: format!("@clip lane | automation: {target}, length: 4q\n  @0 60%"),
     };
@@ -935,19 +1039,24 @@ fn replacements_follow_spliced_starts_when_neighbors_leave_or_names_swap() {
         DeclarationChange::Replace {
             make_unique: false,
             event_base: None,
+            declaration_base: None,
             selector: "track(Blue)".into(),
             dsl: "@track Red".into(),
         },
         DeclarationChange::Remove {
+            declaration_base: None,
             selector: "track(Discard)".into(),
         },
         DeclarationChange::Replace {
             make_unique: false,
             event_base: None,
+            declaration_base: None,
             selector: "track(Red)".into(),
             dsl: "@track Blue".into(),
         },
         DeclarationChange::Insert {
+            after: None,
+            declaration_base: None,
             dsl: "@track Extra".into(),
         },
     ];
@@ -1005,6 +1114,7 @@ fn local_declaration_batch_parses_only_edited_owners_at_scale() {
             dsl: format!("@bus {name} | vol: -12dB"),
             make_unique: false,
             event_base: None,
+            declaration_base: None,
         });
         let work = oc_dsl::probe::scope();
         let next = declarations(&original.document, &source, &changes[..edit_count], None)
@@ -1053,6 +1163,7 @@ fn onset_replace_keeps_other_voices_held_notes_and_raw_comments() {
             dsl: fragment.into(),
             make_unique: false,
             event_base: None,
+            declaration_base: None,
         };
         declarations(&base.document, source, &[change], None)
     };
@@ -1101,4 +1212,94 @@ fn onset_replace_keeps_other_voices_held_notes_and_raw_comments() {
     }
     assert!(apply(select, "@track escaped").is_err());
     assert!(apply(select, "@1q C4 q // payload comment").is_err());
+}
+
+#[test]
+fn structural_layout_reads_only_the_edited_declarations_as_the_project_grows() {
+    use crate::{
+        commands::{DocumentBase, install_clip_project},
+        state::{AppState, UndoEdit, UndoScope},
+    };
+    use authored::lowering::ScoreDelta;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Work {
+        parsed_bytes: usize,
+        parses: usize,
+        lowerings: usize,
+        invalidations: usize,
+        patch_bytes: usize,
+    }
+    fn run(unrelated: usize) -> [Work; 3] {
+        let mut source = String::from(concat!(
+            "@preset tone | source: builtin, plugin: \"builtin.open_synth\"\r\n",
+            "@clip phrase | length: 4q\r\n  - voice | preset: tone\r\n    @0q C4 q\r\n",
+            "@track anchor\r\n",
+            "@track old\r\n  clip: phrase [0q - 4q]\r\n",
+            "@track rename\r\n  clip: phrase [0q - 4q]\r\n",
+        ));
+        for row in 0..unrelated {
+            source.push_str(&format!(
+                "@track extra_{row}\r\n  clip: phrase [0q - 4q]\r\n"
+            ));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new();
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        install_clip_project(
+            &mut inner,
+            dir.path().join("Structural scope.ocp"),
+            Candidate::parse(source).unwrap(),
+            true,
+        )
+        .unwrap();
+        [
+            serde_json::json!({"op":"insert","after":"track(anchor)","dsl":"@track added\n  clip: phrase [0q - 4q]"}),
+            serde_json::json!({"op":"remove","selector":"track(old)"}),
+            serde_json::json!({"op":"replace","selector":"track(rename)","dsl":"@track renamed\n  clip: phrase [0q - 4q]"}),
+        ].map(|change| {
+            let change = serde_json::from_value(change).unwrap();
+            let current = inner.authored.as_ref().unwrap();
+            let base = DocumentBase::capture(&inner);
+            let work = oc_dsl::probe::scope();
+            let next = declarations(current, &inner.dsl_source, &[change], None)
+                .unwrap().candidate.unwrap();
+            let counts = work.counts();
+            let parsed_bytes = work.parsed_bytes();
+            drop(work);
+            let cold = Candidate::parse_edit(next.source.to_string(), &current.project).unwrap();
+            assert_eq!(authored::serialize(&next.document.project), authored::serialize(&cold.document.project));
+            let rebuilt = next.document.project.clone().prepare_playback().unwrap();
+            assert!(next.prepared_score() == &rebuilt, "indexed lowerings differ");
+            assert_eq!(next.document.project.tracks.last().unwrap().id, current.project.tracks.last().unwrap().id);
+            let delta = ScoreDelta::between(&inner.project, next.prepared_score());
+            assert!(!delta.global, "{delta:?}");
+            let invalidations = delta.added.len() + delta.removed.len() + delta.changed.len()
+                + delta.mix.len() + delta.chains.len();
+            let previous = inner.commit_playable_clip(
+                next, UndoEdit::new("Edit declaration", UndoScope::Project), base.revision, None, PartialEq::eq,
+            ).unwrap().unwrap();
+            let patch_bytes = previous.source_edits_for(base, &inner).unwrap().iter()
+                .map(|(old, new)| old.len() + new.len()).sum();
+            Work { parsed_bytes, parses: counts.parses, lowerings: counts.lowerings, invalidations, patch_bytes }
+        })
+    }
+    let small = run(16);
+    let large = run(160);
+    if oc_dsl::probe::ENABLED {
+        assert_eq!(small, large);
+        assert!(
+            small[0].parsed_bytes > 0 && small[0].parsed_bytes < 128,
+            "{small:?}"
+        );
+        assert_eq!(small[1].parsed_bytes, 0, "{small:?}");
+        assert!(small[2].parsed_bytes < 128, "{small:?}");
+        assert!(
+            small
+                .iter()
+                .all(|work| work.invalidations <= 2 && work.patch_bytes < 200),
+            "{small:?}"
+        );
+    }
 }

@@ -1,7 +1,11 @@
 use super::*;
 
+mod arrangement;
 mod isolation;
 mod takes;
+pub use arrangement::{
+    ArrangementEdit, ArrangementPlan, ArrangementRange, RangeTransfer, TransferKind,
+};
 pub use isolation::{IsolatedPlacement, PlacementIsolation};
 pub use takes::TakeRegion;
 

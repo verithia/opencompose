@@ -499,6 +499,8 @@ fn declarations(
         },
     );
     let mut changes = vec![Change::Insert {
+        after: None,
+        declaration_base: None,
         dsl: authored::serialize_clip(&snippet, 0).map_err(Issue::from)?,
     }];
     let new_track = if mode == Mode::Consolidate {
@@ -506,10 +508,12 @@ fn declarations(
         changes.push(Change::Replace {
             make_unique: false,
             event_base: None,
+            declaration_base: None,
             selector: format!("placement({})", intervals[0].placement.0),
             dsl: line.trim().to_owned(),
         });
         changes.extend(intervals.iter().skip(1).map(|p| Change::Remove {
+            declaration_base: None,
             selector: format!("placement({})", p.placement.0),
         }));
         None
@@ -525,6 +529,8 @@ fn declarations(
             .into(),
         );
         changes.push(Change::Insert {
+            after: None,
+            declaration_base: None,
             dsl: authored::serialize_track(&snippet, 0).map_err(Issue::from)?,
         });
         for item in intervals {
@@ -534,6 +540,7 @@ fn declarations(
             changes.push(Change::Replace {
                 make_unique: false,
                 event_base: None,
+                declaration_base: None,
                 selector: format!("placement({})", item.placement.0),
                 dsl: dsl.trim().to_owned(),
             });

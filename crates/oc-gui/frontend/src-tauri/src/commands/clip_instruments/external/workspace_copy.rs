@@ -17,6 +17,7 @@ use oc_synth::{
     sampler,
     synth::{self, document::PatchDocument},
 };
+use sha2::{Digest, Sha256};
 
 mod hosted;
 
@@ -31,7 +32,87 @@ pub(crate) struct PreparedCopy {
     pub(crate) asset_count: usize,
     pub(crate) plugin_dependencies_unverified: bool,
     pub(crate) changes: Vec<DeclarationChange>,
+    pub(crate) preset: PresetDefinition,
     pub(crate) media: Option<HandoffMedia>,
+}
+
+#[derive(Default)]
+pub(crate) struct CopyOptions<'a> {
+    pub(crate) source_sha256: Option<&'a str>,
+    pub(crate) keep_destination_effects: bool,
+}
+
+struct WorkspaceSource {
+    path: PathBuf,
+    project: Project,
+    source_sha256: String,
+    pin: fs::File,
+}
+
+#[derive(Serialize)]
+pub(crate) struct WorkspaceCatalog {
+    source_project: String,
+    source_sha256: String,
+    presets: Vec<WorkspacePreset>,
+    total: usize,
+    next_offset: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct WorkspacePreset {
+    name: String,
+    kind: &'static str,
+    effect_count: usize,
+}
+
+pub(crate) fn workspace_catalog(
+    workspace: &Path,
+    media: &ProjectMedia,
+    source_project: &str,
+    source_sha256: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> Result<WorkspaceCatalog, Issue> {
+    let source = read_project(workspace, media, source_project, source_sha256)?;
+    let mut presets = Vec::new();
+    let path_bytes = serde_json::to_vec(source_project)
+        .map_err(|_| project_refusal())?
+        .len();
+    let mut bytes = crate::ai::agent_loop::wire::MAX_SENT_CHARS.saturating_sub(path_bytes + 512);
+    if bytes <= 128 {
+        return Err(project_refusal());
+    }
+    // Use preset ordinals for paging so a bounded response stays stable under
+    // the source witness, including names too long to import.
+    let mut next = offset;
+    for preset in source.project.presets.iter().skip(offset) {
+        if preset.name.len() <= MAX_PRESET_NAME_BYTES {
+            let (kind, _) = plan::preset_kind_and_detail(preset);
+            let item = WorkspacePreset {
+                name: preset.name.clone(),
+                kind,
+                effect_count: preset.effects.iter().map(|group| group.chain.len()).sum(),
+            };
+            let len = serde_json::to_vec(&item)
+                .map_err(|_| project_refusal())?
+                .len()
+                + 1;
+            if presets.len() >= limit || len > bytes {
+                break;
+            }
+            bytes -= len;
+            presets.push(item);
+        }
+        next += 1;
+    }
+    let total = source.project.presets.len();
+    Ok(WorkspaceCatalog {
+        source_project: source_project.to_owned(),
+        source_sha256: source.source_sha256,
+        presets,
+        total,
+        next_offset: (next > offset && next < total).then_some(next),
+    })
 }
 
 pub(crate) fn prepare_copy(
@@ -41,36 +122,13 @@ pub(crate) fn prepare_copy(
     source_project: &str,
     name: &str,
     dry_run: bool,
+    options: CopyOptions<'_>,
 ) -> Result<PreparedCopy, Issue> {
     if name.len() > MAX_PRESET_NAME_BYTES {
         return Err(name_refusal());
     }
-    let source = portable_path(source_project).map_err(|_| project_refusal())?;
-    if !source
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("ocp"))
-        || media.path.as_ref() == Some(&workspace.join(&source))
-    {
-        return Err(project_refusal());
-    }
-    if !workspace.is_absolute() || workspace.canonicalize().ok().as_deref() != Some(workspace) {
-        return Err(project_refusal());
-    }
-    let pin = open_directory_handle(workspace).ok_or_else(project_refusal)?;
-    let limits = SourceLimits::default();
-    let bytes = BoundedRegularFile::open_beneath_directory(
-        workspace,
-        &pin,
-        &source,
-        limits.max_source_bytes(),
-    )
-    .and_then(BoundedRegularFile::read_with_handle)
-    .map_err(|_| project_refusal())?
-    .0;
-    let source_project = authored::parse_bytes(&bytes, limits)
-        .map_err(|_| project_refusal())?
-        .project;
-    let mut preset = find_preset(&source_project, name)?.clone();
+    let source = read_project(workspace, media, source_project, options.source_sha256)?;
+    let mut preset = find_preset(&source.project, name)?.clone();
     if document.named_preset_slot(name).is_ok() {
         for suffix in 2..=document.project.presets.len() + 1 {
             let candidate = format!("{name} {suffix}");
@@ -84,10 +142,10 @@ pub(crate) fn prepare_copy(
         return Err(name_refusal());
     }
     let name = HandoffMedia::preset_directory().map_err(|_| publication_refusal())?;
-    let source_dir = source.parent().ok_or_else(project_refusal)?;
+    let source_dir = source.path.parent().ok_or_else(project_refusal)?;
     let mut package = Package {
         workspace,
-        pin,
+        pin: source.pin,
         name,
         bytes: 0,
         state_bytes_checked: 0,
@@ -95,9 +153,12 @@ pub(crate) fn prepare_copy(
         assets: HashMap::new(),
         files: Vec::new(),
     };
+    if options.keep_destination_effects {
+        preset.effects.clear();
+    }
     package.rewrite_preset(&mut preset, source_dir)?;
     let dsl =
-        authored::serialize_preset(&source_project, &preset).map_err(|_| project_refusal())?;
+        authored::serialize_preset(&source.project, &preset).map_err(|_| project_refusal())?;
     let asset_count = package.files.len();
     let staged = if asset_count == 0 {
         None
@@ -111,13 +172,60 @@ pub(crate) fn prepare_copy(
         )
     };
     Ok(PreparedCopy {
-        preset_name: preset.name,
+        preset_name: preset.name.clone(),
         asset_count,
         plugin_dependencies_unverified: package.plugin_dependencies_unverified,
         changes: vec![DeclarationChange::Insert {
             dsl: dsl.trim().to_owned(),
+            after: None,
+            declaration_base: None,
         }],
+        preset,
         media: staged,
+    })
+}
+
+fn read_project(
+    workspace: &Path,
+    media: &ProjectMedia,
+    source_project: &str,
+    expected_sha256: Option<&str>,
+) -> Result<WorkspaceSource, Issue> {
+    let path = portable_path(source_project).map_err(|_| project_refusal())?;
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ocp"))
+        || media.path.as_ref() == Some(&workspace.join(&path))
+        || !workspace.is_absolute()
+        || workspace.canonicalize().ok().as_deref() != Some(workspace)
+    {
+        return Err(project_refusal());
+    }
+    let pin = open_directory_handle(workspace).ok_or_else(project_refusal)?;
+    let limits = SourceLimits::default();
+    let (bytes, _) = BoundedRegularFile::open_beneath_directory(
+        workspace,
+        &pin,
+        &path,
+        limits.max_source_bytes(),
+    )
+    .and_then(BoundedRegularFile::read_with_handle)
+    .map_err(|_| project_refusal())?;
+    let source_sha256 = format!("{:x}", Sha256::digest(&bytes));
+    if expected_sha256.is_some_and(|expected| expected != source_sha256) {
+        return Err(Issue::refusal(
+            "clip.external_stale",
+            "The source project changed. Query its presets again.",
+        ));
+    }
+    let project = authored::parse_bytes(&bytes, limits)
+        .map_err(|_| project_refusal())?
+        .project;
+    Ok(WorkspaceSource {
+        path,
+        project,
+        source_sha256,
+        pin,
     })
 }
 
@@ -573,14 +681,22 @@ mod tests {
     fn preset_copy_dry_run_renames_and_leaves_no_media() {
         with_projects(|root, document, media, _| {
             provision_sfz(root);
-            let copy =
-                prepare_copy(root, document, media, "source/preset.ocp", "10", true).unwrap();
+            let copy = prepare_copy(
+                root,
+                document,
+                media,
+                "source/preset.ocp",
+                "10",
+                true,
+                CopyOptions::default(),
+            )
+            .unwrap();
             assert!(copy.media.is_none());
             assert_eq!(copy.preset_name, "10 3");
             assert_eq!(copy.asset_count, 2);
             assert!(!copy.plugin_dependencies_unverified);
             assert!(!root.join("media").exists());
-            let [DeclarationChange::Insert { dsl }] = copy.changes.as_slice() else {
+            let [DeclarationChange::Insert { dsl, .. }] = copy.changes.as_slice() else {
                 panic!("Expected one preset insertion.");
             };
             let project = authored::parse(dsl).unwrap();
@@ -594,9 +710,17 @@ mod tests {
     fn rejected_staged_preset_copy_withdraws_its_files_and_new_directories() {
         with_projects(|root, document, media, inner| {
             provision_sfz(root);
-            let copy =
-                prepare_copy(root, document, media, "source/preset.ocp", "10", false).unwrap();
-            let [DeclarationChange::Insert { dsl }] = copy.changes.as_slice() else {
+            let copy = prepare_copy(
+                root,
+                document,
+                media,
+                "source/preset.ocp",
+                "10",
+                false,
+                CopyOptions::default(),
+            )
+            .unwrap();
+            let [DeclarationChange::Insert { dsl, .. }] = copy.changes.as_slice() else {
                 panic!("Expected one preset insertion.");
             };
             let project = authored::parse(dsl).unwrap();
@@ -623,9 +747,17 @@ mod tests {
     fn changed_staged_resource_refuses_publication_and_preserves_other_writer() {
         with_projects(|root, document, media, inner| {
             provision_sfz(root);
-            let copy =
-                prepare_copy(root, document, media, "source/preset.ocp", "10", false).unwrap();
-            let [DeclarationChange::Insert { dsl }] = copy.changes.as_slice() else {
+            let copy = prepare_copy(
+                root,
+                document,
+                media,
+                "source/preset.ocp",
+                "10",
+                false,
+                CopyOptions::default(),
+            )
+            .unwrap();
+            let [DeclarationChange::Insert { dsl, .. }] = copy.changes.as_slice() else {
                 panic!("Expected one preset insertion.");
             };
             let project = authored::parse(dsl).unwrap();
@@ -664,7 +796,18 @@ mod tests {
                 "../preset.ocp",
                 absolute.to_str().unwrap(),
             ] {
-                assert!(prepare_copy(root, document, media, unsafe_source, "10", false).is_err());
+                assert!(
+                    prepare_copy(
+                        root,
+                        document,
+                        media,
+                        unsafe_source,
+                        "10",
+                        false,
+                        CopyOptions::default()
+                    )
+                    .is_err()
+                );
             }
 
             let sample = source.join("tones/low notes/C 4.wav");
@@ -672,9 +815,17 @@ mod tests {
             let outside_sample = isolated.path().join("secret.wav");
             fs::write(&outside_sample, b"external material").unwrap();
             symlink(&outside_sample, &sample).unwrap();
-            let failure = prepare_copy(root, document, media, "source/preset.ocp", "10", false)
-                .err()
-                .unwrap();
+            let failure = prepare_copy(
+                root,
+                document,
+                media,
+                "source/preset.ocp",
+                "10",
+                false,
+                CopyOptions::default(),
+            )
+            .err()
+            .unwrap();
             assert_eq!(failure.code, "clip.external_asset");
             assert!(!root.join("media").exists());
 
@@ -682,10 +833,17 @@ mod tests {
             fs::write(&sample, b"local sample").unwrap();
             symlink(isolated.path(), root.join("media")).unwrap();
             for dry_run in [false, true] {
-                let failure =
-                    prepare_copy(root, document, media, "source/preset.ocp", "10", dry_run)
-                        .err()
-                        .unwrap();
+                let failure = prepare_copy(
+                    root,
+                    document,
+                    media,
+                    "source/preset.ocp",
+                    "10",
+                    dry_run,
+                    CopyOptions::default(),
+                )
+                .err()
+                .unwrap();
                 assert_eq!(failure.code, "clip.external_copy");
             }
             assert_eq!(fs::read_dir(isolated.path()).unwrap().count(), 2);

@@ -9,10 +9,12 @@ use oc_dsl::{
 use std::ops::Range;
 
 mod declarations;
+pub(crate) use declarations::arrangement_patches;
 pub(crate) use declarations::{
-    MixOwner, append_definitions, append_placement, bus_mute_patch, copy_control_targets,
-    declaration_range, header_updates, insert_track, isolate, labels, mix_patch, mix_property,
-    partition, remove_bus, remove_preset, track_metadata,
+    MixOwner, append_definitions, append_placement, appended_placement_patches, bus_mute_patch,
+    copy_control_targets, declaration_range, header_updates, insert_track, isolate,
+    isolation_patches, labels, mix_patch, mix_property, partition, remove_bus, remove_preset,
+    track_metadata,
 };
 pub(super) use declarations::{
     edit_local_placement, grow_placement, move_local_placement, move_placement, trim_placement,
@@ -59,9 +61,18 @@ pub(crate) fn render_splices(
 pub(crate) fn render_splices_at(
     source: &str,
     mut changes: Vec<(Range<usize>, String)>,
-    mut placed: impl FnMut(&Range<usize>, usize),
+    placed: impl FnMut(&Range<usize>, usize),
 ) -> Result<String, Issue> {
     let len = normalize(source, &mut changes)?;
+    Ok(render_normalized(source, changes, len, placed))
+}
+
+fn render_normalized(
+    source: &str,
+    changes: Vec<(Range<usize>, String)>,
+    len: usize,
+    mut placed: impl FnMut(&Range<usize>, usize),
+) -> String {
     let mut out = String::with_capacity(len);
     let mut cursor = 0;
     for (span, text) in changes {
@@ -71,7 +82,7 @@ pub(crate) fn render_splices_at(
         cursor = span.end;
     }
     out.push_str(&source[cursor..]);
-    Ok(out)
+    out
 }
 
 pub(crate) enum BatchReadback {
@@ -79,29 +90,35 @@ pub(crate) enum BatchReadback {
     Text(String),
 }
 
-/// Keep a splice within its own declaration even when a sibling edit is
-/// far away. A changed declaration layout still needs a fresh read.
-pub(crate) fn batch_readback(
+/// Return the exact ranges consumed and produced by the normalized splices.
+pub(crate) fn batch_readback_with_ranges(
     source: &str,
     reader: Option<&OwnedEditSession>,
     mut changes: Vec<(Range<usize>, String)>,
     mut placed: impl FnMut(&Range<usize>, usize),
-) -> Result<BatchReadback, Issue> {
-    normalize(source, &mut changes)?;
+) -> Result<(BatchReadback, Vec<SourceEdit>), Issue> {
+    let len = normalize(source, &mut changes)?;
+    let mut ranges = Vec::new();
     let mut old = 0;
     let mut new = 0;
     for (range, text) in &changes {
         new += range.start - old;
         placed(range, new);
+        if source[range.clone()] != *text && changes.len() <= MAX_TEXT_EDITS {
+            ranges.push((range.clone(), new..new + text.len()));
+        }
         new += text.len();
         old = range.end;
     }
     if let Some(reader) = reader
         && let Some(refreshed) = refresh_batch(source, reader, &changes)
     {
-        return Ok(BatchReadback::Indexed(refreshed));
+        return Ok((BatchReadback::Indexed(refreshed), ranges));
     }
-    Ok(BatchReadback::Text(render_splices(source, changes)?))
+    Ok((
+        BatchReadback::Text(render_normalized(source, changes, len, |_, _| {})),
+        ranges,
+    ))
 }
 
 fn refresh_batch(
@@ -109,6 +126,12 @@ fn refresh_batch(
     reader: &OwnedEditSession,
     changes: &[(Range<usize>, String)],
 ) -> Option<OwnedEditSession> {
+    if let [(span, text)] = changes
+        && (span.is_empty() || text.is_empty())
+        && let Some(refreshed) = reader.refresh_layout(span.clone(), text)
+    {
+        return Some(refreshed);
+    }
     let mut groups: Vec<(Range<usize>, String)> = Vec::new();
     let mut end = 0;
     for (range, text) in changes {

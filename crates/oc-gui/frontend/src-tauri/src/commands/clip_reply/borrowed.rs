@@ -216,6 +216,7 @@ impl EditReply {
         Self {
             snapshot,
             edit_patch: patch,
+            warnings: Vec::new(),
         }
     }
 
@@ -255,6 +256,7 @@ impl EditReply {
         Self {
             snapshot,
             edit_patch: Some(patch),
+            warnings: Vec::new(),
         }
     }
 }

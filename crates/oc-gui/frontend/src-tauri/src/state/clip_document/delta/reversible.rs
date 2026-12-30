@@ -1,7 +1,7 @@
 //! The authored journal stores each line and each typed change once per side.
 use super::*;
 use oc_dsl::authored::DeclarationOwner;
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::OnceLock};
 
 pub(super) const HEADER: &[u8] = b"OC-CLIP\x05";
 
@@ -103,6 +103,21 @@ impl Anchor {
         })
     }
 
+    fn identity(self) -> Self {
+        match self {
+            Self::Clip { id, .. } => Self::Clip { slot: 0, id },
+            Self::Track { id, .. } => Self::Track { slot: 0, id },
+            Self::Bus { id, .. } => Self::Bus { slot: 0, id },
+            Self::Preset { id, .. } => Self::Preset { slot: 0, id },
+            Self::Group { id, .. } => Self::Group { slot: 0, id },
+            Self::Section { name, .. } => Self::Section { slot: 0, name },
+            Self::Marker { name, .. } => Self::Marker { slot: 0, name },
+            Self::Source { name, .. } => Self::Source { slot: 0, name },
+            Self::Link { name, .. } => Self::Link { slot: 0, name },
+            other => other,
+        }
+    }
+
     fn span(
         self,
         project: &Project,
@@ -134,6 +149,7 @@ pub(super) struct AnchoredSpan {
 pub(super) struct Anchors {
     ordered: Vec<AnchoredSpan>,
     slots: HashMap<Anchor, usize>,
+    identities: OnceLock<HashMap<Anchor, Option<usize>>>,
 }
 
 impl Anchors {
@@ -152,11 +168,44 @@ impl Anchors {
             .enumerate()
             .map(|(i, entry)| (entry.anchor, i))
             .collect();
-        Self { ordered, slots }
+        Self {
+            ordered,
+            slots,
+            identities: OnceLock::new(),
+        }
     }
 
     fn lookup(&self, anchor: Anchor) -> Option<Range<usize>> {
         Some(self.ordered.get(*self.slots.get(&anchor)?)?.span.clone())
+    }
+
+    fn locate(&self, anchor: Anchor) -> Option<usize> {
+        let identities = self.identities.get_or_init(|| {
+            let mut identities = HashMap::with_capacity(self.ordered.len());
+            for (i, entry) in self.ordered.iter().enumerate() {
+                identities
+                    .entry(entry.anchor.identity())
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(i));
+            }
+            identities
+        });
+        identities.get(&anchor.identity()).copied().flatten()
+    }
+
+    fn gap(&self, source: &str, at: usize) -> Option<Gap> {
+        let right = self.ordered.partition_point(|entry| entry.span.start < at);
+        let left = right.checked_sub(1).and_then(|i| self.ordered.get(i));
+        let next = self.ordered.get(right);
+        let left = left.map(|entry| entry.anchor);
+        let end = next.map_or(source.len(), |entry| entry.span.start);
+        let tail = source.get(at..end)?;
+        Some(Gap {
+            left,
+            right: next.map(|entry| entry.anchor),
+            distance: tail.len(),
+            tail: Sha256::digest(tail.as_bytes()).into(),
+        })
     }
 
     fn containing(&self, range: &Range<usize>, len: usize) -> AnchoredSpan {
@@ -181,11 +230,52 @@ impl Anchors {
 }
 
 #[derive(Deserialize, Serialize)]
+struct Gap {
+    left: Option<Anchor>,
+    right: Option<Anchor>,
+    distance: usize,
+    tail: Stamp,
+}
+
+impl Gap {
+    fn position(&self, anchors: &Anchors, source: &str) -> Option<usize> {
+        // Saving an implicit version may install its header ahead of the
+        // first declaration. Its grammar was checked by the typed witness.
+        let first = usize::from(
+            anchors
+                .ordered
+                .first()
+                .is_some_and(|entry| entry.anchor == Anchor::Version),
+        );
+        let left = self
+            .left
+            .map_or(Some(first), |left| anchors.locate(left)?.checked_add(1))?;
+        let right = self
+            .right
+            .map_or(Some(anchors.ordered.len()), |right| anchors.locate(right))?;
+        if left != right {
+            return None;
+        }
+        let end = anchors
+            .ordered
+            .get(right)
+            .map_or(source.len(), |entry| entry.span.start);
+        let start = end.checked_sub(self.distance)?;
+        let tail = source.get(start..end)?;
+        let stamp: Stamp = Sha256::digest(tail.as_bytes()).into();
+        (stamp == self.tail && (start == 0 || source.as_bytes().get(start - 1) == Some(&b'\n')))
+            .then_some(start)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct LineSide<T> {
     anchor: Anchor,
     offset: usize,
     lines: T,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gap: Option<Gap>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -366,6 +456,8 @@ pub(super) struct Record<T, P> {
     description: ChangeSet,
     scope: Option<ScopeProof>,
     isolation: Option<IsolationProof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rewind: Option<RewindPlan>,
 }
 
 pub(super) fn encode<'a, P: Serialize>(
@@ -375,13 +467,14 @@ pub(super) fn encode<'a, P: Serialize>(
     groups: impl IntoIterator<Item = (AnchoredSpan, AnchoredSpan, &'a [SourceEdit])>,
     header: &[u8],
     anchors: Option<(&Anchors, &Anchors)>,
+    rewind: Option<RewindPlan>,
 ) -> Result<Vec<u8>> {
     let mut hunks = Vec::new();
     let local = header == LOCAL_REVERSIBLE_HEADER;
     for (old, new, edits) in groups {
         let mut remaining = edits;
         for (a, b) in line_edits(text.0, text.1, edits, &old.span, &new.span)? {
-            let side = |range: Range<usize>, anchor: &AnchoredSpan, source: &'a str| {
+            let side = |range: Range<usize>, anchor: &AnchoredSpan, source: &'a str, gap| {
                 Ok::<_, String>(LineSide {
                     anchor: anchor.anchor,
                     offset: match anchor.anchor {
@@ -389,6 +482,7 @@ pub(super) fn encode<'a, P: Serialize>(
                         _ => range.start.checked_sub(anchor.span.start).ok_or(INVALID)?,
                     },
                     lines: source.get(range).ok_or(INVALID)?,
+                    gap,
                 })
             };
             let (old, new) = match anchors {
@@ -419,7 +513,14 @@ pub(super) fn encode<'a, P: Serialize>(
                 remaining = &remaining[count..];
             }
             hunks.push(LineHunk {
-                sides: Sides::new(side(a, &old, text.0)?, side(b, &new, text.1)?),
+                sides: {
+                    let gap = if rewind.is_some() && b.is_empty() {
+                        anchors.and_then(|(_, layout)| layout.gap(text.1, b.start))
+                    } else {
+                        None
+                    };
+                    Sides::new(side(a, &old, text.0, None)?, side(b, &new, text.1, gap)?)
+                },
                 edits: offsets,
             });
         }
@@ -430,6 +531,17 @@ pub(super) fn encode<'a, P: Serialize>(
     if hunks.len() > MAX_TEXT_EDITS {
         return Err(INVALID.into());
     }
+    let rewind = rewind.filter(|_| {
+        !hunks.is_empty()
+            && hunks.iter().all(|hunk| {
+                let side = &hunk.sides.after;
+                if side.lines.is_empty() {
+                    side.gap.is_some()
+                } else {
+                    !matches!(side.anchor, Anchor::Document | Anchor::End)
+                }
+            })
+    });
     let record = Record {
         from: forward.from,
         to: forward.to,
@@ -438,6 +550,7 @@ pub(super) fn encode<'a, P: Serialize>(
         description: forward.description,
         scope: forward.scope,
         isolation: forward.isolation,
+        rewind,
     };
     let data = compressed::encode_value(&record, limits()).map_err(|error| error.to_string())?;
     let mut bytes = Vec::with_capacity(header.len() + data.len());
@@ -596,6 +709,51 @@ impl<P> Record<String, P> {
 
     pub(super) fn isolation(&self) -> Option<IsolationProof> {
         self.isolation
+    }
+}
+
+impl Record<String, ProjectEdit> {
+    pub(super) fn can_rewind(&self) -> bool {
+        self.rewind.is_some()
+    }
+
+    pub(super) fn rewind(
+        self,
+        project: &Project,
+        source: &str,
+        reader: &OwnedEditSession,
+    ) -> std::result::Result<(Project, Vec<TextEdit<String>>), ReplayError> {
+        let plan = self.rewind.ok_or(INVALID)?;
+        let anchors = Anchors::new(project, reader);
+        let edits = self
+            .text
+            .into_iter()
+            .map(|hunk| {
+                let expected = hunk.sides.after;
+                let start = if expected.lines.is_empty() {
+                    expected
+                        .gap
+                        .as_ref()
+                        .and_then(|gap| gap.position(&anchors, source))
+                } else {
+                    anchors.locate(expected.anchor).and_then(|i| {
+                        let span = &anchors.ordered[i].span;
+                        let start = span.start.checked_add(expected.offset)?;
+                        let end = start.checked_add(expected.lines.len())?;
+                        (end <= span.end && source.get(start..end) == Some(expected.lines.as_str()))
+                            .then_some(start)
+                    })
+                }
+                .ok_or(ReplayError::BaseChanged)?;
+                Ok(TextEdit {
+                    start,
+                    removed: expected.lines.len(),
+                    insert: hunk.sides.before.lines,
+                })
+            })
+            .collect::<std::result::Result<_, ReplayError>>()?;
+        let next = self.project.before.rewind(project, plan)?;
+        Ok((next, edits))
     }
 }
 

@@ -1,6 +1,7 @@
 //! Add an instrument, inspect/replace presets safely, copy from another
 //! project, and manage project presets.
 pub(crate) mod external;
+pub(crate) mod isolate;
 mod manage;
 pub(crate) mod plan;
 mod replace;

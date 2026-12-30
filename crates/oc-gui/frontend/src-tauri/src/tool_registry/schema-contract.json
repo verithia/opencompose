@@ -10,7 +10,7 @@
     "name": "system_capabilities"
   },
   {
-    "description": "Read placement intervals or local event DSL by selector. For preset_check use clip(name).instrument(part) and preset=preset(name). Use the returned document_start, revision and content_epoch for edits and subsequent pages.",
+    "description": "Read placement intervals or local DSL by selector. Use declaration for an owner and its edit guards, or preset_library for a workspace project. For preset_check use clip(name).instrument(part) and preset=preset(name). Use the returned document_start, revision and content_epoch for edits and subsequent pages.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -42,8 +42,10 @@
             "overview",
             "placements",
             "events",
+            "declaration",
             "unused_clips",
             "preset_check",
+            "preset_library",
             "form"
           ],
           "type": "string"
@@ -60,6 +62,14 @@
         "selector": {
           "description": "For example track(Keys).range(5:1,7:1,overlap) or placement(first).pass(2).instrument(voice). Selection uses [start,end) and defaults to onset. Use project with unused_clips or form. For one form declaration use header, section(name) or marker(name).",
           "type": "string"
+        },
+        "source_project": {
+          "description": "Only for preset_library. Choose a workspace-relative .ocp file.",
+          "type": "string"
+        },
+        "source_sha256": {
+          "description": "Only for preset_library. Echo the source_sha256 from the first page on later reads.",
+          "type": "string"
         }
       },
       "required": [
@@ -71,7 +81,7 @@
     "name": "query"
   },
   {
-    "description": "Transform notes or set, insert and delete automation points. For one Undo and final validation use op=batch, selector=project. Combine insert (top-level DSL), remove (whole owner), replace (whole owner or one instrument onset range using clip-local DSL rows), move_effect/remove_effect (one-based slots, once per chain), comp_take (choose a recorded pass over a track range), and sample_settings/transform_notes/transform_points (selector and changes). Set make_unique on operations needing placement isolation. For a guarded local batch, echo event_base on every operation. Use randomize_preset or macro_learn on OpenSynth presets. Use copy_preset alone for another workspace project. Use one consolidate or bounce change alone to print whole placements to project media. Preview with dry_run.",
+    "description": "Transform notes or set, insert and delete automation points. For one Undo and final validation use op=batch, selector=project. Combine insert (top-level DSL), remove (whole owner), replace (whole owner or one instrument onset range using clip-local DSL rows), move_effect/remove_effect (one-based slots, once per chain), comp_take (choose a recorded pass over a track range), and sample_settings/transform_notes/transform_points (selector and changes). Set make_unique on operations needing placement isolation. For a guarded batch, echo the event or declaration guard on each entry. Use move_range or duplicate_range for exact slices and insert_bars or delete_bars for whole bars. Use randomize_preset or macro_learn on OpenSynth presets. Use make_preset_unique for a private sound. Use copy_preset alone to copy or bind from another workspace project. Use one consolidate or bounce change alone to print whole placements to project media. Preview with dry_run.",
     "inputSchema": {
       "additionalProperties": false,
       "definitions": {
@@ -539,7 +549,7 @@
       },
       "properties": {
         "changes": {
-          "description": "Transform all matched events or use op=batch with selector=project for up to 16 disjoint declaration and event operations. Put isolation and event witnesses on individual operations.",
+          "description": "Transform all matched events or use op=batch with selector=project for up to 16 disjoint declaration and event operations. Put isolation and witnesses on individual operations.",
           "items": {
             "oneOf": [
               {
@@ -950,18 +960,162 @@
               },
               {
                 "additionalProperties": false,
-                "description": "Copy one preset by name from a workspace-relative OCP file, including supported dependencies. Use alone.",
+                "description": "Move exact placement intersections to an exact project position. A track source can specify to_track.",
                 "properties": {
+                  "at": {
+                    "type": "string"
+                  },
+                  "make_unique": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "op": {
+                    "enum": [
+                      "move_range"
+                    ],
+                    "type": "string"
+                  },
+                  "selector": {
+                    "type": "string"
+                  },
+                  "to_track": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "at",
+                  "op",
+                  "selector"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Copy exact placement intersections as references to the same definitions. A track source can specify to_track.",
+                "properties": {
+                  "at": {
+                    "type": "string"
+                  },
+                  "make_unique": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "op": {
+                    "enum": [
+                      "duplicate_range"
+                    ],
+                    "type": "string"
+                  },
+                  "selector": {
+                    "type": "string"
+                  },
+                  "to_track": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "at",
+                  "op",
+                  "selector"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Insert blank whole bars on every track. The project selector supplies the bar count and optional tempo and meter to carry.",
+                "properties": {
+                  "at": {
+                    "type": "string"
+                  },
+                  "carry_clock": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "make_unique": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "op": {
+                    "enum": [
+                      "insert_bars"
+                    ],
+                    "type": "string"
+                  },
+                  "selector": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "at",
+                  "op",
+                  "selector"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Delete complete bars across every track. Carry_clock removes the interior tempo and meter and restores the downstream clock at the join.",
+                "properties": {
+                  "carry_clock": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "make_unique": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "op": {
+                    "enum": [
+                      "delete_bars"
+                    ],
+                    "type": "string"
+                  },
+                  "selector": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op",
+                  "selector"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Copy a preset and its resources from a workspace-relative .ocp file. With selector, also bind it to one instrument and supply source_sha256 from preset_library. Use alone.",
+                "properties": {
+                  "make_unique": {
+                    "default": false,
+                    "type": "boolean"
+                  },
                   "op": {
                     "enum": [
                       "copy_preset"
                     ],
                     "type": "string"
                   },
+                  "pad_map": {
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "default": {},
+                    "type": "object"
+                  },
                   "preset": {
                     "type": "string"
                   },
+                  "replace_effects": {
+                    "default": false,
+                    "description": "Replace destination host inserts with the source preset's inserts. By default a bind keeps the existing host inserts.",
+                    "type": "boolean"
+                  },
+                  "selector": {
+                    "type": "string"
+                  },
                   "source_project": {
+                    "type": "string"
+                  },
+                  "source_sha256": {
                     "type": "string"
                   }
                 },
@@ -969,6 +1123,39 @@
                   "op",
                   "preset",
                   "source_project"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Copy a preset and rebind one whole clip or placement instrument. Use make_unique to authorize isolation of a reused placement.",
+                "properties": {
+                  "copy_automation": {
+                    "default": false,
+                    "description": "Copy and retarget its preset automation clips and placements.",
+                    "type": "boolean"
+                  },
+                  "make_unique": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "op": {
+                    "enum": [
+                      "make_preset_unique"
+                    ],
+                    "type": "string"
+                  },
+                  "selector": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "op",
+                  "selector"
                 ],
                 "type": "object"
               },
@@ -1175,6 +1362,10 @@
                 "additionalProperties": false,
                 "description": "Replace a whole declaration or write event rows with explicit clip-local positions to an onset range on one instrument or placement pass.",
                 "properties": {
+                  "declaration_base": {
+                    "description": "For a whole declaration, echo declaration_base from a declaration query.",
+                    "type": "string"
+                  },
                   "dsl": {
                     "type": "string"
                   },
@@ -1206,6 +1397,14 @@
               {
                 "additionalProperties": false,
                 "properties": {
+                  "after": {
+                    "description": "Insert after this top-level selector. Without an anchor, append to the project.",
+                    "type": "string"
+                  },
+                  "declaration_base": {
+                    "description": "Echo insert_base from the declaration query for the after selector.",
+                    "type": "string"
+                  },
                   "dsl": {
                     "type": "string"
                   },
@@ -1225,6 +1424,10 @@
               {
                 "additionalProperties": false,
                 "properties": {
+                  "declaration_base": {
+                    "description": "Echo declaration_base from a declaration query.",
+                    "type": "string"
+                  },
                   "op": {
                     "enum": [
                       "remove"

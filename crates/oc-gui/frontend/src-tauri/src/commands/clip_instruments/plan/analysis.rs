@@ -99,6 +99,12 @@ pub(super) enum Candidates<'a> {
     Single(Option<&'a str>),
 }
 
+#[derive(Default)]
+pub(super) struct BindingPolicy {
+    pub(super) preserve_local: bool,
+    pub(super) allow_inherited_automation_loss: bool,
+}
+
 pub(super) struct Analysis<'a> {
     current_name: &'a str,
     current_id: PresetId,
@@ -137,6 +143,14 @@ impl<'a> Analysis<'a> {
     }
 
     pub(super) fn compare(&self, candidate: Candidate<'_>) -> ReplacementImpact {
+        self.compare_bindings(candidate, BindingPolicy::default())
+    }
+
+    pub(super) fn compare_bindings(
+        &self,
+        candidate: Candidate<'_>,
+        policy: BindingPolicy,
+    ) -> ReplacementImpact {
         work!(comparisons);
         let mut impact = ReplacementImpact {
             status: ReplacementStatus::Compatible,
@@ -149,34 +163,40 @@ impl<'a> Analysis<'a> {
                 != matches!(candidate.source, PresetSource::Kit { .. }),
             has_aux_outputs: self.has_aux_outputs,
             has_aux_effects: self.has_aux_effects || aux_effects(candidate.effects),
-            has_automation: self.project.local.automation,
-            has_control_links: self.project.local.control_links,
+            has_automation: self.project.local.automation || self.project.inherited.automation,
+            has_control_links: self.project.local.control_links
+                || self.project.inherited.control_links,
             has_incoming_sidechains: self.project.incoming_sidechains,
         };
-        if let Some(preset) = candidate
+        let candidate_controls = candidate
             .name
-            .and_then(|name| self.project.presets.get(name))
-        {
+            .and_then(|name| self.project.presets.get(name));
+        if let Some(preset) = candidate_controls {
             impact.has_automation |= preset.controls.automation;
             impact.has_control_links |= preset.controls.control_links;
         }
+
+        let blocked_automation = (!policy.preserve_local && self.project.local.automation)
+            || (!policy.allow_inherited_automation_loss && self.project.inherited.automation)
+            || candidate_controls.is_some_and(|preset| preset.controls.automation);
+        let blocked_links = (!policy.preserve_local && self.project.local.control_links)
+            || self.project.inherited.control_links
+            || candidate_controls.is_some_and(|preset| preset.controls.control_links);
+        let blocked_sidechains = !policy.preserve_local && impact.has_incoming_sidechains;
 
         if candidate.id == Some(self.current_id) || candidate.name == Some(self.current_name) {
             impact.status = ReplacementStatus::Current;
             impact.reason = Some("Currently assigned preset.".into());
             impact.family_change = false;
-        } else if impact.has_automation
-            || impact.has_control_links
-            || impact.has_incoming_sidechains
-        {
+        } else if blocked_automation || blocked_links || blocked_sidechains {
             let mut parts = Vec::new();
-            if impact.has_automation {
+            if blocked_automation {
                 parts.push("automation");
             }
-            if impact.has_control_links {
+            if blocked_links {
                 parts.push("control links");
             }
-            if impact.has_incoming_sidechains {
+            if blocked_sidechains {
                 parts.push("incoming sidechains");
             }
             impact.status = ReplacementStatus::Bound;
@@ -241,6 +261,7 @@ struct PresetFacts {
 #[derive(Default)]
 struct ProjectFacts<'a> {
     local: ControlFacts,
+    inherited: ControlFacts,
     incoming_sidechains: bool,
     presets: HashMap<&'a str, PresetFacts>,
 }
@@ -267,14 +288,15 @@ impl<'a> ProjectFacts<'a> {
             work!(control_targets);
             if let Some(flags) = facts.control_target(&target.target, clip, part, candidates) {
                 flags.control_links = true;
-                if !catalog {
-                    break;
-                }
             }
         }
         facts.incoming_sidechains = project.buses.iter().any(|bus| matches_incoming(&bus.mix));
         for definition in project.clips.iter() {
-            if !catalog && facts.local.automation && facts.incoming_sidechains {
+            if !catalog
+                && facts.local.automation
+                && facts.inherited.automation
+                && facts.incoming_sidechains
+            {
                 break;
             }
             work!(definitions);
@@ -320,7 +342,7 @@ impl<'a> ProjectFacts<'a> {
             return if name == part.preset
                 || matches!(candidates, Candidates::Single(Some(candidate)) if name == candidate)
             {
-                Some(&mut self.local)
+                Some(&mut self.inherited)
             } else if matches!(candidates, Candidates::Catalog) {
                 Some(&mut self.presets.entry(name).or_default().controls)
             } else {

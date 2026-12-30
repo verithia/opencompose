@@ -2,6 +2,7 @@
 //! single automation target cannot be split across independent definitions.
 use super::super::rename::address_symbol;
 use super::*;
+mod preset_automation;
 
 fn dependency(value: Dependency) -> EditError {
     EditError::Dependency(Box::new(value))
@@ -85,6 +86,7 @@ impl Project {
         &mut self,
         id: InstrumentId,
         name: &str,
+        copy_automation: bool,
         ids: &mut Ids,
     ) -> Result<()> {
         self.check_preset_name(name)?;
@@ -95,41 +97,37 @@ impl Project {
                     .instruments
                     .iter()
                     .find(|d| d.id == id)
-                    .map(|d| (c.name.clone(), d.clone())),
+                    .map(|d| (c.id, d.preset.clone())),
                 _ => None,
             })
             .ok_or(EditError::Target)?;
         let copy = self
             .presets
             .iter()
-            .find(|p| p.name == entry.preset)
+            .find(|p| p.name == entry)
             .ok_or(EditError::Target)?;
         ids.reserve(copy)?;
+        ids.reserve(&name)?;
         let mut copy = PresetDefinition::clone(copy);
-        let local=self.definitions().any(|c|matches!(&c.content,ClipContent::Automation(a) if matches!(&a.target,Address::ClipParameter{clip:n,instrument,..} if *n==clip && *instrument==entry.name)));
-        for c in self.definitions() {
-            if let ClipContent::Automation(a) = &c.content
-                && a.target.preset_name() == Some(&entry.preset)
-                && !(local && matches!(a.target, Address::PresetParameter { .. }))
-            {
-                return Err(dependency(Dependency::Automation(c.id)));
-            }
-        }
-        self.copy_links(&entry.preset, name, preset_symbol, ids)?;
         copy.id = PresetId(ids.next()?);
         name.clone_into(&mut copy.name);
         for e in copy.effects.iter_mut().flat_map(|g| &mut g.chain) {
             e.id = EffectId(ids.next()?);
         }
         self.presets.push(copy.into());
-        for c in self.definitions_mut() {
-            let owns = matches!(&c.content, ClipContent::Instrument(i) if i.instruments.iter().any(|d| d.id == id));
-            if owns
-                && let ClipContent::Instrument(i) = &mut c.make_mut().content
-                && let Some(d) = i.instruments.iter_mut().find(|d| d.id == id)
-            {
-                name.clone_into(&mut d.preset);
-            }
+        let ClipContent::Instrument(score) =
+            &mut self.definition_mut(clip).ok_or(EditError::Target)?.content
+        else {
+            return Err(EditError::Target);
+        };
+        let part = score
+            .instruments
+            .iter_mut()
+            .find(|part| part.id == id)
+            .ok_or(EditError::Target)?;
+        name.clone_into(&mut part.preset);
+        if copy_automation {
+            self.copy_preset_automation(&entry, name, ids)?;
         }
         Ok(())
     }

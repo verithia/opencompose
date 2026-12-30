@@ -64,12 +64,7 @@ impl PreparedClock {
 
     /// Resolve the project origin, repeat period, and exclusive end once.
     pub fn placement_span(&self, placement: &Placement) -> Result<PlacementSpan> {
-        let (start, period, total) = self.0.span(placement)?;
-        Ok(PlacementSpan {
-            start,
-            period,
-            end: start.checked_add(total)?,
-        })
+        self.0.placement_span(placement)
     }
 
     /// Resolve a single repeat without expanding its predecessors.
@@ -205,6 +200,15 @@ pub struct PlacementPass {
 pub(super) struct Clock(pub ProjectClock);
 pub(super) type Window = PlacementPass;
 impl Clock {
+    pub(super) fn placement_span(&self, placement: &Placement) -> Result<PlacementSpan> {
+        let (start, period, total) = self.span(placement)?;
+        Ok(PlacementSpan {
+            start,
+            period,
+            end: start.checked_add(total)?,
+        })
+    }
+
     pub fn new(properties: &ProjectProperties) -> Result<Self> {
         ProjectClock::new(properties)
             .map(Self)

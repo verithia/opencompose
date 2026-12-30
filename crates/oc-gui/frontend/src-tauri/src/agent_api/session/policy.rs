@@ -380,7 +380,7 @@ pub(super) fn check(
                         Some("expected_revision".to_owned()),
                     )
                 })?;
-                if expected != revision && !(id == ToolId::ClipEdit && expected < revision && crate::commands::clip_local::has_event_base(&args)) {
+                if expected != revision && !(id == ToolId::ClipEdit && expected < revision && crate::commands::clip_local::has_query_base(&args)) {
                     return Err(fail(Error::Stale));
                 }
             }

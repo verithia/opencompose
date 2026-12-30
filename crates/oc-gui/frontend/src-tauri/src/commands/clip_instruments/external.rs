@@ -15,7 +15,7 @@ use std::{
 };
 
 mod workspace_copy;
-pub(crate) use workspace_copy::prepare_copy;
+pub(crate) use workspace_copy::{CopyOptions, prepare_copy, workspace_catalog};
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ExternalAsset {
@@ -461,17 +461,20 @@ pub(super) fn stage_external_preset(
 }
 
 fn find_preset<'a>(project: &'a Project, name: &str) -> Result<&'a PresetDefinition, Issue> {
-    project
-        .presets
-        .iter()
-        .find(|preset| preset.name == name)
-        .map(|preset| &**preset)
-        .ok_or_else(|| {
-            Issue::refusal(
-                "clip.external_preset",
-                "The selected preset was not found in the external project.",
-            )
-        })
+    let mut matches = project.presets.iter().filter(|preset| preset.name == name);
+    let preset = matches.next().ok_or_else(|| {
+        Issue::refusal(
+            "clip.external_preset",
+            "The selected preset was not found in the external project.",
+        )
+    })?;
+    if matches.next().is_some() {
+        return Err(Issue::refusal(
+            "clip.external_preset",
+            "The external project contains more than one preset with that name.",
+        ));
+    }
+    Ok(preset)
 }
 
 pub(super) async fn list_presets(path: String) -> Result<ExternalProjectCatalog, Issue> {

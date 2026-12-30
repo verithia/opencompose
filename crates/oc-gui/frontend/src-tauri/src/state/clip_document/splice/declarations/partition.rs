@@ -58,6 +58,7 @@ pub(crate) fn header_updates(
     }
     for (key, changed) in [
         ("loop", before.loop_length != after.loop_length),
+        ("offset", before.offset != after.offset),
         ("fade_in", before.fades.fade_in != after.fades.fade_in),
         ("fade_out", before.fades.fade_out != after.fades.fade_out),
         (

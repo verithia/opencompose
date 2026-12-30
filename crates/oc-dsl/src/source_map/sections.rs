@@ -93,6 +93,42 @@ impl Sections {
         })
     }
 
+    /// Insert or remove a complete declaration section at a line boundary.
+    pub(crate) fn splice_block(
+        &self,
+        index: usize,
+        remove: bool,
+        replacement: Option<Self>,
+        limits: SourceLimits,
+    ) -> Option<Self> {
+        let slot = index + 1;
+        let mut parts = self.parts.clone();
+        let mut points = self.points;
+        let mut comments = self.comments;
+        if remove {
+            let previous = parts.get(slot)?;
+            points = points.checked_sub(previous.points.len())?;
+            comments = comments.checked_sub(previous.comments.len())?;
+            parts.remove(slot);
+        }
+        if let Some(next) = replacement {
+            let [preamble, declaration] = next.parts.as_slice() else {
+                return None;
+            };
+            if preamble.len != 0 || slot > parts.len() {
+                return None;
+            }
+            points = points.checked_add(declaration.points.len())?;
+            comments = comments.checked_add(declaration.comments.len())?;
+            parts.insert(slot, Arc::clone(declaration));
+        }
+        (points <= limits.max_index_entries).then_some(Self {
+            parts,
+            points,
+            comments,
+        })
+    }
+
     pub(crate) fn comment_count(&self) -> usize {
         self.comments
     }

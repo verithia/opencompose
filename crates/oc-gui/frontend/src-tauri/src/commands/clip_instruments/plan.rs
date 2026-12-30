@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod analysis;
 pub(crate) use analysis::ProjectView;
-use analysis::{Analysis, Candidate, Candidates};
+use analysis::{Analysis, BindingPolicy, Candidate, Candidates};
 
 #[cfg(test)]
 mod tests;
@@ -134,6 +134,59 @@ pub(crate) fn inspect_existing_replacement(
     candidate: &PresetDefinition,
 ) -> ReplacementImpact {
     inspect_candidate(project, clip, part, old, candidate.into())
+}
+
+pub(super) fn inspect_imported_replacement(
+    project: &Project,
+    clip: &ClipDefinition,
+    part: &InstrumentDefinition,
+    old: &PresetDefinition,
+    new: &PresetDefinition,
+    keep_host_effects: bool,
+) -> ReplacementImpact {
+    let preserve_local = keep_host_effects
+        && match (&old.source, &new.source) {
+            (
+                PresetSource::Device {
+                    kind: a,
+                    plugin: a_plugin,
+                    ..
+                },
+                PresetSource::Device {
+                    kind: b,
+                    plugin: b_plugin,
+                    ..
+                },
+            ) => a == b && a_plugin == b_plugin,
+            (PresetSource::Kit { .. }, PresetSource::Kit { .. }) => true,
+            _ => false,
+        };
+    let candidate = Candidate {
+        id: None,
+        ..new.into()
+    };
+    let project = ProjectView::from(project);
+    Analysis::new(
+        &project,
+        clip,
+        part,
+        old,
+        Candidates::Single(Some(&new.name)),
+    )
+    .map(|analysis| {
+        analysis.compare_bindings(
+            candidate,
+            BindingPolicy {
+                preserve_local,
+                allow_inherited_automation_loss: true,
+            },
+        )
+    })
+    .unwrap_or_else(|| ReplacementImpact {
+        status: ReplacementStatus::Incompatible,
+        reason: Some("Selected clip is not an instrument clip.".into()),
+        ..ReplacementImpact::compatible()
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -418,7 +418,7 @@ fn execute<'a>(
         }
         if expected != Some(inner.revision)
             && !(id == ToolId::ClipEdit
-                && crate::commands::clip_local::has_event_base(args)
+                && crate::commands::clip_local::has_query_base(args)
                 && expected.is_some_and(|base| base < inner.revision))
         {
             return Err(Issue::refusal(
@@ -520,6 +520,48 @@ fn execute<'a>(
         use crate::commands::clip_local::{QueryArgs, QueryOp};
         let request = QueryArgs::decode(args).map_err(invalid)?;
         inspect::selection::check_base(ClipStamp::capture(&inner), &request)?;
+        if matches!(request.op, QueryOp::PresetLibrary) {
+            let offset = request.offset.unwrap_or_default();
+            let limit = request.limit.unwrap_or(24);
+            let source = request.source_project.as_deref().filter(|_| {
+                request.selector == "project" && request.cursor.is_none() && request.preset.is_none()
+                    && !request.resolved && (1..=64).contains(&limit)
+                    && (offset == 0 || request.source_sha256.is_some())
+            }).ok_or_else(|| Issue::refusal(
+                "clip.arguments",
+                "Choose a workspace project with source_project and selector=project. For another page, echo source_sha256 and next_offset as offset.",
+            ))?;
+            let stamp = ClipStamp::capture(&inner);
+            let workspace =
+                crate::commands::scoped_workspace(&inner, None).ok_or_else(preset_workspace)?;
+            let media = crate::commands::shared::ProjectMedia::capture(&inner);
+            drop(inner);
+            let catalog = crate::commands::clip_instruments::external::workspace_catalog(
+                &workspace,
+                &media,
+                source,
+                request.source_sha256.as_deref(),
+                offset,
+                limit,
+            )?;
+            let mut reply = json!(catalog);
+            reply["ok"] = json!(true);
+            reply["document_start"] = json!(stamp.document_start);
+            reply["revision"] = json!(stamp.revision);
+            reply["content_epoch"] = json!(stamp.epoch);
+            let inner = state.lock_inner();
+            stamp.current(&inner)?;
+            if crate::commands::scoped_workspace(&inner, None).as_deref() != Some(&workspace) {
+                return Err(preset_workspace());
+            }
+            return Ok(reply.into());
+        }
+        if request.source_project.is_some() || request.source_sha256.is_some() {
+            return Err(Issue::refusal(
+                "clip.arguments",
+                "Only preset_library accepts source_project or source_sha256.",
+            ));
+        }
         if matches!(request.op, QueryOp::PresetCheck) {
             let Some(preset) = request.preset.as_deref().filter(|_| {
                 request.cursor.is_none()
@@ -591,6 +633,8 @@ fn execute<'a>(
     let mut variation_seeds = Vec::new();
     let mut macro_results = Vec::new();
     let mut copied_preset = None;
+    let mut preset_copy_workspace = None;
+    let mut preset_route_facts = None;
     let mut transform = None;
     let mut declaration_count = None;
     let mut transform_count = None;
@@ -683,7 +727,7 @@ fn execute<'a>(
             variation_seeds = request.variation_seeds();
             // A query witness allows a re-resolution only on this installation.
             // Stage checks the entire matched set before touching any owner.
-            if !crate::commands::clip_local::has_event_base(args)
+            if !crate::commands::clip_local::has_query_base(args)
                 || request.document_start != input.stamp.document_start
                 || request.expected_content_epoch > input.stamp.epoch
             {
@@ -700,33 +744,65 @@ fn execute<'a>(
                     &input.source,
                     request.expected_revision.0 != input.stamp.revision
                         || request.expected_content_epoch != input.stamp.epoch,
+                    |selector, stamp, expected, insert, stale| {
+                        targets::check_declaration_base(
+                            &input.document,
+                            &input.source,
+                            selector,
+                            stamp,
+                            expected,
+                            insert,
+                            stale,
+                        )
+                    },
                 )?;
-                let expanded;
-                let changes = if let [
-                    crate::commands::clip_local::DeclarationChange::CopyPreset {
+                use crate::commands::{
+                    clip_instruments::{external, isolate},
+                    clip_local::DeclarationChange,
+                };
+                let batch = if let [
+                    DeclarationChange::CopyPreset {
                         source_project,
                         preset,
+                        selector,
+                        source_sha256,
+                        make_unique,
+                        pad_map,
+                        replace_effects,
                     },
                 ] = changes
                 {
-                    let workspace = {
+                    if (selector.is_some() && source_sha256.is_none())
+                        || (selector.is_none()
+                            && (*make_unique || !pad_map.is_empty() || *replace_effects))
+                    {
+                        return Err(Issue::refusal(
+                            "clip.arguments",
+                            "For copy-and-bind, supply an instrument selector and source_sha256 from preset_library.",
+                        ));
+                    }
+                    let (workspace, facts) = {
                         let current = state.lock_inner();
                         input.current(&current)?;
-                        crate::commands::scoped_workspace(&current, None)
+                        (
+                            crate::commands::scoped_workspace(&current, None)
+                                .ok_or_else(preset_workspace)?,
+                            crate::state::clip_document::RouteFactsRead::capture(&current),
+                        )
                     };
-                    let prepared = crate::commands::clip_instruments::external::prepare_copy(
-                        workspace.as_deref().ok_or_else(|| {
-                            Issue::refusal(
-                                "clip.workspace",
-                                "Open a workspace before copying a preset.",
-                            )
-                        })?,
+                    let prepared = external::prepare_copy(
+                        &workspace,
                         &input.document,
                         media.as_ref().unwrap(),
                         source_project,
                         preset,
                         request.dry_run,
+                        external::CopyOptions {
+                            source_sha256: source_sha256.as_deref(),
+                            keep_destination_effects: selector.is_some() && !replace_effects,
+                        },
                     )?;
+                    preset_copy_workspace = Some(workspace);
                     copied_preset = Some(CopiedPreset {
                         name: prepared.preset_name,
                         asset_count: prepared.asset_count,
@@ -735,8 +811,59 @@ fn execute<'a>(
                             .then_some(true),
                     });
                     staged_media = prepared.media;
-                    expanded = prepared.changes;
-                    expanded.as_slice()
+                    if let Some(selector) = selector {
+                        let candidate = isolate::bind_imported(
+                            &input.document,
+                            &input.source,
+                            prepared.preset,
+                            isolate::BindOptions {
+                                selector,
+                                make_unique: *make_unique,
+                                pad_map,
+                                replace_effects: *replace_effects,
+                            },
+                            facts.capabilities(),
+                        )?;
+                        preset_route_facts = Some(facts);
+                        targets::Batch::staged(candidate, &copied_preset.as_ref().unwrap().name)?
+                    } else {
+                        targets::declarations(
+                            &input.document,
+                            &input.source,
+                            &prepared.changes,
+                            media.as_ref(),
+                        )?
+                    }
+                } else if let [
+                    DeclarationChange::MakePresetUnique {
+                        selector,
+                        name,
+                        make_unique,
+                        copy_automation,
+                    },
+                    rest @ ..,
+                ] = changes
+                {
+                    let facts = {
+                        let inner = state.lock_inner();
+                        input.current(&inner)?;
+                        crate::state::clip_document::RouteFactsRead::capture(&inner)
+                    };
+                    let candidate = isolate::make_unique(
+                        &input.document,
+                        &input.source,
+                        selector,
+                        name,
+                        *make_unique,
+                        *copy_automation,
+                        facts.capabilities(),
+                    )?;
+                    preset_route_facts = Some(facts);
+                    if rest.is_empty() {
+                        targets::Batch::staged(candidate, name)?
+                    } else {
+                        targets::finish_preset_unique(candidate, name, rest, media.as_ref())?
+                    }
                 } else if let Some(prepared) = crate::commands::clip_print::prepare(
                     state,
                     &input.document,
@@ -747,13 +874,15 @@ fn execute<'a>(
                 )? {
                     staged_media = prepared.media;
                     print = Some(prepared.receipt);
-                    expanded = prepared.changes;
-                    expanded.as_slice()
+                    targets::declarations(
+                        &input.document,
+                        &input.source,
+                        &prepared.changes,
+                        media.as_ref(),
+                    )?
                 } else {
-                    changes
+                    targets::declarations(&input.document, &input.source, changes, media.as_ref())?
                 };
-                let batch =
-                    targets::declarations(&input.document, &input.source, changes, media.as_ref())?;
                 if let Some(gap) = batch
                     .candidate
                     .as_ref()
@@ -765,7 +894,7 @@ fn execute<'a>(
                 declaration_count = Some(changes.len() - batch.transform_count);
                 transform_count = Some(batch.transform_count);
                 macro_results = batch.macro_results;
-                created_count = Some(batch.created.len());
+                created_count = Some(batch.created_total);
                 if !request.dry_run && !batch.created.is_empty() {
                     created_targets = Some(batch.created);
                 }
@@ -790,6 +919,10 @@ fn execute<'a>(
                 let inner = state.lock_inner();
                 input.check_publication(&inner)?;
                 inner.refuse_in_preview().map_err(denied)?;
+                check_preset_workspace(&inner, preset_copy_workspace.as_deref())?;
+                if let Some(facts) = &preset_route_facts {
+                    facts.check(&inner)?;
+                }
                 let mut receipt = MutationReceipt::of(&inner);
                 receipt.publish = false;
                 receipt.variation_seeds = variation_seeds;
@@ -847,6 +980,10 @@ fn execute<'a>(
     if let Some(asset) = &staged_media {
         asset.check_publication(&inner).map_err(denied)?;
     }
+    check_preset_workspace(&inner, preset_copy_workspace.as_deref())?;
+    if let Some(facts) = &preset_route_facts {
+        facts.check(&inner)?;
+    }
     let previous = input.commit(&mut inner, next, caller, mode)?;
     if previous.is_some()
         && let Some(asset) = staged_media
@@ -892,6 +1029,25 @@ fn clip_changes(
         .authored
         .as_ref()?
         .changes_from(previous.authored.as_ref()?)
+}
+
+fn preset_workspace() -> Issue {
+    Issue::refusal(
+        "clip.workspace",
+        "Open a workspace before accessing its preset library.",
+    )
+}
+
+fn check_preset_workspace(
+    inner: &AppStateInner,
+    expected: Option<&std::path::Path>,
+) -> Result<(), Issue> {
+    if let Some(expected) = expected
+        && crate::commands::scoped_workspace(inner, None).as_deref() != Some(expected)
+    {
+        return Err(preset_workspace());
+    }
+    Ok(())
 }
 
 /// Read back identities on the staged tree. Row ordinals and parser IDs

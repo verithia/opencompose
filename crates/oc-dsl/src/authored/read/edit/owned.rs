@@ -6,6 +6,7 @@ use splice::shifted;
 use std::sync::Weak;
 mod history;
 mod isolation;
+mod layout;
 mod movement;
 mod slots;
 pub use isolation::IsolationReadback;

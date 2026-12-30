@@ -62,10 +62,14 @@ enum Action {
         preset_id: PresetId,
         effect_id: EffectId,
         setting: effects::Setting,
+        #[serde(default)]
+        copy_automation: bool,
     },
     AppendEffect {
         preset_id: PresetId,
         device: effects::Builtin,
+        #[serde(default)]
+        copy_automation: bool,
     },
 }
 

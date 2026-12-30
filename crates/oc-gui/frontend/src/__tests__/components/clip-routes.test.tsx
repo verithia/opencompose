@@ -1121,10 +1121,13 @@ it("offers the existing append operations on the FX summary and retires them whe
   fireEvent.click(summary);
   fireEvent.change(screen.getByLabelText("Instrument Preset scope"), { target: { value: "occurrence" } });
   expect(screen.queryByRole("menu")).toBeNull();
+  fireEvent.click(screen.getByRole("checkbox", { name: "Copy preset automation" }));
   fireEvent.keyDown(summary, { key: "F10", shiftKey: true });
   fireEvent.click(screen.getByRole("menuitem", { name: /^Add Compression/ }));
   await waitFor(() => expect(requests()).toHaveLength(1));
-  expect(requests()[0]).toMatchObject({ scope: "occurrence", action: { kind: "append_effect", preset_id: 11, device: "compression" } });
+  expect(requests()[0]).toMatchObject({ scope: "occurrence", action: {
+    kind: "append_effect", preset_id: 11, device: "compression", copy_automation: true,
+  } });
 });
 
 it("retires the output menu on an output switch", async () => {
@@ -1259,10 +1262,27 @@ it("uses the shared preset scope when switching instruments in the same occurren
   const scope = () => screen.getByLabelText(i18n.t("clipEditor.fxScope"));
   fireEvent.change(scope(), { target: { value: "occurrence" } });
   expect(scope()).toHaveValue("occurrence");
+  const copy = () => screen.getByRole("checkbox", { name: "Copy preset automation" });
+  fireEvent.click(copy());
+  expect(copy()).toBeChecked();
 
   fireEvent.click(button(/^Lead/));
   fireEvent.click(screen.getByLabelText(i18n.t("plugin.addEffect")));
   expect(scope()).toHaveValue("linked");
+  fireEvent.change(scope(), { target: { value: "occurrence" } });
+  expect(copy()).not.toBeChecked();
+});
+
+it("shows a preset automation loss only on the edited occurrence", async () => {
+  const target = "preset(Synth).filter.cutoff";
+  edit = async () => ({ ...fixture(11), warnings: [{ code: "clip.preset_automation_lost", owner: target }] });
+  fireEvent.click(screen.getByLabelText(i18n.t("plugin.addEffect")));
+  fireEvent.change(screen.getByLabelText("Instrument Preset scope"), { target: { value: "occurrence" } });
+  fireEvent.click(screen.getByRole("button", { name: "Add Gain" }));
+  expect(await screen.findByText("This instrument no longer inherits " + target + ".")).toHaveAttribute("role", "status");
+  expect(requests()[0].action.copy_automation).toBeUndefined();
+  store.setSelectedPlacementId(3);
+  expect(screen.queryByText("This instrument no longer inherits " + target + ".")).toBeNull();
 });
 
 it("explains why the numbered output cannot append when another effect group uses a named port", () => {

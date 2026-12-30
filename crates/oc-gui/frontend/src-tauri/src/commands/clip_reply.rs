@@ -1,7 +1,7 @@
 //! A desktop edit can reuse unchanged array slots in the exact snapshot it edited.
 //! Only the desktop wire adapter thins a document. Replacements stay self-contained.
 use super::shared::{DocumentBase, ProjectSnapshot};
-use crate::state::clip_document::{same_clip, same_placement};
+use crate::state::clip_document::{Issue, same_clip, same_placement};
 use oc_dsl::{ast::AudioClip, authored::Shared};
 use serde::Serialize;
 use std::{collections::HashMap, hash::Hash};
@@ -468,6 +468,7 @@ pub(super) struct ScoreAutomationPatch {
 pub struct EditReply {
     snapshot: ProjectSnapshot,
     edit_patch: Option<Box<Patch>>,
+    warnings: Vec<Issue>,
 }
 
 #[derive(Serialize)]
@@ -476,24 +477,32 @@ struct PlainEditReply<'a> {
     snapshot: &'a ProjectSnapshot,
     #[serde(skip_serializing_if = "Option::is_none")]
     edit_patch: Option<&'a Patch>,
+    #[serde(skip_serializing_if = "<[Issue]>::is_empty")]
+    warnings: &'a [Issue],
 }
 
 impl Serialize for EditReply {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if let Some(patch) = self.edit_patch.as_deref()
-            && let Some(packed) = transport::pack(&self.snapshot, patch)
+            && let Some(packed) = transport::pack(&self.snapshot, patch, &self.warnings)
         {
             return packed.serialize(serializer);
         }
         PlainEditReply {
             snapshot: &self.snapshot,
             edit_patch: self.edit_patch.as_deref(),
+            warnings: &self.warnings,
         }
         .serialize(serializer)
     }
 }
 
 impl EditReply {
+    pub(super) fn with_warnings(mut self, warnings: Vec<Issue>) -> Self {
+        self.warnings = warnings;
+        self
+    }
+
     pub(super) fn projected_score(
         inner: &crate::state::AppStateInner,
         patch: Box<Patch>,
@@ -510,6 +519,7 @@ impl EditReply {
         Self {
             snapshot,
             edit_patch: Some(patch),
+            warnings: Vec::new(),
         }
     }
 }
@@ -557,6 +567,7 @@ impl From<ProjectSnapshot> for EditReply {
         Self {
             snapshot,
             edit_patch: patch,
+            warnings: Vec::new(),
         }
     }
 }

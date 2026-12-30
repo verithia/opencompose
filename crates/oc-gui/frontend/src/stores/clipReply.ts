@@ -20,7 +20,7 @@ type EditPatch = {
   suffix: number;
 };
 export type PlainEditReply = ProjectSnapshot & { edit_patch?: EditPatch; packed_edit?: never };
-export type EditReply = PlainEditReply | PackedEditReply;
+export type EditReply = (PlainEditReply | PackedEditReply) & { warnings?: { code: string; owner?: string }[] };
 
 type AuthoredReceipt = NonNullable<ProjectSnapshot["authored"]>;
 const packedReceipts = new WeakMap<PackedEditReply, (authored: AuthoredReceipt) => void>();

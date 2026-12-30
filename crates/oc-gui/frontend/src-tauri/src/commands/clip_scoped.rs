@@ -20,7 +20,7 @@ pub(super) mod pass;
 mod splice;
 #[cfg(test)]
 mod tests;
-pub(super) use splice::{EffectSlot, effect_source, preset_reference_source};
+pub(super) use splice::{EffectSlot, effect_source, unique_preset_source};
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]

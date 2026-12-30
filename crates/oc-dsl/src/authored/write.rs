@@ -399,40 +399,8 @@ fn render(p: &Project, out: &mut Output) -> fmt::Result {
         })?;
     }
     for group in &p.placement_groups {
-        let ops = group
-            .linked_operations
-            .iter()
-            .filter_map(|op| match op {
-                GroupOperation::Selection => None,
-                GroupOperation::Move => Some("move"),
-                GroupOperation::Duplicate => Some("duplicate"),
-                GroupOperation::Range => Some("range"),
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        // A single placement title can appear across many groups. Write
-        // borrowed names in order so no joined list can outrun the sink.
-        let header = format!("@group {}", name(&group.name));
-        let head = "members: [";
-        let tail = format!("link: [{ops}]");
-        let mut width = header.len() + " | ".len() + head.len() + "], ".len() + tail.len();
-        for id in &group.members {
-            width = width.saturating_add(names[id].len());
-        }
-        width = width.saturating_add(group.members.len().saturating_sub(1) * 2);
-        let (sep, end) = if width <= MAX_LINE_BYTES {
-            (" | ", ", ")
-        } else {
-            ("\n  ", "\n  ")
-        };
-        write!(out, "\n{header}{sep}{head}")?;
-        for (i, id) in group.members.iter().enumerate() {
-            if i != 0 {
-                out.write_str(", ")?;
-            }
-            out.write_str(&names[id])?;
-        }
-        writeln!(out, "]{end}{tail}")?;
+        out.write_char('\n')?;
+        render_group(out, group, &names)?;
     }
     for bus in &p.buses {
         out.write_char('\n')?;
@@ -447,6 +415,65 @@ fn render(p: &Project, out: &mut Output) -> fmt::Result {
         mixer::inserts(lengths, out, &master.effects)?;
     }
     Ok(())
+}
+
+/// Write a set of newly allocated groups using their checked placement names.
+pub fn serialize_placement_groups(
+    groups: &[PlacementGroup],
+    names: &HashMap<PlacementId, String>,
+) -> Result<String, Diagnostic> {
+    fragment(|out| {
+        let names: HashMap<_, _> = names.iter().map(|(&id, value)| (id, name(value))).collect();
+        for group in groups {
+            if group.members.iter().any(|id| !names.contains_key(id)) {
+                out.expected = Some("a named placement in each group");
+                return Err(fmt::Error);
+            }
+            render_group(out, group, &names)?;
+        }
+        Ok(())
+    })
+}
+
+fn render_group(
+    out: &mut Output,
+    group: &PlacementGroup,
+    names: &HashMap<PlacementId, String>,
+) -> fmt::Result {
+    let ops = group
+        .linked_operations
+        .iter()
+        .filter_map(|op| match op {
+            GroupOperation::Selection => None,
+            GroupOperation::Move => Some("move"),
+            GroupOperation::Duplicate => Some("duplicate"),
+            GroupOperation::Range => Some("range"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    // A single placement title can appear across many groups. Write
+    // borrowed names in order so no joined list can outrun the sink.
+    let header = format!("@group {}", name(&group.name));
+    let head = "members: [";
+    let tail = format!("link: [{ops}]");
+    let mut width = header.len() + " | ".len() + head.len() + "], ".len() + tail.len();
+    for id in &group.members {
+        width = width.saturating_add(names[id].len());
+    }
+    width = width.saturating_add(group.members.len().saturating_sub(1) * 2);
+    let (sep, end) = if width <= MAX_LINE_BYTES {
+        (" | ", ", ")
+    } else {
+        ("\n  ", "\n  ")
+    };
+    write!(out, "{header}{sep}{head}")?;
+    for (i, id) in group.members.iter().enumerate() {
+        if i != 0 {
+            out.write_str(", ")?;
+        }
+        out.write_str(&names[id])?;
+    }
+    writeln!(out, "]{end}{tail}")
 }
 
 #[derive(Default)]

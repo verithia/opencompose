@@ -25,7 +25,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn copied_preset(copy: &PreparedCopy) -> PresetDefinition {
-    let [DeclarationChange::Insert { dsl }] = copy.changes.as_slice() else {
+    let [DeclarationChange::Insert { dsl, .. }] = copy.changes.as_slice() else {
         panic!("Expected one preset insertion.");
     };
     authored::parse(dsl).unwrap().presets[0].as_ref().clone()
@@ -61,13 +61,31 @@ fn copies_hosted_state_files_and_preserves_inline_state_in_each_chain() {
         fs::write(source.join("voice.bin"), &voice).unwrap();
         fs::write(source.join("insert.bin"), &insert).unwrap();
 
-        let dry = prepare_copy(root, document, media, SOURCE, "Hosted", true).unwrap();
+        let dry = prepare_copy(
+            root,
+            document,
+            media,
+            SOURCE,
+            "Hosted",
+            true,
+            CopyOptions::default(),
+        )
+        .unwrap();
         assert!(dry.plugin_dependencies_unverified);
         assert_eq!(dry.asset_count, 2);
         assert!(dry.media.is_none());
         assert!(!root.join("media").exists());
 
-        let copy = prepare_copy(root, document, media, SOURCE, "Hosted", false).unwrap();
+        let copy = prepare_copy(
+            root,
+            document,
+            media,
+            SOURCE,
+            "Hosted",
+            false,
+            CopyOptions::default(),
+        )
+        .unwrap();
         assert!(copy.plugin_dependencies_unverified);
         assert_eq!(copy.asset_count, 2);
         let preset = copied_preset(&copy);
@@ -101,9 +119,17 @@ fn invalid_or_unsupported_hosted_state_leaves_the_document_and_package_unchanged
         *broken.last_mut().unwrap() ^= 0xff;
         let assert_refusal = |code| {
             for dry_run in [false, true] {
-                let failure = prepare_copy(root, document, media, SOURCE, "Hosted", dry_run)
-                    .err()
-                    .unwrap();
+                let failure = prepare_copy(
+                    root,
+                    document,
+                    media,
+                    SOURCE,
+                    "Hosted",
+                    dry_run,
+                    CopyOptions::default(),
+                )
+                .err()
+                .unwrap();
                 assert_eq!(failure.code, code);
                 assert!(!root.join("media").exists());
                 assert_eq!(inner.dsl_source.as_str(), DESTINATION);
@@ -177,9 +203,17 @@ fn state_sidecars_cannot_follow_a_symlink_outside_the_workspace() {
         fs::write(&outside, bytes).unwrap();
         let source = provision(root, "  params: {state_file: \"voice.bin\"}\n");
         symlink(outside, source.join("voice.bin")).unwrap();
-        let failure = prepare_copy(root, document, media, SOURCE, "Hosted", false)
-            .err()
-            .unwrap();
+        let failure = prepare_copy(
+            root,
+            document,
+            media,
+            SOURCE,
+            "Hosted",
+            false,
+            CopyOptions::default(),
+        )
+        .err()
+        .unwrap();
         assert_eq!(failure.code, "clip.external_asset");
         assert!(!root.join("media").exists());
     });

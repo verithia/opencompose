@@ -185,8 +185,8 @@ export type BusTarget = { kind: "master" } | { kind: "bus"; bus_id: number } | {
   | { kind: "detector"; receiver: DetectorReceiver; input: number; port_label: string };
 export type EffectSetting = { kind: "bypass"; value: boolean } | { kind: "factor"; value: number };
 export type EffectAction =
-  | { kind: "append_effect"; preset_id: number; device: "gain" | "compression" }
-  | { kind: "effect"; preset_id: number; effect_id: number; setting: EffectSetting };
+  | { kind: "append_effect"; preset_id: number; device: "gain" | "compression"; copy_automation?: boolean }
+  | { kind: "effect"; preset_id: number; effect_id: number; setting: EffectSetting; copy_automation?: boolean };
 export type OutputAction = EffectAction | { kind: "add"; to: BusTarget } | { kind: "retarget"; index: number; to: BusTarget }
   | { kind: "remove"; index: number } | { kind: "level"; index: number; db: number } | { kind: "gain"; db: number };
 type OutputTarget = ClipEditTarget & { instrument_id?: number; output_id?: number };

@@ -1,5 +1,6 @@
 //! Wire types and local transforms. A checked selector identifies the original
 //! events before isolation can assign new identities to the same sequence.
+pub(crate) mod arrangement;
 #[cfg(test)]
 pub(crate) mod fixture;
 pub(crate) mod range_write;
@@ -32,8 +33,10 @@ pub(crate) enum QueryOp {
     Overview,
     Placements,
     Events,
+    Declaration,
     UnusedClips,
     PresetCheck,
+    PresetLibrary,
     Form,
 }
 
@@ -56,16 +59,65 @@ enum Changes {
 #[derive(Debug, serde::Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum DeclarationChange {
-    /// Copy one preset by name from a workspace-relative OCP file, including supported dependencies. Use alone.
+    /// Move exact placement intersections to an exact project position. A track source can specify to_track.
+    MoveRange {
+        selector: String,
+        at: String,
+        to_track: Option<String>,
+        #[serde(default)]
+        make_unique: bool,
+    },
+    /// Copy exact placement intersections as references to the same definitions. A track source can specify to_track.
+    DuplicateRange {
+        selector: String,
+        at: String,
+        to_track: Option<String>,
+        #[serde(default)]
+        make_unique: bool,
+    },
+    /// Insert blank whole bars on every track. The project selector supplies the bar count and optional tempo and meter to carry.
+    InsertBars {
+        selector: String,
+        at: String,
+        #[serde(default)]
+        carry_clock: bool,
+        #[serde(default)]
+        make_unique: bool,
+    },
+    /// Delete complete bars across every track. Carry_clock removes the interior tempo and meter and restores the downstream clock at the join.
+    DeleteBars {
+        selector: String,
+        #[serde(default)]
+        carry_clock: bool,
+        #[serde(default)]
+        make_unique: bool,
+    },
+    /// Copy a preset and its resources from a workspace-relative .ocp file. With selector, also bind it to one instrument and supply source_sha256 from preset_library. Use alone.
     CopyPreset {
         source_project: String,
         preset: String,
+        selector: Option<String>,
+        source_sha256: Option<String>,
+        #[serde(default)]
+        make_unique: bool,
+        #[serde(default)]
+        pad_map: std::collections::BTreeMap<String, String>,
+        /// Replace destination host inserts with the source preset's inserts. By default a bind keeps the existing host inserts.
+        #[serde(default)]
+        replace_effects: bool,
+    },
+    /// Copy a preset and rebind one whole clip or placement instrument. Use make_unique to authorize isolation of a reused placement.
+    MakePresetUnique {
+        selector: String,
+        name: String,
+        #[serde(default)]
+        make_unique: bool,
+        /// Copy and retarget its preset automation clips and placements.
+        #[serde(default)]
+        copy_automation: bool,
     },
     /// Generate a repeatable OpenSynth patch on preset(name).
-    RandomizePreset {
-        selector: String,
-        seed: u64,
-    },
+    RandomizePreset { selector: String, seed: u64 },
     /// Toggle one OpenSynth macro binding on preset(name). Use a native control such as filter.cutoff.
     MacroLearn {
         selector: String,
@@ -84,9 +136,7 @@ pub(crate) enum DeclarationChange {
         crossfade_ms: u32,
     },
     /// Use alone in a batch. Print compatible whole sample placements on track(name).range(a,b) to one project WAV. Keep gaps and the common output mix live.
-    Consolidate {
-        selector: String,
-    },
+    Consolidate { selector: String },
     /// Print whole placements at their common pre-fader output onto a new track. Mute only the originals. Use alone. Include release unless cut_exactly is true.
     Bounce {
         selector: String,
@@ -119,12 +169,20 @@ pub(crate) enum DeclarationChange {
         make_unique: bool,
         /// Echo the events query witness when every operation in the batch has one.
         event_base: Option<String>,
+        /// For a whole declaration, echo declaration_base from a declaration query.
+        declaration_base: Option<String>,
     },
     Insert {
         dsl: String,
+        /// Insert after this top-level selector. Without an anchor, append to the project.
+        after: Option<String>,
+        /// Echo insert_base from the declaration query for the after selector.
+        declaration_base: Option<String>,
     },
     Remove {
         selector: String,
+        /// Echo declaration_base from a declaration query.
+        declaration_base: Option<String>,
     },
     /// Edit playback on a whole sample clip or placement pass. Preserve placement duration unless fit_placement is true.
     SampleSettings {
@@ -232,6 +290,10 @@ typed_arguments! {
         pub selector: String,
         /// Only for preset_check. Compare preset(name) against the selected clip or placement instrument.
         pub preset: Option<String>,
+        /// Only for preset_library. Choose a workspace-relative .ocp file.
+        pub source_project: Option<String>,
+        /// Only for preset_library. Echo the source_sha256 from the first page on later reads.
+        pub source_sha256: Option<String>,
         /// Include exact source and project times in quarters for events.
         #[serde(default)]
         pub resolved: bool,
@@ -249,7 +311,7 @@ typed_arguments! {
         op:EditOp,
         /// Use the selector from query. A clip selector changes its definition for every use.
         selector:String,
-        /// Transform all matched events or use op=batch with selector=project for up to 16 disjoint declaration and event operations. Put isolation and event witnesses on individual operations.
+        /// Transform all matched events or use op=batch with selector=project for up to 16 disjoint declaration and event operations. Put isolation and witnesses on individual operations.
         #[schemars(schema_with="changes")]
         changes:Changes,
         /// Echo event_base from query to preserve unrelated concurrent changes.
@@ -329,7 +391,7 @@ impl EditArgs {
             }
             (EditOp::Batch, _) | (_, Changes::Declarations(_)) => Err(Issue::refusal(
                 "clip.arguments",
-                "Use batch with selector project and 1 to 16 operations. Put make_unique and event_base on individual operations.",
+                "Use batch with selector project and 1 to 16 operations. Put make_unique and witnesses on individual operations.",
             )),
             _ => Ok(None),
         }
@@ -341,12 +403,12 @@ impl EditArgs {
         document: &ClipDocument,
         source: &str,
         stale: bool,
+        mut check_declaration: impl FnMut(&str, (u64, u64, u64), &str, bool, bool) -> Result<(), Issue>,
     ) -> Result<(), Issue> {
-        if !stale
-            && !changes
-                .iter()
-                .any(|change| change.event_witness().is_some())
-        {
+        let witness = |change: &DeclarationChange| {
+            change.event_witness().is_some() || change.declaration_witness().is_some()
+        };
+        if !stale && !changes.iter().any(witness) {
             return Ok(());
         }
         let stamp = (
@@ -355,28 +417,35 @@ impl EditArgs {
             self.expected_content_epoch,
         );
         for change in changes {
-            let (selector, expected) = change.event_witness().ok_or_else(|| {
-                Issue::refusal(
-                    "clip.stale",
-                    "Pass event_base from an events query for each local operation in the batch.",
-                )
-            })?;
-            let resolved = Selector::parse(selector)?.resolve(document)?;
-            if matches!(change, DeclarationChange::Replace { .. })
-                && !range_write::is_local(&resolved)
-            {
-                return Err(Issue::refusal(
-                    "clip.scope",
-                    "Read the current base for whole declaration changes.",
-                ));
+            match (change.event_witness(), change.declaration_witness()) {
+                (Some((selector, expected)), None) => {
+                    let resolved = Selector::parse(selector)?.resolve(document)?;
+                    if matches!(change, DeclarationChange::Replace { .. })
+                        && !range_write::is_local(&resolved)
+                    {
+                        return Err(Issue::refusal(
+                            "clip.scope",
+                            "Use declaration_base for a whole declaration.",
+                        ));
+                    }
+                    check_event_base(
+                        document,
+                        source,
+                        selector,
+                        (expected, stamp),
+                        &resolved.events()?,
+                    )?;
+                }
+                (None, Some((selector, expected, insert))) => {
+                    check_declaration(selector, stamp, expected, insert, stale)?;
+                }
+                _ => {
+                    return Err(Issue::refusal(
+                        "clip.stale",
+                        "Pass one matching query witness on each operation in a guarded batch.",
+                    ));
+                }
             }
-            check_event_base(
-                document,
-                source,
-                selector,
-                (expected, stamp),
-                &resolved.events()?,
-            )?;
         }
         Ok(())
     }
@@ -683,11 +752,14 @@ pub(crate) struct BatchTransform {
 }
 
 /// The request may bypass the strict revision guard only when every batch
-/// operation has an events witness. Staging verifies each witness and its scope.
-pub(crate) fn has_event_base(args: &serde_json::Value) -> bool {
+/// operation has a query witness. Staging verifies each witness and its scope.
+pub(crate) fn has_query_base(args: &serde_json::Value) -> bool {
     if args["op"] == "batch" {
         return args["changes"].as_array().is_some_and(|ops| {
-            !ops.is_empty() && ops.iter().all(|op| op["event_base"].is_string())
+            !ops.is_empty()
+                && ops
+                    .iter()
+                    .all(|op| op["event_base"].is_string() || op["declaration_base"].is_string())
         });
     }
     args["event_base"].is_string()
@@ -714,6 +786,33 @@ impl DeclarationChange {
             _ => return None,
         };
         Some((selector, base.as_deref()?))
+    }
+
+    fn declaration_witness(&self) -> Option<(&str, &str, bool)> {
+        match self {
+            Self::Replace {
+                selector,
+                declaration_base,
+                ..
+            }
+            | Self::Remove {
+                selector,
+                declaration_base,
+            } => Some((selector, declaration_base.as_deref()?, false)),
+            Self::Insert {
+                after,
+                declaration_base,
+                ..
+            } => {
+                // A guard without an anchor must fail checked staging.
+                Some((
+                    after.as_deref().unwrap_or_default(),
+                    declaration_base.as_deref()?,
+                    true,
+                ))
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn transform(
