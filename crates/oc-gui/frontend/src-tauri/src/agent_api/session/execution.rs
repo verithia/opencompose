@@ -1223,6 +1223,9 @@ impl Client<'_> {
         let first = calls[0].id;
         let edit = first.metadata().mutation;
         let history = matches!(first, ToolId::Undo | ToolId::Redo);
+        let writes_during_dispatch = history
+            || (!edit
+                && (first.effects().workspace_write || first == ToolId::AudioReferenceAttach));
         let audition = first == ToolId::AuditionRange;
         let owner = state::terminal_owner(&binding.session);
         if edit {
@@ -1287,7 +1290,9 @@ impl Client<'_> {
             }
             super::super::guard_mutation(self.state, call.id.name(), &call.args, &owner)
                 .map_err(|_| Error::Busy)?;
-            if history {
+            // These writes can publish inside dispatch, before a final reply
+            // exists. A retry after that gap must inspect the outcome.
+            if writes_during_dispatch {
                 receipt.start()?;
             }
             let result = if let Err(error) = self.check_workspace(binding) {

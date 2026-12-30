@@ -26,6 +26,7 @@ mod midi;
 mod native_archive;
 mod placement_transport;
 mod recent;
+mod recovery;
 mod trials;
 
 const CLIPS: &str = include_str!("../../../../src/ai/clip-example.ocp");
