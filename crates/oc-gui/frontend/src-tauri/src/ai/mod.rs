@@ -740,25 +740,21 @@ pub fn turns_from_wire(messages: &Value) -> Result<Vec<Turn>, ProviderError> {
     if messages.is_empty() || messages.len() > MAX_WIRE_MESSAGES {
         return Err(ProviderError::config("Invalid or oversized AI request"));
     }
-    let mut names = std::collections::HashMap::new();
-    for message in messages {
-        if message["role"] == "assistant"
-            && let Some(calls) = message["tool_calls"].as_array()
-        {
-            for call in calls {
-                let id = call["id"].as_str().unwrap_or_default();
-                let name = call["function"]["name"].as_str().unwrap_or_default();
-                if !id.is_empty() && !name.is_empty() {
-                    names.insert(id.to_owned(), name.to_owned());
-                }
-            }
-        }
-    }
+    let mut open = std::collections::HashMap::new();
     let mut turns = Vec::with_capacity(messages.len());
+    let mut deferred_state = Vec::new();
     for message in messages {
         let role = message["role"]
             .as_str()
             .ok_or_else(|| ProviderError::config("Invalid AI message role"))?;
+        // The journal places plan state beside its result. The provider must
+        // see all native results together before another user message.
+        let defer_state =
+            role == "user" && !open.is_empty() && sessions::turns::is_agent_state(message);
+        if role != "tool" && !defer_state {
+            turns.append(&mut deferred_state);
+            open.clear();
+        }
         let content = match &message["content"] {
             Value::Null => "",
             Value::String(text) => text.as_str(),
@@ -781,12 +777,17 @@ pub fn turns_from_wire(messages: &Value) -> Result<Vec<Turn>, ProviderError> {
                 if let Some(part) = message.get("input_audio") {
                     blocks.push(media::inline_audio(part)?);
                 }
-                turns.push(Turn {
+                let turn = Turn {
                     role: Role::User,
                     blocks,
                     continuity: None,
                     extra: None,
-                });
+                };
+                if defer_state {
+                    deferred_state.push(turn);
+                } else {
+                    turns.push(turn);
+                }
             }
             "assistant" => {
                 let mut blocks = thinking_from_wire(message);
@@ -814,6 +815,7 @@ pub fn turns_from_wire(messages: &Value) -> Result<Vec<Turn>, ProviderError> {
                             .ok_or_else(|| ProviderError::config("Malformed tool call envelope"))?;
                         let input = serde_json::from_str(arguments)
                             .map_err(|_| ProviderError::config("Malformed tool call arguments"))?;
+                        open.insert(id, name);
                         blocks.push(Block::ToolUse {
                             id: id.to_owned(),
                             name: name.to_owned(),
@@ -838,17 +840,21 @@ pub fn turns_from_wire(messages: &Value) -> Result<Vec<Turn>, ProviderError> {
                     role: Role::Tool,
                     blocks: vec![Block::ToolResult {
                         call_id: call_id.to_owned(),
-                        name: names.get(call_id).cloned().unwrap_or_default(),
+                        name: open.remove(call_id).unwrap_or_default().to_owned(),
                         content: content.to_owned(),
                         is_error: false,
                     }],
                     continuity: None,
                     extra: None,
                 });
+                if open.is_empty() {
+                    turns.append(&mut deferred_state);
+                }
             }
             _ => return Err(ProviderError::config("Unknown AI message role")),
         }
     }
+    turns.append(&mut deferred_state);
     Ok(turns)
 }
 

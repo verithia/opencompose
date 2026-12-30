@@ -93,6 +93,19 @@ impl SessionState {
         matches!(self, Self::PlanSet { .. })
     }
 
+    /// Only a person's goal edit can wait for the next admitted turn.
+    pub(super) fn is_person_goal(&self) -> bool {
+        matches!(
+            self,
+            Self::GoalSet {
+                author: StateAuthor::Person,
+                ..
+            } | Self::GoalCleared {
+                author: StateAuthor::Person,
+            }
+        )
+    }
+
     /// Whether every text and count is bounded. A row outside these bounds is
     /// not part of the conversation state.
     pub fn valid(&self) -> bool {

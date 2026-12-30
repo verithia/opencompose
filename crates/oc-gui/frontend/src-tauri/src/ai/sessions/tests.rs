@@ -638,7 +638,7 @@ fn compaction_leaves_no_tool_call_state_or_signature_to_replay() {
     let text = outcome.messages[0]["content"].as_str().unwrap();
     assert!(text.contains("Retained recent tool calls"), "{text}");
     assert!(text.contains("tracks_mix → "), "{text}");
-    assert!(text.contains("What was tried and failed"), "{text}");
+    assert!(text.contains("Failures and uncertain outcomes"), "{text}");
     assert!(text.contains("track 'pad' not found"), "{text}");
     assert!(text.contains("First request (historical)"), "{text}");
     assert!(
@@ -2083,6 +2083,7 @@ fn drop_history_keeps_the_chosen_compaction_and_collects_orphans() {
         tokens_before: None,
         tokens_after: None,
         truncated: None,
+        pending_goal: None,
         messages: vec![json!({"role":"user","content":"old","dsl_sha":drop_sha})],
     };
     let compaction = Record {
@@ -2093,6 +2094,7 @@ fn drop_history_keeps_the_chosen_compaction_and_collects_orphans() {
         tokens_before: Some(10),
         tokens_after: Some(2),
         truncated: None,
+        pending_goal: None,
         messages: vec![json!({"role":"user","content":"summary","dsl_sha":keep_sha})],
     };
     let _ = append_records(&dir, &[first, compaction]).unwrap();
@@ -2378,6 +2380,7 @@ fn an_oversized_session_stays_under_the_cap_and_says_what_it_dropped() {
             tokens_before: None,
             tokens_after: None,
             truncated: None,
+            pending_goal: None,
             messages: vec![
                 user(&format!("{index} {filler}")),
                 reply(&format!("{index} {filler}")),
@@ -2685,7 +2688,7 @@ fn a_goal_set_during_an_open_round_waits_for_the_next_turn() {
         "a state row may not follow an open round"
     );
     assert_eq!(
-        store.find(&session.id).unwrap().1.pending_state,
+        store.load(&session.id).unwrap().meta.pending_state,
         Some(SessionState::GoalCleared {
             author: StateAuthor::Person
         })
@@ -2716,7 +2719,7 @@ fn a_goal_set_during_an_open_round_waits_for_the_next_turn() {
             },
         )
         .unwrap();
-    let (_, meta) = store.find(&session.id).unwrap();
+    let meta = store.load(&session.id).unwrap().meta;
     assert!(meta.pending_state.is_none());
     let view = store.view(&session.id).unwrap();
     let states: Vec<usize> = view

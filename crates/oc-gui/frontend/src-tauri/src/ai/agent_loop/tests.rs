@@ -39,6 +39,8 @@ struct World {
     user_questions: Vec<UserQuestion>,
     /// Cancel when this tool is dispatched, after it ran.
     cancel_on: Option<String>,
+    /// Pause after the journal accepts an agent state update.
+    hold_plan_record: bool,
     /// Fail the store write after this many records.
     record_budget: Option<usize>,
     invalid: bool,
@@ -74,6 +76,7 @@ struct World {
 }
 
 mod clip_workflow;
+mod plan_updates;
 
 struct Fake {
     clips: Option<crate::state::AppState>,
@@ -83,6 +86,7 @@ struct Fake {
     cancel: Cancel,
     steering: steering::Steering,
     compaction_started: tokio::sync::Notify,
+    plan_recorded: tokio::sync::Notify,
     _root: tempfile::TempDir,
 }
 
@@ -119,6 +123,7 @@ impl Fake {
             cancel: Cancel::default(),
             steering: steering::Steering::default(),
             compaction_started: tokio::sync::Notify::new(),
+            plan_recorded: tokio::sync::Notify::new(),
             _root: root,
         }
     }
@@ -482,7 +487,24 @@ impl Host for Fake {
                 *budget -= 1;
             }
         }
-        self.store.append_turn(&self.session, messages, None)
+        let saved = self.store.append_turn(&self.session, messages, None)?;
+        if saved.iter().any(crate::ai::sessions::turns::is_agent_state) {
+            let (cancel, hold) = {
+                let world = self.world();
+                (
+                    world.cancel_on.as_deref() == Some(PLAN_UPDATE),
+                    world.hold_plan_record,
+                )
+            };
+            if cancel {
+                self.cancel.cancel();
+            }
+            if hold {
+                self.plan_recorded.notify_one();
+                std::future::pending::<()>().await;
+            }
+        }
+        Ok(saved)
     }
 
     async fn stored_result(&self, _call: &str, sha: &str) -> Option<String> {

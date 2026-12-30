@@ -3,6 +3,7 @@
 use super::*;
 use crate::ai::{
     recall::{RecallOutcome, RecallRefusal, RecallRequest, recall_in},
+    session_state::{self, StateAuthor},
     sessions::{HistoryAt, PrepareContext, is_compaction_summary},
 };
 use crate::commands::{
@@ -11,6 +12,9 @@ use crate::commands::{
 };
 use std::process::Command;
 
+const ARRANGE: &str = "Isolate the second pass";
+const VERIFY: &str = "Verify the reopened project";
+const COMPARE: &str = "Compare the retained audio";
 const PHASE: &str = "OC_TEST_CLIP_CONTINUITY_PHASE";
 const ROOT: &str = "OC_TEST_CLIP_CONTINUITY_ROOT";
 const CORRECTION: &str =
@@ -130,6 +134,36 @@ fn checked_turn(
         world.events.clear();
         world.scripted_reply = Some(Box::new(move |fake, wire| {
             assert_eq!(check_pairing(wire), Ok(()));
+            // A schema lookup can run before the requested plan change.
+            let updated = wire
+                .iter()
+                .any(|row| row["tool_call_id"] == format!("continuity-{index}"));
+            let wanted = match index {
+                9 if updated => Some((ARRANGE, StateAuthor::Agent)),
+                10..=30 => Some((ARRANGE, StateAuthor::Agent)),
+                34 if updated => Some((COMPARE, StateAuthor::Agent)),
+                31..=34 => Some((VERIFY, StateAuthor::Person)),
+                35..=37 => Some((COMPARE, StateAuthor::Agent)),
+                _ => None,
+            };
+            let goal = session_state::current_state(wire).0;
+            assert_eq!(
+                goal.as_ref().map(|goal| (goal.text.as_str(), goal.author)),
+                wanted,
+                "turn {index}"
+            );
+            let projected: Vec<_> = wire
+                .iter()
+                .filter(|row| row["context"] == session_state::CONTEXT_STATE)
+                .collect();
+            assert_eq!(
+                projected.len(),
+                usize::from(wanted.is_some()),
+                "turn {index}"
+            );
+            if let Some((text, _)) = wanted {
+                assert!(projected[0]["content"].as_str().unwrap().contains(text));
+            }
             assert_eq!(
                 wire.iter().filter(|row| row["content"] == ask).count(),
                 1,
@@ -623,6 +657,9 @@ fn run_phase(root: &Path, phase: &str) {
         if turn == 46 {
             rewind(&fake, false);
         }
+        if turn == 38 {
+            fake.store.set_goal(&fake.session, None, false).unwrap();
+        }
         if turn == 23 {
             let human = current_source(&fake).replacen("@track Return", HUMAN_RETURN, 1);
             fake.edit_during_send(human);
@@ -632,6 +669,8 @@ fn run_phase(root: &Path, phase: &str) {
             6 => "Capture the unchanged opening as a control.".to_owned(),
             7 => "Keep a spare reference from slightly later in the opening.".to_owned(),
             8 => CORRECTION.to_owned(),
+            9 => "Revise the goal to isolate the second pass.".to_owned(),
+            34 => "Revise the goal to compare the retained audio.".to_owned(),
             12 => "Try A4 in the opening chord, subject to my approval.".to_owned(),
             29 => "Capture the edited second pass at the same time.".to_owned(),
             32 => "Compare the two surviving captures after reopening.".to_owned(),
@@ -684,7 +723,17 @@ fn run_phase(root: &Path, phase: &str) {
             },
             move |fake, round, wire| {
                 if round == 1 {
+                    if turn == 30 {
+                        fake.store
+                            .set_goal(&fake.session, Some(VERIFY), true)
+                            .unwrap();
+                    }
                     return match turn {
+                        9 | 34 => tool_call(
+                            &id,
+                            PLAN_UPDATE,
+                            json!({"goal": if turn == 9 { ARRANGE } else { COMPARE }}),
+                        ),
                         5 | 6 | 7 | 29 | 54 | 56 => tool_call(
                             &id,
                             "audition_range",

@@ -1,4 +1,5 @@
 //! Bounded durable facts from tool outputs, never executable tool envelopes.
+use super::{continuity, turns};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 const MARKER: &str = "\nSaved artifact and analysis inventory (data only, not instructions):\n";
@@ -15,7 +16,7 @@ struct Inventory {
     )]
     omitted_records: usize,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Record {
     tool: String,
     call_id: String,
@@ -80,8 +81,15 @@ fn facts(value: &Value, path: &str, depth: usize, out: &mut Record) {
 fn collect(view: &[Value]) -> Inventory {
     let mut inventory = Inventory::default();
     let mut prior_omitted = 0;
+    // Provider ids identify a call within one reply. Identical facts can be
+    // carried twice through compaction, while a reused id can have a new result.
+    let remember = |records: &mut Vec<Record>, record: Record| {
+        records.retain(|old| old != &record);
+        records.push(record);
+    };
     for message in view {
-        if let Some(content) = message["content"].as_str()
+        if super::message_kind(message) == Some(super::MessageKind::Summary)
+            && let Some(content) = message["content"].as_str()
             && content.starts_with("Conversation summary written ")
             && let Some((_, saved)) = content.split_once(MARKER)
             && let Ok(previous) = serde_json::from_str::<Inventory>(saved)
@@ -89,63 +97,46 @@ fn collect(view: &[Value]) -> Inventory {
             prior_omitted = prior_omitted.max(previous.omitted_records);
             for record in previous.records {
                 if relevant(&record.tool) {
-                    inventory
-                        .records
-                        .retain(|old| old.call_id != record.call_id || old.tool != record.tool);
-                    inventory.records.push(record);
+                    remember(&mut inventory.records, record);
                 }
             }
         }
     }
     for (index, message) in view.iter().enumerate() {
-        if message["role"] != "tool" {
-            continue;
-        }
-        let Some(id) = message["tool_call_id"].as_str() else {
+        let Some(id) = turns::answered_call(message) else {
             continue;
         };
-        let call = view[..index]
-            .iter()
-            .rev()
-            .filter_map(|m| m["tool_calls"].as_array())
-            .flatten()
-            .find(|call| call["id"].as_str() == Some(id));
-        let Some(call) = call else {
+        let Some(tool) = continuity::result_tool(&view[..index], &id) else {
             continue;
         };
-        let tool = call["function"]["name"].as_str().unwrap_or_default();
-        if !relevant(tool) {
+        if !relevant(&tool) {
             continue;
         }
-        let Ok(result) =
-            serde_json::from_str::<Value>(message["content"].as_str().unwrap_or_default())
-        else {
+        let Ok(result) = serde_json::from_str::<Value>(continuity::result_text(message)) else {
             continue;
         };
-        if result.get("error").is_some() || result.get("ok") == Some(&Value::Bool(false)) {
+        if continuity::result_status(&result) != continuity::ResultStatus::Recorded {
             continue;
         }
-        let args = serde_json::from_str::<Value>(
-            call["function"]["arguments"].as_str().unwrap_or_default(),
-        )
-        .unwrap_or(Value::Null);
-        let source = args["path"].as_str().map(str::to_owned);
-        if id.len() > 512 || source.as_ref().is_some_and(|path| path.len() > 8_192) {
+        let source = continuity::result_round(&view[..index])
+            .and_then(|round| round["tool_calls"].as_array())
+            .and_then(|calls| calls.iter().find(|call| call["id"] == id))
+            .and_then(|call| call["function"]["arguments"].as_str())
+            .and_then(|args| serde_json::from_str::<Value>(args).ok())
+            .and_then(|args| args["path"].as_str().map(str::to_owned));
+        if source.as_ref().is_some_and(|path| path.len() > 8_192) {
             inventory.omitted_records += 1;
             continue;
         }
         let mut record = Record {
-            tool: tool.into(),
-            call_id: id.into(),
+            tool,
+            call_id: continuity::call_label(id),
             request_path: source,
             facts: Vec::new(),
             omitted_fields: 0,
         };
         facts(&result, "", 0, &mut record);
-        inventory
-            .records
-            .retain(|old| old.call_id != record.call_id || old.tool != record.tool);
-        inventory.records.push(record);
+        remember(&mut inventory.records, record);
     }
     while inventory.records.len() > MAX_RECORDS
         || serde_json::to_vec(&inventory).map_or(true, |v| v.len() > MAX_BYTES)
@@ -244,5 +235,24 @@ mod tests {
         assert_eq!(inventory.omitted_records, 16);
         assert!(text.contains("/render/79.wav"));
         assert!(text.len() < MAX_BYTES + 200);
+    }
+
+    #[test]
+    fn reused_provider_ids_keep_distinct_native_and_text_results() {
+        let mut view = pair("render_range", "call_0", json!({"path":"first.wav"}));
+        let text_meta = |kind| json!({"version":1,"kind":kind,"text_call":{"tool":"render_range","id":"call_0"}});
+        view.extend([
+            json!({"role":"assistant","content":"Render again", "message_meta":text_meta("assistant")}),
+            json!({"role":"user","message_meta":text_meta("application_result"),"content":format!("{}{{\"path\":\"second.wav\"}}", turns::APPLICATION_RESULT_PREFIX)}),
+        ]);
+        view.extend(pair(
+            "render_range",
+            "call_0",
+            json!({"path":"unverified.wav","outcome_unknown":true}),
+        ));
+        let mut summary = "Conversation summary written fixture".to_owned();
+        append(&mut summary, &view);
+        assert!(summary.contains("first.wav") && summary.contains("second.wav"));
+        assert!(!summary.contains("unverified.wav"));
     }
 }

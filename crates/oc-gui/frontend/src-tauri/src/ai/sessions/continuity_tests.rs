@@ -524,6 +524,7 @@ fn compacted_goal_changes_stay_on_their_side_of_a_fork_or_rewind() {
             json!({"role":"tool", "tool_call_id":key, "content":"{\"ok\":true}"}),
             reply(format!("Retained answer {index}")),
         ];
+        rows[1]["tool_calls"][0]["function"]["arguments"] = json!(format!(r#"{{"name":"{key}"}}"#));
         if index == 1 {
             rows.push(with_agent_goal.clone());
         }
@@ -570,7 +571,21 @@ fn compacted_goal_changes_stay_on_their_side_of_a_fork_or_rewind() {
                 }),
             )
             .unwrap();
-        let goal = session_state::current_state(&reopened.view(&fork.id).unwrap()).0;
+        let cut = reopened.view(&fork.id).unwrap();
+        if answer == "Retained answer 1" {
+            assert!(
+                view[0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("goal-check-3")
+            );
+            assert!(
+                !serde_json::to_string(&cut)
+                    .unwrap()
+                    .contains("goal-check-3")
+            );
+        }
+        let goal = session_state::current_state(&cut).0;
         assert_eq!(
             goal.as_ref().map(|goal| (goal.text.as_str(), goal.author)),
             expected
@@ -623,7 +638,11 @@ fn pending_human_goal_follows_head_and_is_discarded_at_a_historical_cut() {
             )
             .unwrap()
     };
-    for (through, expected) in [(None, "Pending goal"), (Some(2), "Original goal")] {
+    for (through, expected) in [
+        (None, "Pending goal"),
+        (Some(2), "Original goal"),
+        (Some(3), "Original goal"),
+    ] {
         let child = fork(through);
         let view = reopened.view(&child.id).unwrap();
         assert_eq!(
@@ -654,4 +673,177 @@ fn pending_human_goal_follows_head_and_is_discarded_at_a_historical_cut() {
             author: StateAuthor::Person
         }]
     );
+    std::fs::remove_dir_all(store.root().parent().unwrap()).unwrap();
+}
+
+#[test]
+fn rewind_discards_pending_goal_even_when_metadata_cannot_be_written() {
+    for legacy in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path());
+        let session = store.create(None, None, None, None).unwrap();
+        let id = &session.id;
+        let original = SessionState::GoalSet {
+            text: "Original goal".into(),
+            author: StateAuthor::Person,
+        };
+        store.set_goal(id, Some("Original goal"), false).unwrap();
+        store
+            .append_turn(
+                id,
+                &[
+                    json!({"role":"user","content":"Rewind here"}),
+                    call(&["interrupted"]),
+                ],
+                None,
+            )
+            .unwrap();
+        let clear = SessionState::GoalCleared {
+            author: StateAuthor::Person,
+        };
+        if legacy {
+            let (dir, mut meta) = store.find(id).unwrap();
+            meta.pending_state = Some(clear.clone());
+            write_meta(&dir, &meta).unwrap();
+        } else {
+            test_support::with_blocked_meta(&store, id, |blocked| {
+                blocked
+                    .set_goal(id, Some("Edit during the tool round"), true)
+                    .unwrap();
+            });
+            assert_eq!(
+                Store::new(store.root()).open_page(id, 1).unwrap().state,
+                vec![SessionState::GoalSet {
+                    text: "Edit during the tool round".into(),
+                    author: StateAuthor::Person,
+                }]
+            );
+            Store::new(store.root()).set_goal(id, None, true).unwrap();
+        }
+        assert_eq!(store.open_page(id, 1).unwrap().state, vec![clear]);
+        let point = store.recall_point(id, 1).unwrap();
+        test_support::with_blocked_meta(&store, id, |blocked| {
+            assert_eq!(blocked.cut_before_user(id, &point), Ok(1));
+            assert_eq!(
+                blocked.open_page(id, 1).unwrap().state,
+                vec![original.clone()]
+            );
+        });
+
+        let reopened = Store::new(store.root());
+        assert!(matches!(
+            reopened.cut_before_user(id, &point),
+            Err(turns::CutFailure::ConversationChanged)
+        ));
+        assert!(reopened.load(id).unwrap().meta.pending_state.is_none());
+        let fork = reopened
+            .create(
+                None,
+                None,
+                None,
+                Some(Fork {
+                    parent: id,
+                    through: None,
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            reopened.open_page(&fork.id, 1).unwrap().state,
+            vec![original.clone()]
+        );
+        let prepared = reopened
+            .prepare(
+                id,
+                &[json!({"role":"user","content":"Resume after the rewind"})],
+                None,
+                goal_prepare_context(),
+            )
+            .unwrap();
+        assert_eq!(
+            session_state::latest_states(&prepared.messages),
+            vec![original]
+        );
+        assert_eq!(prepared.messages.len(), 2);
+    }
+}
+
+fn goal_prepare_context() -> PrepareContext<'static> {
+    static FACTS: ProjectFacts = ProjectFacts {
+        path: None,
+        dsl_digest: String::new(),
+        track_count: 0,
+    };
+    PrepareContext {
+        snapshot: None,
+        history: None,
+        budget: None,
+        facts: &FACTS,
+        provider: "fixture",
+        model: "fixture",
+        outside: None,
+        surface: None,
+    }
+}
+
+#[test]
+fn admission_materializes_only_the_latest_queued_goal_once_across_a_metadata_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path());
+    let session = store.create(None, None, None, None).unwrap();
+    let id = &session.id;
+    store.set_goal(id, Some("Original goal"), false).unwrap();
+    store
+        .append_turn(
+            id,
+            &[
+                json!({"role":"user","content":"Try a change"}),
+                call(&["unfinished"]),
+            ],
+            None,
+        )
+        .unwrap();
+    store.set_goal(id, Some("Superseded goal"), true).unwrap();
+    let reopened = Store::new(store.root());
+    reopened.set_goal(id, None, false).unwrap();
+    let request = [json!({"role":"user","content":"Next ask"})];
+    let before = reopened.view(id).unwrap();
+    let refused =
+        reopened.prepare_admitted(id, &request, None, goal_prepare_context(), None, |_| {
+            Err("too large".to_owned())
+        });
+    assert_eq!(
+        refused.unwrap_err(),
+        PrepareFailure::Admitted("too large".to_owned())
+    );
+    assert_eq!(reopened.view(id).unwrap(), before);
+
+    let clear = SessionState::GoalCleared {
+        author: StateAuthor::Person,
+    };
+    assert_eq!(
+        reopened.open_page(id, 1).unwrap().state,
+        vec![clear.clone()]
+    );
+    test_support::with_blocked_meta(&reopened, id, |blocked| {
+        assert!(
+            blocked
+                .prepare(id, &request, None, goal_prepare_context())
+                .is_err()
+        );
+    });
+    let restarted = Store::new(store.root());
+    let saved = restarted.load(id).unwrap();
+    assert!(saved.meta.pending_state.is_none());
+    let tail = &saved.messages[before.len()..];
+    assert_eq!(tail.len(), 3);
+    assert_eq!(tail[0]["tool_call_id"], "unfinished");
+    assert_eq!(message_protocol::state(&tail[1]), Some(clear.clone()));
+    assert_eq!(tail[2]["content"], "Next ask");
+    assert_eq!(turns::check_pairing(&saved.messages), Ok(()));
+    let retry = restarted
+        .prepare(id, &request, None, goal_prepare_context())
+        .unwrap();
+    assert_eq!(retry.appended, 0);
+    assert_eq!(retry.messages, saved.messages);
+    assert_eq!(session_state::latest_states(&retry.messages), vec![clear]);
 }

@@ -3,7 +3,7 @@ use super::{MessageKind, message_protocol, native_audio};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const MAX_EXCERPTS: usize = 64;
 const MAX_EXCERPT_BYTES: usize = 640;
@@ -11,6 +11,113 @@ const MAX_EXCERPT_TOTAL: usize = 3_072;
 const MAX_EVIDENCE: usize = 8;
 const MAX_UNRESOLVED: usize = crate::ai::MAX_TOOL_CALLS_PER_BATCH;
 const MAX_CALL_ID: usize = 128;
+const CALL_DIGEST: &str = "sha256:";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ResultStatus {
+    Unknown,
+    NotRun,
+    Failed,
+    AwaitingApproval,
+    Recorded,
+}
+
+pub(super) fn result_text(row: &Value) -> &str {
+    let text = row["content"].as_str().unwrap_or_default();
+    text.strip_prefix(super::turns::APPLICATION_RESULT_PREFIX)
+        .unwrap_or(text)
+}
+
+pub(super) fn result_status(value: &Value) -> ResultStatus {
+    if value["outcome_unknown"] == true {
+        ResultStatus::Unknown
+    } else if value["not_run"] == true {
+        ResultStatus::NotRun
+    } else if value["ok"] == false || value.get("error").is_some() {
+        ResultStatus::Failed
+    } else if value["status"] == "pending_user_confirmation" {
+        ResultStatus::AwaitingApproval
+    } else {
+        ResultStatus::Recorded
+    }
+}
+
+pub(super) fn result_round(before: &[Value]) -> Option<&Value> {
+    before.iter().rev().find(|row| row["role"] == "assistant")
+}
+
+pub(super) fn result_tool(before: &[Value], id: &str) -> Option<String> {
+    super::turns::calls_of(result_round(before)?)
+        .into_iter()
+        .find_map(|(call, tool)| (call == id).then_some(tool))
+}
+
+fn planning_result(row: &Value, before: &[Value], id: &str) -> bool {
+    let tool = message_protocol::text_call(row)
+        .map(|call| call.tool)
+        .or_else(|| result_tool(before, id));
+    tool.as_deref() == Some(crate::ai::agent_loop::PLAN_UPDATE)
+}
+
+fn valid_call(call: &str) -> bool {
+    !call.is_empty() && call.len() <= MAX_CALL_ID && !call.chars().any(char::is_control)
+}
+
+pub(super) fn call_label(call: String) -> String {
+    // Some providers put a large opaque signature in their call id. Keep a
+    // bounded label for matching historical evidence without replaying it.
+    if valid_call(&call) && !call.starts_with(CALL_DIGEST) {
+        call
+    } else {
+        format!("{CALL_DIGEST}{:x}", Sha256::digest(call.as_bytes()))
+    }
+}
+
+fn unresolved_calls(rows: &[Value]) -> impl Iterator<Item = String> {
+    rows.iter().enumerate().flat_map(|(index, row)| {
+        if row["message_meta"]["kind"] == "summary"
+            && let Some(message_protocol::MessageMeta::Summary(summary)) =
+                message_protocol::read(row)
+        {
+            return summary
+                .evidence
+                .into_iter()
+                .filter_map(|item| match item {
+                    EvidenceReference::Indeterminate { call } => Some(call),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+        }
+        let text = result_text(row);
+        if text.contains("\"outcome_unknown\"")
+            && let Some(call) = super::turns::answered_call(row)
+            && !planning_result(row, &rows[..index], &call)
+            && serde_json::from_str::<Value>(text)
+                .is_ok_and(|value| result_status(&value) == ResultStatus::Unknown)
+        {
+            vec![call_label(call)]
+        } else {
+            Vec::new()
+        }
+    })
+}
+
+pub(crate) fn preserves_unresolved(before: &[Value], after: &[Value]) -> bool {
+    let mut retained = HashMap::<_, usize>::new();
+    for call in unresolved_calls(after) {
+        *retained.entry(call).or_default() += 1;
+    }
+    // Providers may reuse an id in separate replies. A single unresolved
+    // reference cannot account for an intervening call with the same id.
+    unresolved_calls(before).all(|call| {
+        let Some(count) = retained.get_mut(&call) else {
+            return false;
+        };
+        let present = *count > 0;
+        *count = count.saturating_sub(1);
+        present
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct UserExcerpt {
@@ -73,9 +180,6 @@ pub(crate) enum EvidenceReference {
 
 impl EvidenceReference {
     fn valid(&self) -> bool {
-        let valid_call = |call: &str| {
-            !call.is_empty() && call.len() <= MAX_CALL_ID && !call.chars().any(char::is_control)
-        };
         match self {
             Self::Indeterminate { call } => valid_call(call),
             Self::ToolResult { call, result_sha } => {
@@ -88,26 +192,34 @@ impl EvidenceReference {
         }
     }
 
-    fn from_row(row: &Value) -> Option<Self> {
+    fn from_row(row: &Value, before: &[Value]) -> Option<Self> {
         match message_protocol::kind(row)? {
             MessageKind::Tool | MessageKind::ApplicationResult => {
                 let call = super::turns::answered_call(row)?;
-                let text = row["content"].as_str().unwrap_or_default();
-                let payload = text
-                    .strip_prefix(super::turns::APPLICATION_RESULT_PREFIX)
-                    .unwrap_or(text);
-                if payload.len() <= 1024
-                    && serde_json::from_str::<Value>(payload)
-                        .is_ok_and(|value| value["outcome_unknown"] == true)
-                {
-                    let result = Self::Indeterminate { call };
-                    return result.valid().then_some(result);
+                if planning_result(row, before, &call) {
+                    return None;
+                }
+                if let Ok(value) = serde_json::from_str::<Value>(result_text(row)) {
+                    match result_status(&value) {
+                        ResultStatus::Unknown => {
+                            return Some(Self::Indeterminate {
+                                call: call_label(call),
+                            });
+                        }
+                        ResultStatus::NotRun
+                        | ResultStatus::Failed
+                        | ResultStatus::AwaitingApproval => return None,
+                        ResultStatus::Recorded => {}
+                    }
                 }
                 let result_sha = row[super::tool_results::RESULT_SHA]
                     .as_str()
                     .filter(|value| crate::project_data::is_sha256(value))
                     .map(str::to_owned);
-                let result = Self::ToolResult { call, result_sha };
+                let result = Self::ToolResult {
+                    call: call_label(call),
+                    result_sha,
+                };
                 result.valid().then_some(result)
             }
             MessageKind::Audition | MessageKind::HostNotice => {
@@ -140,6 +252,21 @@ pub(super) fn valid(excerpts: &[UserExcerpt], evidence: &[EvidenceReference]) ->
 pub(crate) fn collect<'a>(
     rows: impl DoubleEndedIterator<Item = &'a Value>,
 ) -> (Vec<UserExcerpt>, Vec<EvidenceReference>) {
+    collect_reversed(rows.rev().map(|row| (row, &[][..])))
+}
+
+pub(super) fn collect_saved(rows: &[Value]) -> (Vec<UserExcerpt>, Vec<EvidenceReference>) {
+    collect_reversed(
+        rows.iter()
+            .enumerate()
+            .rev()
+            .map(|(index, row)| (row, &rows[..index])),
+    )
+}
+
+fn collect_reversed<'a>(
+    rows: impl Iterator<Item = (&'a Value, &'a [Value])>,
+) -> (Vec<UserExcerpt>, Vec<EvidenceReference>) {
     let mut excerpts = Vec::new();
     let mut evidence = Vec::new();
     let mut user_rows = HashSet::new();
@@ -148,7 +275,7 @@ pub(crate) fn collect<'a>(
     let mut audio = 0;
     let mut tools = 0;
     let mut unresolved = 0;
-    for row in rows.rev() {
+    for (row, before) in rows {
         let summary = message_protocol::legacy(row).and_then(|meta| meta.summary().cloned());
         if excerpts.len() < MAX_EXCERPTS && remaining > 0 {
             let direct = summary
@@ -172,7 +299,7 @@ pub(crate) fn collect<'a>(
         if audio + tools < MAX_EVIDENCE || unresolved < MAX_UNRESOLVED {
             let direct = summary
                 .is_none()
-                .then(|| EvidenceReference::from_row(row))
+                .then(|| EvidenceReference::from_row(row, before))
                 .flatten();
             let carried = summary
                 .into_iter()
@@ -226,19 +353,144 @@ pub(crate) fn append_context(
         for reference in evidence {
             match reference {
                 EvidenceReference::Indeterminate { call } => {
+                    let label = if call.starts_with(CALL_DIGEST) {
+                        "Tool call digest"
+                    } else {
+                        "Tool call"
+                    };
                     let _ = writeln!(
                         content,
-                        "- Tool call {} has an unknown outcome. Resolve it before repeating the operation.",
+                        "- {label} {} has an unknown outcome. Check the live project or original receipt before repeating the operation.",
                         serde_json::json!(call)
                     );
                 }
-                EvidenceReference::ToolResult { call, .. } => {
-                    let _ = writeln!(content, "- Tool result {}", serde_json::json!(call));
+                EvidenceReference::ToolResult { call, result_sha } => {
+                    if let Some(hash) = result_sha {
+                        let _ = writeln!(
+                            content,
+                            "- Tool result {} (result_sha {hash})",
+                            serde_json::json!(call)
+                        );
+                    } else {
+                        let _ = writeln!(
+                            content,
+                            "- Recorded result for provider call {}",
+                            serde_json::json!(call)
+                        );
+                    }
                 }
                 EvidenceReference::NativeAudio { reference } => {
                     let _ = writeln!(content, "- Native audio {reference}");
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use message_protocol::{MessageMeta, SummaryMeta};
+    use serde_json::json;
+
+    fn answer(id: &str, tool: &str, result: Value) -> [Value; 2] {
+        [
+            json!({"role":"assistant","tool_calls":[{"id":id,"function":{"name":tool}}]}),
+            json!({"role":"tool","tool_call_id":id,"content":result.to_string()}),
+        ]
+    }
+
+    fn folded(evidence: Vec<EvidenceReference>) -> Value {
+        message_protocol::typed_row(
+            MessageMeta::Summary(SummaryMeta {
+                evidence,
+                ..SummaryMeta::default()
+            }),
+            "Earlier conversation".into(),
+        )
+    }
+
+    #[test]
+    fn plans_failed_calls_and_unstarted_calls_do_not_displace_recorded_evidence() {
+        let mut view = Vec::from(answer("edit", "project_edit", json!({"applied":true})));
+        for index in 0..4 {
+            view.extend(answer(
+                &format!("plan-{index}"),
+                "plan_update",
+                json!({"ok":true}),
+            ));
+            view.extend(answer(
+                &format!("fail-{index}"),
+                "render_range",
+                json!({"ok":false}),
+            ));
+            view.extend(answer(
+                &format!("skip-{index}"),
+                "edit",
+                json!({"not_run":true}),
+            ));
+        }
+        let (_, evidence) = collect_saved(&view);
+        assert_eq!(
+            evidence,
+            vec![EvidenceReference::ToolResult {
+                call: "edit".into(),
+                result_sha: None
+            }]
+        );
+    }
+
+    #[test]
+    fn long_unknown_call_id_survives_compaction_without_its_signature() {
+        let signature = "opaque-provider-state-".repeat(30);
+        let view = answer(&signature, "project_edit", json!({"outcome_unknown":true}));
+        let (_, evidence) = collect_saved(&view);
+        assert_eq!(evidence, collect(view.iter()).1);
+        let [EvidenceReference::Indeterminate { call }] = evidence.as_slice() else {
+            panic!("expected unresolved edit evidence: {evidence:?}");
+        };
+        assert!(valid_call(call) && call.starts_with(CALL_DIGEST));
+        let mut context = String::new();
+        append_context(&mut context, &[], &evidence);
+        assert!(context.contains("unknown outcome"));
+        assert!(!context.contains("opaque-provider-state"));
+        let compacted = [folded(evidence)];
+        assert!(preserves_unresolved(&view, &compacted));
+        assert!(preserves_unresolved(&compacted, &compacted));
+        assert!(!preserves_unresolved(&view, &[]));
+    }
+
+    #[test]
+    fn dropping_an_unresolved_outcome_to_fit_the_summary_cap_is_observable() {
+        let view: Vec<_> = (0..=MAX_UNRESOLVED)
+            .flat_map(|index| {
+                answer(
+                    &format!("edit-{index}"),
+                    "edit",
+                    json!({"outcome_unknown":true}),
+                )
+            })
+            .collect();
+        let (_, evidence) = collect_saved(&view);
+        assert_eq!(evidence.len(), MAX_UNRESOLVED);
+        let compacted = [folded(evidence)];
+        assert!(!preserves_unresolved(&view, &compacted));
+    }
+
+    #[test]
+    fn one_reference_cannot_cover_unresolved_calls_with_a_reused_provider_id() {
+        let mut view = Vec::from(answer(
+            "call_0",
+            "project_edit",
+            json!({"outcome_unknown":true}),
+        ));
+        view.extend(answer(
+            "call_0",
+            "project_set_tempo",
+            json!({"outcome_unknown":true}),
+        ));
+        let compacted = [folded(collect_saved(&view).1)];
+        assert!(!preserves_unresolved(&view, &compacted));
+        assert!(preserves_unresolved(&view, &view));
     }
 }

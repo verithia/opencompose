@@ -864,6 +864,7 @@ pub fn fold_wire(
         folded.extend_from_slice(&messages[cut..]);
         if (paired && turns::check_pairing(&folded[head..]).is_err())
             || !crate::ai::media::preserves_deliveries(messages, &folded)
+            || !crate::ai::sessions::continuity::preserves_unresolved(messages, &folded)
             || !limits.fits(&folded)
         {
             continue;

@@ -3,14 +3,15 @@
 //!
 //! The loop holds the wire it sends and is the only writer of the turn's
 //! saved messages. Every message is recorded the moment it exists: the
-//! assistant round before its calls run, each result as its call returns, the
-//! round's deliveries after the last result. A native call is marked as
-//! started just before it is dispatched. So whatever stops a turn (a person,
-//! the round cap, a provider failure or a crash), each completed call keeps
-//! its real result, a call that was running reads "outcome unknown", and one
-//! that never started reads "not run". This holds for text-protocol calls
-//! too: their id travels in the saved messages' metadata. Committed Clip
-//! edits stay through a stop and retain their individual undo entries.
+//! assistant round before its calls run, each result as its call returns, and
+//! the round's listening deliveries after the last result. A plan update
+//! records its state in the same journal entry as the result. Dispatching a
+//! tool that can act outside the transcript first records a start marker.
+//! When a turn stops, completed calls keep their results, a started call
+//! whose result is missing reads "outcome unknown" and an unstarted call
+//! reads "not run". This holds for text-protocol calls too: their id travels
+//! in the saved messages' metadata. Committed Clip edits stay through a
+//! stop and retain their individual undo entries.
 //!
 //! The loop knows nothing about Tauri. A [`Host`] supplies the provider, the
 //! tools, the person (if any) and the store; the desktop and headless hosts
@@ -26,6 +27,7 @@ pub mod steering;
 mod transactions;
 pub mod wire;
 
+use crate::ai::session_state::{SessionState, state_row};
 use crate::ai::sessions::tool_results::{FULL_RESULT, RESULT_SHA};
 use crate::ai::sessions::turns::APPLICATION_RESULT_PREFIX;
 use crate::ai::sessions::{CompactionFailure, MessageKind, SessionPermission, message_meta};
@@ -642,9 +644,8 @@ struct Ran {
     mutates: bool,
     deferred: bool,
     review_conflict: bool,
-    /// Delivery rows the call produced after its result, such as the state
-    /// rows a plan_update records for the round.
-    rows: Vec<Value>,
+    /// State that takes effect only when the result is recorded with it.
+    states: Vec<SessionState>,
 }
 
 struct ReviewRefusal {
@@ -883,6 +884,7 @@ impl<H: Host> Turn<'_, H> {
             }
             self.previous = keys;
             let mut deliveries = Vec::new();
+            let mut state_changed = false;
             for call in &calls {
                 self.stop_if_cancelled()?;
                 self.last_action = call.name.clone();
@@ -891,6 +893,7 @@ impl<H: Host> Turn<'_, H> {
                     tool: call.name.clone(),
                 });
                 let ran = self.run_call(call, &deliveries).await?;
+                state_changed |= !ran.states.is_empty();
                 self.finish_call(call, native, ran, &mut deliveries, &mut observation)
                     .await?;
                 if self.cancel.is_cancelled() {
@@ -905,6 +908,8 @@ impl<H: Host> Turn<'_, H> {
             deliveries.extend(self.budget_notices(remaining));
             if !deliveries.is_empty() {
                 self.push(deliveries).await?;
+            }
+            if state_changed {
                 self.refresh_state_context();
             }
         }
@@ -1182,7 +1187,7 @@ impl<H: Host> Turn<'_, H> {
             mutates: gate.modifies,
             deferred: false,
             review_conflict: false,
-            rows: Vec::new(),
+            states: Vec::new(),
         };
         let args = match call.args() {
             Ok(args) => args,
@@ -1328,8 +1333,10 @@ impl<H: Host> Turn<'_, H> {
             return Ok(ran);
         }
         if let Some(shape) = self.spec.audio
-            && let Some((clips, encoded, shape)) = proposed_listening_size(name, &shaped, shape)
-            && let Some(refusal) = self.admit_listening_size(deliveries, clips, encoded, shape)
+            && let Some((clips, encoded, seconds, shape)) =
+                proposed_listening_size(name, &shaped, shape)
+            && let Some(refusal) =
+                self.admit_listening_size(deliveries, clips, encoded, seconds, shape)
         {
             ran.failed = true;
             ran.result = refusal;
@@ -1466,10 +1473,7 @@ impl<H: Host> Turn<'_, H> {
             .and_then(|args| args.into_states())
         {
             Ok(states) => {
-                ran.rows = states
-                    .iter()
-                    .map(crate::ai::session_state::state_row)
-                    .collect();
+                ran.states = states;
                 ran.result = json!({ "status": "ok" });
             }
             Err(error) => {
@@ -1712,7 +1716,7 @@ impl<H: Host> Turn<'_, H> {
             mutates,
             deferred,
             review_conflict,
-            rows,
+            states,
         } = ran;
         let transaction = TRANSACTION_TOOLS.contains(&name);
         let mut observed = None;
@@ -1747,7 +1751,9 @@ impl<H: Host> Turn<'_, H> {
                 }
             }
         }
-        self.done += 1;
+        if states.is_empty() {
+            self.done += 1;
+        }
         let edited = mutates && !failed && !transaction && !declined;
         if edited {
             self.edits += 1;
@@ -1861,7 +1867,15 @@ impl<H: Host> Turn<'_, H> {
             // only its hash on the row, so a restart still reads it.
             message[FULL_RESULT] = json!(text);
         }
-        self.push(vec![message]).await?;
+        let mut rows = vec![message];
+        if !failed {
+            // The journal can recover either the entire update or none of it.
+            rows.extend(states.iter().map(state_row));
+        }
+        self.push(rows).await?;
+        if !states.is_empty() {
+            self.done += 1;
+        }
         if let Some(text) = full
             && let Some(sha) = self.wire.last().and_then(|row| row[RESULT_SHA].as_str())
         {
@@ -1910,7 +1924,6 @@ impl<H: Host> Turn<'_, H> {
             }
             deliveries.extend(comparison);
         }
-        deliveries.extend(rows);
         Ok(())
     }
 
@@ -1921,11 +1934,16 @@ impl<H: Host> Turn<'_, H> {
         proposed: impl Iterator<Item = &'b Value>,
         shape: AudioShape,
     ) -> Option<Value> {
-        let (clips, encoded) = proposed.fold((0usize, 0usize), |(clips, bytes), row| {
-            let encoded = row["input_audio"]["data"].as_str().map_or(0, str::len);
-            (clips + 1, bytes.saturating_add(encoded))
-        });
-        self.admit_listening_size(pending, clips, encoded, shape)
+        let mut clips = 0;
+        let mut encoded = 0usize;
+        let mut seconds = 0.0_f64;
+        for row in proposed {
+            clips += 1;
+            encoded =
+                encoded.saturating_add(row["input_audio"]["data"].as_str().map_or(0, str::len));
+            seconds = seconds.max(wire::TokenBudget::delivered_seconds(row).unwrap_or_default());
+        }
+        self.admit_listening_size(pending, clips, encoded, seconds, shape)
     }
 
     fn admit_listening_size(
@@ -1933,6 +1951,7 @@ impl<H: Host> Turn<'_, H> {
         pending: &[Value],
         clips: usize,
         encoded: usize,
+        seconds: f64,
         shape: AudioShape,
     ) -> Option<Value> {
         if clips == 0 {
@@ -1951,10 +1970,17 @@ impl<H: Host> Turn<'_, H> {
                 );
             }
         };
-        if used.saturating_add(encoded) <= max {
-            return None;
+        if used.saturating_add(encoded) > max {
+            return Some(listening_budget_refusal(used, encoded, clips, shape));
         }
-        Some(listening_budget_refusal(used, encoded, clips, shape))
+        let mut budget = self.budget?;
+        budget.audio_rate = self.host.audio_token_rate();
+        let room = budget.listening_room(&self.wire, pending, clips);
+        (seconds > room).then(|| json!({
+            "ok": false, "code":"listening.request_budget", "limit":"context_window",
+            "context_window":budget.window, "max_seconds_per_excerpt":room,
+            "error":format!("The retained audio and tools leave at most {:.3} seconds per excerpt in the {}-token window. Shorten the request or continue without more audio.", (room * 1000.0).floor() / 1000.0, budget.window)
+        }))
     }
 
     /// Answer the round's unstarted calls and settle its open transaction.
@@ -2206,7 +2232,7 @@ fn proposed_listening_size(
     name: &str,
     args: &Map<String, Value>,
     shape: AudioShape,
-) -> Option<(usize, usize, AudioShape)> {
+) -> Option<(usize, usize, f64, AudioShape)> {
     let (clips, seconds, format) = match name {
         "audition_range" if args.get("selector").is_none_or(Value::is_null) => (
             1,
@@ -2248,6 +2274,7 @@ fn proposed_listening_size(
     Some((
         clips,
         encoded * clips,
+        seconds.min(crate::commands::render::AUDITION_MAX_SECONDS),
         AudioShape {
             sample_rate,
             channels,

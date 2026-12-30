@@ -39,6 +39,8 @@ struct WireMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     discarded_auditions: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    covered_rows: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     rollback_notice: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     proposal_notice: Option<String>,
@@ -65,6 +67,8 @@ pub(crate) struct SummaryMeta {
     /// Summary prose kept separately from generated headers and inventories.
     pub summary_text: Option<String>,
     pub discarded_auditions: Option<usize>,
+    /// Number of rows in the checkpoint described by the generated digest.
+    pub covered_rows: Option<usize>,
     pub rollback_notice: Option<String>,
     pub proposal_notice: Option<String>,
     pub user_excerpts: Vec<UserExcerpt>,
@@ -167,6 +171,7 @@ impl SummaryMeta {
                 .summary_text
                 .as_ref()
                 .is_none_or(|text| text.len() <= super::summary::MAX_SUMMARY_BYTES)
+            && self.covered_rows != Some(0)
             && continuity::valid(&self.user_excerpts, &self.evidence)
     }
 }
@@ -296,6 +301,7 @@ impl TryFrom<WireMeta> for MessageMeta {
             mut standing_intent,
             mut summary_text,
             mut discarded_auditions,
+            mut covered_rows,
             mut rollback_notice,
             mut proposal_notice,
             mut user_excerpts,
@@ -339,6 +345,7 @@ impl TryFrom<WireMeta> for MessageMeta {
                 standing_intent: standing_intent.take(),
                 summary_text: summary_text.take(),
                 discarded_auditions: discarded_auditions.take(),
+                covered_rows: covered_rows.take(),
                 rollback_notice: rollback_notice.take(),
                 proposal_notice: proposal_notice.take(),
                 user_excerpts: user_excerpts.take().unwrap_or_default(),
@@ -352,6 +359,7 @@ impl TryFrom<WireMeta> for MessageMeta {
         let foreign = standing_intent.is_some()
             || summary_text.is_some()
             || discarded_auditions.is_some()
+            || covered_rows.is_some()
             || rollback_notice.is_some()
             || proposal_notice.is_some()
             || user_excerpts.is_some()
@@ -379,6 +387,7 @@ impl From<&MessageMeta> for WireMeta {
             standing_intent: None,
             summary_text: None,
             discarded_auditions: None,
+            covered_rows: None,
             rollback_notice: None,
             proposal_notice: None,
             user_excerpts: None,
@@ -404,6 +413,7 @@ impl From<&MessageMeta> for WireMeta {
                 wire.standing_intent = summary.standing_intent;
                 wire.summary_text = summary.summary_text;
                 wire.discarded_auditions = summary.discarded_auditions;
+                wire.covered_rows = summary.covered_rows;
                 wire.rollback_notice = summary.rollback_notice;
                 wire.proposal_notice = summary.proposal_notice;
                 wire.user_excerpts =

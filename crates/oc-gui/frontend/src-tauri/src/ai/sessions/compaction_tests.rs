@@ -75,6 +75,141 @@ fn rounds() -> Vec<Value> {
 }
 
 #[test]
+fn queued_goal_survives_compaction_history_deletion_and_the_size_cap() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path());
+    let session = store.create(None, None, None, None).unwrap();
+    let id = &session.id;
+    let mut view = rounds();
+    view.push(user("Continue with the next section"));
+    store.append_turn(id, &view, None).unwrap();
+    store
+        .set_goal(id, Some("Superseded while summarizing"), true)
+        .unwrap();
+    let plan = store.plan_compaction_now(id, 0, &facts()).unwrap();
+    Store::new(store.root()).set_goal(id, None, true).unwrap();
+    store.commit_compaction(plan, None).unwrap();
+    let clear = SessionState::GoalCleared {
+        author: StateAuthor::Person,
+    };
+    assert_eq!(store.open_page(id, 1).unwrap().state, vec![clear.clone()]);
+    store.drop_history(id, 1).unwrap();
+    assert_eq!(read_records(&store.find(id).unwrap().0).unwrap().len(), 1);
+
+    let reopened = Store::new(store.root());
+    assert_eq!(
+        reopened.open_page(id, 1).unwrap().state,
+        vec![clear.clone()]
+    );
+    let (dir, _) = reopened.find(id).unwrap();
+    let length = std::fs::metadata(dir.join(MESSAGES_FILE)).unwrap().len();
+    let capped = reopened.with_session_cap(length + 128);
+    capped
+        .append_turn(id, &[user(&"Next part. ".repeat(80))], None)
+        .unwrap();
+    assert_eq!(
+        read_current(&dir).unwrap().last_kind,
+        Some(RecordKind::Trim)
+    );
+    assert_eq!(
+        Store::new(capped.root()).open_page(id, 1).unwrap().state,
+        vec![clear]
+    );
+}
+
+fn comparison_round() -> Vec<Value> {
+    let audio = |kind, name: &str, sha: &str| {
+        let mut row = json!({
+            "role":"user",
+            "content":name,
+            "context":"audition",
+            "media":[{
+                "kind":"audio", "name":name, "path":format!("/attachments/{name}"),
+                "mime":"audio/wav", "bytes":8192, "duration_secs": 0.25, "sha256": sha.repeat(64),
+            }],
+        });
+        message_protocol::tag(&mut row, MessageMeta::new(kind));
+        row
+    };
+    let mut detail = result("compare");
+    detail["content"] = json!(json!({"detail": "x".repeat(8000)}).to_string());
+    vec![
+        user("Compare the two excerpts"),
+        round(&["compare"]),
+        detail,
+        audio(MessageKind::ComparisonReference, "reference.wav", "a"),
+        audio(MessageKind::ComparisonCandidate, "candidate.wav", "b"),
+    ]
+}
+
+#[test]
+fn automatic_compaction_refuses_to_detach_a_saved_comparison_from_its_round() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path());
+    let session = store.create(None, None, None, None).unwrap();
+    let id = &session.id;
+    let (dir, _) = store.find(id).unwrap();
+    let mut rows = comparison_round();
+    rows.push(user("Keep the comparison in mind"));
+    let _ = append_records(&dir, &[turn_record(&now(), rows)]).unwrap();
+    let bytes = std::fs::read(dir.join(MESSAGES_FILE)).unwrap();
+    let view = store.view(id).unwrap();
+    let plan = plan_compaction_request(&view, 0, &facts(), id).unwrap();
+    assert!(super::super::media::preserves_deliveries(
+        &view,
+        &plan.fallback
+    ));
+    assert!(
+        plan.fallback
+            .iter()
+            .all(|row| row["tool_call_id"].is_null())
+    );
+    assert!(store.plan_compaction_now(id, 0, &facts()).is_err());
+    let error = store.commit_compaction(plan, None).unwrap_err();
+    assert_eq!(error.kind, SessionErrorKind::Conflict);
+    assert_eq!(std::fs::read(dir.join(MESSAGES_FILE)).unwrap(), bytes);
+
+    let explicit = store
+        .compact_requested(id, None, &facts(), &|| Ok(()))
+        .unwrap();
+    assert_eq!(store.view(id).unwrap(), explicit.messages);
+}
+
+#[test]
+fn session_size_cap_refuses_to_strip_active_audio_or_its_tool_round() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path());
+    let session = store.create(None, None, None, None).unwrap();
+    let id = &session.id;
+    let (dir, _) = store.find(id).unwrap();
+    let record = turn_record(&now(), comparison_round());
+    let _ = append_records(&dir, &[record]).unwrap();
+    let journal = dir.join(MESSAGES_FILE);
+    let bytes = std::fs::read(&journal).unwrap();
+    let view = store.view(id).unwrap();
+    let cap = bytes.len() as u64 + 128;
+    for ask_length in [1000, 5500] {
+        let new_row = user(&"x".repeat(ask_length));
+        let mut proposed = view.clone();
+        proposed.push(new_row.clone());
+        let candidate = newest_that_fit(&proposed, cap / 2);
+        assert_eq!(
+            candidate
+                .iter()
+                .filter(|row| super::super::media::carries_media(row))
+                .count(),
+            if ask_length == 1000 { 2 } else { 0 },
+        );
+        assert!(candidate.iter().all(|row| row["tool_call_id"].is_null()));
+        let error =
+            append_records_under(&dir, &[turn_record(&now(), vec![new_row])], cap).unwrap_err();
+        assert!(error.contains("trimming would remove"));
+        assert_eq!(std::fs::read(&journal).unwrap(), bytes);
+        assert_eq!(store.view(id).unwrap(), view);
+    }
+}
+
+#[test]
 fn corrections_and_unresolved_evidence_survive_two_compactions_and_reopen() {
     let (store, project) = fixture("reopen-continuity");
     let session = store
@@ -143,7 +278,7 @@ fn corrections_and_unresolved_evidence_survive_two_compactions_and_reopen() {
         row["content"]
             .as_str()
             .unwrap()
-            .contains("Resolve it before repeating")
+            .contains("original receipt before repeating")
     );
     assert!(row.get("input_audio").is_none());
     std::fs::remove_dir_all(store.root().parent().unwrap()).unwrap();
@@ -489,20 +624,6 @@ fn a_refused_admission_saves_nothing() {
     std::fs::remove_dir_all(store.root().parent().unwrap()).unwrap();
 }
 
-/// Reads every session's metadata from a fixed copy, so the file on disk can
-/// be made unwritable without hiding the session.
-#[derive(Debug)]
-struct FixedMeta(SessionMeta);
-
-impl lookup::Io for FixedMeta {
-    fn workspaces(&self, root: &Path) -> lookup::Workspaces {
-        lookup::Disk.workspaces(root)
-    }
-    fn metadata(&self, _path: &Path) -> Result<Option<SessionMeta>, lookup::Error> {
-        Ok(Some(self.0.clone()))
-    }
-}
-
 #[test]
 fn a_landed_compaction_succeeds_even_when_its_metadata_cannot_be_written() {
     let (store, project) = fixture("compaction-meta");
@@ -526,13 +647,10 @@ fn a_landed_compaction_succeeds_even_when_its_metadata_cannot_be_written() {
             },
         )
         .unwrap();
-    let (dir, meta) = store.find(&session.id).unwrap();
-    // A directory where the metadata file goes makes its atomic replace fail.
-    std::fs::remove_file(dir.join(META_FILE)).unwrap();
-    std::fs::create_dir(dir.join(META_FILE)).unwrap();
-    let blocked = Store::with_lookup(store.root(), Arc::new(FixedMeta(meta)));
-    let outcome = blocked.compact(&session.id, None, &facts()).unwrap();
-    let (current, _) = read_view(&dir).unwrap();
+    let outcome = test_support::with_blocked_meta(&store, &session.id, |blocked| {
+        blocked.compact(&session.id, None, &facts()).unwrap()
+    });
+    let current = store.view(&session.id).unwrap();
     assert_eq!(current, outcome.messages, "the compaction is the view");
     std::fs::remove_dir_all(store.root().parent().unwrap()).unwrap();
 }

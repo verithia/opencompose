@@ -281,15 +281,21 @@ turn:
 
 | kind | meaning |
 | --- | --- |
-| `turn` | messages appended for one model turn (one provider request) |
+| `turn` | messages appended for a model turn or a journaled goal edit |
 | `compaction` | replaces the whole conversation with a summary |
 | `trim` | replaces the whole conversation with the newest messages that fit the size cap |
 
 A `compaction` or `trim` record replaces the conversation, and each states what
 it dropped (`dropped.from`, `dropped.to`, `tokens_before`, `tokens_after`). Both
 are appended like a turn; the file is rewritten only when the size cap trims it
-or the history before a compaction is dropped. A line that cannot be read is
-skipped and counted; it never hides the rest of the file.
+or the history before a compaction is dropped. If a size trim would discard
+an active media delivery or the tool round that produced it, the write is
+refused and the transcript stays intact. An unreadable line is skipped and
+counted.
+
+The optional `pending_goal` entry queues a human goal edit or records its
+resolution. A replacing record carries forward the queue so indexed reads
+and history deletion show the same state.
 
 ### The current view and `view.json`
 
@@ -363,7 +369,7 @@ Limits, all enforced in the store:
 | limit | value | behaviour at the limit |
 | --- | --- | --- |
 | conversations per workspace | 32 | the least recently updated is deleted |
-| `messages.jsonl` | 1 GiB | the oldest messages are replaced by a `trim` record stating the range |
+| `messages.jsonl` | 1 GiB | a `trim` record drops the oldest messages if all active media and their producing tool rounds survive |
 | one message | 400,000 characters | the text is clipped with `…` |
 | saved conversation sent to a provider | 96 messages | the request goes out as the client built it instead |
 | audition archive (both directories) | 256 MiB | the oldest unreferenced file is evicted; then the oldest render, then the oldest clip. A file the turn is writing is never evicted |
@@ -375,7 +381,6 @@ Limits, all enforced in the store:
  "model":"gemini-4-argon","provider":"google","workspace_key":"3f2a…",
  "workspace":"/Users/…/songs","project_path":"/Users/…/songs/song.ocp",
  "pending_binding":{"from":"/Users/…/songs/old.ocp","cause":"moved"},
- "pending_state":{"kind":"goal_set","text":"finish the bridge","author":"person"},
  "history_mark":{"project":"/Users/…/songs/song.ocp","at":42,"max_id":42},
  "tool_surface":{"names":["tracks_list","tracks_mix"],"permission":"write"},
  "turns":7,"tokens":9321,"compacted_at":"2026-10-29T07:41:02.019Z"}
@@ -389,9 +394,6 @@ the edit-history cursor the conversation ended its previous turn at: the
 canonical `project` it belongs to, the id of the newest applied entry `at`
 (absent before the first edit), and the largest id the history held. A rebind or
 a move clears it, because the `project_bound` notice covers that boundary.
-`pending_state` is present only between a goal change made while the
-conversation had an open tool round and the next admitted turn: that turn writes
-the typed row before the person's message and clears the field.
 `tool_surface` holds the tool names and permission mode the conversation's
 latest prepared turn offered. The first turn records it silently. A later turn
 whose tools or permission differ writes one typed `tool_surface` host notice
@@ -446,20 +448,22 @@ The goal and the plan are typed conversation state, saved like any other row:
 - `plan_set` carries at most 32 items of at most 200 characters each, each
   `pending`, `in_progress` or `done`, with at most one item in progress.
 
-The newest goal row and the newest plan row define the current state. There is
-no separate metadata field: a rewind that cuts before a row removes its effect,
-and a fork that copies the conversation copies the state it had at the cut. A
-`goal_cleared` row and an empty `plan_set` clear that part. The row's `content`
-is the English text the model reads, derived only from the typed value.
+The newest goal row and the newest plan row define the saved state. A rewind
+that cuts before a row removes its effect, and a fork at a selected row copies
+the state the conversation had at the cut. A `goal_cleared` row clears the goal.
+An empty `plan_set` clears the plan. The model reads the row's `content`, which
+comes from the typed value.
 
 The person writes a goal with the composer's `/goal <text>` command, which
 appends one `goal_set` row, and clears it with the chip, which appends a
 `goal_cleared` row. The agent writes both through the panel-local `plan_update`
-tool. While a turn has a tool round open, a goal change waits in `meta.json` as
-`pending_state`; the next admitted turn writes it before the new message,
-because a state row cannot follow calls that have no result yet. The newest
-transcript page reports `pending_state` as part of its state, so a reload or a
-recall repaint shows the goal or plan the next turn will write.
+tool. If a turn is running or has an open tool round, the journal queues the
+latest human goal edit separately from the message rows. The next admitted turn
+writes it as a state row after any outstanding tool results and before the new
+message. A full fork applies a queued edit after closing the inherited round.
+A fork at a selected row copies the goal at that row. Rewinding discards the
+queued edit in the same journal record as the cut, including when the metadata
+write fails.
 
 On every request the backend adds one short derived row after the system rows,
 naming the current goal and plan. It is not saved, and the loop rebuilds it after
@@ -481,8 +485,8 @@ exceed the budget. An open comparison needs room for both sides. The agent
 can request a shorter excerpt or proceed without new audio.
 
 Automatic compaction and temporary request folding preserve the ordered
-deliveries in the active conversation. When a safe fold cannot make the
-request fit, preparation stops and keeps the earlier audio. Ordinary audition
+deliveries and the tool rounds that produced them. When a safe fold cannot
+make the request fit, preparation stops and keeps the earlier audio. Ordinary audition
 rows archive their clips by reference. Anonymous blind comparisons remain
 temporary and cannot be replayed after their grants expire. Disk retention,
 the model's context window and the inline byte limit are independent.
@@ -519,9 +523,8 @@ workspace directory on one truncated line. The list shows the recorded
 a row, because the saved wire has none.
 
 The newest transcript page also carries the current goal and plan from the
-whole saved view, including explicit clears and a change still waiting in
-`pending_state`. Loading older transcript pages
-does not replace that current state with an older goal or plan.
+whole saved view, including explicit clears and a queued goal edit. Loading
+older transcript pages preserves the current goal and plan.
 
 Each row offers, for that conversation:
 
@@ -819,7 +822,8 @@ a restored conversation opens on its latest answer; expanding it shows the full
 summary the compaction wrote.
 
 An explicit compaction can replace older audition rows with a summary.
-Automatic compaction refuses a candidate that would change the deliveries.
+Automatic compaction refuses a candidate that would change the deliveries
+or remove their producing tool rounds.
 The original transcript and archive have separate retention limits.
 ```
 
@@ -1030,6 +1034,12 @@ The agent surface exposes the same six as tools, except `sessions_delete`:
 deleting a saved conversation is the user's decision, so no model is offered it.
 The panel's list does offer it, behind a confirmation that names the
 conversation. No command here writes to the project.
+
+When a fork or rewind lands inside a compacted conversation, the host keeps
+the summary of the older turns and removes the generated digest for the
+later checkpoint. The optional `covered_rows` field counts the rows of that
+checkpoint. Retained auditions stay with their own rounds, so an earlier
+branch cannot receive a later answer or listening result.
 
 ## What a summary loses
 

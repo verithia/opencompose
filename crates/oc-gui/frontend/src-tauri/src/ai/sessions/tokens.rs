@@ -65,6 +65,33 @@ impl TokenBudget {
         (self.estimate(wire) as f64 * self.scale).ceil() as u64
     }
 
+    /// An upper bound, before rendering. Only charge rows that even a text
+    /// fold must keep. The resolved request still accounts for the receipt,
+    /// any remaining prose and the actual audio headers before dispatch.
+    pub(crate) fn listening_room(&self, wire: &[Value], pending: &[Value], clips: usize) -> f64 {
+        let pinned = wire
+            .iter()
+            .filter(|row| row["role"] == "system" || crate::ai::media::carries_media(row))
+            .chain(pending);
+        let used = pinned.fold(self.fixed, |count, row| {
+            count
+                .saturating_add(message_tokens(row))
+                .saturating_add(media_tokens_at_rate(
+                    std::slice::from_ref(row),
+                    self.audio_rate,
+                ))
+        });
+        // A pinned request may shrink the reply, but it must allow at least one
+        // output position. Each excerpt rounds up independently.
+        let input = (self.window.saturating_sub(1) as f64 / self.scale).floor() as u64;
+        let per_clip = input.saturating_sub(used) / clips.max(1) as u64;
+        per_clip as f64 / f64::from(self.audio_rate.unwrap_or(AUDIO_TOKENS_PER_SECOND).max(1))
+    }
+
+    pub(crate) fn delivered_seconds(row: &Value) -> Option<f64> {
+        inline_wav_seconds(row["input_audio"]["data"].as_str()?)
+    }
+
     /// Learns from a provider's reported input for exactly `wire`. A report
     /// below the estimate leaves the estimate in charge.
     pub fn calibrate(&mut self, wire: &[Value], reported: u64) {
@@ -437,4 +464,21 @@ fn accounting_estimates_delivered_frames_and_the_actual_offered_tools() {
         estimate_request(&request, Some(64)).total,
         estimate.total - estimate.tools
     );
+}
+
+#[test]
+fn listening_room_keeps_media_and_reserves_a_reply_across_profile_changes() {
+    let mut budget = TokenBudget::new(2000, 200).unwrap();
+    budget.audio_rate = Some(100);
+    let audio = json!({"role":"user","media":[{"kind":"audio","duration_secs":2.0}]});
+    let wire = [
+        json!({"role":"assistant","content":"old ".repeat(4096)}),
+        audio.clone(),
+    ];
+    let pending = [audio];
+    assert_eq!(budget.listening_room(&wire, &pending, 2), 6.95);
+    budget.audio_rate = Some(200);
+    assert_eq!(budget.listening_room(&wire, &pending, 2), 2.475);
+    budget.scale = 2.0;
+    assert_eq!(budget.listening_room(&wire, &pending, 2), 0.0);
 }

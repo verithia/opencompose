@@ -4,6 +4,44 @@
 
 use super::*;
 
+/// Keeps session lookup working while the real atomic metadata write fails.
+pub(super) fn with_blocked_meta<T>(
+    store: &Store,
+    id: &str,
+    exercise: impl FnOnce(&Store) -> T,
+) -> T {
+    let (dir, meta) = store.find(id).unwrap();
+    let path = dir.join(META_FILE);
+    let saved = dir.join("meta.json.saved");
+    std::fs::rename(&path, &saved).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let blocked = Store::with_lookup(store.root(), Arc::new(FixedMeta { path, meta }));
+    let result = exercise(&blocked);
+    std::fs::remove_dir(dir.join(META_FILE)).unwrap();
+    std::fs::rename(saved, dir.join(META_FILE)).unwrap();
+    result
+}
+
+#[derive(Debug)]
+struct FixedMeta {
+    path: PathBuf,
+    meta: SessionMeta,
+}
+
+impl lookup::Io for FixedMeta {
+    fn workspaces(&self, root: &Path) -> lookup::Workspaces {
+        lookup::Disk.workspaces(root)
+    }
+
+    fn metadata(&self, path: &Path) -> Result<Option<SessionMeta>, lookup::Error> {
+        if path == self.path {
+            Ok(Some(self.meta.clone()))
+        } else {
+            lookup::Disk.metadata(path)
+        }
+    }
+}
+
 impl Store {
     pub(in crate::ai) fn with_lookup(
         root: impl Into<PathBuf>,

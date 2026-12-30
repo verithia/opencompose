@@ -3,6 +3,7 @@
 //! Reads return the conversation a record list adds up to; writes either append
 //! whole lines or replace the file after staging the records it keeps.
 
+use super::super::session_state::SessionState;
 use super::view;
 use super::{
     MESSAGES_FILE, MessageKind, MessageMeta, SessionMeta, canonicalize_media, estimate_tokens,
@@ -33,6 +34,30 @@ pub(super) struct Dropped {
     pub to: usize,
 }
 
+/// A human goal edit waits outside the message stream until all earlier tool
+/// calls have results. Resolution in the same journal record as a rewind or
+/// admitted turn makes the edit single-use even if metadata cannot be written.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(super) enum PendingGoal {
+    Queued { state: SessionState },
+    Resolved,
+}
+
+impl PendingGoal {
+    pub(super) fn current<'a>(
+        entry: Option<&'a Self>,
+        legacy: Option<&'a SessionState>,
+    ) -> Option<&'a SessionState> {
+        match entry {
+            Some(Self::Queued { state }) => Some(state),
+            Some(Self::Resolved) => None,
+            None => legacy,
+        }
+        .filter(|state| state.is_person_goal() && state.valid())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Record {
     pub v: u32,
@@ -46,6 +71,10 @@ pub(super) struct Record {
     pub tokens_after: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncated: Option<bool>,
+    /// Replacement records carry forward the last entry so indexed reads and
+    /// history deletion keep the same queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_goal: Option<PendingGoal>,
     #[serde(default)]
     pub messages: Vec<Value>,
 }
@@ -346,15 +375,24 @@ pub(super) fn append_records_under(
             .map_err(|error| format!("sessions: {error}"))?;
         return Ok(AppendOutcome::Appended);
     }
-    let (mut view, _) = read_view(dir)?;
+    let mut current = read_current(dir)?;
     for record in records {
+        if let Some(entry) = &record.pending_goal {
+            current.pending_goal = Some(entry.clone());
+        }
         match record.kind {
-            RecordKind::Turn => view.extend(record.messages.clone()),
-            RecordKind::Compaction | RecordKind::Trim => view = record.messages.clone(),
+            RecordKind::Turn => current.messages.extend(record.messages.clone()),
+            RecordKind::Compaction | RecordKind::Trim => current.messages = record.messages.clone(),
         }
     }
+    let mut view = current.messages;
     super::turns::repair_pairing(&mut view);
     let kept = newest_that_fit(&view, cap / 2);
+    if !super::summary::preserves_round_deliveries(&view, &kept) {
+        return Err(format!(
+            "This write would exceed the {cap}-byte session limit and trimming would remove +             media or its tool results. Compact the conversation explicitly or start a new session."
+        ));
+    }
     if kept.is_empty() {
         return Err("This turn is larger than a session may hold.".into());
     }
@@ -383,6 +421,7 @@ pub(super) fn append_records_under(
         tokens_before: Some(estimate_tokens(&view)),
         tokens_after: Some(tokens_after),
         truncated: Some(true),
+        pending_goal: current.pending_goal,
         messages,
     };
     write_records(dir, &[trim])?;

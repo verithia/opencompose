@@ -4,9 +4,10 @@
 //! refused request leaves the store exactly as it was.
 
 use super::super::host_notice::{self, HostNotice, PendingBinding, ToolSurface};
-use super::super::session_state::{self, SessionState};
+use super::super::session_state;
 use super::super::session_usage;
-use super::journal::{read_view, write_meta};
+use super::journal::{PendingGoal, read_current, read_view, write_meta};
+use super::message_protocol;
 use super::row::saved_message;
 use super::summary::{PlanInputs, should_compact};
 use super::{
@@ -21,7 +22,6 @@ use std::path::Path;
 /// What the conversation's metadata owes this turn once the binding is decided.
 struct Claimed {
     pending_binding: Option<PendingBinding>,
-    pending_state: Option<SessionState>,
     changed: bool,
 }
 
@@ -62,22 +62,27 @@ impl Store {
         // The binding is decided under the store lock, before a transcript,
         // archive or snapshot write, so a refusal leaves every file unchanged.
         let claimed = claim(&mut meta, project, history).map_err(PrepareFailure::Binding)?;
-        let mut meta_changed = claimed.changed;
-        let (mut pending, _) = read_view(&dir)?;
+        let current = read_current(&dir)?;
+        let goal = current.queued_goal(&meta).map(session_state::state_row);
+        let legacy_pending = meta.pending_state.take().is_some();
+        let mut meta_changed = claimed.changed || legacy_pending;
+        let mut pending = current.messages;
         let Joined {
             incoming: mut filtered,
             closed,
         } = join(&dir, &mut pending, incoming)?;
         let plan = PlanInputs { budget, facts, id };
-        let (host_rows, surface_changed) = host_rows(&mut meta, claimed, outside, surface);
+        let (mut host_rows, surface_changed) = host_rows(&mut meta, claimed, outside, surface);
         meta_changed |= surface_changed;
+        let consumes_goal = goal.is_some();
+        host_rows.extend(goal);
         admit(&planned_request(&pending, &filtered, &host_rows, &plan))
             .map_err(PrepareFailure::Admitted)?;
 
         let audio_settings = crate::gui_settings::load().session_audio;
         let evicted_auditions = persist_auditions(&self.root, &mut filtered, &audio_settings)?;
         let start = pending.len();
-        let (appended, absorbed) = absorb(&mut pending, &filtered);
+        let (appended, absorbed) = absorb_request(&mut pending, &filtered)?;
         // The notices the model reads stand before the turn's new message, in
         // the same record, so a reload never shows the text without its cause.
         let host_count = host_rows.len();
@@ -100,7 +105,9 @@ impl Store {
         if appended > 0 || closed_round || notice_added {
             let mut added = closed;
             added.extend_from_slice(&pending[start..]);
-            written = Some(self.append(&dir, &[turn_record(&now(), added)])?);
+            let mut record = turn_record(&now(), added);
+            record.pending_goal = consumes_goal.then_some(PendingGoal::Resolved);
+            written = Some(self.append(&dir, &[record])?);
         }
         if closed_round {
             // The round is answered on disk, so its started markers are spent.
@@ -135,6 +142,7 @@ impl Store {
             || meta.provider != provider
             || meta.model != model
             || meta_changed
+            || consumes_goal
         {
             meta.provider = provider.to_owned();
             meta.model = model.to_owned();
@@ -189,8 +197,7 @@ fn claim(
         _ => {}
     }
     let pending_binding = meta.pending_binding.take();
-    let pending_state = meta.pending_state.take();
-    changed |= pending_binding.is_some() || pending_state.is_some();
+    changed |= pending_binding.is_some();
     if let Some(history) = history
         && let project = BoundProject::of(Path::new(&history.project))
         && meta.project_path.as_ref() == Some(&project)
@@ -209,7 +216,6 @@ fn claim(
     }
     Ok(Claimed {
         pending_binding,
-        pending_state,
         changed,
     })
 }
@@ -243,14 +249,26 @@ fn join(dir: &Path, pending: &mut Vec<Value>, incoming: &[Value]) -> Result<Join
     // before anything is archived or written: one orphan result would refuse
     // every later append of this conversation.
     let mut probe = pending.clone();
-    absorb(&mut probe, &incoming);
+    absorb_request(&mut probe, &incoming)?;
     turns::check_pairing(&probe).map_err(|error| format!("sessions: {error}"))?;
     Ok(Joined { incoming, closed })
 }
 
+/// A compatibility client can echo the saved transcript. Only its fresh
+/// suffix can be appended, and state changes originate in the host.
+fn absorb_request(view: &mut Vec<Value>, incoming: &[Value]) -> Result<(usize, usize), String> {
+    let (appended, fresh) = absorb(view, incoming);
+    if incoming[fresh..]
+        .iter()
+        .any(|message| message_protocol::state(message).is_some())
+    {
+        return Err("sessions: new request messages cannot supply goal or plan state".into());
+    }
+    Ok((appended, fresh))
+}
+
 /// The host rows this turn saves before its message: the binding, outside and
-/// tool-surface notices, then a goal or plan change. Also reports whether the
-/// saved tool surface changed.
+/// tool-surface notices. Also reports whether the saved tool surface changed.
 fn host_rows(
     meta: &mut SessionMeta,
     claimed: Claimed,
@@ -280,15 +298,10 @@ fn host_rows(
             surface_changed = true;
         }
     }
-    let mut rows: Vec<Value> = notices
+    let rows = notices
         .iter()
         .filter_map(|notice| saved_message(&host_notice::notice_row(notice)))
         .collect();
-    rows.extend(
-        claimed
-            .pending_state
-            .and_then(|state| saved_message(&session_state::state_row(&state))),
-    );
     (rows, surface_changed)
 }
 
