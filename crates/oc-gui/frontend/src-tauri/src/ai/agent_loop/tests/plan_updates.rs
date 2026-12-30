@@ -245,8 +245,7 @@ fn text_protocol_exposes_the_host_call_id_the_model_can_cite() {
     let result = fake
         .saved()
         .into_iter()
-        .filter(|row| turns::answered_call(row).is_some())
-        .last()
+        .rfind(|row| turns::answered_call(row).is_some())
         .unwrap();
     assert_eq!(payload(&result), json!({"status":"ok"}));
     assert!(derived_plan(fake.world().sent.last().unwrap()).contains("Prior tool result"));

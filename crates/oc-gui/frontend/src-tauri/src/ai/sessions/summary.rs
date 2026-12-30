@@ -1,6 +1,7 @@
 //! Bounded summary input and publication. Previous summary prose has its own
 //! allocation, while newer dropped turns take precedence over older output.
 
+use super::row::CONTEXT_EVIDENCE;
 use super::*;
 use continuity::{ResultStatus, result_status, result_text};
 
@@ -468,13 +469,15 @@ fn tail_messages(
             if !evidence.is_empty() {
                 let mut content = String::new();
                 continuity::append_context(&mut content, &[], &evidence);
-                messages.push(message_protocol::typed_row(
+                let mut row = message_protocol::typed_row(
                     MessageMeta::Summary(SummaryMeta {
                         evidence,
                         ..Default::default()
                     }),
                     content.trim_start().to_owned(),
-                ));
+                );
+                row["context"] = json!(CONTEXT_EVIDENCE);
+                messages.push(row);
             }
         }
         if message_protocol::state(row).is_some()

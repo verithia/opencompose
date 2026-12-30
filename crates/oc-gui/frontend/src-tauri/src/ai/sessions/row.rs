@@ -14,6 +14,8 @@ use std::path::Path;
 pub(super) const CONTEXT_AUDITION: &str = "audition";
 /// Marks the message that replaces compacted turns.
 pub(super) const CONTEXT_SUMMARY: &str = "summary";
+/// Marks the structured evidence retained at a compacted tool round.
+pub(super) const CONTEXT_EVIDENCE: &str = "evidence";
 /// Longest project path a saved message records with its snapshot.
 pub(super) const MAX_PROJECT_PATH: usize = 4096;
 /// One message of a turn is refused above this, so a single tool result cannot
@@ -342,7 +344,10 @@ pub fn strips_replay_state(messages: &[Value]) -> bool {
 
 /// A known host-context marker. A row carrying one is never user prose.
 pub(super) fn is_context_marker(value: &Value) -> bool {
-    matches!(value.as_str(), Some(CONTEXT_AUDITION | CONTEXT_SUMMARY))
+    matches!(
+        value.as_str(),
+        Some(CONTEXT_AUDITION | CONTEXT_SUMMARY | CONTEXT_EVIDENCE)
+    )
 }
 
 pub(super) fn context_of(message: &Value) -> Option<&str> {
