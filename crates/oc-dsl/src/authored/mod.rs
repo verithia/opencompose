@@ -196,7 +196,7 @@ pub enum PlaybackLength {
     Seconds(ExactDecimal),
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BoundaryFades {
     pub fade_in: Option<ClipOffset>,
@@ -426,6 +426,9 @@ pub enum Level {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SampleClip {
+    /// Preserve the gain of a stereo print even if both channels happen to match.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stereo_balance: bool,
     pub sample: String,
     pub source_range: Option<SourceRange>,
     pub mix: OutputMix,
@@ -792,15 +795,17 @@ mod read;
 mod syntax;
 pub use clock_edit::ClockEdit;
 pub use read::{
-    EditSession, OwnedEditSession, parse, parse_bytes, parse_document, parse_with_limits,
-    scan_source,
+    EditSession, FormOwner, IsolationReadback, LoweredShorthand, MaterializedClip,
+    OwnedEditSession, ShorthandScope, lower_shorthand, parse, parse_automation_value, parse_bytes,
+    parse_document, parse_event_line, parse_with_limits, scan_source,
 };
 pub use syntax::{Diagnostic, DiagnosticKind, Document, Line, SourceTree, SyntaxSubject};
 mod write;
 pub use write::{
-    format_preserving_comments, serialize, serialize_and_reopen, serialize_automation_point,
-    serialize_bus, serialize_checked, serialize_clip, serialize_placement, serialize_track,
-    serialize_track_header, with_serialized_document, with_serialized_edit_session,
+    format_preserving_comments, level as serialize_level, serialize, serialize_and_reopen,
+    serialize_automation_point, serialize_bus, serialize_checked, serialize_clip, serialize_marker,
+    serialize_offset, serialize_placement, serialize_track, serialize_track_header,
+    splice_project_clock, with_serialized_document, with_serialized_edit_session,
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -813,7 +818,9 @@ pub enum LinkSource {
     },
 }
 mod rename;
-pub use rename::{DefinitionSlot, RenameError};
+pub use rename::{
+    DefinitionSlot, EffectChain, EffectOrder, InsertEditError, InsertGuard, InsertPlan, RenameError,
+};
 
 mod identity;
 pub use identity::{
@@ -845,7 +852,7 @@ pub use hosted_receiver::{
 };
 mod synth_control;
 mod window;
-pub use window::{PreparedClock, WindowError};
+pub use window::{PlacementPass, PlacementSpan, PreparedClock, WindowError};
 pub mod lowering;
 pub mod ops;
 pub mod preview;

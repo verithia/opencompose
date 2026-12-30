@@ -91,7 +91,7 @@ fn a_hand_written_bare_track_renders_through_its_default() {
 
     // `fmt` is a formatting pass: it must leave the document as written.
     let editable = dir.join("editable.ocp");
-    std::fs::write(&editable,"@preset piano | source: soundfont\n@track keys\n  @clip line [1:1 - 2:1]\n    - i | preset: piano\n      C4 q mf\n").unwrap();
+    std::fs::write(&editable,"@preset piano | source: soundfont\n@clip line\n  - i | preset: piano\n    @0 C4 q mf\n\n@track keys\n  clip: line [1:1 - 2:1]\n").unwrap();
     let formatted = run(&["fmt", editable.to_str().unwrap()]);
     assert!(
         formatted.status.success(),
@@ -171,17 +171,19 @@ fn an_explicit_preset_still_wins_over_soundfont() {
   source: builtin
   plugin: "builtin.open_synth"
   params: {osc.a.waveform: 3, osc.a.level: 0.5, amp.attack: 0.01s, amp.sustain: 0.8, output.gain: 0.8}
+@clip line
+  - piano | preset: mine
+    @0 C4 q mf
+    @1 E4 q mf
+    @2 G4 q mf
+    @3 C5 q mf
+    @4 G4 q mf
+    @5 E4 q mf
+    @6 C4 q mf
+    @7 G3 q mf
+
 @track keys
-  @clip line [1:1 - 3:1]
-    - piano | preset: mine
-      C4 q mf
-      E4 q mf
-      G4 q mf
-      C5 q mf
-      G4 q mf
-      E4 q mf
-      C4 q mf
-      G3 q mf
+  clip: line [1:1 - 3:1]
 "#,
     )
     .unwrap();
@@ -209,10 +211,12 @@ fn a_missing_preset_file_fails_validate_and_names_the_path() {
   source: soundfont
   program: 0
   file: "media/grand.sf2"
+@clip line
+  - keys | preset: grand
+    @0 C4 q mf
+
 @track keys
-  @clip line [1:1 - 2:1]
-    - keys | preset: grand
-      C4 q mf
+  clip: line [1:1 - 2:1]
 "#,
     )
     .unwrap();

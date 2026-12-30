@@ -13,7 +13,7 @@ fn valid(source: &str) -> Project {
 
 fn writers(device: &str, a: &str, b: &str, value: &str) -> String {
     format!(
-        "@preset p | source: {device}\n@clip c\n  - x | preset: p\n    C4\n  - y | preset: p\n    E4\n@clip a | automation: clip(c).x.{a}\n  @1 {value}\n@clip b | automation: clip(c).x.{b}\n  @1 {value}\n@track t\n  clip: c [0 - 2]\n  clip: a [0 - 1]\n  clip: b [0 - 1]"
+        "@preset p | source: {device}\n@clip c\n  - x | preset: p\n    @0 C4\n  - y | preset: p\n    @0 E4\n@clip a | automation: clip(c).x.{a}\n  @1 {value}\n@clip b | automation: clip(c).x.{b}\n  @1 {value}\n@track t\n  clip: c [0 - 2]\n  clip: a [0 - 1]\n  clip: b [0 - 1]"
     )
 }
 
@@ -82,7 +82,7 @@ fn patches_and_points_share_native_units_and_ranges() {
     ] {
         let patch = format!("@preset p | source: {SYNTH}\n  params: {{{key}: VALUE}}");
         let lane = format!(
-            "@preset p | source: {SYNTH}\n@clip c\n  - x | preset: p\n    C4\n@clip lane | automation: clip(c).x.{key}\n  @1 VALUE\n@track t\n  clip: c [0 - 2]"
+            "@preset p | source: {SYNTH}\n@clip c\n  - x | preset: p\n    @0 C4\n@clip lane | automation: clip(c).x.{key}\n  @1 VALUE\n@track t\n  clip: c [0 - 2]"
         );
         for (source, owner) in [
             (patch, "p"),
@@ -122,7 +122,7 @@ fn synth_invalid_values_name_the_owner_key_units_and_range() {
     let preset = format!("@preset p | source: {SYNTH}");
     let patch = format!("{preset}\n  params: {{cutoff: 20s}}");
     let lane = format!(
-        "{preset}\n@clip c\n  - x | preset: p\n    C4\n@clip lane | automation: preset(p).output.gain\n  @1 -6dB\n@track t\n  clip: c [0 - 2]"
+        "{preset}\n@clip c\n  - x | preset: p\n    @0 C4\n@clip lane | automation: preset(p).output.gain\n  @1 -6dB\n@track t\n  clip: c [0 - 2]"
     );
     for (source, owner, token, target, range) in [
         (
@@ -175,7 +175,7 @@ fn synth_capability_warnings_use_the_authored_assignment_or_point() {
     }
 
     let lane = format!(
-        "{preset}\n@clip c\n  - x | preset: p\n    C4\n@clip lane | automation: preset(p).osc.a.warp_mode\n  @0 1\n  @1 17\n  @2 18\n@track t\n  clip: c [0 - 4]"
+        "{preset}\n@clip c\n  - x | preset: p\n    @0 C4\n@clip lane | automation: preset(p).osc.a.warp_mode\n  @0 1\n  @1 17\n  @2 18\n@track t\n  clip: c [0 - 4]"
     );
     let warning = one(&lane, "authored.synth_no_effect", "lane", "17");
     assert_eq!(warning.severity(), Severity::Warning);
@@ -198,7 +198,7 @@ fn synth_capability_warnings_use_the_authored_assignment_or_point() {
 #[test]
 fn authored_open_synth_can_pin_loudness_trim_in_native_db() {
     let source = format!(
-        "@preset p | source: {SYNTH}\n  params: {{output.gain: 0.4, output.loudness_trim_db: 0}}\n@clip c\n  - x | preset: p\n    C4\n@track t\n  clip: c [0 - 2]"
+        "@preset p | source: {SYNTH}\n  params: {{output.gain: 0.4, output.loudness_trim_db: 0}}\n@clip c\n  - x | preset: p\n    @0 C4\n@track t\n  clip: c [0 - 2]"
     );
     let lowered = valid(&source).lower().unwrap();
     let params = &lowered.presets[0].params;
@@ -219,7 +219,7 @@ fn authored_aliases_keep_their_spelling_and_lower_to_one_reset_key() {
         ("unison.width", "stereo_width", "osc.a.width"),
     ] {
         let s = format!(
-            "@preset p | source: {SYNTH}\n  params: {{{base}: 0.5}}\n@clip c\n  - x | preset: p\n    C4 w\n@clip a | automation: clip(c).x.{lane}\n  @0 0.25\n  @1 0.75\n@track t\n  clip: c [0 - 4]\n  clip: a [0 - 2]"
+            "@preset p | source: {SYNTH}\n  params: {{{base}: 0.5}}\n@clip c\n  - x | preset: p\n    @0 C4 w\n@clip a | automation: clip(c).x.{lane}\n  @0 0.25\n  @1 0.75\n@track t\n  clip: c [0 - 4]\n  clip: a [0 - 2]"
         );
         let p = valid(&s);
         let text = serialize(&p);
@@ -273,7 +273,17 @@ fn unison_ids_share_only_oscillator_a_controls() {
 #[test]
 fn unison_voice_count_keeps_the_existing_playback_boundary() {
     let s = format!(
-        "@preset p | source: {SYNTH}\n  params: {{unison.voices: 2}}\n@clip c\n  - x | preset: p\n    C4 w\n@clip a | automation: clip(c).x.osc.a.unison\n  @0 1\n  @1 2\n@track t\n  clip: c [0 - 4]\n  clip: a [0 - 2]"
+        r#"@preset p | source: {SYNTH}
+  params: {{unison.voices: 2}}
+@clip c
+  - x | preset: p
+    @0 C4 w
+@clip a | automation: clip(c).x.osc.a.unison
+  @0 1
+  @1 2
+@track t
+  clip: c [0 - 4]
+  clip: a [0 - 2]"#
     );
     let p = valid(&s);
     assert!(matches!(
@@ -311,7 +321,13 @@ fn synth_receiver_keys_resolve_only_declared_identities() {
 #[test]
 fn lfo_custom_contour_arrays_and_new_mod_fields_validate_round_trip_and_lower() {
     let source = format!(
-        "@preset contour | source: {SYNTH}\n  params: {{lfo.shape: 1, lfo.shape.points: 3, lfo.shape.x: [0, 0.25, 1], lfo.shape.y: [0.1, 1, 0.2], lfo.shape.curve: [0.5, 0.2, 0.8], mod.1.source: 0, mod.1.destination: 36, mod.1.amount: 0.8, mod.2.source: 20, mod.2.destination: 1, mod.2.amount: 1, mod.2.pitch_range: 36}}\n@clip c\n  - x | preset: contour\n    C4 w\n@track t\n  clip: c [0 - 4]"
+        r#"@preset contour | source: {SYNTH}
+  params: {{lfo.shape: 1, lfo.shape.points: 3, lfo.shape.x: [0, 0.25, 1], lfo.shape.y: [0.1, 1, 0.2], lfo.shape.curve: [0.5, 0.2, 0.8], mod.1.source: 0, mod.1.destination: 36, mod.1.amount: 0.8, mod.2.source: 20, mod.2.destination: 1, mod.2.amount: 1, mod.2.pitch_range: 36}}
+@clip c
+  - x | preset: contour
+    @0 C4 w
+@track t
+  clip: c [0 - 4]"#
     );
     let project = valid(&source);
     let serialized = serialize(&project);

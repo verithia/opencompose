@@ -15,7 +15,25 @@ fn source_render_perf_log_retains_stages_without_console_output() {
     let audio = directory.0.join("output.wav");
     std::fs::write(
         &project,
-        "@project\n  tempo: 120\n@preset tone\n  source: builtin\n  plugin: \"builtin.test_tone\"\n@track lead\n  @clip note [1:1 - 1:2]\n    - lead | preset: tone, routes: [limited]\n      C4 q\n@bus limited\n  routes: [master]\n  effects:\n    - limiter: ceiling=-0.8dB\n@master\n  effects:\n    - limiter: ceiling=-0.8dB\n",
+        r#"@project
+  tempo: 120
+@preset tone
+  source: builtin
+  plugin: "builtin.test_tone"
+@clip note
+  - lead | preset: tone, routes: [limited]
+    @0 C4 q
+
+@track lead
+  clip: note [1:1 - 1:2]
+@bus limited
+  routes: [master]
+  effects:
+    - limiter: ceiling=-0.8dB
+@master
+  effects:
+    - limiter: ceiling=-0.8dB
+"#,
     )
     .unwrap();
     let output = crate::ocp()

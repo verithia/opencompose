@@ -287,6 +287,7 @@ impl SampleClip {
     /// Keep the signed values in playback controls, gain points, and harmonies.
     pub fn same_spelling(&self, other: &Self) -> bool {
         self.changed_playback_fields(other).next().is_none()
+            && self.stereo_balance == other.stereo_balance
             && self.sample == other.sample
             && self.source_range == other.source_range
             && self.mix.same_spelling(&other.mix)

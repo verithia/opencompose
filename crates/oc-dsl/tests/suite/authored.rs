@@ -47,7 +47,7 @@ fn removed_owners_are_located_even_in_aliases() {
         ("@project | playlist_rows: []", "playlist_rows"),
         ("@section a [0 - 1] | repeat: 2", "repeat"),
         ("@track t\n  clip: a [0 - 1], id: test", "id"),
-        ("@track t\n  @phrase p [0 - 1] | preset: x", "preset"),
+        ("@phrase p | preset: x", "preset"),
         ("@track t\n  effects:\n    - gain: gain=1dB", "effects"),
         ("@pattern p\n  events:\n    C4 q", "events"),
         ("@clip c | sample: \"a\", fade_in: 2ms", "fade_in"),
@@ -110,12 +110,12 @@ fn parameter_names_depend_on_owner_in_json() {
 #[test]
 fn exact_extent_tracks_the_latest_end_per_instrument() {
     for (events, end) in [
-        ("C4 h\n    @0 E4 q\n    rest q~h", 4),
-        ("[kick tom] h\n    snare", 3),
-        ("C4 w\n    @0 D4 q\n    @8 cc66 127", 4),
+        ("@0 C4 h\n    @0 E4 q\n    @1 rest q~h", 4),
+        ("@0 [kick tom] h\n    @2 snare", 3),
+        ("@0 C4 w\n    @0 D4 q\n    @8 cc66 127", 4),
     ] {
         let p = parse(&format!(
-            "@clip c\n  - a | preset: p\n    {events}\n  - b | preset: p\n    D4 h"
+            "@clip c\n  - a | preset: p\n    {events}\n  - b | preset: p\n    @0 D4 h"
         ))
         .unwrap();
         assert_eq!(
@@ -151,7 +151,7 @@ fn equal_time_order_includes_hits_and_both_pedal_orders() {
         ("D4 q ch=16", "cc66 127 ch=16"),
     ] {
         let (p, text) = cycle(&format!(
-            "@pattern jam | step: follow\n  - k | preset: keys, channel: 1\n    C4 w ch=1\n    @1 {a}\n    @1 [tap roll] 8th f\n    @1 {b}\n    @2 pressure 25%\n    @2 poly D4 40\n    @2 bend -23ct\n    @3 bend raw=-8192"
+            "@pattern jam\n  - k | preset: keys, channel: 1\n    @0 C4 w ch=1\n    @1 {a}\n    @1 [tap roll] 8th f\n    @1 {b}\n    @2 pressure 25%\n    @2 poly D4 40\n    @2 bend -23ct\n    @3 bend raw=-8192"
         ));
         assert!(text.contains("@clip jam"));
         assert!(!text.contains("@pattern") && !text.contains("channel:"));
@@ -198,10 +198,10 @@ fn owners_clocks_lanes_and_samples_round_trip() {
   export: {container: wav, sample_rate: 44100}
 @section head [1:1 - 2:1] | label: "start"
 @marker "new part" @3:1
-@phrase arp | step: 8th
+@phrase arp
   - r | preset: r, transpose: 1st-2ct
-    [G3 B3] h mf articulation=legato expression={dynamics: mf->p}
-    C4 q v=110
+    @0 [G3 B3] h mf articulation=legato expression={dynamics: mf->p}
+    @0.5 C4 q v=110
 @clip tape | sample: "a // b.wav", routes: []
   source_range: [1s - 6s]
   gain: 30%
@@ -217,14 +217,15 @@ fn owners_clocks_lanes_and_samples_round_trip() {
     @2s +3st amount=60%
     @3s E5 bypass=true
   harmony: | interval: 3, level: -4dB, pan: -0.3
-@clip lane | hold, automation: clip(arp).r.mix.vol, mode: lfo, amount: 0.5, period: q, step: 1
+@clip lane | hold, automation: clip(arp).r.mix.vol, mode: lfo, amount: 0.5, period: q
   @0 20%
-  32% curve=smooth tension=0.5
+  @1 32% curve=smooth tension=0.5
   @2 -3dB curve=exponential curvature=-2
+@clip break | sample: "b.wav"
+  bypass_processing: true
 @track "Arr" | mute, color: "#fff"
   clip: arp [1:1 - 2:1], x2, name: one, offset: 0
-  @phrase break [3:1 - 4:1], name: two, fade_in: q, fade_out: 50ms, fade_out_curve: bezier(0, 0.2, 1, 1), crossfade: 3ms, take_group: "set", take: 1, offset: 0s, trim: -3dB, stereo_offset: -2ms, mute | sample: "b.wav"
-    bypass_processing: true
+  clip: break [3:1 - 4:1], name: two, fade_in: q, fade_out: 50ms, fade_out_curve: bezier(0, 0.2, 1, 1), crossfade: 3ms, take_group: "set", take: 1, offset: 0s, trim: -3dB, stereo_offset: -2ms, mute
 @group g | members: [one, two], link: [range]
 "##,
     );
@@ -244,10 +245,11 @@ fn owners_clocks_lanes_and_samples_round_trip() {
         Some(ClipOffset::Quarters(_))
     ));
     assert!(matches!(placements[1].offset, Some(ClipOffset::Seconds(_))));
-    let PlacedContent::Inline(inline) = &placements[1].content else {
-        panic!()
+    let PlacedContent::Shared(reference) = &placements[1].content else {
+        panic!("expected a clip reference")
     };
-    assert_eq!(inline.extent().unwrap(), Extent::Media);
+    assert_eq!(reference.id, Some(p.clips[3].id));
+    assert_eq!(p.clips[3].extent().unwrap(), Extent::Media);
     assert!(placements[1].muted && p.tracks[0].muted);
     assert_eq!(
         placements[0].loop_length,
@@ -413,7 +415,7 @@ fn output_selection_preserves_authorship_and_routes() {
         ),
     ] {
         let s = format!(
-            "@preset p | source: builtin\n  effects:\n    out(2):\n      - gain: gain=2dB\n@clip c\n  - kit | preset: p{main}\n    tap{entries}"
+            "@preset p | source: builtin\n  effects:\n    out(2):\n      - gain: gain=2dB\n@clip c\n  - kit | preset: p{main}\n    @0 tap{entries}"
         );
         let (p, _) = cycle(&s);
         let i = instrument(&p.clips[0]);
@@ -436,7 +438,7 @@ fn output_selection_preserves_authorship_and_routes() {
     }
     for (selector, ambiguous) in [("room", true), ("kick\n  - kit.out2", false)] {
         let (p, _) = cycle(&format!(
-            "@clip c\n  - kit | preset: p\n    kick\n  - kit.{selector}"
+            "@clip c\n  - kit | preset: p\n    @0 kick\n  - kit.{selector}"
         ));
         let i = instrument(&p.clips[0]);
         let error = i.selected_outputs(i.instruments[0].id, &ports).unwrap_err();
@@ -454,13 +456,13 @@ fn output_selection_preserves_authorship_and_routes() {
         "out1",
         "out0",
         "kick | preset: p",
-        "kick\n    kick",
+        "kick\n    @0 kick",
         "out2\n    effects:\n      - gain: gain=0dB",
         "kick\n  - kit.kick",
     ] {
         assert!(
             parse(&format!(
-                "@clip c\n  - kit | preset: p\n    kick\n  - kit.{entry}"
+                "@clip c\n  - kit | preset: p\n    @0 kick\n  - kit.{entry}"
             ))
             .is_err()
         );
@@ -495,14 +497,14 @@ fn malformed_forms_are_refused() {
         assert!(parse(text).is_err(), "{text}")
     }
     for event in [
-        "C4 q ch=17",
-        "C4 q v=0",
-        "A9 q",
-        "kick q ch=0",
+        "@0 C4 q ch=17",
+        "@0 C4 q v=0",
+        "@0 A9 q",
+        "@0 kick q ch=0",
         "@1:1 A4 q",
-        "cc1 128",
-        "bend 0",
-        "pressure 1 ch=17",
+        "@0 cc1 128",
+        "@0 bend 0",
+        "@0 pressure 1 ch=17",
     ] {
         assert!(
             parse(&format!(
@@ -523,7 +525,9 @@ fn sparse_port_table_never_fabricates_a_port() {
             name: Some(n.into()),
         });
     for name in ["out2", "invalid"] {
-        let (p, _) = cycle(&format!("@clip c\n  - i | preset: p\n    C4\n  - i.{name}"));
+        let (p, _) = cycle(&format!(
+            "@clip c\n  - i | preset: p\n    @0 C4\n  - i.{name}"
+        ));
         let i = instrument(&p.clips[0]);
         assert!(matches!(
             i.selected_outputs(i.instruments[0].id, &table),
@@ -539,17 +543,19 @@ fn rename_by_identity_updates_references_and_rejects_atomically() {
     let (mut p, _) = cycle(
         r#"@clip motif
   - i | preset: p
-    C4
+    @0 C4
 @clip fader | automation: clip(motif).i.mix.vol
   @1 -2dB
 @clip senders
   - s | preset: p, routes: [clip(motif).i.out(main).fx1.sidechain1: {scope: placement(first)}]
-    G4 q
+    @0 G4 q
   - s.out2 | routes: [clip(motif).i.out(main).fx1.sidechain1: {scope: placement(first)}]
+@clip inline | sample: "t.wav", routes: [clip(motif).i.out(main).fx1.sidechain1: {scope: placement(first)}]
+  tune: | reference: motif
+
 @track t
   clip: motif [1:1 - 2:1], name: first
-  @clip inline [2:1 - 3:1], name: second | sample: "t.wav", routes: [clip(motif).i.out(main).fx1.sidechain1: {scope: placement(first)}]
-    tune: | reference: motif
+  clip: inline [2:1 - 3:1], name: second
 @group g | members: [first, second]
 @bus b | routes: [clip(motif).i.out(main).fx1.sidechain1: {scope: placement(first)}]
 @control_source src | from: clip(motif).i.out(main)
@@ -591,12 +597,16 @@ fn rename_by_identity_updates_references_and_rejects_atomically() {
 fn placement_rename_only_copies_its_row_and_bound_route_owners() {
     let (mut project, _) = cycle(
         r#"@clip line | length: 1q
+@clip same_row | sample: "one.wav"
+
+@clip other_row | sample: "two.wav"
+
 @track target
   clip: line [0 - 1], name: first
-  @clip same_row [1 - 2] | sample: "one.wav"
+  clip: same_row [1 - 2]
 @track untouched
   clip: line [0 - 1], name: second
-  @clip other_row [1 - 2] | sample: "two.wav"
+  clip: other_row [1 - 2]
 @bus bound | routes: [receiver.fx1.sidechain1: {scope: placement(first)}]
 @bus reserved | routes: [receiver.fx1.sidechain1: {scope: placement(unresolved)}]
 @bus untouched | routes: [receiver.fx1.sidechain1: {scope: placement(second)}]
@@ -621,11 +631,7 @@ fn placement_rename_only_copies_its_row_and_bound_route_owners() {
     assert!(!Shared::ptr_eq(&project.buses[0], &before.buses[0]));
     assert!(Shared::ptr_eq(&project.buses[1], &before.buses[1]));
     assert!(Shared::ptr_eq(&project.buses[2], &before.buses[2]));
-    let inline = |project: &Project| match &project.tracks[0].placements[1].content {
-        PlacedContent::Inline(clip) => clip.clone(),
-        _ => panic!("expected the inline clip"),
-    };
-    assert!(Shared::ptr_eq(&inline(&project), &inline(&before)));
+    assert!(Shared::ptr_eq(&project.clips[1], &before.clips[1]));
     let text = serialize(&project);
     assert!(text.contains("scope: placement(\"selected 🌃\")"));
     assert!(text.contains("scope: placement(second)"));
@@ -636,7 +642,7 @@ fn placement_rename_only_copies_its_row_and_bound_route_owners() {
 #[test]
 fn reject_invalid_snapshot_references_and_lengths() {
     let (p, _) = cycle(
-        "@clip s\n  - i | preset: p\n    C4\n  - i.out2\n@track r\n  clip: s [0 - 1], name: a, x3\n@group g | members: [a]",
+        "@clip s\n  - i | preset: p\n    @0 C4\n  - i.out2\n@track r\n  clip: s [0 - 1], name: a, x3\n@group g | members: [a]",
     );
     let original = serde_json::to_value(&p).unwrap();
     for (pointer, value) in [
@@ -670,7 +676,7 @@ fn quoted_address_parts_and_output_names_stay_quoted() {
     let (mut p, _) = cycle(
         r#"@clip "rack//1"
   - "k, l" | preset: p, routes: ["b//c"]
-    tap
+    @0 tap
   - "k, l"."port//2"
 @clip lane | automation: clip("rack//1")."k, l".out("port//2").mix.vol
   @1 40%
@@ -681,7 +687,7 @@ fn quoted_address_parts_and_output_names_stay_quoted() {
     let (p, _) = cycle(
         r##"@clip "rack\"1"
   - i | preset: p
-    kick
+    @0 kick
 @clip lane | automation: clip("rack\"1").i."a\\b\"c"#4
   @1 50%
 "##,
@@ -717,20 +723,24 @@ fn clip_rename_only_copies_owners_that_change_and_matches_cold_lowering() {
         r#"@preset p | source: builtin, plugin: "builtin.open_synth"
 @clip motif
   - i | preset: p
-    C4 q
+    @0 C4 q
 @clip untouched
   - i | preset: p
-    E4 q
+    @0 E4 q
+@clip in_row
+  - i | preset: p
+    @0 F4 q
+
+@clip elsewhere
+  - i | preset: p
+    @0 G4 q
+
 @track first
   clip: motif [0 - 1]
-  @clip in_row [1 - 2]
-    - i | preset: p
-      F4 q
+  clip: in_row [1 - 2]
 @track second
   clip: untouched [0 - 1]
-  @clip elsewhere [1 - 2]
-    - i | preset: p
-      G4 q
+  clip: elsewhere [1 - 2]
 @bus reverb
 "#,
     );
@@ -742,11 +752,8 @@ fn clip_rename_only_copies_owners_that_change_and_matches_cold_lowering() {
     assert!(!Shared::ptr_eq(&project.tracks[0], &before.tracks[0]));
     assert!(Shared::ptr_eq(&project.tracks[1], &before.tracks[1]));
     assert!(Shared::ptr_eq(&project.buses[0], &before.buses[0]));
-    let inline = |project: &Project| match &project.tracks[0].placements[1].content {
-        PlacedContent::Inline(clip) => clip.clone(),
-        _ => panic!("expected the inline clip"),
-    };
-    assert!(Shared::ptr_eq(&inline(&project), &inline(&before)));
+    let related = &project.clips[2];
+    assert!(Shared::ptr_eq(related, &before.clips[2]));
     assert_eq!(project.clips[0].id, id);
     let text = serialize(&project);
     assert!(text.contains("clip: \"refrain 🎹\""));

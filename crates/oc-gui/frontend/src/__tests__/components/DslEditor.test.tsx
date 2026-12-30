@@ -55,6 +55,25 @@ describe("DslEditor", () => {
     expect(pre.textContent).toBe(input.value + "\n");
   });
 
+  it("highlights file clip declarations and leaves agent shorthand unclassified", () => {
+    const { container } = render(() => <DslEditor />);
+    const input = container.querySelector("textarea")!;
+    const source = [
+      "@clip part | step: follow",
+      "  - lead | preset: p",
+      "    @0 C4 q",
+      "@track row",
+      "  clip: part [1:1 - 2:1]",
+      "  @clip shorthand [2:1 - 3:1]",
+    ].join("\n");
+    fireEvent.input(input, { target: { value: source } });
+    const pre = container.querySelector("pre")!;
+    const tokens = (selector: string) => Array.from(pre.querySelectorAll(selector), el => el.textContent);
+    expect(tokens(".syn-keyword")).toEqual(["@clip", "@track"]);
+    expect(tokens(".syn-property")).toEqual(["preset:", "clip:"]);
+    expect(pre.textContent).toBe(source + "\n");
+  });
+
   it("retains highlighted lines around an edit and isolates incomplete quotes", () => {
     const { container } = render(() => <DslEditor />);
     const textarea = container.querySelector("textarea")!;

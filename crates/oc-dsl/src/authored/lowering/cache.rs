@@ -96,16 +96,14 @@ pub(super) fn check_extent(
 #[derive(Debug)]
 pub(super) struct ScheduleRow {
     row: Shared<TrackRow>,
-    pub inline: Arc<[usize]>,
     pub active: Vec<SchedulePlacement>,
     pub dependencies: BTreeMap<ClipId, Shared<ClipDefinition>>,
 }
 
 impl ScheduleRow {
-    pub fn new(row: &Shared<TrackRow>, inline: Arc<[usize]>) -> Self {
+    pub fn new(row: &Shared<TrackRow>) -> Self {
         Self {
             row: row.clone(),
-            inline,
             active: Vec::new(),
             dependencies: BTreeMap::new(),
         }
@@ -124,14 +122,10 @@ impl ScheduleRow {
         Some(unchanged)
     }
 
-    fn retains_clip(&self, placement: &Placement, clip: &Shared<ClipDefinition>) -> bool {
-        match &placement.content {
-            PlacedContent::Inline(_) => true,
-            PlacedContent::Shared(_) => self
-                .dependencies
-                .get(&clip.id)
-                .is_some_and(|previous| Shared::ptr_eq(previous, clip)),
-        }
+    fn retains_clip(&self, clip: &Shared<ClipDefinition>) -> bool {
+        self.dependencies
+            .get(&clip.id)
+            .is_some_and(|previous| Shared::ptr_eq(previous, clip))
     }
 
     fn refresh_dependencies(
@@ -140,7 +134,6 @@ impl ScheduleRow {
     ) -> Self {
         Self {
             row: self.row.clone(),
-            inline: Arc::clone(&self.inline),
             active: Vec::with_capacity(self.active.len()),
             dependencies: self
                 .dependencies
@@ -159,14 +152,8 @@ pub(super) struct RowReuse {
 }
 
 impl RowReuse {
-    pub fn timing(
-        &self,
-        index: usize,
-        placement: &Placement,
-        clip: &Shared<ClipDefinition>,
-    ) -> Option<ScheduleTiming> {
-        (self.unchanged || self.row.retains_clip(placement, clip))
-            .then(|| self.row.active[index].timing)
+    pub fn timing(&self, index: usize, clip: &Shared<ClipDefinition>) -> Option<ScheduleTiming> {
+        (self.unchanged || self.row.retains_clip(clip)).then(|| self.row.active[index].timing)
     }
 
     pub fn refreshed(
@@ -175,16 +162,6 @@ impl RowReuse {
     ) -> Option<ScheduleRow> {
         (!self.unchanged).then(|| self.row.refresh_dependencies(definitions))
     }
-}
-
-pub(super) fn inline_slots(row: &TrackRow) -> impl Iterator<Item = usize> + '_ {
-    row.placements
-        .iter()
-        .enumerate()
-        .filter_map(|(index, placement)| {
-            crate::probe::record(crate::probe::Stage::ScheduleInlineSlot);
-            matches!(placement.content, PlacedContent::Inline(_)).then_some(index)
-        })
 }
 
 #[derive(Clone, Copy, Debug)]

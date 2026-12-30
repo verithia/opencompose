@@ -29,7 +29,7 @@ pub(super) struct Part {
 }
 
 impl Part {
-    fn new(snapshot: &Snapshot, row: usize) -> Option<Self> {
+    pub(super) fn new(snapshot: &Snapshot, row: usize) -> Option<Self> {
         let block = snapshot.owner_block(EditOwner::Track(row))?;
         let source = &snapshot.blocks[block];
         let ids = if source.relocated.is_empty() {
@@ -48,7 +48,7 @@ impl Part {
         })
     }
 
-    fn start(&self, slot: usize) -> Option<usize> {
+    pub(super) fn start(&self, slot: usize) -> Option<usize> {
         let id = if slot == self.target.placements.len() {
             self.target.id.0
         } else {

@@ -3,6 +3,10 @@ use super::Project;
 use crate::source_map::{ByteSpan, SourceLimits, SourceMap};
 use std::collections::BTreeMap;
 
+pub(super) const EVENT_POSITION: &str = "an explicit position such as @0 before the event";
+pub(super) const EVENT_STEP: &str =
+    "an explicit position such as @0 on each event instead of a fixed step";
+
 #[derive(Debug)]
 pub struct Document<'a> {
     pub project: Project,
@@ -51,6 +55,52 @@ impl Line<'_> {
             let value = Fields::new(Some(child.text)).ok()?.take(key).ok()??;
             Some(child.token_range(value))
         })
+    }
+
+    /// Edit a bare declaration flag without rewriting the other properties.
+    pub fn flag_edit(&self, key: &str, enabled: bool) -> Option<(std::ops::Range<usize>, String)> {
+        fn flag_range(
+            line: &Line<'_>,
+            fields: &str,
+            key: &str,
+            start: usize,
+        ) -> Option<std::ops::Range<usize>> {
+            let mut fields = split_tokens(fields, ',').peekable();
+            let mut previous = None;
+            while let Some(field) = fields.next() {
+                let range = line.token_range(field);
+                if field == key {
+                    return Some(if let Some(end) = previous {
+                        end..range.end
+                    } else if let Some(next) = fields.peek() {
+                        range.start..line.token_range(next).start
+                    } else {
+                        start..range.end
+                    });
+                }
+                previous = Some(range.end);
+            }
+            None
+        }
+
+        let (head, props) = header(self.text).ok()?;
+        let existing = props
+            .and_then(|fields| flag_range(self, fields, key, self.token_range(head).end))
+            .or_else(|| {
+                self.children
+                    .iter()
+                    .filter(|child| child.children.is_empty())
+                    .find_map(|child| flag_range(child, child.text, key, child.span.start()))
+            });
+        let end = self.span.end();
+        match (existing, enabled) {
+            (Some(range), false) => Some((range, String::new())),
+            (None, true) => {
+                let separator = if props.is_some() { ", " } else { " | " };
+                Some((end..end, format!("{separator}{key}")))
+            }
+            _ => Some((end..end, String::new())),
+        }
     }
 }
 

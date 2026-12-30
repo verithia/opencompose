@@ -1,40 +1,40 @@
-//! Entry state for binary sustain. The prepared built-ins start pedal-up.
-//! Keep a single continuous receiver across a placement's passes.
+//! Chase supported channel state at each pass entry. An independent
+//! placement owns its own receiver and final pedal lift.
 use super::*;
+use crate::controller::HeldControl;
 
 impl Instance<'_> {
-    /// The MIDI fallback must keep this receiver's CC64 in the authored
-    /// schedule. Eligibility of the performance still requires lowering.
-    pub fn has_binary_sustain_receiver(&self) -> bool {
-        self.sustain_receiver().is_some()
-    }
-
-    fn sustain_receiver(&self) -> Option<&str> {
+    pub fn control_receiver(&self) -> crate::controller::ControlReceiver {
+        use crate::controller::ControlReceiver;
         let preset = self.preset;
         if preset.state.is_some() || preset.create_from.is_some() {
-            return None;
+            return ControlReceiver::Unavailable;
         }
         match &preset.source {
             PresetSource::Device {
                 kind: DeviceKind::Builtin,
                 plugin: Some(plugin),
                 ..
-            } if plugin == "builtin.sampler"
-                || (plugin == oc_device_schema::synth::SYNTH_PLUGIN_ID
-                    && !preset.params.iter().any(|(key, _)| {
-                        matches!(
-                            key.canonical_text().as_str(),
-                            "voice.mode" | "voice_mode" | "mono" | "legato"
-                        )
-                    })) =>
+            } if plugin == "builtin.sampler" => ControlReceiver::Pedal,
+            PresetSource::Device {
+                kind: DeviceKind::Builtin,
+                plugin: Some(plugin),
+                ..
+            } if plugin == oc_device_schema::synth::SYNTH_PLUGIN_ID
+                && !preset.params.iter().any(|(key, _)| {
+                    matches!(
+                        key.canonical_text().as_str(),
+                        "voice.mode" | "voice_mode" | "mono" | "legato"
+                    )
+                }) =>
             {
-                Some(plugin.as_str())
+                ControlReceiver::OpenSynth
             }
             PresetSource::Device {
                 kind: DeviceKind::Soundfont,
                 ..
-            } => Some("soundfont"),
-            _ => None,
+            } => ControlReceiver::Pedal,
+            _ => ControlReceiver::Unavailable,
         }
     }
 }
@@ -46,8 +46,8 @@ pub(super) fn check_automation(track: &score::Track, instance: &Instance) -> Res
         return Ok(());
     }
     for lane in track.automation().filter(|lane| !lane.muted) {
-        // Independent graph controls and the pitch wheel cannot emit pedal
-        // edges. A continuous native synth write does not replace its receiver.
+        // Independent graph controls and the pitch wheel cannot emit these
+        // controls. A continuous native synth write does not replace its receiver.
         if lane.effect_lane().is_some() || is_pitch_bend_lane(&lane.param) {
             continue;
         }
@@ -75,8 +75,10 @@ pub(super) fn project(
     mpe: Option<score::MpeConfig>,
 ) -> Result<Vec<score::ControllerEvent>> {
     let unsupported = || gap(instance.label(), PlaybackGap::ControllerEvent);
-    instance.sustain_receiver().ok_or_else(unsupported)?;
-    if mpe.is_some_and(|m| m.enabled()) {
+    let receiver = instance.control_receiver();
+    if receiver == crate::controller::ControlReceiver::Unavailable
+        || mpe.is_some_and(|m| m.enabled())
+    {
         return Err(unsupported());
     }
     // The schedule appends each placement's windows in increasing start order.
@@ -93,7 +95,7 @@ pub(super) fn project(
     };
     // The phrase adapter can establish entry state and preserve a control
     // before a simultaneous attack. It cannot express a control in the
-    // middle of a chord, or several competing writes on the same channel.
+    // middle of a chord, or competing writes to the same control on one channel.
     let mut time = None;
     let mut notes = false;
     let mut written = std::collections::BTreeSet::new();
@@ -103,8 +105,9 @@ pub(super) fn project(
             notes = false;
             written.clear();
         }
-        if matches!(scheduled.event.kind, EventKind::Controller(_)) {
-            if !written.insert(scheduled.channel)
+        if let EventKind::Controller(control) = &scheduled.event.kind {
+            let (kind, _) = control.held_control().ok_or_else(unsupported)?;
+            if !written.insert((scheduled.channel, kind))
                 || notes
                     && passes
                         .binary_search_by_key(&scheduled.start, |p| p.window.start)
@@ -123,8 +126,9 @@ pub(super) fn project(
     let channel = |e: &InstrumentEvent| e.channel.map_or(default_channel, MidiChannel::get);
     for event in &entry.events {
         match &event.kind {
-            EventKind::Controller(control) if control.binary_sustain().is_some() => {
-                channels.insert(channel(event), 0u8);
+            EventKind::Controller(control) if receiver.schedules(control) => {
+                let (kind, _) = control.held_control().ok_or_else(unsupported)?;
+                channels.insert((channel(event), kind), kind.initial());
             }
             EventKind::Rest { .. } => {}
             EventKind::Notes { performance, .. }
@@ -136,32 +140,29 @@ pub(super) fn project(
     }
 
     let mut events = Vec::new();
-    let mut emit = |at: Rational, ch: u8, value: u8| -> Result<()> {
+    let mut emit = |at: Rational, (ch, kind): (u8, HeldControl), value: u8| -> Result<()> {
         budget.charge(1)?;
         events.push(score::ControllerEvent {
             start_beat: at.to_f64(),
             position: None,
             channel: (ch != default_channel).then_some(ch),
-            kind: ControllerKind::ControlChange {
-                controller: 64,
-                value,
-            },
+            kind: kind.message(value),
         });
         Ok(())
     };
     for (index, pass) in passes.iter().enumerate() {
         let w = pass.window;
         let mut cursor = w.origin;
-        let mut prior = BTreeMap::<u8, (Rational, u8)>::new();
+        let mut prior = BTreeMap::<_, (Rational, u8)>::new();
         let mut at_entry = std::collections::BTreeSet::new();
         let mut changes = Vec::new();
         for event in &entry.events {
             let (at, _) = event_time(clock, w.origin, content.step, &mut cursor, event)?;
-            let EventKind::Controller(ControllerKind::ControlChange { value, .. }) = event.kind
-            else {
+            let EventKind::Controller(control) = &event.kind else {
                 continue;
             };
-            let ch = channel(event);
+            let (kind, value) = control.held_control().ok_or_else(unsupported)?;
+            let ch = (channel(event), kind);
             if at < w.start {
                 if prior.get(&ch).is_none_or(|&(prev, _)| prev <= at) {
                     prior.insert(ch, (at, value));
@@ -174,9 +175,9 @@ pub(super) fn project(
             }
         }
         // Keep exact-entry events in declaration order. Chase only the
-        // remaining channels, after those writes and before the attacks.
+        // remaining control values, after those writes and before the attacks.
         for (&ch, &held) in &channels {
-            let initial = prior.get(&ch).map_or(0, |&(_, v)| v);
+            let initial = prior.get(&ch).map_or_else(|| ch.1.initial(), |&(_, v)| v);
             if !at_entry.contains(&ch) && held != initial {
                 changes.push((w.start, ch, initial));
             }
@@ -193,7 +194,7 @@ pub(super) fn project(
             .is_none_or(|next| next.placement.id != pass.placement.id)
         {
             for (&ch, held) in &mut channels {
-                if *held != 0 {
+                if ch.1 == HeldControl::Sustain && *held != 0 {
                     emit(w.end, ch, 0)?;
                     *held = 0;
                 }

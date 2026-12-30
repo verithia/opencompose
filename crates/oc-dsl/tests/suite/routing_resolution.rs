@@ -27,7 +27,7 @@ fn numeric_and_named_selectors_share_endpoint_and_chain() {
       - duck | compression: ratio=2:1
 @clip c
   - i | preset: p
-    C4 q
+    @0 C4 q
   - i.out2
 @track t
   clip: c [0 - 1]"#,
@@ -71,7 +71,7 @@ fn a_missing_inventory_keeps_the_name_symbolic_and_explicit_empty_is_authoritati
       - duck | compression: ratio=2:1
 @clip c
   - i | preset: p
-    C4 q
+    @0 C4 q
   - i.Snare
 @track t
   clip: c [0 - 1]"#,
@@ -109,7 +109,7 @@ fn alias_and_number_collide_only_when_native_facts_bind_them() {
       - duck | compression: ratio=2:1
 @clip c
   - i | preset: p
-    C4 q
+    @0 C4 q
   - i.out2
   - i.Snare
 @track t
@@ -166,7 +166,7 @@ fn scoped_detector_targets_one_placement_and_its_resolved_port() {
       - duck | compression: ratio=2:1
 @clip c
   - i | preset: p
-    C4 q
+    @0 C4 q
   - i.Snare
 @track t
   clip: c [0 - 1], name: left
@@ -284,7 +284,7 @@ fn automation_on_a_named_auxiliary_output_binds_to_that_ports_chain() {
       - duck | compression: ratio=2:1
 @clip c
   - i | preset: p
-    C4 q
+    @0 C4 q
   - i.Snare
 @clip lane | automation: clip(c).i.out("Snare").fx(duck).threshold
   @0 -20dB
@@ -357,7 +357,7 @@ fn playback_projects_a_scoped_key_and_automation_to_independent_auxiliary_insert
       - duck | compression: ratio=2:1
 @clip c
   - i | preset: p
-    C4 q
+    @0 C4 q
   - i.Snare
 @clip lane | automation: clip(c).i.out("Snare").fx(duck).threshold, hold
   @0 -20dB
@@ -449,7 +449,7 @@ fn native_output_preparation_includes_dormant_detector_receivers() {
       - duck | compression: ratio=2:1
 @clip c
   - i | preset: p
-    C4 q
+    @0 C4 q
   - i.{selected}
 @bus key | routes: [clip(c).i.out({destination}).fx1.sidechain1]{placement}"#,
             ))

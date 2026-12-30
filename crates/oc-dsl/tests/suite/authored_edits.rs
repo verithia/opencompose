@@ -105,7 +105,7 @@ fn changed_length_keeps_ids_comments_warnings_and_later_edits_current() {
 #[test]
 fn semantic_findings_follow_edited_and_shifted_owners() {
     let original =
-        "@track row\r\n  clip: lost [0 - 4]\r\n@clip c\r\n  - key | preset: absent\r\n    C4 q";
+        "@track row\r\n  clip: lost [0 - 4]\r\n@clip c\r\n  - key | preset: absent\r\n    @0 C4 q";
     let longer = original.replace("lost", "missing_clip");
     let edited = longer.replace("absent", "missing_preset");
     let initial = EditSession::open(original, Default::default()).unwrap();
@@ -151,7 +151,7 @@ fn structural_and_clock_changes_rebind_the_document_atomically() {
     let session = EditSession::open(MIXED, SourceLimits::default()).unwrap();
     for (old, new) in [
         ("3/4", "5/8"),
-        ("C4 q", "C4 q\r\n    E4 8th"),
+        ("C4 q", "C4 q\r\n    @2 E4 8th"),
         ("@clip c", "@clip renamed"),
         ("@preset p", "@bus room\r\n@preset p"),
         ("@clip c", "@clip x\r\n@clip c"),
@@ -268,7 +268,7 @@ fn crlf_on_a_sparse_checkpoint_uses_the_line_end_before_cr() {
 #[test]
 fn incremental_hints_share_the_whole_document_budget() {
     let mut text = String::from("@marker m @1\n@clip c\n  - lead | preset: p\n");
-    text.push_str(&"    C4 1/129q\n".repeat(MAX_AUTHORING_WARNINGS));
+    text.push_str(&"    @0 C4 1/129q\n".repeat(MAX_AUTHORING_WARNINGS));
     let session = EditSession::open(&text, Default::default()).unwrap();
     let at = text.find("@1\n").unwrap() + 2;
     let mut changed = text.clone();
@@ -383,7 +383,7 @@ fn stable_within_budget(doc: &Document<'_>, total: usize) {
 #[test]
 fn canonical_fractions_reopen_after_editing_a_large_tuplet_score() {
     let mut text = String::from("@clip c\n  - lead | preset: p\n");
-    let note = "    C4 q129:1\n";
+    let note = "    @0 C4 q129:1\n";
     text.push_str(&note.repeat(MAX_DIAGNOSTICS));
     let initial = EditSession::open(&text, Default::default()).unwrap();
     let added = format!("{text}{note}");
@@ -407,7 +407,7 @@ fn canonical_fractions_reopen_after_editing_a_large_tuplet_score() {
 fn canonical_hints_leave_room_for_a_located_semantic_warning() {
     let mut text =
         String::from("@preset p | source: builtin\n@clip c | length: 2q\n  - lead | preset: p\n");
-    text.push_str(&"    C4 q129:1\n".repeat(MAX_DIAGNOSTICS + 1));
+    text.push_str(&"    @2 C4 q129:1\n".repeat(MAX_DIAGNOSTICS + 1));
     let doc = parse_document(&text).unwrap();
     assert!(doc.warnings.is_empty());
     let saved = serialize(&doc.project);
@@ -438,7 +438,7 @@ fn canonical_hints_leave_room_for_a_located_semantic_warning() {
 fn semantic_overflow_after_summarized_hints_locates_the_first_excess() {
     use std::fmt::Write;
     let mut text = String::from("@preset p | source: builtin\n@clip c\n  - lead | preset: p\n");
-    text.push_str(&"    C4 1/129q\n".repeat(MAX_AUTHORING_WARNINGS + 1));
+    text.push_str(&"    @0 C4 1/129q\n".repeat(MAX_AUTHORING_WARNINGS + 1));
     text.push_str("@track row\n");
     for i in 0..MAX_DIAGNOSTICS - MAX_AUTHORING_WARNINGS {
         writeln!(text, "  clip: missing{i} [0 - 1]").unwrap();
@@ -465,12 +465,12 @@ fn normalized_lengths_summarize_new_hints_on_reopen() {
     }
     for (body, extra) in [
         (
-            "@clip c\n  - lead | preset: p\n    rest q./127\n    C4 q/125~q/127",
-            2,
+            "@clip c\n  - lead | preset: p\n    @0 rest q./127\n    @3/254q C4 q/125~q/127",
+            3,
         ),
         (
-            "@clip c | length: q/125+q/127, step: q./127\n@track t\n  clip: c [0 - 1], offset: q/125+q/127",
-            3,
+            "@clip c | length: q/125+q/127\n@track t\n  clip: c [0 - 1], offset: q/125+q/127",
+            2,
         ),
         (
             "@clip c | automation: master.vol, mode: lfo, period: q/125+q/127\n  @1 30%",
@@ -495,7 +495,7 @@ fn inline_collections_are_charged_before_the_excess_member() {
         max_parse_nodes: 4,
         ..Default::default()
     };
-    let clip = "@clip c\n  - drums | preset: kit\n    ";
+    let clip = "@clip c\n  - drums | preset: kit\n    @0 ";
     for body in ["C4 q", "k q", "[k k k k] q", "[C4 D4 E4 F4] q"] {
         assert!(parse_with_limits(&format!("{clip}{body}"), limits).is_ok());
     }
@@ -539,7 +539,7 @@ fn incremental_chord_budget_reserves_members_in_other_blocks() {
         max_parse_nodes: 6,
         ..Default::default()
     };
-    let source = "@clip a\n  - d | preset: k\n    [one two]\n@clip b\n  - d | preset: k\n    [three four five]";
+    let source = "@clip a\n  - d | preset: k\n    @0 [one two]\n@clip b\n  - d | preset: k\n    @0 [three four five]";
     let session = EditSession::open(source, limits).unwrap();
     let at = source.find("two]").unwrap() + 3;
     let valid = source.replace("two]", "two six]");

@@ -14,7 +14,7 @@ enum Target {
     ChannelDetector(EffectId),
 }
 
-struct Index<'a> {
+pub(in crate::authored) struct Index<'a> {
     project: &'a Project,
     catalog: &'a PortCatalog,
     lookup: OutputLookup<'a>,
@@ -24,7 +24,7 @@ struct Index<'a> {
 }
 
 impl<'a> Index<'a> {
-    fn new(
+    pub(in crate::authored) fn new(
         project: &'a Project,
         catalog: &'a PortCatalog,
         caps: &'a validation::Capabilities,
@@ -115,6 +115,20 @@ impl<'a> Index<'a> {
         };
         let (_, effect) = resolve_effect(chain, address.effect_selector()?)?;
         Some(Target::Effect(effect.id))
+    }
+
+    pub(in crate::authored) fn effect_id(&self, address: &Address) -> Option<EffectId> {
+        match self.address(address)? {
+            Target::Effect(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub(in crate::authored) fn detector_id(&self, route: &Route) -> Option<EffectId> {
+        match self.detector(route)? {
+            Target::Detector(id, _) | Target::ChannelDetector(id) => Some(id),
+            _ => None,
+        }
     }
 
     fn detector(&self, route: &Route) -> Option<Target> {
@@ -269,7 +283,7 @@ fn unchanged(
     Ok(())
 }
 
-fn mixes(project: &Project) -> HashMap<u64, &AuthoredRoutes> {
+pub(in crate::authored) fn mixes(project: &Project) -> HashMap<u64, &AuthoredRoutes> {
     let mut routes: HashMap<_, _> = project
         .buses
         .iter()

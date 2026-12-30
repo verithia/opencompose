@@ -1,6 +1,12 @@
 //! Export provenance for one checked score. All indices are zero-based in
 //! that score. Rebuild the map after editing the document.
 use super::*;
+mod print;
+mod tap;
+use crate::address::{EffectSelector, OutputSelector, RouteDestination, SidechainOwner};
+pub use print::{PrintError, RowPrint, RowTaps};
+use std::collections::HashMap;
+pub use tap::{OutputTap, TapNode, TapPoint};
 
 /// A lowered performance and its matching graph coordinates.
 #[derive(Debug)]
@@ -10,49 +16,25 @@ pub struct ExportScore {
 }
 
 impl ExportScore {
-    /// Select the pre-fader taps on one arrangement row. A shared sample uses
-    /// one physical track across placements, so filter its passes before mixing.
-    /// Consuming the export keeps these temporary mutes out of the document.
-    pub fn into_row_taps(mut self, row: TrackId) -> Result<(score::Project, Vec<usize>)> {
+    /// Select a row's pre-fader taps without muting other rows that may
+    /// still supply detector inputs to its processing graph.
+    pub fn into_row_taps(self, row: TrackId) -> Result<(score::Project, Vec<usize>)> {
+        let selected = self.row_sources(row)?;
+        Ok((self.score, selected))
+    }
+
+    fn row_sources(&self, row: TrackId) -> Result<Vec<usize>> {
         let map = &self.contributions;
         if !map.rows.contains_key(&row) || self.score.tracks.len() != map.sources.len() {
             return Err(LowerError::InvalidProject);
         }
-        let belongs = |id: &PlacementId| {
-            map.placements
-                .get(id)
-                .map(|p| p.row == row)
-                .ok_or(LowerError::InvalidProject)
-        };
-        let mut selected = Vec::new();
-        for (index, source) in map.sources.iter().enumerate() {
-            if !map
-                .owners(source.clip)
-                .is_some_and(|owners| owners.contains(&row))
-            {
-                continue;
-            }
-            let audible = match &source.performance {
-                Performance::Instrument { placement, .. } => belongs(placement)?,
-                Performance::Sample { clips } => {
-                    let track = &mut self.score.tracks[index];
-                    if track.clips.audio_count() != clips.len() {
-                        return Err(LowerError::InvalidProject);
-                    }
-                    let mut any = false;
-                    for (audio, pass) in track.audio_clips_mut().zip(clips) {
-                        let keep = belongs(&pass.placement)?;
-                        audio.muted |= !keep;
-                        any |= keep;
-                    }
-                    any
-                }
-            };
-            if audible {
-                selected.push(index);
-            }
-        }
-        Ok((self.score, selected))
+        let selected = map
+            .sources
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, source)| (source.tap_row() == Some(row)).then_some(slot))
+            .collect();
+        Ok(selected)
     }
 }
 
@@ -64,7 +46,11 @@ pub struct ContributionMap {
     owners: BTreeMap<ClipId, BTreeSet<TrackId>>,
     pub(super) sources: Vec<Source>,
     pub(super) stages: Vec<Stage>,
+    /// Output owner to (insert bus, effect count before fader balance).
+    pub(super) inserts: HashMap<MixOwner, (usize, usize)>,
+    pub(super) ports: HashMap<PresetId, std::sync::Arc<crate::address::PortIndex>>,
     pub(super) edges: Vec<Edge>,
+    detectors: HashMap<RouteDestination, Option<(usize, EffectId)>>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -130,10 +116,23 @@ pub enum Performance {
 
 #[derive(Debug, PartialEq)]
 pub struct Source {
+    /// A source feeds exactly one visible row. Reusing its clip on another
+    /// row produces another tap, even when both placements overlap.
+    pub row: TrackId,
+    /// A preview retains this source only to drive a sidechain.
+    pub(super) detector_only: bool,
     pub clip: ClipId,
     pub performance: Performance,
     /// None when the author selects only additional outputs.
     pub main: Option<Routing>,
+}
+
+impl Source {
+    /// Detector dependencies participate in playback without contributing
+    /// to a selected dry stem, even on the same row as the requested part.
+    pub fn tap_row(&self) -> Option<TrackId> {
+        (!self.detector_only).then_some(self.row)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
@@ -245,6 +244,96 @@ pub struct Edge {
 }
 
 impl ContributionMap {
+    /// Physical post-fader output in this lowering, before send level and pan.
+    /// Pre-FX and pre-fader routes can split a named bus over three nodes.
+    pub fn bus_output(&self, id: BusId) -> Option<usize> {
+        let input = self.stages.iter().position(
+            |stage| matches!(stage, Stage::Input { owner: MixOwner::Bus(bus), .. } if *bus == id),
+        )?;
+        let mut output = input;
+        for (slot, stage) in self.stages.iter().enumerate() {
+            match stage {
+                Stage::Fader { input: origin } if *origin == input => return Some(slot),
+                Stage::Inserts { input: origin } if *origin == input => output = slot,
+                _ => {}
+            }
+        }
+        Some(output)
+    }
+
+    /// Resolve a detector input in the checked lowering. An
+    /// unscoped clip address must identify one active performance. Rebuild
+    /// this map after an edit.
+    pub fn detector_input(&self, target: &RouteDestination) -> Option<(usize, EffectId)> {
+        self.detectors.get(target).copied().flatten()
+    }
+
+    pub(super) fn stage_owner(&self, bus: usize) -> Option<MixOwner> {
+        let input = match *self.stages.get(bus)? {
+            Stage::Input { owner, .. } => return Some(owner),
+            Stage::Inserts { input } | Stage::Fader { input } | Stage::Send { input, .. } => input,
+            _ => return None,
+        };
+        match self.stages[input] {
+            Stage::Input { owner, .. } => Some(owner),
+            _ => None,
+        }
+    }
+
+    pub(super) fn record_detector(
+        &mut self,
+        index: usize,
+        effect_id: EffectId,
+        target: RouteDestination,
+        label: Option<&str>,
+        port_alias: Option<&str>,
+    ) {
+        let RouteDestination::Sidechain {
+            owner,
+            effect,
+            input,
+        } = target
+        else {
+            return;
+        };
+        let (mut owners, mut effects) = (vec![owner.clone()], vec![effect]);
+        if let SidechainOwner::Clip {
+            clip,
+            instrument,
+            output,
+        } = owner
+        {
+            let alternatives = (output == OutputSelector::Main)
+                .then_some(OutputSelector::Output(1))
+                .into_iter()
+                .chain(port_alias.map(|alias| OutputSelector::Port(alias.into())));
+            owners.extend(alternatives.map(|output| SidechainOwner::Clip {
+                clip: clip.clone(),
+                instrument: instrument.clone(),
+                output,
+            }));
+        }
+        effects.extend(label.map(|label| EffectSelector::Label(label.into())));
+        for owner in owners {
+            for effect in &effects {
+                let target = RouteDestination::Sidechain {
+                    owner: owner.clone(),
+                    effect: effect.clone(),
+                    input,
+                };
+                let resolved = Some((index, effect_id));
+                self.detectors
+                    .entry(target)
+                    .and_modify(|existing| {
+                        if *existing != resolved {
+                            *existing = None;
+                        }
+                    })
+                    .or_insert(resolved);
+            }
+        }
+    }
+
     pub fn rows(&self) -> &BTreeMap<TrackId, Row> {
         &self.rows
     }
@@ -285,18 +374,6 @@ impl ContributionMap {
             }
             EdgeId::Route { bus, .. } => self.stage_owner(bus),
             EdgeId::Sidechain { .. } => None,
-        }
-    }
-
-    fn stage_owner(&self, bus: usize) -> Option<MixOwner> {
-        let input = match *self.stages.get(bus)? {
-            Stage::Input { owner, .. } => return Some(owner),
-            Stage::Inserts { input } | Stage::Fader { input } | Stage::Send { input, .. } => input,
-            _ => return None,
-        };
-        match self.stages[input] {
-            Stage::Input { owner, .. } => Some(owner),
-            _ => None,
         }
     }
 

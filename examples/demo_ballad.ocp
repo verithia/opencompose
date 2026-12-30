@@ -15,59 +15,69 @@
 
 @preset strings_pad | source: soundfont, program: 48
 
+@clip piano_intro
+  - piano | preset: piano, vol: -3dB, pan: 0, routes: [master, hall_reverb: 25%]
+    @0 A3 q mp
+    @1 C4 q mp articulation=legato
+    @2 E4 h mf // Dynamics from mp to mf.
+    @4 F4 q. mf
+    @5.5 E4 8th mp
+    @6 D4 h mp articulation=legato
+    @8 C4 q mp
+    @9 B3 q p
+    @10 A3 h p // Dynamics from p to pp.
+    @12 rest w
+
+@clip piano_verse
+  - piano | preset: piano, vol: -3dB, pan: 0, routes: [master, hall_reverb: 25%]
+    @0 A3 8th mp
+    @0.5 C4 8th mp
+    @1 E4 q mf articulation=legato
+    @2 A4 q. f // Vibrato at 4.5 Hz, 15 cents after 0.2 s.
+    @3.5 G4 8th mf
+    @4 F4 h. mf // Dynamics from mf to mp.
+    @7 E4 q mp
+    @8 D4 q mp articulation=legato
+    @9 E4 q mp
+    @10 C4 h p // Dynamics from mp to p.
+    @12 rest h
+    @14 A3 q pp
+    @15 B3 q pp articulation=legato
+
+@clip cello_intro
+  - cello | preset: cello, vol: -6dB, pan: -0.15, routes: [master, hall_reverb: 40%]
+    @0 A2 w p articulation=sustained
+    @4 F2 h p articulation=legato
+    @6 E2 h p
+    @8 D2 w mp articulation=tremolo // Vibrato at 5 Hz, 20 cents from attack.
+    @12 A2 w pp // Dynamics from pp to ppp.
+
+@clip cello_verse
+  - cello | preset: cello, vol: -6dB, pan: -0.15, routes: [master, hall_reverb: 40%]
+    @0 A2 h mp articulation=legato
+    @2 C3 h mp
+    @4 D3 w mf // Vibrato at 5.5 Hz, 25 cents after 0.3 s.
+    @8 E3 h. mf articulation=legato
+    @11 D3 q mp
+    @12 C3 w p // Dynamics from mp to p.
+
+@clip verse_bg
+  - strings_pad | preset: strings_pad, vol: -10dB, pan: 0, routes: [master, hall_reverb: 60%]
+    @0 A3 w pp articulation=sustained
+    @4 D4 w pp articulation=sustained
+    @8 E4 w pp // Dynamics from pp to p.
+    @12 A3 w ppp
+
 @track "piano"
-  @clip piano_intro [1:1 - 5:1]
-    - piano | preset: piano, vol: -3dB, pan: 0, routes: [master, hall_reverb: 25%]
-      A3 q mp
-      C4 q mp articulation=legato
-      E4 h mf // Dynamics from mp to mf.
-      F4 q. mf
-      E4 8th mp
-      D4 h mp articulation=legato
-      C4 q mp
-      B3 q p
-      A3 h p // Dynamics from p to pp.
-      rest w
-  @clip piano_verse [5:1 - 12:4]
-    - piano | preset: piano, vol: -3dB, pan: 0, routes: [master, hall_reverb: 25%]
-      A3 8th mp
-      C4 8th mp
-      E4 q mf articulation=legato
-      A4 q. f // Vibrato at 4.5 Hz, 15 cents after 0.2 s.
-      G4 8th mf
-      F4 h. mf // Dynamics from mf to mp.
-      E4 q mp
-      D4 q mp articulation=legato
-      E4 q mp
-      C4 h p // Dynamics from mp to p.
-      rest h
-      A3 q pp
-      B3 q pp articulation=legato
+  clip: piano_intro [1:1 - 5:1]
+  clip: piano_verse [5:1 - 12:4]
 
 @track "cello"
-  @clip cello_intro [1:1 - 5:1]
-    - cello | preset: cello, vol: -6dB, pan: -0.15, routes: [master, hall_reverb: 40%]
-      A2 w p articulation=sustained
-      F2 h p articulation=legato
-      E2 h p
-      D2 w mp articulation=tremolo // Vibrato at 5 Hz, 20 cents from attack.
-      A2 w pp // Dynamics from pp to ppp.
-  @clip cello_verse [5:1 - 12:4]
-    - cello | preset: cello, vol: -6dB, pan: -0.15, routes: [master, hall_reverb: 40%]
-      A2 h mp articulation=legato
-      C3 h mp
-      D3 w mf // Vibrato at 5.5 Hz, 25 cents after 0.3 s.
-      E3 h. mf articulation=legato
-      D3 q mp
-      C3 w p // Dynamics from mp to p.
+  clip: cello_intro [1:1 - 5:1]
+  clip: cello_verse [5:1 - 12:4]
 
 @track "strings_pad"
-  @clip verse_bg [5:1 - 12:4]
-    - strings_pad | preset: strings_pad, vol: -10dB, pan: 0, routes: [master, hall_reverb: 60%]
-      A3 w pp articulation=sustained
-      D4 w pp articulation=sustained
-      E4 w pp // Dynamics from pp to p.
-      A3 w ppp
+  clip: verse_bg [5:1 - 12:4]
 
 @bus hall_reverb
   routes: [master]

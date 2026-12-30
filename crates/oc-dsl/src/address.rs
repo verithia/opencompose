@@ -191,6 +191,15 @@ pub enum OutputSelector {
 }
 
 impl OutputSelector {
+    /// Parse a selector argument with the same rules as an authored output.
+    pub fn parse_argument(argument: &str) -> Result<Self, AddressParseError> {
+        let text = format!("out({argument})");
+        let mut cursor = Cursor::new(&text);
+        let output = cursor.parse_output_selector()?;
+        check_trailing(&cursor)?;
+        Ok(output)
+    }
+
     /// True for selectors that denote the main output port.
     pub fn is_main_port(&self) -> bool {
         matches!(self, Self::Main | Self::Output(1))
@@ -2511,7 +2520,7 @@ pub struct OutputPortDeclaration {
 
 /// Index repeated selectors once per declared inventory. Missing and
 /// ambiguous selectors defer diagnostic allocation to the reporting owner.
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct PortIndex {
     ordered: Vec<(u32, Option<std::sync::Arc<str>>)>,
     numbers: std::collections::HashSet<u32>,

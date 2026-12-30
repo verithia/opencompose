@@ -19,6 +19,15 @@ pub enum RouteRefusal {
     NeedsOutputFacts,
 }
 
+pub(super) fn output_label_bytes(clip: &str, instrument: &str, output: &OutputSelector) -> usize {
+    let selector_bytes = match output {
+        OutputSelector::Port(n) => n.len(),
+        _ => 0,
+    };
+    // A quoted name may escape every byte plus delimiters.
+    2 * (clip.len() + instrument.len() + selector_bytes) + 40
+}
+
 #[derive(Debug)]
 pub enum BusRouteEditError {
     Invalid(Box<Finding>),
@@ -328,15 +337,7 @@ impl<'a> Context<'a> {
                                 return Ok(());
                             };
                             let site = site.at(r.line(id).map(|l| l.span));
-                            let selector_bytes = match selector {
-                                OutputSelector::Port(n) => n.len(),
-                                _ => 0,
-                            };
-                            // A quoted name may escape every byte plus delimiters.
-                            r.reserve(
-                                2 * (c.name.len() + d.name.len() + selector_bytes) + 40,
-                                site,
-                            )?;
+                            r.reserve(output_label_bytes(&c.name, &d.name, selector), site)?;
                             let chain = if chains.is_empty() {
                                 None
                             } else {
@@ -398,6 +399,11 @@ impl<'a> Context<'a> {
             let mut named = HashSet::new();
             let mut unnamed = HashSet::new();
             for route in routes {
+                if let Some(proof) = &mut r.placements
+                    && matches!(route.destination, RouteDestination::Sidechain { .. })
+                {
+                    proof.isolation_blocked = true;
+                }
                 let at = site.at(tokens.next().and_then(|t| r.token(t)));
                 let (to, aux) = match self.destination(route, &graph, &lookup) {
                     Ok(dest) => dest,

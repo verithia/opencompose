@@ -1,5 +1,6 @@
 //! Project the engine's fresh SMF import into authored clips. This boundary
 //! only accepts unedited import units, never a general playback score.
+use super::{ImportResult, ImportSummary};
 use oc_dsl::{
     ast::{self, ControllerKind, ParamValue, PitchBendValue},
     authored::*,
@@ -7,7 +8,6 @@ use oc_dsl::{
     position::Position,
     units::Rational,
 };
-use oc_engine::midi::{ImportResult, ImportSummary};
 
 /// Build and verify the exact text consumed by both interactive and batch
 /// commands. Dataset pairs render the reopened document.
@@ -31,6 +31,36 @@ pub fn authored_import_with_channels(
     import: &ImportResult,
     split_channels: bool,
 ) -> Result<(Project, ImportSummary), String> {
+    project_units(import, split_channels, &Default::default())
+}
+
+/// Interactive imports always keep CC-only channels. Only an explicit
+/// channel opt-out may discard a performance during projection.
+pub fn import_clip_rows(
+    data: &[u8],
+    name: Option<String>,
+    mappings: Vec<super::TrackMapping>,
+    split_channels: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+    progress: &mut dyn FnMut(super::ImportStage, f64),
+) -> Result<(Project, ImportSummary), String> {
+    let skipped = mappings
+        .iter()
+        .filter(|m| m.target == super::TrackTarget::Drop)
+        .map(|m| (m.source_track, m.channel))
+        .collect();
+    let import = super::import::import_smf_authored_cancellable(
+        data, name, false, mappings, cancel, progress,
+    )
+    .map_err(|e| e.to_string())?;
+    project_units(&import, split_channels, &skipped)
+}
+
+fn project_units(
+    import: &ImportResult,
+    split_channels: bool,
+    skipped: &std::collections::BTreeSet<(usize, Option<u8>)>,
+) -> Result<(Project, ImportSummary), String> {
     let mut summary = import.summary.clone();
     if import.summary.sustain_expanded_notes != 0 {
         return Err("MIDI authoring needs the original key releases and pedal messages".into());
@@ -39,6 +69,9 @@ pub fn authored_import_with_channels(
         // The MIDI reader records unsupported events as typed kind/count
         // pairs. A metadata skip is reportable. Never discard a performance
         // message or a complete controller-only part on the way to disk.
+        if unit.dropped && skipped.contains(&(unit.source_track, unit.channel)) {
+            continue;
+        }
         if unit.dropped && (unit.note_count > 0 || !unit.lanes.is_empty()) {
             return Err(format!(
                 "{}: omitted MIDI performance; retain empty tracks to import controllers",
@@ -171,28 +204,23 @@ pub fn authored_import_with_channels(
     if tracks.len() != score.tracks.len() {
         return Err("unexpected MIDI destination tracks".into());
     }
-    for group in tracks.chunk_by(|a, b| !split_channels && a.source == b.source) {
+    for (row, group) in tracks
+        .chunk_by(|a, b| !split_channels && a.source == b.source)
+        .enumerate()
+    {
         let track = group[0].track;
-        let mut row = TrackRow {
-            id: TrackId(0),
-            name: track.name.clone(),
-            color: None,
-            muted: false,
-            placements: vec![],
-        };
-        let placement = PlacementId(id());
         let mut end = Rational::zero();
         let mut instruments = Vec::with_capacity(group.len());
         for part in group {
             let (entry, extent) = instrument(part, import.summary.target_ppq, properties, &mut id)?;
             end = end.max(extent);
             let report = &mut summary.tracks[part.unit];
-            report.target_track = Some(project.tracks.len());
-            report.name = row.name.clone();
+            report.target_track = Some(row);
+            report.name = track.name.clone();
             report.preset = Some(entry.preset.clone());
             instruments.push(entry);
         }
-        let definition = ClipDefinition {
+        project.clips.push(Shared::new(ClipDefinition {
             id: ClipId(id()),
             name: track.name.clone(),
             color: None,
@@ -206,15 +234,20 @@ pub fn authored_import_with_channels(
                 outputs: vec![],
                 instruments,
             }),
-        };
-        row.placements.push(Placement {
-            id: placement,
+        }));
+    }
+    for definition in &project.clips {
+        let placement = Placement {
+            id: PlacementId(id()),
             name: None,
             pass: ProjectRange {
                 start: Position::from_quarters(Rational::zero()),
                 end: Position::from_quarters(definition.authored_length.unwrap()),
             },
-            content: PlacedContent::Inline(Shared::new(definition)),
+            content: PlacedContent::Shared(ClipReference {
+                id: Some(definition.id),
+                name: definition.name.clone(),
+            }),
             offset: None,
             loop_length: None,
             fades: BoundaryFades {
@@ -229,9 +262,14 @@ pub fn authored_import_with_channels(
             take: None,
             stereo_offset: None,
             muted: false,
-        });
-        row.id = TrackId(id());
-        project.tracks.push(row.into());
+        };
+        project.tracks.push(Shared::new(TrackRow {
+            id: TrackId(id()),
+            name: definition.name.clone(),
+            color: None,
+            muted: false,
+            placements: vec![placement],
+        }));
     }
     let (text, reopened) =
         serialize_and_reopen(&project, Default::default()).map_err(|e| e.to_string())?;
@@ -391,32 +429,7 @@ fn message(param: &str, value: &ParamValue) -> Result<ControllerKind, String> {
     if param == "pressure" {
         return Ok(ControllerKind::ChannelPressure { pressure: value });
     }
-    let controller =
-        controller_number(param).ok_or_else(|| format!("cannot translate MIDI lane {param}"))?;
+    let controller = super::gm::lane_to_cc(param)
+        .ok_or_else(|| format!("cannot translate MIDI lane {param}"))?;
     Ok(ControllerKind::ControlChange { controller, value })
-}
-
-// The GM importer also emits resonance. It isn't a synth expression
-// parameter, so it has no equivalent in the expression-name aliases.
-fn controller_number(name: &str) -> Option<u8> {
-    if name == "resonance" {
-        Some(71)
-    } else {
-        oc_dsl::automation::automation_param_to_cc(name)
-    }
-}
-
-/// Channel controllers representable by the engine's SMF lane writer.
-pub fn midi_lane(controller: u8) -> Option<&'static str> {
-    [
-        "mod",
-        "volume",
-        "pan",
-        "expression",
-        "sustain",
-        "resonance",
-        "brightness",
-    ]
-    .into_iter()
-    .find(|name| controller_number(name) == Some(controller))
 }

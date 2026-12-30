@@ -23,9 +23,14 @@ fn events_by_key<'p, 'a>(
 }
 
 fn first_instrument(project: &Project, row: usize) -> &authored::InstrumentDefinition {
-    let PlacedContent::Inline(c) = &project.tracks[row].placements[0].content else {
-        panic!("expected inline clip")
+    let PlacedContent::Shared(reference) = &project.tracks[row].placements[0].content else {
+        panic!("expected a clip reference")
     };
+    let c = project
+        .clips
+        .iter()
+        .find(|clip| Some(clip.id) == reference.id)
+        .unwrap();
     let ClipContent::Instrument(content) = &c.content else {
         panic!("expected instrument")
     };
@@ -314,8 +319,8 @@ fn muted_passing_note_and_exclusive_brass_end_are_independent() {
 
     // Unmuting the one-beat placement restores Eb2 at 23:3.
     let unmuted = source.replace(
-        "@clip passing [23:3 - 23:4], mute",
-        "@clip passing [23:3 - 23:4]",
+        "clip: passing [23:3 - 23:4], mute",
+        "clip: passing [23:3 - 23:4]",
     );
     let project = authored::parse(&unmuted).unwrap();
     let plan = project.schedule().unwrap();
@@ -498,20 +503,20 @@ fn check_fingerprint(name: &str, canonical: &str) {
 
 /// Length and FNV-1a fingerprint of the canonical text of every shipped project.
 const CANONICAL: &[(&str, usize, u64)] = &[
-    ("au_dls_piano.ocp", 334, 0x8c883c105fcc0e97),
-    ("demo_ballad.ocp", 2257, 0xa212385718ae1e82),
-    ("demo_electronic.ocp", 2919, 0x7cac8557a379c0be),
-    ("demo_full_featured.ocp", 13437, 0x4727d3e7489c490c),
-    ("demo_orchestral.ocp", 4337, 0x8c05792c3cc3407f),
-    ("demo_presets.ocp", 2060, 0xde037198172e582a),
-    ("dynamic_eq.ocp", 1211, 0x716e7805781753b9),
-    ("free_clap_plugins.ocp", 2150, 0x92a4a8fb2e66430f),
-    ("free_plugin_warning_cases.ocp", 2592, 0x762b17c7fc2f0d8c),
+    ("au_dls_piano.ocp", 349, 0xbdeec5160f322222),
+    ("demo_ballad.ocp", 2393, 0x890eaa2db16a3111),
+    ("demo_electronic.ocp", 3012, 0x748c6ae232b7a827),
+    ("demo_full_featured.ocp", 14084, 0x1354606f591d2d59),
+    ("demo_orchestral.ocp", 4618, 0x12eceb57f442bb36),
+    ("demo_presets.ocp", 2179, 0xa3c22f3fb888171f),
+    ("dynamic_eq.ocp", 1231, 0xe8fff5bac55157f7),
+    ("free_clap_plugins.ocp", 2101, 0xaa56d4a4210917c3),
+    ("free_plugin_warning_cases.ocp", 2492, 0x978adbb10d3e9bb6),
     ("opensynth.ocp", 3553, 0xa32d_ed2d_090e_a8a6),
     ("opensynth_hot.ocp", 3582, 0x5886_9f9b_555f_c2fd),
-    ("opensynth_showcase.ocp", 2759, 0xc19e2667a7aab733),
-    ("session-20tracks.ocp", 36558, 0xd5af761e6b04f9ae),
-    ("tests/reused_clap_preset.ocp", 399, 0xdd02de946794941c),
+    ("opensynth_showcase.ocp", 2825, 0x1cdec3576aea27f5),
+    ("session-20tracks.ocp", 38576, 0x7d1f4675ef01494c),
+    ("tests/reused_clap_preset.ocp", 430, 0x28f6bc43a10f3b15),
 ];
 
 pub(super) const BENCHMARK: &str = "session-20tracks.ocp";

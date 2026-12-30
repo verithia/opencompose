@@ -138,29 +138,48 @@ impl Project {
         self.checked_for_lowering()?
             .project_score(purpose, capabilities, None, None, None)
     }
+    /// Distinct clip owners with at least one unmuted placement on an
+    /// unmuted row. This does not prune by output gain or bus topology.
+    pub fn unmuted_clip_ids(&self) -> std::collections::HashSet<ClipId> {
+        self.tracks
+            .iter()
+            .filter(|row| !row.muted)
+            .flat_map(|row| row.placements.iter().filter(|placement| !placement.muted))
+            .filter_map(|placement| match &placement.content {
+                PlacedContent::Inline(clip) => Some(clip.id),
+                PlacedContent::Shared(reference) => reference.id,
+            })
+            .collect()
+    }
+
     /// Build only the native presets needed to bind authored output names.
     /// Each reusable preset is inspected once for the current projection.
     pub fn native_output_probes(&self) -> Result<Vec<(PresetId, score::PresetDef)>> {
-        self.output_probes_for(None)
+        self.output_probes_for(None, None)
     }
 
-    pub(super) fn output_probes_for(
+    /// A named audition can need a native inventory even when all routes
+    /// in the document use numbers. Probe only the additional requested owner.
+    pub fn output_probes_for(
         &self,
         instruments: Option<&BTreeSet<InstrumentId>>,
+        named_tap: Option<InstrumentId>,
     ) -> Result<Vec<(PresetId, score::PresetDef)>> {
-        let mut active = BTreeSet::new();
-        for row in self.tracks.iter().filter(|row| !row.muted) {
-            for placement in row.placements.iter().filter(|placement| !placement.muted) {
-                match &placement.content {
-                    PlacedContent::Inline(clip) => {
-                        active.insert(clip.id);
-                    }
-                    PlacedContent::Shared(reference) => {
-                        active.extend(reference.id);
-                    }
+        // Only these device types can require a named port probe. Avoid
+        // reconstructing the placement and detector sets for built-in projects.
+        let native = |def: &PresetDefinition| {
+            matches!(
+                def.source,
+                PresetSource::Device {
+                    kind: DeviceKind::Clap | DeviceKind::Vst3,
+                    ..
                 }
-            }
+            )
+        };
+        if !self.presets.iter().any(|def| native(def)) {
+            return Ok(Vec::new());
         }
+        let active = self.unmuted_clip_ids();
         let mut detectors = BTreeMap::new();
         let mut clip_targets = BTreeSet::new();
         let mut preset_targets = BTreeSet::new();
@@ -229,21 +248,17 @@ impl Project {
                 if !placed && detector.is_none() {
                     continue;
                 }
-                if matches!(
-                    def.source,
-                    PresetSource::Device {
-                        kind: DeviceKind::Clap | DeviceKind::Vst3,
-                        ..
-                    }
-                ) && (configured.contains(&part.id)
-                    || detector == Some(&true)
-                    || (placed
-                        && (preset_targets.contains(def.name.as_str())
-                            || clip_targets.contains(&target)))
-                    || def
-                        .effects
-                        .iter()
-                        .any(|group| matches!(group.selector, OutputSelector::Port(_))))
+                if native(def)
+                    && (named_tap == Some(part.id)
+                        || configured.contains(&part.id)
+                        || detector == Some(&true)
+                        || (placed
+                            && (preset_targets.contains(def.name.as_str())
+                                || clip_targets.contains(&target)))
+                        || def
+                            .effects
+                            .iter()
+                            .any(|group| matches!(group.selector, OutputSelector::Port(_))))
                     && let std::collections::btree_map::Entry::Vacant(entry) = probes.entry(def.id)
                 {
                     entry.insert(preset(&def.name, def, ScorePurpose::Playback, &mut budget)?);
@@ -471,8 +486,13 @@ impl CheckedProject<'_> {
         let nodes = if purpose == ScorePurpose::Midi {
             mixer::Nodes::default()
         } else {
-            let samples =
-                media::samples(&mut plan, &mut output, &clock, contributions.as_deref_mut())?;
+            let samples = media::samples(
+                &mut plan,
+                &mut output,
+                &clock,
+                contributions.as_deref_mut(),
+                preview,
+            )?;
             mixer::project(
                 project,
                 &mut plan,
@@ -790,7 +810,14 @@ fn track(
         }
     }
     if let Some(map) = contributions {
+        let row = map
+            .placements()
+            .get(&instance.id.placement)
+            .ok_or(LowerError::InvalidProject)?
+            .row;
         map.sources.push(Source {
+            row,
+            detector_only: false,
             clip: instance.clip.id,
             performance: Performance::Instrument {
                 placement: instance.id.placement,

@@ -3,7 +3,7 @@
 use super::*;
 use std::sync::Arc;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Section {
     len: usize,
     // The checkpoint at byte zero belongs to the preceding section.
@@ -95,6 +95,41 @@ impl Sections {
 
     pub(crate) fn comment_count(&self) -> usize {
         self.comments
+    }
+
+    /// Append declaration sections. The first part is the separator belonging
+    /// to the previous last section, including its final newline checkpoint.
+    pub(crate) fn append(&self, suffix: Self, limits: SourceLimits) -> Option<Self> {
+        let points = self.points.checked_add(suffix.points.checked_sub(1)?)?;
+        if points > limits.max_index_entries {
+            return None;
+        }
+        let comments = self.comments.checked_add(suffix.comments)?;
+        let mut parts = self.parts.clone();
+        let mut suffix = suffix.parts.into_iter();
+        let separator = suffix.next()?;
+        if separator.len != 0 {
+            let last = Arc::make_mut(parts.last_mut()?);
+            let line = last.points.last().map_or(0, |point| point.position.line);
+            last.points
+                .extend(separator.points.iter().copied().map(|mut point| {
+                    point.byte += last.len;
+                    point.position.line += line;
+                    point
+                }));
+            last.comments
+                .extend(separator.comments.iter().map(|span| ByteSpan {
+                    start: span.start + last.len,
+                    end: span.end + last.len,
+                }));
+            last.len = last.len.checked_add(separator.len)?;
+        }
+        parts.extend(suffix);
+        Some(Self {
+            parts,
+            points,
+            comments,
+        })
     }
 
     pub(crate) fn bind(&self) -> (SourceMap, Vec<ByteSpan>) {

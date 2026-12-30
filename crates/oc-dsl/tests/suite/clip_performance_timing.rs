@@ -79,10 +79,10 @@ fn authored_swing_refuses_unrepresentable_windows_and_checks_shifted_ownership()
         "[0q - 1q]",
         PlaybackGap::OverlappingKey,
     );
-    check(33, "A4 0.5q", "[0.5q - 1q]", PlaybackGap::SwingWindow);
+    check(33, "@0 A4 0.5q", "[0.5q - 1q]", PlaybackGap::SwingWindow);
     check(
         66,
-        "A4 q",
+        "@0 A4 q",
         "[0q - 2q], offset: 0.5q",
         PlaybackGap::SwingWindow,
     );

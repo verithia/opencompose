@@ -66,6 +66,339 @@ fn synchronized_range_tracks_use_the_compensated_master_clock() {
     assert_eq!(rerender.stems, range.stems);
 }
 
+fn bus_capture_project() -> Project {
+    oc_dsl::parse(
+        r#"@project
+  tempo: 120
+@preset tone | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 220, amplitude: 0.2}
+@track Lead | preset: tone, instrument: synth/lead_square
+  mix: | output: room
+  @phrase held [1:1 - 2:1]
+    C4 w mf
+@bus room
+  routes: [return]
+  effects:
+    - limiter: lookahead=10ms
+    - gain: factor=0.5
+@bus return
+  routes: [master]
+  effects:
+    - limiter: lookahead=20ms
+    - gain: factor=0.5
+@bus silent
+  routes: [master]
+"#,
+    )
+    .unwrap()
+}
+
+#[test]
+fn synchronized_bus_subset_keeps_the_full_graph_and_compensates_each_return() {
+    let project = bus_capture_project();
+    let mut cache = RenderCache::new();
+    let request = RangeRenderRequest {
+        start_sample: 256,
+        end_sample: 12_288,
+        tracks: None,
+        stems: true,
+    };
+    let font = Path::new("unused.sf2");
+    let mut plugins = HashMap::new();
+    let (legacy, legacy_clock, legacy_tracks) = cache
+        .render_synchronized_range(&project, font, 8_000, &mut plugins, request.clone())
+        .unwrap();
+    let sources = cache.counters.source_renders;
+    let (range, clock, tracks, buses) = cache
+        .render_synchronized_range_with_buses(
+            &project,
+            font,
+            8_000,
+            &mut plugins,
+            request.clone(),
+            &["return".into(), "room".into()],
+        )
+        .unwrap();
+    assert_eq!(clock, legacy_clock);
+    assert_eq!(tracks, legacy_tracks);
+    assert_eq!(range.audio, legacy.audio);
+    assert_eq!(range.stems, legacy.stems);
+    assert_eq!(cache.counters.source_renders, sources);
+    assert_eq!(buses.len(), 2);
+    let (return_name, return_pcm) = &buses[0];
+    let (room_name, room_pcm) = &buses[1];
+    assert_eq!(return_name, "return");
+    assert_eq!(room_name, "room");
+    assert!(clock.pre_master_alignment_frames > 100);
+    assert!(room_pcm.iter().any(|sample| sample.abs() > 0.05));
+    assert_eq!(return_pcm, &range.audio);
+    for ((dry, room), returned) in range.stems[0].2.iter().zip(room_pcm).zip(return_pcm) {
+        assert!((dry * 0.5 - room).abs() < 1e-6);
+        assert!((room * 0.5 - returned).abs() < 1e-6);
+    }
+
+    let start = clock.program_end_frame + clock.tail_frames;
+    let (_, _, _, padded) = cache
+        .render_synchronized_range_with_buses(
+            &project,
+            font,
+            8_000,
+            &mut plugins,
+            RangeRenderRequest {
+                start_sample: start,
+                end_sample: start + 32,
+                ..request
+            },
+            &["silent".into(), "room".into()],
+        )
+        .unwrap();
+    assert_eq!(
+        padded,
+        [
+            ("silent".to_owned(), vec![0.; 64]),
+            ("room".to_owned(), vec![0.; 64])
+        ]
+    );
+    assert!(cache.stems().is_none());
+}
+
+#[test]
+fn project_windows_trim_upstream_latency_without_changing_file_origin() {
+    let project = bus_capture_project();
+    let font = Path::new("unused.sf2");
+    let mut plugins = HashMap::new();
+    let mut cache = RenderCache::new();
+    for start_sample in [0, 3157, 15_950] {
+        let mut request = RangeRenderRequest {
+            start_sample,
+            end_sample: start_sample + 914,
+            tracks: None,
+            stems: true,
+        };
+        let (reference, clock, _) = RenderCache::new()
+            .render_synchronized_range(&project, font, 8_000, &mut plugins, request.clone())
+            .unwrap();
+        assert!(clock.pre_master_alignment_frames > 0);
+        request.stems = false;
+        let file = cache
+            .render_range(&project, font, 8_000, &mut plugins, request.clone())
+            .unwrap();
+        if start_sample == 0 {
+            assert!(
+                file.audio[..2 * clock.pre_master_alignment_frames as usize]
+                    .iter()
+                    .all(|s| *s == 0.)
+            );
+            assert_ne!(file.audio, reference.audio);
+        }
+        cache.set_range_origin(RangeOrigin::Project);
+        for audition in [false, true, false] {
+            let render = if audition {
+                RenderCache::render_audition_range
+            } else {
+                RenderCache::render_range
+            };
+            let output = render(
+                &mut cache,
+                &project,
+                font,
+                8_000,
+                &mut plugins,
+                request.clone(),
+            )
+            .unwrap();
+            let first = output
+                .audio
+                .iter()
+                .zip(&reference.audio)
+                .position(|(x, y)| x != y);
+            assert_eq!(
+                first, None,
+                "project window starting at {start_sample}, audition {audition}"
+            );
+        }
+        cache.set_range_origin(RangeOrigin::OfflineFile);
+        let again = cache
+            .render_range(&project, font, 8_000, &mut plugins, request)
+            .unwrap();
+        assert_eq!(again.audio, file.audio);
+    }
+}
+
+#[test]
+fn standalone_bus_taps_match_the_same_graph_with_tracks_and_do_not_pollute_the_next_mix() {
+    let project = bus_capture_project();
+    let font = Path::new("unused.sf2");
+    let mut plugins = HashMap::new();
+    let mut cache = RenderCache::new();
+    let buses = ["room".to_owned(), "return".to_owned()];
+    for start_sample in [0, 1_541, 15_950, 90_000] {
+        let mut request = RangeRenderRequest {
+            start_sample,
+            end_sample: start_sample + 768,
+            tracks: None,
+            stems: true,
+        };
+        let (mix, clock, _, together) = cache
+            .render_synchronized_range_with_buses(
+                &project,
+                font,
+                8_000,
+                &mut plugins,
+                request.clone(),
+                &buses,
+            )
+            .unwrap();
+        assert_eq!(mix.stems.len(), 1);
+        request.stems = false;
+        for (name, expected) in &together {
+            let (single, actual_clock, _, captured) = cache
+                .render_synchronized_range_with_buses(
+                    &project,
+                    font,
+                    8_000,
+                    &mut plugins,
+                    request.clone(),
+                    std::slice::from_ref(name),
+                )
+                .unwrap();
+            assert_eq!(actual_clock, clock);
+            assert_eq!(single.audio, mix.audio);
+            assert!(single.stems.is_empty());
+            assert_eq!(captured.len(), 1);
+            assert_eq!(&captured[0].0, name);
+            assert_eq!(&captured[0].1, expected);
+            assert!(cache.stems().is_none() && cache.range_clock.is_none());
+        }
+        let next = cache
+            .render_range(&project, font, 8_000, &mut plugins, request.clone())
+            .unwrap();
+        let fresh = RenderCache::new()
+            .render_range(&project, font, 8_000, &mut plugins, request)
+            .unwrap();
+        assert_eq!(next.audio, fresh.audio);
+    }
+}
+
+#[test]
+fn synchronized_bus_tap_preserves_creative_delay_and_history_before_the_window() {
+    let project = oc_dsl::parse(
+        r#"@project
+  tempo: 120
+@preset tone | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 220, amplitude: 0.2}
+@track Lead | preset: tone, instrument: synth/lead_square
+  mix: | output: echo
+  @phrase hit [1:1 - 2:1]
+    C4 8th mf
+@bus echo
+  routes: [master]
+  effects:
+    - delay: time_l=120ms, time_r=120ms, feedback=0%, mix=100%
+"#,
+    )
+    .unwrap();
+    let mut cache = RenderCache::new();
+    let mut plugins = HashMap::new();
+    let rate = 8_000;
+    let font = Path::new("unused.sf2");
+    let request = RangeRenderRequest {
+        start_sample: 0,
+        end_sample: 2800,
+        tracks: None,
+        stems: true,
+    };
+    let buses = ["echo".to_owned()];
+    let (wide, _, _, taps) = cache
+        .render_synchronized_range_with_buses(
+            &project,
+            font,
+            rate,
+            &mut plugins,
+            request.clone(),
+            &buses,
+        )
+        .unwrap();
+    let pcm = &taps[0].1;
+    let lead = &wide.stems[0].2;
+    assert!(lead[..600 * 2].iter().any(|sample| sample.abs() > 0.01));
+    assert!(pcm[..600 * 2].iter().all(|sample| sample.abs() < 1e-6));
+    assert!(pcm[1000 * 2..].iter().any(|sample| sample.abs() > 0.01));
+    assert_eq!(&wide.audio, pcm);
+    let (window, _, _, taps) = cache
+        .render_synchronized_range_with_buses(
+            &project,
+            font,
+            rate,
+            &mut plugins,
+            RangeRenderRequest {
+                start_sample: 2100,
+                ..request
+            },
+            &buses,
+        )
+        .unwrap();
+    assert_eq!(taps[0].1, pcm[2100 * 2..]);
+    assert_eq!(window.audio, taps[0].1);
+}
+
+#[test]
+fn synchronized_bus_capture_refuses_invalid_requests_and_clears_failed_state() {
+    let project = bus_capture_project();
+    let mut cache = RenderCache::new();
+    let mut plugins = HashMap::new();
+    let font = Path::new("unused.sf2");
+    let request = RangeRenderRequest {
+        start_sample: 0,
+        end_sample: 1024,
+        tracks: None,
+        stems: true,
+    };
+    for (buses, error) in [
+        (vec!["missing".into()], "does not exist"),
+        (vec!["room".into(); 2], "distinct"),
+        (vec!["room".into(); 17], "at most 16"),
+    ] {
+        let result = cache.render_synchronized_range_with_buses(
+            &project,
+            font,
+            8_000,
+            &mut plugins,
+            request.clone(),
+            &buses,
+        );
+        assert!(matches!(result, Err(message) if message.contains(error)));
+        assert!(cache.range_clock.is_none());
+        assert!(cache.stem_capture.is_none());
+    }
+    let oversized = RangeRenderRequest {
+        end_sample: 45_000_000,
+        ..request.clone()
+    };
+    let result = cache.render_synchronized_range_with_buses(
+        &project,
+        font,
+        8_000,
+        &mut plugins,
+        oversized,
+        &["room".into(), "return".into(), "silent".into()],
+    );
+    assert!(matches!(result, Err(message) if message.contains("PCM buffer budget")));
+    assert!(cache.range_clock.is_none());
+    assert!(cache.stem_capture.is_none());
+    let (_, _, _, buses) = cache
+        .render_synchronized_range_with_buses(
+            &project,
+            font,
+            8_000,
+            &mut plugins,
+            request,
+            &["silent".into()],
+        )
+        .unwrap();
+    assert_eq!(buses, [("silent".to_owned(), vec![0.; 2048])]);
+}
+
 fn range_project() -> Project {
     oc_dsl::parse(
         r#"@ocp "0.1.0"
@@ -230,6 +563,8 @@ fn range_render_reuses_a_clean_cache_without_rerendering() {
         .render_full(&project, Path::new("unused.sf2"), rate, &mut HashMap::new())
         .unwrap();
     let cached_ptr = cache.master_buffer().unwrap().as_ptr();
+    // The full file and the listening window share frame zero here.
+    cache.set_range_origin(RangeOrigin::Project);
     let output = cache
         .render_range(
             &project,
@@ -2399,13 +2734,17 @@ fn a_terminal_mixed_window_covers_master_lookahead_without_finishing_the_mix() {
         r#"@project
   tempo: 120
 @preset tone | source: builtin, plugin: "builtin.test_tone"
+@clip part
+  - v | preset: tone
+    @0 C4 w
+    @4 C4 w
+
+@clip bed | sample: "voice.wav"
+
 @track instrument
-  @clip part [0 - 8]
-    - v | preset: tone
-      C4 w
-      C4 w
+  clip: part [0 - 8]
 @track media
-  @clip bed [0 - 8] | sample: "voice.wav"
+  clip: bed [0 - 8]
 @master
   effects:
     - reverb: decay=0.8s, mix=30%
@@ -2469,12 +2808,16 @@ fn a_terminal_window_does_not_treat_muted_clip_length_as_source_history() {
         r#"@project
   tempo: 120
 @preset tone | source: builtin, plugin: "builtin.test_tone"
+@clip part
+  - v | preset: tone
+    @0 C4 w
+
+@clip bed | sample: "absent.wav"
+
 @track instrument
-  @clip part [0 - 4]
-    - v | preset: tone
-      C4 w
+  clip: part [0 - 4]
 @track muted
-  @clip bed [0 - 20] | sample: "absent.wav"
+  clip: bed [0 - 20]
 @master
   effects:
     - reverb: decay=0.8s, mix=30%
@@ -2912,7 +3255,7 @@ fn sampler_windows_budget_independent_placements_by_block_and_keep_seek_history(
     - reverb: decay=0.6s, mix=35%
 @clip hit
   - drum | preset: sampler, routes: [room]
-    C4 1/8q
+    @0 C4 1/8q
 @track row
 "#,
     );
@@ -2947,6 +3290,46 @@ fn sampler_windows_budget_independent_placements_by_block_and_keep_seek_history(
     }
     project.tracks.resize(257, project.tracks[0].clone());
     assert!(!window::sampler::eligible(&project, 8000));
+}
+
+#[test]
+fn sampler_prefix_covers_both_bus_and_master_lookahead_on_the_project_clock() {
+    let root = tempfile::tempdir().unwrap();
+    let mut project = window_sampler_project(root.path());
+    let limiter = project.master.as_ref().unwrap().effects[0].clone();
+    project.buses[0].effects.insert(0, limiter);
+    let fresh = || {
+        let mut cache = RenderCache::new();
+        cache.set_resource_root(Some(root.path().into()));
+        cache
+    };
+    let mut reference = fresh();
+    let offline = reference
+        .render_full(&project, Path::new("unused.sf2"), 8000, &mut HashMap::new())
+        .unwrap();
+    // The stereo fixture starts with one zero frame. The file compensates
+    // the master but retains the actual latency of the whole bus chain.
+    let first = |samples: &[f32]| samples.iter().position(|v| *v != 0.0).unwrap();
+    let lead = first(&offline) - 2;
+    assert!(lead > 0 && lead.is_multiple_of(2));
+    let mut cache = fresh();
+    cache.set_range_origin(RangeOrigin::Project);
+    for (start, end, hit) in [(0, 2003, false), (2003, 9101, false), (59, 7201, true)] {
+        let rendered = sample_window(&mut cache, &project, start, end).unwrap();
+        assert!(matches!(
+            cache.bounded_range,
+            Some(window::bounded::BoundedRange::Sampler(_))
+        ));
+        assert_eq!(rendered.cache_hit, hit);
+        let from = start as usize * 2;
+        let to = end as usize * 2;
+        assert!(rendered.audio == offline[from + lead..to + lead]);
+        assert!(rendered.audio != offline[from..to]);
+    }
+    cache.set_range_origin(RangeOrigin::OfflineFile);
+    let file = sample_window(&mut cache, &project, 0, 2003).unwrap();
+    assert!(!file.cache_hit);
+    assert!(file.audio == offline[..4006]);
 }
 
 #[test]
@@ -3856,10 +4239,12 @@ fn mixed_prefix_rechecks_sfz_resolution_and_sample_contents_before_reuse() {
   tempo: 120
 @preset tone | source: builtin, plugin: "builtin.test_tone"
   params: {frequency: 220, amplitude: 0.03}
+@clip pulse
+  - low | preset: tone
+    @0 C3 4q
+
 @track extra
-  @clip pulse [0 - 4q]
-    - low | preset: tone
-      C3 4q
+  clip: pulse [0 - 4q]
 "#,
     )
     .unwrap()
@@ -3893,4 +4278,88 @@ fn mixed_prefix_rechecks_sfz_resolution_and_sample_contents_before_reuse() {
     let rerouted = sample_window(&mut cache, &project, 0, 4000).unwrap();
     assert!(!rerouted.cache_hit);
     assert_ne!(rerouted.audio, changed.audio);
+}
+
+#[cfg(feature = "perf-log")]
+#[test]
+fn source_diagnostics_count_only_work_in_this_pass() {
+    // The diagnostics registry is process-wide. Isolate it from parallel renders.
+    const CHILD: &str = "OC_TEST_SOURCE_DIAGNOSTICS";
+    if std::env::var_os(CHILD).is_none() {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    let root = oc_test_support::temp_dir("cache", "diagnostics");
+    oc_diag::init_with_options(oc_diag::InitOptions {
+        program: "source-work",
+        perf: true,
+        debug: false,
+        directory: Some(&root),
+    })
+    .unwrap();
+    let counter = oc_diag::counter_in("render.cache.source_renders", "sources");
+    let instruments = oc_diag::counter_in("render.cache.instrument_lanes", "lanes");
+    let inputs = oc_diag::counter_in("render.cache.mix_inputs", "tracks");
+    let frames = oc_diag::counter_in("render.cache.mix_frames", "frames");
+    let mut cache = RenderCache::new();
+    let project = window_project();
+    let render = |cache: &mut RenderCache| {
+        cache
+            .render_incremental(&project, Path::new(""), 8000, &mut HashMap::new())
+            .unwrap()
+    };
+    let initial = render(&mut cache);
+    assert_eq!(counter.read(), (1, 2, 2));
+    cache.mark_track_dirty(0);
+    assert!(render(&mut cache) == initial);
+    assert_eq!(counter.read(), (2, 3, 2));
+    cache.mark_mix_dirty();
+    assert!(render(&mut cache) == initial);
+    assert_eq!(counter.read().1, 3);
+    assert_eq!(instruments.read().1, 3);
+    assert_eq!(inputs.read(), (3, 6, 2));
+    assert!(frames.read().1 >= 3 * initial.len() as u64 / 2);
+
+    // The sparse mixer drains only the requested interval and its history.
+    let mut sparse = RenderCache::new();
+    let tail = repeated_audition_project("delay: time_l=84ms, time_r=93ms, feedback=0%, mix=60%");
+    let request = window_request(76_837, 77_561, None);
+    let previous = frames.read().1;
+    let mut listen = || {
+        sparse
+            .render_audition_range(
+                &tail,
+                Path::new(""),
+                8000,
+                &mut HashMap::new(),
+                request.clone(),
+            )
+            .unwrap()
+    };
+    let cold = listen();
+    assert!(!cold.cache_hit);
+    assert!(cold.audio.iter().any(|v| v.abs() > 0.001));
+    assert_eq!(
+        frames.read().1 - previous,
+        request.end_sample - cold.audition_start.unwrap()
+    );
+    assert!(inputs.read().1 > 6);
+    let before = [counter, instruments, inputs, frames].map(|c| c.read());
+    let repeat = listen();
+    assert!(repeat.cache_hit && repeat.audio == cold.audio);
+    assert_eq!(
+        [counter, instruments, inputs, frames].map(|c| c.read()),
+        before
+    );
 }

@@ -786,7 +786,15 @@ fn lowered_open_synth_zone_uses_public_members_and_wire_notes() {
         ("mpe.lower_first", "mpe.lower_last", 15, 16),
     ] {
         let source = format!(
-            "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  params: {{mpe.enabled: true, {first}: {low}, {last}: {high}}}\n@clip c\n  - x | preset: p\n    C4 q\n    D4 q\n    E4 q\n@track t\n  clip: c [0 - 4]"
+            r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+  params: {{mpe.enabled: true, {first}: {low}, {last}: {high}}}
+@clip c
+  - x | preset: p
+    @0 C4 q
+    @1 D4 q
+    @2 E4 q
+@track t
+  clip: c [0 - 4]"#
         );
         let authored = oc_dsl::authored::parse(&source).unwrap();
         assert!(authored.validate().is_empty());

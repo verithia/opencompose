@@ -27,67 +27,73 @@
   plugin: "studio.kx.distrho.cardinal#synth"
   create_from: native("Init")
 
+@clip bassline
+  - bass | preset: surge_xt_bass, vol: -7dB, pan: 0
+    @0 D2 8th f
+    @0.5 rest 8th
+    @1 D2 8th mf
+    @1.5 F2 8th mf
+    @2 C3 q f
+    @3 A2 q mf
+    @4 Bb1 q f
+    @5 F2 8th mf
+    @5.5 rest 8th
+    @6 C2 q f
+    @7 C3 q mf
+    @8 G1 q f
+    @9 D2 8th mf
+    @9.5 G2 8th mf
+    @10 A2 q f
+    @11 C3 q mf
+    @12 D2 q ff
+    @13 rest q
+    @14 A2 8th f
+    @14.5 C3 8th f
+    @15 D3 q ff
+
+@clip hook
+  - lead | preset: surge_xt_lead, vol: -10dB, pan: 0.18
+    @0 D5 8th f articulation=staccato
+    @0.5 F5 8th f articulation=staccato
+    @1 A5 q ff
+    @2 G5 8th mf
+    @2.5 F5 8th mf
+    @3 D5 q f
+    @4 C5 8th f
+    @4.5 D5 8th f
+    @5 F5 q f
+    @6 E5 8th mf
+    @6.5 C5 8th mf
+    @7 A4 q mf
+    @8 Bb4 q f
+    @9 D5 q f
+    @10 C5 8th mf
+    @10.5 A4 8th mf
+    @11 G4 q mf
+    @12 A4 8th f
+    @12.5 C5 8th f
+    @13 D5 h ff
+    @15 rest q
+
+@clip pad
+  - modular_pad | preset: cardinal_synth, vol: -16dB, pan: -0.12
+    @0 D3 w mp articulation=sustained
+    @0 A3 w mp articulation=sustained
+    @4 Bb2 w mp articulation=sustained
+    @4 F3 w mp articulation=sustained
+    @8 G2 w mp articulation=sustained
+    @8 D3 w mp articulation=sustained
+    @12 A2 w mf articulation=sustained
+    @12 E3 w mf articulation=sustained
+
 @track "bass"
-  @clip bassline [1:1 - 5:1]
-    - bass | preset: surge_xt_bass, vol: -7dB, pan: 0
-      @0 D2 8th f
-      rest 8th
-      @1 D2 8th mf
-      @1.5 F2 8th mf
-      @2 C3 q f
-      @3 A2 q mf
-      @4 Bb1 q f
-      @5 F2 8th mf
-      rest 8th
-      @6 C2 q f
-      @7 C3 q mf
-      @8 G1 q f
-      @9 D2 8th mf
-      @9.5 G2 8th mf
-      @10 A2 q f
-      @11 C3 q mf
-      @12 D2 q ff
-      rest q
-      @14 A2 8th f
-      @14.5 C3 8th f
-      @15 D3 q ff
+  clip: bassline [1:1 - 5:1]
 
 @track "lead"
-  @clip hook [1:1 - 5:1]
-    - lead | preset: surge_xt_lead, vol: -10dB, pan: 0.18
-      @0 D5 8th f articulation=staccato
-      @0.5 F5 8th f articulation=staccato
-      @1 A5 q ff
-      @2 G5 8th mf
-      @2.5 F5 8th mf
-      @3 D5 q f
-      @4 C5 8th f
-      @4.5 D5 8th f
-      @5 F5 q f
-      @6 E5 8th mf
-      @6.5 C5 8th mf
-      @7 A4 q mf
-      @8 Bb4 q f
-      @9 D5 q f
-      @10 C5 8th mf
-      @10.5 A4 8th mf
-      @11 G4 q mf
-      @12 A4 8th f
-      @12.5 C5 8th f
-      @13 D5 h ff
-      rest q
+  clip: hook [1:1 - 5:1]
 
 @track "modular_pad"
-  @clip pad [1:1 - 5:1]
-    - modular_pad | preset: cardinal_synth, vol: -16dB, pan: -0.12
-      @0 D3 w mp articulation=sustained
-      @0 A3 w mp articulation=sustained
-      @4 Bb2 w mp articulation=sustained
-      @4 F3 w mp articulation=sustained
-      @8 G2 w mp articulation=sustained
-      @8 D3 w mp articulation=sustained
-      @12 A2 w mf articulation=sustained
-      @12 E3 w mf articulation=sustained
+  clip: pad [1:1 - 5:1]
 
 @master
   effects:

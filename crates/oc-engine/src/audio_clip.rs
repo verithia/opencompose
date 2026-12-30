@@ -856,13 +856,15 @@ fn native_frames(
     clip: &AudioClip,
     entry: &crate::media_cache::MediaEntry,
 ) -> Result<usize, String> {
+    selected_frames(clip, entry.sample_rate(), entry.frames())
+}
+
+fn selected_frames(clip: &AudioClip, rate: u32, frames: usize) -> Result<usize, String> {
     match clip.source_slice {
-        None => Ok(entry.frames()),
-        Some(slice) => {
-            crate::clip_pcm::SourceWindow::resolve(slice, entry.sample_rate(), entry.frames())
-                .map(|window| window.frames())
-                .map_err(|error| format!("audio clip '{}': {error}", clip.name))
-        }
+        None => Ok(frames),
+        Some(slice) => crate::clip_pcm::SourceWindow::resolve(slice, rate, frames)
+            .map(|window| window.frames())
+            .map_err(|error| format!("audio clip '{}': {error}", clip.name)),
     }
 }
 
@@ -901,10 +903,42 @@ pub fn content_seconds(
                 path.display()
             )
         })?;
-    let frames = native_frames(clip, &entry)?;
-    let rate = entry.sample_rate();
-    crate::stretch::validate_source_anchors(clip, rate, entry.frames())?;
-    let plan = crate::stretch::resolve(project, clip, rate, frames)?;
+    playback_seconds(clip, entry.sample_rate(), entry.frames(), || {
+        range_frames(project, clip, entry.sample_rate()).map(|(_, len)| len as f64)
+    })
+}
+
+/// Measure a lowered sample using the same crop and time processor as
+/// playback. No new PCM is decoded for a dry run or a placement edit.
+pub fn probe_content_seconds(clip: &AudioClip, root: Option<&Path>) -> Result<f64, String> {
+    let path = resolve_path(&clip.file, root)?;
+    let no_range = || Err("expected a lowered sample pass".to_owned());
+    if let Some(entry) = crate::media_cache::ready_decoded(&path) {
+        return playback_seconds(clip, entry.sample_rate(), entry.frames(), no_range);
+    }
+    let path = path
+        .canonicalize()
+        .map_err(|e| source_io("resolve", &path, e))?;
+    let file = oc_audio::bounded_file::open_regular_no_follow(&path)
+        .map_err(|e| source_io("open", &path, e))?;
+    let info = probe_audio(&path, file)?;
+    let frames = info
+        .frames
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n > 0)
+        .ok_or("missing sample frame count")?;
+    playback_seconds(clip, info.sample_rate, frames, no_range)
+}
+
+fn playback_seconds(
+    clip: &AudioClip,
+    rate: u32,
+    source_frames: usize,
+    range: impl FnOnce() -> Result<f64, String>,
+) -> Result<f64, String> {
+    let frames = selected_frames(clip, rate, source_frames)?;
+    crate::stretch::validate_source_anchors(clip, rate, source_frames)?;
+    let plan = crate::stretch::resolve_with_range(clip, rate, frames, range)?;
     let output = if plan.is_bypass() {
         frames
     } else {
@@ -2080,7 +2114,7 @@ mod tests {
         }
         assert_eq!(derived.stats().bakes, 3);
         let invalid = oc_dsl::authored::parse(
-            "@track row\n  @clip a [0q - 1q] | sample: \"hit.wav\", source_range: [0s - 2s]",
+            "@clip a | sample: \"hit.wav\", source_range: [0s - 2s]\n\n@track row\n  clip: a [0q - 1q]",
         )
         .unwrap()
         .lower()

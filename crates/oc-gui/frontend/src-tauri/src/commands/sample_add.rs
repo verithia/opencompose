@@ -27,7 +27,10 @@ use crate::samples::credit;
 use crate::samples::local::{self, LocalSampleError, LocalSampleRefusal, ProjectCopy};
 use crate::state::{
     AppState, AppStateInner, UndoEdit, UndoScope,
-    clip_document::{Candidate, Issue},
+    clip_document::{
+        Candidate, Issue,
+        splice::{append_definitions, append_placement},
+    },
 };
 use tauri::Manager;
 
@@ -289,33 +292,20 @@ impl Ticket {
                     name,
                     color: None,
                     authored_length: None,
-                    content: authored::ClipContent::Sample(Box::new(authored::SampleClip {
-                        sample: file,
-                        source_range: None,
-                        mix: Default::default(),
-                        gain: None,
-                        gain_envelope: vec![],
-                        speed: None,
-                        stretch: None,
-                        reverse: None,
-                        invert: None,
-                        warp: vec![],
-                        pitch: None,
-                        keep_pitch: None,
-                        tempo_follow: None,
-                        source_tempo: None,
-                        formant: None,
-                        preserve_formants: None,
-                        bypass_processing: None,
-                        tune: None,
-                        harmonies: vec![],
-                    })),
+                    content: sample_content(file, Default::default()),
                 };
                 let placement = PlacementId(ids.next()?);
+                let reference = authored::ClipReference {
+                    id: Some(clip.id),
+                    name: clip.name.clone(),
+                };
+                let clips = project.clips.len();
+                let presets = project.presets.len();
+                project.clips.push(clip.into());
                 let track = project.tracks[row].make_mut();
                 track.placements.push(clip_create::placement(
                     placement,
-                    authored::PlacedContent::Inline(clip.into()),
+                    authored::PlacedContent::Shared(reference),
                     authored::ProjectRange {
                         start: self.authored_position(range.start)?,
                         end: self.authored_position(range.end)?,
@@ -324,7 +314,8 @@ impl Ticket {
                 let track = track.name.clone();
                 project.revision = project.revision.checked_add(1).ok_or_else(stale)?;
                 let next = Candidate::from_edit(project, |canonical| {
-                    crate::state::clip_document::splice::append_placement(&source, canonical, row)
+                    let placed = append_placement(&source, canonical, row)?;
+                    append_definitions(placed, canonical, presets, clips, false)
                 })?;
                 Ok((Placement::Authored(Box::new(next)), track, Some(placement)))
             }
@@ -613,3 +604,28 @@ pub(super) fn place_existing(
 
 #[cfg(test)]
 mod tests;
+
+pub(super) fn sample_content(file: String, mix: authored::OutputMix) -> authored::ClipContent {
+    authored::ClipContent::Sample(Box::new(authored::SampleClip {
+        stereo_balance: false,
+        sample: file,
+        source_range: None,
+        mix,
+        gain: None,
+        gain_envelope: vec![],
+        speed: None,
+        stretch: None,
+        reverse: None,
+        invert: None,
+        warp: vec![],
+        pitch: None,
+        keep_pitch: None,
+        tempo_follow: None,
+        source_tempo: None,
+        formant: None,
+        preserve_formants: None,
+        bypass_processing: None,
+        tune: None,
+        harmonies: vec![],
+    }))
+}

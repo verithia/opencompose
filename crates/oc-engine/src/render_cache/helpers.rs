@@ -864,7 +864,7 @@ mod tests {
     fn authored_sample_bounds_and_direction_invalidate_rendered_tracks() {
         let identity = |start: u32, reverse: bool| {
             let score = oc_dsl::authored::parse(&format!(
-                "@track t\n  @clip a [0q - 1q] | sample: \"lead.wav\", source_range: [{start}s - 4s], reverse: {reverse}"
+                "@clip a | sample: \"lead.wav\", source_range: [{start}s - 4s], reverse: {reverse}\n@track t\n  clip: a [0q - 1q]"
             )).unwrap().lower().unwrap();
             fingerprint(&score, None)
         };

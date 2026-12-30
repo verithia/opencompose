@@ -221,7 +221,7 @@ impl SamplerPrefix {
         if !fits_sampler_block(&graph, lanes.len()) {
             return Ok(None);
         }
-        let latency = u64::from(graph.master_chain.latency_samples());
+        let latency = cache.range_origin.head_trim(&graph);
         if latency > u64::from(cache.sample_rate)
             || graph.has_track_inputs()
             || graph

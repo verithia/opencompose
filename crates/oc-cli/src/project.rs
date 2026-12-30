@@ -102,7 +102,7 @@ pub enum RenderPurpose<'a> {
 }
 
 pub struct RenderInput {
-    pub bounce_tracks: Vec<usize>,
+    pub bounce_taps: Option<authored::lowering::contributions::RowTaps>,
     pub score: ast::Project,
     pub document: Option<Project>,
     pub stem_groups: Option<oc_engine::render::StemGroups>,
@@ -127,7 +127,9 @@ pub fn render(
         };
         return Ok(RenderInput {
             score,
-            bounce_tracks,
+            bounce_taps: (!bounce_tracks.is_empty()).then_some(
+                authored::lowering::contributions::RowTaps::Physical(bounce_tracks),
+            ),
             document: None,
             stem_groups: None,
             missing_sfz_samples: Vec::new(),
@@ -146,7 +148,7 @@ pub fn render(
     let caps = oc_engine::authored_routes::capabilities(&document.project, rate, Some(root(input)))
         .map_err(anyhow::Error::msg)?;
     diagnostics::require_valid(&authored::validation::validate_with(&document, &caps))?;
-    let mut bounce_tracks = Vec::new();
+    let mut bounce_taps = None;
     let (score, stem_groups) = match purpose {
         RenderPurpose::Bounce(name) => {
             let rows = &document.project.tracks;
@@ -154,13 +156,11 @@ pub fn render(
             let export = document
                 .project
                 .lower_with_contributions_and_capabilities(&caps)?;
-            let (score, sources) = export.into_row_taps(rows[index].id)?;
-            ensure!(
-                !sources.is_empty(),
-                "Track '{name}' has no active playback sources"
-            );
-            bounce_tracks = sources;
-            (score, None)
+            let print = export
+                .into_row_print(rows[index].id)
+                .with_context(|| format!("Cannot bounce track '{name}'"))?;
+            bounce_taps = Some(print.taps);
+            (print.score, None)
         }
         RenderPurpose::Score(purpose) => (
             document.project.lower_with_capabilities(purpose, &caps)?,
@@ -176,7 +176,7 @@ pub fn render(
         oc_engine::authored_routes::missing_sfz_samples(&document.project, Some(root(input)))
             .map_err(anyhow::Error::msg)?;
     Ok(RenderInput {
-        bounce_tracks,
+        bounce_taps,
         score,
         document: Some(document.project),
         stem_groups,
@@ -675,8 +675,8 @@ mod tests {
 
     #[test]
     fn canonical_roundtrip_accepts_reindexed_edited_project() {
-        let before = "@preset p | source: builtin\n@clip a\n  - v | preset: p\n    C4 q\n@track t\n  clip: a [1:1 - 2:1]\n";
-        let after = "@preset p | source: builtin\n@clip a\n  - v | preset: p\n    C4 q\n    D4 q\n    E4 q\n@track t\n  clip: a [1:1 - 2:1]\n  clip: a [3:1 - 4:1]\n";
+        let before = "@preset p | source: builtin\n@clip a\n  - v | preset: p\n    @0 C4 q\n@track t\n  clip: a [1:1 - 2:1]\n";
+        let after = "@preset p | source: builtin\n@clip a\n  - v | preset: p\n    @0 C4 q\n    @1 D4 q\n    @2 E4 q\n@track t\n  clip: a [1:1 - 2:1]\n  clip: a [3:1 - 4:1]\n";
         let initial = authored::parse(before).unwrap();
         let parsed = authored::parse(after).unwrap();
         // Reconciling assigns non-dense IDs above the initial watermark.

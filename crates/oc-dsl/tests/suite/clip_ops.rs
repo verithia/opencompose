@@ -188,7 +188,7 @@ fn split_partitions_the_note_and_keeps_only_outer_fades() {
 #[test]
 fn split_repeat_at_a_wrap_or_refuse_an_unrepresentable_suffix() {
     let mut e = editor(
-        "@preset p | source: builtin\n@track t\n  @clip a [0 - 4], loop: 9q\n    - x | preset: p\n      C4 q",
+        "@preset p | source: builtin\n@clip a\n  - x | preset: p\n    @0 C4 q\n\n@track t\n  clip: a [0 - 4], loop: 9q",
     );
     let id = first(&e).id;
     let edit = |n| Edit::Split {
@@ -209,7 +209,7 @@ fn split_repeat_at_a_wrap_or_refuse_an_unrepresentable_suffix() {
 #[test]
 fn seconds_trim_integrates_the_tempo_map() {
     let mut e = editor(
-        "@project\n  tempo: 120\n    @2 60\n@track t\n  @clip a [0 - 8], offset: 1s | sample: \"v.wav\"",
+        "@project\n  tempo: 120\n    @2 60\n@clip a | sample: \"v.wav\"\n\n@track t\n  clip: a [0 - 8], offset: 1s",
     );
     let id = first(&e).id;
     apply(
@@ -227,24 +227,18 @@ fn seconds_trim_integrates_the_tempo_map() {
 }
 
 #[test]
-fn inline_roundtrip_and_unique_sample_keep_media_and_placement() {
+fn unique_sample_keeps_media_and_placement() {
     let mut e = editor(
-        "@track t\n  @clip audio [2 - 8], name: a, offset: 1s, x2, fade_in: q, mute | sample: \"vox.wav\"",
+        "@clip audio | sample: \"vox.wav\"\n\n@track t\n  clip: audio [2 - 8], name: a, offset: 1s, x2, fade_in: q, mute",
     );
     let before = first(&e).clone();
     let id = before.id;
-    apply(&mut e, vec![Edit::Share(id)]);
-    apply(&mut e, vec![Edit::Inline(id)]);
-    assert_eq!(first(&e), &before);
     apply(
         &mut e,
-        vec![
-            Edit::Share(id),
-            Edit::MakeClipUnique {
-                id,
-                name: "別".into(),
-            },
-        ],
+        vec![Edit::MakeClipUnique {
+            id,
+            name: "別".into(),
+        }],
     );
     assert_eq!(e.project().clips[0].content, e.project().clips[1].content);
     let mut expected = before;
@@ -443,7 +437,7 @@ fn single_target_automation_blocks_lossy_copies_with_exact_identity() {
 #[test]
 fn meter_specific_resize_changes_the_resolved_end() {
     let mut e = editor(
-        "@project\n  time_signature: 3/4\n@track r\n  @clip a [1:1 - 2:1] | sample: \"v.wav\"",
+        "@project\n  time_signature: 3/4\n@clip a | sample: \"v.wav\"\n\n@track r\n  clip: a [1:1 - 2:1]",
     );
     let id = first(&e).id;
     apply(
@@ -460,7 +454,7 @@ fn meter_specific_resize_changes_the_resolved_end() {
 #[test]
 fn elapsed_offsets_at_non_integral_tempos_survive_reopen_and_reverse_trim() {
     let mut e = editor(
-        "@project\n  tempo: 137\n@track t\n  @clip a [0 - 4], offset: 0.25s | sample: \"v.wav\"",
+        "@project\n  tempo: 137\n@clip a | sample: \"v.wav\"\n\n@track t\n  clip: a [0 - 4], offset: 0.25s",
     );
     let id = first(&e).id;
     for n in [1, 0] {
@@ -531,7 +525,15 @@ fn unique_preserves_detector_membership_even_when_the_original_falls_idle() {
         ("\n  clip: song [1 - 2], mute", 1),
     ] {
         let mut e = editor(&format!(
-            "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  effects:\n    - duck | compression: threshold=-40dB, ratio=10:1, attack=0.1ms, release=100ms, knee=0dB, makeup=0dB, mix=100%\n@bus b | routes: [clip(song).x.out(main).fx1.sidechain1]\n@clip song\n  - x | preset: p\n    C4 q\n@track t\n  clip: song [0 - 1]{suffix}"
+            r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+  effects:
+    - duck | compression: threshold=-40dB, ratio=10:1, attack=0.1ms, release=100ms, knee=0dB, makeup=0dB, mix=100%
+@bus b | routes: [clip(song).x.out(main).fx1.sidechain1]
+@clip song
+  - x | preset: p
+    @0 C4 q
+@track t
+  clip: song [0 - 1]{suffix}"#
         ));
         let before = serialize(e.project());
         e.project().lower().unwrap();
@@ -646,7 +648,7 @@ fn validate_final_writers_before_preview_or_publication() {
 #[test]
 fn validate_controller_edits_without_requiring_playback() {
     let mut e = editor(
-        "@preset p | source: builtin\n@track row\n  @clip c [0 - 1] | length: 1q\n    - x | preset: p\n      @0 cc64 127",
+        "@preset p | source: builtin\n@clip c | length: 1q\n  - x | preset: p\n    @0 cc64 127\n\n@track row\n  clip: c [0 - 1]",
     );
     let id = first(&e).id;
     apply(
@@ -716,7 +718,19 @@ fn oversize_publication_preserves_selection_and_both_history_stacks() {
 #[test]
 fn a_deferred_preview_validates_only_when_asked_and_refuses_like_a_preview() {
     use oc_dsl::probe;
-    let lanes = "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip a\n  - x | preset: p\n    C4 w\n@clip fade | automation: clip(a).x.mix.vol\n  @0 50%\n  @2 25%\n@track row\n  clip: a [0 - 8]\n@track lanes\n  clip: fade [0 - 4], name: early\n  clip: fade [8 - 12], name: late\n";
+    let lanes = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip a
+  - x | preset: p
+    @0 C4 w
+@clip fade | automation: clip(a).x.mix.vol
+  @0 50%
+  @2 25%
+@track row
+  clip: a [0 - 8]
+@track lanes
+  clip: fade [0 - 4], name: early
+  clip: fade [8 - 12], name: late
+"#;
     let e = editor(lanes);
     let late = e.project().tracks[1].placements[1].id;
     let lane_row = e.project().tracks[1].id;

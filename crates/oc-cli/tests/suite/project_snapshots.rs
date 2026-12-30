@@ -18,7 +18,7 @@ fn project_snapshot_render_stems_and_bounce_preserve_text_audio_and_resource_roo
         writer.write_sample(0.25_f32).unwrap();
     }
     writer.finalize().unwrap();
-    let text = "@project \"Snapshot input\"\n  tempo: 120\n@track tape\n  @clip voice [1:1 - 1:2] | sample: \"voice.wav\"\n";
+    let text = "@project \"Snapshot input\"\n  tempo: 120\n@clip voice | sample: \"voice.wav\"\n\n@track tape\n  clip: voice [1:1 - 1:2]\n";
     std::fs::write(root.join("source.ocp"), text).unwrap();
     let project = oc_dsl::authored::parse(text).unwrap().lower().unwrap();
     std::fs::write(
@@ -128,14 +128,18 @@ fn bounce_sums_the_row_once_and_keeps_shared_samples_on_their_own_rows() {
     let source = r#"@project "Layers"
   tempo: 120
 @clip common | sample: "tone.wav"
+@clip double | sample: "tone.wav"
+
+@clip alone | sample: "tone.wav"
+
 @track Neighbor
   clip: common [1 - 2]
 @track "Two layers"
   clip: common [0 - 1]
-  @clip double [0 - 1] | sample: "tone.wav"
+  clip: double [0 - 1]
   clip: common [2 - 3]
 @track Reference
-  @clip alone [0 - 1] | sample: "tone.wav"
+  clip: alone [0 - 1]
 @master | vol: -30dB
 "#;
     let input = root.join("source.ocp");
@@ -195,21 +199,25 @@ fn bounce_keeps_both_parts_of_a_shared_instrument_clip_and_skips_other_rows() {
   plugin: "builtin.open_synth"
 @clip chord
   - Low | preset: tone
-    C4 q mf
+    @0 C4 q mf
   - High | preset: tone
-    G4 q mf
+    @0 G4 q mf
+@clip low
+  - Low | preset: tone
+    @0 C4 q mf
+
+@clip high
+  - High | preset: tone
+    @0 G4 q mf
+
 @track Duo
   clip: chord [0 - 1]
 @track Elsewhere
   clip: chord [2 - 3]
 @track Low
-  @clip low [0 - 1]
-    - Low | preset: tone
-      C4 q mf
+  clip: low [0 - 1]
 @track High
-  @clip high [0 - 1]
-    - High | preset: tone
-      G4 q mf
+  clip: high [0 - 1]
 @track Muted | mute
   clip: chord [0 - 1]
 "#;
@@ -244,4 +252,42 @@ fn bounce_keeps_both_parts_of_a_shared_instrument_clip_and_skips_other_rows() {
         assert!(!result.status.success());
         assert_eq!(std::fs::read(&path).unwrap(), b"untouched");
     }
+}
+
+#[test]
+fn bounce_retains_main_port_gain_but_excludes_the_mix_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let text = r#"@project
+  tempo: 120
+@preset voice | source: builtin, plugin: "builtin.open_synth"
+  effects:
+    - gain: factor=0.25
+@bus room
+  effects:
+    - gain: factor=0.1
+@master | vol: -12dB
+@clip chord
+  - Voice | preset: voice, pan: 0.5, vol: -6dB, routes: [room]
+    @0 C4 q mf
+@track Music
+  clip: chord [0 - 1]
+"#;
+    let file = root.join("source.ocp");
+    std::fs::write(&file, text).unwrap();
+    let quiet = bounce(root, "Music", "quarter.wav");
+    std::fs::write(
+        &file,
+        text.replace("factor=0.25", "factor=1")
+            .replace("pan: 0.5, vol: -6dB, routes: [room]", "routes: [master]"),
+    )
+    .unwrap();
+    let loud = bounce(root, "Music", "whole.wav");
+    assert_eq!(loud.len(), quiet.len());
+    assert!(loud.iter().any(|x| x.abs() > 0.01));
+    assert!(
+        loud.iter()
+            .zip(quiet)
+            .all(|(a, b)| (0.25 * a - b).abs() < 1e-6)
+    );
 }

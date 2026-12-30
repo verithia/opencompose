@@ -114,8 +114,10 @@ fn project_text(file: &str) -> String {
     format!(
         r#"@project "Audio CLI"
   tempo: 120
+@clip hit | sample: "{file}", gain: -6dB
+
 @track tape
-  @clip hit [2:1 - 3:1] | sample: "{file}", gain: -6dB
+  clip: hit [2:1 - 3:1]
 "#
     )
 }
@@ -192,8 +194,9 @@ fn stretch_project_text(file: &str, stretch: f64) -> String {
     format!(
         r#"@project "Audio CLI stretch"
   tempo: 120
+@clip hit | sample: "{file}", stretch: {stretch}
 @track tape
-  @clip hit [2:1 - 3:1] | sample: "{file}", stretch: {stretch}
+  clip: hit [2:1 - 3:1]
 "#
     )
 }
@@ -262,10 +265,8 @@ fn cli_validate_refuses_an_out_of_range_stretch_ratio() {
 
     // With pitch compensation the final ratio depends on the render rate.
     // Keep the original runtime validation covered with real media.
-    let pitched = format!(
-        "{}, pitch: 12st\n",
-        stretch_project_text("hit.wav", 3.0).trim_end()
-    );
+    let pitched =
+        stretch_project_text("hit.wav", 3.0).replace("stretch: 3", "stretch: 3, pitch: 12st");
     std::fs::write(&project, pitched).unwrap();
     let validated = run(&["validate", path(&project)]);
     assert!(!validated.status.success());
@@ -303,8 +304,9 @@ fn resample_project_text(file: &str, export: Option<u8>) -> String {
     format!(
         r#"@project "Audio CLI resample"
   tempo: 120
-{export}@track tape
-  @clip hit [2:1 - 3:1] | sample: "{file}", gain: -6dB
+{export}@clip hit | sample: "{file}", gain: -6dB
+@track tape
+  clip: hit [2:1 - 3:1]
 "#
     )
 }

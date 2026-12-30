@@ -1,5 +1,5 @@
 //! Resolve project symbols in their owning clip, preset or mixer chain.
-use crate::context::{Cursor, head, is_clip, keyword, name, split, symbol};
+use crate::context::{Cursor, head, keyword, name, split, symbol};
 use oc_dsl::{
     address::{self, Address, EffectSelector, OutputSelector, ParameterIdentity},
     ast::{Dynamics, Pitch, ProjectProperties},
@@ -149,7 +149,7 @@ fn describe(cursor: &Cursor, word: &str, project: Option<&Project>) -> Option<St
             || row.starts_with("source_range:")
         {
             PositionContext::SourceTime
-        } else if !in_range && cursor.parents.iter().any(|p| is_clip(p)) {
+        } else if !in_range && cursor.parents.last().is_some_and(|p| keyword(p) == "@clip") {
             PositionContext::Clip
         } else {
             PositionContext::Project
@@ -174,12 +174,11 @@ fn describe(cursor: &Cursor, word: &str, project: Option<&Project>) -> Option<St
         "tempo" => "Quarter notes per minute",
         "time_signature" => "Beats per bar and beat unit",
         "key" => "Project key",
-        "@clip" => "Clip definition",
-        "@phrase" | "@pattern" => "Clip alias. The formatter writes @clip.",
+        "@clip" if cursor.parents.is_empty() => "Top-level clip definition",
+        "clip" if row.starts_with("clip:") => "Placement of a shared clip definition",
         "@track" => "Playlist row with clip placements",
         "preset" => "Instrument sound from a shared preset or kit",
         "ch" | "channel" => "Public MIDI channel. The formatter writes ch.",
-        "step" => "Follow event ends or advance a fixed musical duration",
         "vol" | "volume" => "Output level in dB or linear amplitude percent",
         "pan" => "Stereo position",
         "effects" => "Ordered insert chain",

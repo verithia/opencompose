@@ -145,7 +145,17 @@ fn local_add_commits_an_authored_placement_and_preserves_the_existing_source() {
     }
     crate::commands::project::save_file_inner(None, &state).unwrap();
     let reopened = Candidate::parse(std::fs::read_to_string(&path).unwrap()).unwrap();
-    assert_eq!(reopened.document.project.tracks[0].placements.len(), 1);
+    let saved = &reopened.document.project;
+    assert_eq!(saved.tracks[0].placements.len(), 1);
+    assert_eq!(saved.clips.len(), 1);
+    let authored::PlacedContent::Shared(reference) = &saved.tracks[0].placements[0].content else {
+        panic!("expected a reference to the imported sample definition");
+    };
+    assert_eq!(reference.id, Some(saved.clips[0].id));
+    assert!(matches!(
+        &saved.clips[0].content,
+        authored::ClipContent::Sample(_)
+    ));
     state.lock_inner().undo_step().unwrap();
     assert!(
         state.lock_inner().authored.as_ref().unwrap().project.tracks[0]
@@ -275,7 +285,7 @@ fn save_as_preserves_verified_market_sidecar_and_rejects_mismatched_provenance()
     let bytes = std::fs::read(&sidecar).unwrap();
     let relative = format!("{}/{}", crate::samples::SAMPLES_SUBDIR, receipt.file);
     let source = format!(
-        "@project\n  tempo: 120\n@track Track\n  @clip audio [1:1 - 2:1] | sample: \"{relative}\"\n"
+        "@project\n  tempo: 120\n@clip audio | sample: \"{relative}\"\n\n@track Track\n  clip: audio [1:1 - 2:1]\n"
     );
 
     for tamper in [true, false] {

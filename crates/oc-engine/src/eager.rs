@@ -811,6 +811,7 @@ fn prepare(
     };
 
     let mut cache = RenderCache::new();
+    cache.set_range_origin(crate::render_cache::RangeOrigin::Project);
     cache.set_worker_options(RenderWorkerOptions::new(RENDER_WORKERS));
     cache.set_resource_root(input.resource_root.clone());
     cache.set_post_fx_snapshot_budget(0);

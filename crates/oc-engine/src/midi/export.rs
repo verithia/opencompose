@@ -75,7 +75,7 @@ fn export(
     // but cannot supply setup or automation to the file.
     channels.retain(|index, _| selected.binary_search(index).is_ok());
     let mut losses = LossBook::default();
-    let mut pedal_owners = BTreeMap::new();
+    let mut control_owners = BTreeMap::new();
     let mut wheel_users = BTreeMap::new();
     let mut bends = bend::plan(project, &channels, &clock, options.ppq, &mut wheel_users)?;
     let mut payloads = Vec::with_capacity(selected.len());
@@ -105,25 +105,28 @@ fn export(
         let TrackMusic {
             notes,
             pedals,
-            expression,
+            controls,
         } = collect_music(project, index, channel, &clock, options.ppq, &mut losses)?;
         if track.phrases.iter().any(|phrase| {
             phrase
                 .controllers
                 .iter()
-                .any(|c| c.kind.binary_sustain().is_some())
+                .any(|c| c.kind.held_control().is_some())
         }) {
             if track.channel.is_some_and(|authored| authored != channel) {
                 return Err(MidiError::InvalidExport {
-                    message: "Keep the authored channel for tracks with sustain.".into(),
+                    message: "Keep the authored channel for tracks with channel controls.".into(),
                 });
             }
+            for control in &controls {
+                control_owners.insert(control.channel, index);
+            }
             for pedal in &pedals {
-                pedal_owners.insert(pedal.channel, index);
+                control_owners.insert(pedal.channel, index);
             }
             if notes.iter().any(|note| note.widened) {
                 return Err(MidiError::InvalidExport {
-                    message: "Increase PPQ to preserve short notes under sustain.".into(),
+                    message: "Increase PPQ to preserve short notes with channel controls.".into(),
                 });
             }
         }
@@ -164,21 +167,19 @@ fn export(
                 },
             ));
         }
-        for expression in &expression {
+        let control_count = controls.len();
+        for control in controls {
             events.push(PayloadEvent::new(
-                expression.tick,
+                control.tick,
                 RANK_CONTROL,
                 &mut sequence,
-                expression.channel,
-                EventKind::Cc {
-                    controller: 11,
-                    value: expression.value,
-                },
+                control.channel,
+                control.kind,
             ));
         }
         let automation = bend_count
             + pedals.len()
-            + expression.len()
+            + control_count
             + collect_automation(
                 track,
                 channel,
@@ -209,15 +210,16 @@ fn export(
 
     // Separate synth instances can share a public channel. An SMF player
     // would let one performance's pedal release the other's held voices.
-    if !authored && !pedal_owners.is_empty() {
+    if !authored && !control_owners.is_empty() {
         for (index, payload) in selected.iter().zip(&payloads) {
             if payload.events.iter().any(|e| {
-                pedal_owners
+                control_owners
                     .get(&e.channel)
                     .is_some_and(|owner| owner != index)
             }) {
                 return Err(MidiError::InvalidExport {
-                    message: "Independent sustain requires separate output channels.".into(),
+                    message: "Independent channel controls require separate output channels."
+                        .into(),
                 });
             }
         }
@@ -421,9 +423,9 @@ struct PedalOut {
     channel: u8,
 }
 
-struct ExpressionOut {
+struct ControlOut {
     tick: u64,
-    value: u8,
+    kind: EventKind,
     channel: u8,
 }
 
@@ -431,8 +433,8 @@ struct ExpressionOut {
 struct TrackMusic {
     notes: Vec<NoteOut>,
     pedals: Vec<PedalOut>,
-    /// CC11 values from a hosted phrase hairpin, already in ticks.
-    expression: Vec<ExpressionOut>,
+    /// Chased channel gestures and hosted hairpin CC11, already in ticks.
+    controls: Vec<ControlOut>,
 }
 
 /// Count the content of named patterns no clip places. Such a pattern is never
@@ -472,7 +474,7 @@ fn collect_unplaced_pattern_losses(project: &Project, losses: &mut LossBook) {
 
 // The SMF writer rounds onset and duration separately. With sustain, a
 // one-tick shift can move a key release across the pedal edge and strand it.
-fn sustain_tick(quarter: f64, ppq: u16) -> Result<u64, MidiError> {
+fn control_tick(quarter: f64, ppq: u16) -> Result<u64, MidiError> {
     let tick = quarter * f64::from(ppq);
     if !tick.is_finite()
         || tick < 0.0
@@ -480,7 +482,8 @@ fn sustain_tick(quarter: f64, ppq: u16) -> Result<u64, MidiError> {
         || (tick - tick.round()).abs() > 1e-7
     {
         return Err(MidiError::InvalidExport {
-            message: "Choose a PPQ that represents every note and sustain change exactly.".into(),
+            message: "Choose a PPQ that represents every note and channel control change exactly."
+                .into(),
         });
     }
     Ok(tick.round() as u64)
@@ -498,10 +501,10 @@ fn collect_music(
     let project_swing = project.properties.swing;
     let mut music = TrackMusic::default();
     for phrase in &track.phrases {
-        let has_pedal = phrase
+        let has_controls = phrase
             .controllers
             .iter()
-            .any(|c| c.kind.binary_sustain().is_some());
+            .any(|c| c.kind.held_control().is_some());
         let phrase_channel = resolve_export_channel(
             phrase.channel.unwrap_or(track_channel),
             &format!("phrase '{}'", phrase.name),
@@ -543,9 +546,9 @@ fn collect_music(
                         project_swing,
                         project.properties.swing_subdivision,
                     );
-                if has_pedal {
-                    sustain_tick(onset, ppq)?;
-                    sustain_tick(segment.duration_quarters, ppq)?;
+                if has_controls {
+                    control_tick(onset, ppq)?;
+                    control_tick(segment.duration_quarters, ppq)?;
                 }
                 push_note(
                     &mut music.notes,
@@ -573,9 +576,12 @@ fn collect_music(
                 .map_err(|message| MidiError::InvalidExport { message })?
             {
                 for (quarter, value) in expansion.expression_points() {
-                    music.expression.push(ExpressionOut {
+                    music.controls.push(ControlOut {
                         tick: (quarter * f64::from(ppq)).round() as u64,
-                        value,
+                        kind: EventKind::Cc {
+                            controller: 11,
+                            value,
+                        },
                         channel: phrase_channel,
                     });
                 }
@@ -583,22 +589,36 @@ fn collect_music(
         }
         let mut previous = BTreeMap::new();
         for control in &phrase.controllers {
-            let Some(value) = control.kind.binary_sustain() else {
+            let Some((kind, value)) = control.kind.held_control() else {
                 continue;
             };
-            let tick = sustain_tick(offset + control.start_beat, ppq)?;
-            let channel =
-                resolve_export_channel(control.channel.unwrap_or(phrase_channel), "sustain")?;
-            if previous.insert(channel, tick) == Some(tick) {
+            let tick = control_tick(offset + control.start_beat, ppq)?;
+            let channel = resolve_export_channel(
+                control.channel.unwrap_or(phrase_channel),
+                "channel control",
+            )?;
+            if previous.insert((channel, kind), tick) == Some(tick) {
                 return Err(MidiError::InvalidExport {
-                    message: "Increase PPQ to keep distinct sustain changes.".into(),
+                    message: "Increase PPQ to keep distinct channel control changes.".into(),
                 });
             }
-            music.pedals.push(PedalOut {
-                tick,
-                down: value != 0,
-                channel,
-            });
+            if kind == oc_dsl::controller::HeldControl::Sustain {
+                music.pedals.push(PedalOut {
+                    tick,
+                    down: value != 0,
+                    channel,
+                });
+            } else {
+                let kind = match kind.cc_number() {
+                    Some(controller) => EventKind::Cc { controller, value },
+                    None => EventKind::Pressure(value),
+                };
+                music.controls.push(ControlOut {
+                    tick,
+                    channel,
+                    kind,
+                });
+            }
         }
         if !phrase.pedals.is_empty() {
             let phrase_end = phrase

@@ -167,7 +167,7 @@ struct PresetPorts {
     /// The listed ports are the complete native inventory. A selector that is
     /// absent from it is a document error.
     complete: bool,
-    index: PortIndex,
+    index: Arc<PortIndex>,
     ports: BTreeMap<u32, NativeOutputPort>,
     aux_support: PortSupport,
 }
@@ -205,7 +205,7 @@ impl PresetPorts {
             .collect();
         Self {
             complete,
-            index,
+            index: Arc::new(index),
             ports,
             aux_support,
         }
@@ -243,6 +243,19 @@ impl PortCatalog {
     pub fn proven_number(&self, preset: PresetId, selector: &OutputSelector) -> Option<u32> {
         // A passive lookup does not need the inventory-wide error diagnostic.
         self.complete_entry(preset)?.index.lookup(selector)
+    }
+
+    /// A tap on the lowered score must resolve against the same verified
+    /// inventory, including ambiguities on ports outside the selected mix.
+    pub(super) fn verified_ports(&self, preset: PresetId) -> Option<&Arc<PortIndex>> {
+        Some(&self.complete_entry(preset)?.index)
+    }
+
+    /// A unique display name for this flat endpoint, when the inventory binds it.
+    pub(super) fn port_alias(&self, preset: PresetId, number: u32) -> Option<&str> {
+        let entry = self.complete_entry(preset)?;
+        let name = entry.ports.get(&number)?.name.as_deref()?;
+        (entry.index.lookup(&OutputSelector::Port(name.into())) == Some(number)).then_some(name)
     }
 
     /// Resolve one authored selector against the same table every consumer
@@ -1075,11 +1088,7 @@ mod tests {
 
     #[test]
     fn structural_receivers_index_placements_only_for_named_scopes() {
-        let project = parse(concat!(
-            "@preset p | source: builtin\n@clip c\n  - d | preset: p\n    C4 q\n",
-            "@track playing\n  clip: c [0 - 1], name: first\n",
-            "@track quiet | mute\n  clip: c [2 - 3], name: second\n",
-        ))
+        let project = parse("@preset p | source: builtin\n@clip c\n  - d | preset: p\n    @0 C4 q\n@track playing\n  clip: c [0 - 1], name: first\n@track quiet | mute\n  clip: c [2 - 3], name: second\n")
         .unwrap();
         let caps = Capabilities::default();
         let catalog = PortCatalog::new(&project, &caps);

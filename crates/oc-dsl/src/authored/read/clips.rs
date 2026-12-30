@@ -1,8 +1,6 @@
 use super::*;
 
 struct PlacementHeader<'s> {
-    shared: bool,
-    props: Option<&'s str>,
     parts: Vec<&'s str>,
     symbol: &'s str,
     range: &'s str,
@@ -10,26 +8,24 @@ struct PlacementHeader<'s> {
 
 fn placement_header<'s>(line: &Line<'s>) -> Read<'s, PlacementHeader<'s>> {
     let (head, props) = header(line.text)?;
-    let shared = head.strip_prefix("clip:");
-    let rest = if let Some(rest) = shared {
-        if props.is_some() {
-            return Err(expected(line.text, "placement fields after a comma"));
-        }
-        leaf(line)?;
-        rest.trim()
-    } else {
-        head.split_once(char::is_whitespace)
-            .ok_or(Issue(head, D::MissingRange))?
-            .1
-            .trim()
-    };
+    let rest = head
+        .strip_prefix("clip:")
+        .ok_or_else(|| {
+            expected(
+                line.text,
+                "clip: name [start - end] referencing a top-level @clip",
+            )
+        })?
+        .trim();
+    if props.is_some() {
+        return Err(expected(line.text, "placement fields after a comma"));
+    }
+    leaf(line)?;
     let parts = split(rest, ',');
     let [symbol, range] = split(parts[0], ' ')
         .try_into()
         .map_err(|_| Issue(parts[0], D::MissingRange))?;
     Ok(PlacementHeader {
-        shared: shared.is_some(),
-        props,
         parts,
         symbol,
         range,
@@ -81,7 +77,7 @@ impl Line<'_> {
     }
 
     /// A source patch for the placement flag only. Retain the spelling of the
-    /// pass, repetitions, quoted names, and any inline definition after the pipe.
+    /// pass, repetitions and quoted names.
     pub fn placement_mute_edit(
         &self,
         muted: bool,
@@ -146,8 +142,6 @@ impl Reader {
 
     fn placement<'s>(&mut self, line: &Line<'s>) -> Read<'s, Placement> {
         let PlacementHeader {
-            shared,
-            props,
             symbol,
             range,
             parts,
@@ -194,15 +188,11 @@ impl Reader {
             }
             Some(v) => Some(self.duration(v).map_err(|_| Issue(v, D::Loop))?),
         };
-        let content = if shared {
-            let n = name(symbol)?;
-            PlacedContent::Shared(ClipReference {
-                id: self.clips.get(&n).copied(),
-                name: n,
-            })
-        } else {
-            PlacedContent::Inline(Shared::new(self.clip(symbol, props, line)?))
-        };
+        let n = name(symbol)?;
+        let content = PlacedContent::Shared(ClipReference {
+            id: self.clips.get(&n).copied(),
+            name: n,
+        });
         let placement = Placement {
             id,
             name: label,
@@ -310,7 +300,7 @@ impl Reader {
         }
     }
 
-    fn instruments<'s>(
+    pub(super) fn instruments<'s>(
         &mut self,
         step: StepMode,
         rows: Vec<&Line<'s>>,

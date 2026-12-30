@@ -49,7 +49,7 @@ fn instrument_segment_quotes_reserved_names_in_every_context() {
         let p = cycle(&format!(
             r#"@clip a
   - "{inst}" | preset: p
-    D3
+    @0 D3
 @clip v | automation: clip(a)."{inst}".vol
   @2 50%
 @clip fx | automation: clip(a)."{inst}".out("out1").fx1.mix
@@ -69,7 +69,7 @@ fn instrument_segment_quotes_reserved_names_in_every_context() {
 #[test]
 fn output_assignment_is_a_located_migration_error() {
     for keyword in ["clip", "pattern", "phrase"] {
-        let s = format!("@{keyword} a\n  - lead | preset: p\n    C4\n    output=main");
+        let s = format!("@{keyword} a\n  - lead | preset: p\n    @0 C4\n    output=main");
         let err = parse(&s).unwrap_err();
         assert_eq!(err.span.text(&s), Some("output"));
         assert!(
@@ -86,7 +86,7 @@ fn dangling_symbols_are_never_captured_by_rename() {
         "@control_link c | from: e\n  -> target: clip(missing).i.pitch, formula: linear",
         "@clip s | sample: \"test.wav\"\n  tune: | reference: missing",
         "@bus b | routes: [clip(missing).i.out(main).fx1.sidechain1]",
-        "@track t\n  @clip b [2 - 4] | sample: \"a.wav\", routes: [clip(missing).i.out(main).fx1.sidechain1]",
+        "@clip b | sample: \"a.wav\", routes: [clip(missing).i.out(main).fx1.sidechain1]\n\n@track t\n  clip: b [2 - 4]",
         "@bus b | routes: [fx.fx1.sidechain1: {scope: placement(missing)}]",
     ] {
         let mut p = cycle(&format!(
@@ -106,7 +106,7 @@ fn dangling_symbols_are_never_captured_by_rename() {
 
 #[test]
 fn document_retains_located_precision_warnings() {
-    let text = "@marker \"caf\u{e9}\" @1.23456\n@clip a | length: 1/129q, step: 1/130q\n  - i | preset: p\n    @2q+1/131q C4 1/132q\n@track t\n  clip: a [0q - 1/133q], offset: 1/134q";
+    let text = "@marker \"café\" @1.23456\n@clip a | length: 1/129q\n  - i | preset: p\n    @2q+1/130q+1/131q C4 1/132q\n@track t\n  clip: a [0q - 1/133q], offset: 1/134q";
     let doc = parse_document(text).unwrap();
     let tokens: Vec<_> = doc
         .warnings
@@ -122,13 +122,15 @@ fn document_retains_located_precision_warnings() {
 }
 #[test]
 fn wide_tie_survives_text_and_snapshot() {
-    cycle("@clip melody\n  - i | preset: p\n    C4 1/1000q~1/1001q\n    rest 600000q~600000q");
+    cycle(
+        "@clip melody\n  - i | preset: p\n    @0 C4 1/1000q~1/1001q\n    @1/1000q+1/1001q rest 600000q~600000q",
+    );
 }
 #[test]
 fn wide_lengths_survive_text_and_snapshot() {
     let wide = "1/1000q+1/1001q";
     cycle(&format!(
-        "@clip melody | length: {wide}, step: {wide}\n  - i | preset: p\n    C4\n@track t\n  clip: melody [0 - 1], offset: {wide}, fade_out: {wide}, loop: {wide}"
+        "@clip melody | length: {wide}\n  - i | preset: p\n    @0 C4\n@track t\n  clip: melody [0 - 1], offset: {wide}, fade_out: {wide}, loop: {wide}"
     ));
 }
 
@@ -142,7 +144,7 @@ fn wide_elapsed_times_in_source_and_placement_domains() {
 #[test]
 fn wide_length_edits_are_authoritative() {
     let mut p =
-        cycle("@clip c | length: 1/1000q+1/1001q\n  - i | preset: p\n    C4 1/1000q~1/1001q");
+        cycle("@clip c | length: 1/1000q+1/1001q\n  - i | preset: p\n    @0 C4 1/1000q~1/1001q");
     let mut wire = serde_json::to_value(&p).unwrap();
     wire["length_spellings"][0][1] = serde_json::json!("1/1000q~1/1001q\n    C4 q");
     assert!(serde_json::from_value::<Project>(wire).is_err());
@@ -190,7 +192,7 @@ fn stale_or_injected_position_spelling_is_refused() {
 #[test]
 fn impossible_main_mix_and_malformed_events_are_refused() {
     let p = cycle(
-        "@clip c\n  - i | preset: p\n    C4 q v=101\n    cc66 127\n  - i.out2\n  - j | preset: z, vol: 0dB\n    kick q",
+        "@clip c\n  - i | preset: p\n    @0 C4 q v=101\n    @1 cc66 127\n  - i.out2\n  - j | preset: z, vol: 0dB\n    @0 kick q",
     );
     for (path, bad) in [
         (
@@ -223,7 +225,7 @@ fn impossible_main_mix_and_malformed_events_are_refused() {
 fn wide_snapshot_needs_a_bounded_expression_for_each_domain() {
     for text in [
         "@clip c | length: 1/1000q+1/1001q",
-        "@clip c\n  - i | preset: p\n    C4 600000q~600000q",
+        "@clip c\n  - i | preset: p\n    @0 C4 600000q~600000q",
         "@clip c | sample: \"a.wav\"\n  source_range: [0s - 600000s+600000s]",
         "@clip c | length: q\n@track t\n  clip: c [0 - 1], offset: 600000s+600000s",
     ] {
@@ -394,14 +396,14 @@ fn wide_tuplets_retain_the_whole_atom() {
             "{spelling}"
         );
         let project = cycle(&format!(
-            "@clip melody\n  - i | preset: p\n    C4 {expression}"
+            "@clip melody\n  - i | preset: p\n    @0 C4 {expression}"
         ));
         assert_eq!(
             project.clips[0].extent().unwrap(),
             Extent::Musical(expected)
         );
     }
-    let ordinary = cycle("@clip melody\n  - i | preset: p\n    C4 2q3:2");
+    let ordinary = cycle("@clip melody\n  - i | preset: p\n    @0 C4 2q3:2");
     assert!(serialize(&ordinary).contains("C4 4/3q"));
 }
 
@@ -513,9 +515,13 @@ fn compact_length_spellings_do_not_amplify_equal_values() {
             };
             let text = match kind {
                 "Event" => {
-                    format!("@clip c\n  - x | preset: p\n    C4 {first}\n    D4 {last} ch=1")
+                    format!(
+                        "@clip c\n  - x | preset: p\n    @0 C4 {first}\n    @600000q+600000q D4 {last} ch=1"
+                    )
                 }
-                "Musical" => format!("@clip c | length: {first}, step: {last}"),
+                "Musical" => format!(
+                    "@clip c | length: {first}\n@track t\n  clip: c [0 - 1], offset: {last}"
+                ),
                 _ => format!(
                     "@clip c | length: q\n@track t\n  clip: c [0 - 1], offset: {first}, loop: {last}"
                 ),
@@ -541,8 +547,12 @@ fn compact_lengths_choose_shorter_expressions_by_value() {
     ] {
         for (first, last) in [(wide, short), (short, wide)] {
             let text = match kind {
-                "Event" => format!("@clip c\n  - x | preset: p\n    C4 {first}\n    D4 {last}"),
-                "Musical" => format!("@clip c | length: {first}, step: {last}"),
+                "Event" => format!(
+                    "@clip c\n  - x | preset: p\n    @0 C4 {first}\n    @600000q+600000q D4 {last}"
+                ),
+                "Musical" => format!(
+                    "@clip c | length: {first}\n@track t\n  clip: c [0 - 1], offset: {last}"
+                ),
                 _ => format!(
                     "@clip c | length: q\n@track t\n  clip: c [0 - 1], offset: {first}, fade_in: {last}"
                 ),
@@ -555,7 +565,9 @@ fn compact_lengths_choose_shorter_expressions_by_value() {
     }
     let mut spellings = Vec::new();
     for (a, b) in [("600000q", "700000q"), ("700000q", "600000q")] {
-        let p = cycle(&format!("@clip c | length: {a}+{b}, step: {b}+{a}"));
+        let p = cycle(&format!(
+            "@clip c | length: {a}+{b}\n@track t\n  clip: c [0 - 1], offset: {b}+{a}"
+        ));
         spellings.push(serialize(&p));
     }
     assert_eq!(spellings[0], spellings[1]);
@@ -563,7 +575,9 @@ fn compact_lengths_choose_shorter_expressions_by_value() {
 
 #[test]
 fn compact_fractional_digits_and_ties_fit_a_line_on_reopen() {
-    let p = cycle("@clip c\n  - x | preset: p\n    C4 1/1000q~1/1001q\n    D4 1/1000q~1/1001q");
+    let p = cycle(
+        "@clip c\n  - x | preset: p\n    @0 C4 1/1000q~1/1001q\n    @1/1000q+1/1001q D4 1/1000q~1/1001q",
+    );
     let mut wire = serde_json::to_value(&p).unwrap();
     let long = format!("1/1000q~1/1001q{}", "~0q".repeat(22000));
     wire["length_spellings"][0][1] = json!(long);
@@ -640,7 +654,7 @@ fn long_child_properties_remain_on_independent_lines_when_folding_would_overflow
         format!("@track {part}\n  color: \"{part}\"\n  mute"),
         format!("@preset p\n  source: clap\n  plugin: \"{part}\"\n  file: \"{part}\""),
         format!("@clip c\n  sample: \"{part}\"\n  color: \"{part}\""),
-        format!("@clip c\n  - {part}\n    preset: {part}\n    C4 q"),
+        format!("@clip c\n  - {part}\n    preset: {part}\n    @0 C4 q"),
         format!("@section {part} [0 - 1]\n  label: \"{part}\""),
     ] {
         let project = parse(&text).unwrap();
@@ -656,10 +670,10 @@ fn long_child_properties_remain_on_independent_lines_when_folding_would_overflow
 fn indivisible_canonical_value_reports_the_first_excess_scalar() {
     // A compact expression map gains canonical whitespace between entries.
     let body = "a:1,".repeat(12_000);
-    let text = format!("@clip c\n  - i | preset: p\n    C4 q expression={{{body}z:2}}");
+    let text = format!("@clip c\n  - i | preset: p\n    @0 C4 q expression={{{body}z:2}}");
     let project = parse(&text).unwrap();
     let saved = serialize(&project);
-    let at = saved.find("    C4").unwrap() + MAX_LINE_BYTES;
+    let at = saved.find("    @0 C4").unwrap() + MAX_LINE_BYTES;
     let err = serialize_checked(&project).unwrap_err();
     assert_eq!(err.kind, DiagnosticKind::Limit);
     assert_eq!((err.span.start(), err.span.end()), (at, at + 1));

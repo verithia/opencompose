@@ -17,6 +17,8 @@ Syntax highlighting, live diagnostics, hover documentation, and completion for
 |---|---|
 | Declarations | `@project` `@preset` `@clip` `@track` `@bus` `@master` `@section` `@group` |
 | Properties | `tempo:` `source:` `plugin:` `volume:` `pan:` `send:` |
+| Clip placements | `clip: groove [1:1 - 2:1]` |
+| Event positions | `@0 C4 q` `@1.5 rest 8th` `@2 cc64 127` |
 | Pitches | `C4` `Bb3` `F#5` |
 | Durations | `q` `h.` `8th` `16th~q` |
 | Dynamics | `pp` `mf` `ff` |
@@ -25,6 +27,9 @@ Syntax highlighting, live diagnostics, hover documentation, and completion for
 | Strings | `"My Song"` |
 | Numbers & units | `-3dB` `25%` `440Hz` `100ms` |
 | Comments | `// comment` |
+
+Define clips at the top level and reference them from tracks with `clip:`.
+Start each timed event with an explicit `@position`.
 
 ## Language server (`ocp-lsp`)
 

@@ -20,9 +20,10 @@ const RULES: Rule[] = [
   // Strings
   { pattern: /"[^"\r\n\u2028\u2029]*"/g, className: "syn-string" },
   // Keywords (@project, @track, etc.)
-  { pattern: /@(?:ocp|project|preset|clip|track|phrase|pattern|bus|master|section)\b/g, className: "syn-keyword" },
+  { pattern: /^@clip\b/gm, className: "syn-keyword" },
+  { pattern: /@(?:ocp|project|preset|track|phrase|pattern|bus|master|section)\b/g, className: "syn-keyword" },
   // Properties (tempo:, instrument:, etc.)
-  { pattern: /\b(?:tempo|time_signature|key|swing|instrument|engine|mix|effects|routes|automation|loudness|repeat|label|engine_params|source|plugin|params|preset|clip|length|offset|loop|step):/g, className: "syn-property" },
+  { pattern: /\b(?:tempo|time_signature|key|swing|instrument|engine|mix|effects|routes|automation|loudness|repeat|label|engine_params|source|plugin|params|preset|clip|length|offset|loop):/g, className: "syn-property" },
   // Automation attributes (curve=stairs, smoothing=25ms, tension=0.4)
   { pattern: /\b(?:curve|tension|smoothing)=/g, className: "syn-property" },
   // Pitches (C4, Bb3, F#5)

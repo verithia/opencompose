@@ -24,36 +24,6 @@ fn reference(c: &ClipDefinition) -> PlacedContent {
 }
 
 impl Project {
-    pub(super) fn share(&mut self, id: PlacementId) -> Result<()> {
-        let p = self.placed_mut(id)?;
-        let PlacedContent::Inline(c) = &p.content else {
-            return Err(EditError::Target);
-        };
-        let r = reference(c);
-        let PlacedContent::Inline(owned) = std::mem::replace(&mut p.content, r) else {
-            unreachable!()
-        };
-        self.clips.push(owned);
-        Ok(())
-    }
-    pub(super) fn inline(&mut self, id: PlacementId) -> Result<()> {
-        let PlacedContent::Shared(r) = &self.placed(id)?.content else {
-            return Err(EditError::Target);
-        };
-        let index = self
-            .clips
-            .iter()
-            .position(|c| Some(c.id) == r.id)
-            .ok_or(EditError::Target)?;
-        if let Some(other) = self.tracks.iter().flat_map(|t| &t.placements).find(|p| {
-            p.id != id && matches!(&p.content,PlacedContent::Shared(other) if other.id==r.id)
-        }) {
-            return Err(dependency(Dependency::Placement(other.id)));
-        }
-        let clip = self.clips.remove(index);
-        self.placed_mut(id)?.content = PlacedContent::Inline(clip);
-        Ok(())
-    }
     fn preset_uses(&mut self, mut visit: impl FnMut(&mut String)) {
         for c in self.definitions_mut() {
             match &mut c.make_mut().content {
@@ -268,6 +238,10 @@ impl Project {
         }
         self.single_target_dependencies(&c.name)?;
         self.copy_links(&c.name, name, address_symbol, ids)?;
+        Self::reidentify_clip(c, name, ids)
+    }
+
+    pub(super) fn reidentify_clip(c: &mut ClipDefinition, name: &str, ids: &mut Ids) -> Result<()> {
         c.id = ClipId(ids.next()?);
         name.clone_into(&mut c.name);
         match &mut c.content {

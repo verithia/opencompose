@@ -28,8 +28,10 @@ fn two_note_take(seconds: f64) -> Vec<f32> {
 fn project_text() -> &'static str {
     r#"@project "Vocal analysis CLI"
   tempo: 120
+@clip lead | sample: "take.wav", vol: 0dB
+
 @track vocal
-  @clip lead [1:1 - 2:1] | sample: "take.wav", vol: 0dB
+  clip: lead [1:1 - 2:1]
 "#
 }
 

@@ -1,6 +1,6 @@
 //! Preserve editor identities across a source reparse using semantic handles.
 mod local;
-mod references;
+pub(super) mod references;
 mod visit;
 
 use super::*;
@@ -45,33 +45,64 @@ impl IdentityAnchor {
             Self::Effect(old, new) => (old.0, new.0),
         }
     }
+}
 
-    fn identifies(self, project: &Project, id: u64) -> bool {
-        match self {
-            Self::Clip(..) => project.definitions().any(|clip| clip.id.0 == id),
-            Self::Track(..) => project.tracks.iter().any(|track| track.id.0 == id),
-            Self::Placement(..) => project
-                .tracks
-                .iter()
-                .flat_map(|track| &track.placements)
-                .any(|placement| placement.id.0 == id),
-            Self::Instrument(..) => project.definitions().any(|clip| match &clip.content {
-                ClipContent::Instrument(content) => {
-                    content.instruments.iter().any(|part| part.id.0 == id)
-                }
-                _ => false,
-            }),
-            Self::Preset(..) => project.presets.iter().any(|preset| preset.id.0 == id),
-            Self::Bus(..) => project.buses.iter().any(|bus| bus.id.0 == id),
-            Self::Effect(..) => project
-                .presets
-                .iter()
-                .flat_map(|preset| &preset.effects)
-                .flat_map(|group| &group.chain)
-                .chain(project.buses.iter().flat_map(|bus| &bus.effects))
-                .chain(project.master.iter().flat_map(|master| &master.effects))
-                .any(|effect| effect.id.0 == id),
+// The common one-owner edit needs no extra allocation. For a batch, both
+// sides of the bijection are indexed so an exchange of names cannot steal
+// another declaration's identity.
+enum Anchors {
+    One(Option<IdentityAnchor>),
+    Many {
+        old: HashMap<u64, IdentityAnchor>,
+        new: HashMap<u64, IdentityAnchor>,
+    },
+}
+
+#[derive(Hash, Eq, PartialEq)]
+enum Key<'a> {
+    Pinned(u64),
+    Name(&'a str),
+}
+
+impl Anchors {
+    fn new(bindings: &[IdentityAnchor]) -> Result<Self, IdentityError> {
+        if bindings.len() < 2 {
+            return Ok(Self::One(bindings.first().copied()));
         }
+        let mut old = HashMap::new();
+        let mut new = HashMap::new();
+        for &binding in bindings {
+            let (a, b) = binding.pair();
+            if old.insert(a, binding).is_some() || new.insert(b, binding).is_some() {
+                return Err(IdentityError::InvalidSession(
+                    "duplicate source splice owner",
+                ));
+            }
+        }
+        Ok(Self::Many { old, new })
+    }
+
+    fn old(&self, id: u64) -> Option<IdentityAnchor> {
+        match self {
+            Self::One(anchor) => anchor.filter(|a| a.pair().0 == id),
+            Self::Many { old, .. } => old.get(&id).copied(),
+        }
+    }
+    fn new_at(&self, id: u64) -> Option<IdentityAnchor> {
+        match self {
+            Self::One(anchor) => anchor.filter(|a| a.pair().1 == id),
+            Self::Many { new, .. } => new.get(&id).copied(),
+        }
+    }
+    fn old_key<'a>(&self, id: u64, name: Option<&'a str>) -> Option<Key<'a>> {
+        self.old(id)
+            .map(|_| Key::Pinned(id))
+            .or_else(|| name.map(Key::Name))
+    }
+    fn new_key<'a>(&self, id: u64, name: Option<&'a str>) -> Option<Key<'a>> {
+        self.new_at(id)
+            .map(|a| Key::Pinned(a.pair().0))
+            .or_else(|| name.map(Key::Name))
     }
 }
 
@@ -94,7 +125,8 @@ pub fn reconcile_with_anchor(
     let parsed_max = parsed
         .checked_last_id()
         .map_err(IdentityError::InvalidSession)?;
-    reconcile_at(previous, parsed, anchor, parsed_max).map(|(checked, _)| checked.into_project())
+    reconcile_at(previous, parsed, anchor.as_slice(), parsed_max)
+        .map(|(checked, _)| checked.into_project())
 }
 
 impl OwnedEditSession {
@@ -116,10 +148,25 @@ impl OwnedEditSession {
         previous: &Project,
         anchor: Option<IdentityAnchor>,
     ) -> Result<(lowering::Checked, String), IdentityError> {
+        self.reconcile_checked_with_anchors(previous, anchor.as_slice())
+    }
+
+    /// Reconcile disjoint, checked declaration replacements together. Pinned
+    /// owners retain their identity even when several names change at once.
+    pub fn reconcile_checked_with_anchors(
+        &self,
+        previous: &Project,
+        anchors: &[IdentityAnchor],
+    ) -> Result<(lowering::Checked, String), IdentityError> {
         self.project()
             .check_session()
             .map_err(IdentityError::InvalidSession)?;
-        reconcile_at(previous, self.project(), anchor, self.object_count() as u64)
+        reconcile_at(
+            previous,
+            self.project(),
+            anchors,
+            self.object_count() as u64,
+        )
     }
 }
 
@@ -140,29 +187,20 @@ pub(super) fn reindex_clip(
 fn reconcile_at(
     previous: &Project,
     parsed: &Project,
-    anchor: Option<IdentityAnchor>,
+    anchors: &[IdentityAnchor],
     parsed_max: u64,
 ) -> Result<(lowering::Checked, String), IdentityError> {
     let mut high_water = previous
         .checked_last_id()
         .map_err(IdentityError::InvalidSession)?
         .max(parsed_max);
-    let pair = anchor.map(IdentityAnchor::pair);
-    if let (Some(anchor), Some((old, new))) = (anchor, pair)
-        && (!anchor.identifies(previous, old) || !anchor.identifies(parsed, new))
-    {
-        return Err(IdentityError::InvalidSession(
-            "the source splice identifies a different owner kind",
-        ));
-    }
     let mut ids = IdMap {
         ids: HashMap::new(),
-        anchor: pair,
+        anchors: &Anchors::new(anchors)?,
+        bound: 0,
     };
     ids.project(previous, parsed)?;
-    if let Some((old, new)) = ids.anchor
-        && ids.ids.get(&new) != Some(&old)
-    {
+    if ids.bound != anchors.len() {
         return Err(IdentityError::InvalidSession(
             "the source splice no longer identifies its owner",
         ));
@@ -187,12 +225,29 @@ fn reconcile_at(
     Ok((lowering::Checked::from_walk(next, last_id), canonical))
 }
 
-struct IdMap {
+struct IdMap<'a> {
     ids: HashMap<u64, u64>,
-    anchor: Option<(u64, u64)>,
+    anchors: &'a Anchors,
+    bound: usize,
 }
 
-impl IdMap {
+impl IdMap<'_> {
+    // Validate kind and address during the existing identity walk. No
+    // separate scan over all owners for each requested binding.
+    fn bind(&mut self, binding: IdentityAnchor) -> Result<(), IdentityError> {
+        let (old, new) = binding.pair();
+        if let Some(expected) = self.anchors.new_at(new) {
+            if binding != expected {
+                return Err(IdentityError::InvalidSession(
+                    "the source splice identifies a different owner kind",
+                ));
+            }
+            self.bound += 1;
+        }
+        self.keep(old, new);
+        Ok(())
+    }
+
     fn keep(&mut self, old: u64, new: u64) {
         self.ids.insert(new, old);
     }
@@ -225,7 +280,7 @@ impl IdMap {
         for (old, new) in named_pairs(
             &old.clips,
             &new.clips,
-            self.anchor,
+            self.anchors,
             |clip| &clip.name,
             |clip| clip.id.0,
         ) {
@@ -238,7 +293,7 @@ impl IdMap {
         for (old, new) in named_pairs(
             &old.tracks,
             &new.tracks,
-            self.anchor,
+            self.anchors,
             |row| &row.name,
             |row| row.id.0,
         ) {
@@ -252,11 +307,11 @@ impl IdMap {
         for (old, new) in named_pairs(
             &old.presets,
             &new.presets,
-            self.anchor,
+            self.anchors,
             |preset| &preset.name,
             |preset| preset.id.0,
         ) {
-            self.keep(old.id.0, new.id.0);
+            self.bind(IdentityAnchor::Preset(old.id, new.id))?;
             let chains: HashMap<_, _> = old
                 .effects
                 .iter()
@@ -271,11 +326,11 @@ impl IdMap {
         for (old, new) in named_pairs(
             &old.buses,
             &new.buses,
-            self.anchor,
+            self.anchors,
             |bus| &bus.name,
             |bus| bus.id.0,
         ) {
-            self.keep(old.id.0, new.id.0);
+            self.bind(IdentityAnchor::Bus(old.id, new.id))?;
             self.effects(&old.effects, &new.effects, "bus effect")?;
         }
         if let (Some(old), Some(new)) = (&old.master, &new.master) {
@@ -289,19 +344,12 @@ impl IdMap {
         old: impl Iterator<Item = &'a Placement> + Clone,
         new: impl Iterator<Item = &'a Placement> + Clone,
     ) -> Result<(), IdentityError> {
-        if let Some((old_id, new_id)) = self.anchor
-            && let Some(old) = old.clone().find(|placement| placement.id.0 == old_id)
-            && let Some(new) = new.clone().find(|placement| placement.id.0 == new_id)
-        {
-            self.placement(old, new)?;
-        }
-        let old_named: HashMap<_, _> = old
-            .filter(|p| self.anchor.is_none_or(|(old, _)| p.id.0 != old))
-            .filter_map(|p| p.name.as_deref().map(|name| (name, p)))
+        let named: HashMap<_, _> = old
+            .filter_map(|p| Some((self.anchors.old_key(p.id.0, p.name.as_deref())?, p)))
             .collect();
         for new in new {
-            if self.anchor.is_none_or(|(_, parsed)| new.id.0 != parsed)
-                && let Some(old) = new.name.as_deref().and_then(|name| old_named.get(name))
+            if let Some(key) = self.anchors.new_key(new.id.0, new.name.as_deref())
+                && let Some(old) = named.get(&key)
             {
                 self.placement(old, new)?;
             }
@@ -310,16 +358,16 @@ impl IdMap {
     }
 
     fn track(&mut self, old: &TrackRow, new: &TrackRow) -> Result<(), IdentityError> {
-        self.keep(old.id.0, new.id.0);
+        self.bind(IdentityAnchor::Track(old.id, new.id))?;
         let first: Vec<_> = old
             .placements
             .iter()
-            .filter(|p| p.name.is_none() && self.anchor.is_none_or(|(old, _)| p.id.0 != old))
+            .filter(|p| p.name.is_none() && self.anchors.old(p.id.0).is_none())
             .collect();
         let second: Vec<_> = new
             .placements
             .iter()
-            .filter(|p| p.name.is_none() && self.anchor.is_none_or(|(_, new)| p.id.0 != new))
+            .filter(|p| p.name.is_none() && self.anchors.new_at(p.id.0).is_none())
             .collect();
         let mut matched = Matches::new(&first, &second);
         matched.handles(|p| match &p.content {
@@ -335,10 +383,11 @@ impl IdMap {
     }
 
     fn placement(&mut self, old: &Placement, new: &Placement) -> Result<(), IdentityError> {
-        self.keep(old.id.0, new.id.0);
+        self.bind(IdentityAnchor::Placement(old.id, new.id))?;
         if let (PlacedContent::Inline(old), PlacedContent::Inline(new)) =
             (&old.content, &new.content)
-            && (old.name == new.name || self.anchor == Some((old.id.0, new.id.0)))
+            && (old.name == new.name
+                || self.anchors.old(old.id.0) == Some(IdentityAnchor::Clip(old.id, new.id)))
         {
             self.clip(old, new)?;
         }
@@ -346,17 +395,17 @@ impl IdMap {
     }
 
     fn clip(&mut self, old: &ClipDefinition, new: &ClipDefinition) -> Result<(), IdentityError> {
-        self.keep(old.id.0, new.id.0);
+        self.bind(IdentityAnchor::Clip(old.id, new.id))?;
         match (&old.content, &new.content) {
             (ClipContent::Instrument(old), ClipContent::Instrument(new)) => {
                 for (old, new) in named_pairs(
                     &old.instruments,
                     &new.instruments,
-                    self.anchor,
+                    self.anchors,
                     |part| &part.name,
                     |part| part.id.0,
                 ) {
-                    self.keep(old.id.0, new.id.0);
+                    self.bind(IdentityAnchor::Instrument(old.id, new.id))?;
                     let mut matched = Matches::new(&old.events, &new.events);
                     matched.handles(|event| event.position.as_ref().and_then(key));
                     matched.content_best_effort(|event| {
@@ -407,11 +456,12 @@ impl IdMap {
         owner: &'static str,
     ) -> Result<(), IdentityError> {
         let mut matched = Matches::new(old, new);
-        if let Some((old_id, new_id)) = self.anchor
-            && let Some(old) = old.iter().position(|effect| effect.id.0 == old_id)
-            && let Some(new) = new.iter().position(|effect| effect.id.0 == new_id)
-        {
-            matched.pair(old, new);
+        for (index, effect) in old.iter().enumerate() {
+            if let Some(IdentityAnchor::Effect(_, id)) = self.anchors.old(effect.id.0)
+                && let Some(next) = new.iter().position(|effect| effect.id == id)
+            {
+                matched.pair(index, next);
+            }
         }
         matched.handles(|effect| effect.label.clone());
         matched.content(owner, |effect| {
@@ -426,7 +476,7 @@ impl IdMap {
         matched.handles(|effect| key(&effect.device));
         matched.local_pair(owner)?;
         for (old, new) in matched.pairs() {
-            self.keep(old.id.0, new.id.0);
+            self.bind(IdentityAnchor::Effect(old.id, new.id))?;
         }
         Ok(())
     }
@@ -469,25 +519,18 @@ fn by_name<'a, T>(
 fn named_pairs<'a, T>(
     old: &'a [T],
     new: &'a [T],
-    anchor: Option<(u64, u64)>,
+    anchors: &'a Anchors,
     name: impl Fn(&T) -> &String + 'a,
     id: impl Fn(&T) -> u64 + 'a,
 ) -> impl Iterator<Item = (&'a T, &'a T)> {
-    let anchored = anchor.and_then(|(old_id, new_id)| {
-        old.iter()
-            .find(|item| id(item) == old_id)
-            .zip(new.iter().find(|item| id(item) == new_id))
-    });
-    let old: HashMap<_, _> = old
+    let names: HashMap<_, _> = old
         .iter()
-        .filter(|item| anchored.is_none_or(|(old, _)| id(item) != id(old)))
-        .map(|item| (name(item), item))
+        .filter_map(|item| Some((anchors.old_key(id(item), Some(name(item)))?, item)))
         .collect();
-    anchored.into_iter().chain(
-        new.iter()
-            .filter(move |item| anchored.is_none_or(|(_, new)| id(item) != id(new)))
-            .filter_map(move |item| old.get(name(item)).map(|&old| (old, item))),
-    )
+    new.iter().filter_map(move |item| {
+        let key = anchors.new_key(id(item), Some(name(item)))?;
+        names.get(&key).map(|&prev| (prev, item))
+    })
 }
 
 struct Matches<'a, T> {

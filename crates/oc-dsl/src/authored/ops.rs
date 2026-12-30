@@ -9,6 +9,7 @@ use std::{
 };
 mod definitions;
 mod placement;
+pub use placement::{IsolatedPlacement, PlacementIsolation, TakeRegion};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
@@ -79,8 +80,6 @@ pub enum Edit {
         delta: Rational,
         scope: Scope,
     },
-    Share(PlacementId),
-    Inline(PlacementId),
     MakeClipUnique {
         id: PlacementId,
         name: String,
@@ -98,7 +97,9 @@ pub enum Edit {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Dependency {
+    Clip(ClipId),
     Placement(PlacementId),
+    Group(GroupId),
     Instrument(InstrumentId),
     Automation(ClipId),
     Tune(ClipId),
@@ -122,6 +123,8 @@ pub enum EditError {
     Conflict { expected: u64, actual: u64 },
     #[error("missing or incompatible edit target")]
     Target,
+    #[error("{0}")]
+    Take(&'static str),
     #[error("invalid edit candidate")]
     Invalid,
     #[error(transparent)]
@@ -133,6 +136,8 @@ pub enum EditError {
     Limit,
     #[error("operation cannot preserve the selected loop window")]
     LoopWindow,
+    #[error("make_unique: true is required to isolate this edit")]
+    IsolationRequired,
     #[error("cannot preserve dependency {0:?}")]
     Dependency(Box<Dependency>),
     #[error(transparent)]
@@ -355,8 +360,8 @@ impl Editor {
         })
     }
 
-    /// Stage one single-placement move or trim without reopening source or
-    /// repeating a walk of identities that this operation cannot change.
+    /// Stage a move, trim, split or single copy without reopening source.
+    /// Only a split or copy can allocate one additional placement ID.
     /// The proof must cover the exact declarations in the active snapshot.
     /// Semantic validation remains required before publication.
     /// Check the caller's placement slot against the gesture ID before use.
@@ -380,7 +385,13 @@ impl Editor {
                 scope: Scope::Single,
                 ..
             } => *id,
-            Edit::TrimBoundary { id, .. } => *id,
+            Edit::TrimBoundary { id, .. }
+            | Edit::Split { id, .. }
+            | Edit::Duplicate {
+                id,
+                scope: Scope::Single,
+                ..
+            } => *id,
             _ => return Ok(None),
         };
         if track
@@ -397,6 +408,7 @@ impl Editor {
             .document
             .max_decoded_bytes;
         let mut candidate = self.gesture_candidate(gesture, bytes)?;
+        let mut high = ids;
         let destination = match edit {
             Edit::Move { to, start, .. } => {
                 candidate.shift_single(row, slot, placement::Change::Move(*to), start)?
@@ -405,7 +417,24 @@ impl Editor {
                 candidate.trim_boundary_at(row, slot, boundary)?;
                 (row, slot)
             }
-            _ => unreachable!("only a single move or boundary trim has a placement slot"),
+            Edit::Split { at, right_name, .. } => {
+                candidate.split_at(row, slot, at, right_name.clone())?;
+                let placements = &candidate.snapshot.project.tracks[row].placements;
+                session::check_placement_lengths(&placements[slot], &original.length_spellings)
+                    .map_err(|_| EditError::Invalid)?;
+                high = original.check_added_placement(&placements[slot + 1])?;
+                (row, slot)
+            }
+            Edit::Duplicate { delta, .. } => {
+                candidate.duplicate_at(row, slot, *delta)?;
+                let copy = candidate.snapshot.project.tracks[row]
+                    .placements
+                    .last()
+                    .ok_or(EditError::Invalid)?;
+                high = original.check_added_placement(copy)?;
+                (row, slot)
+            }
+            _ => unreachable!("gesture checked above"),
         };
         let mut project = candidate.snapshot.project;
         project.identity_high_water = candidate.ids.last;
@@ -417,7 +446,7 @@ impl Editor {
             editor: self,
             checked: lowering::Checked::from_owner_walk(
                 project,
-                ids,
+                high,
                 proof.placement_scope((row, slot), destination),
             ),
             validated: eager,
@@ -685,8 +714,6 @@ impl Candidate {
             Edit::Repeat { id, total } => self.repeat(*id, *total)?,
             Edit::Split { id, at, right_name } => self.split(*id, at, right_name.clone())?,
             Edit::Duplicate { id, delta, scope } => self.duplicate(*id, *delta, *scope)?,
-            Edit::Share(id) => p.share(*id)?,
-            Edit::Inline(id) => p.inline(*id)?,
             Edit::MakeClipUnique { id, name } => p.unique_clip(*id, name, &mut self.ids)?,
             Edit::MakePresetUnique { id, name } => p.unique_preset(*id, name, &mut self.ids)?,
             Edit::Rename { target, name } => match target {
@@ -708,8 +735,8 @@ impl Candidate {
 
 #[cfg(test)]
 #[test]
-fn inline_copy_allowance_counts_the_whole_gesture() {
-    let p = parse("@track row\n  @clip audio [0 - 1] | sample: \"a.wav\"").unwrap();
+fn placement_copy_allowance_counts_the_whole_gesture() {
+    let p = parse("@clip audio | sample: \"a.wav\"\n\n@track row\n  clip: audio [0 - 1]").unwrap();
     let placement = &p.tracks[0].placements[0];
     let allowance = serde_json::to_vec(placement).unwrap().len();
     let id = placement.id;
@@ -734,7 +761,19 @@ fn inline_copy_allowance_counts_the_whole_gesture() {
 #[cfg(test)]
 #[test]
 fn scoped_detector_renames_share_the_gesture_copy_allowance() {
-    let p=parse("@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  effects:\n    - compression: ratio=2:1\n@clip song\n  - x | preset: p\n    A4 q\n@bus b | routes: [clip(song).x.out(main).fx1.sidechain1: {scope: placement(a)}]\n@bus c | routes: [clip(song).x.out(main).fx1.sidechain1: {scope: placement(a)}]\n@track t\n  clip: song [0 - 1], name: a").unwrap();
+    let p = parse(
+        r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+  effects:
+    - compression: ratio=2:1
+@clip song
+  - x | preset: p
+    @0 A4 q
+@bus b | routes: [clip(song).x.out(main).fx1.sidechain1: {scope: placement(a)}]
+@bus c | routes: [clip(song).x.out(main).fx1.sidechain1: {scope: placement(a)}]
+@track t
+  clip: song [0 - 1], name: a"#,
+    )
+    .unwrap();
     let clip_bytes = serde_json::to_vec(&p.clips[0]).unwrap().len();
     let name = "copy";
     let bytes = serde_json::to_vec(name).unwrap().len();
@@ -757,7 +796,19 @@ fn scoped_detector_renames_share_the_gesture_copy_allowance() {
 
 #[test]
 fn renames_charge_references_before_modifying_the_candidate() {
-    let project = parse("@preset p | source: builtin\n@clip c\n  - d | preset: p\n    C4 q\n@track t\n  clip: c [0 - 1], name: a\n@bus b | routes: [bus(dst).fx1.sidechain1: {scope: placement(a)}]\n@bus dst\n  effects:\n    - compression: ratio=2:1").unwrap();
+    let project = parse(
+        r#"@preset p | source: builtin
+@clip c
+  - d | preset: p
+    @0 C4 q
+@track t
+  clip: c [0 - 1], name: a
+@bus b | routes: [bus(dst).fx1.sidechain1: {scope: placement(a)}]
+@bus dst
+  effects:
+    - compression: ratio=2:1"#,
+    )
+    .unwrap();
     let targets = [
         Target::Placement(project.tracks[0].placements[0].id),
         Target::Definition(Definition::Clip(project.clips[0].id)),
@@ -785,12 +836,18 @@ fn renames_charge_references_before_modifying_the_candidate() {
 fn one_placement_stages_at_its_slot_without_changing_linked_rows() {
     use crate::probe::{self, Stage};
 
-    let project = parse(concat!(
-        "@preset p | source: builtin\n@clip c\n  - d | preset: p\n    C4 q\n",
-        "@track a\n  clip: c [0 - 4], name: first\n",
-        "@track b\n  clip: c [8 - 12], name: second\n  clip: c [16 - 20], name: third\n",
-        "@group g | members: [first, third], link: [move, range]"
-    ))
+    let project = parse(
+        r#"@preset p | source: builtin
+@clip c
+  - d | preset: p
+    @0 C4 q
+@track a
+  clip: c [0 - 4], name: first
+@track b
+  clip: c [8 - 12], name: second
+  clip: c [16 - 20], name: third
+@group g | members: [first, third], link: [move, range]"#,
+    )
     .unwrap();
     let proof = SessionProof::new(&project).unwrap();
     let work = probe::scope();
@@ -846,6 +903,41 @@ fn one_placement_stages_at_its_slot_without_changing_linked_rows() {
                 .covers_subtree(&proof, EditOwner::Track(1))
         );
     }
+    for edit in [
+        Edit::Split {
+            id,
+            at: at(18),
+            right_name: Some("fourth".into()),
+        },
+        Edit::Duplicate {
+            id,
+            delta: Rational::from_i128(4),
+            scope: Scope::Single,
+        },
+    ] {
+        let mut gesture = editor.begin();
+        gesture.push(edit).unwrap();
+        let local = editor
+            .defer_placement(&gesture, &proof, 1, 1)
+            .unwrap()
+            .unwrap();
+        let full = editor.stage_typed(&gesture).unwrap().snapshot.project;
+        assert_eq!(local.project(), &full);
+        assert_eq!(
+            local.project().identity_high_water,
+            full.identity_high_water
+        );
+        assert_eq!(local.project().tracks[1].placements.len(), 3);
+        assert!(Shared::ptr_eq(
+            &local.project().clips[0],
+            &original.clips[0]
+        ));
+        assert!(
+            local
+                .into_validated()
+                .covers_subtree(&proof, EditOwner::Track(1))
+        );
+    }
     let mut gesture = editor.begin();
     gesture.push(movement(Scope::Linked)).unwrap();
     assert!(
@@ -866,10 +958,7 @@ fn one_placement_stages_at_its_slot_without_changing_linked_rows() {
 fn deferred_track_transfer_keeps_the_verified_slots_and_rejects_a_changed_base() {
     use crate::probe::{self, Stage};
 
-    let project = parse(concat!(
-        "@preset p | source: builtin\n@clip c\n  - d | preset: p\n    C4 q\n",
-        "@track a\n  clip: c [0 - 1]\n@track b\n  clip: c [2 - 3]\n@track spare\n",
-    ))
+    let project = parse("@preset p | source: builtin\n@clip c\n  - d | preset: p\n    @0 C4 q\n@track a\n  clip: c [0 - 1]\n@track b\n  clip: c [2 - 3]\n@track spare\n")
     .unwrap();
     let proof = SessionProof::new(&project).unwrap();
     let mut changed = project.clone();
@@ -928,11 +1017,7 @@ fn deferred_track_transfer_keeps_the_verified_slots_and_rejects_a_changed_base()
 fn deferred_placement_requires_proof_for_the_active_snapshot() {
     use crate::probe::{self, Stage};
 
-    let base = parse(concat!(
-        "@project Song | swing: 0%\n@preset p | source: builtin\n",
-        "@clip c\n  - d | preset: p\n    C4 q\n",
-        "@track a\n  clip: c [0 - 1]\n",
-    ))
+    let base = parse("@project Song | swing: 0%\n@preset p | source: builtin\n@clip c\n  - d | preset: p\n    @0 C4 q\n@track a\n  clip: c [0 - 1]\n")
     .unwrap();
     let proof = SessionProof::new(&base).unwrap();
     let mut changed_clock = base.clone();

@@ -48,7 +48,7 @@ pub(crate) fn drum_name_to_midi(name: &str) -> u8 {
 }
 
 /// CC controllers that become named automation lanes on import.
-pub(crate) fn cc_to_lane(controller: u8) -> Option<&'static str> {
+pub fn cc_to_lane(controller: u8) -> Option<&'static str> {
     Some(match controller {
         1 => "mod",
         7 => "volume",

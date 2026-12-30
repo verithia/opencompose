@@ -15,23 +15,38 @@ struct SourceDependency {
 
 impl WindowDependencies {
     pub(super) fn from_render(project: &Project, source: &RenderCache) -> Option<Self> {
-        let plan = source.audition_plan.as_ref()?;
-        if !project.sections.is_empty() || plan.tracks.len() != project.tracks.len() {
+        let plan = source.audition_plan.as_ref();
+        if !project.sections.is_empty()
+            || plan.is_some_and(|plan| plan.tracks.len() != project.tracks.len())
+            || (plan.is_none() && source.prefix_source_end.is_none())
+        {
             return None;
         }
         // Source width can change the gain even on earlier samples. The
         // prepared channel proof covers plain future notes, and forced
         // balance fixes the fader law. A panned send still reads this class.
-        let tracks = plan
+        let tracks = project
             .tracks
             .iter()
-            .zip(&project.tracks)
             .enumerate()
-            .map(|(index, (input, track))| SourceDependency {
-                deadline: (!input.is_empty()).then_some(input.end),
+            .map(|(index, track)| SourceDependency {
+                // Exact prefixes admit every source through the same
+                // latency-adjusted end. Listening plans can prove less.
+                deadline: match plan {
+                    Some(plan) => {
+                        let input = &plan.tracks[index];
+                        (!input.is_empty()).then_some(input.end)
+                    }
+                    None => source.prefix_source_end,
+                },
                 stable_width: source.track_channel_symmetry.get(index)
                     == Some(&oc_audio::ChannelSymmetry::DualMono)
-                    || (track.mix.stereo_balance
+                    // An exact prefix starts at zero. Stereo already heard
+                    // cannot disappear after a later note changes, and a
+                    // silent direct source contributes nothing at either
+                    // gain law. A sparse plan cannot use this evidence.
+                    || ((track.mix.stereo_balance
+                        || (plan.is_none() && cold_track_width_is_final(source, project, index)))
                         && track.mix.sends.iter().all(|send| send.pan == 0.0)),
             })
             .collect();

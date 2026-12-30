@@ -1004,7 +1004,7 @@ impl RenderCache {
         graph
             .finish_source_latencies(&self.track_source_latencies)
             .map_err(|error| error.to_string())?;
-        let layout = if let Some(window) = &self.spill_retain_window {
+        let mut layout = if let Some(window) = &self.spill_retain_window {
             MixLayout::through(
                 &graph,
                 self.sample_rate,
@@ -1015,6 +1015,7 @@ impl RenderCache {
         } else {
             MixLayout::new(&graph, self.sample_rate, frames, &self.track_source_tails)?
         };
+        layout.align(self.range_origin);
         // The same dry span can feed several placements. Restrict each
         // consumer *after* shifting, before the graph adds route delays.
         let mut tracks = tracks;
@@ -1037,6 +1038,7 @@ impl RenderCache {
         if self.track_clip_fingerprints != scratch.track_clip_fingerprints {
             return Err("Render clip media changed during the spill pass".into());
         }
+        self.master_origins_match = layout.pre_master == 0;
         self.duration_seconds = master.len() as f64 / (2.0 * f64::from(self.sample_rate));
         Ok(master)
     }
@@ -1097,10 +1099,7 @@ impl RenderCache {
                 start..end
             });
         let (retain_start, loop_end) = retained.as_ref().map_or((0, layout.render_total), |win| {
-            (
-                win.start + layout.master_latency,
-                win.end + layout.master_latency,
-            )
+            (win.start + layout.head_trim, win.end + layout.head_trim)
         });
         let retained_master_frames = retained
             .as_ref()
@@ -1154,6 +1153,13 @@ impl RenderCache {
         } else {
             0
         };
+        #[cfg(feature = "perf-log")]
+        super::cache::report_mix_work(loop_end.saturating_sub(first), || {
+            feeds
+                .iter()
+                .filter(|feed| feed.start.max(first) < feed.end.min(loop_end))
+                .count()
+        });
         // The discarded prefix and retained output have separate storage.
         // Drain at their seam, so neither the master clock nor its fader
         // skips the prefix. A tight budget keeps the single-block crop.
@@ -1297,12 +1303,12 @@ impl RenderCache {
             .map(|track| track.timeline.is_empty())
             .collect();
         self.full_mix_widths = widths;
-        self.master_latency_samples = layout.master_latency as u32;
+        self.master_latency_samples = layout.head_trim as u32;
         *capture = None;
         if let Some(win) = retained {
             self.spilled_window_start = (win.start > 0).then_some(win.start as u64);
         } else {
-            master.copy_within(layout.master_latency * 2.., 0);
+            master.copy_within(layout.head_trim * 2.., 0);
             master.truncate(layout.output_total * 2);
             self.spilled_window_start = None;
         }
@@ -1524,7 +1530,7 @@ mod tests {
         };
         let build = || AudioGraph::from_project(&score, RATE);
         let layout = MixLayout::new(&build(), RATE, frames, &[]).unwrap();
-        assert!((1..BLOCK_FRAMES - 7).contains(&layout.master_latency));
+        assert!((1..BLOCK_FRAMES - 7).contains(&layout.head_trim));
 
         let mut cache = RenderCache::new();
         cache.sample_rate = RATE;
@@ -1579,7 +1585,7 @@ mod tests {
                 // Each new block advances the three-insert pipeline.
                 BLOCK_FRAMES * 3,
                 BLOCK_FRAMES * 4,
-                window.end + layout.master_latency,
+                window.end + layout.head_trim,
             ]
         );
         assert_eq!(cache.spilled_window_start, Some(window.start as u64));
@@ -1620,11 +1626,13 @@ mod tests {
   params: {frequency: 130, amplitude: 0.25}
 @bus keys
 @clip stereo | sample: "stereo.wav", routes: [keys]
+@clip chord
+  - i | preset: p, routes: [keys]
+    @0q C4 q
+    @2q E4 q
+
 @track notes
-  @clip chord [0q - 10q]
-    - i | preset: p, routes: [keys]
-      @0q C4 q
-      @2q E4 q
+  clip: chord [0q - 10q]
 @track recorded
   clip: stereo [3q - 4q]
 "#,

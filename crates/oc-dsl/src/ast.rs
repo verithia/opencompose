@@ -3766,7 +3766,7 @@ impl PartialEq for Bus {
 }
 
 /// Master output configuration
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct Master {
     pub effects: Vec<Effect>,

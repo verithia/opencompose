@@ -197,151 +197,151 @@
 
 @clip synth_lead_part
   - synth_lead | preset: synth_lead, ch: 2, vol: -8dB, pan: 0.14, routes: [master, music_bus: 45%, space_bus: 14%]
-    C5 q mf
-    G4 8th mp
-    Eb5 8th mf
-    G4 q mp
-    Bb4 q mf
-    Bb4 q mf
-    F4 8th mp
-    D5 8th mf
-    F4 q mp
-    Ab4 q mf
-    Eb5 q f
-    Bb4 8th mf
-    G4 8th mp
-    Bb4 q mf
-    C5 q f
-    C5 h f // Vibrato at 5 Hz, 18 cents after 0.2 s.
-    G4 q mp
-    rest q
-    Ab4 q mf
-    Eb5 8th f
-    C5 8th mf
-    Ab4 q mp
-    Eb5 q f
-    Db5 q f
-    Ab4 8th mf
-    F4 8th mp
-    Db5 q mf
-    F5 q f
-    D5 q f
-    B4 8th mf
-    G4 8th mp
-    D5 q mf
-    G5 q f
-    C5 h. f // Vibrato at 5.5 Hz, 22 cents after 0.15 s.
-    Eb5 q f
+    @0 C5 q mf
+    @1 G4 8th mp
+    @1.5 Eb5 8th mf
+    @2 G4 q mp
+    @3 Bb4 q mf
+    @4 Bb4 q mf
+    @5 F4 8th mp
+    @5.5 D5 8th mf
+    @6 F4 q mp
+    @7 Ab4 q mf
+    @8 Eb5 q f
+    @9 Bb4 8th mf
+    @9.5 G4 8th mp
+    @10 Bb4 q mf
+    @11 C5 q f
+    @12 C5 h f // Vibrato at 5 Hz, 18 cents after 0.2 s.
+    @14 G4 q mp
+    @15 rest q
+    @16 Ab4 q mf
+    @17 Eb5 8th f
+    @17.5 C5 8th mf
+    @18 Ab4 q mp
+    @19 Eb5 q f
+    @20 Db5 q f
+    @21 Ab4 8th mf
+    @21.5 F4 8th mp
+    @22 Db5 q mf
+    @23 F5 q f
+    @24 D5 q f
+    @25 B4 8th mf
+    @25.5 G4 8th mp
+    @26 D5 q mf
+    @27 G5 q f
+    @28 C5 h. f // Vibrato at 5.5 Hz, 22 cents after 0.15 s.
+    @31 Eb5 q f
 
 @clip synth_bass_part
   - synth_bass | preset: synth_bass, ch: 3, vol: -7dB, pan: 0, routes: [master, music_bus: 35%]
-    C2 q f
-    C2 8th mf
-    G2 8th mf
-    Bb2 q mf
-    C2 q f
-    Ab1 q f
-    Ab1 8th mf
-    Eb2 8th mf
-    C2 q mf
-    Ab1 q f
-    Eb2 q f
-    Eb2 8th mf
-    Bb2 8th mf
-    G2 q mf
-    Eb2 q f
-    Bb1 q f
-    Bb1 8th mf
-    F2 8th mf
-    D2 q mf
-    Bb1 q f
-    F1 q f
-    F1 8th mf
-    C2 8th mf
-    Ab2 q mf
-    F1 q f
-    Db2 q f
-    Db2 8th mf
-    Ab2 8th mf
-    F2 q mf
-    Db2 q f
-    G1 q f
-    G1 8th mf
-    D2 8th mf
-    B2 q mf
-    G1 q f
-    C2 q f
-    G2 8th mf
-    Eb2 8th mf
-    C2 q ff
-    C2 q f
+    @0 C2 q f
+    @1 C2 8th mf
+    @1.5 G2 8th mf
+    @2 Bb2 q mf
+    @3 C2 q f
+    @4 Ab1 q f
+    @5 Ab1 8th mf
+    @5.5 Eb2 8th mf
+    @6 C2 q mf
+    @7 Ab1 q f
+    @8 Eb2 q f
+    @9 Eb2 8th mf
+    @9.5 Bb2 8th mf
+    @10 G2 q mf
+    @11 Eb2 q f
+    @12 Bb1 q f
+    @13 Bb1 8th mf
+    @13.5 F2 8th mf
+    @14 D2 q mf
+    @15 Bb1 q f
+    @16 F1 q f
+    @17 F1 8th mf
+    @17.5 C2 8th mf
+    @18 Ab2 q mf
+    @19 F1 q f
+    @20 Db2 q f
+    @21 Db2 8th mf
+    @21.5 Ab2 8th mf
+    @22 F2 q mf
+    @23 Db2 q f
+    @24 G1 q f
+    @25 G1 8th mf
+    @25.5 D2 8th mf
+    @26 B2 q mf
+    @27 G1 q f
+    @28 C2 q f
+    @29 G2 8th mf
+    @29.5 Eb2 8th mf
+    @30 C2 q ff
+    @31 C2 q f
 
 @clip synth_pluck_part
   - synth_pluck | preset: synth_pluck, ch: 4, vol: -12dB, pan: -0.28, routes: [master, music_bus: 40%, space_bus: 16%]
-    C5 8th mf
-    G4 8th mp
-    Eb5 8th mf
-    G4 8th mp
-    C5 8th mf
-    G4 8th mp
-    Bb4 8th mf
-    G4 8th mp
-    Ab4 8th mf
-    Eb4 8th mp
-    C5 8th mf
-    Eb4 8th mp
-    Ab4 8th mf
-    Eb4 8th mp
-    C5 8th mf
-    Eb4 8th mp
-    Bb4 8th mf
-    G4 8th mp
-    Eb5 8th mf
-    G4 8th mp
-    Bb4 8th mf
-    G4 8th mp
-    Eb5 8th mf
-    G4 8th mp
-    D5 8th mf
-    Bb4 8th mp
-    F4 8th mf
-    Bb4 8th mp
-    D5 8th mf
-    Bb4 8th mp
-    F4 8th mf
-    Bb4 8th mp
-    C5 8th mf
-    Ab4 8th mp
-    F4 8th mf
-    Ab4 8th mp
-    C5 8th mf
-    Ab4 8th mp
-    F4 8th mf
-    Ab4 8th mp
-    Db5 8th mf
-    Ab4 8th mp
-    F4 8th mf
-    Ab4 8th mp
-    Db5 8th mf
-    Ab4 8th mp
-    F4 8th mf
-    Ab4 8th mp
-    D5 8th mf
-    B4 8th mp
-    G4 8th mf
-    B4 8th mp
-    D5 8th mf
-    B4 8th mp
-    G4 8th mf
-    B4 8th mp
-    C5 8th mf
-    G4 8th mp
-    Eb5 8th mf
-    G4 8th mp
-    C5 8th mf
-    G4 8th mp
-    Eb5 8th mf
-    G4 8th mp
+    @0 C5 8th mf
+    @0.5 G4 8th mp
+    @1 Eb5 8th mf
+    @1.5 G4 8th mp
+    @2 C5 8th mf
+    @2.5 G4 8th mp
+    @3 Bb4 8th mf
+    @3.5 G4 8th mp
+    @4 Ab4 8th mf
+    @4.5 Eb4 8th mp
+    @5 C5 8th mf
+    @5.5 Eb4 8th mp
+    @6 Ab4 8th mf
+    @6.5 Eb4 8th mp
+    @7 C5 8th mf
+    @7.5 Eb4 8th mp
+    @8 Bb4 8th mf
+    @8.5 G4 8th mp
+    @9 Eb5 8th mf
+    @9.5 G4 8th mp
+    @10 Bb4 8th mf
+    @10.5 G4 8th mp
+    @11 Eb5 8th mf
+    @11.5 G4 8th mp
+    @12 D5 8th mf
+    @12.5 Bb4 8th mp
+    @13 F4 8th mf
+    @13.5 Bb4 8th mp
+    @14 D5 8th mf
+    @14.5 Bb4 8th mp
+    @15 F4 8th mf
+    @15.5 Bb4 8th mp
+    @16 C5 8th mf
+    @16.5 Ab4 8th mp
+    @17 F4 8th mf
+    @17.5 Ab4 8th mp
+    @18 C5 8th mf
+    @18.5 Ab4 8th mp
+    @19 F4 8th mf
+    @19.5 Ab4 8th mp
+    @20 Db5 8th mf
+    @20.5 Ab4 8th mp
+    @21 F4 8th mf
+    @21.5 Ab4 8th mp
+    @22 Db5 8th mf
+    @22.5 Ab4 8th mp
+    @23 F4 8th mf
+    @23.5 Ab4 8th mp
+    @24 D5 8th mf
+    @24.5 B4 8th mp
+    @25 G4 8th mf
+    @25.5 B4 8th mp
+    @26 D5 8th mf
+    @26.5 B4 8th mp
+    @27 G4 8th mf
+    @27.5 B4 8th mp
+    @28 C5 8th mf
+    @28.5 G4 8th mp
+    @29 Eb5 8th mf
+    @29.5 G4 8th mp
+    @30 C5 8th mf
+    @30.5 G4 8th mp
+    @31 Eb5 8th mf
+    @31.5 G4 8th mp
 
 @clip synth_keys_part
   - synth_keys | preset: synth_keys, ch: 5, vol: -11dB, pan: 0.26, routes: [master, music_bus: 30%, space_bus: 20%]
@@ -396,134 +396,134 @@
 
 @clip synth_arp_part
   - synth_arp | preset: synth_arp, ch: 6, vol: -14dB, pan: -0.18, routes: [master, music_bus: 50%, space_bus: 10%]
-    C5 16th mf
-    G4 16th mp
-    Eb5 16th mf
-    G4 16th mp
-    C5 16th mf
-    G4 16th mp
-    Eb5 16th mf
-    G4 16th mp
-    C5 16th mf
-    G4 16th mp
-    Bb4 16th mf
-    G4 16th mp
-    C5 16th mf
-    G4 16th mp
-    Eb5 16th mf
-    G4 16th mp
-    Ab4 16th mf
-    Eb4 16th mp
-    C5 16th mf
-    Eb4 16th mp
-    Ab4 16th mf
-    Eb4 16th mp
-    C5 16th mf
-    Eb4 16th mp
-    Ab4 16th mf
-    Eb4 16th mp
-    Bb4 16th mf
-    Eb4 16th mp
-    Ab4 16th mf
-    Eb4 16th mp
-    C5 16th mf
-    Eb4 16th mp
-    Bb4 16th mf
-    G4 16th mp
-    Eb5 16th mf
-    G4 16th mp
-    Bb4 16th mf
-    G4 16th mp
-    Eb5 16th mf
-    G4 16th mp
-    Bb4 16th mf
-    G4 16th mp
-    F5 16th mf
-    G4 16th mp
-    Bb4 16th mf
-    G4 16th mp
-    Eb5 16th mf
-    G4 16th mp
-    D5 16th mf
-    Bb4 16th mp
-    F4 16th mf
-    Bb4 16th mp
-    D5 16th mf
-    Bb4 16th mp
-    F4 16th mf
-    Bb4 16th mp
-    D5 16th mf
-    Bb4 16th mp
-    F5 16th mf
-    Bb4 16th mp
-    D5 16th mf
-    Bb4 16th mp
-    F4 16th mf
-    Bb4 16th mp
-    C5 16th mf
-    Ab4 16th mp
-    F4 16th mf
-    Ab4 16th mp
-    C5 16th mf
-    Ab4 16th mp
-    F4 16th mf
-    Ab4 16th mp
-    C5 16th mf
-    Ab4 16th mp
-    Eb5 16th mf
-    Ab4 16th mp
-    C5 16th mf
-    Ab4 16th mp
-    F4 16th mf
-    Ab4 16th mp
-    Db5 16th mf
-    Ab4 16th mp
-    F4 16th mf
-    Ab4 16th mp
-    Db5 16th mf
-    Ab4 16th mp
-    F4 16th mf
-    Ab4 16th mp
-    Db5 16th mf
-    Ab4 16th mp
-    Ab5 16th mf
-    Ab4 16th mp
-    Db5 16th mf
-    Ab4 16th mp
-    F4 16th mf
-    Ab4 16th mp
-    D5 16th mf
-    B4 16th mp
-    G4 16th mf
-    B4 16th mp
-    D5 16th mf
-    B4 16th mp
-    G4 16th mf
-    B4 16th mp
-    D5 16th mf
-    B4 16th mp
-    G5 16th mf
-    B4 16th mp
-    D5 16th mf
-    B4 16th mp
-    G4 16th mf
-    B4 16th mp
-    C5 16th mf
-    G4 16th mp
-    Eb5 16th mf
-    G4 16th mp
-    C5 16th mf
-    G4 16th mp
-    Eb5 16th mf
-    G4 16th mp
-    C5 16th mf
-    G4 16th mp
-    Bb4 16th mf
-    G4 16th mp
-    C5 16th mf
-    G4 16th mp
-    Eb5 16th mf
-    G4 16th mp
+    @0 C5 16th mf
+    @0.25 G4 16th mp
+    @0.5 Eb5 16th mf
+    @0.75 G4 16th mp
+    @1 C5 16th mf
+    @1.25 G4 16th mp
+    @1.5 Eb5 16th mf
+    @1.75 G4 16th mp
+    @2 C5 16th mf
+    @2.25 G4 16th mp
+    @2.5 Bb4 16th mf
+    @2.75 G4 16th mp
+    @3 C5 16th mf
+    @3.25 G4 16th mp
+    @3.5 Eb5 16th mf
+    @3.75 G4 16th mp
+    @4 Ab4 16th mf
+    @4.25 Eb4 16th mp
+    @4.5 C5 16th mf
+    @4.75 Eb4 16th mp
+    @5 Ab4 16th mf
+    @5.25 Eb4 16th mp
+    @5.5 C5 16th mf
+    @5.75 Eb4 16th mp
+    @6 Ab4 16th mf
+    @6.25 Eb4 16th mp
+    @6.5 Bb4 16th mf
+    @6.75 Eb4 16th mp
+    @7 Ab4 16th mf
+    @7.25 Eb4 16th mp
+    @7.5 C5 16th mf
+    @7.75 Eb4 16th mp
+    @8 Bb4 16th mf
+    @8.25 G4 16th mp
+    @8.5 Eb5 16th mf
+    @8.75 G4 16th mp
+    @9 Bb4 16th mf
+    @9.25 G4 16th mp
+    @9.5 Eb5 16th mf
+    @9.75 G4 16th mp
+    @10 Bb4 16th mf
+    @10.25 G4 16th mp
+    @10.5 F5 16th mf
+    @10.75 G4 16th mp
+    @11 Bb4 16th mf
+    @11.25 G4 16th mp
+    @11.5 Eb5 16th mf
+    @11.75 G4 16th mp
+    @12 D5 16th mf
+    @12.25 Bb4 16th mp
+    @12.5 F4 16th mf
+    @12.75 Bb4 16th mp
+    @13 D5 16th mf
+    @13.25 Bb4 16th mp
+    @13.5 F4 16th mf
+    @13.75 Bb4 16th mp
+    @14 D5 16th mf
+    @14.25 Bb4 16th mp
+    @14.5 F5 16th mf
+    @14.75 Bb4 16th mp
+    @15 D5 16th mf
+    @15.25 Bb4 16th mp
+    @15.5 F4 16th mf
+    @15.75 Bb4 16th mp
+    @16 C5 16th mf
+    @16.25 Ab4 16th mp
+    @16.5 F4 16th mf
+    @16.75 Ab4 16th mp
+    @17 C5 16th mf
+    @17.25 Ab4 16th mp
+    @17.5 F4 16th mf
+    @17.75 Ab4 16th mp
+    @18 C5 16th mf
+    @18.25 Ab4 16th mp
+    @18.5 Eb5 16th mf
+    @18.75 Ab4 16th mp
+    @19 C5 16th mf
+    @19.25 Ab4 16th mp
+    @19.5 F4 16th mf
+    @19.75 Ab4 16th mp
+    @20 Db5 16th mf
+    @20.25 Ab4 16th mp
+    @20.5 F4 16th mf
+    @20.75 Ab4 16th mp
+    @21 Db5 16th mf
+    @21.25 Ab4 16th mp
+    @21.5 F4 16th mf
+    @21.75 Ab4 16th mp
+    @22 Db5 16th mf
+    @22.25 Ab4 16th mp
+    @22.5 Ab5 16th mf
+    @22.75 Ab4 16th mp
+    @23 Db5 16th mf
+    @23.25 Ab4 16th mp
+    @23.5 F4 16th mf
+    @23.75 Ab4 16th mp
+    @24 D5 16th mf
+    @24.25 B4 16th mp
+    @24.5 G4 16th mf
+    @24.75 B4 16th mp
+    @25 D5 16th mf
+    @25.25 B4 16th mp
+    @25.5 G4 16th mf
+    @25.75 B4 16th mp
+    @26 D5 16th mf
+    @26.25 B4 16th mp
+    @26.5 G5 16th mf
+    @26.75 B4 16th mp
+    @27 D5 16th mf
+    @27.25 B4 16th mp
+    @27.5 G4 16th mf
+    @27.75 B4 16th mp
+    @28 C5 16th mf
+    @28.25 G4 16th mp
+    @28.5 Eb5 16th mf
+    @28.75 G4 16th mp
+    @29 C5 16th mf
+    @29.25 G4 16th mp
+    @29.5 Eb5 16th mf
+    @29.75 G4 16th mp
+    @30 C5 16th mf
+    @30.25 G4 16th mp
+    @30.5 Bb4 16th mf
+    @30.75 G4 16th mp
+    @31 C5 16th mf
+    @31.25 G4 16th mp
+    @31.5 Eb5 16th mf
+    @31.75 G4 16th mp
 
 @clip synth_brass_part
   - synth_brass | preset: synth_brass, ch: 7, vol: -13dB, pan: 0.2, routes: [master, music_bus: 42%]
@@ -723,113 +723,113 @@
 
 @clip nylon_guitar_part
   - nylon_guitar | preset: sf_guitar, ch: 3, vol: -13dB, pan: 0.3, routes: [master, inst_bus: 32%, space_bus: 14%]
-    C5 8th mf
-    G4 8th mp
-    Eb5 8th mf
-    G4 8th mp
-    C5 8th mf
-    G4 8th mp
-    Bb4 8th mf
-    G4 8th mp
-    Ab4 8th mf
-    Eb4 8th mp
-    C5 8th mf
-    Eb4 8th mp
-    Ab4 8th mf
-    Eb4 8th mp
-    C5 8th mf
-    Eb4 8th mp
-    Bb4 8th mf
-    G4 8th mp
-    Eb5 8th mf
-    G4 8th mp
-    Bb4 8th mf
-    G4 8th mp
-    Eb5 8th mf
-    G4 8th mp
-    D5 8th mf
-    Bb4 8th mp
-    F4 8th mf
-    Bb4 8th mp
-    D5 8th mf
-    Bb4 8th mp
-    F4 8th mf
-    Bb4 8th mp
-    C5 8th mf
-    Ab4 8th mp
-    F4 8th mf
-    Ab4 8th mp
-    C5 8th mf
-    Ab4 8th mp
-    F4 8th mf
-    Ab4 8th mp
-    Db5 8th mf
-    Ab4 8th mp
-    F4 8th mf
-    Ab4 8th mp
-    Db5 8th mf
-    Ab4 8th mp
-    F4 8th mf
-    Ab4 8th mp
-    D5 8th mf
-    B4 8th mp
-    G4 8th mf
-    B4 8th mp
-    D5 8th mf
-    B4 8th mp
-    G4 8th mf
-    B4 8th mp
-    C5 8th mf
-    G4 8th mp
-    Eb5 8th mf
-    G4 8th mp
-    C5 8th mf
-    G4 8th mp
-    Eb5 8th mf
-    G4 8th mp
+    @0 C5 8th mf
+    @0.5 G4 8th mp
+    @1 Eb5 8th mf
+    @1.5 G4 8th mp
+    @2 C5 8th mf
+    @2.5 G4 8th mp
+    @3 Bb4 8th mf
+    @3.5 G4 8th mp
+    @4 Ab4 8th mf
+    @4.5 Eb4 8th mp
+    @5 C5 8th mf
+    @5.5 Eb4 8th mp
+    @6 Ab4 8th mf
+    @6.5 Eb4 8th mp
+    @7 C5 8th mf
+    @7.5 Eb4 8th mp
+    @8 Bb4 8th mf
+    @8.5 G4 8th mp
+    @9 Eb5 8th mf
+    @9.5 G4 8th mp
+    @10 Bb4 8th mf
+    @10.5 G4 8th mp
+    @11 Eb5 8th mf
+    @11.5 G4 8th mp
+    @12 D5 8th mf
+    @12.5 Bb4 8th mp
+    @13 F4 8th mf
+    @13.5 Bb4 8th mp
+    @14 D5 8th mf
+    @14.5 Bb4 8th mp
+    @15 F4 8th mf
+    @15.5 Bb4 8th mp
+    @16 C5 8th mf
+    @16.5 Ab4 8th mp
+    @17 F4 8th mf
+    @17.5 Ab4 8th mp
+    @18 C5 8th mf
+    @18.5 Ab4 8th mp
+    @19 F4 8th mf
+    @19.5 Ab4 8th mp
+    @20 Db5 8th mf
+    @20.5 Ab4 8th mp
+    @21 F4 8th mf
+    @21.5 Ab4 8th mp
+    @22 Db5 8th mf
+    @22.5 Ab4 8th mp
+    @23 F4 8th mf
+    @23.5 Ab4 8th mp
+    @24 D5 8th mf
+    @24.5 B4 8th mp
+    @25 G4 8th mf
+    @25.5 B4 8th mp
+    @26 D5 8th mf
+    @26.5 B4 8th mp
+    @27 G4 8th mf
+    @27.5 B4 8th mp
+    @28 C5 8th mf
+    @28.5 G4 8th mp
+    @29 Eb5 8th mf
+    @29.5 G4 8th mp
+    @30 C5 8th mf
+    @30.5 G4 8th mp
+    @31 Eb5 8th mf
+    @31.5 G4 8th mp
 
 @clip acoustic_bass_part
   - acoustic_bass | preset: sf_bass, ch: 4, vol: -10dB, pan: -0.04, routes: [master, inst_bus: 30%]
-    C2 q f
-    C2 8th mf
-    G2 8th mf
-    Bb2 q mf
-    C2 q f
-    Ab1 q f
-    Ab1 8th mf
-    Eb2 8th mf
-    C2 q mf
-    Ab1 q f
-    Eb2 q f
-    Eb2 8th mf
-    Bb2 8th mf
-    G2 q mf
-    Eb2 q f
-    Bb1 q f
-    Bb1 8th mf
-    F2 8th mf
-    D2 q mf
-    Bb1 q f
-    F1 q f
-    F1 8th mf
-    C2 8th mf
-    Ab2 q mf
-    F1 q f
-    Db2 q f
-    Db2 8th mf
-    Ab2 8th mf
-    F2 q mf
-    Db2 q f
-    G1 q f
-    G1 8th mf
-    D2 8th mf
-    B2 q mf
-    G1 q f
-    C2 q f
-    G2 8th mf
-    Eb2 8th mf
-    C2 q ff
-    C2 q f
+    @0 C2 q f
+    @1 C2 8th mf
+    @1.5 G2 8th mf
+    @2 Bb2 q mf
+    @3 C2 q f
+    @4 Ab1 q f
+    @5 Ab1 8th mf
+    @5.5 Eb2 8th mf
+    @6 C2 q mf
+    @7 Ab1 q f
+    @8 Eb2 q f
+    @9 Eb2 8th mf
+    @9.5 Bb2 8th mf
+    @10 G2 q mf
+    @11 Eb2 q f
+    @12 Bb1 q f
+    @13 Bb1 8th mf
+    @13.5 F2 8th mf
+    @14 D2 q mf
+    @15 Bb1 q f
+    @16 F1 q f
+    @17 F1 8th mf
+    @17.5 C2 8th mf
+    @18 Ab2 q mf
+    @19 F1 q f
+    @20 Db2 q f
+    @21 Db2 8th mf
+    @21.5 Ab2 8th mf
+    @22 F2 q mf
+    @23 Db2 q f
+    @24 G1 q f
+    @25 G1 8th mf
+    @25.5 D2 8th mf
+    @26 B2 q mf
+    @27 G1 q f
+    @28 C2 q f
+    @29 G2 8th mf
+    @29.5 Eb2 8th mf
+    @30 C2 q ff
+    @31 C2 q f
 
 @clip violin_part
   - violin | preset: sf_violin, ch: 5, vol: -14dB, pan: 0.18, routes: [master, inst_bus: 38%, space_bus: 22%]
@@ -929,41 +929,41 @@
 
 @clip flute_part
   - flute | preset: sf_flute, ch: 8, vol: -15dB, pan: -0.26, routes: [master, inst_bus: 28%, space_bus: 18%]
-    C5 q mf
-    G4 8th mp
-    Eb5 8th mf
-    G4 q mp
-    Bb4 q mf
-    Bb4 q mf
-    F4 8th mp
-    D5 8th mf
-    F4 q mp
-    Ab4 q mf
-    Eb5 q f
-    Bb4 8th mf
-    G4 8th mp
-    Bb4 q mf
-    C5 q f
-    C5 h f
-    G4 q mp
-    rest q
-    Ab4 q mf
-    Eb5 8th f
-    C5 8th mf
-    Ab4 q mp
-    Eb5 q f
-    Db5 q f
-    Ab4 8th mf
-    F4 8th mp
-    Db5 q mf
-    F5 q f
-    D5 q f
-    B4 8th mf
-    G4 8th mp
-    D5 q mf
-    G5 q f
-    C5 h. f
-    Eb5 q f
+    @0 C5 q mf
+    @1 G4 8th mp
+    @1.5 Eb5 8th mf
+    @2 G4 q mp
+    @3 Bb4 q mf
+    @4 Bb4 q mf
+    @5 F4 8th mp
+    @5.5 D5 8th mf
+    @6 F4 q mp
+    @7 Ab4 q mf
+    @8 Eb5 q f
+    @9 Bb4 8th mf
+    @9.5 G4 8th mp
+    @10 Bb4 q mf
+    @11 C5 q f
+    @12 C5 h f
+    @14 G4 q mp
+    @15 rest q
+    @16 Ab4 q mf
+    @17 Eb5 8th f
+    @17.5 C5 8th mf
+    @18 Ab4 q mp
+    @19 Eb5 q f
+    @20 Db5 q f
+    @21 Ab4 8th mf
+    @21.5 F4 8th mp
+    @22 Db5 q mf
+    @23 F5 q f
+    @24 D5 q f
+    @25 B4 8th mf
+    @25.5 G4 8th mp
+    @26 D5 q mf
+    @27 G5 q f
+    @28 C5 h. f
+    @31 Eb5 q f
 
 @clip kit_house_track_part
   - kit_house_track | preset: kit_house, ch: 10, vol: -4dB, pan: 0, routes: [master, drum_bus: 65%, space_bus: 6%]
@@ -1065,245 +1065,277 @@
     @3.5 tom_low 16th f
     @3.75 rim 16th mf
 
+@clip synth_pad_vol | automation: clip(synth_pad_part).synth_pad.mix.vol
+  @0 -10dB
+  @16 -8dB
+  @32 -6dB
+  @48 -9dB
+  @64 -7dB
+  @80 -5dB
+  @96 -8dB
+  @112 -6dB
+
+@clip synth_lead_vol | automation: clip(synth_lead_part).synth_lead.mix.vol
+  @0 -8dB
+  @16 -6dB
+  @32 -4dB
+  @48 -7dB
+  @64 -5dB
+  @80 -3dB
+  @96 -7dB
+  @112 -5dB
+
+@clip synth_bass_vol | automation: clip(synth_bass_part).synth_bass.mix.vol
+  @0 -7dB
+  @16 -5dB
+  @32 -4dB
+  @48 -6dB
+  @64 -4dB
+  @80 -3dB
+  @96 -6dB
+  @112 -4dB
+
+@clip synth_pluck_vol | automation: clip(synth_pluck_part).synth_pluck.mix.vol
+  @0 -12dB
+  @16 -10dB
+  @32 -8dB
+  @48 -11dB
+  @64 -9dB
+  @80 -7dB
+  @96 -11dB
+  @112 -8dB
+
+@clip synth_keys_vol | automation: clip(synth_keys_part).synth_keys.mix.vol
+  @0 -11dB
+  @16 -9dB
+  @32 -7dB
+  @48 -10dB
+  @64 -8dB
+  @80 -6dB
+  @96 -10dB
+  @112 -7dB
+
+@clip synth_arp_vol | automation: clip(synth_arp_part).synth_arp.mix.vol
+  @0 -14dB
+  @16 -12dB
+  @32 -10dB
+  @48 -13dB
+  @64 -11dB
+  @80 -9dB
+  @96 -13dB
+  @112 -10dB
+
+@clip synth_brass_vol | automation: clip(synth_brass_part).synth_brass.mix.vol
+  @0 -13dB
+  @16 -11dB
+  @32 -9dB
+  @48 -12dB
+  @64 -10dB
+  @80 -8dB
+  @96 -12dB
+  @112 -9dB
+
+@clip synth_texture_vol | automation: clip(synth_texture_part).synth_texture.mix.vol
+  @0 -16dB
+  @16 -14dB
+  @32 -12dB
+  @48 -15dB
+  @64 -13dB
+  @80 -11dB
+  @96 -15dB
+  @112 -12dB
+
+@clip piano_vol | automation: clip(piano_part).piano.mix.vol
+  @0 -8dB
+  @16 -6dB
+  @32 -5dB
+  @48 -7dB
+  @64 -5dB
+  @80 -4dB
+  @96 -7dB
+  @112 -5dB
+
+@clip electric_piano_vol | automation: clip(electric_piano_part).electric_piano.mix.vol
+  @0 -11dB
+  @16 -9dB
+  @32 -7dB
+  @48 -10dB
+  @64 -8dB
+  @80 -6dB
+  @96 -10dB
+  @112 -7dB
+
+@clip nylon_guitar_vol | automation: clip(nylon_guitar_part).nylon_guitar.mix.vol
+  @0 -13dB
+  @16 -11dB
+  @32 -9dB
+  @48 -12dB
+  @64 -10dB
+  @80 -8dB
+  @96 -12dB
+  @112 -9dB
+
+@clip acoustic_bass_vol | automation: clip(acoustic_bass_part).acoustic_bass.mix.vol
+  @0 -10dB
+  @16 -8dB
+  @32 -6dB
+  @48 -9dB
+  @64 -7dB
+  @80 -5dB
+  @96 -9dB
+  @112 -6dB
+
+@clip violin_vol | automation: clip(violin_part).violin.mix.vol
+  @0 -14dB
+  @16 -12dB
+  @32 -10dB
+  @48 -13dB
+  @64 -11dB
+  @80 -9dB
+  @96 -13dB
+  @112 -10dB
+
+@clip strings_vol | automation: clip(strings_part).strings.mix.vol
+  @0 -15dB
+  @16 -13dB
+  @32 -11dB
+  @48 -14dB
+  @64 -12dB
+  @80 -10dB
+  @96 -14dB
+  @112 -11dB
+
+@clip brass_vol | automation: clip(brass_part).brass.mix.vol
+  @0 -12dB
+  @16 -10dB
+  @32 -8dB
+  @48 -11dB
+  @64 -9dB
+  @80 -7dB
+  @96 -11dB
+  @112 -8dB
+
+@clip flute_vol | automation: clip(flute_part).flute.mix.vol
+  @0 -15dB
+  @16 -13dB
+  @32 -11dB
+  @48 -14dB
+  @64 -12dB
+  @80 -10dB
+  @96 -14dB
+  @112 -11dB
+
 @track "synth_pad"
   clip: synth_pad_part [1:1 - 9:1]
   clip: synth_pad_part [9:1 - 17:1]
   clip: synth_pad_part [17:1 - 25:1]
   clip: synth_pad_part [25:1 - 33:1]
-  @clip synth_pad_vol [1:1 - 33:1] | automation: clip(synth_pad_part).synth_pad.mix.vol
-    @0 -10dB
-    @16 -8dB
-    @32 -6dB
-    @48 -9dB
-    @64 -7dB
-    @80 -5dB
-    @96 -8dB
-    @112 -6dB
+  clip: synth_pad_vol [1:1 - 33:1]
 
 @track "synth_lead"
   clip: synth_lead_part [1:1 - 9:1]
   clip: synth_lead_part [9:1 - 17:1]
   clip: synth_lead_part [17:1 - 25:1]
   clip: synth_lead_part [25:1 - 33:1]
-  @clip synth_lead_vol [1:1 - 33:1] | automation: clip(synth_lead_part).synth_lead.mix.vol
-    @0 -8dB
-    @16 -6dB
-    @32 -4dB
-    @48 -7dB
-    @64 -5dB
-    @80 -3dB
-    @96 -7dB
-    @112 -5dB
+  clip: synth_lead_vol [1:1 - 33:1]
 
 @track "synth_bass"
   clip: synth_bass_part [1:1 - 9:1]
   clip: synth_bass_part [9:1 - 17:1]
   clip: synth_bass_part [17:1 - 25:1]
   clip: synth_bass_part [25:1 - 33:1]
-  @clip synth_bass_vol [1:1 - 33:1] | automation: clip(synth_bass_part).synth_bass.mix.vol
-    @0 -7dB
-    @16 -5dB
-    @32 -4dB
-    @48 -6dB
-    @64 -4dB
-    @80 -3dB
-    @96 -6dB
-    @112 -4dB
+  clip: synth_bass_vol [1:1 - 33:1]
 
 @track "synth_pluck"
   clip: synth_pluck_part [1:1 - 9:1]
   clip: synth_pluck_part [9:1 - 17:1]
   clip: synth_pluck_part [17:1 - 25:1]
   clip: synth_pluck_part [25:1 - 33:1]
-  @clip synth_pluck_vol [1:1 - 33:1] | automation: clip(synth_pluck_part).synth_pluck.mix.vol
-    @0 -12dB
-    @16 -10dB
-    @32 -8dB
-    @48 -11dB
-    @64 -9dB
-    @80 -7dB
-    @96 -11dB
-    @112 -8dB
+  clip: synth_pluck_vol [1:1 - 33:1]
 
 @track "synth_keys"
   clip: synth_keys_part [1:1 - 9:1]
   clip: synth_keys_part [9:1 - 17:1]
   clip: synth_keys_part [17:1 - 25:1]
   clip: synth_keys_part [25:1 - 33:1]
-  @clip synth_keys_vol [1:1 - 33:1] | automation: clip(synth_keys_part).synth_keys.mix.vol
-    @0 -11dB
-    @16 -9dB
-    @32 -7dB
-    @48 -10dB
-    @64 -8dB
-    @80 -6dB
-    @96 -10dB
-    @112 -7dB
+  clip: synth_keys_vol [1:1 - 33:1]
 
 @track "synth_arp"
   clip: synth_arp_part [1:1 - 9:1]
   clip: synth_arp_part [9:1 - 17:1]
   clip: synth_arp_part [17:1 - 25:1]
   clip: synth_arp_part [25:1 - 33:1]
-  @clip synth_arp_vol [1:1 - 33:1] | automation: clip(synth_arp_part).synth_arp.mix.vol
-    @0 -14dB
-    @16 -12dB
-    @32 -10dB
-    @48 -13dB
-    @64 -11dB
-    @80 -9dB
-    @96 -13dB
-    @112 -10dB
+  clip: synth_arp_vol [1:1 - 33:1]
 
 @track "synth_brass"
   clip: synth_brass_part [1:1 - 9:1]
   clip: synth_brass_part [9:1 - 17:1]
   clip: synth_brass_part [17:1 - 25:1]
   clip: synth_brass_part [25:1 - 33:1]
-  @clip synth_brass_vol [1:1 - 33:1] | automation: clip(synth_brass_part).synth_brass.mix.vol
-    @0 -13dB
-    @16 -11dB
-    @32 -9dB
-    @48 -12dB
-    @64 -10dB
-    @80 -8dB
-    @96 -12dB
-    @112 -9dB
+  clip: synth_brass_vol [1:1 - 33:1]
 
 @track "synth_texture"
   clip: synth_texture_part [1:1 - 9:1]
   clip: synth_texture_part [9:1 - 17:1]
   clip: synth_texture_part [17:1 - 25:1]
   clip: synth_texture_part [25:1 - 33:1]
-  @clip synth_texture_vol [1:1 - 33:1] | automation: clip(synth_texture_part).synth_texture.mix.vol
-    @0 -16dB
-    @16 -14dB
-    @32 -12dB
-    @48 -15dB
-    @64 -13dB
-    @80 -11dB
-    @96 -15dB
-    @112 -12dB
+  clip: synth_texture_vol [1:1 - 33:1]
 
 @track "piano"
   clip: piano_part [1:1 - 9:1]
   clip: piano_part [9:1 - 17:1]
   clip: piano_part [17:1 - 25:1]
   clip: piano_part [25:1 - 33:1]
-  @clip piano_vol [1:1 - 33:1] | automation: clip(piano_part).piano.mix.vol
-    @0 -8dB
-    @16 -6dB
-    @32 -5dB
-    @48 -7dB
-    @64 -5dB
-    @80 -4dB
-    @96 -7dB
-    @112 -5dB
+  clip: piano_vol [1:1 - 33:1]
 
 @track "electric_piano"
   clip: electric_piano_part [1:1 - 9:1]
   clip: electric_piano_part [9:1 - 17:1]
   clip: electric_piano_part [17:1 - 25:1]
   clip: electric_piano_part [25:1 - 33:1]
-  @clip electric_piano_vol [1:1 - 33:1] | automation: clip(electric_piano_part).electric_piano.mix.vol
-    @0 -11dB
-    @16 -9dB
-    @32 -7dB
-    @48 -10dB
-    @64 -8dB
-    @80 -6dB
-    @96 -10dB
-    @112 -7dB
+  clip: electric_piano_vol [1:1 - 33:1]
 
 @track "nylon_guitar"
   clip: nylon_guitar_part [1:1 - 9:1]
   clip: nylon_guitar_part [9:1 - 17:1]
   clip: nylon_guitar_part [17:1 - 25:1]
   clip: nylon_guitar_part [25:1 - 33:1]
-  @clip nylon_guitar_vol [1:1 - 33:1] | automation: clip(nylon_guitar_part).nylon_guitar.mix.vol
-    @0 -13dB
-    @16 -11dB
-    @32 -9dB
-    @48 -12dB
-    @64 -10dB
-    @80 -8dB
-    @96 -12dB
-    @112 -9dB
+  clip: nylon_guitar_vol [1:1 - 33:1]
 
 @track "acoustic_bass"
   clip: acoustic_bass_part [1:1 - 9:1]
   clip: acoustic_bass_part [9:1 - 17:1]
   clip: acoustic_bass_part [17:1 - 25:1]
   clip: acoustic_bass_part [25:1 - 33:1]
-  @clip acoustic_bass_vol [1:1 - 33:1] | automation: clip(acoustic_bass_part).acoustic_bass.mix.vol
-    @0 -10dB
-    @16 -8dB
-    @32 -6dB
-    @48 -9dB
-    @64 -7dB
-    @80 -5dB
-    @96 -9dB
-    @112 -6dB
+  clip: acoustic_bass_vol [1:1 - 33:1]
 
 @track "violin"
   clip: violin_part [1:1 - 9:1]
   clip: violin_part [9:1 - 17:1]
   clip: violin_part [17:1 - 25:1]
   clip: violin_part [25:1 - 33:1]
-  @clip violin_vol [1:1 - 33:1] | automation: clip(violin_part).violin.mix.vol
-    @0 -14dB
-    @16 -12dB
-    @32 -10dB
-    @48 -13dB
-    @64 -11dB
-    @80 -9dB
-    @96 -13dB
-    @112 -10dB
+  clip: violin_vol [1:1 - 33:1]
 
 @track "strings"
   clip: strings_part [1:1 - 9:1]
   clip: strings_part [9:1 - 17:1]
   clip: strings_part [17:1 - 25:1]
   clip: strings_part [25:1 - 33:1]
-  @clip strings_vol [1:1 - 33:1] | automation: clip(strings_part).strings.mix.vol
-    @0 -15dB
-    @16 -13dB
-    @32 -11dB
-    @48 -14dB
-    @64 -12dB
-    @80 -10dB
-    @96 -14dB
-    @112 -11dB
+  clip: strings_vol [1:1 - 33:1]
 
 @track "brass"
   clip: brass_part [1:1 - 9:1]
   clip: brass_part [9:1 - 17:1]
   clip: brass_part [17:1 - 25:1]
   clip: brass_part [25:1 - 33:1]
-  @clip brass_vol [1:1 - 33:1] | automation: clip(brass_part).brass.mix.vol
-    @0 -12dB
-    @16 -10dB
-    @32 -8dB
-    @48 -11dB
-    @64 -9dB
-    @80 -7dB
-    @96 -11dB
-    @112 -8dB
+  clip: brass_vol [1:1 - 33:1]
 
 @track "flute"
   clip: flute_part [1:1 - 9:1]
   clip: flute_part [9:1 - 17:1]
   clip: flute_part [17:1 - 25:1]
   clip: flute_part [25:1 - 33:1]
-  @clip flute_vol [1:1 - 33:1] | automation: clip(flute_part).flute.mix.vol
-    @0 -15dB
-    @16 -13dB
-    @32 -11dB
-    @48 -14dB
-    @64 -12dB
-    @80 -10dB
-    @96 -14dB
-    @112 -11dB
+  clip: flute_vol [1:1 - 33:1]
 
 @track "kit_house_track"
   clip: kit_house_track_part [1:1 - 5:1]

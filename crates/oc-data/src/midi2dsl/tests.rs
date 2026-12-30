@@ -476,6 +476,17 @@ fn authored_midi_keeps_exact_pitched_and_kit_note_data() {
         let document = authored_import(&import(&data)).unwrap();
         let text = authored::serialize(&document);
         assert_eq!(authored::parse(&text).unwrap(), document);
+        let [definition] = document.clips.as_slice() else {
+            panic!("expected one top-level MIDI clip");
+        };
+        let authored::PlacedContent::Shared(reference) = &document.tracks[0].placements[0].content
+        else {
+            panic!("expected a MIDI clip reference");
+        };
+        assert_eq!(reference.id, Some(definition.id));
+        assert!(text.lines().any(|line| line.starts_with("  clip: ")));
+        assert!(text.lines().any(|line| line.starts_with("    @")));
+        assert!(!text.contains("step:"));
         let schedule = document.schedule().unwrap();
         let instance = schedule.instances.values().next().unwrap();
         let [event] = instance.events.as_slice() else {

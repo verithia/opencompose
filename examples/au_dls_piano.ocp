@@ -11,13 +11,15 @@
   source: au
   plugin: "Apple: DLSMusicDevice"
 
+@clip motif
+  - keys | preset: dls_piano
+    @0 C4 q mf
+    @1 E4 q mf
+    @2 G4 q mf
+    @3 C5 h f
+
 @track "keys"
-  @clip motif [1:1 - 3:1]
-    - keys | preset: dls_piano
-      C4 q mf
-      E4 q mf
-      G4 q mf
-      C5 h f
+  clip: motif [1:1 - 3:1]
 
 @master
   effects:

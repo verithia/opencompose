@@ -139,7 +139,81 @@ impl NoteEvent {
     }
 }
 
+/// Which channel events the clip adapter owns. The MIDI lane fallback
+/// must preserve that stream, including exact timing and entry chase.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ControlReceiver {
+    Unavailable,
+    Pedal,
+    OpenSynth,
+}
+
+impl ControlReceiver {
+    pub fn schedules(self, control: &ControllerKind) -> bool {
+        match control {
+            // Keep unsupported half-pedal values on the checked path so
+            // they fail instead of falling through to a binary lane.
+            ControllerKind::ControlChange { controller: 64, .. } => self != Self::Unavailable,
+            _ => self == Self::OpenSynth && control.held_control().is_some(),
+        }
+    }
+}
+
+/// Channel state whose latest value can be chased at placement entry.
+/// Note-specific expression, raw wheel streams and channel mode commands
+/// require different lifetime and ownership rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HeldControl {
+    Sustain,
+    ModWheel,
+    Timbre,
+    Pressure,
+}
+
+impl HeldControl {
+    /// Nearest seven-bit representation of the receiver's initial state.
+    pub fn initial(self) -> u8 {
+        match self {
+            Self::Timbre => oc_device_schema::midi::SEVEN_BIT_CENTER,
+            _ => 0,
+        }
+    }
+
+    /// Channel pressure has its own status byte, not a CC number.
+    pub fn cc_number(self) -> Option<u8> {
+        match self {
+            Self::Sustain => Some(64),
+            Self::ModWheel => Some(1),
+            Self::Timbre => Some(74),
+            Self::Pressure => None,
+        }
+    }
+
+    pub fn message(self, value: u8) -> ControllerKind {
+        match self.cc_number() {
+            Some(controller) => ControllerKind::ControlChange { controller, value },
+            None => ControllerKind::ChannelPressure { pressure: value },
+        }
+    }
+}
+
 impl ControllerKind {
+    pub fn held_control(&self) -> Option<(HeldControl, u8)> {
+        let (kind, value) = match *self {
+            Self::ControlChange {
+                controller: 1,
+                value,
+            } => (HeldControl::ModWheel, value),
+            Self::ControlChange {
+                controller: 74,
+                value,
+            } => (HeldControl::Timbre, value),
+            Self::ChannelPressure { pressure } => (HeldControl::Pressure, pressure),
+            _ => (HeldControl::Sustain, self.binary_sustain()?),
+        };
+        (value <= SEVEN_BIT_MAX).then_some((kind, value))
+    }
+
     /// Sustain values with a lossless mapping to a binary pedal receiver.
     /// Half-pedal and selective holds need their own capability checks.
     pub fn binary_sustain(&self) -> Option<u8> {

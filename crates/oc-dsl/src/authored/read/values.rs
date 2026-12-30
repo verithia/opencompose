@@ -230,6 +230,9 @@ impl Reader {
     }
     pub(super) fn step<'a>(&mut self, f: &mut Fields<'a>) -> Read<'a, StepMode> {
         match f.take("step")? {
+            Some(value) if !self.expand_shorthand => {
+                Err(expected(value, super::super::syntax::EVENT_STEP))
+            }
             None | Some("follow") => Ok(StepMode::Follow),
             Some(s) => self
                 .musical(s)

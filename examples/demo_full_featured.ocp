@@ -127,239 +127,307 @@
 
 @clip brass_chorus_hits | color: "#ffcc00"
   - brass | preset: brass_stab, vol: -5dB, pan: 0.05, routes: [master, mix_bus: 35%]
-    Bb4 8th ff articulation=marcato // Hit!
-    rest 8th
-    rest q
-    rest h
-    Db5 8th ff articulation=marcato // Punch!
-    rest 8th
-    rest q
-    rest h
-    rest 2w
-    Eb5 8th ff articulation=sforzando // Cresc!
-    rest 8th
-    Db5 8th f
-    rest 8th
-    Bb4 q f articulation=accent
-    rest q
-    rest 2w
-    Bb4 8th ff articulation=marcato
-    rest 8th
-    rest q
-    Db5 8th f articulation=accent v=110
-    rest 8th
-    rest q
+    @0 Bb4 8th ff articulation=marcato // Hit!
+    @0.5 rest 8th
+    @1 rest q
+    @2 rest h
+    @4 Db5 8th ff articulation=marcato // Punch!
+    @4.5 rest 8th
+    @5 rest q
+    @6 rest h
+    @8 rest 2w
+    @16 Eb5 8th ff articulation=sforzando // Cresc!
+    @16.5 rest 8th
+    @17 Db5 8th f
+    @17.5 rest 8th
+    @18 Bb4 q f articulation=accent
+    @19 rest q
+    @20 rest 2w
+    @28 Bb4 8th ff articulation=marcato
+    @28.5 rest 8th
+    @29 rest q
+    @30 Db5 8th f articulation=accent v=110
+    @30.5 rest 8th
+    @31 rest q
     // The final note starts at the exclusive end. Extend the placement to hear it.
-    Eb5 h ff articulation=sustained // Finale. Vibrato at 5 Hz, 20 cents after 0.3 s.
-    rest h
+    @32 Eb5 h ff articulation=sustained // Finale. Vibrato at 5 Hz, 20 cents after 0.3 s.
+    @34 rest h
+
+@clip intro_pad
+  - pad | preset: lush_pad, vol: -4dB, routes: [master, mix_bus: 55%]
+    @0 Bb3 w mp articulation=sustained
+    @4 Db4 w mp // Dynamics from mp to mf.
+    @8 Eb4 w mf articulation=sustained // Vibrato at 4 Hz, 15 cents after 0.5 s.
+    @12 F4 w mf
+    @16 F4 w f articulation=sustained
+    @20 Eb4 w mf // Dynamics from f to mf.
+    @24 Db4 w mp // Dynamics from mf to mp.
+
+@clip verse_pad
+  - pad | preset: lush_pad, vol: -4dB, routes: [master, mix_bus: 55%]
+    @0 Bb3 w mf articulation=sustained
+    @4 Db4 w mf
+    @8 Eb4 w f // Dynamics from mf to f.
+    @12 F4 w f
+    @16 Bb3 w mf
+    @20 Db4 w mf
+    @24 Eb4 w f
+    @28 F4 w mf // Dynamics from f to mf.
+
+@clip chord_pad
+  - pad | preset: lush_pad, vol: -4dB, routes: [master, mix_bus: 55%]
+    @0 Bb3 h mf articulation=sustained
+    @0 Db4 h mf
+    @0 F4 h mf
+    @2 Eb4 h mf articulation=sustained
+    @2 Gb4 h mf
+    @2 Bb4 h mf
+    @4 F4 h f articulation=sustained
+    @4 Ab4 h f
+    @4 C5 h f
+    @6 Gb4 h f
+    @6 Bb4 h f
+    @6 Db5 h f
+    @8 Eb4 h f articulation=sustained
+    @8 Gb4 h f
+    @8 Bb4 h f
+    @10 Db4 h mf
+    @10 F4 h mf
+    @10 Ab4 h mf
+    @12 Bb3 w mf articulation=sustained
+    @12 Db4 w mf
+    @12 F4 w mf
+
+@clip intro_arp
+  - lead | preset: aggressive_lead, vol: -6dB, pan: 0.15, routes: [master, mix_bus: 40%]
+    @0 Bb4 8th mf articulation=staccato
+    @0.5 Db5 8th mf articulation=staccato
+    @1 F5 8th f articulation=accent
+    @1.5 Db5 8th mf
+    @2 Bb4 8th mf articulation=staccato
+    @2.5 F5 8th f
+    @3 Db5 8th mf
+    @3.5 Bb4 8th mf
+    @4 Bb4 8th mf articulation=staccato
+    @4.5 Eb5 8th mf
+    @5 Gb5 8th f articulation=accent // Vibrato at 6 Hz, 25 cents from attack.
+    @5.5 Eb5 8th mf
+    @6 Bb4 8th mf
+    @6.5 Gb5 8th f
+    @7 Eb5 8th mf articulation=staccato
+    @7.5 Bb4 8th mf
+    @8 F4 8th mf articulation=staccato
+    @8.5 Ab4 8th mf
+    @9 Db5 8th f articulation=accent
+    @9.5 Ab4 8th mf
+    @10 F4 8th mf
+    @10.5 Db5 8th f
+    @11 Ab4 8th mf articulation=staccato
+    @11.5 F4 8th mf
+    @12 Eb4 8th mp
+    @12.5 Gb4 8th mp
+    @13 Bb4 8th mf
+    @13.5 Eb5 8th mf articulation=accent
+    @14 Gb4 8th mp
+    @14.5 Bb4 8th mf
+    @15 Eb5 q f articulation=legato // Dynamics from mp to f.
+
+@clip chorus_lead
+  - lead | preset: aggressive_lead, vol: -6dB, pan: 0.15, routes: [master, mix_bus: 40%]
+    @0 Bb5 q. ff articulation=accent // Vibrato at 5.5 Hz, 30 cents after 0.15 s.
+    @1.5 Ab5 8th f
+    @2 Gb5 q f articulation=legato
+    @3 F5 q mf
+    @4 Eb5 h. f // Dynamics from f to mf.
+    @7 Db5 q mf articulation=legato
+    @8 Bb4 h mf // Vibrato at 5 Hz, 20 cents from attack.
+    @10 Db5 32nd f // Grace note
+    @10.125 rest 32nd
+    @10.25 Db5 q f
+    @11.25 Eb5 q f articulation=accent
+    @12.25 F5 w ff // Dynamics from f to ff. Vibrato at 6 Hz, 35 cents after 0.2 s.
+    @16.25 Gb5 q ff articulation=marcato
+    @17.25 F5 q f articulation=legato
+    @18.25 Eb5 q f
+    @19.25 Db5 q mf
+    @20.25 Bb4 h mf // Dynamics from f to mf.
+    @22.25 rest h
+    @24.25 F5 q. f articulation=accent
+    @25.75 Eb5 8th mf
+    @26.25 Db5 q mf articulation=legato
+    @27.25 Bb4 q mp
+    @28.25 Db5 q~h f articulation=sustained // Dynamics from mf to f.
+
+@clip surge_melody
+  - surge_synth | preset: surge_lead, vol: -8dB, pan: -0.2, routes: [master, mix_bus: 30%]
+    @0 Bb4 8th f articulation=staccato
+    @0.5 rest 8th
+    @1 Db5 8th f articulation=staccato
+    @1.5 rest 8th
+    @2 Eb5 q ff articulation=accent
+    @3 F5 q. ff
+    @4.5 Eb5 8th mf
+    @5 Db5 q mf articulation=legato
+    @6 Bb4 q mp
+    @7 C5 q~h mf // Vibrato at 5 Hz, 25 cents from attack.
+    @10 Db5 h mf articulation=legato
+    @12 Bb4 w f
+    @16 Db5 8th f articulation=staccato
+    @16.5 rest 8th
+    @17 Eb5 8th f articulation=staccato
+    @17.5 rest 8th
+    @18 F5 q ff
+    @19 Gb5 q. ff
+    @20.5 F5 8th mf
+    @21 Eb5 q mf
+    @22 Db5 q mp
+    @23 Eb5 q5:4 f // Vibrato at 5.5 Hz, 30 cents from attack.
+    @23.8 F5 q5:4 f
+    @24.6 Gb5 q5:4 f articulation=accent
+    @25.4 Db5 q5:4 mf
+    @26.2 Eb5 h f
+    @28.2 Bb4 h. mf
+
+@clip verse_bass
+  - bass | preset: punchy_bass, vol: -2.7dB, routes: [master, drum_bus: 70%]
+    @0 Bb1 8th f articulation=staccato
+    @0.5 rest 8th
+    @1 Bb1 8th mf
+    @1.5 rest 8th
+    @2 Bb1 q f articulation=accent
+    @3 Db2 8th f articulation=staccato
+    @3.5 rest 8th
+    @4 Db2 8th mf
+    @4.5 rest 8th
+    @5 Db2 q f
+    @6 Eb2 8th f articulation=staccato
+    @6.5 rest 8th
+    @7 Eb2 q mf
+    @8 F2 q f articulation=legato
+    @9 Gb2 h f articulation=accent
+    @11 F2 h mf articulation=legato
+    @13 Bb1 8th f articulation=staccato v=100
+    @13.5 rest 8th
+    @14 Bb1 8th mf
+    @14.5 rest 8th
+    @15 Bb1 q f
+    @16 Db2 q f articulation=staccato
+    @17 rest q
+    @18 Eb2 q f
+    @19 rest q
+    @20 F2 8th f articulation=staccato
+    @20.5 rest 8th
+    @21 F2 q mf
+    @22 Eb2 q mf articulation=legato
+    @23 Db2 h~q f
+    @26 Bb1 h f articulation=accent
+
+@clip chorus_bass
+  - bass | preset: punchy_bass, vol: -2.7dB, routes: [master, drum_bus: 70%]
+    @0 Bb1 q ff articulation=accent
+    @1 rest 8th
+    @1.5 Bb1 8th f
+    @2 Bb1 q ff
+    @3 Bb2 q f articulation=staccato
+    @4 Db2 q ff articulation=accent
+    @5 rest 8th
+    @5.5 Db2 8th f
+    @6 Db2 q ff
+    @7 Db2 q f
+    @8 Eb2 q ff articulation=accent
+    @9 rest 8th
+    @9.5 Eb2 8th f
+    @10 F2 q ff articulation=legato
+    @11 Gb2 q f
+    @12 F2 h ff articulation=accent
+    @14 Eb2 h f articulation=legato
+    @16 Bb1 q ff articulation=accent
+    @17 rest 8th
+    @17.5 Bb1 8th f
+    @18 Bb1 q ff
+    @19 Bb2 q f articulation=staccato v=115
+    @20 Db2 q ff
+    @21 Eb2 q ff articulation=legato
+    @22 F2 h ff
+    @24 Gb2 q ff articulation=accent
+    @25 F2 q f
+    @26 rest q
+    @27 Db2 q mf
+    @28 Bb1 w ff articulation=accent
+
+@clip passing
+  - bass | preset: punchy_bass, vol: -2.7dB, routes: [master, drum_bus: 70%]
+    @0 Eb2 q f articulation=legato
+
+@clip chorus_fill
+  - drums | preset: tight_drums, ch: 10, vol: -1dB, routes: [master, drum_bus: 85%, clip(chorus_bass).bass.out(main).fx(duck).sidechain1, clip(chorus_bass).bass.out(main).fx(pump).sidechain1]
+    @0 D2 16th f
+    @0.5 D2 16th mf
+    @1 D3 16th f
+    @1.5 D3 16th mf
+    @2 A2 16th f articulation=accent
+    @2.5 A2 16th f
+    @3 F2 16th ff articulation=accent
+    @3.5 C2 16th ff
+    @3 C#3 16th ff
+
+@clip verse_gtr
+  - guitar | preset: clean_guitar, vol: -8dB, pan: -0.25, routes: [master, mix_bus: 15%]
+    @0 Bb3 8th mp articulation=palm_mute
+    @0.5 Bb3 8th mp articulation=palm_mute
+    @1 Bb3 q mf
+    @2 Db4 8th mp articulation=palm_mute
+    @2.5 Db4 8th mp articulation=palm_mute
+    @3 Db4 q mf
+    @4 Eb4 8th mp articulation=palm_mute
+    @4.5 Eb4 8th mp articulation=palm_mute
+    @5 Eb4 q mf
+    @6 F4 8th mp articulation=palm_mute
+    @6.5 F4 8th mp articulation=palm_mute
+    @7 F4 q mf articulation=legato
+    @8 Gb4 h mf // Dynamics from mf to mp.
+    @10 F4 h mp articulation=legato
+    @12 Eb4 w mp // Dynamics from mp to pp.
+    @16 rest 2w
+
+@clip verse_keys
+  - keys | preset: lofi_keys, vol: -12dB, pan: 0.2
+    @0 Bb3 q mp
+    @1 Db4 q mp articulation=legato
+    @2 Eb4 h mf
+    @4 F4 q mf
+    @5 Eb4 q mp articulation=legato
+    @6 Db4 h mp
+    @8 Bb3 q mp
+    @9 Db4 q mp
+    @10 F4 h mf // Dynamics from mp to mf.
+    @12 Eb4 w mp // Dynamics from mf to mp.
+    @16 rest w
+    @20 rest w
+    @24 Bb3 q mp
+    @25 Db4 q mp articulation=legato
+    @26 Eb4 h mf
+    @28 Db4 q~h p // Dynamics from mp to p.
 
 @track "pad"
-  @clip intro_pad [1:1 - 9:1]
-    - pad | preset: lush_pad, vol: -4dB, routes: [master, mix_bus: 55%]
-      Bb3 w mp articulation=sustained
-      Db4 w mp // Dynamics from mp to mf.
-      Eb4 w mf articulation=sustained // Vibrato at 4 Hz, 15 cents after 0.5 s.
-      F4 w mf
-      F4 w f articulation=sustained
-      Eb4 w mf // Dynamics from f to mf.
-      Db4 w mp // Dynamics from mf to mp.
-  @clip verse_pad [9:1 - 17:1]
-    - pad | preset: lush_pad, vol: -4dB, routes: [master, mix_bus: 55%]
-      Bb3 w mf articulation=sustained
-      Db4 w mf
-      Eb4 w f // Dynamics from mf to f.
-      F4 w f
-      Bb3 w mf
-      Db4 w mf
-      Eb4 w f
-      F4 w mf // Dynamics from f to mf.
+  clip: intro_pad [1:1 - 9:1]
+  clip: verse_pad [9:1 - 17:1]
   // Seven triads enter two quarters apart. Each position counts from the clip start.
-  @clip chord_pad [17:1 - 25:1]
-    - pad | preset: lush_pad, vol: -4dB, routes: [master, mix_bus: 55%]
-      @0 Bb3 h mf articulation=sustained
-      @0 Db4 h mf
-      @0 F4 h mf
-      @2 Eb4 h mf articulation=sustained
-      @2 Gb4 h mf
-      @2 Bb4 h mf
-      @4 F4 h f articulation=sustained
-      @4 Ab4 h f
-      @4 C5 h f
-      @6 Gb4 h f
-      @6 Bb4 h f
-      @6 Db5 h f
-      @8 Eb4 h f articulation=sustained
-      @8 Gb4 h f
-      @8 Bb4 h f
-      @10 Db4 h mf
-      @10 F4 h mf
-      @10 Ab4 h mf
-      @12 Bb3 w mf articulation=sustained
-      @12 Db4 w mf
-      @12 F4 w mf
+  clip: chord_pad [17:1 - 25:1]
 
 @track "lead"
-  @clip intro_arp [5:1 - 9:1]
-    - lead | preset: aggressive_lead, vol: -6dB, pan: 0.15, routes: [master, mix_bus: 40%]
-      Bb4 8th mf articulation=staccato
-      Db5 8th mf articulation=staccato
-      F5 8th f articulation=accent
-      Db5 8th mf
-      Bb4 8th mf articulation=staccato
-      F5 8th f
-      Db5 8th mf
-      Bb4 8th mf
-      Bb4 8th mf articulation=staccato
-      Eb5 8th mf
-      Gb5 8th f articulation=accent // Vibrato at 6 Hz, 25 cents from attack.
-      Eb5 8th mf
-      Bb4 8th mf
-      Gb5 8th f
-      Eb5 8th mf articulation=staccato
-      Bb4 8th mf
-      F4 8th mf articulation=staccato
-      Ab4 8th mf
-      Db5 8th f articulation=accent
-      Ab4 8th mf
-      F4 8th mf
-      Db5 8th f
-      Ab4 8th mf articulation=staccato
-      F4 8th mf
-      Eb4 8th mp
-      Gb4 8th mp
-      Bb4 8th mf
-      Eb5 8th mf articulation=accent
-      Gb4 8th mp
-      Bb4 8th mf
-      Eb5 q f articulation=legato // Dynamics from mp to f.
-  @clip chorus_lead [17:1 - 25:1]
-    - lead | preset: aggressive_lead, vol: -6dB, pan: 0.15, routes: [master, mix_bus: 40%]
-      Bb5 q. ff articulation=accent // Vibrato at 5.5 Hz, 30 cents after 0.15 s.
-      Ab5 8th f
-      Gb5 q f articulation=legato
-      F5 q mf
-      Eb5 h. f // Dynamics from f to mf.
-      Db5 q mf articulation=legato
-      Bb4 h mf // Vibrato at 5 Hz, 20 cents from attack.
-      Db5 32nd f // Grace note
-      rest 32nd
-      Db5 q f
-      Eb5 q f articulation=accent
-      F5 w ff // Dynamics from f to ff. Vibrato at 6 Hz, 35 cents after 0.2 s.
-      Gb5 q ff articulation=marcato
-      F5 q f articulation=legato
-      Eb5 q f
-      Db5 q mf
-      Bb4 h mf // Dynamics from f to mf.
-      rest h
-      F5 q. f articulation=accent
-      Eb5 8th mf
-      Db5 q mf articulation=legato
-      Bb4 q mp
-      Db5 q~h f articulation=sustained // Dynamics from mf to f.
+  clip: intro_arp [5:1 - 9:1]
+  clip: chorus_lead [17:1 - 25:1]
 
 @track "surge_synth"
-  @clip surge_melody [17:1 - 25:1]
-    - surge_synth | preset: surge_lead, vol: -8dB, pan: -0.2, routes: [master, mix_bus: 30%]
-      Bb4 8th f articulation=staccato
-      rest 8th
-      Db5 8th f articulation=staccato
-      rest 8th
-      Eb5 q ff articulation=accent
-      F5 q. ff
-      Eb5 8th mf
-      Db5 q mf articulation=legato
-      Bb4 q mp
-      C5 q~h mf // Vibrato at 5 Hz, 25 cents from attack.
-      Db5 h mf articulation=legato
-      Bb4 w f
-      Db5 8th f articulation=staccato
-      rest 8th
-      Eb5 8th f articulation=staccato
-      rest 8th
-      F5 q ff
-      Gb5 q. ff
-      F5 8th mf
-      Eb5 q mf
-      Db5 q mp
-      Eb5 q5:4 f // Vibrato at 5.5 Hz, 30 cents from attack.
-      F5 q5:4 f
-      Gb5 q5:4 f articulation=accent
-      Db5 q5:4 mf
-      Eb5 h f
-      Bb4 h. mf
+  clip: surge_melody [17:1 - 25:1]
 
 @track "bass"
-  @clip verse_bass [9:1 - 17:1]
-    - bass | preset: punchy_bass, vol: -2.7dB, routes: [master, drum_bus: 70%]
-      Bb1 8th f articulation=staccato
-      rest 8th
-      Bb1 8th mf
-      rest 8th
-      Bb1 q f articulation=accent
-      Db2 8th f articulation=staccato
-      rest 8th
-      Db2 8th mf
-      rest 8th
-      Db2 q f
-      Eb2 8th f articulation=staccato
-      rest 8th
-      Eb2 q mf
-      F2 q f articulation=legato
-      Gb2 h f articulation=accent
-      F2 h mf articulation=legato
-      Bb1 8th f articulation=staccato v=100
-      rest 8th
-      Bb1 8th mf
-      rest 8th
-      Bb1 q f
-      Db2 q f articulation=staccato
-      rest q
-      Eb2 q f
-      rest q
-      F2 8th f articulation=staccato
-      rest 8th
-      F2 q mf
-      Eb2 q mf articulation=legato
-      Db2 h~q f
-      Bb1 h f articulation=accent
-  @clip chorus_bass [17:1 - 25:1]
-    - bass | preset: punchy_bass, vol: -2.7dB, routes: [master, drum_bus: 70%]
-      Bb1 q ff articulation=accent
-      rest 8th
-      Bb1 8th f
-      Bb1 q ff
-      Bb2 q f articulation=staccato
-      Db2 q ff articulation=accent
-      rest 8th
-      Db2 8th f
-      Db2 q ff
-      Db2 q f
-      Eb2 q ff articulation=accent
-      rest 8th
-      Eb2 8th f
-      F2 q ff articulation=legato
-      Gb2 q f
-      F2 h ff articulation=accent
-      Eb2 h f articulation=legato
-      Bb1 q ff articulation=accent
-      rest 8th
-      Bb1 8th f
-      Bb1 q ff
-      Bb2 q f articulation=staccato v=115
-      Db2 q ff
-      Eb2 q ff articulation=legato
-      F2 h ff
-      Gb2 q ff articulation=accent
-      F2 q f
-      rest q
-      Db2 q mf
-      Bb1 w ff articulation=accent
+  clip: verse_bass [9:1 - 17:1]
+  clip: chorus_bass [17:1 - 25:1]
 
   // Unmute the optional passing note to fill the rest on beat three.
-  @clip passing [23:3 - 23:4], mute
-    - bass | preset: punchy_bass, vol: -2.7dB, routes: [master, drum_bus: 70%]
-      Eb2 q f articulation=legato
+  clip: passing [23:3 - 23:4], mute
 
 @track "drums"
   clip: drums_verse_beat [9:1 - 10:1]
@@ -377,60 +445,16 @@
   clip: drums_chorus_beat [21:1 - 22:1]
   clip: drums_chorus_beat [22:1 - 23:1]
   clip: drums_chorus_beat [23:1 - 24:1]
-  @clip chorus_fill [24:1 - 25:1]
-    - drums | preset: tight_drums, ch: 10, vol: -1dB, routes: [master, drum_bus: 85%, clip(chorus_bass).bass.out(main).fx(duck).sidechain1, clip(chorus_bass).bass.out(main).fx(pump).sidechain1]
-      @0 D2 16th f
-      @0.5 D2 16th mf
-      @1 D3 16th f
-      @1.5 D3 16th mf
-      @2 A2 16th f articulation=accent
-      @2.5 A2 16th f
-      @3 F2 16th ff articulation=accent
-      @3.5 C2 16th ff
-      @3 C#3 16th ff
+  clip: chorus_fill [24:1 - 25:1]
 
 @track "brass"
   clip: brass_chorus_hits [17:1 - 25:1]
 
 @track "guitar"
-  @clip verse_gtr [9:1 - 17:1]
-    - guitar | preset: clean_guitar, vol: -8dB, pan: -0.25, routes: [master, mix_bus: 15%]
-      Bb3 8th mp articulation=palm_mute
-      Bb3 8th mp articulation=palm_mute
-      Bb3 q mf
-      Db4 8th mp articulation=palm_mute
-      Db4 8th mp articulation=palm_mute
-      Db4 q mf
-      Eb4 8th mp articulation=palm_mute
-      Eb4 8th mp articulation=palm_mute
-      Eb4 q mf
-      F4 8th mp articulation=palm_mute
-      F4 8th mp articulation=palm_mute
-      F4 q mf articulation=legato
-      Gb4 h mf // Dynamics from mf to mp.
-      F4 h mp articulation=legato
-      Eb4 w mp // Dynamics from mp to pp.
-      rest 2w
+  clip: verse_gtr [9:1 - 17:1]
 
 @track "keys"
-  @clip verse_keys [9:1 - 17:1]
-    - keys | preset: lofi_keys, vol: -12dB, pan: 0.2
-      Bb3 q mp
-      Db4 q mp articulation=legato
-      Eb4 h mf
-      F4 q mf
-      Eb4 q mp articulation=legato
-      Db4 h mp
-      Bb3 q mp
-      Db4 q mp
-      F4 h mf // Dynamics from mp to mf.
-      Eb4 w mp // Dynamics from mf to mp.
-      rest w
-      rest w
-      Bb3 q mp
-      Db4 q mp articulation=legato
-      Eb4 h mf
-      Db4 q~h p // Dynamics from mp to p.
+  clip: verse_keys [9:1 - 17:1]
 
 @bus mix_bus
   routes: [master]

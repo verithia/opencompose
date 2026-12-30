@@ -16,7 +16,7 @@ fn lower(body: &str) -> Project {
 #[test]
 fn nonadjacent_uses_keep_independent_sources_across_rows() {
     let doc = authored::parse(&format!(
-        "{SOURCE}@clip a\n  - voice | preset: p\n    C4 q\n@clip b\n  - voice | preset: p\n    G4 q\n@track one\n  clip: a [0 - 1]\n  clip: b [1 - 2]\n@track two\n  clip: a [2 - 3]"
+        "{SOURCE}@clip a\n  - voice | preset: p\n    @0 C4 q\n@clip b\n  - voice | preset: p\n    @0 G4 q\n@track one\n  clip: a [0 - 1]\n  clip: b [1 - 2]\n@track two\n  clip: a [2 - 3]"
     ))
     .unwrap();
     let score = doc.lower().unwrap();
@@ -69,7 +69,7 @@ fn nonadjacent_uses_keep_independent_sources_across_rows() {
 
 #[test]
 fn moving_between_rows_keeps_note_ownership_and_channel_setup() {
-    let mut doc=authored::parse(&format!("{SOURCE}@clip a\n  - x | preset: p\n    C4 q\n    D4 q ch=2\n    E4 q\n@track one\n  clip: a [0 - 3], x2\n@track two")).unwrap();
+    let mut doc=authored::parse(&format!("{SOURCE}@clip a\n  - x | preset: p\n    @0 C4 q\n    @1 D4 q ch=2\n    @2 E4 q\n@track one\n  clip: a [0 - 3], x2\n@track two")).unwrap();
     let events = |p: &authored::Project| {
         try_interpret(&p.lower().unwrap(), &InterpretSettings::default()).unwrap()
     };
@@ -214,13 +214,13 @@ fn source_and_bus_routes_tap_the_right_processing_stage() {
                 )
             };
             let pcm = render(&lower(&format!(
-                "{preset}\n{bus}@clip a\n  - voice | preset: p, {mix}\n    A4 q\n@track row\n  clip: a [0 - 1]"
+                "{preset}\n{bus}@clip a\n  - voice | preset: p, {mix}\n    @0 A4 q\n@track row\n  clip: a [0 - 1]"
             )));
             assert_eq!(energy(&pcm, 0), 0.0);
             energy(&pcm, 1)
         };
         let dry = render(&lower(
-            "@clip a\n  - voice | preset: p\n    A4 q\n@track row\n  clip: a [0 - 1]",
+            "@clip a\n  - voice | preset: p\n    @0 A4 q\n@track row\n  clip: a [0 - 1]",
         ));
         let reference = energy(&dry, 1);
         assert!(reference > 0.001);
@@ -240,7 +240,7 @@ fn source_and_bus_routes_tap_the_right_processing_stage() {
 fn external_key_controls_only_the_detector() {
     let run = |owner: &str, send: &str, target: &str, note: &str, level: &str| {
         let score = lower(&format!(
-            "{owner}\n  effects:\n    - duck | compression: threshold=-40dB, ratio=10:1, attack=0.1ms, release=100ms, knee=0dB, makeup=0dB, mix=100%\n@clip a\n  - key | preset: p, routes: [{target}.fx(duck).sidechain1: {level}]\n    D3 q\n  - program | preset: p, routes: [{send}]\n    {note} q\n@track row\n  clip: a [0 - 1]"
+            "{owner}\n  effects:\n    - duck | compression: threshold=-40dB, ratio=10:1, attack=0.1ms, release=100ms, knee=0dB, makeup=0dB, mix=100%\n@clip a\n  - key | preset: p, routes: [{target}.fx(duck).sidechain1: {level}]\n    @0 D3 q\n  - program | preset: p, routes: [{send}]\n    @0 {note} q\n@track row\n  clip: a [0 - 1]"
         ));
         energy(&render(&score), 0)
     };
@@ -260,7 +260,7 @@ fn external_key_controls_only_the_detector() {
 #[test]
 fn crossing_legato_releases_before_reentry_without_shortening_interior_legato() {
     let score = lower(
-        "@clip a\n  - x | preset: p\n    C4 q articulation=legato\n    D4 h articulation=legato\n@track row\n  clip: a [0 - 2], x2",
+        "@clip a\n  - x | preset: p\n    @0 C4 q articulation=legato\n    @1 D4 h articulation=legato\n@track row\n  clip: a [0 - 2], x2",
     );
     let events = try_interpret(
         &score,
@@ -296,10 +296,26 @@ fn crossing_legato_releases_before_reentry_without_shortening_interior_legato() 
 #[test]
 fn cross_row_bus_effect_holds_until_the_next_lane_then_restores_base() {
     let dry = render(&lower(
-        "@clip tone\n  - voice | preset: p\n    A4 w\n@track row\n  clip: tone [0 - 4]",
+        "@clip tone\n  - voice | preset: p\n    @0 A4 w\n@track row\n  clip: tone [0 - 4]",
     ));
     let actual = render(&lower(
-        "@bus mix\n  effects:\n    - shape | gain: factor=1\n@clip tone\n  - voice | preset: p, routes: [mix]\n    A4 w\n@clip a | automation: bus(mix).fx(shape).factor, hold\n  @0 0.5\n  @1 0.5\n@clip b | automation: bus(mix).fx1.factor\n  @0 0.25\n  @1 0.25\n@track controls\n  clip: b [2 - 3]\n  clip: a [0 - 1]\n@track row\n  clip: tone [0 - 4]",
+        r#"@bus mix
+  effects:
+    - shape | gain: factor=1
+@clip tone
+  - voice | preset: p, routes: [mix]
+    @0 A4 w
+@clip a | automation: bus(mix).fx(shape).factor, hold
+  @0 0.5
+  @1 0.5
+@clip b | automation: bus(mix).fx1.factor
+  @0 0.25
+  @1 0.25
+@track controls
+  clip: b [2 - 3]
+  clip: a [0 - 1]
+@track row
+  clip: tone [0 - 4]"#,
     ));
     for (beat, factor) in [0.5, 0.5, 0.25, 1.0].into_iter().enumerate() {
         let start = beat * 48000 + 1000;
@@ -311,7 +327,19 @@ fn cross_row_bus_effect_holds_until_the_next_lane_then_restores_base() {
 #[test]
 fn pitch_lanes_enter_at_their_placement_and_release_once_after_takeover() {
     let score = lower(
-        "@clip a\n  - voice | preset: p\n    A4 w\n@clip up | automation: clip(a).voice.pitch_bend\n  @0 1st curve=stairs\n  @1 2st\n@clip down | automation: clip(a).voice.pitch_bend\n  @0 -1st\n  @1 -1st\n@track row\n  clip: a [0 - 4]\n  clip: up [1 - 2]\n  clip: down [2 - 3]",
+        r#"@clip a
+  - voice | preset: p
+    @0 A4 w
+@clip up | automation: clip(a).voice.pitch_bend
+  @0 1st curve=stairs
+  @1 2st
+@clip down | automation: clip(a).voice.pitch_bend
+  @0 -1st
+  @1 -1st
+@track row
+  clip: a [0 - 4]
+  clip: up [1 - 2]
+  clip: down [2 - 3]"#,
     );
     let events = try_interpret(
         &score,
@@ -335,10 +363,21 @@ fn pitch_lanes_enter_at_their_placement_and_release_once_after_takeover() {
 #[test]
 fn a_pre_fader_branch_bypasses_automated_gain() {
     let dry = render(&lower(
-        "@clip tone\n  - voice | preset: p\n    A4 q\n@track row\n  clip: tone [0 - 1]",
+        "@clip tone\n  - voice | preset: p\n    @0 A4 q\n@track row\n  clip: tone [0 - 1]",
     ));
     let actual = render(&lower(
-        "@bus mix | routes: [master: {tap: pre, pan: -1}, out: {tap: post, pan: 1}]\n@bus out\n@clip tone\n  - voice | preset: p, routes: [mix]\n    A4 q\n@clip a | automation: bus(mix).vol\n  @0 25%\n  @1 25%\n@track controls\n  clip: a [0 - 1]\n@track row\n  clip: tone [0 - 1]",
+        r#"@bus mix | routes: [master: {tap: pre, pan: -1}, out: {tap: post, pan: 1}]
+@bus out
+@clip tone
+  - voice | preset: p, routes: [mix]
+    @0 A4 q
+@clip a | automation: bus(mix).vol
+  @0 25%
+  @1 25%
+@track controls
+  clip: a [0 - 1]
+@track row
+  clip: tone [0 - 1]"#,
     ));
     for (channel, factor) in [1.0, 0.25].into_iter().enumerate() {
         let r = 1000..24000;
@@ -350,7 +389,7 @@ fn a_pre_fader_branch_bypasses_automated_gain() {
 #[test]
 fn legato_extension_alone_cannot_cross_a_pass_boundary() {
     let score = lower(
-        "@clip a\n  - x | preset: p\n    C4 q articulation=legato\n@track row\n  clip: a [0 - 1.03125q], x2",
+        "@clip a\n  - x | preset: p\n    @0 C4 q articulation=legato\n@track row\n  clip: a [0 - 1.03125q], x2",
     );
     let notes = try_interpret(
         &score,
@@ -382,7 +421,15 @@ fn stepped_patch_slip_chases_previous_value_only_up_to_the_next_anchor() {
         ("3q", 3, vec![(48000, 2.)]),
     ] {
         let score = lower(&format!(
-            "@clip a\n  - x | preset: p\n    A4 w\n@clip lane | automation: clip(a).x.filter.model\n  @0 1 curve=stairs\n  @2 2\n@track t\n  clip: a [0 - {end}]\n  clip: lane [2 - {end}], offset: {offset}"
+            r#"@clip a
+  - x | preset: p
+    @0 A4 w
+@clip lane | automation: clip(a).x.filter.model
+  @0 1 curve=stairs
+  @2 2
+@track t
+  clip: a [0 - {end}]
+  clip: lane [2 - {end}], offset: {offset}"#
         ));
         let msg = try_interpret(
             &score,
@@ -412,7 +459,7 @@ fn stepped_patch_slip_chases_previous_value_only_up_to_the_next_anchor() {
 #[test]
 fn adjacent_occurrences_reuse_one_key_after_a_real_release() {
     let score = lower(
-        "@clip a\n  - x | preset: p\n    A4 h\n@track t\n  clip: a [0 - 2]\n  clip: a [2 - 4]",
+        "@clip a\n  - x | preset: p\n    @0 A4 h\n@track t\n  clip: a [0 - 2]\n  clip: a [2 - 4]",
     );
     let events = try_interpret(
         &score,
@@ -438,7 +485,7 @@ fn adjacent_occurrences_reuse_one_key_after_a_real_release() {
 #[test]
 fn inactive_detector_has_no_audible_key_even_with_a_same_named_bus() {
     let score = lower(
-        "  effects:\n    - duck | compression: ratio=4:1\n@bus \"clip.idle.x\"\n  effects:\n    - duck | compression: ratio=4:1\n@clip idle\n  - x | preset: p\n    C4 q\n@clip other\n  - x | preset: p\n    D4 q\n@bus keys | routes: [clip(idle).x.out(main).fx(duck).sidechain1, clip(other).x.out(main).fx(duck).sidechain1]\n@clip src\n  - key | preset: p, routes: [keys]\n    A4 q\n@track t\n  clip: src [0 - 1]",
+        "  effects:\n    - duck | compression: ratio=4:1\n@bus \"clip.idle.x\"\n  effects:\n    - duck | compression: ratio=4:1\n@clip idle\n  - x | preset: p\n    @0 C4 q\n@clip other\n  - x | preset: p\n    @0 D4 q\n@bus keys | routes: [clip(idle).x.out(main).fx(duck).sidechain1, clip(other).x.out(main).fx(duck).sidechain1]\n@clip src\n  - key | preset: p, routes: [keys]\n    @0 A4 q\n@track t\n  clip: src [0 - 1]",
     );
     let bus = score
         .buses
@@ -470,7 +517,7 @@ fn native_patch_values_percentages_and_resets_reach_the_receiver() {
   params: {filter.model: 1, amp.attack: 0.125, filter.env.amount: 25%}
 @clip a
   - x | preset: p
-    A4 w
+    @0 A4 w
 @clip model | automation: clip(a).x.filter.model
   @0 1 curve=stairs
   @1 2 curve=stairs
@@ -531,7 +578,18 @@ fn native_patch_values_percentages_and_resets_reach_the_receiver() {
 fn a_held_enum_writes_its_terminal_value_unless_another_lane_takes_over() {
     for (next, model) in [("", 2.), ("\n  clip: next [2 - 4]", 3.)] {
         let score = lower(&format!(
-            "@clip a\n  - x | preset: p\n    A4 w\n@clip held | automation: clip(a).x.filter.model, hold\n  @0 1 curve=stairs\n  @2 2\n@clip next | automation: clip(a).x.filter.model\n  @0 3\n  @1 3\n@track t\n  clip: a [0 - 4]\n  clip: held [0 - 2]{next}"
+            r#"@clip a
+  - x | preset: p
+    @0 A4 w
+@clip held | automation: clip(a).x.filter.model, hold
+  @0 1 curve=stairs
+  @2 2
+@clip next | automation: clip(a).x.filter.model
+  @0 3
+  @1 3
+@track t
+  clip: a [0 - 4]
+  clip: held [0 - 2]{next}"#
         ));
         let events = try_interpret(
             &score,
@@ -599,7 +657,7 @@ fn pitch_parameter_units_survive_static_patch_automation_and_reset() {
   params: {osc.b.semitones: 0.1st, osc.a.detune: 0.1st}
 @clip a
   - x | preset: p
-    A4 w
+    @0 A4 w
 @clip pitch | automation: clip(a).x.osc.b.semitones
   @0 0.3st curve=stairs
   @1 20ct
@@ -650,6 +708,86 @@ fn pitch_parameter_units_survive_static_patch_automation_and_reset() {
             assert!(
                 (min + value * span - base * scale).abs() < 1e-10,
                 "{key} {beat} {value}"
+            );
+        }
+    }
+}
+
+#[test]
+fn channel_controls_precede_attacks_and_keep_the_wire_channel() {
+    let score = lower(
+        "@clip a\n  - voice | preset: p, ch: 3\n    @0 cc1 96\n    @0 cc74 12 ch=16\n    @0 pressure 33\n    @0 A3 q\n@track row\n  clip: a [0 - 1]",
+    );
+    let events = try_interpret(&score, &InterpretSettings::default()).unwrap();
+    let controls: Vec<_> = events
+        .iter()
+        .filter_map(|item| match item.event {
+            MidiMessage::ControlChange {
+                controller: cc @ (1 | 74),
+                value,
+                channel,
+            } => Some((channel, cc, value)),
+            MidiMessage::ChannelPressure { channel, pressure } => Some((channel, 0, pressure)),
+            MidiMessage::NoteOn { channel, note, .. } => Some((channel, 255, note)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        controls,
+        [(2, 1, 96), (15, 74, 12), (2, 0, 33), (2, 255, 57)]
+    );
+}
+
+#[cfg(feature = "plugin-host")]
+#[test]
+fn synth_chased_controller_steps_match_explicit_audio_and_do_not_bleed_channels() {
+    for (source, control, center) in [(9, "cc1", 0), (8, "pressure", 0), (28, "cc74", 64)] {
+        let patch=SOURCE.replace("output.loudness_trim_db: 0",&format!("mod.1.source: {source}, mod.1.destination: 1, mod.1.amount: 1, output.loudness_trim_db: 0"));
+        let play = |events: &str, placement: &str| {
+            let doc=authored::parse(&format!("{patch}@clip a\n  - voice | preset: p, ch: 3\n    {events}\n@track row\n  clip: a {placement}")).unwrap();
+            render(&doc.lower().unwrap())
+        };
+        let original = play(
+            &format!("@0 {control} 127\n    @1 A3 h\n    @2 {control} {center}"),
+            "[0 - 2], offset: 1q, x2",
+        );
+        let explicit = play(
+            &format!(
+                "@0 {control} 127\n    @0 A3 h\n    @1 {control} {center}\n    @2 {control} 127\n    @2 A3 h\n    @3 {control} {center}"
+            ),
+            "[0 - 4]",
+        );
+        assert!(
+            original == explicit,
+            "{control} entry or repeat differs from explicit writes"
+        );
+        // Resetting to the patch default on repeat must match a fresh
+        // voice exactly. Coarse zero-crossing counts miss a detuned CC74.
+        assert!(
+            original[12000..36000] == original[108000..132000],
+            "{control} detuned on repeat"
+        );
+        let other = play(&format!("@0 {control} 127 ch=4\n    @0 A3 h"), "[0 - 2]");
+        let base = play("@0 A3 h", "[0 - 2]");
+        assert!(other == base, "{control} changed a different channel");
+        let hz = |data: &[f32], start: usize| {
+            let span = &data[2 * start..2 * (start + 12000)];
+            (2..span.len())
+                .step_by(2)
+                .filter(|&i| span[i - 2] <= 0.0 && span[i] > 0.0)
+                .count() as i32
+                * 4
+        };
+        for start in [6000, 54000] {
+            assert!(
+                (hz(&original, start) - 440).abs() <= 8,
+                "{control} high {}",
+                hz(&original, start)
+            );
+            assert!(
+                (hz(&original, start + 24000) - 220).abs() <= 8,
+                "{control} normal {}",
+                hz(&original, start + 24000)
             );
         }
     }

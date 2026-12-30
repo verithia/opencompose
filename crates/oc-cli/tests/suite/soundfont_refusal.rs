@@ -35,17 +35,19 @@ const BROKEN_KIT: &str = r#"@ocp "0.1.0"
 
 @clip groove
   - drums | preset: kit, ch: 10
-    C2 q ff
-    D2 q f
+    @0 C2 q ff
+    @1 D2 q f
+
+@clip hook
+  - melody | preset: lead
+    @0 C4 q mf
+    @1 E4 q mf
 
 @track drums
   clip: groove [1:1 - 3:1]
 
 @track lead
-  @clip hook [1:1 - 3:1]
-    - melody | preset: lead
-      C4 q mf
-      E4 q mf
+  clip: hook [1:1 - 3:1]
 "#;
 
 const BUILTIN_WITH_PATTERN: &str = r#"@ocp "0.1.0"

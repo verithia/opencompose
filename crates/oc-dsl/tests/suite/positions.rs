@@ -562,7 +562,18 @@ fn parse_warnings_are_located_and_only_authoring_limits_warn() {
 fn decimal_unit_warning_suggestions_preserve_unit_and_round_trip() {
     // End-to-end T1.1/T1.4/T1.5 coverage across authored parser, formatter,
     // diagnostics, and agent edit validation with non-ASCII owners and comments.
-    let source = "@project \"测试\"\n  tempo: 120\n// keep top comment\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@track \"主唱\"\n  @clip \"乐段\" [0 - 4] | step: 0.014w\n    - \"音色\" | preset: p\n      @1q+0.014h C4 0.014h. // keep note comment\n";
+    let source = r#"@project "测试"
+  tempo: 120
+// keep top comment
+@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip "乐段"
+  - "音色" | preset: p
+    @0 rest 0.014w
+    @1q+0.014h C4 0.014h. // keep note comment
+
+@track "主唱"
+  clip: "乐段" [0 - 4]
+"#;
     let parsed = oc_dsl::authored::parse_document(source).expect("parses");
     let snapshot_before = parsed.project.clone();
     let report = oc_dsl::authored::validation::diagnostics(&parsed);
@@ -581,12 +592,12 @@ fn decimal_unit_warning_suggestions_preserve_unit_and_round_trip() {
     assert_eq!(parsed.project, snapshot_before);
 
     // Formatting preserves comments, authored position spelling, and exact
-    // resolved rational values for step and duration.
+    // resolved rational values for rests and notes.
     let formatted =
         oc_dsl::authored::format_preserving_comments(source, Default::default()).expect("formats");
     assert!(formatted.contains("// keep top comment"), "{formatted}");
     assert!(formatted.contains("// keep note comment"), "{formatted}");
-    assert!(formatted.contains("step: 7/125q"), "{formatted}");
+    assert!(formatted.contains("@0 rest 7/125q"), "{formatted}");
     assert!(formatted.contains("@1q+0.014h"), "{formatted}");
     assert!(formatted.contains("21/500q"), "{formatted}");
 

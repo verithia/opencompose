@@ -494,15 +494,19 @@ mod tests {
 @preset Tone | source: builtin, plugin: "builtin.open_synth", bend_range: 12
   params: {osc.a.waveform: 0, osc.a.level: 0.6}
 
+@clip Line
+  - Voice | preset: Tone, vol: -22dB
+    @0 B5 12q v=108
+
+@clip Bend | automation: clip(Line).Voice.pitch_bend
+  @0 -18ct curve=linear
+  @12 499ct
+
 @track Lead
-  @clip Line [0 - 12]
-    - Voice | preset: Tone, vol: -22dB
-      @0 B5 12q v=108
+  clip: Line [0 - 12]
 
 @track Control
-  @clip Bend [0 - 12] | automation: clip(Line).Voice.pitch_bend
-    @0 -18ct curve=linear
-    @12 499ct
+  clip: Bend [0 - 12]
 "#,
         )
         .unwrap();
@@ -546,14 +550,18 @@ mod tests {
             r#"@project "Bend reset"
   tempo: 120
 @preset Tone | source: builtin, plugin: "builtin.open_synth", bend_range: 12
+@clip Line
+  - Voice | preset: Tone
+    @0 C4 8q
+
+@clip Bend | automation: clip(Line).Voice.pitch_bend
+  @0 0ct curve=linear
+  @4 400ct
+
 @track Lead
-  @clip Line [0 - 8]
-    - Voice | preset: Tone
-      @0 C4 8q
+  clip: Line [0 - 8]
 @track Control
-  @clip Bend [0 - 4] | automation: clip(Line).Voice.pitch_bend
-    @0 0ct curve=linear
-    @4 400ct
+  clip: Bend [0 - 4]
 "#,
         )
         .unwrap();
@@ -589,14 +597,18 @@ mod tests {
   tempo: 120
 @preset Tone | source: builtin, plugin: "builtin.open_synth", bend_range: 12
   params: {osc.a.waveform: 0, osc.a.unison: 1, osc.a.detune: 0, osc.a.level: 0.8, osc.b.level: 0, osc.c.level: 0, filter.cutoff: 12000Hz, amp.attack: 0.002s, amp.sustain: 1, amp.release: 0.02s, output.loudness_trim_db: 0}
+@clip Line
+  - Voice | preset: Tone
+    @0 A4 4q v=100
+
+@clip Bend | automation: clip(Line).Voice.pitch_bend
+  @0 0ct curve=linear
+  @4 1200ct
+
 @track Lead
-  @clip Line [0 - 4]
-    - Voice | preset: Tone
-      @0 A4 4q v=100
+  clip: Line [0 - 4]
 @track Control
-  @clip Bend [0 - 4] | automation: clip(Line).Voice.pitch_bend
-    @0 0ct curve=linear
-    @4 1200ct
+  clip: Bend [0 - 4]
 "#,
         )
         .unwrap();
@@ -655,15 +667,19 @@ mod tests {
             r#"@project "MPE continuous bend"
   tempo: 120
 @preset Tone | source: builtin, plugin: "builtin.open_synth", bend_range: 12
+@clip Line
+  - Voice | preset: Tone
+    @0 C4 h bend=100ct
+    @2 E4 h bend=-50ct
+
+@clip Bend | automation: clip(Line).Voice.pitch_bend
+  @0 0ct curve=linear
+  @4 400ct
+
 @track Lead
-  @clip Line [0 - 4]
-    - Voice | preset: Tone
-      @0 C4 h bend=100ct
-      @2 E4 h bend=-50ct
+  clip: Line [0 - 4]
 @track Control
-  @clip Bend [0 - 4] | automation: clip(Line).Voice.pitch_bend
-    @0 0ct curve=linear
-    @4 400ct
+  clip: Bend [0 - 4]
 "#,
         )
         .unwrap();
@@ -714,14 +730,18 @@ mod tests {
             r#"@project "SMF bend ramp"
   tempo: 120
 @preset Tone | source: builtin, plugin: "builtin.open_synth", bend_range: 12
+@clip Line
+  - Voice | preset: Tone
+    @0 C4 w
+
+@clip Bend | automation: clip(Line).Voice.pitch_bend
+  @0 0ct curve=linear
+  @4 400ct
+
 @track Lead
-  @clip Line [0 - 4]
-    - Voice | preset: Tone
-      @0 C4 w
+  clip: Line [0 - 4]
 @track Control
-  @clip Bend [0 - 4] | automation: clip(Line).Voice.pitch_bend
-    @0 0ct curve=linear
-    @4 400ct
+  clip: Bend [0 - 4]
 "#,
         )
         .unwrap();
@@ -859,8 +879,8 @@ mod tests {
                 let source = format!(
                     "@project \"Pitch\"\n{tempo_block}\
                      @preset Tone | source: builtin, plugin: \"builtin.open_synth\", bend_range: 12\n\
-                     @track Lead\n  @clip Line [0 - 4]\n    - Voice | preset: Tone\n      @0 C4 4q\n\
-                     @track Control\n  @clip Bend [0 - 4] | automation: clip(Line).Voice.pitch_bend\n    @0 {start_ct}ct curve=linear\n    @4 {end_ct}ct\n"
+                     @clip Line\n  - Voice | preset: Tone\n    @0 C4 4q\n@track Lead\n  clip: Line [0 - 4]\n\
+                     @clip Bend | automation: clip(Line).Voice.pitch_bend\n  @0 {start_ct}ct curve=linear\n  @4 {end_ct}ct\n@track Control\n  clip: Bend [0 - 4]\n"
                 );
                 let authored = oc_dsl::authored::parse(&source).unwrap();
                 let project = authored.lower().unwrap();
@@ -952,14 +972,18 @@ mod tests {
     @6 120
     @8 150
 @preset Tone | source: builtin, plugin: "builtin.open_synth", bend_range: 12
+@clip Line
+  - Voice | preset: Tone
+    @0 C4 10q
+
+@clip Bend | automation: clip(Line).Voice.pitch_bend
+  @0 0ct curve=linear
+  @6 600ct
+
 @track Lead
-  @clip Line [0 - 10]
-    - Voice | preset: Tone
-      @0 C4 10q
+  clip: Line [0 - 10]
 @track Control
-  @clip Bend [2 - 8] | automation: clip(Line).Voice.pitch_bend
-    @0 0ct curve=linear
-    @6 600ct
+  clip: Bend [2 - 8]
 "#;
         let project = oc_dsl::authored::parse(source).unwrap().lower().unwrap();
         let rate = 48_000u32;
@@ -1015,19 +1039,19 @@ mod tests {
             let source = format!(
                 "@project \"Curves\"\n  tempo: 120\n    @2 60\n\
                  @preset Tone | source: builtin, plugin: \"builtin.open_synth\", bend_range: 12\n\
-                 @track Lead\n  @clip Line [0 - 4]\n    - Voice | preset: Tone\n      @0 C4 4q\n\
-                 @track Control\n  @clip Bend [0 - 4] | automation: clip(Line).Voice.pitch_bend\n{body}"
+                 @clip Line\n  - Voice | preset: Tone\n    @0 C4 4q\n@track Lead\n  clip: Line [0 - 4]\n\
+                 @clip Bend | automation: clip(Line).Voice.pitch_bend\n{body}@track Control\n  clip: Bend [0 - 4]\n"
             );
             oc_dsl::authored::parse(&source).unwrap().lower().unwrap()
         };
 
         // Positive vs negative exponential curvature must bow in opposite
         // directions relative to linear while playback, DSL, and SMF agree.
-        let exp_pos = build("    @0 0ct curve=exponential curvature=6\n    @4 600ct\n");
-        let exp_neg = build("    @0 0ct curve=exponential curvature=-6\n    @4 600ct\n");
-        let smooth = build("    @0 0ct curve=smooth tension=0.8\n    @4 600ct\n");
-        let half_sine = build("    @0 0ct curve=half_sine\n    @4 600ct\n");
-        let bezier_hook = build("    @0 0ct curve=bezier(0.2, 1.0, 0.8, 0.0)\n    @4 600ct\n");
+        let exp_pos = build("  @0 0ct curve=exponential curvature=6\n  @4 600ct\n");
+        let exp_neg = build("  @0 0ct curve=exponential curvature=-6\n  @4 600ct\n");
+        let smooth = build("  @0 0ct curve=smooth tension=0.8\n  @4 600ct\n");
+        let half_sine = build("  @0 0ct curve=half_sine\n  @4 600ct\n");
+        let bezier_hook = build("  @0 0ct curve=bezier(0.2, 1.0, 0.8, 0.0)\n  @4 600ct\n");
 
         let pos_2q = dsl_pitch_at(&exp_pos, 2.0, 48_000);
         let neg_2q = dsl_pitch_at(&exp_neg, 2.0, 48_000);
@@ -1141,10 +1165,12 @@ mod tests {
 @clip Ramp | automation: clip(Line).Voice.pitch_bend
   @0 0ct curve=linear
   @5 1000ct
+@clip Line
+  - Voice | preset: Tone
+    @0 A4 8q v=100
+
 @track Lead
-  @clip Line [0 - 8]
-    - Voice | preset: Tone
-      @0 A4 8q v=100
+  clip: Line [0 - 8]
 @track Control
   clip: Ramp [2 - 6], offset: 1q
 "#;
@@ -1205,14 +1231,18 @@ mod tests {
             r#"@project "Hold"
   tempo: 120
 @preset Tone | source: builtin, plugin: "builtin.open_synth", bend_range: 12
+@clip Line
+  - Voice | preset: Tone
+    @0 C4 8q
+
+@clip Bend | automation: clip(Line).Voice.pitch_bend, hold
+  @0 0ct curve=linear
+  @4 400ct
+
 @track Lead
-  @clip Line [0 - 8]
-    - Voice | preset: Tone
-      @0 C4 8q
+  clip: Line [0 - 8]
 @track Control
-  @clip Bend [0 - 4] | automation: clip(Line).Voice.pitch_bend, hold
-    @0 0ct curve=linear
-    @4 400ct
+  clip: Bend [0 - 4]
 "#,
         );
         assert!(
@@ -1225,14 +1255,18 @@ mod tests {
             r#"@project "Muted"
   tempo: 120
 @preset Tone | source: builtin, plugin: "builtin.open_synth", bend_range: 12
+@clip Line
+  - Voice | preset: Tone
+    @0 C4 8q
+
+@clip Bend | automation: clip(Line).Voice.pitch_bend
+  @0 0ct curve=linear
+  @4 400ct
+
 @track Lead
-  @clip Line [0 - 8]
-    - Voice | preset: Tone
-      @0 C4 8q
+  clip: Line [0 - 8]
 @track Control
-  @clip Bend [0 - 4], mute | automation: clip(Line).Voice.pitch_bend
-    @0 0ct curve=linear
-    @4 400ct
+  clip: Bend [0 - 4], mute
 "#,
         );
         assert!(
@@ -1245,17 +1279,23 @@ mod tests {
             r#"@project "Takeover"
   tempo: 120
 @preset Tone | source: builtin, plugin: "builtin.open_synth", bend_range: 12
+@clip Line
+  - Voice | preset: Tone
+    @0 C4 8q
+
+@clip First | automation: clip(Line).Voice.pitch_bend
+  @0 0ct curve=linear
+  @4 400ct
+
+@clip Second | automation: clip(Line).Voice.pitch_bend
+  @0 400ct curve=linear
+  @4 800ct
+
 @track Lead
-  @clip Line [0 - 8]
-    - Voice | preset: Tone
-      @0 C4 8q
+  clip: Line [0 - 8]
 @track Control
-  @clip First [0 - 4] | automation: clip(Line).Voice.pitch_bend
-    @0 0ct curve=linear
-    @4 400ct
-  @clip Second [4 - 8] | automation: clip(Line).Voice.pitch_bend
-    @0 400ct curve=linear
-    @4 800ct
+  clip: First [0 - 4]
+  clip: Second [4 - 8]
 "#,
         );
         let at_seam: Vec<_> = adjacent
@@ -1273,14 +1313,18 @@ mod tests {
             r#"@project "Repeated"
   tempo: 120
 @preset Tone | source: builtin, plugin: "builtin.open_synth", bend_range: 12
+@clip Line
+  - Voice | preset: Tone
+    @0 C4 8q
+
+@clip Sweep | automation: clip(Line).Voice.pitch_bend
+  @0 0ct curve=linear
+  @4 400ct
+
 @track Lead
-  @clip Line [0 - 8]
-    - Voice | preset: Tone
-      @0 C4 8q
+  clip: Line [0 - 8]
 @track Control
-  @clip Sweep [0 - 4], loop: 8q | automation: clip(Line).Voice.pitch_bend
-    @0 0ct curve=linear
-    @4 400ct
+  clip: Sweep [0 - 4], loop: 8q
 "#,
         );
         // Pass 1 reaches ~2731 before 16_000; Pass 2 restarts at 0 at 16_000
@@ -1307,17 +1351,21 @@ mod tests {
   tempo: 120
     @2 60
 @preset Tone | source: builtin, plugin: "builtin.open_synth", bend_range: 12
+@clip Line
+  - Voice | preset: Tone
+    @0 C4 q bend=100ct
+    @0 E4 q bend=-50ct
+    @2 G4 h bend=100ct
+    @2 A4 q ch=7 bend=-100ct
+
+@clip Bend | automation: clip(Line).Voice.pitch_bend
+  @0 0ct curve=linear
+  @4 600ct
+
 @track Lead
-  @clip Line [0 - 4]
-    - Voice | preset: Tone
-      @0 C4 q bend=100ct
-      @0 E4 q bend=-50ct
-      @2 G4 h bend=100ct
-      @2 A4 q ch=7 bend=-100ct
+  clip: Line [0 - 4]
 @track Control
-  @clip Bend [0 - 4] | automation: clip(Line).Voice.pitch_bend
-    @0 0ct curve=linear
-    @4 600ct
+  clip: Bend [0 - 4]
 "#;
         let mut project = oc_dsl::authored::parse(source)
             .unwrap()
@@ -1404,10 +1452,21 @@ mod tests {
         // vs lane=400..450ct on 60->120 (min 1300 > 1200 -> BendRange error).
         let tight_doc = |tempo_block: &str| {
             format!(
-                "@project \"TightBoundary\"\n{tempo_block}\
-                 @preset Tone | source: builtin, plugin: \"builtin.open_synth\", bend_range: 12\n\
-                 @track Lead\n  @clip Line [0 - 4]\n    - Voice | preset: Tone\n      @2 C4 16th bend=900ct\n\
-                 @track Control\n  @clip Bend [0 - 4] | automation: clip(Line).Voice.pitch_bend\n    @0 0ct curve=linear\n    @4 600ct\n"
+                r#"@project "TightBoundary"
+{tempo_block}@preset Tone | source: builtin, plugin: "builtin.open_synth", bend_range: 12
+@clip Line
+  - Voice | preset: Tone
+    @2 C4 16th bend=900ct
+
+@clip Bend | automation: clip(Line).Voice.pitch_bend
+  @0 0ct curve=linear
+  @4 600ct
+
+@track Lead
+  clip: Line [0 - 4]
+@track Control
+  clip: Bend [0 - 4]
+"#
             )
         };
         assert!(
@@ -1431,16 +1490,20 @@ mod tests {
         let source = r#"@project "EdgeAnchors"
   tempo: 120
 @preset Tone | source: builtin, plugin: "builtin.open_synth", bend_range: 12
+@clip Line
+  - Voice | preset: Tone
+    @0 C4 4q
+
+@clip Bend | automation: clip(Line).Voice.pitch_bend
+  @0 0ct curve=linear
+  @2 200ct curve=linear
+  @2 450ct curve=linear
+  @4 600ct
+
 @track Lead
-  @clip Line [0 - 4]
-    - Voice | preset: Tone
-      @0 C4 4q
+  clip: Line [0 - 4]
 @track Control
-  @clip Bend [0 - 4] | automation: clip(Line).Voice.pitch_bend
-    @0 0ct curve=linear
-    @2 200ct curve=linear
-    @2 450ct curve=linear
-    @4 600ct
+  clip: Bend [0 - 4]
 "#;
         let project = oc_dsl::authored::parse(source).unwrap().lower().unwrap();
         let events = crate::interpret::try_interpret(
@@ -1496,14 +1559,18 @@ mod tests {
         let tiny = r#"@project "Tiny"
   tempo: 120
 @preset Tone | source: builtin, plugin: "builtin.open_synth", bend_range: 12
+@clip Line
+  - Voice | preset: Tone
+    @0 C4 q
+
+@clip Bend | automation: clip(Line).Voice.pitch_bend
+  @0 0ct curve=linear
+  @1/128q 300ct
+
 @track Lead
-  @clip Line [0 - 1]
-    - Voice | preset: Tone
-      @0 C4 q
+  clip: Line [0 - 1]
 @track Control
-  @clip Bend [0 - 1/128q] | automation: clip(Line).Voice.pitch_bend
-    @0 0ct curve=linear
-    @1/128q 300ct
+  clip: Bend [0 - 1/128q]
 "#;
         let tiny_project = oc_dsl::authored::parse(tiny).unwrap().lower().unwrap();
         let tiny_events = crate::interpret::try_interpret(
@@ -1541,8 +1608,8 @@ mod tests {
             format!(
                 "@project \"RangeCheck\"\n  tempo: 120\n\
                  @preset Tone | source: builtin, plugin: \"builtin.open_synth\"{bend_range_prop}\n\
-                 @track Lead\n  @clip Line [0 - 4]\n    - Voice | preset: Tone\n      @0 C4 4q\n\
-                 @track Control\n  @clip Bend [0 - 4] | automation: clip(Line).Voice.pitch_bend\n    @0 0ct curve=linear\n    @4 {end_ct}ct\n"
+                 @clip Line\n  - Voice | preset: Tone\n    @0 C4 4q\n@track Lead\n  clip: Line [0 - 4]\n\
+                 @clip Bend | automation: clip(Line).Voice.pitch_bend\n  @0 0ct curve=linear\n  @4 {end_ct}ct\n@track Control\n  clip: Bend [0 - 4]\n"
             )
         };
         // Default ±2st range rejects +499ct.
@@ -1574,8 +1641,8 @@ mod tests {
             let source = format!(
                 "@project \"LongRamp\"\n  tempo: 60\n\
                  @preset Tone | source: builtin, plugin: \"builtin.open_synth\", bend_range: 12\n\
-                 @track Lead\n  @clip Line [0 - {held_quarters}]\n    - Voice | preset: Tone\n      @0 C4 {held_quarters}q\n\
-                 @track Control\n  @clip Bend [0 - {quarters}] | automation: clip(Line).Voice.pitch_bend\n    @0 0ct curve=linear\n    @{quarters} 600ct\n"
+                 @clip Line\n  - Voice | preset: Tone\n    @0 C4 {held_quarters}q\n@track Lead\n  clip: Line [0 - {held_quarters}]\n\
+                 @clip Bend | automation: clip(Line).Voice.pitch_bend\n  @0 0ct curve=linear\n  @{quarters} 600ct\n@track Control\n  clip: Bend [0 - {quarters}]\n"
             );
             oc_dsl::authored::parse(&source).unwrap().lower().unwrap()
         };
@@ -1809,14 +1876,18 @@ mod tests {
             r#"@project "Budget"
   tempo: 60
 @preset Tone | source: builtin, plugin: "builtin.open_synth", bend_range: 12
+@clip Line
+  - Voice | preset: Tone
+    @0 C4 10q
+
+@clip Bend | automation: clip(Line).Voice.pitch_bend
+  @0 0ct curve=linear
+  @10 600ct
+
 @track Lead
-  @clip Line [0 - 10]
-    - Voice | preset: Tone
-      @0 C4 10q
+  clip: Line [0 - 10]
 @track Control
-  @clip Bend [0 - 10] | automation: clip(Line).Voice.pitch_bend
-    @0 0ct curve=linear
-    @10 600ct
+  clip: Bend [0 - 10]
 "#,
         )
         .unwrap();
@@ -1871,14 +1942,15 @@ mod tests {
         );
         for t in 0..4 {
             source.push_str(&format!(
-                "@track Lead{t}\n  @clip Line{t} [0 - 5000]\n    - Voice{t} | preset: Tone\n      @0 C4 5000q\n\
-                 @track Ctrl{t}\n  @clip Bend{t} [0 - 5000] | automation: clip(Line{t}).Voice{t}.pitch_bend\n"
+                "@clip Line{t}\n  - Voice{t} | preset: Tone\n    @0 C4 5000q\n@track Lead{t}\n  clip: Line{t} [0 - 5000]\n\
+                 @clip Bend{t} | automation: clip(Line{t}).Voice{t}.pitch_bend\n"
             ));
             for i in 0..=50 {
                 let ct = if i % 2 == 0 { -1200 } else { 1200 };
                 let q = i * 100;
-                source.push_str(&format!("    @{q} {ct}ct curve=linear\n"));
+                source.push_str(&format!("  @{q} {ct}ct curve=linear\n"));
             }
+            source.push_str(&format!("@track Ctrl{t}\n  clip: Bend{t} [0 - 5000]\n"));
         }
         let overload = oc_dsl::authored::parse(&source).unwrap().lower().unwrap();
         let err = crate::interpret::try_interpret(
@@ -1916,16 +1988,20 @@ mod tests {
     @20 60
 @preset Tone | source: builtin, plugin: "builtin.open_synth", bend_range: 12
   params: {osc.a.waveform: 0, osc.a.unison: 1, osc.a.detune: 0, osc.a.level: 0.7, osc.b.level: 0, osc.c.level: 0, filter.cutoff: 10000Hz, amp.attack: 0.002s, amp.sustain: 1, amp.release: 0.02s, output.loudness_trim_db: 0}
+@clip Line
+  - Voice | preset: Tone
+    @0 A4 44q v=100
+
+@clip Bend | automation: clip(Line).Voice.pitch_bend
+  @0 0ct curve=linear
+  @30 300ct curve=linear
+  @30 500ct curve=linear
+  @40 600ct
+
 @track Lead
-  @clip Line [0 - 44]
-    - Voice | preset: Tone
-      @0 A4 44q v=100
+  clip: Line [0 - 44]
 @track Control
-  @clip Bend [0 - 40] | automation: clip(Line).Voice.pitch_bend
-    @0 0ct curve=linear
-    @30 300ct curve=linear
-    @30 500ct curve=linear
-    @40 600ct
+  clip: Bend [0 - 40]
 "#;
         let project = oc_dsl::authored::parse(source).unwrap().lower().unwrap();
         let rate = 8_000u32;

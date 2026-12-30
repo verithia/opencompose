@@ -62,14 +62,14 @@ fn quoted_identity_and_comment_delimiter() {
 }
 
 #[test]
-fn follow_and_fixed_steps() {
+fn explicit_onsets_allow_gaps_and_overlaps() {
     block(
-        "@clip line | step: follow\n  - a | preset: p\n    C4 h\n    rest\n    D4 8th",
-        "@clip line\n  - a | preset: p\n    C4 2q\n    rest\n    D4 1/2q",
+        "@clip line\n  - a | preset: p\n    @0 C4 h\n    @2 rest\n    @3 D4 8th",
+        "@clip line\n  - a | preset: p\n    @0 C4 2q\n    @2 rest\n    @3 D4 1/2q",
     );
     block(
-        "@clip line | step: q\n  - a | preset: p\n    C4 h\n    D4 q",
-        "@clip line | step: 1q\n  - a | preset: p\n    C4 2q\n    D4 1q",
+        "@clip line\n  - a | preset: p\n    @0 C4 h\n    @1 D4 q",
+        "@clip line\n  - a | preset: p\n    @0 C4 2q\n    @1 D4 1q",
     );
 }
 
@@ -78,9 +78,9 @@ fn channel_aliases_and_entry_properties() {
     for channel in ["channel", "ch"] {
         block(
             &format!(
-                "@clip song\n  - lead | preset: voice\n    {channel}: 16\n    transpose: -2st+15ct\n    [D4 A4] 1/4 mf ch=1"
+                "@clip song\n  - lead | preset: voice\n    {channel}: 16\n    transpose: -2st+15ct\n    @0 [D4 A4] 1/4 mf ch=1"
             ),
-            "@clip song\n  - lead | preset: voice, ch: 16, transpose: -2st+15ct\n    [D4 A4] 1q mf ch=1",
+            "@clip song\n  - lead | preset: voice, ch: 16, transpose: -2st+15ct\n    @0 [D4 A4] 1q mf ch=1",
         );
     }
 }
@@ -98,8 +98,8 @@ fn event_only_fractions_ties_tuplets_and_ordinals() {
         ("21th", "4/21q"),
     ] {
         block(
-            &format!("@clip time\n  - a | preset: keys\n    C4 {duration}"),
-            &format!("@clip time\n  - a | preset: keys\n    C4 {canonical}"),
+            &format!("@clip time\n  - a | preset: keys\n    @0 C4 {duration}"),
+            &format!("@clip time\n  - a | preset: keys\n    @0 C4 {canonical}"),
         );
     }
 }
@@ -125,10 +125,10 @@ fn local_positions_are_exact() {
 #[test]
 fn explicit_and_implicit_main_routes() {
     for mix in ["", ", vol: 0dB", ", routes: []", ", routes: [master]"] {
-        let clip = format!("@clip c\n  - a | preset: p{mix}\n    C4");
+        let clip = format!("@clip c\n  - a | preset: p{mix}\n    @0 C4");
         block(&clip, &clip);
     }
-    let main = "@clip c\n  - a | preset: p\n    C4\n  - a.main | routes: []";
+    let main = "@clip c\n  - a | preset: p\n    @0 C4\n  - a.main | routes: []";
     assert_eq!(
         parse(main).unwrap_err().kind,
         oc_dsl::authored::DiagnosticKind::MainEntry
@@ -185,13 +185,17 @@ fn loop_count_normalizes_to_total_length() {
 #[test]
 fn named_group_inline_and_shared_placements_keep_offset_domains() {
     block(
-        r##"@track a | mute, color: "#123456"
+        r##"@clip hit | sample: "hit.wav"
+
+@track a | mute, color: "#123456"
   clip: riff [1:1 - 2:1], offset: 1, name: one
-  @clip hit [2:1 - 3:1], mute, offset: 1s, name: two | sample: "hit.wav"
+  clip: hit [2:1 - 3:1], mute, offset: 1s, name: two
 @group pair | members: [one, two]"##,
-        r##"@track "a" | color: "#123456", mute
+        r##"@clip hit | sample: "hit.wav"
+
+@track "a" | color: "#123456", mute
   clip: riff [1:1 - 2:1], name: one, offset: 1q
-  @clip hit [2:1 - 3:1], name: two, offset: 1s, mute | sample: "hit.wav"
+  clip: hit [2:1 - 3:1], name: two, offset: 1s, mute
 
 @group pair | members: [one, two], link: [move, duplicate]"##,
     );
@@ -366,7 +370,7 @@ fn per_note_dynamics_survive_editing_but_refuse_playback() {
         // demo_presets.ocp
         "G3 4q p expression={dynamics: pp->p}",
     ] {
-        let line = format!("@clip melody\n  - piano | preset: keys\n    {note}");
+        let line = format!("@clip melody\n  - piano | preset: keys\n    @0 {note}");
         block(&line, &line);
         playback_gap(
             &format!(
@@ -432,7 +436,8 @@ fn note_vibrato_is_distinct_from_sample_tuning() {
         ("@24 G4 h. mf", "rate: 5Hz, depth: 16ct, delay: 0.22s"),
         ("@28 C5 w f", "rate: 5.4Hz, depth: 22ct, delay: 0.15s"),
     ] {
-        let clip = format!("@clip melody\n  - voice | preset: keys\n    {event}");
+        let onset = if event.starts_with('@') { "" } else { "@0 " };
+        let clip = format!("@clip melody\n  - voice | preset: keys\n    {onset}{event}");
         parse(&clip).unwrap_or_else(|e| panic!("{clip}: {e:?}"));
         let unsupported = format!("{clip} vibrato={{{settings}}}");
         assert_eq!(
@@ -447,7 +452,7 @@ fn unsupported_lane(device: &str, parameter: &str, points: &str) {
     let lane = format!("@clip movement | automation: clip(part).voice.{parameter}\n{points}");
     block(&lane, &lane);
     let source = format!(
-        "@preset keys | source: {device}\n@clip part\n  - voice | preset: keys, vol: 0dB\n    E4 4q mf\n{lane}\n@track Keys\n  clip: part [0 - 128]\n  clip: movement [0 - 128]"
+        "@preset keys | source: {device}\n@clip part\n  - voice | preset: keys, vol: 0dB\n    @0 E4 4q mf\n{lane}\n@track Keys\n  clip: part [0 - 128]\n  clip: movement [0 - 128]"
     );
     playback_gap(&source, oc_dsl::error::PlaybackGap::TypedAutomationLane);
 }
@@ -598,7 +603,7 @@ fn hosted_controls_require_a_playable_parameter_binding() {
         r#"@preset keys | source: clap, plugin: "test.device"
 @clip part
   - voice | preset: keys, vol: 0dB
-    E4 4q mf
+    @0 E4 4q mf
 {lane}
 @track Keys
   clip: part [0 - 128]
@@ -612,7 +617,7 @@ fn hosted_controls_require_a_playable_parameter_binding() {
     block(preset, preset);
     playback_gap(
         &format!(
-            "{preset}\n@track Keys\n  @clip part [0 - 4]\n    - voice | preset: keys\n      E4 q mf"
+            "{preset}\n@clip part\n  - voice | preset: keys\n    @0 E4 q mf\n\n@track Keys\n  clip: part [0 - 4]"
         ),
         oc_dsl::error::PlaybackGap::ParameterValue,
     );

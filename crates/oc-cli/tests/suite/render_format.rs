@@ -29,10 +29,11 @@ fn project_text_tracks(header_extra: &str, tracks: usize) -> String {
     for index in 1..=tracks {
         text.push_str(&format!(
             r#"
+@clip held{index}
+  - key | preset: tone
+    @0 C4 w mf
 @track tone{index}
-  @clip held{index} [1:1 - 2:1]
-    - key | preset: tone
-      C4 w mf
+  clip: held{index} [1:1 - 2:1]
 "#
         ));
     }

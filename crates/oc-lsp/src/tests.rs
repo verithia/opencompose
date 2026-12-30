@@ -314,7 +314,7 @@ fn semantic_diagnostics_publish_related_utf16_ranges_and_catalogue_hints() {
 
 #[test]
 fn syntax_diagnostic_retains_the_entry_and_supplied_channel() {
-    let source = "@clip line\n  - keys | preset: p, ch: 17\n    C4 q\n";
+    let source = "@clip line\n  - keys | preset: p, ch: 17\n    @0 C4 q\n";
     let error = oc_dsl::authored::parse(source).unwrap_err();
     let (_, errors) = diagnostics::parse_and_diagnose(source);
     let data = protocol_diagnostic(&errors[0], None).data.unwrap();
@@ -350,7 +350,7 @@ fn precision_summary_leaves_room_for_all_short_length_diagnostics() {
     for i in 0..count {
         writeln!(
             text,
-            "@clip c{i} | length: q\n  - d | preset: p\n    C4 1/129q\n    D4 2q"
+            "@clip c{i} | length: q\n  - d | preset: p\n    @0 C4 1/129q\n    @0 D4 2q"
         )
         .unwrap();
     }
@@ -367,6 +367,23 @@ fn precision_summary_leaves_room_for_all_short_length_diagnostics() {
     assert_eq!(summary.message, "3 additional authoring warnings omitted.");
     assert_eq!(
         summary.range.start,
-        Position::new((MAX_AUTHORING_WARNINGS as u32 - 2) * 4 + 3, 7)
+        Position::new((MAX_AUTHORING_WARNINGS as u32 - 2) * 4 + 3, 10)
     );
+}
+
+#[test]
+fn document_diagnostics_require_explicit_clip_references_and_onsets() {
+    let canonical = "@preset p | source: soundfont, program: 0\n@clip melody\n  - keys | preset: p\n    @0 C4 q\n@track t\n  clip: melody [1:1 - 2:1]\n";
+    let (project, diagnostics) = diagnostics::parse_and_diagnose(canonical);
+    assert!(project.is_some());
+    assert!(diagnostics.is_empty());
+    for shorthand in [
+        canonical.replace("@0 C4", "C4"),
+        canonical.replace("@clip melody", "@clip melody | step: follow"),
+        canonical.replace("clip: melody [", "@clip melody ["),
+    ] {
+        let (project, diagnostics) = diagnostics::parse_and_diagnose(&shorthand);
+        assert!(project.is_none());
+        assert_eq!(diagnostics[0].severity, DiagnosticSeverity::ERROR);
+    }
 }

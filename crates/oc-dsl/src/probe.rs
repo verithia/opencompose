@@ -57,8 +57,8 @@ pub enum Stage {
     CanonicalClip,
     /// One placement resolved without previously checked row inputs.
     SchedulePlacement,
-    /// One placement inspected to discover a row's inline definitions.
-    ScheduleInlineSlot,
+    /// One definition indexed for playback, independent of the number of uses.
+    ScheduleDefinition,
 }
 
 #[cfg(debug_assertions)]
@@ -302,7 +302,7 @@ mod tests {
     #[test]
     #[cfg_attr(not(debug_assertions), ignore = "probes count only in debug builds")]
     fn a_scope_counts_its_own_and_carried_work_only() {
-        let project = crate::authored::parse("@clip c\n  - x | preset: p\n    C4 q\n@preset p | source: builtin\n@track t\n  clip: c [0 - 1]").unwrap();
+        let project = crate::authored::parse("@clip c\n  - x | preset: p\n    @0 C4 q\n@preset p | source: builtin\n@track t\n  clip: c [0 - 1]").unwrap();
         let outer = scope();
         let mut copy = project.clone();
         // The copy shares its definitions until one is written.

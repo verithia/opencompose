@@ -42,9 +42,14 @@ fn generated(rows: usize) -> String {
         writeln!(text, "    @{n}q E4 8th v=90").unwrap();
     }
     text.push_str(
-        "@clip hit | sample: \"hit.wav\", speed: 1.25\n\
-         @clip dormant\n  - lead | preset: q\n    C4 q\n\
-         @clip fade | automation: clip(dormant).lead.mix.vol\n  @0 50%\n  @2 25%\n",
+        r#"@clip hit | sample: "hit.wav", speed: 1.25
+@clip dormant
+  - lead | preset: q
+    @0 C4 q
+@clip fade | automation: clip(dormant).lead.mix.vol
+  @0 50%
+  @2 25%
+"#,
     );
     for i in 0..rows {
         writeln!(
@@ -345,7 +350,21 @@ fn random_edit_sequences_prepare_like_a_complete_rebuild() {
 #[test]
 fn a_score_delta_names_only_what_an_edit_changed() {
     use lowering::ScoreDelta;
-    let source = "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  effects:\n    - compression: ratio=2:1\n@bus room | routes: [master]\n@clip a\n  - x | preset: p, routes: [room]\n    C4 q\n@clip b\n  - y | preset: p, vol: -3dB\n    E4 q\n@track one\n  clip: a [0 - 4], name: first\n@track two\n  clip: b [0 - 4], name: second\n";
+    let source = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+  effects:
+    - compression: ratio=2:1
+@bus room | routes: [master]
+@clip a
+  - x | preset: p, routes: [room]
+    @0 C4 q
+@clip b
+  - y | preset: p, vol: -3dB
+    @0 E4 q
+@track one
+  clip: a [0 - 4], name: first
+@track two
+  clip: b [0 - 4], name: second
+"#;
     let base = parse(source).unwrap();
     let lower = |p: &Project| p.clone().prepare_playback().unwrap();
     let before = lower(&base);

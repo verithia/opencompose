@@ -51,10 +51,12 @@ fn validate_and_render_both_refuse_a_typed_effect_value_and_name_it() {
   plugin: "builtin.open_synth"
   effects:
     - eq: high_gain=+2dB@8kHz
+@clip riff
+  - keys | preset: piano
+    @0 C4 q mf
+
 @track lead
-  @clip riff [1:1 - 2:1]
-    - keys | preset: piano
-      C4 q mf
+  clip: riff [1:1 - 2:1]
 "#;
     std::fs::write(&project, authored).unwrap();
     let document = oc_dsl::authored::parse(authored).unwrap();

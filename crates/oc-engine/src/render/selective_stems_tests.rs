@@ -223,14 +223,16 @@ fn dormant_detector_stems_preserve_distinct_output_ports() {
       - compression: ratio=2:1
 @clip drum
   - i | preset: target
-    C4 q
+    @0 C4 q
   - i.out2
   - i.out3
 @bus key | routes: [clip(drum).i.out(out2).fx1.sidechain1, clip(drum).i.out(out3).fx1.sidechain1]
+@clip source
+  - i | preset: tone, routes: [key]
+    @0 C4 q
+
 @track row
-  @clip source [0q - 1q]
-    - i | preset: tone, routes: [key]
-      C4 q
+  clip: source [0q - 1q]
 "#,
     )
     .unwrap();
@@ -270,7 +272,7 @@ fn offline_pcm_budget_rejects_non_spillable_fanout_and_keeps_short_auditions() {
     - distortion: drive=25%, mix=0%
 @clip c
   - i | preset: tone
-    C4 q
+    @0 C4 q
 @track row
 "#,
     );

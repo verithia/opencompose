@@ -68,7 +68,7 @@ pub(super) fn warning_count(warnings: &[ParseWarning]) -> usize {
     }
 }
 
-fn splice_warnings(
+pub(super) fn splice_warnings(
     previous: &[ParseWarning],
     replacement: Vec<ParseWarning>,
     owner_count: usize,

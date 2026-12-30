@@ -10310,10 +10310,12 @@ fn authored_asymmetric_lfo_contour_round_trips_and_modulates_across_one_cycle() 
   tempo: 120
 @preset lead | source: builtin, plugin: "builtin.open_synth"
   params: {osc.a.waveform: 0, osc.a.level: 0.0, osc.b.level: 0.0, sub.level: 0.0, filter.wet: 0.0, amp.attack: 0s, amp.sustain: 1, lfo.rate: 1Hz, lfo.retrigger: 1, lfo.shape: 1, lfo.shape.points: 3, lfo.shape.x: [0, 0.25, 1], lfo.shape.y: [0.05, 1, 0.05], lfo.shape.curve: [0.5, 0.5, 0.5], mod.1.source: 0, mod.1.destination: 35, mod.1.amount: 1}
+@clip c
+  - v | preset: lead
+    @0 A3 w
+
 @track t
-  @clip c [0 - 4]
-    - v | preset: lead
-      A3 w
+  clip: c [0 - 4]
 "#;
     let doc = oc_dsl::authored::parse_document(source).expect("parse authored contour");
     assert!(

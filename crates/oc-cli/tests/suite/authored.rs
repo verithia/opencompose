@@ -7,10 +7,11 @@ const SOURCE: &str = r#"@project "🌊"
 @preset piano
   source: soundfont
   program: 0
+@clip line
+  - part | preset: piano, channel: 1
+    @0 C4 q v=95
 @track keys
-  @pattern line [1:1 - 2:1]
-    - part | preset: piano, channel: 1
-      C4 q v=95
+  clip: line [1:1 - 2:1]
 "#;
 
 fn run(root: &Path, args: &[&str], ok: bool) -> Output {
@@ -34,7 +35,8 @@ fn canonical_text_and_typed_json_keep_the_same_clip_project() {
     let canonical = authored::serialize(&project);
     assert!(
         canonical.contains("@clip line")
-            && !canonical.contains("@pattern")
+            && canonical.contains("clip: line [")
+            && canonical.contains("@0 C4 1q v=95")
             && !canonical.contains("channel:")
     );
     let check = run(root, &["check", "song.ocp", "--json"], true);
@@ -145,7 +147,7 @@ fn hosted_parameter_identity_and_empty_routes_survive_readback() {
   params: {"Cutoff"#41: 0.2, "Cutoff"#42: 0.8}
 @clip keys | length: 1q
   - part | preset: keys, routes: []
-    C4 q
+    @0 C4 q
 @track row
   clip: keys [1:1 - 2:1]
 "##;
@@ -167,8 +169,8 @@ fn hosted_parameter_identity_and_empty_routes_survive_readback() {
 #[test]
 fn authored_validity_is_separate_from_playback_preflight() {
     let temp = tempfile::tempdir().unwrap();
-    let controller = SOURCE.replace("C4 q v=95", "@0 C4 q v=95\n      @1 cc1 64");
-    let missing = "@track tape\n  @clip take [1:1 - 2:1] | sample: \"absent.wav\"\n";
+    let controller = SOURCE.replace("@0 C4 q v=95", "@0 C4 q v=95\n    @1 cc1 64");
+    let missing = "@clip take | sample: \"absent.wav\"\n\n@track tape\n  clip: take [1:1 - 2:1]\n";
     for source in [controller.as_str(), missing] {
         fs::write(temp.path().join("valid.ocp"), source).unwrap();
         let authored = run(temp.path(), &["check", "valid.ocp", "--json"], true);
@@ -190,7 +192,7 @@ fn authored_validity_is_separate_from_playback_preflight() {
 #[test]
 fn playback_preflight_checks_overlapping_keys_when_reconnected() {
     let temp = tempfile::tempdir().unwrap();
-    let held = SOURCE.replace("C4 q v=95", "@0 C4 h\n      @1 C4 h");
+    let held = SOURCE.replace("@0 C4 q v=95", "@0 C4 h\n    @1 C4 h");
     for (routes, playable) in [("[]", true), ("[master]", false)] {
         let source = held.replace("channel: 1", &format!("channel: 1, routes: {routes}"));
         fs::write(temp.path().join("held.ocp"), source).unwrap();
@@ -312,7 +314,7 @@ fn malformed_bytes_and_read_failures_have_structured_reports() {
 #[test]
 fn syntax_diagnostic_retains_the_entry_and_supplied_channel() {
     let dir = tempfile::tempdir().unwrap();
-    let source = "@clip line\n  - keys | preset: p, ch: 17\n    C4 q\n";
+    let source = "@clip line\n  - keys | preset: p, ch: 17\n    @0 C4 q\n";
     let error = authored::parse(source).unwrap_err();
     fs::write(dir.path().join("channel.ocp"), source).unwrap();
     let output = run(dir.path(), &["check", "channel.ocp", "--json"], false);
@@ -328,7 +330,8 @@ fn syntax_diagnostic_retains_the_entry_and_supplied_channel() {
 fn canonical_precision_summary_is_located_and_keeps_semantic_warnings() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("song.ocp");
-    let notes = "    C4 q129:1\n".repeat(authored::MAX_DIAGNOSTICS + 1);
+    let mut notes = "    @0 C4 q129:1\n".repeat(authored::MAX_DIAGNOSTICS);
+    notes.push_str("    @2 C4 q129:1\n");
     let source =
         format!("@preset p | source: builtin\n@clip c | length: 2q\n  - lead | preset: p\n{notes}");
     fs::write(&path, source).unwrap();
@@ -364,7 +367,7 @@ fn canonical_line_overflow_keeps_the_input_file_unchanged() {
     let path = dir.path().join("large.ocp");
     let body = "a:1,".repeat(12_000);
     let source = format!(
-        "@preset p | source: builtin\n@clip c\n  - i | preset: p\n    C4 q expression={{{body}z:2}}"
+        "@preset p | source: builtin\n@clip c\n  - i | preset: p\n    @0 C4 q expression={{{body}z:2}}"
     );
     fs::write(&path, &source).unwrap();
     run(dir.path(), &["check", "large.ocp"], true);
@@ -384,7 +387,7 @@ fn formatting_cannot_let_new_precision_hints_displace_semantic_warnings() {
     for i in 0..clips {
         writeln!(
             text,
-            "@clip c{i} | length: q\n  - lead | preset: p\n    C4 q129:1\n    D4 2q"
+            "@clip c{i} | length: q\n  - lead | preset: p\n    @0 C4 q129:1\n    @1 D4 2q"
         )
         .unwrap();
     }

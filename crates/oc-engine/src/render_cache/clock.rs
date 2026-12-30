@@ -3,6 +3,9 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+/// Maximum number of explicit signal requests in a single synchronized capture.
+pub const MAX_EXPLICIT_TAPS: usize = 16;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RangeClockTiming {
     pub graph_start_frame: u64,
@@ -26,16 +29,19 @@ pub struct RangeTrackTiming {
 pub(super) struct RangeClock {
     pub(super) timing: RangeClockTiming,
     pub(super) tracks: Vec<RangeTrackTiming>,
+    bus_trim_frames: Vec<u32>,
+    pub(super) output_frames: usize,
 }
 
 impl RangeClock {
     pub(super) fn capture(
         &mut self,
         graph: &AudioGraph,
-        layout: &MixLayout,
+        layout: &mut MixLayout,
         timeline_start: u64,
         program: usize,
-    ) {
+        buses: &[String],
+    ) -> Result<(), String> {
         let pre_master = graph.pre_master_latency_samples();
         self.timing = RangeClockTiming {
             graph_start_frame: timeline_start,
@@ -44,7 +50,7 @@ impl RangeClock {
                 .output_total
                 .saturating_sub(program + pre_master as usize) as u64,
             pre_master_alignment_frames: pre_master,
-            master_insert_latency_frames: layout.master_latency as u32,
+            master_insert_latency_frames: layout.head_trim as u32,
         };
         self.tracks = graph
             .latency_readout()
@@ -66,6 +72,22 @@ impl RangeClock {
                 max_outgoing_route_delay_frames: graph.track_route_delay_frames(index),
             })
             .collect();
+        self.bus_trim_frames = buses
+            .iter()
+            .map(|name| graph.bus_output_latency(name))
+            .collect();
+        if let Some(&latency) = self.bus_trim_frames.iter().max() {
+            // An internal bus can carry more latency than the master path.
+            // Flush that bus through the same project-frame end without
+            // extending the published master or changing its reference.
+            let bus_total = layout
+                .output_total
+                .saturating_sub(pre_master as usize)
+                .checked_add(latency as usize)
+                .ok_or("bus PDC render length overflow")?;
+            layout.render_total = layout.render_total.max(bus_total);
+        }
+        Ok(())
     }
 
     pub(super) fn captured_end_frame(&self) -> u64 {
@@ -73,10 +95,16 @@ impl RangeClock {
     }
 }
 
+/// Master, shared timing, track timing, and requested post-FX bus taps.
+pub type SynchronizedRangeWithBuses = (
+    RangeRenderOutput,
+    RangeClockTiming,
+    Vec<RangeTrackTiming>,
+    Vec<(String, Vec<f32>)>,
+);
+
 impl RenderCache {
     /// Capture the master and pre-routing track taps on the same project clock.
-    /// This full-graph pass uses a fresh capture, with the legacy stem and
-    /// preview paths retaining their own tap positions and sample origins.
     pub fn render_synchronized_range(
         &mut self,
         project: &Project,
@@ -85,20 +113,85 @@ impl RenderCache {
         instances: &mut HashMap<String, ClapInstance>,
         request: RangeRenderRequest,
     ) -> Result<(RangeRenderOutput, RangeClockTiming, Vec<RangeTrackTiming>), String> {
-        if request.tracks.is_some() || !request.stems {
-            return Err("A synchronized range requires the full graph and track stems".into());
+        let (output, timing, tracks, _) = self.render_synchronized_range_with_buses(
+            project,
+            soundfont,
+            sample_rate,
+            instances,
+            request,
+            &[],
+        )?;
+        Ok((output, timing, tracks))
+    }
+
+    /// Capture the requested bus returns in order from the same full-graph render.
+    /// Each tap follows bus inserts and the return fader, before route fan-out.
+    /// Names refer to buses in the rendered score. PCM uses the project frame origin.
+    /// A bus-only request still uses the complete graph and compensation clock.
+    /// Leave `stems` off to avoid retaining the individual track buffers.
+    pub fn render_synchronized_range_with_buses(
+        &mut self,
+        project: &Project,
+        soundfont: &Path,
+        sample_rate: u32,
+        instances: &mut HashMap<String, ClapInstance>,
+        request: RangeRenderRequest,
+        buses: &[String],
+    ) -> Result<SynchronizedRangeWithBuses, String> {
+        if request.tracks.is_some() || (!request.stems && buses.is_empty()) {
+            return Err(
+                "A synchronized range requires the full graph and a track or bus tap".into(),
+            );
         }
-        self.capture_export_stems();
-        if let Some(stems) = &mut self.stem_capture {
-            stems.selection.buses = Some(Default::default());
+        if buses.len() > MAX_EXPLICIT_TAPS {
+            return Err("A synchronized range accepts at most 16 bus taps".into());
         }
+        if buses
+            .iter()
+            .enumerate()
+            .any(|(index, name)| buses[..index].contains(name))
+        {
+            return Err("A synchronized range requires distinct bus names".into());
+        }
+        crate::graph::StemCaptureSelection::validate_buses(project, buses)?;
+        self.capture_range_taps(request.stems, buses.to_vec());
+        let start = request.start_sample;
         self.range_clock = Some(RangeClock::default());
         let result = self.render_range(project, soundfont, sample_rate, instances, request);
         let clock = self
             .range_clock
             .take()
             .expect("synchronized capture is installed");
+        let capture = self.stem_capture.take();
         self.capture_stems(false);
-        Ok((result?, clock.timing, clock.tracks))
+        let result = result?;
+        let covered = clock
+            .captured_end_frame()
+            .saturating_sub(start)
+            .min(result.frames as u64) as usize;
+        let mut returned = Vec::with_capacity(buses.len());
+        if !buses.is_empty() {
+            let mut signals: HashMap<_, _> = capture
+                .into_iter()
+                .flat_map(|capture| capture.buses)
+                .collect();
+            for (index, name) in buses.iter().enumerate() {
+                let mut samples = vec![0.0; result.frames * 2];
+                if let Some(&trim) = clock.bus_trim_frames.get(index) {
+                    let signal = signals
+                        .remove(name)
+                        .ok_or_else(|| format!("bus '{name}' produced no returned signal"))?;
+                    copy_stereo_range(
+                        &signal,
+                        start.saturating_add(u64::from(trim)),
+                        &mut samples[..covered * 2],
+                    );
+                } else if covered != 0 {
+                    return Err(format!("bus '{name}' has no synchronized clock"));
+                }
+                returned.push((name.clone(), samples));
+            }
+        }
+        Ok((result, clock.timing, clock.tracks, returned))
     }
 }

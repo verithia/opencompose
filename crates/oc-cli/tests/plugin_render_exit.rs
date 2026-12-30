@@ -12,7 +12,19 @@ impl Drop for ChildGuard {
 
 fn vst3_tail_render(params: &str) -> (std::process::Output, bool) {
     let source = format!(
-        "@project\n  tempo: 120\n@preset voice\n  source: vst3\n  plugin: \"test.fake.one_bus\"\n  params: {{{params}}}\n@track lead\n  @clip held [1:1 - 1:2]\n    - keys | preset: voice\n      C4 q mf\n"
+        r#"@project
+  tempo: 120
+@preset voice
+  source: vst3
+  plugin: "test.fake.one_bus"
+  params: {{{params}}}
+@clip held
+  - keys | preset: voice
+    @0 C4 q mf
+
+@track lead
+  clip: held [1:1 - 1:2]
+"#
     );
     let (output, exists, _) = vst3_component_render(&source);
     (output, exists)
@@ -271,7 +283,19 @@ fn native_vst3_tail_preparation_refuses_unknown_authored_parameters_before_outpu
 fn vst2_tail_render(params: &str) -> ComponentRender {
     component_render(
         &format!(
-            "@project\n  tempo: 120\n@preset voice\n  source: vst2\n  plugin: \"test.fixture.vst2.tone\"\n  params: {{{params}}}\n@track lead\n  @clip held [1:1 - 1:2]\n    - keys | preset: voice\n      C4 q mf\n"
+            r#"@project
+  tempo: 120
+@preset voice
+  source: vst2
+  plugin: "test.fixture.vst2.tone"
+  params: {{{params}}}
+@clip held
+  - keys | preset: voice
+    @0 C4 q mf
+
+@track lead
+  clip: held [1:1 - 1:2]
+"#
         ),
         false,
     )
@@ -508,9 +532,26 @@ fn native_clap_render_services_main_callbacks_between_blocks() {
     let project = dir.join("native.ocp");
     let wav = dir.join("native.wav");
     let plugin_path = serde_json::to_string(&plugin.to_string_lossy()).unwrap();
-    std::fs::write(&project, format!(
-        "@ocp \"0.1.0\"\n@project \"Native main callbacks\"\n  tempo: 120\n  time_signature: 4/4\n@preset silent\n  source: clap\n  plugin: {plugin_path}\n@track keys\n  @clip held [1:1 - 2:1]\n    - voice | preset: silent\n      C4 w mf\n"
-    )).unwrap();
+    std::fs::write(
+        &project,
+        format!(
+            r#"@ocp "0.1.0"
+@project "Native main callbacks"
+  tempo: 120
+  time_signature: 4/4
+@preset silent
+  source: clap
+  plugin: {plugin_path}
+@clip held
+  - voice | preset: silent
+    @0 C4 w mf
+
+@track keys
+  clip: held [1:1 - 2:1]
+"#
+        ),
+    )
+    .unwrap();
     let stdout_path = dir.join("stdout.txt");
     let stderr_path = dir.join("stderr.txt");
     let child = crate::ocp()
@@ -581,10 +622,12 @@ fn render_of_an_instrument_insert_exits_nonzero_without_a_wav() {
 
   effects:
     - plugin("test.fake.two_bus"):
+@clip held
+  - keys | preset: tone
+    @0 C4 w mf
+
 @track Lead
-  @clip held [1:1 - 2:1]
-    - keys | preset: tone
-      C4 w mf
+  clip: held [1:1 - 2:1]
 "#,
     )
     .expect("write project");
@@ -886,7 +929,7 @@ fn authored_auxiliary_insert_automation_reaches_the_real_cli_render() {
       - gain: factor=0.5
 @clip c
   - i | preset: p
-    C4 q
+    @0 C4 q
   - i.out2 | routes: [return]
 @clip automation | automation: clip(c).i.out("Bus 2").fx1.factor, hold
   @0 0.25

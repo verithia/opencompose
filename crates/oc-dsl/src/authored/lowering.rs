@@ -1,6 +1,6 @@
 //! Bounded preparation of authored placements. The event plan keeps source
 //! ownership and exact musical time until the score adapter needs samples.
-use super::window::{Clock, Window, WindowError};
+use super::window::{Clock, Window, WindowError, event_time};
 use super::*;
 use crate::{ast as score, error::PlaybackGap, units::UnitError};
 use contributions::ContributionMap;
@@ -122,6 +122,7 @@ impl Instance<'_> {
 
 #[derive(Debug)]
 struct Occurrence<'a> {
+    row: TrackId,
     clip: &'a ClipDefinition,
     placement: &'a Placement,
     index: usize,
@@ -275,6 +276,19 @@ impl Checked {
         match project.walk_ids() {
             Ok(ids) => Ok(Self::from_walk(project, ids)),
             Err(_) => Err(Box::new(project)),
+        }
+    }
+
+    /// Reuse checked identities for the exact output of placement isolation.
+    /// A miss leaves the candidate available for a full identity walk.
+    pub fn from_isolation(
+        project: Project,
+        proof: &SessionProof,
+        isolation: &ops::IsolatedPlacement,
+    ) -> std::result::Result<Self, Box<Project>> {
+        match isolation.covered_ids(&project, proof) {
+            Some(ids) => Ok(Self::from_walk(project, ids)),
+            None => Err(Box::new(project)),
         }
     }
 
@@ -544,29 +558,12 @@ impl Project {
             .map(|p| (p.name.as_str(), p))
             .collect::<BTreeMap<_, _>>();
         for clip in &self.clips {
+            crate::probe::record(crate::probe::Stage::ScheduleDefinition);
             clips.insert(clip.id, clip);
             cache::check_extent(clip, reuse.as_deref_mut())?;
         }
-        let mut inline_slots = Vec::with_capacity(self.tracks.len());
-        for row in &self.tracks {
-            let previous = reuse.as_deref().and_then(|fill| fill.previous_row(row));
-            let slots = if let Some(previous) = previous {
-                previous.inline.clone()
-            } else {
-                cache::inline_slots(row).collect()
-            };
-            for &slot in slots.iter() {
-                let PlacedContent::Inline(clip) = &row.placements[slot].content else {
-                    unreachable!("inline slots come from this immutable row");
-                };
-                clips.insert(clip.id, clip);
-                cache::check_extent(clip, reuse.as_deref_mut())?;
-            }
-            inline_slots.push(slots);
-        }
-
         let mut retained = Vec::new();
-        for (row, inline) in self.tracks.iter().zip(inline_slots) {
+        for row in &self.tracks {
             if let Some(map) = contributions.as_deref_mut() {
                 map.row(row);
             }
@@ -575,7 +572,7 @@ impl Project {
                 .and_then(|fill| fill.reuse_row(row, &clips));
             let mut next = match &cached {
                 Some(prior) => prior.refreshed(&clips),
-                None if reuse.is_some() => Some(cache::ScheduleRow::new(row, inline)),
+                None if reuse.is_some() => Some(cache::ScheduleRow::new(row)),
                 _ => None,
             };
             let count = cached
@@ -586,25 +583,21 @@ impl Project {
                     .as_ref()
                     .map_or(index, |prior| prior.row.active[index].slot);
                 let p = &row.placements[slot];
-                let clip = match &p.content {
-                    PlacedContent::Inline(c) => c,
-                    PlacedContent::Shared(r) => {
-                        let clip =
-                            r.id.and_then(|id| clips.get(&id).copied())
-                                .ok_or(LowerError::MissingClip(p.id))?;
-                        if cached.is_none()
-                            && let Some(next) = &mut next
-                        {
-                            next.dependencies
-                                .entry(clip.id)
-                                .or_insert_with(|| clip.clone());
-                        }
-                        clip
-                    }
+                let PlacedContent::Shared(reference) = &p.content else {
+                    return Err(LowerError::MissingClip(p.id));
                 };
-                let prepared = cached
-                    .as_ref()
-                    .and_then(|prior| prior.timing(index, p, clip));
+                let clip = reference
+                    .id
+                    .and_then(|id| clips.get(&id).copied())
+                    .ok_or(LowerError::MissingClip(p.id))?;
+                if cached.is_none()
+                    && let Some(next) = &mut next
+                {
+                    next.dependencies
+                        .entry(clip.id)
+                        .or_insert_with(|| clip.clone());
+                }
+                let prepared = cached.as_ref().and_then(|prior| prior.timing(index, clip));
                 let timing = if let Some(prepared) = prepared {
                     prepared
                 } else {
@@ -682,17 +675,14 @@ impl Project {
                 while at < end {
                     plan.budget.charge(1)?;
                     plan.budget.payload(pass_bytes)?;
-                    let stop = at.checked_add(period)?.min(end);
+                    let window = clock.pass_at(p, at, period, end)?;
                     crate::probe::record(crate::probe::Stage::ScheduledPass);
                     let occurrence = Occurrence {
+                        row: row.id,
                         clip,
                         placement: p,
                         index,
-                        window: Window {
-                            start: at,
-                            end: stop,
-                            origin: clock.origin(at, p.offset)?,
-                        },
+                        window,
                     };
                     if let ClipContent::Instrument(content) = &clip.content {
                         for entry in &content.instruments {
@@ -730,7 +720,7 @@ impl Project {
                     }
                     plan.occurrences.push(occurrence);
                     index += 1;
-                    at = stop;
+                    at = window.end;
                 }
             }
             if let Some(fill) = reuse.as_deref_mut()
@@ -748,24 +738,6 @@ impl Project {
         }
         Ok(plan)
     }
-}
-
-// Both scheduling and state chase must walk the same sequential cursor,
-// including rests, fixed steps and events outside the retained window.
-fn event_time(
-    clock: &Clock,
-    origin: Rational,
-    step: StepMode,
-    cursor: &mut Rational,
-    event: &InstrumentEvent,
-) -> Result<(Rational, Option<Rational>)> {
-    let start = match &event.position {
-        Some(pos) => clock.local(origin, pos)?,
-        None => *cursor,
-    };
-    let end = event.duration().map(|q| start.checked_add(q)).transpose()?;
-    *cursor = super::resolve::advance(step, start, end.unwrap_or(start))?;
-    Ok((start, end))
 }
 
 impl<'a> Instance<'a> {
