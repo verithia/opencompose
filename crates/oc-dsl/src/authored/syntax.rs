@@ -44,6 +44,21 @@ impl Line<'_> {
         Some(self.token_range(header(self.text).ok()?.0))
     }
 
+    /// Name and both endpoints of a parsed section. These are source token
+    /// boundaries so editing one field preserves the spellings of the others.
+    pub fn section_fields(&self) -> Option<[std::ops::Range<usize>; 3]> {
+        let parts = split(header(self.text).ok()?.0, ' ');
+        let ["@section", name, range] = parts.as_slice() else {
+            return None;
+        };
+        let (start, end) = wrapped(range, '[', ']').ok()?.split_once(" - ")?;
+        Some([
+            self.token_range(name),
+            self.token_range(start),
+            self.token_range(end),
+        ])
+    }
+
     /// Byte range of a named declaration property, whether written in the
     /// header or on an indented line. Quoted names may contain separators.
     pub fn property_range(&self, key: &str) -> Option<std::ops::Range<usize>> {

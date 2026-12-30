@@ -371,7 +371,14 @@ direct lookup. This does not change the cost of listing an entire project.
 
 The installed reader also indexes the project header, sections and markers
 by declaration slot. The form query, declaration batch and desktop marker
-commands use these source ranges. A name must resolve once before an edit.
+and section commands use these source ranges. A name-based edit requires a
+unique match. The section lane sends the slot with the document revision.
+A rename or boundary drag changes one token in that declaration, preserving
+the label, comments and the spelling of the other endpoint. A drag produces
+one history entry on release. The lane shares the placement clock and span
+index implementation. Both timelines use the same marker gestures, loop
+strip and punch overlay in `TimelineRuler`.
+
 A clock map change rewrites the header and keeps surrounding text. A
 marker edit replaces just its declaration. The resulting structural edit
 still needs document validation because a clock change can affect every

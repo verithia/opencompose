@@ -803,11 +803,12 @@ pub use read::{
 pub use syntax::{Diagnostic, DiagnosticKind, Document, Line, SourceTree, SyntaxSubject};
 mod write;
 pub use write::{
-    format_preserving_comments, level as serialize_level, serialize, serialize_and_reopen,
+    format_preserving_comments, level as serialize_level,
+    project_time as serialize_project_position, serialize, serialize_and_reopen,
     serialize_automation_point, serialize_bus, serialize_checked, serialize_clip, serialize_marker,
     serialize_offset, serialize_placement, serialize_placement_groups, serialize_preset,
-    serialize_preset_params, serialize_track, serialize_track_header, splice_project_clock,
-    with_serialized_document, with_serialized_edit_session,
+    serialize_preset_params, serialize_section_header, serialize_track, serialize_track_header,
+    splice_project_clock, with_serialized_document, with_serialized_edit_session,
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

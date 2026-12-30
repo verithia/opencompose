@@ -373,12 +373,7 @@ fn render(p: &Project, out: &mut Output) -> fmt::Result {
     for section in &p.sections {
         let mut f = Props::default();
         f.opt("label", section.label.as_deref().map(quote));
-        write!(
-            out,
-            "\n@section {} {}",
-            name(&section.name),
-            range(&section.pass)
-        )?;
+        write!(out, "\n{}", serialize_section_header(section))?;
         f.finish_header(out)?;
     }
     for marker in &p.markers {
@@ -540,6 +535,11 @@ fn title(out: &mut Output, keyword: &str, title: Option<&str>) -> fmt::Result {
 fn quote(s: &str) -> String {
     serde_json::to_string(s).expect("string")
 }
+/// The editable portion before a section's optional label and comments.
+pub fn serialize_section_header(section: &Section) -> String {
+    format!("@section {} {}", name(&section.name), range(&section.pass))
+}
+
 /// A single project marker without surrounding separators.
 pub fn serialize_marker(marker: &Marker) -> String {
     format!(
@@ -549,7 +549,8 @@ pub fn serialize_marker(marker: &Marker) -> String {
     )
 }
 
-pub(super) fn project_time(p: &Position) -> String {
+/// Format a project position without changing its anchor.
+pub fn project_time(p: &Position) -> String {
     if p.is_anchored() {
         p.canonical_project_text(None)
     } else {

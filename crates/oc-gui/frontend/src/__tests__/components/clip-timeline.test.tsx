@@ -7,7 +7,7 @@ import { store } from "../../stores/project";
 import { i18n } from "../../stores/i18n";
 import { dispatchKeydown, resetBinding, setBinding } from "../../stores/keymap";
 import { parseBinding } from "../../stores/commands";
-import { gridDivision } from "../../stores/grid";
+import { gridDivision, setGridDivision } from "../../stores/grid";
 import { closeNewClip, newClipRequest } from "../../stores/clipResources";
 import { panelStore } from "../../stores/panels";
 import { ClipTimeline } from "../../components/ClipTimeline";
@@ -2093,4 +2093,131 @@ it("detaches on user pan, follows a scrub temporarily, and reattaches on fresh P
     store.setScrubPosition(null);
     store.adoptTransport(TRANSPORT_STOPPED());
   }
+});
+
+function withSections() {
+  const at = (bar: number) => ({ bar, beat: 1, subdivision: 0 });
+  const lead = { name: "Lead", label: "Full band", pass: { start: at(2), end: at(4) } };
+  const breakdown = { name: "Break", pass: { start: at(4), end: at(7) } };
+  const frame = fixture(2);
+  const markers = [{ name: "Cue", position: { ...at(1), exact: {
+    anchored: false, musical: { num: 3, den: 2 }, has_time: false,
+  } } }];
+  const authored = { ...frame.authored, project: { ...frame.authored.project, markers, sections: [lead, breakdown] } };
+  const properties = { ...frame.project.properties,
+    time_sig_map: [{position: at(2), numerator: 3, denominator: 4}],
+    key_map: [{ position: at(2), root: "D" as const, accidental: "Flat" as const, mode: "Minor" }] };
+  expect(store.applyExternalSnapshot({ ...frame, authored, project: { ...frame.project, properties } })).toBe(true);
+  const original = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (cmd, args) => {
+    if (cmd === "set_loop_region") return { start_beats: args.startBeats, end_beats: args.endBeats, enabled: args.enabled };
+    if (cmd === "clip_edit_sections" || cmd === "clip_edit_markers") return fixture(3);
+    return original(cmd, args);
+  });
+  return render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+}
+
+const sectionEdits = () => invokeMock.mock.calls.filter(([cmd]) => cmd === "clip_edit_sections").map(([, args]) => args.request);
+
+it("aligns sections with meter changes, key events and the rehearsal range without editing the project", async () => {
+  const { container } = withSections();
+  const lead = screen.getByRole("button", {name: /^Lead 2:1:0/});
+  expect(lead.parentElement?.style.left).toBe("112px");
+  expect(lead.parentElement?.style.width).toBe("168px");
+  expect(screen.getByText("D♭m").style.left).toBe("112px");
+  expect(screen.getByText("Full band")).toBeVisible();
+  fireEvent.click(lead);
+  await waitFor(() => expect(store.loopRegion()).toEqual({start: 4, end: 10}));
+  expect(container.querySelector<HTMLElement>("[data-loop-band]")?.style.width).toBe("168px");
+  expect(lead).toHaveAttribute("aria-pressed", "true");
+  expect(sectionEdits()).toHaveLength(0);
+  await store.clearLoopRegion();
+});
+
+it("commits one section edge on release, cancels on Escape and never writes a crossed edge", async () => {
+  withSections();
+  const handle = screen.getByRole("button", {name: "End of Lead"});
+  pointer(handle, "down", 280);
+  pointer(document, "move", 224);
+  expect(handle.parentElement?.style.width).toBe("112px");
+  fireEvent.keyDown(document, {key: "Escape"});
+  expect(handle.parentElement?.style.width).toBe("168px");
+  pointer(handle, "down", 280);
+  pointer(document, "move", 28);
+  pointer(document, "up", 28);
+  expect(sectionEdits()).toHaveLength(0);
+  pointer(handle, "down", 280);
+  pointer(document, "move", 245);
+  pointer(document, "move", 224);
+  expect(sectionEdits()).toHaveLength(0);
+  pointer(document, "up", 224);
+  await waitFor(() => expect(sectionEdits()).toHaveLength(1));
+  expect(sectionEdits()[0]).toMatchObject({base:{revision:2},action:{
+    kind:"resize",index:0,edge:"end",position: (8 * gridDivision()) + "/" + gridDivision() + "q",
+  }});
+});
+
+it("renames the authored section", async () => {
+  withSections();
+  fireEvent.dblClick(screen.getByRole("button", {name:/^Lead 2:/}));
+  const field = screen.getByRole("textbox", {name:"Rename section"});
+  fireEvent.input(field, {target:{value:"Chorus"}});
+  fireEvent.submit(field.closest("form")!);
+  await waitFor(() => expect(sectionEdits()[0]?.action).toEqual({kind:"rename",index:0,name:"Chorus"}));
+});
+
+it("turns the drawn rehearsal span into a section through the ruler menu", async () => {
+  const { container } = withSections();
+  const strip = container.querySelector("[data-loop-strip]")!;
+  pointer(strip, "down", 224);
+  pointer(document, "move", 112);
+  pointer(document, "up", 112);
+  await waitFor(() => expect(store.loopRegion()).toEqual({start:4,end:8}));
+  fireEvent.contextMenu(strip);
+  fireEvent.click(await screen.findByRole("menuitem", {name:"Create section from range"}));
+  const field = screen.getByRole("textbox", {name:"Add section here"});
+  fireEvent.input(field, {target:{value:"Theme"}});
+  fireEvent.submit(field.closest("form")!);
+  await waitFor(() => expect(sectionEdits()[0]?.action).toMatchObject({kind:"add",name:"Theme",start:"4q",end:"8q"}));
+  await store.clearLoopRegion();
+});
+
+it("drops stale section edits when another author replaces the arrangement", () => {
+  withSections();
+  fireEvent.dblClick(screen.getByRole("button", {name:/^Lead 2:/}));
+  expect(screen.getByRole("textbox", {name:"Rename section"})).toBeVisible();
+  expect(store.applyExternalSnapshot(fixture(3))).toBe(true);
+  expect(screen.queryByRole("textbox", {name:"Rename section"})).toBeNull();
+  expect(sectionEdits()).toHaveLength(0);
+});
+
+it("places exact marker positions and punch ranges on the same axis as the sections", () => {
+  const { container } = withSections();
+  const cue = container.querySelector<HTMLElement>('[data-marker="Cue"]')!;
+  expect(cue.style.left).toBe("42px");
+  pointer(cue, "down", 42);
+  pointer(document, "move", 112);
+  expect(cue.style.left).toBe("112px");
+  fireEvent.keyDown(document, {key: "Escape"});
+  expect(cue.style.left).toBe("42px");
+  store.adoptPunch({start_beats:1, end_beats:3, enabled:true});
+  const band = container.querySelector<HTMLElement>("[data-punch-band]")!;
+  expect(band.style.left).toBe("28px");
+  expect(band.style.width).toBe("56px");
+  store.adoptPunch({start_beats:null,end_beats:null,enabled:false});
+});
+
+it("commits a marker at a triplet position without rounding it down to a sixteenth", async () => {
+  const previous = gridDivision();
+  onTestFinished(() => { setGridDivision(previous); });
+  setGridDivision(3);
+  const { container } = withSections();
+  const cue = container.querySelector<HTMLElement>('[data-marker="Cue"]')!;
+  pointer(cue, "down", 42);
+  pointer(document, "move", 9);
+  pointer(document, "up", 9);
+  await waitFor(() => {
+    const change = invokeMock.mock.calls.find(([cmd]) => cmd === "clip_edit_markers");
+    expect(change?.[1].request.action).toMatchObject({kind: "move", name: "Cue", position: {authored: "1/3q"}});
+  });
 });

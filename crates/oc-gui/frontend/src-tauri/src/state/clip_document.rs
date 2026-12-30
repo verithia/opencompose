@@ -1094,6 +1094,7 @@ fn clip_command(name: &str) -> bool {
                 | "clip_clock"
                 | "clip_set_clock_map"
                 | "clip_edit_markers"
+                | "clip_edit_sections"
                 | "clip_create"
                 | "clip_label"
                 | "clip_notes"

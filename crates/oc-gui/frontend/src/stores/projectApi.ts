@@ -335,6 +335,14 @@ export const clipSetClockMap = (
     | { kind: "time_sig_map"; points: import("../types/project").TimeSigPoint[] },
 ) => invoke<EditReply>("clip_set_clock_map", { request: { base, change } });
 
+export type ClipSectionAction =
+  | { kind: "add"; name: string; start: string; end: string }
+  | { kind: "resize"; index: number; edge: "start" | "end"; position: string }
+  | { kind: "rename"; index: number; name: string }
+  | { kind: "remove"; index: number };
+export const clipEditSections = (base: ClipBase, action: ClipSectionAction) =>
+  invoke<EditReply>("clip_edit_sections", { request: { base, action } });
+
 export type ClipMarkerAction =
   | { kind: "add"; name: string; position: import("../types/project").BarBeat }
   | { kind: "move"; name: string; position: import("../types/project").BarBeat }

@@ -1,3 +1,4 @@
+import { clipPosition } from "../utils/clipRows";
 import { batch, createMemo, createSignal } from "solid-js";
 import type { BarBeat, Effect, Project, ProjectSnapshot } from "../types/project";
 import { projectClock } from "../utils/projectClock";
@@ -510,7 +511,7 @@ export function createPlaybackStore(
   async function seekToMarker(position: BarBeat) {
     const clock = projectClock(project.properties);
     setCursorActive(true);
-    await seek(clock.quarterAt(position));
+    await seek(clipPosition(position, clock));
   }
 
   async function togglePlayPause() {

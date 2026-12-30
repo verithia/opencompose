@@ -16,7 +16,9 @@ import { registerCommand } from "../stores/commands";
 import { beginBlockGesture, endBlockGesture, isSecondaryClick } from "../stores/gesture";
 import { gridDivision, GRID_OPTIONS, gridOptionLabel, setGridDivision, snappedQuarterText, snapQuarterToGrid } from "../stores/grid";
 import { i18n } from "../stores/i18n";
-import { rowInk, type ClipRow, type ClipRowPlacement } from "../utils/clipRows";
+import { createClipSections } from "./ClipSections";
+import { RulerRanges, createRulerMarkers } from "./TimelineRuler";
+import { clipPosition, rowInk, type ClipRow, type ClipRowPlacement } from "../utils/clipRows";
 import { projectClock } from "../utils/projectClock";
 import { beginPointerDrag } from "../utils/pointerDrag";
 import { createTimelineViewport } from "../utils/timelineViewport";
@@ -126,7 +128,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
   let tabOpener: HTMLElement | undefined;
   let viewport!: HTMLDivElement;
   let gutter!: HTMLDivElement;
-  const headerHeight = () => gutter.offsetHeight;
+  const headerHeight = () => gutter.offsetHeight + form.height();
   let ruler!: HTMLDivElement;
   const visibility = createTimelineViewport(() => viewport, !!props.recordingSeconds);
   const clock = createMemo(() => projectClock(store.project.properties));
@@ -148,9 +150,17 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
   const dormant = createMemo(() => new Set(store.authored()?.dormant_hosted_automation));
   const isDormant = createSelector(dormant, (id: number, ids) => ids.has(id));
   const recordingEnd = createMemo(() => props.recordingSeconds ? clock().quarterAtSeconds(props.recordingSeconds) : 0);
+  const form = createClipSections({ clock, blocked: () => blocked(), scale: () => scale(), bounds: () => bounds(), at: x => at(x) });
+  const authoredMarkers = createMemo(() => {
+    const raw = (store.authored()?.project as { markers?: import("../types/project").Marker[] } | undefined)?.markers;
+    return raw ?? store.project.markers ?? [];
+  });
+  const markerEnd = createMemo(() => authoredMarkers().reduce(
+    (q, marker) => Math.max(q, clipPosition(marker.position, clock()) + 1), 0,
+  ));
   const total = createMemo(() => {
     if (recordingEnd() > 0) return recordingEnd();
-    let end = 16;
+    let end = Math.max(16, form.end(), markerEnd());
     for (const { layout } of layouts().values()) end = Math.max(end, layout.end);
     return end;
   });
@@ -177,13 +187,9 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
   const [bounds, setBounds] = createSignal({ left: 0, right: 0 });
 
   const [prompt, setPrompt] = createSignal<{ placement: ClipRowPlacement; unique: boolean; track: number }>();
-  const [markerPrompt, setMarkerPrompt] = createSignal<{ kind: "add"; position: { bar: number; beat: number; subdivision: number } } | { kind: "rename"; name: string }>();
+  const [markerPrompt, setMarkerPrompt] = createSignal<{ generation: number; revision: number; position: import("../types/project").BarBeat }>();
   const [tempoLaneOpen, setTempoLaneOpen] = createSignal(false);
   const [rename, setRename] = createSignal<RenameTarget>();
-  const authoredMarkers = createMemo(() => {
-    const raw = (store.authored()?.project as { markers?: { name: string; position: { bar: number; beat: number; subdivision?: number } }[] } | undefined)?.markers;
-    return raw ?? store.project.markers ?? [];
-  });
   const [menuRow, setMenuRow] = createSignal<number>();
   const [openByRow, setOpenByRow] = createStore<Record<number, number | undefined>>({});
   const [revealedByRow, setRevealedByRow] = createStore<Record<number, number | undefined>>({});
@@ -457,6 +463,14 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
     }
   }
   const at = (clientX: number) => Math.max(0, (clientX - ruler.getBoundingClientRect().left) / scale());
+  const focusRuler = () => viewport.focus({ preventScroll: true });
+  const gridAt = (x: number) => snapQuarterToGrid(at(x), gridDivision());
+  const markers = createRulerMarkers({ at: gridAt, scale, focus: focusRuler, blocked, position: q => {
+    const point = clock().barBeatAt(q);
+    // A legacy subdivision cannot express all divisions of the editing grid.
+    if (Math.abs(clock().quarterAt(point) - q) > 1e-9) point.authored = snappedQuarterText(q, gridDivision());
+    return point;
+  } });
   const scrubAt = (clientX: number) => Math.min(total(), at(clientX));
   function snappedAt(x: number) {
     return snappedQuarterText(at(x), gridDivision());
@@ -488,7 +502,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
     setPrompt(undefined);
   }, { defer: true }));
   createEffect(() => { if (terminalEditing() && dragging()) cancel?.(); });
-  const scrub = createRulerScrub(scrubAt, () => viewport.focus({ preventScroll: true }));
+  const scrub = createRulerScrub(scrubAt, focusRuler);
   function gesture(e: PointerEvent & { currentTarget: Element }, row?: ClipRow, p?: ClipRowPlacement) {
     if (e.button !== 0 || isSecondaryClick(e) || store.documentLoadPending) return;
     if (!p || !row) {
@@ -733,14 +747,19 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
             onContextMenu={e => {
               e.preventDefault();
               if (blocked()) return;
-              const q = snapQuarterToGrid(at(e.clientX), gridDivision());
-              const pos = clock().barBeatAt(q);
+              const q = gridAt(e.clientX);
+              const revision = store.documentRevision();
+              const generation = store.documentIdentity().generation;
               openContextMenu({
                 x: e.clientX,
                 y: e.clientY,
-                items: [{
+                available: () => generation === store.documentIdentity().generation && revision === store.documentRevision(),
+                items: [...form.addItems(q), ...(store.loopRegion() ? [
+                  { label: t("loop.toggle"), checked: store.loop().enabled, onSelect: () => void store.toggleLoop() },
+                  { label: t("loop.clear"), onSelect: () => void store.clearLoopRegion() },
+                ] : []), {
                   label: t("marker.add"),
-                  onSelect: () => { setMarkerPrompt({ kind: "add", position: { bar: pos.bar, beat: pos.beat, subdivision: pos.subdivision ?? 0 } }); },
+                  onSelect: () => { if (revision === store.documentRevision()) setMarkerPrompt({ generation, revision, position: clock().barBeatAt(cursor()) }); },
                 }],
               });
             }}
@@ -757,28 +776,18 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
                 <For each={marks().bars}>{bar => <span style={{ left: barLeft(bar) }}>{marks().labels.has(bar) ? bar : ""}</span>}</For>
               </div>
             </div>
+            <RulerRanges scale={scale()} at={gridAt} focus={focusRuler} />
             <Show when={authoredMarkers().length}>
               <div class="clip-markers-layer" style={{ width: px(spanWidth()) }}>
                 <For each={authoredMarkers()}>{marker => {
-                  const q = () => clock().quarterAt({ bar: marker.position.bar, beat: marker.position.beat, subdivision: marker.position.subdivision ?? 0 });
-                  return <button type="button" class="clip-marker-flag"
-                    style={{ left: `${(q() / total()) * 100}%` }}
-                    title={marker.name}
-                    onClick={e => { e.stopPropagation(); void store.seek(q()); }}
-                    onContextMenu={e => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      if (blocked()) return;
-                      openContextMenu({
-                        x: e.clientX,
-                        y: e.clientY,
-                        items: [
-                          { type: "heading", label: marker.name },
-                          { label: t("marker.rename"), onSelect: () => { setMarkerPrompt({ kind: "rename", name: marker.name }); } },
-                          { label: t("marker.delete"), danger: true, onSelect: () => void store.removeMarker(marker.name) },
-                        ],
-                      });
-                    }}>{marker.name}</button>;
+                  const q = () => markers.preview(marker) ?? markers.quarter(marker);
+                  return <button type="button" class="clip-marker-flag" data-marker={marker.name}
+                    style={{ left: px(q() * scale()) }}
+                    {...useTooltip(() => t("marker.flagHint", { name: marker.name }))}
+                    onPointerDown={e => markers.start(e, marker)}
+                    onClick={e => { if (!e.detail) void store.seekToMarker(marker.position); }}
+                    onDblClick={() => markers.rename(marker)}
+                    onContextMenu={e => markers.menu(e, marker)}>{marker.name}</button>;
                 }}</For>
               </div>
             </Show>
@@ -793,6 +802,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
             </Show>
           </div>
         </div>
+        <form.Lane />
         <Show when={tempoLaneOpen()}>
           <div class="clip-tempo-row">
             <div class="clip-gutter clip-tempo-gutter"><TempoLaneHeader /></div>
@@ -1073,17 +1083,18 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
     </div>
     <Show when={rename()} keyed>{target => <InlineTimelineName target={target}
       close={() => { if (rename() === target) setRename(undefined); }} />}</Show>
+    <form.Dialog />
+    <markers.Dialogs />
     <Show when={markerPrompt()} keyed>{mp => (
       <TextPromptDialog
-        title={t(mp.kind === "add" ? "marker.add" : "marker.rename")}
-        initial={mp.kind === "add" ? `Marker ${authoredMarkers().length + 1}` : mp.name}
+        title={t("marker.add")}
+        initial=""
         onCancel={() => setMarkerPrompt(undefined)}
         onConfirm={value => {
           setMarkerPrompt(undefined);
           const trimmed = value.trim();
           if (!trimmed) return;
-          if (mp.kind === "add") void store.addMarker(trimmed, mp.position);
-          else void store.renameMarker(mp.name, trimmed);
+          if (mp.generation === store.documentIdentity().generation && mp.revision === store.documentRevision()) void store.addMarker(trimmed, mp.position);
         }}
       />
     )}</Show>

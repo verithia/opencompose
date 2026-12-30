@@ -1,5 +1,15 @@
 /** Columns follow the language chooser. */
 const rows = {
+  "section.lane": ["Sections", "编曲段落", "編曲段落", "セクション", "Secciones"],
+  "section.add": ["Add section here", "在此添加编曲段落", "在此新增編曲段落", "ここにセクションを追加", "Añadir sección aquí"],
+  "section.fromRange": ["Create section from range", "从选区创建编曲段落", "從選取範圍建立編曲段落", "範囲からセクションを作成", "Crear sección del intervalo"],
+  "section.rename": ["Rename section", "重命名编曲段落", "重新命名編曲段落", "セクション名を変更", "Renombrar sección"],
+  "section.remove": ["Remove section", "移除编曲段落", "移除編曲段落", "セクション表示を削除", "Quitar marca de sección"],
+  "section.hint": ["Click to select the range. Double-click to rename. Drag either edge to resize.", "单击选择范围，双击重命名，拖动两端调整范围。", "按一下選取範圍，按兩下重新命名，拖曳兩端調整範圍。", "クリックで範囲を選択、ダブルクリックで名前を変更、端をドラッグして長さを調整します。", "Haz clic para seleccionar el intervalo y doble clic para renombrar. Arrastra los bordes para ajustar la duración."],
+  "section.start": ["Start of {name}", "{name} 的起点", "{name} 的起點", "{name} の開始位置", "Inicio de {name}"],
+  "section.end": ["End of {name}", "{name} 的终点", "{name} 的終點", "{name} の終了位置", "Fin de {name}"],
+  "section.key": ["Key", "调性", "調性", "調", "Tonalidad"],
+  "section.duplicate": ["Section name already in use.", "该编曲段落名称已被使用。", "此編曲段落名稱已被使用。", "セクション名は使用中です。", "El nombre de sección ya está en uso."],
   "mixer.outputLevel": ["Output level", "输出电平", "輸出電平", "出力レベル", "Nivel de salida"],
   "mixer.outputFader": ["{name} output fader", "{name} 输出推子", "{name} 輸出推桿", "{name} の出力フェーダー", "Fader de salida de {name}"],
   "mixer.incomingStreams": ["Incoming streams", "输入流", "輸入串流", "入力信号", "Señales de entrada"],
