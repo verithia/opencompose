@@ -81,9 +81,17 @@ For a bus or master insert, open **Mixer**, select the channel and expand
 the insert. VST2, Audio Unit and LV2 instruments and inserts also support
 the parameter list. Select a uniquely named control. The lane keeps the
 original plug-in selector and parameter name. Instrument values are
-normalized to 0–1. VST2, Audio Unit and LV2 inserts use the plug-in's own units.
+normalized to 0–1. VST2 insert values are also normalized. Audio Unit and LV2
+inserts use the plug-in's own units.
 Audio Units require macOS. Native editor touch capture is available for
 VST3 and CLAP.
+
+An insert with an explicit `vst2.` selector on a bus or master can bind a
+held lane by zero-based parameter index, for example
+`automation: bus(room).fx(duck)."Mix"#7, hold`. The label is for display.
+Check that the installed version has the same parameter order. A missing
+index fails preparation. A slipped placement can start inside a linear or
+stepped segment. Split a curved segment at a control point before trimming.
 
 The saved VST3 and CLAP address uses the control label and native ID, for example
 `clip(chord).keys."Cutoff"#42`. The label is for display. The optional

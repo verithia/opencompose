@@ -10,6 +10,7 @@ pub enum ValueDomain {
     Pan,
     Level,
     Hosted,
+    NormalizedHosted,
     Synth,
     DynamicEqWidth,
     DynamicEqWidthWithQ,
@@ -62,6 +63,7 @@ pub(super) enum ValueRule {
     Pan,
     Level,
     Hosted,
+    NormalizedHosted,
     Synth {
         control: SynthControl,
         declares_patch: bool,
@@ -96,6 +98,7 @@ impl ValueRule {
             Self::Pan => ValueDomain::Pan,
             Self::Level => ValueDomain::Level,
             Self::Hosted => ValueDomain::Hosted,
+            Self::NormalizedHosted => ValueDomain::NormalizedHosted,
             Self::Synth { .. } => ValueDomain::Synth,
         };
         let canonical_key = match (self, resolved) {
@@ -159,6 +162,9 @@ impl ValueRule {
             (Self::Level, Value::Level(Level::Percent(n))) => n.is_finite() && *n >= 0.,
             (Self::Level | Self::Hosted, Value::Level(Level::Silence)) => true,
             (Self::Level | Self::Hosted, Value::Level(Level::Db(n))) => n.is_finite(),
+            (Self::NormalizedHosted, _) => {
+                super::super::hosted_receiver::normalized_automation_value(value).is_some()
+            }
             (Self::Hosted, Value::Number(n)) => (0.0..=1.0).contains(n),
             (Self::Hosted, Value::Level(Level::Percent(n))) => (0.0..=100.0).contains(n),
             (
@@ -237,6 +243,7 @@ impl ValueDomain {
             Self::Hosted => {
                 "a normalized number from 0 to 1, 0% to 100%, or a supported physical unit"
             }
+            Self::NormalizedHosted => "a normalized number from 0 to 1 or 0% to 100%",
             Self::Synth => "the declared synth parameter unit and range",
             Self::DynamicEqWidth => {
                 "a width from 0 to 8 octaves on a bell, notch, or band-pass filter"
@@ -256,6 +263,7 @@ impl ValueDomain {
             Self::Synth => {
                 "Use the declared synth parameter unit and range or a percentage from 0 to 100."
             }
+            Self::NormalizedHosted => "Use a normalized number from 0 to 1 or 0% to 100%.",
             Self::Pan => "Set pan to a bare number between -1 and 1.",
             Self::Level => "Use dB, -inf or a nonnegative percentage for a level.",
             Self::Hosted => {

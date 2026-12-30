@@ -2815,16 +2815,11 @@ fn restore_hosted_insert(
                 512,
                 move |instance| {
                     plugin_state::apply(&state, |bytes| instance.set_state_bytes(bytes))?;
-                    for (name, value) in &params {
-                        instance.set_param(name, *value);
-                    }
-                    if !inspection && (state.is_some() || !params.is_empty()) {
-                        instance.prepare_restored_insert(transport.as_ref())
-                    } else {
-                        instance
-                            .prepare_block_buffers(512)
-                            .map_err(|error| format!("Block preparation failed: {error:?}"))
-                    }
+                    instance.prepare_insert_controls(
+                        &params,
+                        !inspection && (state.is_some() || !params.is_empty()),
+                        transport.as_ref(),
+                    )
                 },
             )
             .map_err(|error| {

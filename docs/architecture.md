@@ -124,6 +124,21 @@ including the value to restore when a lane ends.
 
 ## 4. Mix through the graph
 
+### Insert control order
+
+The [VST2 host](vst2.md) resolves explicit insert controls against the
+loaded parameter inventory. It restores the bank first, applies the
+controls, probes latency with the transport stopped, then rebinds them
+after reactivation. The mixer can update that baseline. A rewind restores
+it through prepared handles, without looking up names or allocating in the
+audio callback. Loading a bank or program invalidates the old handles.
+
+For an effect without queued parameter events, the automation scheduler
+splits processing at its existing event boundaries. It supplies the
+segment clock before writing controls. The MIDI adapter and Intel bridge
+forward that clock, including an absent clock. A scheduled value never
+replaces the stored mixer value.
+
 ### Inspecting a signal
 
 The clip compiler records the insert stage and authored effect count for

@@ -167,6 +167,7 @@ impl Fixture {
             param_defaults: Vec::new(),
             param_can_automate: Vec::new(),
             prepared_parameters: oc_audio::PreparedParameterOwner::new(),
+            insert_overrides: None,
             parameter_name_lookups: Cell::new(0),
             sample_rate: 48_000,
             max_block_frames: 8,

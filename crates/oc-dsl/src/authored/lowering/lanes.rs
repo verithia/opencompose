@@ -2,6 +2,7 @@
 //! writer, even when that writer later releases to the base value.
 use super::mixer::NodeOwner;
 use super::*;
+use crate::authored::hosted_receiver::{HostedInsertParameter, normalized_automation_value};
 use crate::{
     address::{EffectSelector, MixControl},
     ast::{AutomationLane, ParamValue, TimeRange},
@@ -11,7 +12,10 @@ use crate::{
     },
 };
 
+mod held_curve;
 mod readback;
+#[cfg(test)]
+mod vst2_insert_tests;
 pub(super) use readback::ReadIndex;
 pub use readback::{AutomationRead, AutomationReadOwner, AutomationScoreSlot};
 
@@ -186,16 +190,18 @@ impl<'a> Targets<'a, '_> {
         let at_effect_slot =
             |owner, chain: &[score::Effect], slot: usize| -> Result<Option<Binding>> {
                 let device = &chain.get(slot).ok_or_else(bad)?.effect_type;
-                let parameter = match a.parameter_identity() {
-                    Some(ParameterIdentity::Hosted { id, .. }) => {
-                        let score::EffectType::Plugin(selector) = device else {
-                            return Err(bad());
-                        };
-                        HostedReceiver::parse(selector)
+                let (parameter, hosted) = match a.parameter_identity() {
+                    Some(ParameterIdentity::Hosted { id, .. }) => (
+                        HostedInsertParameter::resolve(device, *id)
                             .ok_or_else(bad)?
-                            .score_key(*id, "")
+                            .score_key(),
+                        true,
+                    ),
+                    _ => {
+                        let key = parameter()?;
+                        let hosted = is_native_automation_key(&key);
+                        (key, hosted)
                     }
-                    _ => parameter()?,
                 };
                 if parameter.starts_with(NAMED_INSERT_AUTOMATION_PREFIX)
                     && !named_insert_automation_matches(device, &parameter)
@@ -212,7 +218,7 @@ impl<'a> Targets<'a, '_> {
                 }
                 Ok(Some(Binding {
                     owner,
-                    hosted: is_native_automation_key(&parameter),
+                    hosted,
                     parameter: format!("fx{}.{}", slot + 1, parameter),
                 }))
             };
@@ -410,6 +416,12 @@ fn prepare(
     hosted: bool,
 ) -> Result<AutomationLane> {
     let discrete = patch.is_some_and(patch::PatchControl::discrete);
+    let clip_held_insert = hosted
+        && c.hold
+        && c.target.effect_selector().is_some()
+        && c.target
+            .parameter_identity()
+            .is_some_and(ParameterIdentity::is_hosted);
     let bad = || gap(c.target.canonical_text(), PlaybackGap::AutomationWindow);
     let w = pass.window;
     let mut cursor = w.origin;
@@ -421,7 +433,9 @@ fn prepare(
         };
         cursor = super::super::resolve::advance(c.step, q, q)?;
         let curve = p.playback_curve().map_err(|_| bad())?;
-        if (q.is_negative() && !discrete) || (discrete && matches!(curve, Curve::Bezier(_))) {
+        if (q.is_negative() && !discrete && !clip_held_insert)
+            || (discrete && matches!(curve, Curve::Bezier(_)))
+        {
             return Err(bad());
         }
         points.push((
@@ -431,15 +445,7 @@ fn prepare(
                 value: match patch {
                     Some(control) => control.point(control.native(&p.value)?)?,
                     None if hosted => {
-                        let normalized = match p.value {
-                            Value::Number(value) => value,
-                            Value::Level(Level::Percent(percent)) => percent / 100.0,
-                            _ => return Err(bad()),
-                        };
-                        if !(0.0..=1.0).contains(&normalized) {
-                            return Err(bad());
-                        }
-                        ParamValue::Number(normalized)
+                        ParamValue::Number(normalized_automation_value(&p.value).ok_or_else(bad)?)
                     }
                     None => score_adapter::value(&p.value)?,
                 },
@@ -467,7 +473,9 @@ fn prepare(
             return Err(bad());
         }
     }
-    if c.hold && points.last().is_some_and(|(q, _)| *q > w.end) {
+    if clip_held_insert {
+        held_curve::clip_points(clock, w, &mut points).ok_or_else(bad)?;
+    } else if c.hold && points.last().is_some_and(|(q, _)| *q > w.end) {
         return Err(bad());
     }
     let mut lfo = score::LaneLfo::default();
@@ -640,7 +648,7 @@ pub(super) fn project(
                     plan.budget.payload(text.len())?;
                 }
             }
-            if binding.hosted && (!c.hold || c.lfo.is_some() || c.value_mapping.is_some()) {
+            if binding.hosted && !c.supports_hosted_playback() {
                 return Err(gap(
                     c.target.canonical_text(),
                     PlaybackGap::AutomationWindow,

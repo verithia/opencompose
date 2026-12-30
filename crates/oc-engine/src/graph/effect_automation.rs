@@ -85,6 +85,7 @@ pub(super) struct ParamLane {
     name: String,
     binding: DspBinding,
     slot_control: Option<SlotControl>,
+    checked_index: Option<u32>,
     prepared: Option<PreparedParameterHandle>,
     input: ParamInput,
     link: Option<LinkSignal>,
@@ -350,6 +351,7 @@ impl CompiledAutomation {
                 mapped_bounds::validate(parameter, device, Some((a.min(b), a.max(b))))?;
             }
             self.lanes.push(ParamLane {
+                checked_index: None,
                 name: parameter.to_owned(),
                 binding: binding(device, parameter),
                 slot_control,
@@ -409,22 +411,22 @@ pub(super) fn compile(
             .ok_or_else(|| format!("'{}' is not an effect parameter lane", lane.param))?;
         oc_dsl::automation::validate_effect_timing(&effect.effect_type, parameter)?;
         let named;
-        let parameter = if parameter.starts_with(oc_dsl::automation::NAMED_INSERT_AUTOMATION_PREFIX)
-        {
-            let oc_dsl::ast::EffectType::Plugin(id) = &effect.effect_type else {
-                continue;
+        let (parameter, checked_index) =
+            if parameter.starts_with(oc_dsl::automation::NAMED_INSERT_AUTOMATION_PREFIX) {
+                let oc_dsl::ast::EffectType::Plugin(id) = &effect.effect_type else {
+                    continue;
+                };
+                let Some(resolved) =
+                    oc_dsl::automation::named_insert_automation_parameter(parameter, id)
+                else {
+                    continue;
+                };
+                named = resolved;
+                (named.as_str(), checked_insert_index(id, &named))
+            } else {
+                (parameter, None)
             };
-            let Some(resolved) =
-                oc_dsl::automation::named_insert_automation_parameter(parameter, id)
-            else {
-                continue;
-            };
-            named = resolved;
-            named.as_str()
-        } else {
-            parameter
-        };
-        compiled.push(compile_lane(
+        let mut compiled_lane = compile_lane(
             parameter,
             lane,
             device,
@@ -432,12 +434,27 @@ pub(super) fn compile(
             sample_rate,
             owner,
             effect_index,
-        )?);
+        )?;
+        compiled_lane.checked_index = checked_index;
+        compiled.push(compiled_lane);
     }
     Ok(CompiledAutomation {
         clock,
         lanes: compiled,
     })
+}
+
+#[cfg(any(feature = "plugin-host", test))]
+fn checked_insert_index(selector: &str, parameter: &str) -> Option<u32> {
+    if oc_host::effect_plugin_selector(selector).0 != Some(oc_host::PluginFormat::Vst2) {
+        return None;
+    }
+    u32::try_from(oc_host::vst2::literal_parameter_index(parameter)?).ok()
+}
+
+#[cfg(not(any(feature = "plugin-host", test)))]
+fn checked_insert_index(_selector: &str, _parameter: &str) -> Option<u32> {
+    None
 }
 
 /// The optional detector input for one processing call.
@@ -496,6 +513,12 @@ impl AutomatedEffect {
                 // A live touch can write outside the authored span. In an
                 // offline graph, each writer need only follow its predecessor.
                 let previous = &lanes[stored.lane];
+                if let Some(index) = lane.checked_index
+                    && previous.prepared.is_none()
+                    && stored.value.is_none()
+                {
+                    return Err(AutomationPreparationError::MissingIndex(index));
+                }
                 independent_writers &= touch.is_none() && previous.ends_before(lane);
                 lanes[index].prepared = previous.prepared;
                 stored.lane = index;
@@ -508,10 +531,17 @@ impl AutomatedEffect {
                 binding = DspBinding::Direct;
                 value = inner.get_param(&lane.name);
             }
+            let value = value.filter(|v| v.is_finite());
+            if let Some(index) = lane.checked_index
+                && prepared.is_none()
+                && value.is_none()
+            {
+                return Err(AutomationPreparationError::MissingIndex(index));
+            }
             static_parameters.push(StaticParameter {
                 lane: index,
                 binding,
-                value: value.filter(|v| v.is_finite()),
+                value,
             });
             lanes[index].prepared = prepared;
         }
@@ -828,6 +858,16 @@ impl AutomatedEffect {
         let mut position = 0usize;
         let mut index = 0usize;
         while position < frames {
+            if let Some(transport) = &mut segment_transport {
+                transport.sample_pos = start + position as u64;
+            }
+            if events
+                .get(index)
+                .is_some_and(|(offset, ..)| *offset <= position as u64)
+            {
+                self.inner
+                    .begin_parameter_segment(segment_transport.as_ref());
+            }
             while let Some((offset, lane, value)) = events.get(index) {
                 if *offset > position as u64 {
                     break;
@@ -850,9 +890,6 @@ impl AutomatedEffect {
                 .map_or(frames, |(offset, _, _)| (*offset as usize).min(frames));
             let segment_end = next.max(position + 1);
             let segment = &mut buffer[position * 2..segment_end * 2];
-            if let Some(transport) = &mut segment_transport {
-                transport.sample_pos = start + position as u64;
-            }
             self.process_chunk(
                 segment,
                 input,
@@ -914,6 +951,7 @@ fn compile_lane(
     }
     let smoothing = curve.smoothing_alpha();
     Ok(ParamLane {
+        checked_index: None,
         name: parameter.to_string(),
         binding: binding(device, parameter),
         slot_control,
@@ -1277,6 +1315,229 @@ mod tests {
                 .lanes
                 .is_empty()
         );
+    }
+
+    mod vst2_parameter_segments {
+        use super::*;
+        use oc_audio::PreparedParameterOwner;
+
+        type Stamp = (u64, f64);
+
+        #[derive(Debug, PartialEq)]
+        enum Call {
+            Begin(Option<Stamp>),
+            Write(Option<Stamp>, f64),
+            Process(Option<Stamp>, usize),
+        }
+
+        struct Insert {
+            calls: Arc<Mutex<Vec<Call>>>,
+            owner: Option<PreparedParameterOwner>,
+            time: Option<Stamp>,
+            gain: f64,
+            fail_at: Option<u64>,
+            failed: bool,
+        }
+
+        fn stamp(transport: &PluginTransport) -> Stamp {
+            (transport.sample_pos, transport.musical_snapshot().tempo)
+        }
+
+        impl Insert {
+            fn write(&mut self, value: f64) -> PreparedParameterOutcome {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(Call::Write(self.time, value));
+                self.failed = self
+                    .time
+                    .is_some_and(|(sample, _)| self.fail_at == Some(sample));
+                if self.failed {
+                    PreparedParameterOutcome::Failed
+                } else {
+                    self.gain = value;
+                    PreparedParameterOutcome::Applied
+                }
+            }
+        }
+
+        impl AudioEffect for Insert {
+            fn begin_parameter_segment(&mut self, transport: Option<&PluginTransport>) {
+                self.time = transport.map(stamp);
+                self.calls.lock().unwrap().push(Call::Begin(self.time));
+            }
+            fn process(&mut self, buffer: &mut [f32], _sample_rate: u32) {
+                for value in buffer {
+                    *value *= self.gain as f32;
+                }
+            }
+            fn process_with_context(
+                &mut self,
+                buffer: &mut [f32],
+                context: AudioProcessContext<'_>,
+            ) {
+                self.calls.lock().unwrap().push(Call::Process(
+                    context.transport.map(stamp),
+                    buffer.len() / 2,
+                ));
+                self.process(buffer, context.sample_rate);
+            }
+            fn prepare_parameter(&mut self, name: &str) -> Option<PreparedParameterHandle> {
+                (name == "#0").then_some(())?;
+                self.owner.as_ref()?.bind(0)
+            }
+            fn set_prepared_parameter(
+                &mut self,
+                handle: PreparedParameterHandle,
+                value: f64,
+            ) -> PreparedParameterOutcome {
+                assert_eq!(self.owner.as_ref().unwrap().resolve(handle).unwrap(), 0);
+                self.write(value)
+            }
+            fn set_param(&mut self, name: &str, value: f64) {
+                assert_eq!(name, "#0");
+                self.write(value);
+            }
+            fn get_param(&self, name: &str) -> Option<f64> {
+                (name == "#0").then_some(self.gain)
+            }
+            fn max_block_frames(&self) -> u32 {
+                3
+            }
+            fn processing_failed(&self) -> bool {
+                self.failed
+            }
+            fn reset(&mut self) {}
+            fn name(&self) -> &str {
+                "segment recorder"
+            }
+        }
+
+        const INSERT_SELECTOR: &str = "vst2.fixture";
+
+        fn insert_effect() -> Effect {
+            Effect {
+                effect_type: EffectType::Plugin(INSERT_SELECTOR.into()),
+                ..plugin_effect()
+            }
+        }
+
+        fn insert_recorder(prepared: bool, fail_at: Option<u64>) -> Insert {
+            Insert {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                owner: prepared.then(|| PreparedParameterOwner::new().unwrap()),
+                time: None,
+                gain: 1.,
+                fail_at,
+                failed: false,
+            }
+        }
+
+        fn insert_lane(parameter: &str) -> AutomationLane {
+            let key = oc_dsl::automation::named_insert_automation_key(INSERT_SELECTOR, parameter);
+            let mut automation = lane(
+                &format!("fx1.{key}"),
+                24000,
+                &[
+                    (BarBeat::new(1, 1, 23998), ParamValue::Number(0.25)),
+                    (BarBeat::new(1, 2, 0), ParamValue::Number(0.5)),
+                    (BarBeat::new(1, 2, 1), ParamValue::Number(0.75)),
+                ],
+            );
+            stairs(&mut automation);
+            automation
+        }
+
+        #[test]
+        fn vst2_parameter_segment_stamps_first_and_later_writes_before_processing() {
+            let properties = project("@project\n  tempo: 120\n    @1:2 60\n").properties;
+            let transport = PluginTransport::from_project(23998, 48000, &properties).unwrap();
+            let first = Some((23998, 120.0));
+            let change = Some((24000, 60.0));
+            let later = Some((24002, 60.0));
+            for (prepared, fails) in [(true, false), (false, false), (true, true)] {
+                let inner = insert_recorder(prepared, fails.then_some(24002));
+                let calls = Arc::clone(&inner.calls);
+                let compiled = compile(
+                    &insert_effect(),
+                    &[&insert_lane("#0")],
+                    &properties,
+                    48000,
+                    "bus:fixture",
+                    0,
+                )
+                .unwrap();
+                let mut effect = AutomatedEffect::new(
+                    Box::new(inner),
+                    compiled.lanes,
+                    48000,
+                    None,
+                    compiled.clock,
+                )
+                .unwrap();
+                let mut pcm = [1.0; 12];
+                effect.process_with_transport(&mut pcm, 48000, Some(transport.clone()));
+                let mut expected = vec![
+                    Call::Begin(first),
+                    Call::Write(first, 0.25),
+                    Call::Process(first, 2),
+                    Call::Begin(change),
+                    Call::Write(change, 0.5),
+                    Call::Process(change, 1),
+                    Call::Process(Some((24001, 60.0)), 1),
+                    Call::Begin(later),
+                    Call::Write(later, 0.75),
+                ];
+                if fails {
+                    assert!(effect.processing_failed());
+                    assert_eq!(pcm, [0.0; 12]);
+                } else {
+                    assert!(!effect.processing_failed());
+                    expected.push(Call::Process(later, 2));
+                    assert_eq!(
+                        pcm,
+                        [
+                            0.25, 0.25, 0.25, 0.25, 0.5, 0.5, 0.5, 0.5, 0.75, 0.75, 0.75, 0.75
+                        ]
+                    );
+                }
+                assert_eq!(*calls.lock().unwrap(), expected);
+            }
+        }
+
+        #[test]
+        fn vst2_missing_typed_index_refuses_preparation_even_after_an_unchecked_lane() {
+            let typed = insert_lane("#7");
+            let unchecked = AutomationLane {
+                param: "fx1.#7".into(),
+                ..typed.clone()
+            };
+            for lanes in [&[&typed][..], &[&unchecked, &typed][..]] {
+                let compiled = compile(
+                    &insert_effect(),
+                    lanes,
+                    &ProjectProperties::default(),
+                    48000,
+                    "master",
+                    0,
+                )
+                .unwrap();
+                let inner = insert_recorder(true, None);
+                let calls = Arc::clone(&inner.calls);
+                let prepared = AutomatedEffect::new(
+                    Box::new(inner),
+                    compiled.lanes,
+                    48000,
+                    None,
+                    compiled.clock,
+                );
+                assert!(matches!(
+                    prepared,
+                    Err(AutomationPreparationError::MissingIndex(7))
+                ));
+                assert!(calls.lock().unwrap().is_empty());
+            }
+        }
     }
 
     /// A plain device that records the value applied to each render segment.

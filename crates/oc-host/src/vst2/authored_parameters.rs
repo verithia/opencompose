@@ -1,9 +1,10 @@
 //! Checked static VST2 authoring, separate from realtime convenience setters.
 use super::*;
 use crate::preset_parameters::{
-    AuthoredParameterOwner, ParameterErrorKind, ParameterWriteDomain, PreparedParameterValue,
-    ResolvedParameter,
+    AuthoredParameter, AuthoredParameterOwner, ParameterApplyError, ParameterErrorKind,
+    ParameterWriteDomain, PreparedParameterValue, ResolvedParameter,
 };
+use oc_audio::{PreparedParameterError, PreparedParameterHandle};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -34,12 +35,218 @@ pub struct Vst2AuthoredParameterOwner<'a> {
     identity: Arc<()>,
     names: HashMap<String, Vec<i32>>,
     compact_names: HashMap<String, Vec<i32>>,
+    inventory: ParameterInventory,
+    insert_overrides: Option<PreparedInsertOverrides>,
+}
+
+#[derive(Clone, Copy)]
+struct ParameterInventory {
     count: i32,
     setter: Option<abi::SetParameterProc>,
     dispatcher: abi::DispatcherProc,
     revision: u64,
 }
+
+impl ParameterInventory {
+    /// Check the cached identities without calling the device or rebuilding its inventory.
+    fn check(self, instance: &Vst2Instance) -> Result<(), ParameterErrorKind> {
+        if instance.host.has_io_changed()
+            || instance
+                .host
+                .authored_inventory_revision
+                .load(Ordering::Acquire)
+                != self.revision
+        {
+            return Err(ParameterErrorKind::InventoryChanged);
+        }
+        // SAFETY: The caller has checked callback admission on this retained instance.
+        let descriptor = unsafe { &*instance.effect };
+        let setter = descriptor.set_parameter;
+        if self.setter.is_some() && setter.is_none() {
+            return Err(ParameterErrorKind::MissingCallback);
+        }
+        let dispatcher = descriptor
+            .dispatcher
+            .ok_or(ParameterErrorKind::MissingCallback)?;
+        if descriptor.num_params != self.count
+            || setter.map(|setter| setter as usize) != self.setter.map(|setter| setter as usize)
+            || dispatcher as usize != self.dispatcher as usize
+        {
+            return Err(ParameterErrorKind::InventoryChanged);
+        }
+        Ok(())
+    }
+}
+
+struct InsertOverride {
+    handle: PreparedParameterHandle,
+    value: Option<f32>,
+}
+
+/// Baseline of an insert's explicit controls, in authored write order. Live
+/// mixer edits can add a slot without resolving a new handle or growing scratch.
+pub(super) struct PreparedInsertOverrides {
+    inventory: ParameterInventory,
+    slots: Vec<InsertOverride>,
+    order: Vec<usize>,
+}
+
+impl PreparedInsertOverrides {
+    fn new(
+        instance: &Vst2Instance,
+        inventory: ParameterInventory,
+    ) -> Result<Self, ParameterErrorKind> {
+        let slots = (0..inventory.count)
+            .map(|index| {
+                let handle = instance
+                    .bind_prepared_index(index)
+                    .ok_or(ParameterErrorKind::InventoryChanged)?;
+                Ok(InsertOverride {
+                    handle,
+                    value: None,
+                })
+            })
+            .collect::<Result<Vec<_>, ParameterErrorKind>>()?;
+        Ok(Self {
+            inventory,
+            order: Vec::with_capacity(slots.len()),
+            slots,
+        })
+    }
+
+    fn record(&mut self, index: usize, value: f32) {
+        let slot = &mut self.slots[index];
+        if slot.value.replace(value).is_none() {
+            self.order.push(index);
+        }
+    }
+}
+
 impl Vst2Instance {
+    /// Apply explicit insert overrides against the current parameter inventory.
+    /// The latency probe deactivates and reactivates the device. Rebind after
+    /// that transition so a device which resets its controls receives the same
+    /// authored values, even when the first value is exactly zero.
+    pub fn prepare_insert_controls(
+        &mut self,
+        params: &[(String, f64)],
+        probe: bool,
+        transport: Option<&PluginTransport>,
+    ) -> Result<(), String> {
+        let assignments: Vec<_> = params
+            .iter()
+            .map(|(name, value)| AuthoredParameter {
+                name,
+                value: *value,
+                domain: ParameterWriteDomain::Normalized,
+            })
+            .collect();
+        self.prepare_block_buffers(self.max_block_frames as usize)
+            .map_err(|error| format!("VST2 insert preparation failed: {error:?}"))?;
+        // Detach the old baseline while the stopped probe resets the device.
+        // The final checked batch binds against the post-probe inventory.
+        let previous = self.insert_overrides.take();
+        let result = (|| {
+            if probe {
+                self.apply_insert_assignments(&assignments, false)
+                    .map_err(|error| error.to_string())?;
+                self.prepare_restored_insert(transport)?;
+            }
+            self.insert_overrides = self
+                .apply_insert_assignments(&assignments, true)
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        })();
+        if result.is_err() {
+            self.insert_overrides = previous;
+        }
+        result
+    }
+
+    fn apply_insert_assignments(
+        &mut self,
+        assignments: &[AuthoredParameter<'_>],
+        retain: bool,
+    ) -> Result<Option<PreparedInsertOverrides>, ParameterApplyError> {
+        if assignments.is_empty() {
+            return Ok(None);
+        }
+        let inventory_error = |kind| ParameterApplyError {
+            format: crate::PluginFormat::Vst2,
+            parameter: "<inventory>".into(),
+            kind,
+        };
+        let mut owner = self.authored_parameter_owner().map_err(inventory_error)?;
+        if retain {
+            owner.insert_overrides = Some(
+                PreparedInsertOverrides::new(owner.instance, owner.inventory)
+                    .map_err(inventory_error)?,
+            );
+        }
+        owner.apply_authored_parameters(assignments)?;
+        Ok(owner.insert_overrides)
+    }
+
+    pub(super) fn restore_insert_overrides(&mut self) -> Result<(), Vst2ProcessError> {
+        if let Some(overrides) = &self.insert_overrides {
+            self.host.set_time(None);
+            for &index in &overrides.order {
+                let slot = &overrides.slots[index];
+                self.write_insert_override(
+                    overrides.inventory,
+                    slot.handle,
+                    slot.value.expect("recorded override"),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A live mixer edit replaces the baseline without asking the processing
+    /// callback to allocate or acquire parameter identities.
+    pub(crate) fn set_live_parameter_by_name(&mut self, name: &str, value: f64) -> bool {
+        if self.insert_overrides.is_none() {
+            return self.set_param_by_name(name, value);
+        }
+        if !value.is_finite() || self.process_error.is_some() {
+            return false;
+        }
+        let Some(index) = self.param_index(name).map(|index| index as usize) else {
+            return false;
+        };
+        let overrides = self.insert_overrides.as_ref().unwrap();
+        let Some(slot) = overrides.slots.get(index) else {
+            return false;
+        };
+        let value = value.clamp(0.0, 1.0) as f32;
+        if let Err(error) = self.write_insert_override(overrides.inventory, slot.handle, value) {
+            self.note_process_error(error);
+            return false;
+        }
+        self.insert_overrides.as_mut().unwrap().record(index, value);
+        true
+    }
+
+    fn write_insert_override(
+        &self,
+        inventory: ParameterInventory,
+        handle: PreparedParameterHandle,
+        value: f32,
+    ) -> Result<(), Vst2ProcessError> {
+        let invalid = Vst2ProcessError::PreparedParameter(PreparedParameterError::Invalidated);
+        self.check_callback_route()?;
+        inventory.check(self).map_err(|_| invalid)?;
+        let index = self
+            .resolve_prepared_index(handle)
+            .map_err(Vst2ProcessError::PreparedParameter)?;
+        let setter = inventory.setter.ok_or(invalid)?;
+        self.write_parameter_callback(setter, index, value);
+        self.check_callback_route()?;
+        inventory.check(self).map_err(|_| invalid)?;
+        self.host.store_value(index, value);
+        Ok(())
+    }
+
     /// Borrow the authored parameter owner.
     pub fn authored_parameter_owner(
         &mut self,
@@ -94,10 +301,13 @@ impl<'a> Vst2AuthoredParameterOwner<'a> {
             identity: Arc::new(()),
             names: HashMap::new(),
             compact_names: HashMap::new(),
-            count,
-            setter,
-            dispatcher,
-            revision,
+            inventory: ParameterInventory {
+                count,
+                setter,
+                dispatcher,
+                revision,
+            },
+            insert_overrides: None,
         };
         owner.check_parameter_authority()?;
         for index in 0..count {
@@ -134,9 +344,7 @@ impl<'a> Vst2AuthoredParameterOwner<'a> {
         &mut self,
         rows: &[Vst2AuthoredInput],
     ) -> Result<(), crate::preset_parameters::ParameterApplyError> {
-        use crate::preset_parameters::{
-            OwnedAuthoredParameter, ParameterApplyError, classify_host_parameter,
-        };
+        use crate::preset_parameters::{OwnedAuthoredParameter, classify_host_parameter};
         let fail = |name: &str, kind| ParameterApplyError {
             format: crate::PluginFormat::Vst2,
             parameter: name.into(),
@@ -177,13 +385,15 @@ impl<'a> Vst2AuthoredParameterOwner<'a> {
         if native.is_empty() {
             return Ok(());
         }
-        if self.setter.is_none() {
+        if self.inventory.setter.is_none() {
             return Err(fail("<batch>", ParameterErrorKind::MissingCallback));
         }
         self.apply_owned_authored_parameters(&native)
     }
     fn bound_index(&self, key: &Vst2AuthoredParameterKey) -> Result<i32, ParameterErrorKind> {
-        if !Arc::ptr_eq(&key.authority, &self.identity) || !(0..self.count).contains(&key.index) {
+        if !Arc::ptr_eq(&key.authority, &self.identity)
+            || !(0..self.inventory.count).contains(&key.index)
+        {
             return Err(ParameterErrorKind::InventoryChanged);
         }
         Ok(key.index)
@@ -191,11 +401,8 @@ impl<'a> Vst2AuthoredParameterOwner<'a> {
     fn resolve(&self, name: &str) -> Result<i32, ParameterErrorKind> {
         // Union explicit #index with exact and existing compacted-name aliases.
         // Neither index spelling nor an exact match may override a collision.
-        let mut candidate = name
-            .trim()
-            .strip_prefix('#')
-            .and_then(|index| index.parse::<i32>().ok())
-            .filter(|index| (0..self.count).contains(index));
+        let mut candidate = literal_parameter_index(name.trim())
+            .filter(|index| (0..self.inventory.count).contains(index));
         let exact = name.trim().to_ascii_lowercase();
         let compact = normalized_param_chars(name).collect::<String>();
         for (names, key) in [(&self.names, &exact), (&self.compact_names, &compact)] {
@@ -232,33 +439,7 @@ impl AuthoredParameterOwner for Vst2AuthoredParameterOwner<'_> {
                 source: Box::new(error),
             });
         }
-        if self.instance.host.has_io_changed()
-            || self
-                .instance
-                .host
-                .authored_inventory_revision
-                .load(Ordering::Acquire)
-                != self.revision
-        {
-            return Err(ParameterErrorKind::InventoryChanged);
-        }
-        // SAFETY: the exclusive owner keeps the AEffect descriptor live. This
-        // validates callback availability/identity before each prepared write.
-        let descriptor = unsafe { &*self.instance.effect };
-        let setter = descriptor.set_parameter;
-        if self.setter.is_some() && setter.is_none() {
-            return Err(ParameterErrorKind::MissingCallback);
-        }
-        let dispatcher = descriptor
-            .dispatcher
-            .ok_or(ParameterErrorKind::MissingCallback)?;
-        if descriptor.num_params != self.count
-            || setter.map(|setter| setter as usize) != self.setter.map(|setter| setter as usize)
-            || dispatcher as usize != self.dispatcher as usize
-        {
-            return Err(ParameterErrorKind::InventoryChanged);
-        }
-        Ok(())
+        self.inventory.check(self.instance)
     }
     fn resolve_authored_parameter(
         &mut self,
@@ -306,12 +487,17 @@ impl AuthoredParameterOwner for Vst2AuthoredParameterOwner<'_> {
         // control owner. VST2's setter is void; success means actual invocation.
         // Its existing foreign-exception boundary is outside this adapter slice.
         self.instance.write_parameter_callback(
-            self.setter.ok_or(ParameterErrorKind::MissingCallback)?,
+            self.inventory
+                .setter
+                .ok_or(ParameterErrorKind::MissingCallback)?,
             index,
             value,
         );
         self.check_parameter_authority()?;
         self.instance.host.store_value(index, value);
+        if let Some(overrides) = &mut self.insert_overrides {
+            overrides.record(index as usize, value);
+        }
         Ok(())
     }
 }
@@ -344,7 +530,7 @@ pub(super) fn runtime_bindings(
     instance: &mut Vst2Instance,
     names: &[String],
 ) -> Result<RuntimeBindings, crate::preset_parameters::ParameterApplyError> {
-    use crate::preset_parameters::{ParameterApplyError, classify_host_parameter};
+    use crate::preset_parameters::classify_host_parameter;
     let fail = |name: &str, kind| ParameterApplyError {
         format: crate::PluginFormat::Vst2,
         parameter: name.into(),
@@ -397,9 +583,9 @@ pub(super) fn runtime_bindings(
         .map_err(|kind| fail("<runtime>", kind))?;
     Ok(RuntimeBindings {
         indices,
-        setter: owner.setter,
-        dispatcher: owner.dispatcher,
-        count: owner.count,
+        setter: owner.inventory.setter,
+        dispatcher: owner.inventory.dispatcher,
+        count: owner.inventory.count,
     })
 }
 

@@ -1,5 +1,7 @@
 //! Canonical hosted class identity shared by authored bindings and plugin loading.
-use super::{AutomationClip, DeviceKind, Effect, PresetDefinition, PresetSource};
+use super::{
+    AutomationClip, DeviceKind, Effect, EffectType, Level, PresetDefinition, PresetSource, Value,
+};
 use crate::address::{Address, EffectSelector};
 use serde::{Deserialize, Serialize};
 
@@ -124,6 +126,52 @@ impl From<HostedReceiver> for String {
     }
 }
 
+/// One typed insert parameter on a known format. VST2 indices belong to the
+/// exact authored insert selector and use the host's indexed parameter syntax.
+pub(super) enum HostedInsertParameter<'a> {
+    Native { receiver: HostedReceiver, id: u32 },
+    Vst2 { selector: &'a str, index: i32 },
+}
+
+impl<'a> HostedInsertParameter<'a> {
+    pub(super) fn resolve(device: &'a EffectType, id: u32) -> Option<Self> {
+        let EffectType::Plugin(selector) = device else {
+            return None;
+        };
+        if let Some((format, plugin)) = selector.split_once('.')
+            && format.eq_ignore_ascii_case("vst2")
+        {
+            if plugin.is_empty() || plugin.trim() != plugin || plugin.chars().any(char::is_control)
+            {
+                return None;
+            }
+            return Some(Self::Vst2 {
+                selector,
+                index: i32::try_from(id).ok()?,
+            });
+        }
+        HostedReceiver::parse(selector).map(|receiver| Self::Native { receiver, id })
+    }
+
+    pub(super) fn score_key(&self) -> String {
+        match self {
+            Self::Native { receiver, id } => receiver.score_key(*id, ""),
+            Self::Vst2 { selector, index } => {
+                crate::automation::named_insert_automation_key(selector, &format!("#{index}"))
+            }
+        }
+    }
+}
+
+pub(super) fn normalized_automation_value(value: &Value) -> Option<f64> {
+    let value = match value {
+        Value::Number(value) => *value,
+        Value::Level(Level::Percent(percent)) => percent / 100.0,
+        _ => return None,
+    };
+    (0.0..=1.0).contains(&value).then_some(value)
+}
+
 /// Listed instruments expose names rather than stable native parameter IDs.
 /// Include the format because different hosts may accept the same selector.
 pub fn listed_instrument_selector(source: &PresetSource) -> Option<String> {
@@ -147,6 +195,10 @@ pub(super) fn listed_selector(format: &str, selector: &str) -> Option<String> {
 }
 
 impl AutomationClip {
+    pub(super) fn supports_hosted_playback(&self) -> bool {
+        self.hold && self.lfo.is_none() && self.value_mapping.is_none()
+    }
+
     pub(super) fn has_valid_receiver_target(&self) -> bool {
         self.receiver.is_none()
             || matches!(

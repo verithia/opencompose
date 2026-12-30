@@ -426,6 +426,9 @@ unsafe extern "C" fn dispatcher(
         }
         12 => {
             fixture.active = value != 0;
+            if fixture.active && fixture.authored_setter_action == 100 {
+                fixture.params[0] = 0.5;
+            }
             fixture.history.fill(0.0);
             #[cfg(instrument_mode)]
             {

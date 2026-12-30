@@ -1,5 +1,4 @@
 use super::*;
-use crate::preset_parameters::{AuthoredParameter, ParameterApplyError};
 fn required_fixture() -> Vst2Instance {
     let path = crate::vst2::test_support::fixture_path("OpenCompose Gain Fixture").expect(
         "host build.rs must install the controlled VST2 gain fixture; this test never skips",
@@ -222,4 +221,129 @@ fn prepared_keys_cannot_escape_their_candidate_and_existing_failure_is_preserved
         other => panic!("original failure lost: {other}"),
     }
     assert_eq!(calls(&instance), 0);
+}
+
+#[test]
+fn insert_overrides_survive_reactivation_from_the_first_sample() {
+    for gain in [0., 0.25, 1.] {
+        let mut instance = required_fixture();
+        control(&instance, 10001, 100);
+        instance
+            .prepare_insert_controls(&[("Gain".into(), gain)], true, None)
+            .unwrap();
+        assert_eq!(
+            calls(&instance),
+            2,
+            "write once on each side of the latency probe"
+        );
+        for after_reset in [false, true] {
+            if after_reset {
+                let lookups = instance.parameter_name_lookups.get();
+                #[cfg(target_os = "macos")]
+                assert_eq!(oc_test_support::operations(|| instance.reset()), 0);
+                #[cfg(not(target_os = "macos"))]
+                instance.reset();
+                assert_eq!(instance.parameter_name_lookups.get(), lookups);
+                assert_eq!(calls(&instance), 3);
+            }
+            assert_eq!(instance.read_param(0), gain as f32);
+            let mut buffer = [0.5, -0.5, 0., 0.];
+            instance
+                .process_effect_into(&mut buffer, 48000, None)
+                .unwrap();
+            assert_eq!(buffer, [gain as f32, -(gain as f32), 0., 0.]);
+        }
+    }
+}
+
+#[test]
+fn insert_reset_preserves_live_edits_and_releases_a_restored_program_from_old_overrides() {
+    use oc_audio::AudioEffect;
+    let mut instance = required_fixture();
+    let original = instance.state_bytes().unwrap();
+    control(&instance, 10001, 100);
+    instance
+        .prepare_insert_controls(&[("Gain".into(), 0.25)], true, None)
+        .unwrap();
+
+    // The mixer commits live edits, while queued automation and the bridge's
+    // per-segment setter only write the current processor state.
+    AudioEffect::set_param(&mut instance, "Gain", 0.75);
+    assert!(instance.set_live_parameter_by_name("DC Offset", 0.5));
+    let gain = instance.prepare_parameter("Gain").unwrap();
+    assert_eq!(
+        instance.set_prepared_parameter(gain, 0.125),
+        oc_audio::PreparedParameterOutcome::Applied
+    );
+    assert!(instance.set_param_by_name("DC Offset", 0.25));
+    instance.reset();
+    assert_eq!(instance.read_param(0), 0.75);
+    assert_eq!(instance.read_param(1), 0.5);
+    let mut buffer = [0.5, -0.5];
+    instance
+        .process_effect_into(&mut buffer, 48000, None)
+        .unwrap();
+    assert_eq!(buffer, [0.875, -0.625]);
+
+    instance.set_state_bytes(&original).unwrap();
+    let before = calls(&instance);
+    instance.reset();
+    assert!(!instance.processing_failed());
+    assert_eq!(
+        calls(&instance),
+        before,
+        "the restored bank owns the new baseline"
+    );
+    assert_eq!(instance.read_param(0), 0.5);
+    assert_eq!(instance.read_param(1), 0.0);
+}
+
+#[test]
+fn insert_reset_stops_at_the_first_inventory_change() {
+    use oc_audio::AudioEffect;
+    let mut instance = required_fixture();
+    instance
+        .prepare_insert_controls(
+            &[("Gain".into(), 0.75), ("DC Offset".into(), 0.5)],
+            false,
+            None,
+        )
+        .unwrap();
+    assert!(instance.set_param_by_name("Gain", 0.125));
+    let before = calls(&instance);
+    control(&instance, 10001, 3);
+    instance.reset();
+    assert!(instance.processing_failed());
+    assert_eq!(calls(&instance), before + 1);
+    assert_eq!(
+        instance.host.value(0),
+        Some(0.125),
+        "an invalidated write does not publish a value"
+    );
+    assert!(
+        instance
+            .process_effect_into(&mut [0.5; 2], 48000, None)
+            .is_err()
+    );
+}
+
+#[test]
+fn insert_rejects_bad_overrides_without_any_static_write() {
+    let mut instance = required_fixture();
+    let before = calls(&instance);
+    assert!(
+        instance
+            .prepare_insert_controls(&[("Gain".into(), 0.5), ("absent".into(), 0.)], true, None)
+            .is_err()
+    );
+    assert_eq!(calls(&instance), before);
+    let original = instance.get_param_by_name("#0");
+    control(&instance, 10000, 7);
+    assert!(!instance.set_param_by_name("#0", 0.));
+    assert_eq!(instance.get_param_by_name("#0"), original);
+    assert!(
+        instance
+            .prepare_insert_controls(&[("Gain".into(), 0.)], true, None)
+            .is_err()
+    );
 }

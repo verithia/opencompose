@@ -6,6 +6,7 @@ const SCRATCH_BYTE_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AutomationPreparationError {
+    MissingIndex(u32),
     ScratchCapacity,
     ScratchAllocation,
 }
@@ -13,6 +14,9 @@ pub(crate) enum AutomationPreparationError {
 impl std::fmt::Display for AutomationPreparationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::MissingIndex(index) => {
+                return write!(f, "VST2 insert has no parameter at index {index}");
+            }
             Self::ScratchCapacity => "effect automation exceeds its 16 MiB prepared scratch budget",
             Self::ScratchAllocation => "could not allocate bounded effect automation scratch",
         })
