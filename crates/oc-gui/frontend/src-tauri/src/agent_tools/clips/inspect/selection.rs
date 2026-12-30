@@ -51,10 +51,10 @@ fn event_id(def: &ClipDefinition, part: Option<usize>, index: usize) -> Option<u
     }
 }
 
-pub(in crate::agent_tools::clips) fn read(
-    input: &ClipInput,
-    args: QueryArgs,
-) -> Result<Value, Issue> {
+pub(in crate::agent_tools::clips) fn check_base(
+    stamp: super::super::ClipStamp,
+    args: &QueryArgs,
+) -> Result<(), Issue> {
     let offset = args.offset.unwrap_or(0);
     match (
         args.document_start,
@@ -63,7 +63,7 @@ pub(in crate::agent_tools::clips) fn read(
     ) {
         (None, None, None) if offset == 0 => {}
         (Some(start), Some(revision), Some(epoch)) => {
-            input.check_read_base(start, revision.0, epoch)?
+            stamp.check_read_base(start, revision.0, epoch)?
         }
         _ => {
             return Err(Issue::refusal(
@@ -72,6 +72,14 @@ pub(in crate::agent_tools::clips) fn read(
             ));
         }
     }
+    Ok(())
+}
+
+pub(in crate::agent_tools::clips) fn read(
+    input: &ClipInput,
+    args: QueryArgs,
+) -> Result<Value, Issue> {
+    let offset = args.offset.unwrap_or(0);
     // Revision fixes source order. Bind the next ordinal to this projection,
     // so a cursor from another range cannot silently skip its first events.
     let cursor = |index: usize| -> Result<String, Issue> {
@@ -112,6 +120,7 @@ pub(in crate::agent_tools::clips) fn read(
     let missing = target_index_unavailable;
     let mut event_base = None;
     let count = match args.op {
+        QueryOp::PresetCheck => unreachable!("checked on the borrowed document"),
         QueryOp::Form => {
             let scope = match selected.root {
                 ResolvedRoot::Project if selected.range.is_none() => None,

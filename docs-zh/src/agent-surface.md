@@ -88,7 +88,7 @@ AI 助手排除以下工具：
 所有 `.ocp` 工程均采用统一的乐段文档模型。桌面应用的**新建工程**、**创建入门示例**和**打开工程文件…**都会打开或创建 `.ocp` 工程。外部客户端调用 `project_new` 或 `project_open` 时直接读写 `.ocp` 工程（传入绝对路径和当前修订号；`clips: true` 仅保留作兼容，`clips: false` 会被拒绝）。不指定 `template: "starter"` 时，新建工程默认为空。AI 助手直接编辑当前打开的文档。
 
 1. 先调用 `project_get`，传入 `{"view":"summary"}`，获取修订号、内容版本号、对象数和回放限制。每次读取分页时，将这两个返回值分别作为 `expected_revision` 和 `expected_content_epoch` 传入。使用 `view: "targets"` 浏览目标，或缩小到具体对象，例如在 `events` 视图中用乐器的 `owner_id` 查阅事件，或在 `active_range` / `coincident_triggers` 视图中按 `start_bar` 与 `end_bar` 查阅区间内生效的放置与重叠触发。将返回的 `next_offset` 作为下一次查询的 `offset`，直到它为 null。每页最多返回 50 个条目，编码后不超过 8,000 字节。如果页面提示数据已过期，请重新读取摘要。空参数仍可获取完整快照，但快照必须符合传输上限。使用 `project_dsl` 获取准确的源码。对象编号只对当前文档有效，结构编辑后可能变化。
-2. 从目标中选择 `path`，支持的类型有 `clip`、`placement`、`instrument`、`preset`、`effect`、`track` 和 `bus`。用 `project_extract` 提取最小子树；新增顶层定义（`@preset`、`@clip`、`@track`、`@bus`、`@section`、`@group` 或 `@master`）请使用 `project_insert`，无需重写根 `project`，回执会直接返回新建目标的编号。
+2. 从目标中选择 `path`，支持的类型有 `clip`、`placement`、`instrument`、`preset`、`effect`、`track` 和 `bus`。用 `project_extract` 提取最小子树。提取结果包含末行的行内注释，追加子项时请将其保留在原行。声明之后的独立注释行不属于编辑范围。新增顶层定义（`@preset`、`@clip`、`@track`、`@bus`、`@section`、`@group` 或 `@master`）请使用 `project_insert`，无需重写根 `project`，回执会直接返回新建目标的编号。
 3. 使用 [`query` 和 `edit`](#local-queries-and-edits) 查阅并修改局部内容。通过源码替换修改共享乐段的单个实例时，请先调用 `clip_operation`，传入 `action: "make_unique"`、`name`、`placement_id`、`expected_revision` 和 `expected_content_epoch`，读取新副本编号后再编辑。移动实例使用 `action: "move"`（传 `track_id` 与 `start`，如 `3:1`）。`clip_operation` 还支持 `"mute"`、`"unmute"`、`"trim"`、`"split"`（在指定位置拆分）和 `"duplicate"`（可选 `delta_quarters`）。
 4. 使用 `project_validate` 校验候选替换。在内置 AI 面板中通过 `edit_subtree` 提议修改；外部客户端调用 `project_edit`，传入路径、替换文本、`expected_revision` 以及 `project_extract`、`project_context`、`project_get` 或 `project_dsl` 返回的 `base`（或传入完整当前源码 `expected_dsl`，每次只选一种形式）。检查修改回执，需要刷新目标列表时重新读取摘要。
 5. 对比工作区内的参考音频时，先使用 `audio_reference_attach` 将工作区内的音频文件导入会话归档，再把返回的 `source_render` 路径传给 `audio_analyze`、`audio_compare`、`analyze_notes`、`audition_clip_source` 或 `audio_clip_transients`。`audition_range` 与 `render_range` 支持 `tracks`、`exclude_tracks`、`clip_id`、`placement_id`、`instrument_id`、`output_id` 和 `dry: true`；当内联试听被截断时，`audition_range` 返回 `next_start_s` 供连续试听，并在 `source_render` 中保留完整未截断的渲染文件。
@@ -154,6 +154,12 @@ AI 助手排除以下工具：
 分页时保持选择器和返回内容设置一致。把 `next_offset` 作为下一页的 `offset`，并将首条回执中的 `document_start`、`revision` 和 `content_epoch` 分别用作 `document_start`、`expected_revision` 和 `expected_content_epoch`。每次调用 `edit` 也要传入这三个字段。版本过期时重新查询。编辑会匹配完整的选择范围，包括尚未返回的分页条目。
 
 用 `edit` 将声明编辑和事件变换合成一次改动，设置 `op: "batch"` 和 `selector: "project"`，并在外层请求中传入当前的 `document_start`、`expected_revision` 和 `expected_content_epoch`。每项 `replace` 或 `remove` 用独立的选择器指定完整对象，例如 `preset(keys)`、`clip(line).instrument(voice)`、`track(Keys)`、`placement(first)` 或 `bus(room)`。`replace` 和 `insert` 需要提供完整的 `dsl`。插入会将顶层声明追加到文件末尾，前面的改动可以引用稍后才添加的名称。
+
+替换乐器前，用 `query` 查询 `{"op":"preset_check","selector":"clip(line).instrument(voice)","preset":"preset(keys)"}`。这一步只比较一个候选预置，不修改工程。返回 `needs_mapping` 时，先核对缺少的鼓垫、变化的 MIDI 音高和目标鼓垫。长列表要检查截断标记。工程有变化时重新查询。
+
+在批次里用 `{"op":"randomize_preset","selector":"preset(keys)","seed":42}` 随机调整 OpenSynth 音色。初始音色和种子相同时，结果相同。用 `{"op":"macro_learn","selector":"preset(keys)","macro_index":1,"control":"filter.cutoff"}` 绑定宏，编号为 1–8。每个预置在同一批次只能调整一次。重复学习同一映射会解除绑定，重试前先查看 `macro_results`。目标不支持或矩阵已满时，预置保持不变。
+
+跨工程复用时，批次中只放 `{"op":"copy_preset","source_project":"library/keys.ocp","preset":"Borrowed"}`。源路径相对于当前工作区。涉及外部文件时先保存目标工程。支持的采样会复制到目标工程的媒体目录，原工程离线后仍可使用。已保存的插件状态也可一并复制。工具无需加载插件即可检查声明的格式，以及 OpenCompose 状态封装内的标识和完整性信息。若 `copied_preset.plugin_dependencies_unverified` 为真，请确认目标环境已安装该插件及其内部引用的音色库。路径不安全或状态归属不明确时会拒绝复制。重名时以 `copied_preset.name` 为准，文件数见 `copied_preset.asset_count`。用 `dry_run` 验证时不会创建文件。复制成功后再把新预置分配给乐器。
 
 在批次里用 `{"op":"move_effect","selector":"bus(room)","from":1,"to":2}` 移动效果器，用 `{"op":"remove_effect","selector":"master","index":1}` 移除效果器。槽位从 1 开始计数。`preset(keys)` 可以加从 1 开始的 `output` 指定输出，默认选主输出。每批对同一条链只能调整一次顺序。自动化、控制映射和侧链会跟随原效果器，按名称引用的标签保持不变。工程版本已变化或无法确认接收端时会拒绝提交。移除效果器时，可以在同一批中删除或替换引用它的自动化乐段和侧链发送方的声明，顺序不限。替换后的声明必须解除引用或改绑到其他目标。只改曲线或发送量会保留旧槽位，整批操作都会被拒绝。控制映射需要提前解绑。
 

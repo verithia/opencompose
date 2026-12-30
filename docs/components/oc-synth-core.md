@@ -92,6 +92,14 @@ require the trim before processing starts.
 - A patch never silently substitutes a factory wavetable for a missing custom
   one; the packaging step must say so.
 
+For polyphonic OpenSynth patches without an arpeggiator or MPE remapping,
+two notes can overlap on the same channel and key. The clip adapter marks
+only the overlapping notes during its existing ownership check. The interpreter pairs their
+attacks and releases using the same voice tokens as per-note pitch curves.
+The sample layer releases only regions owned by that voice. Sustain and
+one-shot rules still apply. MIDI receivers that release by channel and key
+need separate channels for independent releases.
+
 A mono legato voice preserves its envelope while its gate is open, including
 under the sustain pedal. A note arriving during release starts a new attack.
 If you release the top note while holding another, the voice returns to the

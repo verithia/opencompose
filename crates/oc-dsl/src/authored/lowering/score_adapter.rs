@@ -526,13 +526,21 @@ impl CheckedProject<'_> {
             },
         )?;
         for (i, instance) in plan.instances.values().enumerate() {
-            let track = &output.tracks[i];
+            let track = &mut output.tracks[i];
             sustain::check_automation(track, instance)?;
             let fragment = fill
                 .as_ref()
                 .and_then(|f| f.next.get(&instance.id))
                 .map(AsRef::as_ref);
-            ownership::check(track, &output.presets[i], instance, mpe, fragment, &clock.0)?;
+            track.phrases[0].identified_notes = ownership::check(
+                track,
+                &output.presets[i],
+                instance,
+                mpe,
+                fragment,
+                &clock.0,
+                purpose,
+            )?;
         }
         match fill {
             Some(fill) => fill.validate(&output)?,
@@ -683,6 +691,7 @@ fn track(
 ) -> Result<score::Track> {
     let entry = instance.instrument;
     let mut phrase = score::Phrase {
+        identified_notes: Default::default(),
         name: key.into(),
         playlist_lane: None,
         // Scheduled note starts are absolute quarters, even for a first

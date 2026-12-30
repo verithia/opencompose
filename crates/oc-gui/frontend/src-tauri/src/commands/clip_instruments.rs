@@ -1,8 +1,8 @@
 //! Add an instrument, inspect/replace presets safely, copy from another
 //! project, and manage project presets.
-mod external;
+pub(crate) mod external;
 mod manage;
-mod plan;
+pub(crate) mod plan;
 mod replace;
 
 use super::{

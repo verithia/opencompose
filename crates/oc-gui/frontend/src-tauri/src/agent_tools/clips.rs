@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use crate::state::clip_document::inspection::TargetInput;
 
 mod inspect;
+mod preset_check;
 pub(crate) use inspect::playback_gap;
 mod projection;
 pub(crate) use projection::TOO_LARGE as RESULT_TOO_LARGE;
@@ -85,6 +86,7 @@ struct ClipStamp {
     epoch: u64,
     document_start: u64,
     transaction: Option<u64>,
+    workspace_epoch: u64,
 }
 
 fn target_index_unavailable() -> Issue {
@@ -98,7 +100,18 @@ impl ClipStamp {
             epoch: inner.content_epoch,
             document_start: inner.document_start,
             transaction: inner.transaction.as_ref().map(|batch| batch.id),
+            workspace_epoch: inner.workspace_epoch,
         }
+    }
+
+    fn check_read_base(&self, document_start: u64, revision: u64, epoch: u64) -> Result<(), Issue> {
+        if (self.document_start, self.revision, self.epoch) != (document_start, revision, epoch) {
+            return Err(Issue::refusal(
+                "clip.stale",
+                "The selector base changed. Repeat query before continuing.",
+            ));
+        }
+        Ok(())
     }
 
     fn current(self, inner: &AppStateInner) -> Result<(), Issue> {
@@ -180,21 +193,6 @@ impl ClipInput {
     pub(crate) fn stage_replacement(&self, path: &str, dsl: &str) -> Result<Candidate, Issue> {
         targets::replacement_in_session(&self.document, &self.source, path, dsl)
             .map(|(candidate, _)| candidate)
-    }
-
-    fn check_read_base(&self, document_start: u64, revision: u64, epoch: u64) -> Result<(), Issue> {
-        if (
-            self.stamp.document_start,
-            self.stamp.revision,
-            self.stamp.epoch,
-        ) != (document_start, revision, epoch)
-        {
-            return Err(Issue::refusal(
-                "clip.stale",
-                "The selector base changed. Repeat query before continuing.",
-            ));
-        }
-        Ok(())
     }
 
     fn check_publication(&self, inner: &AppStateInner) -> Result<(), Issue> {
@@ -518,6 +516,41 @@ fn execute<'a>(
         stamp.current(&state.lock_inner())?;
         return Ok(result.into());
     }
+    if id == ToolId::ClipQuery {
+        use crate::commands::clip_local::{QueryArgs, QueryOp};
+        let request = QueryArgs::decode(args).map_err(invalid)?;
+        inspect::selection::check_base(ClipStamp::capture(&inner), &request)?;
+        if matches!(request.op, QueryOp::PresetCheck) {
+            let Some(preset) = request.preset.as_deref().filter(|_| {
+                request.cursor.is_none()
+                    && request.limit.is_none()
+                    && request.offset.unwrap_or_default() == 0
+                    && !request.resolved
+            }) else {
+                return Err(Issue::refusal(
+                    "clip.arguments",
+                    "Supply preset(name) without paging or resolved for preset_check.",
+                ));
+            };
+            let stamp = ClipStamp::capture(&inner);
+            let inspection = preset_check::capture(&inner, &request.selector, preset)?;
+            drop(inner);
+            let result = inspection.read()?;
+            stamp.current(&state.lock_inner())?;
+            return Ok(result.into());
+        }
+        if request.preset.is_some() {
+            return Err(Issue::refusal(
+                "clip.arguments",
+                "Only preset_check accepts preset.",
+            ));
+        }
+        let input = ClipInput::capture(&inner).unwrap();
+        drop(inner);
+        let result = inspect::selection::read(&input, request)?;
+        input.current(&state.lock_inner())?;
+        return Ok(result.into());
+    }
     let media =
         (id == ToolId::ClipEdit).then(|| crate::commands::shared::ProjectMedia::capture(&inner));
     let print_rate = inner
@@ -531,10 +564,6 @@ fn execute<'a>(
     let mut input = ClipInput::capture(&inner).unwrap();
     drop(inner);
     let inspected = match id {
-        ToolId::ClipQuery => Some(inspect::selection::read(
-            &input,
-            crate::commands::clip_local::QueryArgs::decode(args).map_err(invalid)?,
-        )?),
         ToolId::ProjectGet => Some(projection::full(&input)?),
         ToolId::ProjectDsl => Some(input.with_base(json!({
             "content_epoch":input.stamp.epoch,"revision":input.stamp.revision,"dsl":&*input.source
@@ -560,6 +589,8 @@ fn execute<'a>(
     }
 
     let mut variation_seeds = Vec::new();
+    let mut macro_results = Vec::new();
+    let mut copied_preset = None;
     let mut transform = None;
     let mut declaration_count = None;
     let mut transform_count = None;
@@ -656,7 +687,7 @@ fn execute<'a>(
                 || request.document_start != input.stamp.document_start
                 || request.expected_content_epoch > input.stamp.epoch
             {
-                input.check_read_base(
+                input.stamp.check_read_base(
                     request.document_start,
                     request.expected_revision.0,
                     request.expected_content_epoch,
@@ -664,7 +695,42 @@ fn execute<'a>(
             }
             let (candidate, warnings) = if let Some(changes) = request.declarations()? {
                 let expanded;
-                let changes = if let Some(prepared) = crate::commands::clip_print::prepare(
+                let changes = if let [
+                    crate::commands::clip_local::DeclarationChange::CopyPreset {
+                        source_project,
+                        preset,
+                    },
+                ] = changes
+                {
+                    let workspace = {
+                        let current = state.lock_inner();
+                        input.current(&current)?;
+                        crate::commands::scoped_workspace(&current, None)
+                    };
+                    let prepared = crate::commands::clip_instruments::external::prepare_copy(
+                        workspace.as_deref().ok_or_else(|| {
+                            Issue::refusal(
+                                "clip.workspace",
+                                "Open a workspace before copying a preset.",
+                            )
+                        })?,
+                        &input.document,
+                        media.as_ref().unwrap(),
+                        source_project,
+                        preset,
+                        request.dry_run,
+                    )?;
+                    copied_preset = Some(CopiedPreset {
+                        name: prepared.preset_name,
+                        asset_count: prepared.asset_count,
+                        plugin_dependencies_unverified: prepared
+                            .plugin_dependencies_unverified
+                            .then_some(true),
+                    });
+                    staged_media = prepared.media;
+                    expanded = prepared.changes;
+                    expanded.as_slice()
+                } else if let Some(prepared) = crate::commands::clip_print::prepare(
                     state,
                     &input.document,
                     media.as_ref().unwrap(),
@@ -691,6 +757,7 @@ fn execute<'a>(
                 }
                 declaration_count = Some(changes.len() - batch.transform_count);
                 transform_count = Some(batch.transform_count);
+                macro_results = batch.macro_results;
                 created_count = Some(batch.created.len());
                 if !request.dry_run && !batch.created.is_empty() {
                     created_targets = Some(batch.created);
@@ -719,6 +786,8 @@ fn execute<'a>(
                 let mut receipt = MutationReceipt::of(&inner);
                 receipt.publish = false;
                 receipt.variation_seeds = variation_seeds;
+                receipt.macro_results = macro_results;
+                receipt.copied_preset = copied_preset;
                 receipt.transform = transform;
                 receipt.declaration_count = declaration_count;
                 receipt.print = print;
@@ -785,6 +854,8 @@ fn execute<'a>(
         .as_u64()
         .filter(|_| id == ToolId::ClipOperation);
     receipt.variation_seeds = variation_seeds;
+    receipt.macro_results = macro_results;
+    receipt.copied_preset = copied_preset;
     receipt.transform = transform;
     receipt.created = created_targets;
     receipt.placement_change = placement_change;
@@ -875,6 +946,14 @@ impl PlacementChange {
 }
 
 #[derive(serde::Serialize)]
+struct CopiedPreset {
+    name: String,
+    asset_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plugin_dependencies_unverified: Option<bool>,
+}
+
+#[derive(serde::Serialize)]
 struct MutationReceipt<'a> {
     ok: bool,
     content_epoch: u64,
@@ -896,7 +975,11 @@ struct MutationReceipt<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     transform: Option<crate::commands::clip_local::TransformSummary>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    variation_seeds: Vec<u32>,
+    variation_seeds: Vec<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    macro_results: Vec<crate::commands::MacroLearnResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    copied_preset: Option<CopiedPreset>,
     #[serde(skip_serializing_if = "Option::is_none")]
     declaration_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -925,6 +1008,8 @@ impl<'a> MutationReceipt<'a> {
             created: None,
             transform: None,
             variation_seeds: Vec::new(),
+            macro_results: Vec::new(),
+            copied_preset: None,
             declaration_count: None,
             print: None,
             transform_count: None,

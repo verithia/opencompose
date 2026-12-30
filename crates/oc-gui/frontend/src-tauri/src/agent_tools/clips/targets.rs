@@ -1,7 +1,7 @@
 //! Resolve a live typed ID through the parser's declaration map for the
 //! exact same source. An operation can allocate IDs out of source order.
 use super::{Candidate, ClipDocument, Issue};
-use crate::state::clip_document::{ClipSession, inspection::visit_details};
+use crate::state::clip_document::{ClipSession, inspection::visit_details, splice};
 #[cfg(test)]
 use oc_dsl::authored::ClipContent;
 use oc_dsl::authored::{
@@ -11,11 +11,13 @@ use oc_dsl::authored::{
 use serde::{Serialize, Serializer, ser::SerializeSeq};
 use slots::{Slot, Target};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     ops::Range,
 };
 
 mod batch;
+mod preset_actions;
 mod slots;
 pub(super) use batch::declarations;
 
@@ -155,7 +157,7 @@ fn locate_with_reader(
             && let Some(count) = slot.extract_count(project, document)
         {
             return Ok(Region {
-                bytes,
+                bytes: extract_range(source, bytes),
                 owner: Some(hit(owner, path, count)),
             });
         }
@@ -201,7 +203,7 @@ fn locate_with_reader(
     .ok_or_else(missing)?;
     let bytes = block(&parsed.source.blocks, start).ok_or_else(missing)?;
     Ok(Region {
-        bytes,
+        bytes: extract_range(source, bytes),
         owner: Some(owner),
     })
 }
@@ -352,13 +354,17 @@ fn replace_in_session(
         readback,
         document.session.as_ref(),
     )?;
-    let original = region.bytes.clone();
+    let original = extract_range(source, region.bytes.clone());
     let lowered = lower_region(document, &region, text, &[])?;
     let patch = replace_region(
         source,
-        original.clone(),
+        region.bytes.clone(),
         &lowered.source,
         &lowered.declarations,
+        readback.map_or_else(
+            || splice::newline(source),
+            authored::OwnedEditSession::newline,
+        ),
     )?;
     let candidate = Candidate::parse_edit_in_session(
         patch,
@@ -389,9 +395,10 @@ fn lower_region(
     text: &str,
     pending: &[MaterializedClip],
 ) -> Result<LoweredShorthand, Issue> {
+    let text = fragment(text);
     let lowered = if let Some(scope) = region.slot.shorthand(&document.project) {
         authored::lower_shorthand(
-            text.trim(),
+            text,
             scope,
             document
                 .project
@@ -399,7 +406,7 @@ fn lower_region(
                 .map(|clip| clip.name.as_str())
                 .chain(pending.iter().map(|clip| clip.name.as_str())),
         )
-        .map_err(|d| Issue::from(d).located(text.trim()))?
+        .map_err(|d| Issue::from(d).located(text))?
     } else {
         LoweredShorthand {
             source: text.to_owned(),
@@ -473,12 +480,20 @@ fn materialized_hits(
         .collect()
 }
 
+fn fragment(text: &str) -> &str {
+    let text = text.trim_start();
+    let end = text.trim_end().len();
+    // Drop boundary rows while preserving any spaces on the last authored row.
+    let trailing_rows = text[end..].find(['\r', '\n']);
+    &text[..trailing_rows.map_or(text.len(), |break_at| end + break_at)]
+}
+
 /// Insert one or more top-level DSL declarations (`@preset`, `@clip`, `@track`,
 /// `@bus`, `@section`, `@group`, `@master`) at end of file or next to
 /// a named top-level target, returning the reconciled candidate and every newly
 /// allocated target hit.
 fn insertion_text(dsl: &str) -> Result<&str, Issue> {
-    let snippet = dsl.trim();
+    let snippet = fragment(dsl);
     if snippet.is_empty() {
         return Err(Issue::refusal(
             "clip.scope",
@@ -583,15 +598,45 @@ pub(super) fn insert_in_session(
     Ok((candidate, created))
 }
 
+// Syntax ranges stop at the last token. A trailing inline comment belongs
+// to that line, while the newline and any following comment rows are outside
+// this fragment.
+fn inline_suffix(source: &str, end: usize) -> Option<&str> {
+    let suffix = source[end..].split(['\r', '\n']).next()?;
+    suffix.trim_start().starts_with("//").then_some(suffix)
+}
+
+fn extract_range(source: &str, mut bytes: Range<usize>) -> Range<usize> {
+    if let Some(suffix) = inline_suffix(source, bytes.end) {
+        bytes.end += suffix.len();
+    }
+    bytes
+}
+
+fn normalized_newlines<'a>(text: &'a str, newline: &str) -> Cow<'a, str> {
+    let needs_conversion = if newline == "\r\n" {
+        text.match_indices('\n')
+            .any(|(i, _)| !text[..i].ends_with('\r'))
+    } else {
+        text.contains("\r\n")
+    };
+    if needs_conversion {
+        Cow::Owned(text.replace("\r\n", "\n").replace('\n', newline))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 fn replacement_text<'a>(
     source: &str,
     bytes: &mut Range<usize>,
     text: &'a str,
-) -> Result<&'a str, Issue> {
+    newline: &str,
+) -> Result<Cow<'a, str>, Issue> {
     let start = bytes.start;
     let prefix = &source[..start];
     let indent = prefix.rsplit_once('\n').map_or(prefix, |(_, tail)| tail);
-    let text = text.trim();
+    let text = fragment(text);
     if text.is_empty()
         || text.lines().skip(1).any(|s| {
             !s.trim().is_empty()
@@ -603,12 +648,10 @@ fn replacement_text<'a>(
             "Replace one declaration with its indented children. Use project for structural edits.",
         ));
     }
-    let suffix = source[bytes.end..]
-        .split(['\r', '\n'])
-        .next()
-        .unwrap_or_default();
-    let comment = suffix.trim();
-    if comment.starts_with("//") && text.contains(comment) {
+    if let Some(suffix) = inline_suffix(source, bytes.end)
+        && text.contains(suffix.trim())
+    {
+        let comment = suffix.trim();
         let count = |fragment: &str| -> Result<usize, Issue> {
             if !fragment.contains(comment) {
                 return Ok(0);
@@ -624,10 +667,12 @@ fn replacement_text<'a>(
         // The indexed token range leaves its final inline comment outside the edit.
         // Include that suffix only when the replacement already supplies its copy.
         if count(text)? > count(&source[bytes.clone()])? {
-            bytes.end += suffix.trim_end().len();
+            bytes.end += suffix.len();
+            return Ok(normalized_newlines(text, newline));
         }
     }
-    Ok(text)
+    // Whitespace at the end of the original token range belongs to the suffix.
+    Ok(normalized_newlines(text.trim_end(), newline))
 }
 
 fn replace_region(
@@ -635,16 +680,13 @@ fn replace_region(
     mut bytes: Range<usize>,
     text: &str,
     declarations: &[MaterializedClip],
+    newline: &str,
 ) -> Result<crate::state::clip_document::SourcePatch, Issue> {
-    let text = replacement_text(source, &mut bytes, text)?;
-    let mut edits = vec![(bytes, text.to_owned())];
+    let text = replacement_text(source, &mut bytes, text, newline)?;
+    let mut edits = vec![(bytes, text.into_owned())];
     if !declarations.is_empty() {
         let blocks = merge_declarations(String::new(), declarations)?;
-        let append = insertion_block(
-            source,
-            &blocks,
-            crate::state::clip_document::splice::newline(source),
-        );
+        let append = insertion_block(source, &blocks, newline);
         edits.push((source.len()..source.len(), append));
     }
     crate::state::clip_document::SourcePatch::new(source, edits)
@@ -667,14 +709,11 @@ fn merge_declarations(source: String, definitions: &[MaterializedClip]) -> Resul
 
 fn insertion_block(prefix: &str, text: &str, newline: &str) -> String {
     let mut block = String::new();
-    if !prefix.is_empty() {
-        if !prefix.ends_with('\n') {
-            block.push_str(newline);
-        }
+    if !prefix.is_empty() && !prefix.ends_with('\n') {
         block.push_str(newline);
     }
-    let text = text.trim_matches(['\r', '\n']).replace("\r\n", "\n");
-    block.push_str(&text.replace('\n', newline));
+    let text = normalized_newlines(text.trim_matches(['\r', '\n']), newline);
+    block.push_str(&text);
     block.push_str(newline);
     block
 }
@@ -764,27 +803,35 @@ fn indexed_targets_keep_exact_subtree_boundaries_and_live_id_counts() {
     };
     body.instruments[0].id = authored::InstrumentId(706);
 
-    let target_clip = "@clip \"Inside 🎹\" // definition\r\n  - \"Single part\" | preset: p // instrument\r\n    @0 D4 q";
-    let target_placement = "clip: \"Inside 🎹\" [1 - 2], name: second";
+    let target_clip = "@clip \"Inside 🎹\" // definition\r\n  - \"Single part\" | preset: p // instrument\r\n    @0 D4 q // tail";
+    let target_placement = "clip: \"Inside 🎹\" [1 - 2], name: second // single use";
     let track_text = format!(
         "@track Keys // row\r\n  clip: shared [0 - 1], name: first // standalone use\r\n  {target_placement}"
     );
     for (path, count, text) in [
         ("track:702", 2, track_text.as_str()),
-        ("placement:703", 1, "clip: shared [0 - 1], name: first"),
+        (
+            "placement:703",
+            1,
+            "clip: shared [0 - 1], name: first // standalone use",
+        ),
         ("placement:704", 1, target_placement),
         ("clip:705", 1, target_clip),
         (
             "instrument:706",
             1,
-            "- \"Single part\" | preset: p // instrument\r\n    @0 D4 q",
+            "- \"Single part\" | preset: p // instrument\r\n    @0 D4 q // tail",
         ),
         (
             "clip:700",
             2,
-            "@clip shared // standalone\r\n  - voice | preset: p\r\n    @0 C4 q",
+            "@clip shared // standalone\r\n  - voice | preset: p\r\n    @0 C4 q // tail",
         ),
-        ("instrument:701", 2, "- voice | preset: p\r\n    @0 C4 q"),
+        (
+            "instrument:701",
+            2,
+            "- voice | preset: p\r\n    @0 C4 q // tail",
+        ),
     ] {
         let old = locate_detached(&live, source, path, None).unwrap();
         let fallbacks = LOCATE_FALLBACKS.get();
@@ -792,7 +839,7 @@ fn indexed_targets_keep_exact_subtree_boundaries_and_live_id_counts() {
         let edited = locate_for_edit(&live, source, path, Some(&reader), None).unwrap();
         assert_eq!(LOCATE_FALLBACKS.get(), fallbacks);
         assert_eq!(extracted.bytes, old.bytes);
-        assert_eq!(edited.bytes, extracted.bytes);
+        assert_eq!(extract_range(source, edited.bytes), extracted.bytes);
         assert_eq!(&source[extracted.bytes], text);
         let owner = extracted.owner.unwrap();
         assert_eq!(owner.affected_placements, count);
@@ -886,16 +933,20 @@ fn mixer_extract_and_edit_use_the_exact_indexed_subtree() {
         (
             "preset:700",
             3,
-            "@preset p | source: vst3, plugin: \"test.fake.two_bus_unity\"\r\n  effects:\r\n    out(2):\r\n      - compression: ratio=2:1",
+            "@preset p | source: vst3, plugin: \"test.fake.two_bus_unity\"\r\n  effects:\r\n    out(2):\r\n      - compression: ratio=2:1 // preset comment",
         ),
         (
             "bus:701",
             0,
-            "@bus aux\r\n  effects:\r\n    - compression: ratio=3:1",
+            "@bus aux\r\n  effects:\r\n    - compression: ratio=3:1 // bus comment",
         ),
-        ("effect:702", 3, "- compression: ratio=2:1"),
-        ("effect:703", 0, "- compression: ratio=3:1"),
-        ("effect:704", 0, "- limiter: ceiling=-1dB"),
+        (
+            "effect:702",
+            3,
+            "- compression: ratio=2:1 // preset comment",
+        ),
+        ("effect:703", 0, "- compression: ratio=3:1 // bus comment"),
+        ("effect:704", 0, "- limiter: ceiling=-1dB // master comment"),
     ] {
         let cold = locate_detached(&live, source, path, None).unwrap();
         let fallbacks = LOCATE_FALLBACKS.get();
@@ -915,7 +966,11 @@ fn mixer_extract_and_edit_use_the_exact_indexed_subtree() {
             document.inspection_targets().rows()
         ));
         assert_eq!(extracted.bytes, cold.bytes, "{path}");
-        assert_eq!(edited.bytes, extracted.bytes, "{path}");
+        assert_eq!(
+            extract_range(source, edited.bytes),
+            extracted.bytes,
+            "{path}"
+        );
         assert_eq!(&source[extracted.bytes], expected, "{path}");
         let owner = extracted.owner.unwrap();
         assert_eq!(owner.affected_placements, count, "{path}");
@@ -929,7 +984,10 @@ fn mixer_extract_and_edit_use_the_exact_indexed_subtree() {
     let before = LOCATE_FALLBACKS.get();
     let detached = locate_detached(&live, &different, "effect:702", Some(&reader)).unwrap();
     assert_eq!(LOCATE_FALLBACKS.get(), before + 1);
-    assert_eq!(&different[detached.bytes], "- compression: ratio=2:1");
+    assert_eq!(
+        &different[detached.bytes],
+        "- compression: ratio=2:1 // stale snapshot"
+    );
     assert_eq!(detached.owner.unwrap().affected_placements, 3);
     let edited = Candidate::parse_edit(
         source.replace("  clip: shared [1 - 2], mute\r\n", ""),
@@ -1114,7 +1172,7 @@ fn scoped_replacement_preserves_final_comment_multiplicity_and_crlf() {
         let path = format!("track:{}", base.document.project.tracks[0].id.0);
         let (single, extracted) =
             replacement_in_session(&base.document, &source, &path, dsl).unwrap();
-        assert!(!source[extracted].ends_with("// Keep 🎹"));
+        assert_eq!(&source[extracted], original);
         assert_eq!(single.source, expected);
 
         let changes = [

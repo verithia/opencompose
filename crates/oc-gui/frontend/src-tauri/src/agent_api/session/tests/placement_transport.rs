@@ -58,7 +58,11 @@ impl Surface {
                 let reply = rig.call(id, tool.name(), args.clone());
                 assert_eq!(reply["ok"], true, "{self:?} {id} {reply}");
                 if tool.effects().document_write {
-                    assert_eq!(reply["changed"], true, "{self:?} {id} {reply}");
+                    assert_eq!(
+                        reply["changed"],
+                        args["dry_run"] != true,
+                        "{self:?} {id} {reply}"
+                    );
                     assert_eq!(rig.call(id, tool.name(), args), reply);
                 }
                 reply["result"].clone()

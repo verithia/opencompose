@@ -376,10 +376,10 @@ pub fn catalog() -> Vec<ToolSpec> {
         ),
         // project
         arguments::tool::<crate::commands::clip_local::QueryArgs>(
-            "Read placement intervals or local event DSL by selector. Use the returned document_start, revision and content_epoch for edits and subsequent pages.",
+            "Read placement intervals or local event DSL by selector. For preset_check use clip(name).instrument(part) and preset=preset(name). Use the returned document_start, revision and content_epoch for edits and subsequent pages.",
         ),
         arguments::tool::<crate::commands::clip_local::EditArgs>(
-            "Transform notes or set, insert and delete automation points. For one Undo and final validation use op=batch, selector=project. Combine insert (top-level DSL), replace/remove (whole owner selector), move_effect/remove_effect (one-based slots, once per chain), comp_take (choose a recorded pass over a track range), and sample_settings/transform_notes/transform_points (selector and changes). Set make_unique only on transforms needing placement isolation. Use one consolidate or bounce change alone to print whole placements to project media. Preview with dry_run.",
+            "Transform notes or set, insert and delete automation points. For one Undo and final validation use op=batch, selector=project. Combine insert (top-level DSL), replace/remove (whole owner selector), move_effect/remove_effect (one-based slots, once per chain), comp_take (choose a recorded pass over a track range), and sample_settings/transform_notes/transform_points (selector and changes). Set make_unique only on transforms needing placement isolation. Use randomize_preset or macro_learn on OpenSynth presets. Use copy_preset alone for another workspace project. Use one consolidate or bounce change alone to print whole placements to project media. Preview with dry_run.",
         ),
         arguments::tool::<crate::commands::clip_operation::ClipOperation>(
             "Edit one placement in a clip workspace. Use expected_revision and placement_id from project_get. Move takes track_id and start. Trim takes edge and position. Make_unique takes name. Mute and unmute take no other action fields. Refresh target IDs after editing.",

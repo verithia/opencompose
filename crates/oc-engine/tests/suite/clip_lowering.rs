@@ -792,3 +792,71 @@ fn synth_chased_controller_steps_match_explicit_audio_and_do_not_bleed_channels(
         }
     }
 }
+
+#[cfg(feature = "plugin-host")]
+#[test]
+fn nested_and_crossing_same_key_notes_release_only_their_own_voice() {
+    use oc_synth::synth::NativeVoiceEvent;
+    for (first, second, release_order) in [("3q", "q", [2, 1]), ("h", "h", [1, 2])] {
+        let score = lower(&format!(
+            "@clip a\n  - x | preset: p\n    @0 A4 {first}\n    @1 A4 {second}\n    @3 E4 q\n@track row\n  clip: a [0 - 4]"
+        ));
+        let events = try_interpret(&score, &InterpretSettings::default()).unwrap();
+        let releases: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e.event {
+                MidiMessage::NativeVoice(NativeVoiceEvent::Off { token }) => Some(token),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(releases, release_order);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e.event, MidiMessage::NoteOn { note: 64, .. }))
+        );
+        let pcm = render(&score);
+        // At 120 BPM the first release is at 1 s. A4 must still sound
+        // well after the 5 ms release, before the unrelated E4 starts.
+        assert!(energy(&pcm[120000..132000], 0) > 0.01);
+        let slice = oc_engine::render_cache::RenderCache::new()
+            .render_range(
+                &score,
+                std::path::Path::new("unused.sf2"),
+                48000,
+                &mut Default::default(),
+                oc_engine::render_cache::RangeRenderRequest {
+                    start_sample: 60000,
+                    end_sample: 66000,
+                    tracks: None,
+                    stems: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(slice.audio.len(), 12000);
+        let max_error = slice
+            .audio
+            .iter()
+            .zip(&pcm[120000..132000])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(max_error < 1e-5, "max seek delta {max_error}");
+    }
+}
+
+#[test]
+fn a_later_overlap_keeps_the_earlier_same_key_retrigger_plain() {
+    let score = lower(
+        "@clip a\n  - x | preset: p\n    @0 A4 q\n    @1 A4 q\n    @2 A4 h\n    @3 A4 q\n@track row\n  clip: a [0 - 4]",
+    );
+    let events = try_interpret(&score, &InterpretSettings::default()).unwrap();
+    let plain: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e.event, MidiMessage::NoteOn { note: 69, .. }))
+        .map(|e| e.time_samples)
+        .collect();
+    assert_eq!(
+        plain,
+        [0, u64::from(InterpretSettings::default().sample_rate) / 2]
+    );
+}

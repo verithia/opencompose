@@ -339,7 +339,7 @@ pub fn exit_process(code: i32) -> ! {
 pub use oc_audio::{PluginFormat, PluginTransport};
 pub use plugin_state::{
     PluginStateContext, decode_plugin_state, encode_plugin_state, encode_plugin_state_versioned,
-    supported_plugin_state_version,
+    supported_plugin_state_version, validate_plugin_state_offline,
 };
 
 use oc_dsl::ast::{ParamValue, Project};

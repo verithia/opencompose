@@ -131,7 +131,8 @@ pub use self::preset_state::{apply_au_preset_params, apply_au_preset_state_at};
 pub use self::preset_state::{
     apply_clap_preset_params, apply_clap_preset_state_at, apply_lv2_preset_params,
     apply_lv2_preset_state_at, apply_vst2_preset_params, apply_vst2_preset_state_at,
-    apply_vst3_preset_params, apply_vst3_preset_state_at, materialize_vst3_preset_state_at,
+    apply_vst3_preset_params, apply_vst3_preset_state_at, decode_plugin_state_hex,
+    materialize_vst3_preset_state_at,
 };
 pub(crate) use self::preset_state::{streaming_state_input, streaming_vst2_request};
 pub use self::source_horizon::{SourceHorizon, render_horizon};

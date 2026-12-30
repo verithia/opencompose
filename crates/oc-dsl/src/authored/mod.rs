@@ -804,8 +804,9 @@ mod write;
 pub use write::{
     format_preserving_comments, level as serialize_level, serialize, serialize_and_reopen,
     serialize_automation_point, serialize_bus, serialize_checked, serialize_clip, serialize_marker,
-    serialize_offset, serialize_placement, serialize_track, serialize_track_header,
-    splice_project_clock, with_serialized_document, with_serialized_edit_session,
+    serialize_offset, serialize_placement, serialize_preset, serialize_preset_params,
+    serialize_track, serialize_track_header, splice_project_clock, with_serialized_document,
+    with_serialized_edit_session,
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

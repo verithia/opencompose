@@ -10,7 +10,7 @@
     "name": "system_capabilities"
   },
   {
-    "description": "Read placement intervals or local event DSL by selector. Use the returned document_start, revision and content_epoch for edits and subsequent pages.",
+    "description": "Read placement intervals or local event DSL by selector. For preset_check use clip(name).instrument(part) and preset=preset(name). Use the returned document_start, revision and content_epoch for edits and subsequent pages.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -43,8 +43,13 @@
             "placements",
             "events",
             "unused_clips",
+            "preset_check",
             "form"
           ],
+          "type": "string"
+        },
+        "preset": {
+          "description": "Only for preset_check. Compare preset(name) against the selected clip or placement instrument.",
           "type": "string"
         },
         "resolved": {
@@ -66,7 +71,7 @@
     "name": "query"
   },
   {
-    "description": "Transform notes or set, insert and delete automation points. For one Undo and final validation use op=batch, selector=project. Combine insert (top-level DSL), replace/remove (whole owner selector), move_effect/remove_effect (one-based slots, once per chain), comp_take (choose a recorded pass over a track range), and sample_settings/transform_notes/transform_points (selector and changes). Set make_unique only on transforms needing placement isolation. Use one consolidate or bounce change alone to print whole placements to project media. Preview with dry_run.",
+    "description": "Transform notes or set, insert and delete automation points. For one Undo and final validation use op=batch, selector=project. Combine insert (top-level DSL), replace/remove (whole owner selector), move_effect/remove_effect (one-based slots, once per chain), comp_take (choose a recorded pass over a track range), and sample_settings/transform_notes/transform_points (selector and changes). Set make_unique only on transforms needing placement isolation. Use randomize_preset or macro_learn on OpenSynth presets. Use copy_preset alone for another workspace project. Use one consolidate or bounce change alone to print whole placements to project media. Preview with dry_run.",
     "inputSchema": {
       "additionalProperties": false,
       "definitions": {
@@ -940,6 +945,85 @@
                 "required": [
                   "op",
                   "point_id"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Copy one preset by name from a workspace-relative OCP file, including supported dependencies. Use alone.",
+                "properties": {
+                  "op": {
+                    "enum": [
+                      "copy_preset"
+                    ],
+                    "type": "string"
+                  },
+                  "preset": {
+                    "type": "string"
+                  },
+                  "source_project": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op",
+                  "preset",
+                  "source_project"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Generate a repeatable OpenSynth patch on preset(name).",
+                "properties": {
+                  "op": {
+                    "enum": [
+                      "randomize_preset"
+                    ],
+                    "type": "string"
+                  },
+                  "seed": {
+                    "minimum": 0.0,
+                    "type": "integer"
+                  },
+                  "selector": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op",
+                  "seed",
+                  "selector"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Toggle one OpenSynth macro binding on preset(name). Use a native control such as filter.cutoff.",
+                "properties": {
+                  "control": {
+                    "type": "string"
+                  },
+                  "macro_index": {
+                    "maximum": 8.0,
+                    "minimum": 1.0,
+                    "type": "integer"
+                  },
+                  "op": {
+                    "enum": [
+                      "macro_learn"
+                    ],
+                    "type": "string"
+                  },
+                  "selector": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "control",
+                  "macro_index",
+                  "op",
+                  "selector"
                 ],
                 "type": "object"
               },

@@ -121,7 +121,7 @@ pub fn decode_plugin_state(
     encoded: &[u8],
     context: &PluginStateContext<'_>,
 ) -> Result<Vec<u8>, String> {
-    decode_with_identity(encoded, context, |stored, expected| {
+    plugin_state_payload(encoded, context, |stored, expected| {
         state_identity_matches(
             context,
             stored,
@@ -130,15 +130,41 @@ pub fn decode_plugin_state(
             crate::scanner::verified_vst3_bundle_classes,
         )
     })
+    .map(<[u8]>::to_vec)
 }
 
-fn decode_with_identity(
+/// Check bounded saved bytes using only the declared format and selector.
+/// Legacy bare chunks have no envelope to verify. In both representations,
+/// the plugin's payload and its runtime dependencies remain opaque.
+pub fn validate_plugin_state_offline(
     encoded: &[u8],
     context: &PluginStateContext<'_>,
+) -> Result<(), String> {
+    if encoded.is_empty() || encoded.len() > crate::plugin_state_io::MAX_PLUGIN_STATE_BYTES {
+        return Err(malformed(context, "the saved state size is out of range"));
+    }
+    if encoded.starts_with(&MAGIC[..MAGIC.len() - 1]) && !encoded.starts_with(MAGIC) {
+        return Err(malformed(context, "the envelope layout is unsupported"));
+    }
+    if context
+        .plugin_id
+        .is_none_or(|selector| identifier_key(selector).is_empty())
+    {
+        return Err(malformed(context, "a declared plugin identity is required"));
+    }
+    plugin_state_payload(encoded, context, |stored, expected| {
+        state_identity_from_selectors(context.format, stored, expected).unwrap_or(false)
+    })
+    .map(|_| ())
+}
+
+fn plugin_state_payload<'a>(
+    encoded: &'a [u8],
+    context: &PluginStateContext<'_>,
     identity_matches: impl FnOnce(&str, &str) -> bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<&'a [u8], String> {
     if !encoded.starts_with(MAGIC) {
-        return Ok(encoded.to_vec());
+        return Ok(encoded);
     }
     let body = &encoded[MAGIC.len()..];
     let (length, rest) = body
@@ -200,7 +226,7 @@ fn decode_with_identity(
             context.preset, header.sha256, actual
         ));
     }
-    Ok(payload.to_vec())
+    Ok(payload)
 }
 
 fn state_identity_matches(
@@ -288,23 +314,30 @@ fn state_identity_in_inventory(
     expected: &str,
     plugins: &[crate::PluginInfo],
 ) -> bool {
+    state_identity_from_selectors(format, stored, expected).unwrap_or_else(|| {
+        let resolve = |selector| crate::resolve_inventory_selector(plugins, format, selector);
+        matches!((resolve(stored), resolve(expected)),
+            (Some(stored), Some(expected)) if same_vst3_class(stored, expected))
+    })
+}
+
+fn state_identity_from_selectors(
+    format: PluginFormat,
+    stored: &str,
+    expected: &str,
+) -> Option<bool> {
     if stored == expected {
-        return true;
+        return Some(true);
     }
     if format != PluginFormat::Vst3 {
-        return identifier_key(stored) == identifier_key(expected);
+        return Some(identifier_key(stored) == identifier_key(expected));
     }
     let stored_class = crate::parse_vst3_class_selector(stored);
     let expected_class = crate::parse_vst3_class_selector(expected);
     if stored_class.is_none() && expected_class.is_none() {
-        return identifier_key(stored) == identifier_key(expected);
+        return Some(identifier_key(stored) == identifier_key(expected));
     }
-    if stored_class.is_some() && stored_class == expected_class {
-        return true;
-    }
-    let resolve = |selector| crate::resolve_inventory_selector(plugins, format, selector);
-    matches!((resolve(stored), resolve(expected)),
-        (Some(stored), Some(expected)) if same_vst3_class(stored, expected))
+    (stored_class.is_some() && stored_class == expected_class).then_some(true)
 }
 
 fn malformed(context: &PluginStateContext<'_>, reason: &str) -> String {
@@ -617,7 +650,7 @@ mod tests {
         let context = PluginStateContext::for_plugin(&selected, "keys");
         let encoded = encode_plugin_state(PluginFormat::Vst3, "vst3:portable_keys", b"opaque");
         let decode = |published: &[PluginInfo], classes: Vec<PluginInfo>| {
-            decode_with_identity(&encoded, &context, |stored, expected| {
+            plugin_state_payload(&encoded, &context, |stored, expected| {
                 state_identity_matches(&context, stored, expected, published, |info| {
                     assert_eq!(info.path, "/explicit/Keys.vst3");
                     classes
@@ -671,6 +704,19 @@ mod tests {
 
         assert_eq!(decoded, payload);
         assert_eq!(supported_plugin_state_version(), 1);
+    }
+
+    #[test]
+    fn offline_validation_does_not_resolve_vst3_installations() {
+        let class = crate::vst3_class_id_selector([7; 16]);
+        let encoded = encode_plugin_state(PluginFormat::Vst3, &class, b"opaque");
+        assert!(
+            validate_plugin_state_offline(&encoded, &context(PluginFormat::Vst3, &class, "voice"))
+                .is_ok()
+        );
+        let alias = context(PluginFormat::Vst3, "vst3:keys", "voice");
+        assert!(validate_plugin_state_offline(&encoded, &alias).is_err());
+        assert!(validate_plugin_state_offline(b"legacy opaque state", &alias).is_ok());
     }
 
     #[test]

@@ -45,7 +45,7 @@ pub(super) struct Fragment {
     pub spans: Vec<ownership::Span>,
     /// Applies only to the full routed phrase without a pitch lane. The
     /// cache may survive a failed lowering, so creating it proves nothing.
-    pub checked_without_lane: OnceLock<()>,
+    pub checked_without_lane: OnceLock<super::ownership::IdentifiedNotes>,
     pub preset_def: score::PresetDef,
     pub track: score::Track,
     /// Completed passes of the placement, including rests and the partial pass.

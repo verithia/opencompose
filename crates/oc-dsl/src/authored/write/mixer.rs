@@ -81,14 +81,27 @@ pub(super) fn controls(
 
 fn parameters(
     lengths: &LengthSpellings,
+    out: &mut Output,
     params: &[(ParameterIdentity, Value)],
     sep: &str,
-) -> String {
-    params
-        .iter()
-        .map(|(k, v)| format!("{}{sep}{}", k.canonical_text(), value(lengths, v)))
-        .collect::<Vec<_>>()
-        .join(", ")
+) -> fmt::Result {
+    for (index, (key, val)) in params.iter().enumerate() {
+        if index != 0 {
+            out.write_str(", ")?;
+        }
+        write!(out, "{}{sep}{}", key.canonical_text(), value(lengths, val))?;
+    }
+    Ok(())
+}
+
+pub(super) fn preset_params(
+    lengths: &LengthSpellings,
+    out: &mut Output,
+    params: &[(ParameterIdentity, Value)],
+) -> fmt::Result {
+    out.write_char('{')?;
+    parameters(lengths, out, params, ": ")?;
+    out.write_char('}')
 }
 
 pub(super) fn inserts(
@@ -120,7 +133,8 @@ fn chain(
         };
         write!(out, "{indent}- {label}{device}:")?;
         if !effect.attributes.is_empty() {
-            write!(out, " {}", parameters(lengths, &effect.attributes, "="))?;
+            out.write_char(' ')?;
+            parameters(lengths, out, &effect.attributes, "=")?;
         }
         out.write_char('\n')?;
     }
@@ -190,11 +204,9 @@ pub(super) fn preset(
         writeln!(out, "  state: {}", quote(path))?;
     }
     if !p.params.is_empty() {
-        writeln!(
-            out,
-            "  params: {{{}}}",
-            parameters(lengths, &p.params, ": ")
-        )?;
+        out.write_str("  params: ")?;
+        preset_params(lengths, out, &p.params)?;
+        out.write_char('\n')?;
     }
     if !p.effects.is_empty() {
         out.write_str("  effects:\n")?;

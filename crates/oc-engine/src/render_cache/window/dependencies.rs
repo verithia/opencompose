@@ -255,6 +255,7 @@ fn same_track_configuration(a: &Track, b: &Track) -> bool {
 
 fn same_phrase_configuration(a: &Phrase, b: &Phrase) -> bool {
     let Phrase {
+        identified_notes,
         name,
         playlist_lane,
         time_range,
@@ -265,6 +266,7 @@ fn same_phrase_configuration(a: &Phrase, b: &Phrase) -> bool {
         channel,
     } = a;
     *name == b.name
+        && *identified_notes == b.identified_notes
         && *playlist_lane == b.playlist_lane
         && same_wire(time_range, &b.time_range)
         && same_wire(pedals, &b.pedals)

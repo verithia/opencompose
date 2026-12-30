@@ -22,6 +22,8 @@ use super::bounce::covering_position;
 use super::sample_market::{plain_audio_clip, sample_track, unique_clip_name};
 use super::shared::{ProjectMedia, ProjectSnapshot, resync_with_undo, snapshot, validation_text};
 
+mod preset;
+
 const MAX_STEMS: usize = 64;
 const MAX_MIDI_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_WAV_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -158,6 +160,8 @@ pub(crate) struct HandoffMedia {
     stems: Vec<HandoffStem>,
     sources: Vec<(PathBuf, FileStamp)>,
     keep: bool,
+    created_media: bool,
+    workspace: Option<(PathBuf, File)>,
 }
 
 struct HandoffStem {
@@ -202,6 +206,13 @@ impl HandoffMedia {
     fn check(&self) -> Result<(), String> {
         self.versioned_root.destination_root()?;
         if self
+            .workspace
+            .as_ref()
+            .is_some_and(|(root, pin)| !still_names_directory(root, pin))
+        {
+            return Err("The workspace folder changed during the import.".into());
+        }
+        if self
             .directory
             .parent()
             .is_some_and(|media| still_names_directory(media, &self.media_handle))
@@ -214,7 +225,7 @@ impl HandoffMedia {
 
     pub(crate) fn check_publication(&self, inner: &AppStateInner) -> Result<(), String> {
         if inner.file_path != self.versioned_root.path {
-            return Err("The project path changed during stem import.".into());
+            return Err("The project path changed during media import.".into());
         }
         self.check()?;
         if self.sources.iter().any(|(path, stamp)| {
@@ -227,7 +238,7 @@ impl HandoffMedia {
             return Err("A source changed during audio rendering. Retry the edit.".into());
         }
         if self.stems.iter().any(|stem| !stem.unchanged()) {
-            return Err("A staged stem changed before publication.".into());
+            return Err("A staged media file changed before publication.".into());
         }
         self.check()
     }
@@ -322,9 +333,18 @@ impl HandoffMedia {
         target: PathBuf,
         write: impl FnOnce(&mut File) -> Result<u64, String>,
     ) -> Result<(), String> {
+        self.stage_file(target, |path| File::create_new(path), write)
+    }
+
+    fn stage_file(
+        &mut self,
+        target: PathBuf,
+        create: impl FnOnce(&Path) -> std::io::Result<File>,
+        write: impl FnOnce(&mut File) -> Result<u64, String>,
+    ) -> Result<(), String> {
         self.check()?;
         let file =
-            File::create_new(&target).map_err(|error| format!("Cannot stage audio: {error}"))?;
+            create(&target).map_err(|error| format!("Cannot stage project media: {error}"))?;
         self.stems.push(HandoffStem {
             path: target,
             file,
@@ -341,7 +361,7 @@ impl HandoffMedia {
             .map_err(|error| format!("Cannot identify {}: {error}", stem.path.display()))?
             .ok_or("Cannot identify the staged stem.")?;
         if identity_of(&stem.file).ok().flatten() != Some(identity) {
-            return Err("A staged stem changed during copying.".into());
+            return Err("A staged media file changed during copying.".into());
         }
         // Close the writer before capturing the timestamp used at publication.
         stem.file = pin;
@@ -349,7 +369,7 @@ impl HandoffMedia {
             .map_err(|error| format!("Cannot verify {}: {error}", stem.path.display()))?;
         stem.stamp = Some(stamp);
         if stamp.length != expected_bytes || !stem.unchanged() {
-            return Err("A staged stem changed during copying.".into());
+            return Err("A staged media file changed during copying.".into());
         }
         self.check()
     }
@@ -390,6 +410,8 @@ impl HandoffMedia {
                         stems: Vec::new(),
                         sources: Vec::new(),
                         keep: false,
+                        created_media: false,
+                        workspace: None,
                     });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -414,6 +436,13 @@ impl Drop for HandoffMedia {
         if self.check().is_ok() {
             // An empty-directory removal leaves any unrelated files in place.
             let _ = fs::remove_dir(&self.directory);
+            if self.created_media
+                && let Some(media) = self.directory.parent()
+                && self.versioned_root.destination_root().is_ok()
+                && still_names_directory(media, &self.media_handle)
+            {
+                let _ = fs::remove_dir(media);
+            }
         }
     }
 }
@@ -1237,7 +1266,7 @@ mod tests {
         fs::write(&staged, b"replacement").unwrap();
 
         let error = state.commit_transaction().unwrap_err();
-        assert!(error.contains("A staged stem changed"), "{error}");
+        assert!(error.contains("A staged media file changed"), "{error}");
         state.rollback_transaction().unwrap();
         assert_eq!(fs::read(staged).unwrap(), b"replacement");
         assert!(original.is_file());

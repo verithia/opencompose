@@ -257,6 +257,7 @@ fn same_outline(a: &Track, b: &Track) -> bool {
         && phrases.len() == b.phrases.len()
         && phrases.iter().zip(&b.phrases).all(|(a, b)| {
             let Phrase {
+                identified_notes: _,
                 name,
                 playlist_lane,
                 time_range: _,

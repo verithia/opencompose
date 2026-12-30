@@ -1,5 +1,5 @@
-//! The score receiver releases by channel and MIDI key. A wheel also belongs
-//! to a channel, even when a note in the authored document owns the interval.
+//! Prove channel ownership and collect the notes needing native voice IDs.
+//! Pitch wheels remain channel-wide even with independently released keys.
 use super::*;
 use crate::{
     automation::{TimeCurve, TimePoint, is_pitch_bend_lane, stationary_phases},
@@ -10,7 +10,7 @@ use crate::{
 
 #[derive(Default)]
 struct Channel {
-    keys: BTreeMap<u8, Rational>,
+    keys: BTreeMap<u8, (Rational, usize)>,
     sounding: Option<Rational>,
     bent: bool,
     automatic: bool,
@@ -146,6 +146,8 @@ impl WheelLane {
     }
 }
 
+pub(super) type IdentifiedNotes = score::EventList<bool>;
+
 pub(super) fn check(
     track: &score::Track,
     preset: &score::PresetDef,
@@ -153,7 +155,8 @@ pub(super) fn check(
     mpe: Option<score::MpeConfig>,
     fragment: Option<&cache::Fragment>,
     clock: &ProjectClock,
-) -> Result<()> {
+    purpose: ScorePurpose,
+) -> Result<IdentifiedNotes> {
     let fail = |form| gap(instance.label(), form);
     let pitch_lanes: Vec<_> = track
         .automation()
@@ -163,20 +166,28 @@ pub(super) fn check(
     let phrase = &track.phrases[0];
     // Only ordinary playback can supply a fragment. Mixer pruning clears
     // all notes. A pruned check cannot prove a later audible performance.
-    let proof = fragment.filter(|f| {
-        mpe.is_none() && !has_lane && phrase.events.len() == f.track.phrases[0].events.len()
+    let mode_automation = track.automation().any(|lane| {
+        !lane.muted
+            && crate::automation::decode_plugin_automation_param(&lane.param).as_deref()
+                == Some("voice.mono")
     });
-    if proof.is_some_and(|f| f.checked_without_lane.get().is_some()) {
-        return Ok(());
+    let proof = fragment.filter(|f| {
+        !mode_automation
+            && purpose == ScorePurpose::Playback
+            && mpe.is_none()
+            && !has_lane
+            && phrase.events.len() == f.track.phrases[0].events.len()
+    });
+    if let Some(keys) = proof.and_then(|f| f.checked_without_lane.get()) {
+        return Ok(keys.clone());
     }
     crate::probe::record(crate::probe::Stage::Ownership);
     let has_pitch = has_lane || phrase.events.iter().any(|n| n.pitch_bend.is_some());
-    if has_pitch
-        && preset
-            .params
-            .iter()
-            .any(|(key, _)| key.starts_with("mpe.") || key.starts_with("mpe_"))
-    {
+    let patch_mpe = preset
+        .params
+        .iter()
+        .any(|(key, _)| key.starts_with("mpe.") || key.starts_with("mpe_"));
+    if has_pitch && patch_mpe {
         // A native patch override can replace both the prepared zone and
         // receiver range. The authored adapter has no patch interpreter.
         return Err(fail(PlaybackGap::ParameterValue));
@@ -248,6 +259,25 @@ pub(super) fn check(
     let zones = mpe.filter(|z| {
         z.enabled() && preset.plugin.as_deref() == Some(oc_device_schema::synth::SYNTH_PLUGIN_ID)
     });
+    // A native On bypasses MPE member allocation. Never use it to
+    // disambiguate a collision caused by the receiver's channel remap.
+    let can_identify = purpose != ScorePurpose::Midi
+        && zones.is_none()
+        && !patch_mpe
+        && !mode_automation
+        && preset.source.as_deref() == Some("builtin")
+        && preset.state.is_none()
+        && preset.create_from.is_none()
+        && !preset.params.iter().any(|(key, value)| match key.as_str() {
+            "open_synth_state_file" | "serum_file" => true,
+            "voice.mono" => {
+                matches!(value, score::ParamValue::Bool(true))
+                    || value.as_f64().is_some_and(|v| v >= 0.5)
+            }
+            _ => false,
+        })
+        && preset.plugin.as_deref() == Some(oc_device_schema::synth::SYNTH_PLUGIN_ID);
+    let mut identified = Vec::new();
     let mut channels = BTreeMap::<u8, Channel>::new();
     let default = track.channel.ok_or(LowerError::InvalidProject)?;
     // Phrase expansion uses a single ordinal for each chord member and
@@ -275,9 +305,20 @@ pub(super) fn check(
             .ok_or_else(|| fail(PlaybackGap::ClipExpression))?;
         let start = span.start;
         let end = release(&span, note)?;
-        let compatible = |active: &Channel| {
-            if active.keys.get(&key).is_some_and(|&off| off > start) {
-                return Err(fail(PlaybackGap::OverlappingKey));
+        let mut compatible = |active: &Channel| {
+            if let Some(&(off, previous)) = active.keys.get(&key)
+                && off > start
+            {
+                if !can_identify {
+                    return Err(fail(PlaybackGap::OverlappingKey));
+                }
+                // Only the connected overlap needs tokens. Other attacks
+                // on that key keep the normal release-tail retrigger policy.
+                if identified.is_empty() {
+                    identified.resize(phrase.events.len(), false);
+                }
+                identified[previous] = true;
+                identified[ordinal] = true;
             }
             if active.sounding.is_some_and(|off| off > start)
                 && (active.bent
@@ -297,7 +338,15 @@ pub(super) fn check(
         }
         let active = channels.entry(channel).or_default();
         compatible(active)?;
-        active.keys.insert(key, end);
+        active
+            .keys
+            .entry(key)
+            .and_modify(|latest| {
+                if end > latest.0 {
+                    *latest = (end, ordinal);
+                }
+            })
+            .or_insert((end, ordinal));
         if let Some(off) = active.sounding
             && off > start
         {
@@ -352,8 +401,9 @@ pub(super) fn check(
             }
         }
     }
+    let identified = IdentifiedNotes::from(identified);
     if let Some(f) = proof {
-        f.checked_without_lane.get_or_init(|| ());
+        f.checked_without_lane.get_or_init(|| identified.clone());
     }
-    Ok(())
+    Ok(identified)
 }

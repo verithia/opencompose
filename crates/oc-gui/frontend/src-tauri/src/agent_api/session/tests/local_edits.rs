@@ -659,6 +659,102 @@ fn declaration_batch_refuses_an_oversized_created_list_without_publishing() {
 }
 
 #[test]
+fn extracted_subtrees_keep_inline_comments_through_replace_copy_and_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let preset = "@preset p | source: builtin, plugin: \"builtin.open_synth\"";
+    let instrument = "- lead | preset: p // Voice\r\n      @0 C4 q // Last note 🎵  ";
+    let clip = format!("@clip melody | length: 1q\r\n   {instrument}");
+    let track = "@track Keys\r\n   clip: melody [0q - 1q], name: first // First placement";
+    let neighboring_track =
+        "// Introduces Other\r\n@track Other\r\n   clip: melody [0q - 1q] // Leave this at EOF";
+    let original = format!(
+        "@ocp \"{}\"\r\n{preset}\r\n{clip}\r\n\r\n// Introduces Keys\r\n{track}\r\n{neighboring_track}",
+        oc_dsl::DSL_VERSION
+    );
+    fs::write(dir.path().join("Two voices Ω.ocp"), &original).unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+
+    let targets = rig.call("targets", "project_get", json!({}));
+    let path = |kind: &str, name: &str| {
+        targets["result"]["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|target| target["kind"] == kind && target["name"] == name)
+            .unwrap()["path"]
+            .clone()
+    };
+    let extract = |request: &str, kind: &str, name: &str| {
+        let reply = rig.call(request, "project_extract", json!({"path":path(kind, name)}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        reply["result"].clone()
+    };
+    let read_instrument = extract("instrument", "instrument", "lead");
+    assert_eq!(read_instrument["dsl_text"], instrument);
+    let changed_instrument = instrument.replace("C4 q", "E4 q");
+    let single = rig.call(
+        "replace-note",
+        "project_edit",
+        json!({
+            "path":read_instrument["path"], "base":read_instrument["base"],
+            "expected_revision":rig.revision(), "dsl":changed_instrument.replace("\r\n", "\n"),
+        }),
+    );
+    assert_eq!(single["changed"], true, "{single}");
+    assert_eq!(
+        rig.source(),
+        original.replace(instrument, &changed_instrument)
+    );
+    let undo = |id| {
+        let result = rig.call(id, "undo", json!({"expected_revision":rig.revision()}));
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(rig.source(), original);
+    };
+    undo("undo-replacement");
+
+    let read_clip = extract("clip", "clip", "melody");
+    let read_track = extract("track", "track", "Keys");
+    let read_placement = extract("placement", "placement", "first");
+    assert_eq!(read_clip["dsl_text"], clip);
+    assert_eq!(read_track["dsl_text"], track);
+    assert_eq!(
+        read_placement["dsl_text"],
+        "clip: melody [0q - 1q], name: first // First placement"
+    );
+    let copy =
+        read_clip["dsl_text"]
+            .as_str()
+            .unwrap()
+            .replacen("@clip melody", "@clip melody_copy", 1);
+    let extra = "   clip: melody_copy [1q - 2q], name: second";
+    let updated_track = format!("{}\n{extra}", read_track["dsl_text"].as_str().unwrap());
+    let base = &read_track["base"];
+    let batch = rig.call(
+        "replace-and-copy",
+        "edit",
+        json!({
+            "op":"batch", "selector":"project", "document_start":base["document_start"],
+            "expected_revision":rig.revision(), "expected_content_epoch":base["content_epoch"],
+            "changes":[
+                {"op":"replace", "selector":"track(Keys)", "dsl":updated_track},
+                {"op":"insert", "dsl":copy}
+            ]
+        }),
+    );
+    assert_eq!(batch["changed"], true, "{batch}");
+    let edited = original.replace(track, &format!("{track}\r\n{extra}")) + "\r\n" + &copy + "\r\n";
+    assert_eq!(rig.source(), edited);
+    undo("undo-copy");
+    let redo = rig.call(
+        "redo-copy",
+        "redo",
+        json!({"expected_revision":rig.revision()}),
+    );
+    assert_eq!(redo["ok"], true, "{redo}");
+    assert_eq!(rig.source(), edited);
+}
+
+#[test]
 fn mixed_batch_stages_references_and_changes_only_selected_events_in_one_undo() {
     let dir = tempfile::tempdir().unwrap();
     let lane = "@clip sweep | automation: master.vol, length: 4q\n  @0q 50% // first\n  @1q 45% // target\n  @2q 60% // boundary\n";
