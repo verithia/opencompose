@@ -23,6 +23,7 @@ mod form;
 mod local_edits;
 mod midi;
 mod native_archive;
+mod placement_transport;
 mod recent;
 
 const CLIPS: &str = include_str!("../../../../src/ai/clip-example.ocp");
