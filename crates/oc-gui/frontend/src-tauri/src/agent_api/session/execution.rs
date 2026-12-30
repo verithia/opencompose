@@ -250,10 +250,14 @@ pub(in crate::agent_api) fn sanitize_error_message(raw: &str) -> String {
 }
 
 fn clip_chars(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
+    let mut chars = text.char_indices();
+    let Some((end, _)) = chars.nth(max.saturating_sub(1)) else {
+        return text.to_owned();
+    };
+    if chars.next().is_none() {
         return text.to_owned();
     }
-    let mut clipped: String = text.chars().take(max.saturating_sub(1)).collect();
+    let mut clipped = text[..end].to_owned();
     clipped.push('…');
     clipped
 }
@@ -276,27 +280,102 @@ pub(in crate::agent_api) fn bounded_args_preview(args: &Value) -> Option<String>
     if map.is_empty() {
         return None;
     }
-    let mut redacted = serde_json::Map::new();
-    for (key, value) in map {
-        if matches!(key.as_str(), "dsl" | "expected_dsl" | "new_dsl") {
-            let len = value.as_str().map_or(0, str::len);
-            redacted.insert(key.clone(), json!(format!("[dsl: {len} bytes]")));
-        } else if matches!(key.as_str(), "path" | "reference" | "candidate")
-            && let Some(raw) = value.as_str()
-            && (raw.starts_with('/') || raw.contains('\\'))
-        {
-            let name = std::path::Path::new(raw)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("[path]");
-            redacted.insert(key.clone(), json!(name));
-        } else {
-            redacted.insert(key.clone(), value.clone());
+    let mut remaining = 64;
+    if let Some(preview) = redact_preview(args, &mut remaining, 0)
+        && let Ok(text) = serde_json::to_string(&preview)
+        && text.len() <= MAX_EXTERNAL_PREVIEW_CHARS
+    {
+        return Some(text);
+    }
+    // Keep the requested action and target when the full redacted preview cannot fit.
+    let mut headline = preview_headline(map);
+    if let Some(changes) = map.get("changes").and_then(Value::as_array) {
+        headline.insert(
+            "changes".into(),
+            Value::Array(
+                changes
+                    .iter()
+                    .take(2)
+                    .filter_map(Value::as_object)
+                    .map(|change| Value::Object(preview_headline(change)))
+                    .collect(),
+            ),
+        );
+    }
+    headline.insert("preview_truncated".into(), Value::Bool(true));
+    serde_json::to_string(&headline)
+        .ok()
+        .filter(|text| text.len() <= MAX_EXTERNAL_PREVIEW_CHARS)
+}
+
+fn absolute_preview_path(value: &str) -> bool {
+    let value = value.trim_start();
+    value.starts_with(['/', '\\'])
+        || value
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+        || matches!(value.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+}
+
+fn redact_preview(value: &Value, remaining: &mut usize, depth: usize) -> Option<Value> {
+    if depth == 8 {
+        return None;
+    }
+    *remaining = remaining.checked_sub(1)?;
+    match value {
+        Value::Object(object) => {
+            let mut clean = serde_json::Map::new();
+            for (key, value) in object {
+                if key.len() > 160 || absolute_preview_path(key) {
+                    return None;
+                }
+                let value =
+                    if matches!(key.as_str(), "dsl" | "old_dsl" | "new_dsl" | "expected_dsl") {
+                        *remaining = remaining.checked_sub(1)?;
+                        json!(format!(
+                            "[dsl: {} bytes]",
+                            value.as_str().map_or(0, str::len)
+                        ))
+                    } else {
+                        redact_preview(value, remaining, depth + 1)?
+                    };
+                clean.insert(key.clone(), value);
+            }
+            Some(Value::Object(clean))
+        }
+        Value::Array(items) => items
+            .iter()
+            .map(|item| redact_preview(item, remaining, depth + 1))
+            .collect::<Option<Vec<_>>>()
+            .map(Value::Array),
+        Value::String(text) if absolute_preview_path(text) => Some(json!("[path]")),
+        Value::String(text) => Some(Value::String(clip_chars(text, 160))),
+        scalar => Some(scalar.clone()),
+    }
+}
+
+fn preview_headline(args: &serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
+    let mut headline = serde_json::Map::new();
+    for key in ["op", "action", "selector", "path"] {
+        if let Some(value) = args.get(key).and_then(Value::as_str) {
+            let value = if absolute_preview_path(value) {
+                "[path]".into()
+            } else {
+                clip_chars(value, 48)
+                    .chars()
+                    .map(|ch| if ch.is_control() { ' ' } else { ch })
+                    .collect::<String>()
+            };
+            headline.insert(key.into(), Value::String(value));
         }
     }
-    serde_json::to_string(&Value::Object(redacted))
-        .ok()
-        .map(|s| clip_chars(&s, MAX_EXTERNAL_PREVIEW_CHARS))
+    if let Some(id) = args.get("placement_id").and_then(Value::as_u64) {
+        headline.insert("placement_id".into(), json!(id));
+    }
+    if let Some(dry_run) = args.get("dry_run").and_then(Value::as_bool) {
+        headline.insert("dry_run".into(), json!(dry_run));
+    }
+    headline
 }
 
 pub(in crate::agent_api) fn bounded_result_preview(result: &Value) -> Option<String> {

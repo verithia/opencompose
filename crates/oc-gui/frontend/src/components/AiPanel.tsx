@@ -2965,7 +2965,7 @@ export function AiPanel(props: { onClose?: () => void }) {
                       <Show when={msg.external}>
                         <span class="ai-tool-source-badge">{msg.external!.source === "terminal" ? "[ocp]" : "[http]"}</span>
                       </Show>
-                      <span class="ai-tool-name">{activitySummary(msg.tool!, msg.content, { properties: store.project.properties })}</span>
+                      <span class="ai-tool-name">{activitySummary(msg.tool!, msg.content, { properties: store.project.properties, external: !!msg.external })}</span>
                       <Show when={msg.external?.running}><span class="ai-tool-running-label"> · …</span></Show>
                       <Show when={msg.error}><span class="ai-tool-error-label"> · {i18n.t("ai.activity.failed")}</span></Show>
                     </>}

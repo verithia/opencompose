@@ -865,6 +865,59 @@ describe("AI panel session announcements", () => {
     expect(view.container.textContent).toContain("[http]");
     expect(view.container.textContent).toMatch(/audition/i);
   });
+
+  it("keeps scoped terminal edit summaries through completion and conversation restore", async () => {
+    aiSession.setOpen("s1");
+    const view = await mountPanel();
+    await waitFor(() => expect(openTitle()).toBe("intro idea"));
+    await waitFor(() => expect(handlers.ai_session?.length).toBe(1));
+
+    const single = {
+      operation: "notes-edit", source: "terminal" as const, revision: 4,
+      calls: [{
+        tool: "edit", args_preview: '{"op":"transform_notes","selector":"clip(line).instrument(voice)"}',
+        ok: true, changed: true, warnings: 0,
+      }],
+    };
+    const batch = {
+      operation: "batch-edit", source: "terminal" as const, revision: 5,
+      calls: [{
+        tool: "edit", args_preview: JSON.stringify({
+          op: "batch", selector: "project", changes: [
+            { op: "replace", selector: "clip(line).instrument(voice)", dsl: "[dsl: 50 bytes]" },
+            { op: "transform_points", selector: "clip(level)" },
+          ],
+        }),
+        ok: true, changed: true, warnings: 0,
+      }],
+    };
+    const summaries = (container: HTMLElement) =>
+      [...container.querySelectorAll(".ai-tool-name")].map(row => row.textContent);
+    const expected = [
+      "Edit notes · clip(line).instrument(voice)",
+      "Batch edit · Replace selection · clip(line).instrument(voice) · Edit automation points · clip(level)",
+    ];
+    for (const activity of [single, batch]) {
+      emitSession({ external_activity: { ...activity, session_id: "s1", status: "running" } });
+      expect(view.container.querySelectorAll(".ai-tool-running-label")).toHaveLength(1);
+      emitSession({ external_activity: { ...activity, session_id: "s1", status: "done" } });
+      expect(view.container.querySelectorAll(".ai-tool-running-label")).toHaveLength(0);
+    }
+    expect(summaries(view.container)).toEqual(expected);
+    expect(view.container.querySelectorAll(".ai-step-group")).toHaveLength(0);
+
+    for (const activity of [single, batch]) {
+      backend.conversations.s1.push({
+        role: "user", content: "External terminal activity",
+        message_meta: { version: 1, kind: "host_notice", notice: { kind: "external_activity", ...activity } },
+      });
+    }
+    view.unmount();
+    const reopened = await remountPanel();
+    await waitFor(() => expect(summaries(reopened.container)).toEqual(expected));
+    expect(reopened.container.querySelectorAll(".ai-tool-source-badge")).toHaveLength(2);
+    expect(reopened.container.querySelectorAll(".ai-step-group")).toHaveLength(0);
+  });
 });
 
 describe("session permission", () => {

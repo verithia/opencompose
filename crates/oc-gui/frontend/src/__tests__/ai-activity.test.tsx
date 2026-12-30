@@ -80,6 +80,20 @@ describe("concise AI activity", () => {
     })).toBe("Add track “Keys”");
   });
 
+  it("uses scoped external labels and makes a truncated batch preview explicit", () => {
+    i18n.setLocale("en");
+    const external = { external: true };
+    expect(activitySummary({ name: "query", args: '{"op":"events","selector":"clip(line)"}' }, undefined, external))
+      .toBe("Inspect clip events · clip(line)");
+    expect(activitySummary({ name: "clip_operation", args: '{"action":"trim","placement_id":2}' }, undefined, external))
+      .toBe("Trim placement #2");
+    expect(activitySummary({ name: "project_edit", args: '{"path":"clip:2","dsl":"[dsl: 40 bytes]"}' }, undefined, external))
+      .toBe("Edit project · clip:2");
+    expect(activitySummary({
+      name: "edit", args: '{"op":"batch","preview_truncated":true,"changes":[{"op":"remove","selector":"clip(line)"}]}',
+    }, undefined, external)).toBe("Batch edit · Remove selection · clip(line) · …");
+  });
+
   it("names reads and catalog searches without argument/result JSON", () => {
     i18n.setLocale("en");
     expect(activitySummary({name:"read_skill",args:'{"id":"playable-instruments"}',result:'{"body":"long"}'})).toBe("playable instruments");

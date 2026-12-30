@@ -3402,6 +3402,68 @@ fn desktop_preflight_timeout_reports_ui_unresponsive_distinct_from_pending_draft
 }
 
 #[test]
+fn external_args_preview_redacts_nested_sources_and_paths_within_valid_json() {
+    let source = "private clip notes 演奏\n".repeat(2000);
+    let mut changes = vec![
+        json!({
+            "op": "replace", "selector": "clip(line).instrument(voice)", "dsl": source,
+            "files": ["/private/audio/take.wav", r"C:\private\take.wav", "handoff/take.wav"],
+        }),
+        json!({
+            "op": "replace", "selector": "track(Keys)",
+            "metadata": {"expected_dsl": "private expected source", "path": "/private/score.ocp"},
+        }),
+    ];
+    let preview = bounded_args_preview(&json!({
+        "op": "batch", "selector": "project", "changes": changes,
+    }))
+    .unwrap();
+    let decoded: Value = serde_json::from_str(&preview).unwrap();
+    assert!(preview.len() <= crate::ai::host_notice::MAX_EXTERNAL_PREVIEW_CHARS);
+    assert_eq!(decoded["op"], "batch");
+    assert_eq!(decoded["selector"], "project");
+    assert_eq!(
+        decoded["changes"][0]["selector"],
+        "clip(line).instrument(voice)"
+    );
+    assert_eq!(
+        decoded["changes"][0]["dsl"],
+        format!("[dsl: {} bytes]", source.len())
+    );
+    assert_eq!(
+        decoded["changes"][0]["files"],
+        json!(["[path]", "[path]", "handoff/take.wav"])
+    );
+    assert_eq!(
+        decoded["changes"][1]["metadata"]["expected_dsl"],
+        "[dsl: 23 bytes]"
+    );
+    assert_eq!(decoded["changes"][1]["metadata"]["path"], "[path]");
+    assert!(!preview.contains("private"), "{preview}");
+
+    changes.extend((0..14).map(|index| {
+        json!({
+            "op": "replace", "selector": format!("clip({index})"),
+            "detail": "long 演奏 detail ".repeat(2000),
+        })
+    }));
+    let long = bounded_args_preview(&json!({
+        "op": "batch", "selector": "project", "changes": changes,
+    }))
+    .unwrap();
+    let decoded: Value = serde_json::from_str(&long).unwrap();
+    assert!(long.len() <= crate::ai::host_notice::MAX_EXTERNAL_PREVIEW_CHARS);
+    assert_eq!(decoded["preview_truncated"], true);
+    assert_eq!(decoded["op"], "batch");
+    assert_eq!(
+        decoded["changes"][0]["selector"],
+        "clip(line).instrument(voice)"
+    );
+    assert_eq!(decoded["changes"][1]["selector"], "track(Keys)");
+    assert!(!long.contains("private"), "{long}");
+}
+
+#[test]
 fn live_external_activity_streams_and_releases_ui_before_archival() {
     let dir = tempfile::tempdir().unwrap();
     let mut rig = Rig::new(dir.path(), true, None);

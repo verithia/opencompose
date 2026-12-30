@@ -620,7 +620,17 @@ Verify `mode` is `desktop` and check all four identities yourself.
 With the same shell function above, set `work`,
 the project filename, `conversation` and `host` to the selected values.
 Run `session attach` to use that open document, including unsaved changes.
-The status bar shows `[ocp]` while attached. Apply or discard pending source
+The status bar shows `[ocp]` while attached and a separate writing status
+during an edit. The indicator identifies an attached terminal client, which
+may be a script or an agent. It grants no exclusive control of the desktop.
+
+The assistant panel labels external tool calls by origin and derives their
+summaries from the action and target. A batch summary shows up to two
+operations. Expand the row for the bounded argument preview. DSL fields
+show their byte count, including inside a batch. The protocol has no
+separate field for a caller-supplied description.
+
+Apply or discard pending source
 text in the editor before an edit. The desktop keeps its own save decision.
 Finish an open picker or a tempo or meter edit before requesting a change.
 During a terminal write the clip editor waits for the result. You can still
