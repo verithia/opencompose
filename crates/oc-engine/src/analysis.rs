@@ -13,6 +13,8 @@ mod comparison_inputs;
 mod export;
 /// Typed support for offline audio measurements.
 pub mod measurement_validity;
+#[cfg(test)]
+mod native_evidence_tests;
 mod project_clock_lag;
 pub mod stereo_evidence;
 use body_fft::BodyFft;
