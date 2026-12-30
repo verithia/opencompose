@@ -295,6 +295,16 @@ pub(super) struct CompiledAutomation {
 }
 
 impl CompiledAutomation {
+    pub(super) fn validate_targets(&self, device: &dyn AudioEffect) -> Result<(), String> {
+        let names: Vec<_> = self
+            .lanes
+            .iter()
+            .filter(|lane| lane.slot_control.is_none())
+            .map(ParamLane::setter)
+            .collect();
+        device.validate_automation_targets(&names)
+    }
+
     pub(super) fn append_links(
         &mut self,
         effect: &Effect,

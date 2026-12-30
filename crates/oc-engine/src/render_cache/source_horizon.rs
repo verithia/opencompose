@@ -394,6 +394,18 @@ pub struct SourceHorizon<'a> {
     pub minimum_end: u64,
 }
 
+impl SourceHorizon<'_> {
+    pub(super) fn program_end(&self) -> u64 {
+        self.ends
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(self.audio_end)
+            .max(self.minimum_end)
+    }
+}
+
 /// A release belongs to its own source's last command, independently of later
 /// notes or audio on another lane. Mixing adds graph tails to this horizon.
 pub fn render_horizon(request: SourceHorizon<'_>) -> Result<u64, String> {

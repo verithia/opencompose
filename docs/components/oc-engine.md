@@ -75,6 +75,15 @@ rack. Preset and placement overrides feed that calculation and the render
 through the same resolved asset snapshot. Explicit windows keep their own
 end frame.
 
+The default two-second source release margin and the effect allowance are
+separate. An insert reporting an infinite tail can therefore add 30 seconds
+after the source margin. Export can set a single optional tail limit. The
+source planner adds it to the latest event, audio end or arrangement floor,
+then bounds the source horizon and passes that same absolute end to
+`MixLayout::through` in both resident and spooled passes. Latency compensation
+retains its own headroom. The cap expires with the export, before the cache
+can be reused for playback.
+
 When you bounce a track with release enabled, the allowance covers source
 release, insert latency and the track chain's ring-out. Both reverbs report
 their decay for this bounce, and their decay leaves the full mix length

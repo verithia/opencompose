@@ -39,7 +39,7 @@ pub struct FakeControl {
     pub last_process_output_buses: AtomicI32,
     pub bus_queries: AtomicUsize,
     pub process_calls: AtomicUsize,
-    /// Report this latency after the processor has received its first block.
+    /// Publish on the boundary following the first block of restored controls.
     pub latency_after_process: AtomicU32,
     /// Encode the process ordinal as quiet PCM for subprocess pipeline tests.
     pub encode_process_ordinal: AtomicBool,
@@ -480,7 +480,7 @@ impl IAudioProcessorTrait for FakePlugin {
     }
 
     unsafe fn getLatencySamples(&self) -> uint32 {
-        if self.control.process_calls.load(Ordering::Relaxed) == 0 {
+        if self.control.process_calls.load(Ordering::Relaxed) < 2 {
             0
         } else {
             self.control.latency_after_process.load(Ordering::Relaxed)

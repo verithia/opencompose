@@ -764,6 +764,15 @@ impl AudioEffect for BridgedVst2 {
         self.process_with_input(buffer, Some(key), rate, transport);
     }
 
+    fn validate_automation_targets(&self, names: &[&str]) -> Result<(), String> {
+        crate::vst2::validate_targets(
+            self.metadata
+                .parameters
+                .iter()
+                .map(|(name, _)| name.as_str()),
+            names,
+        )
+    }
     fn begin_parameter_segment(&mut self, transport: Option<&PluginTransport>) {
         self.parameter_time = ParameterTiming::Segment(transport.map(Timing::from_transport));
     }
@@ -811,15 +820,13 @@ impl AudioEffect for BridgedVst2 {
 
 impl BridgedVst2 {
     fn parameter_slot(&self, name: &str) -> Option<usize> {
-        if let Some(index) = crate::vst2::literal_parameter_index(name.trim()) {
-            return usize::try_from(index)
-                .ok()
-                .filter(|i| *i < self.metadata.parameters.len());
-        }
-        self.metadata
-            .parameters
-            .iter()
-            .position(|(key, _)| key.eq_ignore_ascii_case(name))
+        crate::vst2::parameter_slot(
+            self.metadata
+                .parameters
+                .iter()
+                .map(|(title, _)| title.as_str()),
+            name,
+        )
     }
 
     fn process_with_input(

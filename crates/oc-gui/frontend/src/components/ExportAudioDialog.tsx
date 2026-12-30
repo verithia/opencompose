@@ -86,6 +86,13 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
   const [mp3Available, setMp3Available] = createSignal(false);
   // The encoder's rate table, replaced by the backend's answer when it arrives.
   const [mp3Rates, setMp3Rates] = createSignal<readonly number[]>(MP3_SAMPLE_RATES);
+  // Each export starts with full tails, even after a previous hard cut.
+  const [tail, setTail] = createSignal("");
+  const tailSeconds = () => tail().trim() === "" ? undefined : Number(tail().trim().replace(",", "."));
+  const invalidTail = () => {
+    const seconds = tailSeconds();
+    return seconds !== undefined && (!Number.isFinite(seconds) || seconds < 0);
+  };
   const [sampleRate, setSampleRate] = createSignal<number>(defaults.sampleRate);
   const [resample, setResample] = createSignal<number | null>(defaults.resample);
   const loudnessTarget = () => store.project.master?.loudness_target ?? null;
@@ -318,6 +325,7 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
     if (running()) return null;
     // Refuse an unwritable rate here, before the render starts, and name the
     // table the container carries.
+    if (invalidTail()) return i18n.t("export.audio.tailInvalid");
     if (invalidRate()) {
       return i18n.t("export.audio.mp3RateUnsupported", {
         rate: sampleRate(),
@@ -407,6 +415,7 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
       mp3_bitrate: chosen.container === "mp3" && chosen.mp3Vbr == null ? chosen.mp3Bitrate : undefined,
       mp3_vbr: chosen.container === "mp3" ? (chosen.mp3Vbr ?? undefined) : undefined,
       sample_rate: chosen.sampleRate,
+      tail_seconds: tailSeconds(),
       resample: chosen.resample,
       normalise: chosen.normalise ?? false,
     },
@@ -758,6 +767,19 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
                   </select>
                 </label>
               </div>
+              <div class="midi-options-row">
+                <label class="midi-inline-field export-audio-tail">
+                  <span>{i18n.t("export.audio.tailLimit")}</span>
+                  <input
+                    type="text"
+                    inputmode="decimal"
+                    placeholder={i18n.t("export.audio.fullTail")}
+                    aria-invalid={invalidTail()}
+                    value={tail()}
+                    onInput={(event) => setTail(event.currentTarget.value)}
+                  />
+                </label>
+              </div>
               <div class="export-field">
                 <span class="midi-field-label">{i18n.t("export.processing")}</span>
                 <div class="export-processing">
@@ -959,7 +981,7 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
                 {error()}
               </span>
             </Show>
-            <Show when={!error() && page() === "options" && invalidRate()}>
+            <Show when={!error() && page() === "options" && (invalidRate() || invalidTail())}>
               <span class="midi-warn-text export-audio-validation">{validation()}</span>
             </Show>
           </div>

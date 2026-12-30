@@ -508,6 +508,7 @@ pub struct RenderCache {
     /// Program length of the cached track buffers; a window is cut from this.
     render_horizon_samples: usize,
     minimum_duration_seconds: f64,
+    export_tail_frames: Option<u64>,
     sample_rate: u32,
     source_clock: Option<u64>,
     mix_dirty: bool,
@@ -641,6 +642,7 @@ impl RenderCache {
             duration_seconds: 0.0,
             render_horizon_samples: 0,
             minimum_duration_seconds: 0.0,
+            export_tail_frames: None,
             sample_rate: 44100,
             source_clock: None,
             mix_dirty: true,
@@ -967,6 +969,22 @@ impl RenderCache {
             return Err("minimum render duration must be finite and within 0..600 seconds".into());
         }
         self.update_minimum_duration(seconds);
+        Ok(())
+    }
+
+    pub(crate) fn set_export_tail_limit(
+        &mut self,
+        seconds: Option<f64>,
+        sample_rate: u32,
+    ) -> Result<(), String> {
+        if seconds.is_some_and(|s| !s.is_finite() || s < 0.0) {
+            return Err("Export tail must be finite and non-negative".into());
+        }
+        let frames = seconds.map(|s| (s * f64::from(sample_rate)).round() as u64);
+        if self.export_tail_frames != frames {
+            self.export_tail_frames = frames;
+            self.mark_all_dirty();
+        }
         Ok(())
     }
 

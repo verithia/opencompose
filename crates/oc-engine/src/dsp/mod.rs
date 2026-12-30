@@ -1727,6 +1727,17 @@ enum PluginEffectError {
 pub(crate) struct EffectResources<'a> {
     pub root: Option<&'a Path>,
     pub transport: Option<&'a oc_audio::PluginTransport>,
+    pub slot: Option<(&'a str, usize)>,
+}
+
+impl EffectResources<'_> {
+    pub(crate) fn at_slot(self, error: String) -> String {
+        match self.slot {
+            Some(("", index)) => format!("fx{}: {error}", index + 1),
+            Some((owner, index)) => format!("{owner}.fx{}: {error}", index + 1),
+            None => error,
+        }
+    }
 }
 
 pub fn try_create_effect(
@@ -1819,7 +1830,7 @@ pub fn inspect_hosted_insert(
         "",
         EffectResources {
             root: resource_root,
-            transport: None,
+            ..Default::default()
         },
         true,
     )
@@ -1843,7 +1854,7 @@ pub fn inspect_insert(
         "",
         EffectResources {
             root: resource_root,
-            transport: None,
+            ..Default::default()
         },
     )
 }
@@ -2823,7 +2834,9 @@ fn restore_hosted_insert(
                 },
             )
             .map_err(|error| {
-                PluginEffectError::Refused(format!("VST2 '{}': {error}", info.name))
+                PluginEffectError::Refused(
+                    resources.at_slot(format!("VST2 '{}': {error}", info.name)),
+                )
             })?;
             refuse_instrument_insert(
                 &info.name,
@@ -2866,7 +2879,11 @@ fn create_bridged_vst2_insert(
         parameters,
         resources.transport,
     )
-    .map_err(|error| PluginEffectError::Refused(format!("effect '{identity}' {place}: {error}")))?;
+    .map_err(|error| {
+        PluginEffectError::Refused(
+            resources.at_slot(format!("effect '{identity}' {place}: {error}")),
+        )
+    })?;
     Ok(Box::new(effect))
 }
 

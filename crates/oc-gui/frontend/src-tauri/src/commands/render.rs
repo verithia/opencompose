@@ -44,6 +44,7 @@ pub(crate) struct OfflineRenderSnapshot {
     media: super::shared::ProjectMedia,
     pub(crate) plugin_instances: HashMap<String, ClapInstance>,
     pub(crate) pre_roll: f64,
+    tail_seconds: Option<f64>,
     pub(crate) content_epoch: u64,
     pub(crate) generation: u64,
     /// The dialog's stop flag, polled by the engine per source chunk.
@@ -73,6 +74,8 @@ pub struct ExportOverrides {
     /// MP3 VBR quality index, 0 best to 9 smallest.
     pub mp3_vbr: Option<u8>,
     pub sample_rate: Option<u32>,
+    /// One-off tail cap for this export. Omit to retain the complete tail.
+    pub tail_seconds: Option<f64>,
     /// Render resampling step, 0 fastest to 7 best.
     pub resample: Option<u8>,
     /// `Some(false)` renders without the master loudness target.
@@ -622,6 +625,7 @@ pub(super) fn capture_export_snapshot(
         media: plugins.media,
         plugin_instances: plugins.instances,
         pre_roll: pre_roll.unwrap_or(0.0),
+        tail_seconds: overrides.tail_seconds,
         content_epoch,
         generation,
         cancel: Some(token),
@@ -757,6 +761,7 @@ pub(crate) fn render_offline_snapshot_using_cache(
             resource_root: snapshot.media.for_score(&snapshot.project)?,
             minimum_duration_seconds: minimum_duration,
             pre_roll_seconds: snapshot.pre_roll,
+            tail_seconds: snapshot.tail_seconds,
             cancel: snapshot.cancel,
             progress: snapshot.progress,
             ..oc_engine::render::RenderOptions::new(snapshot.sample_rate, snapshot.worker_options)
@@ -1217,6 +1222,7 @@ fn render_stems_snapshot_with(
             resource_root: snapshot.media.for_score(&snapshot.project)?,
             minimum_duration_seconds: crate::project_extent::section_seconds(&snapshot.project)?,
             pre_roll_seconds: snapshot.pre_roll,
+            tail_seconds: snapshot.tail_seconds,
             cancel: snapshot.cancel,
             progress: snapshot.progress,
             ..oc_engine::render::RenderOptions::new(snapshot.sample_rate, snapshot.worker_options)

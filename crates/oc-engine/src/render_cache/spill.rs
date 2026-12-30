@@ -1065,13 +1065,19 @@ impl RenderCache {
         graph
             .finish_source_latencies(&self.track_source_latencies)
             .map_err(|error| error.to_string())?;
-        let mut layout = if let Some(window) = &self.spill_retain_window {
+        let end = self
+            .spill_retain_window
+            .as_ref()
+            .map_or(plan.program.export_end, |window| {
+                window.end.min(plan.program.export_end)
+            });
+        let mut layout = if end != usize::MAX {
             MixLayout::through(
                 &graph,
                 self.sample_rate,
                 frames,
                 &self.track_source_tails,
-                window.end,
+                end,
             )?
         } else {
             MixLayout::new(&graph, self.sample_rate, frames, &self.track_source_tails)?
@@ -2241,10 +2247,11 @@ mod tests {
         );
 
         let costs = vec![frames; score.tracks.len()];
-        for workers in [
-            std::num::NonZeroUsize::MIN,
-            std::num::NonZeroUsize::new(4).unwrap(),
-        ] {
+        for (workers, end) in [(1, usize::MAX), (4, usize::MAX), (4, frames + 123)] {
+            let workers = std::num::NonZeroUsize::new(workers).unwrap();
+            let mut input = program::Fixture::new(&score, 8000);
+            let mut program = input.program();
+            program.export_end = end;
             let mut bounded = cache(dir.path(), &score);
             let actual = bounded
                 .render_spilled_mix(
@@ -2253,7 +2260,7 @@ mod tests {
                     soundfont,
                     Plan {
                         mix: None,
-                        program: program::Fixture::new(&score, 8000).program(),
+                        program,
                         frames: frames as u64,
                         batches: fixture_batches(&score, &costs),
                         plugins: &mut HashMap::new(),
@@ -2265,7 +2272,11 @@ mod tests {
                 bounded.render_counters().offline_graph_dag,
                 usize::from(workers.get() > 1)
             );
-            assert!(bits(&actual).eq(bits(&expected)), "{workers} workers");
+            let retained = &expected[..expected.len().min(end.saturating_mul(2))];
+            assert!(
+                bits(&actual).eq(bits(retained)),
+                "{workers} workers, end {end}"
+            );
         }
     }
 

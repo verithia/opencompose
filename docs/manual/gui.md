@@ -120,6 +120,8 @@ jump to the first or last available option.
 - In [audio export](../export-format.md), select the mix or the mix with stems,
   choose a format and adjust its settings. Choose a destination file for a mix
   or a folder for stems. The footer summarizes the export before you write it.
+  Leave **Tail limit (s)** blank for a complete tail. Enter a maximum in
+  seconds to limit this export only. Zero stops at the arrangement end.
   In a clip project, exporting records your format settings in one undoable
   change. Save the project to keep them for your next session.
 - In [MIDI export](../midi-import-export.md), choose the tracks, file format

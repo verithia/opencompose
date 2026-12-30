@@ -97,6 +97,7 @@ export interface ExportOverrides {
   resample?: number | null;
   /** False renders without the master loudness target. */
   normalise?: boolean;
+  tail_seconds?: number;
 }
 
 /** What this build can encode, from the `export_capabilities` command. */

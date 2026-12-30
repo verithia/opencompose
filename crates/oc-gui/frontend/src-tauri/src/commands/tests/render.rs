@@ -2385,6 +2385,7 @@ fn the_dialog_options_reach_the_written_file() {
         stem_name: None,
         pre_roll: None,
         options: ExportOverrides {
+            tail_seconds: Some(0.25),
             container: Some(oc_dsl::ast::ExportContainer::Wav),
             depth: Some(oc_dsl::ast::SampleFormat::I24),
             dither: Some(true),
@@ -2406,12 +2407,8 @@ fn the_dialog_options_reach_the_written_file() {
     assert_eq!(result.sample_rate, 48_000);
     assert_eq!(result.depth, oc_dsl::ast::SampleFormat::I24);
     assert!(result.dither);
-    // The fixture is one bar at 120 BPM: two seconds plus the tone's tail.
-    assert!(
-        result.frames >= 96_000,
-        "the render is shorter than the arrangement: {} frames",
-        result.frames
-    );
+    // One bar at 120 BPM plus the requested quarter-second release.
+    assert_eq!(result.frames, 108_000);
     assert_eq!(result.bytes, std::fs::metadata(&output).unwrap().len());
     assert!(!result.clipped);
     assert!(result.peak_dbfs < 0.0, "{result:?}");
@@ -2464,6 +2461,7 @@ fn a_float_export_above_full_scale_is_not_reported_as_clipped() {
             stem_name: None,
             pre_roll: None,
             options: ExportOverrides {
+                tail_seconds: None,
                 container: Some(ExportContainer::Wav),
                 depth: Some(depth),
                 dither: Some(false),
@@ -2516,6 +2514,7 @@ fn a_flac_export_writes_a_lossless_file_at_the_chosen_depth() {
         stem_name: None,
         pre_roll: None,
         options: ExportOverrides {
+            tail_seconds: None,
             container: Some(ExportContainer::Flac),
             depth: Some(SampleFormat::I24),
             dither: None,
@@ -2562,6 +2561,7 @@ fn an_mp3_export_writes_an_mp3_file_at_the_chosen_bitrate() {
         stem_name: None,
         pre_roll: None,
         options: ExportOverrides {
+            tail_seconds: None,
             container: Some(ExportContainer::Mp3),
             depth: None,
             dither: None,

@@ -115,6 +115,7 @@ ocp render song.ocp -o /tmp/song.wav --reruns 3 --require-identical
 | `--minimum-duration-seconds S` | 导出的最短长度（0 到 600 秒）；不会截掉任何事件。 |
 | `--reruns N` | 在 N 个相互隔离的插件实例中渲染并比较输出。 |
 | `--require-identical` | 只要有一次重复渲染的字节不同就失败。 |
+| `--tail-seconds S` | 编排结束后，乐器释放和效果器尾音合计最多保留 S 秒。省略时保留完整尾音，填 0 时直接截断。 |
 | `--pre-roll S` | 每个插件实例按真实时间静默预热的时长（0 到 600 秒，默认 4）。 |
 | `--stems DIR` | 为播放通道和总线写出主输出处理前的文件，并写出 `stems.json`。 |
 | `--stem-bus NAME` | 配合 `--stems`，只保留指定总线的分轨；可重复以指定多条总线。整个音频图仍然运行。 |

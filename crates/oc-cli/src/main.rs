@@ -220,6 +220,11 @@ enum Commands {
         #[arg(long, default_value = "0")]
         minimum_duration_seconds: f64,
 
+        /// Keep at most this many seconds of release and effects after the arrangement.
+        /// Omit for the complete render, or use zero for no tail.
+        #[arg(long, value_name = "SECONDS")]
+        tail_seconds: Option<f64>,
+
         /// Render in N isolated instances and compare the outputs
         #[arg(long, value_name = "N")]
         reruns: Option<u32>,
@@ -864,7 +869,7 @@ fn main() {
             oc_host::exit_process(1);
         }
     };
-    let code = match run() {
+    let mut code = match run() {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("Error: {error:?}");
@@ -877,6 +882,7 @@ fn main() {
         .and_then(|_| main_queue.pump())
     {
         eprintln!("Plugin shutdown: {error}");
+        code = 1;
     }
     oc_host::exit_process(code);
 }
@@ -1280,6 +1286,7 @@ fn run() -> Result<()> {
             per_track_mix,
             output_gain_db,
             minimum_duration_seconds,
+            tail_seconds,
             reruns,
             require_identical,
             pre_roll,
@@ -1480,6 +1487,7 @@ fn run() -> Result<()> {
                 || per_track_mix
                 || stems.is_some()
                 || minimum_duration_seconds != 0.0
+                || tail_seconds.is_some()
                 || !project.audio_clips().is_empty()
                 || project
                     .tracks
@@ -1491,6 +1499,14 @@ fn run() -> Result<()> {
                     .iter()
                     .any(|preset| !preset.effects.is_empty());
 
+            let export_options = |output_gain_db| oc_engine::render::RenderOptions {
+                resource_root: input.parent(),
+                output_gain_db,
+                minimum_duration_seconds,
+                tail_seconds,
+                pre_roll_seconds: pre_roll,
+                ..oc_engine::render::RenderOptions::new(sample_rate, Default::default())
+            };
             let mut exported: Option<oc_engine::encode::EncodeReport> = None;
 
             if let Some(stem_dir) = &stems {
@@ -1506,16 +1522,7 @@ fn run() -> Result<()> {
                     None,
                 )
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
-                let options = oc_engine::render::RenderOptions {
-                    sample_rate,
-                    output_gain_db: 0.0,
-                    resource_root: input.parent(),
-                    minimum_duration_seconds,
-                    pre_roll_seconds: pre_roll,
-                    cancel: None,
-                    progress: None,
-                    workers: oc_engine::render_parallel::RenderWorkerOptions::default(),
-                };
+                let options = export_options(0.0);
                 let song = project
                     .name
                     .clone()
@@ -1570,17 +1577,14 @@ fn run() -> Result<()> {
                             if capture_stages {
                                 oc_engine::stage_log::begin();
                             }
-                            let rendered = oc_engine::render::render_to_wav_per_track_with_plugins_at_minimum_duration_with_pre_roll(
-                        &project,
-                        &soundfont,
-                        target,
-                        output_gain_db,
-                        &mut plugin_instances,
-                        input.parent(),
-                        minimum_duration_seconds,
-                        pre_roll,
-                        spec,
-                    );
+                            let rendered = oc_engine::render::render_to_wav_with_options(
+                                &project,
+                                &soundfont,
+                                target,
+                                &mut plugin_instances,
+                                export_options(output_gain_db),
+                                spec,
+                            );
                             if capture_stages {
                                 let stages = oc_engine::stage_log::take();
                                 print_stage_table(&stages);

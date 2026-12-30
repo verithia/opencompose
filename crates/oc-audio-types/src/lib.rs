@@ -523,6 +523,13 @@ pub trait AudioEffect: Send {
     /// Set a named parameter (e.g., "ratio", "threshold", "decay").
     fn set_param(&mut self, name: &str, value: f64);
 
+    /// Validate the active device lanes together before preparing setters.
+    /// Devices with an authoritative name inventory can reject unknown or
+    /// ambiguous targets without making any writes in the processing callback.
+    fn validate_automation_targets(&self, _names: &[&str]) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Resolve a parameter outside processing. Unknown devices keep named writes.
     fn prepare_parameter(&mut self, _name: &str) -> Option<PreparedParameterHandle> {
         None
