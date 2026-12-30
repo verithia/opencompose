@@ -89,6 +89,9 @@ impl PlanUpdateArgs {
                 .into_iter()
                 .map(|mut item| {
                     item.text = trim_text(&item.text).to_owned();
+                    if let Some(evidence) = &mut item.evidence {
+                        evidence.trim_notes();
+                    }
                     item
                 })
                 .collect();
@@ -96,7 +99,9 @@ impl PlanUpdateArgs {
             if !state.valid() {
                 return Err(format!(
                     "a plan is at most {MAX_PLAN_ITEMS} items of 1 to {MAX_PLAN_ITEM_CHARS} \
-                     characters, with at most one in progress"
+                     characters, with at most one in progress. Evidence allows two unique \
+                     references per step and eight per plan, with at most 200 characters \
+                     per note and 800 across the plan."
                 ));
             }
             states.push(state);

@@ -141,7 +141,9 @@ For an anonymous, level-matched judgment, use the
 
 When the panel abbreviates a large report for the provider, the bounded
 `measurement_validity_preview` carries selected measurement statuses and
-the score summary. To inspect the full band rows and score components,
+the score summary. For comparisons, `sample.max_abs_difference` is the largest
+absolute sample difference in the aligned overlap. A zero there only covers
+the compared frames, channels and rate. To inspect full bands and scores,
 read the raw tool result or page it with `read_toolcall`.
 
 For one frequency interval, pass `band_window: {start: 0.1, duration: 0.5,
@@ -169,6 +171,10 @@ panel-local tools whose handlers live in the agent loop and not in `dispatch`:
 - `edit_subtree` proposes a subtree replacement for you to accept. In a turn
   with nobody to ask, it applies the replacement in that turn.
 - `plan_update` records the conversation's goal and plan.
+  Expand **Notes and sources** under a step to see historical tool and audio
+  references, the agent's judgment and why it rejected a trial. Marking a step
+  done records progress. Recheck the current project before relying on a past
+  result. See [plan and goal state](ai-sessions.md).
 - `ask_user` asks you one question when the decision is yours. In a headless
   turn it answers at once that no user is available (see
   [Agent feedback loop](agent-loop.md)).

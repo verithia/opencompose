@@ -196,6 +196,26 @@ describe("goal and plan are saved session rows", () => {
     expect(rows).toContain("Plan updated (2 steps)");
   });
 
+  it("shows historical citations separately from the agent's assessment on reopen", async () => {
+    backend.messages[1] = stateRow({
+      kind: "plan_set",
+      items: [{ text: "Compare two takes", status: "done", evidence: {
+        references: [{ kind: "tool_result", call: "trial-7" }, { kind: "native_audio", reference: "native:" + "f".repeat(64) }],
+        judgment: "<i>Sharper</i>", rejection_reason: "Lost the attack",
+      } }],
+    }, "Comparison complete");
+    await mountWithConversation();
+    const details = document.querySelector<HTMLDetailsElement>(".ai-plan-strip details")!;
+    expect(details.open).toBe(false);
+    fireEvent.click(details.querySelector("summary")!);
+    expect(details.open).toBe(true);
+    expect(details.textContent).toContain("trial-7");
+    expect(details.textContent).toContain("Earlier audio");
+    expect(details.textContent).toContain("Agent judgment <i>Sharper</i>");
+    expect(details.textContent).toContain("Lost the attack");
+    expect(details.querySelector("i")).toBeNull();
+  });
+
   it("writes /goal as one command and shows it at once", async () => {
     await mountWithConversation();
     await waitFor(() => expect(document.querySelector(".ai-goal-chip")).toBeTruthy());

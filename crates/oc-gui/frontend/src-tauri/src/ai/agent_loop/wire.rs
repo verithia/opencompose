@@ -276,11 +276,25 @@ pub fn catalog_columns(result: &Value) -> Value {
 /// A result over the send cap becomes a preview with the fields a model needs
 /// to act on it, and the id `read_toolcall` pages. Returns the text to send and
 /// whether the full text has to be kept for paging.
-pub fn bounded(result: &Value, failed: bool, call_id: &str) -> (String, bool) {
+pub(super) fn bounded_with_evidence(
+    result: &Value,
+    failed: bool,
+    call_id: &str,
+    evidence_call: Option<&str>,
+) -> (String, bool) {
     let text = result.to_string();
     let chars = text.chars().count();
     if chars <= MAX_SENT_CHARS {
-        return (text, false);
+        if let Some(label) = evidence_call.filter(|_| result.is_object()) {
+            let mut display = result.clone();
+            display["evidence_call"] = json!(label);
+            let display = display.to_string();
+            if display.chars().count() <= MAX_SENT_CHARS {
+                return (display, false);
+            }
+        } else {
+            return (text, false);
+        }
     }
     let mut summary = json!({
         "result_truncated": true,
@@ -289,6 +303,9 @@ pub fn bounded(result: &Value, failed: bool, call_id: &str) -> (String, bool) {
         "tool_failed": failed,
         "note": "The result is truncated here. Read the rest with read_toolcall {id: tool_call_id, offset, limit}; do not repeat a successful mutation to retrieve it.",
     });
+    if let Some(label) = evidence_call {
+        summary["evidence_call"] = json!(label);
+    }
     if let Some(validity) = audio_measurement_preview(result) {
         summary["measurement_validity_preview"] = validity;
         summary["warnings"] = json!(
@@ -351,6 +368,11 @@ pub fn bounded(result: &Value, failed: bool, call_id: &str) -> (String, bool) {
         }
     }
     (summary.to_string(), true)
+}
+
+#[cfg(test)]
+pub(crate) fn bounded(result: &Value, failed: bool, call_id: &str) -> (String, bool) {
+    bounded_with_evidence(result, failed, call_id, None)
 }
 
 /// Keep the two clocks independent even when dependency lists require paging.
@@ -473,6 +495,19 @@ fn audio_measurement_preview(result: &Value) -> Option<Value> {
                 "total_weight",
                 "eligible_count",
                 "silence_rule",
+            ],
+        );
+    }
+    // Keep exact PCM evidence beside the geometry it describes. A rounded
+    // level delta cannot show whether even one sample changed.
+    if let Some(sample) = result.get("sample") {
+        preview["sample"] = preview_scalars(
+            sample,
+            &[
+                "max_abs_difference",
+                "max_abs_difference_at_s",
+                "max_abs_difference_channel",
+                "correlation",
             ],
         );
     }
@@ -859,7 +894,7 @@ pub fn fold_wire(
         let from = folded.len();
         let context = (head..cut)
             .filter(|&index| !pinned(index))
-            .map(|index| &messages[index]);
+            .map(|index| (&messages[index], &messages[..index]));
         folded.push(fold_summary(dropped, rows, context));
         folded.extend_from_slice(&messages[cut..]);
         if (paired && turns::check_pairing(&folded[head..]).is_err())
@@ -901,7 +936,7 @@ pub fn fold_wire(
 fn fold_summary<'a>(
     dropped: usize,
     rows: usize,
-    context: impl DoubleEndedIterator<Item = &'a Value>,
+    context: impl DoubleEndedIterator<Item = (&'a Value, &'a [Value])>,
 ) -> Value {
     use crate::ai::sessions::{
         continuity,
@@ -1025,10 +1060,15 @@ mod tests {
     #[test]
     fn a_large_result_becomes_a_paged_preview_with_its_key_fields() {
         let result = json!({"revision": 7, "applied": true, "rows": "x".repeat(20_000), "dsl_source": "@project"});
-        let (text, keep) = bounded(&result, false, "call-9");
+        let (text, keep) = bounded_with_evidence(&result, false, "call-9", Some("call-9"));
         assert!(keep);
         let summary: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(summary["tool_call_id"], "call-9");
+        assert_eq!(summary["evidence_call"], "call-9");
+        assert_eq!(
+            summary["original_characters"],
+            result.to_string().chars().count()
+        );
         assert_eq!(summary["revision"], 7);
         assert_eq!(summary["dsl_source"], "@project");
         assert!(text.chars().count() <= MAX_READ_CHARS);
@@ -1296,6 +1336,7 @@ mod tests {
                 items: vec![PlanItem {
                     text: text.into(),
                     status: PlanStatus::InProgress,
+                    evidence: None,
                 }],
             })
         };
@@ -1308,6 +1349,7 @@ mod tests {
                 Some(&[PlanItem {
                     text: plan.into(),
                     status: PlanStatus::InProgress,
+                    evidence: None,
                 }]),
             )
             .unwrap()

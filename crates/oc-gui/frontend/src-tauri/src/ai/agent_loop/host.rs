@@ -16,8 +16,8 @@ pub(crate) use batch::{begin_loop_batch, commit_batch_and_save};
 pub use questions::{AnswerError, ReplyError, answer, pending_questions, reply};
 
 use super::{
-    ApprovalRequest, AudioShape, Cancel, Decision, Dispatched, Document, Edited, Host, Reply,
-    ReviewedWrite, TurnEvent, TurnOutcome, TurnSpec, UserQuestion,
+    ApprovalRequest, AudioShape, Cancel, Decision, Dispatched, Document, Edited, Host,
+    PlanAudioCheck, Reply, ReviewedWrite, TurnEvent, TurnOutcome, TurnSpec, UserQuestion,
 };
 use crate::agent_api::{
     DesktopProjectBase, DesktopProjectNotification, may_publish_project, publishes_to_desktop,
@@ -682,6 +682,15 @@ impl Host for AppHost {
         *result = receipt;
         *delivery = message;
         outcome
+    }
+
+    async fn verify_plan_audio(&self, reference: &str, cancel: &Cancel) -> PlanAudioCheck {
+        let session = self.session_id.clone();
+        let reference = reference.to_owned();
+        let cancel = cancel.flag();
+        self.blocking(move |_| Store::config().verify_plan_audio(&session, &reference, &cancel))
+            .await
+            .unwrap_or(PlanAudioCheck::Unavailable)
     }
 
     async fn ask(&self, request: ApprovalRequest) -> Option<Decision> {

@@ -32,7 +32,7 @@ fn path(dir: &Path, hash: &str) -> PathBuf {
     dir.join(DIR).join(format!("{hash}.txt"))
 }
 
-fn digest(text: &str) -> String {
+pub(super) fn digest(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 

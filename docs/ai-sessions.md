@@ -447,6 +447,9 @@ The goal and the plan are typed conversation state, saved like any other row:
 - `goal_cleared` records that the goal was cleared.
 - `plan_set` carries at most 32 items of at most 200 characters each, each
   `pending`, `in_progress` or `done`, with at most one item in progress.
+- An item can cite prior tool receipts or native audio and carry a separate
+  agent judgment or reason for rejecting a trial. These fields follow the
+  same rewind, fork and compaction rules as the rest of the plan.
 
 The newest goal row and the newest plan row define the saved state. A rewind
 that cuts before a row removes its effect, and a fork at a selected row copies
@@ -474,6 +477,15 @@ prefix. Updates and clears in the retained tail stay in order, so a fork or
 rewind sees the state at its cut. A fork at the current head includes a queued
 human goal edit. The first request in a summary is historical. Ordinary
 follow-up messages do not automatically become new goals.
+
+Plan citations point to existing conversation evidence. Compaction keeps bounded
+evidence for retained tool rounds at their original place in the conversation.
+Audio keeps its own retention and permissions. When an audio reference expires, the item keeps
+its citation and any agent notes. When the source of a receipt falls out of
+the visible context, the item can still show it as a historical reference.
+The plan itself records the agent's progress, including steps marked done
+without citations. See the [agent loop](agent-loop.md) for citation fields
+and validation rules.
 
 ### Listening context
 

@@ -7,6 +7,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod evidence;
+pub use evidence::{PlanEvidence, PlanReference};
+
 /// A character a goal or plan text treats as blank. This is the owning set:
 /// Unicode White_Space plus the byte-order mark. The panel copies it exactly,
 /// because JavaScript's `trim` neither removes U+0085 nor keeps the same set.
@@ -68,6 +71,8 @@ pub struct PlanItem {
     #[schemars(length(min = 1, max = 200))]
     pub text: String,
     pub status: PlanStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<PlanEvidence>,
 }
 
 /// A goal as the conversation currently holds it.
@@ -115,11 +120,20 @@ impl SessionState {
             }
             Self::GoalCleared { .. } => true,
             Self::PlanSet { items } => {
+                let linked = || items.iter().filter_map(|item| item.evidence.as_ref());
                 items.len() <= MAX_PLAN_ITEMS
                     && items.iter().all(|item| {
                         !is_blank_text(&item.text)
                             && item.text.chars().count() <= MAX_PLAN_ITEM_CHARS
                     })
+                    && linked().all(PlanEvidence::valid)
+                    && linked().map(|entry| entry.references.len()).sum::<usize>()
+                        <= evidence::MAX_REFERENCES
+                    && linked()
+                        .flat_map(PlanEvidence::notes)
+                        .map(|note| note.chars().count())
+                        .sum::<usize>()
+                        <= evidence::MAX_NOTES_CHARS
                     && items
                         .iter()
                         .filter(|item| item.status == PlanStatus::InProgress)
@@ -135,7 +149,7 @@ impl SessionState {
             Self::GoalSet { text, .. } => format!("Goal: {text}"),
             Self::GoalCleared { .. } => "Goal cleared.".into(),
             Self::PlanSet { items } if items.is_empty() => "Plan cleared.".into(),
-            Self::PlanSet { items } => plan_text(items),
+            Self::PlanSet { items } => plan_text(items, &|_| None),
         }
     }
 }
@@ -218,7 +232,10 @@ pub fn insert_after_system(messages: &mut Vec<Value>, row: Value) -> usize {
 
 /// The English plan text the model reads, shared by a plan row and the
 /// request's derived context row.
-fn plan_text(items: &[PlanItem]) -> String {
+fn plan_text(
+    items: &[PlanItem],
+    status: &impl Fn(&PlanReference) -> Option<&'static str>,
+) -> String {
     let mut text = String::from("Plan:");
     for (index, item) in items.iter().enumerate() {
         text.push_str(&format!(
@@ -227,6 +244,9 @@ fn plan_text(items: &[PlanItem]) -> String {
             item.status.model_label(),
             item.text
         ));
+        if let Some(evidence) = &item.evidence {
+            evidence.append_text(&mut text, status);
+        }
     }
     text
 }
@@ -234,6 +254,14 @@ fn plan_text(items: &[PlanItem]) -> String {
 /// The one short context row a request carries before its conversation. The
 /// row is derived, never saved, and refreshed after `plan_update`.
 pub fn context_row(goal: Option<&Goal>, plan: Option<&[PlanItem]>) -> Option<Value> {
+    context_with_evidence(goal, plan, |_| None)
+}
+
+pub(super) fn context_with_evidence(
+    goal: Option<&Goal>,
+    plan: Option<&[PlanItem]>,
+    status: impl Fn(&PlanReference) -> Option<&'static str>,
+) -> Option<Value> {
     let mut text = String::new();
     if let Some(goal) = goal {
         text.push_str(&format!("Goal: {}", goal.text));
@@ -242,7 +270,7 @@ pub fn context_row(goal: Option<&Goal>, plan: Option<&[PlanItem]>) -> Option<Val
         if !text.is_empty() {
             text.push('\n');
         }
-        text.push_str(&plan_text(items));
+        text.push_str(&plan_text(items, &status));
     }
     (!text.is_empty()).then(|| {
         json!({
@@ -278,6 +306,7 @@ mod tests {
                 .map(|(text, status)| PlanItem {
                     text: (*text).into(),
                     status: *status,
+                    evidence: None,
                 })
                 .collect(),
         }
@@ -298,6 +327,7 @@ mod tests {
                     .map(|(text, status)| PlanItem {
                         text: text.clone(),
                         status: *status,
+                        evidence: None,
                     })
                     .collect()
             }
@@ -316,6 +346,7 @@ mod tests {
                 items: vec![PlanItem {
                     text: "x".repeat(MAX_PLAN_ITEM_CHARS + 1),
                     status: PlanStatus::Pending,
+                    evidence: None,
                 }]
             }
             .valid()
@@ -379,6 +410,42 @@ mod tests {
             .is_err()
         );
         assert!(decode_plan_update(json!({"goal": {"text": "x"}})).is_err());
+    }
+
+    #[test]
+    fn plan_update_bounds_citations_and_notes_and_rejects_agent_verification_fields() {
+        let citation = json!({"kind":"tool_result", "call":"receipt"});
+        let notes = json!({"text":"Check the bridge", "status":"done", "evidence": {
+            "references":[citation], "judgment":"  too bright  "
+        }});
+        let states = decode_plan_update(json!({"items":[notes]})).unwrap();
+        let SessionState::PlanSet { items } = &states[0] else {
+            panic!("expected a plan")
+        };
+        assert_eq!(
+            items[0].evidence.as_ref().unwrap().judgment.as_deref(),
+            Some("too bright")
+        );
+
+        let duplicate = json!({"references":[citation, citation]});
+        let forged =
+            json!({"references":[{"kind":"tool_result", "call":"receipt", "verified":true}]});
+        for evidence in [
+            duplicate,
+            forged,
+            json!({"rejection_reason":"x".repeat(201)}),
+        ] {
+            assert!(
+                decode_plan_update(json!({"items":[{
+                    "text":"Check the bridge", "status":"done", "evidence":evidence
+                }]}))
+                .is_err()
+            );
+        }
+        let item = json!({"text":"Trial", "status":"done", "evidence":{
+            "references":[citation, {"kind":"tool_result", "call":"second"}]
+        }});
+        assert!(decode_plan_update(json!({"items":vec![item;5]})).is_err());
     }
 
     #[test]
@@ -469,10 +536,12 @@ mod tests {
             PlanItem {
                 text: "write".into(),
                 status: PlanStatus::Done,
+                evidence: None,
             },
             PlanItem {
                 text: "mix".into(),
                 status: PlanStatus::InProgress,
+                evidence: None,
             },
         ];
         let row = context_row(Some(&goal), Some(&items)).unwrap();

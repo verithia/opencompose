@@ -17,8 +17,17 @@ export interface PermissionChange {
 export type StateAuthor = "person" | "agent";
 /** Where one plan step stands. */
 export type PlanStatus = "pending" | "in_progress" | "done";
+/** Historical citations. Only the host can recheck availability. */
+export type PlanReference =
+  | { kind: "tool_result"; call: string; result_sha?: string }
+  | { kind: "native_audio"; reference: string };
+export interface PlanEvidence {
+  references: PlanReference[];
+  judgment?: string;
+  rejection_reason?: string;
+}
 /** One step of a plan. */
-export interface PlanItem { text: string; status: PlanStatus }
+export interface PlanItem { text: string; status: PlanStatus; evidence?: PlanEvidence }
 /** A typed goal or plan change. Only a `session_state` row carries one. */
 export type SessionState =
   | { kind: "goal_set"; text: string; author: StateAuthor }
@@ -194,8 +203,38 @@ export function trimStateText(value: string): string {
 }
 
 function textWithin(value: unknown, max: number): string | null {
-  return typeof value === "string" && !isBlankText(value)
+  return typeof value === "string" && value.length <= 2 * max && !isBlankText(value)
     && [...value].length <= max ? value : null;
+}
+
+function planEvidence(value: unknown): PlanEvidence | null {
+  if (!isRecord(value)) return null;
+  const refs = value.references === undefined ? [] : value.references;
+  if (!Array.isArray(refs) || refs.length > 2) return null;
+  const evidence: PlanEvidence = { references: [] };
+  for (const ref of refs) {
+    if (!isRecord(ref)) return null;
+    if (ref.kind === "tool_result") {
+      const call = ref.call;
+      if (typeof call !== "string" || !call || call.length > 128 || /\p{Cc}/u.test(call)
+        || new TextEncoder().encode(call).length > 128) return null;
+      const result_sha = ref.result_sha;
+      if (result_sha !== undefined && (typeof result_sha !== "string" || !/^[a-f0-9]{64}$/.test(result_sha))) return null;
+      if (evidence.references.some(item => item.kind === "tool_result"
+        && item.call === call && item.result_sha === result_sha)) return null;
+      evidence.references.push({ kind: ref.kind, call, result_sha });
+    } else if (ref.kind === "native_audio" && typeof ref.reference === "string" && /^native:[a-f0-9]{64}$/.test(ref.reference)) {
+      if (evidence.references.some(item => item.kind === "native_audio" && item.reference === ref.reference)) return null;
+      evidence.references.push({ kind: ref.kind, reference: ref.reference });
+    } else return null;
+  }
+  for (const key of ["judgment", "rejection_reason"] as const) {
+    if (value[key] === undefined) continue;
+    const note = textWithin(value[key], 200);
+    if (note === null) return null;
+    evidence[key] = note;
+  }
+  return evidence;
 }
 
 /** Validate an untrusted goal or plan change; unknown shapes read as none. */
@@ -212,12 +251,23 @@ export function sessionState(value: unknown): SessionState | null {
   }
   if (value.kind !== "plan_set" || !Array.isArray(value.items) || value.items.length > MAX_PLAN_ITEMS) return null;
   const items: PlanItem[] = [];
+  let references = 0;
+  let noteLength = 0;
   for (const entry of value.items) {
     if (!isRecord(entry)) return null;
     const text = textWithin(entry.text, MAX_PLAN_ITEM_CHARS);
     const status = planStatus(entry.status);
     if (text === null || status === null) return null;
-    items.push({ text, status });
+    const item: PlanItem = { text, status };
+    if (entry.evidence != null) {
+      const evidence = planEvidence(entry.evidence);
+      if (!evidence) return null;
+      references += evidence.references.length;
+      noteLength += [...(evidence.judgment ?? ""), ...(evidence.rejection_reason ?? "")].length;
+      if (references > 8 || noteLength > 800) return null;
+      if (evidence.references.length || evidence.judgment || evidence.rejection_reason) item.evidence = evidence;
+    }
+    items.push(item);
   }
   if (items.filter(item => item.status === "in_progress").length > 1) return null;
   return { kind: "plan_set", items };

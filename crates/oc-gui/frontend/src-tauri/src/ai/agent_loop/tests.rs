@@ -182,6 +182,11 @@ impl Fake {
 impl Host for Fake {
     type PreparedEdit = host::PreparedEdit;
 
+    async fn verify_plan_audio(&self, reference: &str, cancel: &Cancel) -> PlanAudioCheck {
+        self.store
+            .verify_plan_audio(&self.session, reference, &cancel.flag())
+    }
+
     fn checkpoint_steering(&self) -> bool {
         self.clips.is_some()
     }
@@ -1403,6 +1408,7 @@ fn measurement_validity_survives_bounded_agent_results_and_paging() {
     assert_eq!(result["tool_failed"], false);
     assert!(result.get("preview").is_none());
     let summary = &result["measurement_validity_preview"];
+    assert_eq!(summary["sample"]["max_abs_difference"], 0.0);
     assert_eq!(summary["aligned_pcm_frames"], 9_600);
     assert_eq!(summary["reference"]["sample_rate_hz"], 48_000);
     assert_eq!(

@@ -570,6 +570,8 @@ mod tests {
         let summary: Value = serde_json::from_str(&text).unwrap();
         let summary = &summary["measurement_validity_preview"];
         assert_eq!(summary["alignment"]["measured_lag_samples"], 240);
+        assert!(summary["sample"]["max_abs_difference"].as_f64().unwrap() > 0.0);
+        assert_eq!(summary["sample"], pair["sample"]);
         assert_eq!(summary["alignment"]["applied_shift_samples"], 0);
         assert_eq!(
             summary["project_clock"]["candidate"]["capture_id"],

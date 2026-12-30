@@ -14,7 +14,7 @@ const MAX_CALL_ID: usize = 128;
 const CALL_DIGEST: &str = "sha256:";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ResultStatus {
+pub(in crate::ai) enum ResultStatus {
     Unknown,
     NotRun,
     Failed,
@@ -22,18 +22,26 @@ pub(super) enum ResultStatus {
     Recorded,
 }
 
-pub(super) fn result_text(row: &Value) -> &str {
+pub(in crate::ai) fn result_text(row: &Value) -> &str {
     let text = row["content"].as_str().unwrap_or_default();
     text.strip_prefix(super::turns::APPLICATION_RESULT_PREFIX)
         .unwrap_or(text)
 }
 
-pub(super) fn result_status(value: &Value) -> ResultStatus {
+pub(in crate::ai) fn receipt_digest(row: &Value) -> String {
+    row[super::tool_results::RESULT_SHA]
+        .as_str()
+        .filter(|value| crate::project_data::is_sha256(value))
+        .map(str::to_owned)
+        .unwrap_or_else(|| super::tool_results::digest(result_text(row)))
+}
+
+pub(in crate::ai) fn result_status(value: &Value) -> ResultStatus {
     if value["outcome_unknown"] == true {
         ResultStatus::Unknown
     } else if value["not_run"] == true {
         ResultStatus::NotRun
-    } else if value["ok"] == false || !value["error"].is_null() {
+    } else if value["ok"] == false || value["tool_failed"] == true || !value["error"].is_null() {
         ResultStatus::Failed
     } else if value["status"] == "pending_user_confirmation" {
         ResultStatus::AwaitingApproval
@@ -53,17 +61,49 @@ pub(super) fn result_tool(before: &[Value], id: &str) -> Option<String> {
 }
 
 fn planning_result(row: &Value, before: &[Value], id: &str) -> bool {
-    let tool = message_protocol::text_call(row)
-        .map(|call| call.tool)
-        .or_else(|| result_tool(before, id));
-    tool.as_deref() == Some(crate::ai::agent_loop::PLAN_UPDATE)
+    observation_tool(row, before, id).as_deref() == Some(crate::ai::agent_loop::PLAN_UPDATE)
 }
 
-fn valid_call(call: &str) -> bool {
+pub(in crate::ai) fn observation_tool(row: &Value, before: &[Value], id: &str) -> Option<String> {
+    message_protocol::text_call(row)
+        .map(|call| call.tool)
+        .or_else(|| result_tool(before, id))
+}
+
+pub(in crate::ai) fn native_reference(row: &Value, before: &[Value]) -> Option<String> {
+    let reference = match message_protocol::kind(row)? {
+        MessageKind::Audition | MessageKind::HostNotice => {
+            row["native_reference"].as_str()?.to_owned()
+        }
+        MessageKind::Tool | MessageKind::ApplicationResult => {
+            let text = result_text(row);
+            if !text.contains("\"native_reference\"") {
+                return None;
+            }
+            let call = super::turns::answered_call(row)?;
+            if !matches!(
+                observation_tool(row, before, &call).as_deref(),
+                Some("audition_range" | "render_range")
+            ) {
+                return None;
+            }
+            let result: Value = serde_json::from_str(text).ok()?;
+            if result_status(&result) != ResultStatus::Recorded {
+                return None;
+            }
+            result["native_reference"].as_str()?.to_owned()
+        }
+        _ => return None,
+    };
+    native_audio::reference_token(&reference)?;
+    Some(reference)
+}
+
+pub(in crate::ai) fn valid_call(call: &str) -> bool {
     !call.is_empty() && call.len() <= MAX_CALL_ID && !call.chars().any(char::is_control)
 }
 
-pub(super) fn call_label(call: String) -> String {
+pub(in crate::ai) fn call_label(call: String) -> String {
     // Some providers put a large opaque signature in their call id. Keep a
     // bounded label for matching historical evidence without replaying it.
     if valid_call(&call) && !call.starts_with(CALL_DIGEST) {
@@ -83,7 +123,7 @@ fn unresolved_calls(rows: &[Value]) -> impl Iterator<Item = String> {
                 .evidence
                 .into_iter()
                 .filter_map(|item| match item {
-                    EvidenceReference::Indeterminate { call } => Some(call),
+                    EvidenceReference::Indeterminate { call, .. } => Some(call),
                     _ => None,
                 })
                 .collect::<Vec<_>>();
@@ -167,11 +207,17 @@ impl UserExcerpt {
 pub(crate) enum EvidenceReference {
     Indeterminate {
         call: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result_sha: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool: Option<String>,
     },
     ToolResult {
         call: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         result_sha: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool: Option<String>,
     },
     NativeAudio {
         reference: String,
@@ -181,9 +227,18 @@ pub(crate) enum EvidenceReference {
 impl EvidenceReference {
     fn valid(&self) -> bool {
         match self {
-            Self::Indeterminate { call } => valid_call(call),
-            Self::ToolResult { call, result_sha } => {
+            Self::Indeterminate {
+                call,
+                result_sha,
+                tool,
+            }
+            | Self::ToolResult {
+                call,
+                result_sha,
+                tool,
+            } => {
                 valid_call(call)
+                    && tool.as_deref().is_none_or(valid_call)
                     && result_sha
                         .as_deref()
                         .is_none_or(crate::project_data::is_sha256)
@@ -196,7 +251,8 @@ impl EvidenceReference {
         match message_protocol::kind(row)? {
             MessageKind::Tool | MessageKind::ApplicationResult => {
                 let call = super::turns::answered_call(row)?;
-                if planning_result(row, before, &call) {
+                let tool = observation_tool(row, before, &call);
+                if tool.as_deref() == Some(crate::ai::agent_loop::PLAN_UPDATE) {
                     return None;
                 }
                 if let Ok(value) = serde_json::from_str::<Value>(result_text(row)) {
@@ -204,6 +260,8 @@ impl EvidenceReference {
                         ResultStatus::Unknown => {
                             return Some(Self::Indeterminate {
                                 call: call_label(call),
+                                result_sha: Some(receipt_digest(row)),
+                                tool,
                             });
                         }
                         ResultStatus::NotRun
@@ -212,19 +270,10 @@ impl EvidenceReference {
                         ResultStatus::Recorded => {}
                     }
                 }
-                let result_sha = row[super::tool_results::RESULT_SHA]
-                    .as_str()
-                    .filter(|value| crate::project_data::is_sha256(value))
-                    .map(str::to_owned);
                 let result = Self::ToolResult {
                     call: call_label(call),
-                    result_sha,
-                };
-                result.valid().then_some(result)
-            }
-            MessageKind::Audition | MessageKind::HostNotice => {
-                let result = Self::NativeAudio {
-                    reference: row["native_reference"].as_str()?.to_owned(),
+                    result_sha: Some(receipt_digest(row)),
+                    tool,
                 };
                 result.valid().then_some(result)
             }
@@ -250,9 +299,9 @@ pub(super) fn valid(excerpts: &[UserExcerpt], evidence: &[EvidenceReference]) ->
 }
 
 pub(crate) fn collect<'a>(
-    rows: impl DoubleEndedIterator<Item = &'a Value>,
+    rows: impl DoubleEndedIterator<Item = (&'a Value, &'a [Value])>,
 ) -> (Vec<UserExcerpt>, Vec<EvidenceReference>) {
-    collect_reversed(rows.rev().map(|row| (row, &[][..])))
+    collect_reversed(rows.rev())
 }
 
 pub(super) fn collect_saved(rows: &[Value]) -> (Vec<UserExcerpt>, Vec<EvidenceReference>) {
@@ -271,6 +320,7 @@ fn collect_reversed<'a>(
     let mut evidence = Vec::new();
     let mut user_rows = HashSet::new();
     let mut references = HashSet::new();
+    let mut unresolved_ids = HashSet::new();
     let mut remaining = MAX_EXCERPT_TOTAL;
     let mut audio = 0;
     let mut tools = 0;
@@ -301,12 +351,21 @@ fn collect_reversed<'a>(
                 .is_none()
                 .then(|| EvidenceReference::from_row(row, before))
                 .flatten();
+            let native = (summary.is_none() && audio < MAX_EVIDENCE / 2)
+                .then(|| native_reference(row, before))
+                .flatten()
+                .map(|reference| EvidenceReference::NativeAudio { reference });
             let carried = summary
                 .into_iter()
                 .flat_map(|summary| summary.evidence.into_iter().rev());
-            for reference in direct.into_iter().chain(carried) {
-                let (count, max) = match reference {
-                    EvidenceReference::Indeterminate { .. } => (&mut unresolved, MAX_UNRESOLVED),
+            for reference in direct.into_iter().chain(native).chain(carried) {
+                let (count, max) = match &reference {
+                    EvidenceReference::Indeterminate { call, .. } => {
+                        if !unresolved_ids.insert(call.clone()) {
+                            continue;
+                        }
+                        (&mut unresolved, MAX_UNRESOLVED)
+                    }
                     EvidenceReference::NativeAudio { .. } => (&mut audio, MAX_EVIDENCE / 2),
                     EvidenceReference::ToolResult { .. } => (&mut tools, MAX_EVIDENCE / 2),
                 };
@@ -352,19 +411,26 @@ pub(crate) fn append_context(
         content.push_str("\nHistorical references. Check the current receipt or artifact before relying on it:\n");
         for reference in evidence {
             match reference {
-                EvidenceReference::Indeterminate { call } => {
+                EvidenceReference::Indeterminate {
+                    call, result_sha, ..
+                } => {
                     let label = if call.starts_with(CALL_DIGEST) {
                         "Tool call digest"
                     } else {
                         "Tool call"
                     };
+                    let digest = result_sha
+                        .as_ref()
+                        .map_or(String::new(), |sha| format!(" (result_sha {sha})"));
                     let _ = writeln!(
                         content,
-                        "- {label} {} has an unknown outcome. Check the live project or original receipt before repeating the operation.",
+                        "- {label} {}{digest} has an unknown outcome. Check the live project or original receipt before repeating the operation.",
                         serde_json::json!(call)
                     );
                 }
-                EvidenceReference::ToolResult { call, result_sha } => {
+                EvidenceReference::ToolResult {
+                    call, result_sha, ..
+                } => {
                     if let Some(hash) = result_sha {
                         let _ = writeln!(
                             content,
@@ -439,7 +505,8 @@ mod tests {
             evidence,
             vec![EvidenceReference::ToolResult {
                 call: "edit".into(),
-                result_sha: None
+                result_sha: Some(receipt_digest(&view[1])),
+                tool: Some("project_edit".into()),
             }]
         );
     }
@@ -449,8 +516,16 @@ mod tests {
         let signature = "opaque-provider-state-".repeat(30);
         let view = answer(&signature, "project_edit", json!({"outcome_unknown":true}));
         let (_, evidence) = collect_saved(&view);
-        assert_eq!(evidence, collect(view.iter()).1);
-        let [EvidenceReference::Indeterminate { call }] = evidence.as_slice() else {
+        assert_eq!(
+            evidence,
+            collect(
+                view.iter()
+                    .enumerate()
+                    .map(|(index, row)| (row, &view[..index]))
+            )
+            .1
+        );
+        let [EvidenceReference::Indeterminate { call, .. }] = evidence.as_slice() else {
             panic!("expected unresolved edit evidence: {evidence:?}");
         };
         assert!(valid_call(call) && call.starts_with(CALL_DIGEST));

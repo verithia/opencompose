@@ -876,6 +876,7 @@ fn a_compaction_keeps_the_newest_goal_and_plan_rows() {
             items: vec![PlanItem {
                 text: text.into(),
                 status: PlanStatus::Pending,
+                evidence: None,
             }],
         })
     };

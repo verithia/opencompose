@@ -461,9 +461,25 @@ fn tail_messages(
             } else if let Some(row) = retained_media_row(view, *start, *end) {
                 messages.push(row);
             }
+            // The provider envelope and full result leave the compacted view.
+            // Carry their bounded evidence here, at the original round, so a
+            // rewind between retained rounds never inherits the later proof.
+            let (_, evidence) = continuity::collect_saved(&view[*start..*end]);
+            if !evidence.is_empty() {
+                let mut content = String::new();
+                continuity::append_context(&mut content, &[], &evidence);
+                messages.push(message_protocol::typed_row(
+                    MessageMeta::Summary(SummaryMeta {
+                        evidence,
+                        ..Default::default()
+                    }),
+                    content.trim_start().to_owned(),
+                ));
+            }
         }
         if message_protocol::state(row).is_some()
             || message_protocol::notice(row).is_some_and(|notice| notice.pinned())
+            || message_protocol::summary_evidence(row).is_some_and(|evidence| !evidence.is_empty())
         {
             messages.push(row.clone());
         } else if !retained
@@ -1053,6 +1069,38 @@ fn tool_blocks(view: &[Value]) -> Vec<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compacted_tail_keeps_plan_evidence_on_its_original_side_of_a_person_cut() {
+        use continuity::EvidenceReference;
+
+        let audio = format!("native:{}", "a".repeat(64));
+        let result = |id: &str, contents: Value| json!({"role":"tool", "tool_call_id":id, "content":contents.to_string()});
+        let read = |id: &str, name: &str| json!({"role":"assistant","tool_calls":[{"id":id,"function":{"name":name}}]});
+        let view = [
+            json!({"role":"user", "content":"Audition the opening"}),
+            read("opening", "audition_range"),
+            result("opening", json!({"native_reference":audio})),
+            json!({"role":"user", "content":"Check the next part"}),
+            read("later", "project_get"),
+            result("later", json!({"revision":2})),
+        ];
+        let retained = tool_blocks(&view);
+        let projected = tail_messages(&view, 1, &retained, None);
+        assert_eq!(projected.len(), 3);
+        assert_eq!(projected[1]["content"], "Check the next part");
+        let earlier = message_protocol::summary_evidence(&projected[0]).unwrap();
+        assert!(earlier.contains(&EvidenceReference::ToolResult {
+            call: "opening".into(),
+            result_sha: Some(continuity::receipt_digest(&view[2])),
+            tool: Some("audition_range".into()),
+        }));
+        assert!(earlier.contains(&EvidenceReference::NativeAudio { reference: audio }));
+        let later = message_protocol::summary_evidence(&projected[2]).unwrap();
+        assert!(
+            matches!(&later[..], [EvidenceReference::ToolResult { call, .. }] if call == "later")
+        );
+    }
 
     #[test]
     fn summaries_keep_text_call_failures_distinct_from_execution_reports() {

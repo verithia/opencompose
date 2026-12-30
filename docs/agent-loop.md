@@ -176,6 +176,28 @@ it. A fold keeps the newest goal and plan rows. A saved summary preserves
 state at the prefix boundary and keeps later changes in chronological order.
 An external client owns its own goal, including when bound to the same project.
 
+Each plan item can include `evidence` with up to two `references`, with eight
+across the plan. A `tool_result` reference takes the tool `call` ID and an
+optional `result_sha` from the prior context. Use the hash when it appears in
+the historical reference. Tool results expose a bounded `evidence_call` to
+use as the call ID. A `native_audio` reference takes the exact
+`reference` the host issued. Only results and references visible in a prior
+request can support an update, including structured summary evidence. A result
+from a sibling call in the same reply becomes visible in the next request.
+An unrecognized, ambiguous or unauthorized citation refuses the entire update.
+The host binds a saved receipt citation to its result hash. A summary needs
+the originating tool identity to authorize a new citation.
+
+An item can also carry `judgment` and `rejection_reason`. These are agent
+notes, bounded to 200 characters each and 800 characters across the plan.
+The derived row labels earlier commit receipts, provisional results, unknown
+outcomes and historical references. Resolving the plan verifies up to 1 MiB
+per audio citation. A larger file is checked for presence and size, with full
+verification deferred until access. A missing file leaves a historical
+reference. A commit receipt describes the original operation, and its effect
+can change through later edits or Undo. Plan status and listening judgments
+express the agent's assessment.
+
 `POST /ai/turn` runs one whole agent turn on the same backend loop the panel
 uses. Its body carries `provider` (required, non-empty, at most 100
 characters), `messages`, `session_id` and the absolute `project_path` (both

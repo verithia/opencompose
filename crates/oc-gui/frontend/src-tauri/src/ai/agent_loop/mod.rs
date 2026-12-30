@@ -19,6 +19,7 @@
 
 pub mod gate;
 pub mod host;
+mod plan_evidence;
 mod projection;
 #[cfg(test)]
 pub(crate) use projection::Projection;
@@ -27,7 +28,8 @@ pub mod steering;
 mod transactions;
 pub mod wire;
 
-use crate::ai::session_state::{SessionState, state_row};
+use crate::ai::session_state::{PlanReference, SessionState, state_row};
+use crate::ai::sessions::native_audio::PlanAudioCheck;
 use crate::ai::sessions::tool_results::{FULL_RESULT, RESULT_SHA};
 use crate::ai::sessions::turns::APPLICATION_RESULT_PREFIX;
 use crate::ai::sessions::{CompactionFailure, MessageKind, SessionPermission, message_meta};
@@ -562,6 +564,14 @@ pub trait Host: Sync {
     ) -> impl Future<Output = Result<(), String>> + Send {
         async { Ok(()) }
     }
+    /// Verifies the original native artifact in this conversation's archive.
+    fn verify_plan_audio(
+        &self,
+        _reference: &str,
+        _cancel: &Cancel,
+    ) -> impl Future<Output = PlanAudioCheck> + Send {
+        async { PlanAudioCheck::Unavailable }
+    }
     /// Asks the person; `None` when nobody is there to ask.
     fn ask(&self, request: ApprovalRequest) -> impl Future<Output = Option<Decision>> + Send;
     /// Asks the person a question; `None` when nobody is there to ask.
@@ -762,7 +772,7 @@ async fn run_projected<H: Host>(
             )
         });
     turn.ask = wire::turn_ask(&turn.wire);
-    turn.refresh_state_context();
+    turn.refresh_state_context().await;
     let ending = match turn.rounds().await {
         Ok(ending) | Err(ending) => ending,
     };
@@ -783,6 +793,7 @@ impl<H: Host> Turn<'_, H> {
             }
             self.compact_saved().await?;
             let output_limit = self.fit_wire()?;
+            let visible = self.wire.len();
             // A native reply can contain several calls. Its author has not
             // seen the reads from that reply until this next request, and
             // compaction may have removed the observation altogether.
@@ -892,7 +903,7 @@ impl<H: Host> Turn<'_, H> {
                     call_id: call.id.clone(),
                     tool: call.name.clone(),
                 });
-                let ran = self.run_call(call, &deliveries).await?;
+                let ran = self.run_call(call, &deliveries, visible).await?;
                 state_changed |= !ran.states.is_empty();
                 self.finish_call(call, native, ran, &mut deliveries, &mut observation)
                     .await?;
@@ -910,7 +921,7 @@ impl<H: Host> Turn<'_, H> {
                 self.push(deliveries).await?;
             }
             if state_changed {
-                self.refresh_state_context();
+                self.refresh_state_context().await;
             }
         }
         Ok(Ending::Cap)
@@ -919,9 +930,54 @@ impl<H: Host> Turn<'_, H> {
     /// Keeps the one derived goal-and-plan row in front of the conversation.
     /// It is rebuilt from the saved state rows after a round writes them, and
     /// it is never saved.
-    fn refresh_state_context(&mut self) {
+    async fn refresh_state_context(&mut self) {
+        use crate::ai::session_state;
+        use plan_evidence::Observation;
+        use std::collections::HashMap;
+
         let (goal, plan) = crate::ai::session_state::current_state(&self.wire);
-        let row = crate::ai::session_state::context_row(goal.as_ref(), plan.as_deref());
+        let mut labels = HashMap::new();
+        if let Some(plan) = &plan
+            && let Some((index, _)) = session_state::latest_state_rows(&self.wire)
+                .into_iter()
+                .find(|(_, state)| state.is_plan())
+        {
+            // Later responses, including a reused call id, cannot change the
+            // evidence a plan step originally cited.
+            let prefix = &self.wire[..index];
+            for reference in plan_evidence::references(plan) {
+                if labels.contains_key(reference) {
+                    continue;
+                }
+                let label = match plan_evidence::observe(
+                    reference,
+                    prefix,
+                    self.spec.toolsets.as_deref(),
+                ) {
+                    Some(Observation::Audio) => {
+                        let PlanReference::NativeAudio { reference } = reference else {
+                            unreachable!("audio observations belong to native audio references")
+                        };
+                        match self.host.verify_plan_audio(reference, &self.cancel).await {
+                            PlanAudioCheck::Verified => Observation::Audio.label(),
+                            PlanAudioCheck::Deferred => {
+                                "Original native audio listed (verify the artifact on access)"
+                            }
+                            PlanAudioCheck::Unavailable => {
+                                "Historical native audio (original artifact unavailable)"
+                            }
+                        }
+                    }
+                    Some(observation) => observation.label(),
+                    None => "Historical reference (unresolved or unauthorized at this cut)",
+                };
+                labels.insert(reference, label);
+            }
+        }
+        let row =
+            session_state::context_with_evidence(goal.as_ref(), plan.as_deref(), |reference| {
+                labels.get(reference).copied()
+            });
         let context = crate::ai::session_state::CONTEXT_STATE;
         let existing = self
             .wire
@@ -1068,7 +1124,7 @@ impl<H: Host> Turn<'_, H> {
             return Ok(());
         }
         self.wire = wire;
-        self.refresh_state_context();
+        self.refresh_state_context().await;
         self.ask = wire::turn_ask(&self.wire);
         Ok(())
     }
@@ -1175,7 +1231,12 @@ impl<H: Host> Turn<'_, H> {
         Ok(())
     }
 
-    async fn run_call(&mut self, call: &Call, deliveries: &[Value]) -> Result<Ran, Ending> {
+    async fn run_call(
+        &mut self,
+        call: &Call,
+        deliveries: &[Value],
+        visible: usize,
+    ) -> Result<Ran, Ending> {
         let name = call.name.as_str();
         let gate = gate::gate(name, self.spec.permission, &self.host.allowed());
         let transaction = TRANSACTION_TOOLS.contains(&name);
@@ -1228,7 +1289,7 @@ impl<H: Host> Turn<'_, H> {
             return match local {
                 LocalTool::AskUser => self.ask_user_call(call, &args, ran).await,
                 LocalTool::ReadToolcall => Ok(self.read_toolcall(&args, ran).await),
-                LocalTool::PlanUpdate => Ok(self.plan_update(&args, ran)),
+                LocalTool::PlanUpdate => Ok(self.plan_update(&args, visible, ran)),
                 LocalTool::EditSubtree => self.edit_subtree(call, &args, gate.need).await.map(
                     |(result, changes, failed, declined)| Ran {
                         result,
@@ -1466,12 +1527,19 @@ impl<H: Host> Turn<'_, H> {
         ran
     }
 
-    fn plan_update(&self, args: &Map<String, Value>, mut ran: Ran) -> Ran {
+    fn plan_update(&self, args: &Map<String, Value>, visible: usize, mut ran: Ran) -> Ran {
         use crate::tool_registry::arguments::ToolArguments;
         match crate::ai::plan_update::PlanUpdateArgs::decode(&Value::Object(args.clone()))
             .map_err(|error| error.to_string())
             .and_then(|args| args.into_states())
-        {
+            .and_then(|mut states| {
+                plan_evidence::validate(
+                    &mut states,
+                    &self.wire[..visible],
+                    self.spec.toolsets.as_deref(),
+                )?;
+                Ok(states)
+            }) {
             Ok(states) => {
                 ran.states = states;
                 ran.result = json!({ "status": "ok" });
@@ -1852,7 +1920,13 @@ impl<H: Host> Turn<'_, H> {
             } else {
                 shaped
             };
-            let (content, keep) = wire::bounded(&shaped, failed, &call.id);
+            // Providers can hide their native tool-call envelope from the
+            // model. The result body supplies the same bounded label on both
+            // protocols without exposing opaque provider state.
+            let label = plan_evidence::receipt_tool(name)
+                .then(|| crate::ai::sessions::continuity::call_label(call.id.clone()));
+            let (content, keep) =
+                wire::bounded_with_evidence(&shaped, failed, &call.id, label.as_deref());
             if keep {
                 full = Some(shaped.to_string());
             }

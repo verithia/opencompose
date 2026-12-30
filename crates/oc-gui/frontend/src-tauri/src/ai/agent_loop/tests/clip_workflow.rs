@@ -198,6 +198,47 @@ fn independent_clip_edits_and_explicit_batches_get_separate_undo_entries() {
 }
 
 #[test]
+fn plan_evidence_preserves_a_prior_commit_receipt_after_undo() {
+    let fake = Fake::clip_fixture();
+    fake.edit_clip("edit", &SOURCE.replace("C4", "D4"));
+    fake.queue(
+        "plan",
+        PLAN_UPDATE,
+        json!({
+            "items":[{"text":"Move the bridge notes", "status":"done", "evidence":{
+                "references":[{"kind":"tool_result", "call":"edit"}]
+            }}]
+        }),
+    );
+    let outcome = block_on(fake.run(SessionPermission::Write));
+    assert_eq!(outcome.journal_entries.len(), 1, "{outcome:?}");
+    assert_eq!(fake.results()[1].1["status"], "ok");
+    {
+        let mut inner = fake.clips.as_ref().unwrap().lock_inner();
+        inner.undo_step().unwrap();
+        assert_eq!(inner.dsl_source, SOURCE);
+    }
+    let saved = fake.saved();
+    let mut spec = fake.spec(SessionPermission::Write);
+    spec.wire.splice(1..1, saved);
+    block_on(run_turn(&fake, spec, fake.cancel.clone()));
+    let world = fake.world();
+    let plan = world
+        .sent
+        .last()
+        .unwrap()
+        .iter()
+        .find(|row| row["context"] == crate::ai::session_state::CONTEXT_STATE)
+        .unwrap();
+    assert!(
+        plan["content"]
+            .as_str()
+            .unwrap()
+            .contains("Prior host commit receipt")
+    );
+}
+
+#[test]
 fn a_delivered_clip_read_uses_the_turns_current_batch() {
     for steer in [false, true] {
         let fake = Fake::clip_fixture();

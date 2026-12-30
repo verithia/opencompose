@@ -552,6 +552,7 @@ mod tests {
             items: vec![crate::ai::session_state::PlanItem {
                 text: "mix the bridge".into(),
                 status: crate::ai::session_state::PlanStatus::InProgress,
+                evidence: None,
             }],
         };
         store
