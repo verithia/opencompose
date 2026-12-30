@@ -2995,6 +2995,22 @@ fn placement_comments_fixture(dir: &std::path::Path) -> String {
     source
 }
 
+fn assert_placement_comments(text: &str, independent: bool) {
+    let mut comments: Vec<_> = text
+        .lines()
+        .filter_map(|line| line.split_once("//").map(|(_, note)| note.trim()))
+        .collect();
+    comments.sort_unstable();
+    let mut expected = vec!["arrangement", "definition", "opening", "voice"];
+    if independent {
+        // Only the definition owns the header and voice comments.
+        expected.extend(["definition", "voice"]);
+        expected.sort_unstable();
+        assert!(text.contains("@clip solo // definition"), "{text}");
+    }
+    assert_eq!(comments, expected, "{text}");
+}
+
 fn placement_unique(rig: &Rig) -> Value {
     let mut request = placement_move(rig, "1:1");
     let args = request["args"].as_object_mut().unwrap();
@@ -3021,7 +3037,7 @@ fn placement_comments_survive_terminal_chain_replay_history_and_reopening() {
     assert!(edited.starts_with(source.split("  clip:").next().unwrap()));
     assert!(edited.contains("  clip: solo [4:1"));
     assert!(edited.contains(", x2 // arrangement"));
-    assert_eq!(edited.matches("//").count(), 4);
+    assert_placement_comments(&edited, true);
     assert_eq!(
         rig.call("undo", "undo", json!({"expected_revision":rev+1}))["ok"],
         true
@@ -3099,7 +3115,7 @@ fn placement_comments_on_desktop_and_direct_agent_edits_use_the_same_source() {
     .unwrap();
     assert_eq!(result["ok"], true, "{result}");
     assert!(rig.source().contains("clip: solo [3:1"));
-    assert_eq!(rig.source().matches("//").count(), 4);
+    assert_placement_comments(&rig.source(), true);
 }
 
 #[test]

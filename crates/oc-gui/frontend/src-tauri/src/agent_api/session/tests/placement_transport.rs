@@ -183,7 +183,9 @@ fn trace(surface: Surface) -> Vec<String> {
         json!({"action":"mute"}),
         json!({"action":"unmute"}),
     ];
+    let mut independent = false;
     for (index, edit) in edits.into_iter().enumerate() {
+        independent |= edit["action"] == "make_unique";
         let revision = rig.revision();
         let mut args = placement_move(&rig, "1:1")["args"].take();
         if edit["action"] != "move" {
@@ -196,7 +198,7 @@ fn trace(surface: Surface) -> Vec<String> {
         apply(&rig, surface, index, args);
         assert_eq!(rig.revision(), revision + 1, "{surface:?} {index}");
         let next = rig.source();
-        assert_eq!(next.matches("//").count(), 4, "{surface:?} {index} {next}");
+        assert_placement_comments(&next, independent);
         assert_ne!(&next, states.last().unwrap());
         states.push(next);
         if index == 0 {

@@ -1063,12 +1063,14 @@ fn streamed_lane_delays_drain_and_rewind_on_both_schedules() {
 }
 
 #[test]
-fn streaming_keeps_the_main_pair_when_the_plugin_declares_too_few_pairs() {
+fn streaming_requires_removing_an_invalid_send_before_loading_a_main_only_plugin() {
     use super::*;
-    let project = fake_aux_project("test.fake.one_bus", 3, false);
+    let mut project = fake_aux_project("test.fake.one_bus", 3, false);
     let mut state = RenderState::new(48_000);
+    let err = state.load_project(&project, PathBuf::new()).unwrap_err();
+    assert!(err.contains("auxiliary output 3 was requested"), "{err}");
+    project.tracks[0].mix.sends.clear();
     state.load_project(&project, PathBuf::new()).unwrap();
-    // The unsupported send falls back to the previous main-only behaviour.
     assert!(state.source_outputs[0].aux_pairs().is_empty());
     assert!(state.aux_buffers.is_empty());
     let mixed = state.render_chunk(super::CHUNK_FRAMES);
