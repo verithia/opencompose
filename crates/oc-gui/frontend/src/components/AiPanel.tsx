@@ -1073,13 +1073,15 @@ export function AiPanel(props: { onClose?: () => void }) {
       const id = openId();
       if (!id) return;
       setInput("");
+      const selection = aiSession.acceptedSelection();
       const confirmed = await confirm(
         i18n.t("ai.command.clearConfirm"),
         { title: i18n.t("ai.command.clear"), kind: "warning" },
       );
-      if (!confirmed) return;
+      if (!confirmed || disposed || conversationLocked() || selection !== aiSession.acceptedSelection() || openId() !== id) return;
       try {
         const result = await aiApi.clearSessionHistory(id);
+        if (disposed || selection !== aiSession.acceptedSelection() || openId() !== id) return;
         notify(
           i18n.t("ai.command.cleared", {
             records: result.dropped_records,
@@ -1650,8 +1652,14 @@ export function AiPanel(props: { onClose?: () => void }) {
   const compactSession = async (id: string) => {
     if (conversationLocked()) return;
     setSessionBusy(true);
-    setSessionError(null);
+    const selection = aiSession.acceptedSelection();
     try {
+      // Audio can belong to earlier pages that are not mounted in the panel.
+      const confirmed = await confirm(i18n.t("ai.command.compactConfirm"), {
+        title: i18n.t("ai.stats.compactNow"), kind: "warning",
+      });
+      if (!confirmed || disposed || selection !== aiSession.acceptedSelection()) return;
+      setSessionError(null);
       if (openId() !== id) {
         const claim = aiSession.claimSelection();
         if (!(await paintSession(id, claim))) return;
@@ -1659,7 +1667,9 @@ export function AiPanel(props: { onClose?: () => void }) {
         setAttachments([]);
         aiSession.clearQueue();
       }
+      const target = aiSession.acceptedSelection();
       const result = await aiApi.compactSession(id);
+      if (disposed || target !== aiSession.acceptedSelection() || openId() !== id) return;
       if (!result || typeof result.tokens_after !== "number") return;
       setMessages(previous => [...previous, { role: "system", content: compactionNotice(result), timestamp: Date.now() }]);
       await refreshSessions();
