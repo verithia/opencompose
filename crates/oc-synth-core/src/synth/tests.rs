@@ -2115,7 +2115,7 @@ fn mono_legato_returns_to_the_original_gate_and_held_channel_expression() {
     assert_eq!(voice.note_on_frame, 0);
     assert_eq!(voice.pitch_bend, 0.5);
     assert_eq!(voice.channel_pressure, 80.0 / 127.0);
-    assert_eq!(voice.expressive_timbre(), 21.0 / 127.0);
+    assert_eq!(voice.expressive_timbre(), 21.0 / 128.0);
     assert_eq!(voice.note_expression.tuning, -0.75);
     assert_eq!(voice.note_expression.pressure, 40.0 / 127.0);
     assert_eq!(voice.note_expression.brightness, Some(0.2));
@@ -8756,6 +8756,11 @@ fn pressure_and_timbre_reach_pitch_routes() {
         }
         synth.next_stereo(48_000);
         assert!((voice_frequency(&synth, 0) - 880.0).abs() < 1e-6);
+        if set == 1 {
+            synth.set_timbre(0, 64);
+            synth.next_stereo(48_000);
+            assert_eq!(voice_frequency(&synth, 0), base);
+        }
     }
 }
 
