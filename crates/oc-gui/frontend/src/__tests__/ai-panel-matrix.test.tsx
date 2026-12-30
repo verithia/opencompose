@@ -521,6 +521,24 @@ describe("toolset chips", () => {
     expect(backend.toolsetReads.filter((entry) => Array.isArray(entry.toolsets)).at(-1)!.toolsets).toEqual([]);
   });
 
+  it("sends the DSL edit selection to tool discovery and turn start", async () => {
+    const view = await mount();
+    fireEvent.click(view.container.querySelector(".ai-toolsets-strip") as HTMLElement);
+    await waitFor(() => expect(dialog()).toBeTruthy());
+    for (const title of ["Project edit", "Listen", "Plugins"]) {
+      fireEvent.click(screen.getByRole("checkbox", { name: new RegExp(title) }));
+    }
+    expect(chips(view.container)).toEqual(["dsl-edit"]);
+    expect(screen.getByRole("checkbox", { name: /DSL edit/ })).toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(dialog()).toBeNull());
+
+    await type("Edit only the selected phrase");
+    fireEvent.click(sendButton());
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("ai_tools", { toolsets: ["dsl-edit"] }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("ai_turn_start", expect.objectContaining({ toolsets: ["dsl-edit"] })));
+  });
+
   it("keeps the toolset card inside the viewport near the bottom edge", () => {
     // jsdom has no layout: assert the placement helper's output instead.
     const anchor = { left: 100, top: 700, right: 300, bottom: 720, width: 200, height: 20 };

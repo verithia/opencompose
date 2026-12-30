@@ -1533,6 +1533,9 @@ fieldset.ai-settings { margin: 0; border: 0; min-width: 0; max-height: 75%; flex
 }
 .ai-tool-result[open] .ai-tool-icon { color: var(--accent); }
 .ai-tool-name { color: var(--text-primary); font-family: inherit; font-weight: 500; overflow-wrap: anywhere; }
+.ai-tool-result:not([open]) .ai-tool-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ai-tool-source-badge, .ai-tool-status-label { flex: 0 0 auto; white-space: nowrap; }
+.ai-tool-action { color: var(--text-primary); overflow-wrap: anywhere; }
 
 /* The expanded head: the tool name carries the row, the call id is reference
    text underneath, never a cramped suffix. */

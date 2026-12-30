@@ -8,18 +8,19 @@
  * found.
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { fireEvent, screen } from "@solidjs/testing-library";
+import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import {
   disabledControls,
   driveControl,
   interactiveControls,
+  installAuditBackend,
   labelOf,
   loadAuditProject,
   mountSurface,
   resetSurface,
   settle,
 } from "./ui-audit-support";
-import { invokeMock, openDialogMock, saveDialogMock, expectInvoked } from "./setup";
+import { invokeMock, listenMock, makeSnapshot, openDialogMock, saveDialogMock, expectInvoked } from "./setup";
 import { Toolbar } from "../components/Toolbar";
 import App from "../App";
 import { i18n } from "../stores/i18n";
@@ -184,6 +185,45 @@ describe("transport defects", () => {
     await settle();
     expect(exportAudioStore.dialogRequest()).toEqual({ scope: "mix" });
   });
+});
+
+it("shows the terminal attachment and editing state in the desktop status bar", async () => {
+  const stamp = { document_start: 1, revision: 1, content_epoch: 1 };
+  const snapshot = { ...makeSnapshot(), ...stamp };
+  await loadAuditProject(snapshot);
+  let release!: (value: typeof stamp) => void;
+  const acknowledgement = new Promise<typeof stamp>(resolve => { release = resolve; });
+  installAuditBackend(command => {
+    if (command === "get_project") return snapshot;
+    if (command === "terminal_edit_answer") return acknowledgement;
+  });
+  const view = await mountSurface(() => <App />);
+  const status = within(view.container.querySelector<HTMLElement>(".status-leading")!);
+  const event = (name: string, payload: unknown) => {
+    const handler = listenMock.mock.calls.findLast(([topic]) => topic === name)?.[1];
+    expect(handler).toBeTypeOf("function");
+    handler({ payload });
+  };
+  expect(status.queryByRole("status")).toBeNull();
+  event("terminal_attachment", true);
+  const agent = status.getByRole("status");
+  expect(agent).toHaveTextContent("External agent (ocp)");
+  expect(within(agent).getByText("Connected")).toBeVisible();
+
+  const reply = `terminal-ready-${"a".repeat(64)}`;
+  event("terminal_edit_check", { ...stamp, reply });
+  expectInvoked("terminal_edit_answer", { reply, accept: true });
+  expect(status.getByRole("status")).toBe(agent);
+  expect(within(agent).getByText("Editing…")).toBeVisible();
+  expect(agent).toHaveTextContent("External agent (ocp)");
+
+  release(stamp);
+  await waitFor(() => expect(within(agent).getByText("Connected")).toBeVisible());
+  i18n.setLocale("zh-Hans");
+  expect(agent).toHaveTextContent("外部代理（ocp）");
+  expect(within(agent).getByText("已连接")).toBeVisible();
+  event("terminal_attachment", false);
+  expect(status.queryByRole("status")).toBeNull();
 });
 
 describe("transport labels stay truthful", () => {

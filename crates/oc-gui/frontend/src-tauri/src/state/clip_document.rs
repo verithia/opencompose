@@ -35,8 +35,8 @@ use history::apply_history;
 pub(super) use history::checkpoints::Checkpoints;
 use history::decode;
 pub(super) use history::{
-    entry_changes, journal_head, protect_clip_branch, recoverable_branch_head, typed_head,
-    window_patch,
+    check_row_framing, entry_changes, journal_head, protect_clip_branch, recoverable_branch_head,
+    reverse_patch, typed_head, window_patch,
 };
 pub(crate) use local::{ClipSession, EditSource};
 pub(crate) use oc_dsl::change::describe_authored as changes;
@@ -644,9 +644,12 @@ impl Candidate {
             Some(snapshot) => snapshot,
             None => Self::open_snapshot(patch.render(original))?,
         };
-        Self::read_replacement(snapshot, &previous.project, |parsed| {
-            Ok(locate(parsed)?.into_iter().collect())
-        })
+        Self::read_replacement(
+            snapshot,
+            &previous.project,
+            previous.session.as_deref(),
+            |parsed| Ok(locate(parsed)?.into_iter().collect()),
+        )
     }
 
     /// Bind the exact declaration starts recorded by the splice renderer.
@@ -655,12 +658,13 @@ impl Candidate {
         previous: &authored::Project,
         locate: impl FnOnce(&authored::Document<'_>) -> Result<Vec<authored::IdentityAnchor>, Issue>,
     ) -> Result<Self, Issue> {
-        Self::read_replacement(Self::open_snapshot(source)?, previous, locate)
+        Self::read_replacement(Self::open_snapshot(source)?, previous, None, locate)
     }
 
-    fn read_replacement(
+    pub(crate) fn read_replacement(
         snapshot: authored::OwnedEditSession,
         previous: &authored::Project,
+        previous_proof: Option<&SessionProof>,
         locate: impl FnOnce(&authored::Document<'_>) -> Result<Vec<authored::IdentityAnchor>, Issue>,
     ) -> Result<Self, Issue> {
         let (snapshot, checked) = snapshot.with_document(|input| {
@@ -675,8 +679,11 @@ impl Candidate {
         let (checked, canonical) = snapshot
             .reconcile_checked_with_anchors(previous, &anchors)
             .map_err(|error| Issue::refusal("authored.identity", error.to_string()))?;
-        let mut next =
-            Self::prepare_checked(Ok(checked.validated()), snapshot.shared_text(), warnings);
+        let mut next = Self::prepare_checked(
+            Ok(checked.validated().reusing(previous_proof)),
+            snapshot.shared_text(),
+            warnings,
+        );
         next.document.canonical_digest = Some(Sha256::digest(&canonical).into());
         next.retain_snapshot(Some(local::Snapshot::new(
             snapshot,

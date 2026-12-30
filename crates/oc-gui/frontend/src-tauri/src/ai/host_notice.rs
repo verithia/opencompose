@@ -2,8 +2,8 @@
 //! its localization stay separate: the row carries the typed value, and its
 //! English text is derived from that value alone.
 
-use crate::ai::sessions::SessionPermission;
 use crate::ai::sessions::message_protocol::{self, MessageMeta};
+use crate::ai::{activity_description, sessions::SessionPermission};
 use crate::edit_history::{
     Author, MAX_OUTSIDE_AUTHOR_CHARS, MAX_OUTSIDE_COUNT, MAX_OUTSIDE_ENTRIES, OutsideEntry,
 };
@@ -34,10 +34,25 @@ pub enum ExternalSource {
     Http,
 }
 
+/// The final disposition of one call, independent of its operation's outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalCallStatus {
+    Done,
+    Failed,
+    RolledBack,
+    Skipped,
+    Cancelled,
+}
+
 /// One bounded tool call record emitted by an external agent framework.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalCallEntry {
     pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<ExternalCallStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args_preview: Option<String>,
     pub ok: bool,
@@ -58,6 +73,9 @@ pub struct ExternalCallEntry {
 impl ExternalCallEntry {
     pub fn valid(&self) -> bool {
         valid_name(&self.tool)
+            && self.description.as_deref().is_none_or(|description| {
+                activity_description::validate(description) == Some(description)
+            })
             && self
                 .args_preview
                 .as_ref()
@@ -83,6 +101,12 @@ impl ExternalCallEntry {
     pub fn bounded(&self) -> Self {
         Self {
             tool: clip_chars(&self.tool, MAX_TOOL_NAME_CHARS),
+            description: self
+                .description
+                .as_deref()
+                .and_then(activity_description::validate)
+                .map(str::to_owned),
+            status: self.status,
             args_preview: self
                 .args_preview
                 .as_deref()

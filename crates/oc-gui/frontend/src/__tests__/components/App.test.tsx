@@ -51,13 +51,14 @@ describe("App", () => {
     expect(await findByText("0 tracks")).toBeInTheDocument();
   });
 
-  it("delays the terminal activity label and lets the user retry a missed synchronization", async () => {
+  it("reports writing, synchronization and retry while retaining the attached agent", async () => {
     const stamp = { revision: 3, document_start: 1, content_epoch: 4 };
     let finish!: (value: typeof stamp) => void;
     let project = { ...makeSnapshot(), ...stamp, file_path: "/music/song.ocp" };
+    let retrySnapshot: Promise<typeof project> | undefined;
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === "terminal_edit_answer") return new Promise(resolve => { finish = resolve; });
-      if (cmd === "get_project") return project;
+      if (cmd === "get_project") return retrySnapshot ?? project;
       if (cmd === "take_startup_project") return null;
       if (cmd === "scan_plugins") return [];
       return makeSnapshot();
@@ -65,29 +66,37 @@ describe("App", () => {
     const { container } = render(() => <App />);
     await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === "workspaces_list")).toBe(true));
     const check = listenMock.mock.calls.find(([event]) => event === "terminal_edit_check")![1];
-    const status = container.querySelector(".status-project")!;
+    const attachment = listenMock.mock.calls.find(([event]) => event === "terminal_attachment")![1];
+    attachment({ payload: true });
+    const status = container.querySelector(".status-external-agent")!;
+    const state = status.querySelector(".status-external-state")!;
+    expect(state).toHaveTextContent(i18n.t("status.externalConnected"));
     vi.useFakeTimers();
     try {
       check({ payload: { ...stamp, reply: "terminal-ready-" + "a".repeat(64) } });
-      await vi.advanceTimersByTimeAsync(100);
-      expect(status).not.toHaveTextContent(i18n.t("status.terminalWriting"));
-      await vi.advanceTimersByTimeAsync(100);
-      expect(status).toHaveTextContent(i18n.t("status.terminalWriting"));
+      expect(state).toHaveTextContent(i18n.t("status.externalEditing"));
       expect(container.querySelector(".daw-root")).not.toHaveAttribute("data-clip-write");
       expect(container.querySelector(".transport-btn.stop")?.closest("[inert]")).toBeNull();
       const end = { ...stamp, revision: 4, content_epoch: 5 };
       finish(end);
       await vi.advanceTimersByTimeAsync(0);
-      expect(status).toHaveTextContent(i18n.t("status.terminalWriting"));
+      expect(state).toHaveTextContent(i18n.t("status.externalSyncing"));
       await vi.advanceTimersByTimeAsync(100);
-      expect(status).toHaveTextContent(i18n.t("status.terminalRetry"));
+      expect(state).toHaveTextContent(i18n.t("status.terminalRetry"));
+      expect(status).toHaveTextContent("External agent (ocp)");
       project = { ...project, ...end, project: { ...project.project, name: "Edited" } };
+      let publish!: (value: typeof project) => void;
+      retrySnapshot = new Promise(resolve => { publish = resolve; });
       fireEvent.click(status.querySelector("button")!);
+      expect(state).toHaveTextContent(i18n.t("status.externalSyncing"));
+      publish(project);
       await vi.advanceTimersByTimeAsync(0);
-      expect(status).toHaveTextContent("Edited");
-      expect(status).not.toHaveTextContent(i18n.t("status.terminalRetry"));
+      expect(container.querySelector(".status-project")).toHaveTextContent("Edited");
+      expect(state).toHaveTextContent(i18n.t("status.externalConnected"));
+      expect(state.querySelector("button")).toBeNull();
       expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "terminal_edit_answer")).toHaveLength(1);
     } finally {
+      attachment({ payload: false });
       vi.useRealTimers();
     }
   });

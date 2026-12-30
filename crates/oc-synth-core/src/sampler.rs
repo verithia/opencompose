@@ -31,7 +31,7 @@
 use oc_audio::bounded_file::{FileStamp, open_regular_no_follow};
 use oc_dsl::ast::ParamValue;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek};
 use std::ops::Range;
@@ -475,6 +475,20 @@ fn decode_limited(
     let file = File::open(path)
         .map_err(|error| format!("could not open sample '{}': {error}", path.display()))?;
     decode_file(file, path, policy, budget)
+}
+
+fn decode_qualified(
+    file: File,
+    canonical: Option<PathBuf>,
+    path: &Path,
+    budget: &mut DecodeBudget<'_>,
+) -> Result<(DecodedSample, Option<(PathBuf, FileStamp)>), String> {
+    let stamp = FileStamp::read(&file).ok();
+    let input = file.try_clone().map_err(|error| error.to_string())?;
+    let sample = decode_file(input, path, DecodeChannelPolicy::LegacyStereo, budget)?;
+    let version =
+        canonical.zip(stamp.filter(|stamp| FileStamp::read(&file).as_ref().ok() == Some(stamp)));
+    Ok((sample, version))
 }
 
 fn decode_file(
@@ -1713,6 +1727,23 @@ pub struct Sampler {
     age: u64,
 }
 
+/// Encoded file version behind a decoded sample used by an offline voice.
+#[derive(Clone, Debug)]
+pub struct LoadedSampleVersion {
+    pub requested: PathBuf,
+    pub canonical: PathBuf,
+    pub stamp: FileStamp,
+}
+
+/// Sample files used by one prepared instrument. A tolerated error or an
+/// unqualified cached entry leaves the evidence incomplete.
+#[derive(Debug, Default)]
+pub struct LoadedSampleEvidence {
+    pub files: Vec<LoadedSampleVersion>,
+    pub incomplete: bool,
+    seen: HashSet<(PathBuf, FileStamp)>,
+}
+
 /// Decoded samples for one immutable render or streaming graph build. Discard the pool if
 /// any referenced media changes. Voices and controllers remain per sampler.
 #[derive(Default)]
@@ -1720,14 +1751,66 @@ pub struct SamplePool {
     resident_bytes: usize,
     decoded: HashMap<PathBuf, Arc<DecodedSample>>,
     reversed: HashMap<PathBuf, Arc<DecodedSample>>,
-    kit_stamps: HashMap<(PathBuf, bool), FileStamp>,
+    kit_stamps: HashMap<(PathBuf, bool), (PathBuf, FileStamp)>,
+    sampler_stamps: HashMap<PathBuf, (PathBuf, FileStamp)>,
+    loaded: Option<LoadedSampleEvidence>,
     ready_only: bool,
 }
 
 impl SamplePool {
+    /// Collect identities only for this preparation, including cache hits.
+    pub fn begin_evidence(&mut self) {
+        self.loaded = Some(LoadedSampleEvidence::default());
+    }
+
+    pub fn finish_evidence(&mut self) -> Option<LoadedSampleEvidence> {
+        self.loaded.take()
+    }
+
+    fn record_loaded(&mut self, path: &Path, reverse: bool) {
+        let Some(evidence) = self.loaded.as_mut() else {
+            return;
+        };
+        let version = self
+            .kit_stamps
+            .get(&(path.to_owned(), reverse))
+            .or_else(|| (!reverse).then(|| self.sampler_stamps.get(path)).flatten());
+        let Some((canonical, stamp)) = version else {
+            evidence.incomplete = true;
+            return;
+        };
+        let key = (path.to_owned(), *stamp);
+        if evidence.seen.contains(&key) {
+            return;
+        }
+        if evidence.files.len() == 128 {
+            evidence.incomplete = true;
+            return;
+        }
+        evidence.seen.insert(key);
+        evidence.files.push(LoadedSampleVersion {
+            requested: path.to_owned(),
+            canonical: canonical.clone(),
+            stamp: *stamp,
+        });
+    }
+
     /// Kit layers share immutable audio only. A reversed pad must never
     /// mutate PCM referenced by another pad or a sampler region.
     pub fn kit_layer(&mut self, path: &Path, reverse: bool) -> Result<Arc<DecodedSample>, String> {
+        let result = self.load_kit_layer(path, reverse);
+        if result.is_err()
+            && let Some(evidence) = self.loaded.as_mut()
+        {
+            evidence.incomplete = true;
+        }
+        if result.is_ok() {
+            self.record_loaded(path, reverse);
+        }
+        result
+    }
+
+    fn load_kit_layer(&mut self, path: &Path, reverse: bool) -> Result<Arc<DecodedSample>, String> {
         let map = if reverse {
             &mut self.reversed
         } else {
@@ -1741,13 +1824,10 @@ impl SamplePool {
         }
         let canonical = path.canonicalize().map_err(|error| error.to_string())?;
         let file = open_regular_no_follow(&canonical).map_err(|error| error.to_string())?;
-        // A clone preserves the file identity while the decoder owns its reader.
-        let input = file.try_clone().map_err(|error| error.to_string())?;
-        let stamp = FileStamp::read(&file).ok();
-        let mut sample = decode_file(
-            input,
+        let (mut sample, version) = decode_qualified(
+            file,
+            Some(canonical),
             path,
-            DecodeChannelPolicy::LegacyStereo,
             &mut DecodeBudget::new(usize::MAX, &|| false),
         )?;
         if reverse {
@@ -1755,10 +1835,8 @@ impl SamplePool {
         }
         sample.check_stereo(&|| false);
         let sample = Arc::new(sample);
-        if let Some(stamp) =
-            stamp.filter(|stamp| FileStamp::read(&file).as_ref().ok() == Some(stamp))
-        {
-            self.kit_stamps.insert((path.to_owned(), reverse), stamp);
+        if let Some(version) = version {
+            self.kit_stamps.insert((path.to_owned(), reverse), version);
         }
         self.resident_bytes += sample.resident_bytes();
         map.insert(path.to_owned(), Arc::clone(&sample));
@@ -1800,10 +1878,10 @@ impl SamplePool {
         max_bytes: usize,
     ) -> Option<FileStamp> {
         let key = (path.to_owned(), reverse);
-        if let Some(stamp) = self.kit_stamps.get(&key) {
+        if let Some((_, stamp)) = self.kit_stamps.get(&key) {
             return Some(*stamp);
         }
-        let stamp = *source.kit_stamps.get(&key)?;
+        let (canonical, stamp) = source.kit_stamps.get(&key)?.clone();
         let (source, target) = if reverse {
             (&source.reversed, &mut self.reversed)
         } else {
@@ -1815,7 +1893,7 @@ impl SamplePool {
             return None;
         }
         target.insert(path.to_owned(), Arc::clone(sample));
-        self.kit_stamps.insert(key, stamp);
+        self.kit_stamps.insert(key, (canonical, stamp));
         self.resident_bytes = bytes;
         Some(stamp)
     }
@@ -1875,7 +1953,6 @@ impl Sampler {
         for diagnostic in &patch.diagnostics {
             log::warn!("builtin.sampler: {diagnostic}");
         }
-        let decoded = &mut pool.decoded;
         let mut regions = Vec::with_capacity(patch.regions.len());
         for spec in &patch.regions {
             if stopped() {
@@ -1888,19 +1965,29 @@ impl Sampler {
                 );
                 continue;
             }
-            let sample = match decoded.get(&spec.sample) {
+            let sample = match pool.decoded.get(&spec.sample) {
                 Some(sample) => Arc::clone(sample),
                 None => {
                     let Some(bytes) = remaining.checked_sub(size_of::<DecodedSample>()) else {
                         return Ok(None);
                     };
                     let mut budget = DecodeBudget::new(bytes, stopped);
-                    match decode_limited(
-                        &spec.sample,
-                        DecodeChannelPolicy::LegacyStereo,
-                        &mut budget,
-                    ) {
-                        Ok(mut sample) => {
+                    let decoded = if pool.loaded.is_some() {
+                        let path = &spec.sample;
+                        File::open(path)
+                            .map_err(|error| {
+                                format!("could not open sample '{}': {error}", path.display())
+                            })
+                            .and_then(|file| {
+                                let canonical = path.canonicalize().ok();
+                                decode_qualified(file, canonical, path, &mut budget)
+                            })
+                    } else {
+                        decode_limited(&spec.sample, DecodeChannelPolicy::LegacyStereo, &mut budget)
+                            .map(|sample| (sample, None))
+                    };
+                    match decoded {
+                        Ok((mut sample, version)) => {
                             let Some(left) =
                                 bytes.checked_sub(sample.frames.capacity() * size_of::<f32>())
                             else {
@@ -1912,11 +1999,18 @@ impl Sampler {
                             }
                             let sample = Arc::new(sample);
                             pool.resident_bytes += sample.resident_bytes();
-                            decoded.insert(spec.sample.clone(), Arc::clone(&sample));
+                            pool.decoded
+                                .insert(spec.sample.clone(), Arc::clone(&sample));
+                            if let Some(version) = version {
+                                pool.sampler_stamps.insert(spec.sample.clone(), version);
+                            }
                             sample
                         }
                         Err(_) if budget.interrupted => return Ok(None),
                         Err(error) => {
+                            if let Some(evidence) = pool.loaded.as_mut() {
+                                evidence.incomplete = true;
+                            }
                             log::warn!(
                                 "builtin.sampler: could not decode '{}': {error}",
                                 spec.sample.display()
@@ -1926,6 +2020,7 @@ impl Sampler {
                     }
                 }
             };
+            pool.record_loaded(&spec.sample, false);
             let frames = sample.frame_count() as u64;
             if frames == 0 {
                 log::warn!(
@@ -2853,6 +2948,39 @@ mod tests {
         first.note_on(0, 60, 100);
         assert!(first.is_active());
         assert!(!second.is_active());
+    }
+
+    #[test]
+    fn sample_evidence_distinguishes_cached_and_newly_loaded_orientations() {
+        let dir = TempDir::new("sample-evidence");
+        let path = dir.join("tone.wav");
+        write_tone(&path, 400.0, 1000, 0.2);
+        let mut pool = SamplePool::default();
+        pool.kit_layer(&path, false).unwrap();
+        let alternate = dir.join("replacement.wav");
+        write_tone(&alternate, 500.0, 1000, 0.2);
+        std::fs::rename(alternate, &path).unwrap();
+        pool.begin_evidence();
+        pool.kit_layer(&path, false).unwrap();
+        pool.kit_layer(&path, true).unwrap();
+        pool.kit_layer(&path, true).unwrap();
+        let evidence = pool.finish_evidence().unwrap();
+        assert!(!evidence.incomplete);
+        assert_eq!(evidence.files.len(), 2);
+        assert_ne!(evidence.files[0].stamp, evidence.files[1].stamp);
+        assert_eq!(
+            FileStamp::read_path_metadata(&path).unwrap(),
+            evidence.files[1].stamp
+        );
+
+        let mut pool = SamplePool::default();
+        let patch = patch_with_regions(vec![region(path.clone(), 60, 60)]);
+        pool.begin_evidence();
+        Sampler::from_patch_in(&patch, &mut pool).unwrap();
+        let sampler = pool.finish_evidence().unwrap();
+        assert!(!sampler.incomplete);
+        assert_eq!(sampler.files.len(), 1);
+        assert!(pool.snapshot_kit_samples(1 << 20, 1).is_none());
     }
 
     #[test]

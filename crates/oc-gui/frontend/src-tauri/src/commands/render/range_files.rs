@@ -690,6 +690,239 @@ mod tests {
     }
 
     #[test]
+    fn exact_revision_comparison_uses_loaded_sample_bytes_and_tap_dependencies() {
+        use crate::agent_tools::audio_analysis::dispatch_retained;
+        use crate::render_clock;
+        use crate::state::{UndoEdit, UndoScope};
+        use crate::tool_registry::ToolId;
+        use serde_json::{Value, json};
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        let state = AppState::new();
+        let write_sample = |name: &str, frequency: f32| {
+            let samples: Vec<_> = (0..4_000)
+                .flat_map(|frame| {
+                    let value =
+                        (frame as f32 * frequency * std::f32::consts::TAU / 8_000.0).sin() * 0.2;
+                    [value, value]
+                })
+                .collect();
+            oc_engine::wav::write_stereo_f32_wav(workspace.join(name), &samples, 8_000).unwrap();
+        };
+        let write_host_state = |gain: f64| {
+            let bytes = oc_host::encode_plugin_state(
+                oc_host::PluginFormat::Vst3,
+                "test.fake.effect",
+                &gain.to_le_bytes(),
+            );
+            fs::write(workspace.join("insert.bin"), bytes).unwrap();
+        };
+        write_sample("lead.wav", 440.0);
+        write_sample("key.wav", 110.0);
+        write_sample("other.wav", 330.0);
+        write_sample("alternate.wav", 555.0);
+        write_host_state(0.125);
+        let source = r#"@project "Clock evidence"
+  tempo: 120
+@bus room
+  effects:
+    - duck | compression: threshold=-40dB, ratio=10:1, attack=0.1ms, release=50ms, knee=0dB, makeup=0dB, mix=100%
+@bus other_bus
+  effects:
+    - plugin("vst3.test.fake.effect"): vst3_state_file="insert.bin"
+@clip lead | sample: "lead.wav", routes: [room]
+@clip key | sample: "key.wav", routes: [bus(room).fx(duck).sidechain1]
+@clip other | sample: "other.wav", routes: [other_bus]
+@track Lead
+  clip: lead [0q - 1q]
+@track Key
+  clip: key [0q - 1q]
+@track Other
+  clip: other [0q - 1q]
+"#;
+        {
+            let mut inner = state.lock_inner();
+            inner.audio.set_automatic_preload(false);
+            inner.audio.sample_rate = 8_000;
+            let project_file = workspace.join("Clock.ocp");
+            fs::write(&project_file, source).unwrap();
+            crate::commands::install_clip_project(
+                &mut inner,
+                project_file,
+                Candidate::parse(source.into()).unwrap(),
+                false,
+            )
+            .unwrap();
+        }
+        let publish = |source: &str| {
+            let mut inner = state.lock_inner();
+            let next =
+                Candidate::parse_edit(source.to_owned(), &inner.authored.as_ref().unwrap().project)
+                    .unwrap();
+            let revision = inner.revision;
+            inner
+                .commit_clip(
+                    next,
+                    UndoEdit::new("Clock edit", UndoScope::Project),
+                    revision,
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+        };
+        let store = crate::ai::sessions::Store::new(workspace.join("sessions"));
+        let session = store
+            .create(None, None, Some("Clock proof"), None)
+            .unwrap()
+            .id;
+        let cancel = AtomicBool::new(false);
+        let render = |name: &str| {
+            let path = workspace.join(name);
+            let request = RangeRequest {
+                start_s: Some(0.075),
+                end_s: Some(0.475),
+                stems: true,
+                float_wav: true,
+                capture_buses: vec!["room".into(), "other_bus".into()],
+                capture_detectors: vec!["bus(room).fx1.sidechain1".into()],
+                ..Default::default()
+            };
+            let rendered = stage_window(
+                Some(path.display().to_string()),
+                request,
+                None,
+                &state,
+                None,
+            )
+            .unwrap()
+            .publish(false)
+            .unwrap()
+            .rendered;
+            let retained = store
+                .retain_render_set(
+                    &session,
+                    &workspace,
+                    &path,
+                    rendered.manifest_sha256.as_deref().unwrap(),
+                    &cancel,
+                )
+                .unwrap();
+            let id = render_clock::read(&path).unwrap().context.capture_id;
+            (id, retained)
+        };
+        let item = |retained: &Value, select: &str| -> std::path::PathBuf {
+            let source = if select == "master" {
+                retained
+            } else {
+                retained["retained_sources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|source| {
+                        source["bus"] == select
+                            || source["detector"] == select
+                            || (select == "lead" && source["track_index"] == 0)
+                    })
+                    .unwrap()
+            };
+            store
+                .terminal_render(&session, source["native_reference"].as_str().unwrap())
+                .unwrap()
+        };
+        let compare = |before: &(String, Value), after: &(String, Value), tap| {
+            dispatch_retained(
+                ToolId::AudioCompare,
+                &json!({
+                    "reference": item(&before.1, tap), "candidate": item(&after.1, tap),
+                    "alignment": "project_clock", "revision_pair": [&before.0, &after.0],
+                }),
+                &cancel,
+            )
+        };
+        let first = render("first.wav");
+        let lead_edit = source.replace(
+            r#"sample: "lead.wav","#,
+            r#"sample: "lead.wav", vol: -6dB,"#,
+        );
+        write_sample("other.wav", 277.0);
+        write_host_state(0.25);
+        publish(&lead_edit);
+        let second = render("second.wav");
+        let report = compare(&first, &second, "room").unwrap();
+        assert_eq!(report["alignment"]["applied_shift_samples"], 0);
+        assert_eq!(
+            report["project_clock"]["reference"]["dependencies"]["media"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2,
+        );
+        assert_eq!(
+            report["project_clock"]["dependency_changes"]["added_media"],
+            json!([])
+        );
+        assert!(
+            report["project_clock"]["reference"]["output_sha256"]
+                != report["project_clock"]["candidate"]["output_sha256"]
+        );
+        let supported = compare(&first, &second, "lead").unwrap();
+        assert_eq!(
+            supported["project_clock"]["reference"]["dependencies"]["media"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+        );
+        for tap in ["master", "other_bus"] {
+            let refused = compare(&first, &second, tap).unwrap_err();
+            assert_eq!(
+                refused.kind(),
+                Some("project_clock_dependencies_unverified")
+            );
+            assert!(refused.to_string().contains("hosted_insert"));
+            assert!(!refused.to_string().contains("insert.bin"));
+        }
+
+        // The same number of bytes behind an unchanged locator is an
+        // uncontrolled change, including when the locator supplies a key.
+        write_sample("key.wav", 220.0);
+        let clip_note = format!("{lead_edit}\n// New committed revision\n");
+        publish(&clip_note);
+        let changed_key = render("changed-key.wav");
+        for tap in ["room", "bus(room).fx1.sidechain1"] {
+            let refused = compare(&second, &changed_key, tap).unwrap_err();
+            assert_eq!(refused.kind(), Some("project_clock_media_changed"));
+            assert!(!refused.to_string().contains("key.wav"));
+        }
+        assert!(compare(&second, &changed_key, "lead").is_ok());
+
+        // A new authored resource reference belongs to the requested edit.
+        let swapped = clip_note.replace("key.wav", "alternate.wav");
+        publish(&swapped);
+        let alternate = render("alternate-key.wav");
+        let report = compare(&changed_key, &alternate, "room").unwrap();
+        let changes = &report["project_clock"]["dependency_changes"];
+        assert_eq!(changes["added_media"].as_array().unwrap().len(), 1);
+        assert_eq!(changes["removed_media"].as_array().unwrap().len(), 1);
+        let retained_wav = item(&alternate.1, "room");
+        let mut clock = render_clock::read(&retained_wav).unwrap();
+        clock.dependencies.as_mut().unwrap().media.clear();
+        render_clock::write(&render_clock::sidecar_path(&retained_wav), &clock).unwrap();
+        let error = dispatch_retained(
+            ToolId::AudioCompare,
+            &json!({
+                "reference": item(&changed_key.1, "room"), "candidate": retained_wav,
+                "alignment": "project_clock", "revision_pair": [&changed_key.0, &alternate.0],
+            }),
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), Some("project_clock_metadata"));
+    }
+
+    #[test]
     fn synchronized_detector_captures_the_actual_sum_and_rejects_duplicate_aliases() {
         use crate::render_clock::{self, RenderTap};
         let state = clip_state_from(

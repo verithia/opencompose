@@ -4,7 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Show } from "solid-js";
-import { cleanup, fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { askDialogMock, invokeMock, makeSavedFile, makeSnapshot, openStepGroups } from "./setup";
 import { store } from "../stores/project";
 import type { PlainEditReply } from "../stores/clipReply";
@@ -35,6 +35,7 @@ import { contextMeter } from "../stores/aiContext";
 import { aiStats, hydrateSessionUsage, noteSentEstimate, recordTurn } from "../stores/aiStats";
 import type { WireMessage } from "../ai/wire";
 import type { MediaAttachment } from "../ai/media";
+import type { ExternalCallEntry, ExternalActivityNotice } from "../ai/messageProtocol";
 import { answerFakeTurn, cancelFakeTurn, resetFakeTurns, runFakeTurn, type TurnStartArgs } from "./helpers/fakeTurn";
 
 const { handlers } = vi.hoisted(() => ({
@@ -812,7 +813,7 @@ describe("AI panel session announcements", () => {
       expect(view.container.querySelectorAll(".ai-tool-source-badge")).toHaveLength(1),
     );
     expect(view.container.querySelectorAll(".ai-step-group")).toHaveLength(0);
-    expect(view.container.querySelectorAll(".ai-tool-running-label")).toHaveLength(1);
+    expect(view.container.querySelectorAll('.ai-tool-status-label[data-status="running"]')).toHaveLength(1);
     expect(view.container.textContent).toContain("[ocp]");
     expect(view.container.textContent).toContain("Edit");
 
@@ -835,7 +836,7 @@ describe("AI panel session announcements", () => {
       },
     });
     await waitFor(() =>
-      expect(view.container.querySelectorAll(".ai-tool-running-label")).toHaveLength(0),
+      expect(view.container.querySelectorAll('.ai-tool-status-label[data-status="running"]')).toHaveLength(0),
     );
     expect(view.container.querySelectorAll(".ai-tool-source-badge")).toHaveLength(1);
     expect(view.container.querySelectorAll(".ai-step-group")).toHaveLength(0);
@@ -864,6 +865,160 @@ describe("AI panel session announcements", () => {
     expect(view.container.querySelectorAll(".ai-step-group")).toHaveLength(0);
     expect(view.container.textContent).toContain("[http]");
     expect(view.container.textContent).toMatch(/audition/i);
+    expect(view.container.querySelector('.ai-tool-status-label[data-status="failed"]')).toHaveTextContent("Failed");
+  });
+
+  it("keeps scoped terminal edit summaries through completion and conversation restore", async () => {
+    aiSession.setOpen("s1");
+    const view = await mountPanel();
+    await waitFor(() => expect(openTitle()).toBe("intro idea"));
+    await waitFor(() => expect(handlers.ai_session?.length).toBe(1));
+
+    const single = {
+      operation: "notes-edit", source: "terminal" as const, revision: 4,
+      calls: [{
+        tool: "edit", args_preview: '{"op":"transform_notes","selector":"clip(line).instrument(voice)"}',
+        ok: true, changed: true, warnings: 0,
+      }],
+    };
+    const batch = {
+      operation: "batch-edit", source: "terminal" as const, revision: 5,
+      calls: [{
+        tool: "edit", args_preview: JSON.stringify({
+          op: "batch", selector: "project", changes: [
+            { op: "replace", selector: "clip(line).instrument(voice)", dsl: "[dsl: 50 bytes]" },
+            { op: "transform_points", selector: "clip(level)" },
+          ],
+        }),
+        ok: true, changed: true, warnings: 0,
+      }],
+    };
+    const summaries = (container: HTMLElement) =>
+      [...container.querySelectorAll(".ai-tool-name")].map(row => row.textContent);
+    const expected = [
+      "Edit notes · clip(line).instrument(voice)",
+      "Batch edit · Replace selection · clip(line).instrument(voice) · Edit automation points · clip(level)",
+    ];
+    for (const activity of [single, batch]) {
+      emitSession({ external_activity: { ...activity, session_id: "s1", status: "running" } });
+      expect(view.container.querySelectorAll('.ai-tool-status-label[data-status="running"]')).toHaveLength(1);
+      emitSession({ external_activity: { ...activity, session_id: "s1", status: "done" } });
+      expect(view.container.querySelectorAll('.ai-tool-status-label[data-status="running"]')).toHaveLength(0);
+    }
+    expect(summaries(view.container)).toEqual(expected);
+    expect(view.container.querySelectorAll(".ai-step-group")).toHaveLength(0);
+
+    for (const activity of [single, batch]) {
+      backend.conversations.s1.push({
+        role: "user", content: "External terminal activity",
+        message_meta: { version: 1, kind: "host_notice", notice: { kind: "external_activity", ...activity } },
+      });
+    }
+    view.unmount();
+    const reopened = await remountPanel();
+    await waitFor(() => expect(summaries(reopened.container)).toEqual(expected));
+    expect(reopened.container.querySelectorAll(".ai-tool-source-badge")).toHaveLength(2);
+    expect(reopened.container.querySelectorAll(".ai-step-group")).toHaveLength(0);
+  });
+
+  it("keeps plain descriptions and individual outcomes for every call live and after reopening", async () => {
+    aiSession.setOpen("s1");
+    const view = await mountPanel();
+    await waitFor(() => expect(openTitle()).toBe("intro idea"));
+    await waitFor(() => expect(handlers.ai_session?.length).toBe(1));
+
+    const selector = "clip(line).instrument(voice)";
+    const scopedEdit = { tool: "edit", args_preview: JSON.stringify({ op: "transform_notes", selector }) };
+    const longDescription = `${"调".repeat(159)}🎵`;
+    const calls: ExternalCallEntry[] = [
+      { tool: "project_get", description: longDescription, ok: true, status: "done" },
+      { ...scopedEdit, description: "Tighten the <b>voice</b> phrase", ok: false, status: "rolled_back" },
+      { ...scopedEdit, description: " ", ok: false, status: "failed", error_code: "unknown_note" },
+      { ...scopedEdit, description: `${longDescription}音`, ok: false, status: "skipped" },
+      { tool: "project_get", description: "Read the updated arrangement", ok: false, status: "cancelled" },
+    ];
+    const expected = [
+      [longDescription, "Done"],
+      ["Tighten the <b>voice</b> phrase", "Rolled back"],
+      [`Edit notes · ${selector}`, "Failed"],
+      [`Edit notes · ${selector}`, "Skipped"],
+      ["Read the updated arrangement", "Cancelled"],
+    ];
+    const activity: ExternalActivityNotice = { kind: "external_activity", operation: "tx-with-outcomes", source: "terminal", revision: 5, calls };
+    const summaries = (container: HTMLElement) => [...container.querySelectorAll(".ai-tool-result summary")].map(row => [
+      row.querySelector(".ai-tool-name")?.textContent,
+      row.querySelector(".ai-tool-status-label")?.textContent?.replace(/^· /, ""),
+    ]);
+    const checkDetails = (container: HTMLElement) => {
+      const row = container.querySelector<HTMLDetailsElement>('details:has([data-status="rolled_back"])')!;
+      expect(row.querySelector(".ai-tool-name b")).toBeNull();
+      expect(within(row).getByText("[ocp]")).toHaveAttribute("title", "Terminal client (ocp)");
+      row.open = true;
+      fireEvent(row, new Event("toggle"));
+      expect(row.querySelector(".ai-tool-detail-name")).toHaveTextContent("edit");
+      expect(row.querySelector(".ai-tool-action")).toHaveTextContent(`Edit notes · ${selector}`);
+      expect(row.querySelector(".ai-tool-args")).toHaveTextContent(selector);
+    };
+
+    const running = calls.map(call => ({ ...call, status: undefined, ok: true }));
+    emitSession({ external_activity: { ...activity, session_id: "s1", calls: running, status: "running" } });
+    expect(summaries(view.container)).toEqual(expected.map(([headline]) => [headline, "Running…"]));
+    emitSession({ external_activity: { ...activity, session_id: "s1", status: "failed" } });
+    expect(summaries(view.container)).toEqual(expected);
+    checkDetails(view.container);
+
+    backend.conversations.s1.push({
+      role: "user", content: "External activity",
+      message_meta: { version: 1, kind: "host_notice", notice: activity },
+    });
+    view.unmount();
+    const restored = await remountPanel();
+    await waitFor(() => expect(summaries(restored.container)).toEqual(expected));
+    checkDetails(restored.container);
+    i18n.setLocale("zh-Hant");
+    expect(restored.container.querySelector('[data-status="rolled_back"]')).toHaveTextContent("已復原");
+    expect(restored.container.querySelector('[data-status="skipped"]')).toHaveTextContent("已略過");
+    expect(restored.container.querySelectorAll(".ai-step-group")).toHaveLength(0);
+  });
+
+  it("delivers one audition alongside its external call on archive update and restore", async () => {
+    aiSession.setOpen("s1");
+    const view = await mountPanel();
+    await waitFor(() => expect(openTitle()).toBe("intro idea"));
+    await waitFor(() => expect(handlers.ai_session?.length).toBe(1));
+
+    const operation = "external-audition";
+    const activity: ExternalActivityNotice = {
+      kind: "external_activity", operation, source: "terminal", revision: 4,
+      calls: [{ tool: "audition_range", ok: true, status: "done", description: "Hear the first phrase" }],
+    };
+    const hash = "b".repeat(64);
+    const path = `/archive/audition-media/${hash}.mp3`;
+    const audition = {
+      role: "user" as const, content: "First phrase excerpt.", terminal_operation: operation,
+      message_meta: { version: 1, kind: "audition" } as const,
+      media: [{ kind: "audio", name: `${hash}.mp3`, path, mime: "audio/mpeg", bytes: 3, duration_secs: 1.25, sha256: hash }] satisfies MediaAttachment[],
+    };
+    const done = { ...activity, session_id: "s1", status: "done" };
+    emitSession({ external_activity: done });
+    emitSession({ external_activity: { ...done, auditions: [audition] } });
+    emitSession({ external_activity: { ...done, auditions: [audition] } });
+    emitSession({ external_activity: done });
+    expect(view.getByText("Hear the first phrase")).toBeInTheDocument();
+    expect(view.container.querySelectorAll(".ai-tool-source-badge")).toHaveLength(1);
+    expect(view.container.querySelectorAll(".ai-audition-detail")).toHaveLength(1);
+
+    backend.conversations.s1.push({
+      role: "user", content: "External activity",
+      message_meta: { version: 1, kind: "host_notice", notice: activity },
+    }, audition);
+    view.unmount();
+    const restored = await remountPanel();
+    await waitFor(() => expect(restored.getByText("Hear the first phrase")).toBeInTheDocument());
+    expect(restored.container.querySelectorAll(".ai-tool-source-badge")).toHaveLength(1);
+    expect(restored.container.querySelectorAll(".ai-audition-detail")).toHaveLength(1);
+    await openAuditions();
+    expect(await restored.findByRole("button", { name: "Load audio" })).toBeEnabled();
   });
 });
 

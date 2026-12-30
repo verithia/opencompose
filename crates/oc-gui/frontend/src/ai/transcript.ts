@@ -6,7 +6,7 @@
  */
 import type { ToolCall, TurnStop, WireMessage } from "./wire";
 import type { MediaAttachment } from "./media";
-import { externalActivityNotice, isAuditionKind, messageKind, projectBoundNotice, sessionState as sessionStateOf, toolSurfaceNotice, type ExternalCallEntry, type ExternalSource, type HostNotice, type MessageMeta, type ProjectBoundNotice, type SessionState } from "./messageProtocol";
+import { externalActivityNotice, externalCallDescription, externalCallStatus, isAuditionKind, messageKind, projectBoundNotice, sessionState as sessionStateOf, toolSurfaceNotice, type ExternalCallEntry, type ExternalCallStatus, type ExternalSource, type HostNotice, type MessageMeta, type ProjectBoundNotice, type SessionState } from "./messageProtocol";
 import { parseChangeSet, type ChangeSet } from "../types/change";
 
 export interface DiffResult {
@@ -96,11 +96,12 @@ export interface ChatMessage {
   state?: SessionState;
   /** A compaction summary the store kept in place of older turns. */
   checkpoint?: boolean;
-  /** An external server-mode tool call, rendered unfolded outside step groups. */
+  /** External activity provenance. Its tool calls stay outside step groups. */
   external?: {
     source: ExternalSource;
     operation: string;
-    running?: boolean;
+    description?: string;
+    status?: ExternalCallStatus | "running";
   };
 }
 
@@ -118,21 +119,23 @@ export function externalActivityRows(
   activity: ExternalActivityPayload,
   extra?: { wireIndex?: number; dslSha?: string; timestamp?: number },
 ): ChatMessage[] {
-  const running = activity.status === "running";
   return activity.calls.map((call, index) => {
-    const failed = !call.ok || activity.status === "failed" || activity.status === "cancelled";
+    const status = activity.status === "running" ? "running" : externalCallStatus(call.status)
+      ?? (activity.status === "cancelled" ? "cancelled"
+        : !call.ok || activity.status === "failed" ? "failed" : "done");
+    const description = externalCallDescription(call.description);
     const content = call.result_preview
-      ?? (failed
-        ? JSON.stringify({
+      ?? (status === "running" ? ""
+        : status === "done" ? JSON.stringify({ ok: true, ...(call.changed ? { changed: true } : {}) })
+        : JSON.stringify({
           ok: false,
-          code: call.error_code ?? (activity.status === "cancelled" ? "cancelled" : "tool_failed"),
+          code: call.error_code ?? (status === "failed" ? "tool_failed" : status),
           ...(call.error_message ? { error: call.error_message } : {}),
-        })
-        : running ? "" : JSON.stringify({ ok: true, ...(call.changed ? { changed: true } : {}) }));
+        }));
     return {
       role: "tool",
       content,
-      error: failed,
+      error: status === "failed",
       tool: {
         name: call.tool,
         call_id: activity.calls.length > 1 ? `${activity.operation}#${index}` : activity.operation,
@@ -142,7 +145,8 @@ export function externalActivityRows(
       external: {
         source: activity.source,
         operation: activity.operation,
-        ...(running ? { running: true } : {}),
+        status,
+        ...(description ? { description } : {}),
       },
       ...(call.result_sha ? { resultSha: call.result_sha } : {}),
       ...(extra?.wireIndex !== undefined ? { wireIndex: extra.wireIndex } : {}),

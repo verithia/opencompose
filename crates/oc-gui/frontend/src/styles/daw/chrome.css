@@ -137,7 +137,7 @@
 
 .status-bar {
   display: grid;
-  /* The transport state leads in a track of its own that keeps its content.
+  /* Transport and external control lead in a track that keeps its content.
      The left and centre tracks shrink: a centred project name must
      ellipsize, not spill over both edges of a narrow window. The right track
      never goes below its content, so the transport time and the loading
@@ -178,6 +178,57 @@
 
 .status-state {
   white-space: nowrap;
+}
+
+.status-leading,
+.status-external-agent {
+  display: flex;
+  align-items: center;
+}
+
+.status-leading { gap: 8px; }
+
+.status-external-agent {
+  gap: 4px;
+  padding: 1px 5px;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-surface));
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.status-external-state { display: grid; }
+.status-external-state > * { grid-area: 1 / 1; justify-self: start; }
+.status-external-size { visibility: hidden; }
+.status-external-size::before { content: attr(data-label); }
+
+.status-external-state button {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.status-external-state button:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
+
+/* Allow both the agent and the build/transport reports to stay whole when a
+   sidebar, a narrow window or a larger UI scale constrains the bar. */
+@container daw-main (max-width: 980px) {
+  .status-bar:has(.status-external-agent) {
+    height: 46px;
+    grid-template-rows: repeat(2, minmax(0, 1fr));
+    row-gap: 0;
+  }
+
+  .status-leading:has(.status-external-agent) { display: contents; }
+  .status-external-agent { grid-column: 1 / -1; grid-row: 2; justify-self: start; }
 }
 
 /* Counters stay whole; the selection text is the one

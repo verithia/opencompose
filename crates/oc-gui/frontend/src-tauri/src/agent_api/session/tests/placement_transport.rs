@@ -89,6 +89,45 @@ impl Surface {
     }
 }
 
+#[test]
+fn placement_move_to_its_own_position_preserves_exact_source_revision_and_undo() {
+    let source =
+        "@clip line | length: 4q\n@track Keys\n  clip: line [1:1 - 2:1], name: intro // keep\n";
+    let dir = tempfile::tempdir().unwrap();
+    let (_history, rig) = Surface::Standalone.rig(dir.path(), source);
+    let (revision, epoch, track_id, placement_id) = {
+        let inner = rig.state().lock_inner();
+        let track = &inner.authored.as_ref().unwrap().project.tracks[0];
+        (
+            inner.revision,
+            inner.content_epoch,
+            track.id.0,
+            track.placements[0].id.0,
+        )
+    };
+    let move_to = |request_id, start| {
+        rig.call(
+            request_id,
+            "clip_operation",
+            json!({
+                "action":"move", "track_id":track_id, "placement_id":placement_id,
+                "start":start, "expected_revision":revision, "expected_content_epoch":epoch,
+            }),
+        )
+    };
+    for (id, start) in [("same-position", "1:1"), ("same-quarter", "0")] {
+        let result = move_to(id, start);
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["changed"], false, "{result}");
+        assert_eq!(result["revision"], revision);
+    }
+    let inner = rig.state().lock_inner();
+    assert_eq!(inner.content_epoch, epoch);
+    assert_eq!(inner.undo.total_levels(), 0);
+    assert_eq!(inner.dsl_source.as_str(), source);
+    assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), source);
+}
+
 fn apply(rig: &Rig, surface: Surface, index: usize, args: Value) {
     if matches!(surface, Surface::Desktop) {
         let action = ClipOperation::decode(&args).unwrap();

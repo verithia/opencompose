@@ -346,7 +346,7 @@ fn authored_delta_stores_a_note_subtree_and_restores_exact_source_and_ids() {
             edit(),
         )
         .unwrap();
-    assert!(entry.forward.starts_with(delta::HEADER));
+    assert!(entry.forward.as_slice().starts_with(b"OC-CLIP\x05"));
     let whole = encode(&after.document.project, &after.source).unwrap();
     assert!(entry.forward.len() * 2 < whole.len());
     assert_eq!(
@@ -356,13 +356,25 @@ fn authored_delta_stores_a_note_subtree_and_restores_exact_source_and_ids() {
 
     let mut project = before.document.project.clone();
     let mut source = before.source.clone();
-    apply_history(&entry.forward, &mut project, source.make_mut()).unwrap();
+    apply_history(
+        &entry.forward,
+        super::history::Direction::Forward,
+        &mut project,
+        source.make_mut(),
+    )
+    .unwrap();
     assert_eq!(source, after.source);
     assert_eq!(
         serde_json::to_vec(&project).unwrap(),
         serde_json::to_vec(&after.document.project).unwrap()
     );
-    apply_history(&entry.inverse, &mut project, source.make_mut()).unwrap();
+    apply_history(
+        &entry.forward,
+        super::history::Direction::Reverse,
+        &mut project,
+        source.make_mut(),
+    )
+    .unwrap();
     assert_eq!(source, before.source);
     assert_eq!(
         serde_json::to_vec(&project).unwrap(),
@@ -370,7 +382,13 @@ fn authored_delta_stores_a_note_subtree_and_restores_exact_source_and_ids() {
     );
     project.tracks[0].make_mut().id = authored::TrackId(9999);
     assert_eq!(
-        apply_history(&entry.forward, &mut project, source.make_mut()).unwrap_err(),
+        apply_history(
+            &entry.forward,
+            super::history::Direction::Forward,
+            &mut project,
+            source.make_mut()
+        )
+        .unwrap_err(),
         "Clip history base changed"
     );
     assert_eq!(source, before.source);
@@ -388,7 +406,7 @@ fn malformed_authored_delta_leaves_document_and_history_cursor_unchanged() {
         .undo
         .last_mut()
         .unwrap()
-        .inverse
+        .forward
         .truncate(delta::HEADER.len() + 4);
     assert!(inner.undo_step().is_err());
     assert_eq!(inner.dsl_source, source);
@@ -406,8 +424,8 @@ fn clip_edits_stay_sparse_until_the_journal_writes_an_anchor() {
     edit_source(&mut inner, first.clone());
     let entry = &inner.undo.undo[0];
     let id = entry.id;
-    assert!(entry.forward.starts_with(delta::HEADER));
-    assert!(entry.inverse.starts_with(delta::HEADER));
+    assert!(entry.forward.as_slice().starts_with(b"OC-CLIP\x05"));
+    assert!(entry.inverse.is_empty());
     inner.try_sync_history().unwrap();
     let journal = Journal::open(&path).unwrap();
     assert_eq!(checkpoint(journal.head().unwrap()).unwrap().0, id);
@@ -418,11 +436,16 @@ fn clip_edits_stay_sparse_until_the_journal_writes_an_anchor() {
         first
     );
     let durable = inner.undo.undo[0].forward.clone();
-    assert!(durable.starts_with(delta::HEADER));
+    assert!(delta::is_reversible(&durable));
     edit_source(&mut inner, format!("// next\n{SONG}"));
     inner.try_sync_history().unwrap();
     assert_eq!(inner.undo.undo[0].forward, durable);
-    assert!(inner.undo.undo[1].forward.starts_with(delta::HEADER));
+    assert!(
+        inner.undo.undo[1]
+            .forward
+            .as_slice()
+            .starts_with(b"OC-CLIP\x05")
+    );
 }
 
 #[test]
@@ -435,8 +458,8 @@ fn clip_undo_before_first_flush_stores_the_anchor_in_redo_direction() {
     inner.undo_step().unwrap();
     inner.try_sync_history().unwrap();
     assert_eq!(inner.dsl_source, SONG);
-    assert!(inner.undo.redo[0].forward.starts_with(delta::HEADER));
-    assert!(inner.undo.redo[0].inverse.starts_with(delta::HEADER));
+    assert!(inner.undo.redo[0].forward.is_empty());
+    assert!(delta::is_reversible(&inner.undo.redo[0].inverse));
     let journal = Journal::open(&path).unwrap();
     assert!(journal.head().unwrap().starts_with("oc-clip-history-v1:"));
     assert_eq!(
@@ -549,9 +572,9 @@ fn clip_scoped_undo_before_first_flush_encodes_one_snapshot() {
     );
 }
 
-fn corrupt_durable_inverse(journal: &Journal) {
+fn corrupt_durable_delta(journal: &Journal) {
     let mut row = journal.read_range(0..1).unwrap().pop().unwrap();
-    assert!(delta::is_delta(&row.inverse));
+    assert!(row.inverse.is_empty());
     let entries = journal.dir().join("entries.jsonl");
     let original = fs::read(&entries).unwrap();
     assert_eq!(
@@ -559,7 +582,14 @@ fn corrupt_durable_inverse(journal: &Journal) {
         serde_json::to_vec(&row).unwrap()
     );
     // Keep the stored delta tag and the indexed row size intact.
-    row.inverse[delta::HEADER.len()] ^= 0xff;
+    let patch = super::history::window_patch(row.forward.clone());
+    assert!(delta::is_reversible(&patch));
+    let offset = row
+        .forward
+        .windows(patch.len())
+        .position(|candidate| candidate == patch)
+        .unwrap();
+    row.forward[offset + delta::HEADER.len()] ^= 0xff;
     let mut corrupt = serde_json::to_vec(&row).unwrap();
     corrupt.push(b'\n');
     assert_eq!(corrupt.len(), original.len());
@@ -567,7 +597,7 @@ fn corrupt_durable_inverse(journal: &Journal) {
 }
 
 #[test]
-fn clip_cursor_flush_avoids_a_corrupt_durable_inverse_after_live_undo() {
+fn clip_cursor_flush_recovers_after_a_live_undo_of_a_corrupt_disk_row() {
     let (dir, state) = opened();
     let mut inner = state.lock_inner();
     let path = dir.path().join("Clip.ocp");
@@ -578,8 +608,8 @@ fn clip_cursor_flush_avoids_a_corrupt_durable_inverse_after_live_undo() {
     let journal = Journal::open(&path).unwrap();
     let durable = journal.head().unwrap();
     assert!(checkpoint(durable).is_some());
-    corrupt_durable_inverse(&journal);
-    assert_eq!(journal_head(&journal, durable).unwrap().source, edited);
+    corrupt_durable_delta(&journal);
+    assert!(journal_head(&journal, durable).is_err());
 
     inner.undo_step().unwrap();
     assert_eq!(inner.dsl_source, SONG);
@@ -591,7 +621,7 @@ fn clip_cursor_flush_avoids_a_corrupt_durable_inverse_after_live_undo() {
 }
 
 #[test]
-fn clip_fresh_journal_rejects_a_reloaded_corrupt_inverse_for_the_head() {
+fn clip_fresh_journal_rejects_a_reloaded_corrupt_reversible_row() {
     use crate::state::history_journal::JournalHome;
 
     let (dir, state) = opened();
@@ -603,23 +633,20 @@ fn clip_fresh_journal_rejects_a_reloaded_corrupt_inverse_for_the_head() {
     inner.try_sync_history().unwrap();
 
     let journal = Journal::open(&path).unwrap();
-    corrupt_durable_inverse(&journal);
+    corrupt_durable_delta(&journal);
     inner.undo.attach_journal(journal).unwrap();
-    assert!(delta::is_delta(&inner.undo.redo[0].forward));
+    assert!(inner.undo.redo[0].forward.is_empty());
+    assert!(delta::is_reversible(&inner.undo.redo[0].inverse));
 
     let fresh = dir.path().join("Fresh.ocp");
     inner
         .undo
         .adopt_journal(Journal::open(&fresh).unwrap(), JournalHome::Fresh);
-    inner.try_sync_history().unwrap();
+    assert!(inner.try_sync_history().is_err());
     let reopened = Journal::open(&fresh).unwrap();
-    assert_eq!(reopened.len(), 1);
-    let head = reopened.head().unwrap();
-    assert!(head.starts_with("oc-clip-history-v1:"));
-    assert_eq!(journal_head(&reopened, head).unwrap().source, SONG);
-    inner.redo_step().unwrap();
-    assert!(inner.undo_step().is_err());
-    assert_eq!(inner.dsl_source, SONG.replace("C4 q", "D4 q"));
+    assert_eq!(reopened.len(), 0);
+    assert!(inner.redo_step().is_err());
+    assert_eq!(inner.dsl_source, SONG);
 }
 
 #[test]
@@ -682,7 +709,7 @@ fn clip_journal_rebuilds_periodic_anchors_on_both_sides_of_the_cursor() {
             .undo
             .undo
             .iter()
-            .all(|e| e.forward.starts_with(delta::HEADER))
+            .all(|e| e.forward.as_slice().starts_with(b"OC-CLIP\x05"))
     );
     for _ in 0..CHECKPOINT_DISTANCE {
         inner.undo_step().unwrap();
@@ -937,11 +964,11 @@ fn clip_journal_uses_one_restart_point_across_repeated_flushes_in_redo() {
         SONG
     );
     let rows = journal.read_range(0..3).unwrap();
-    assert!(!rows[0].forward.starts_with(delta::HEADER));
+    assert!(!rows[0].forward.as_slice().starts_with(b"OC-CLIP\x05"));
     assert!(
         rows[1..]
             .iter()
-            .all(|e| e.forward.starts_with(delta::HEADER))
+            .all(|e| e.forward.as_slice().starts_with(b"OC-CLIP\x05"))
     );
     inner.undo.reload_window(0).unwrap();
     assert!(
@@ -949,7 +976,7 @@ fn clip_journal_uses_one_restart_point_across_repeated_flushes_in_redo() {
             .undo
             .redo
             .iter()
-            .all(|e| e.inverse.starts_with(delta::HEADER))
+            .all(|e| delta::is_reversible(&e.inverse))
     );
     for _ in 0..3 {
         inner.redo_step().unwrap();
@@ -962,7 +989,7 @@ fn clip_journal_uses_one_restart_point_across_repeated_flushes_in_redo() {
             .undo
             .undo
             .iter()
-            .all(|e| e.forward.starts_with(delta::HEADER))
+            .all(|e| e.forward.as_slice().starts_with(b"OC-CLIP\x05"))
     );
 }
 
@@ -1007,7 +1034,7 @@ fn clip_checkpoint_failure_keeps_the_previous_branch_and_cursor_on_disk() {
     edit_source(&mut inner, format!("// alternate\n{SONG}"));
     edit_source(&mut inner, format!("// alternate tip\n{SONG}"));
     // Reconstructing the first restart row requires this inverse.
-    inner.undo.undo[1].inverse.clear();
+    inner.undo.undo[1].forward.clear();
     assert!(inner.try_sync_history().is_err());
     let reopened = Journal::open(&path).unwrap();
     assert_eq!(reopened.id_at(0), Some(id));
@@ -1583,11 +1610,19 @@ fn first_clip_batch_step_shares_reverse_preparation_with_the_journal() {
     let author = Author::from_caller("agent");
     let source = SONG.replace("C4", "D4");
     let next = Candidate::parse(source.clone()).unwrap();
-    let prior = (&inner.authored.as_ref().unwrap().project, SONG);
-    let tip = (&next.document.project, source.as_str());
-    let ranges = delta::source_edits(prior.1, tip.1);
-    let (forward, inverse) = delta::pair(prior, tip).unwrap();
-    let step = delta::inverse(tip, prior, &ranges).unwrap();
+    let before = inner.authored.as_ref().unwrap();
+    let readers = (
+        before.integrity().unwrap().reader().unwrap(),
+        next.document.integrity().unwrap().reader().unwrap(),
+    );
+    let forward = delta::edit_with_ranges(
+        (&before.project, SONG),
+        (&next.document.project, &source),
+        &delta::source_edits(SONG, &source),
+        Some(readers),
+    )
+    .unwrap()
+    .bytes;
     delta::take_proof_work();
 
     inner
@@ -1597,9 +1632,10 @@ fn first_clip_batch_step_shares_reverse_preparation_with_the_journal() {
     let batch = inner.transaction.as_ref().unwrap();
     let pending = batch.clip_entry.as_ref().unwrap();
     assert_eq!(pending.author, author);
-    assert_eq!((&pending.forward, &pending.inverse), (&forward, &inverse));
-    assert_eq!(batch.clip_steps, [step]);
-    assert_eq!(batch.clip_step_bytes, batch.clip_steps[0].len());
+    assert_eq!(pending.forward, forward);
+    assert!(pending.inverse.is_empty());
+    assert_eq!(batch.clip_steps, [Vec::<u8>::new()]);
+    assert_eq!(batch.clip_step_bytes, forward.len());
 
     inner.undo_clip_step().unwrap();
     let batch = inner.transaction.as_ref().unwrap();
@@ -2622,8 +2658,8 @@ fn edits_keep_comments_crlf_and_history_framing_and_refuse_a_forged_splice() {
     assert_eq!(decoded.document.project, candidate.document.project);
     let framed =
         super::delta::pair((&before, &source), (&candidate.document.project, &spliced)).unwrap();
-    assert!(framed.0.starts_with(b"OC-CLIP\x02"));
-    assert!(framed.1.starts_with(b"OC-CLIP\x02"));
+    assert!(delta::is_reversible(&framed.0));
+    assert!(framed.1.is_empty());
     // A forged splice whose text disagrees with the staged declarations is refused.
     let forged = spliced.replacen("name: first, mute", "name: first", 1);
     let err = Candidate::from_splice(edited, forged).err().unwrap();

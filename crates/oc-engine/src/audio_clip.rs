@@ -63,6 +63,39 @@ pub(crate) fn decode_packets(
     visit_native_packets(path, || Ok(()), |block, _| emit(block))
 }
 
+/// Decode the stamped file opened by the media cache. The codec and the
+/// stamp checks refer to one handle even when a pathname is replaced.
+pub(crate) fn decode_stamped_packets(
+    key: &crate::media_cache::MediaKey,
+    checkpoint: impl Fn() -> Result<(), ClipPreparationError>,
+    mut emit: impl FnMut(&[f32]) -> Result<(), ClipPreparationError>,
+) -> Result<u32, ClipPreparationError> {
+    use oc_audio::bounded_file::{FileStamp, open_regular_no_follow};
+
+    checkpoint()?;
+    let file =
+        open_regular_no_follow(&key.path).map_err(|error| source_io("open", &key.path, error))?;
+    let check = |file: &std::fs::File| -> Result<(), ClipPreparationError> {
+        if FileStamp::read(file).ok() != key.version {
+            return Err("Source audio changed while it was being prepared".into());
+        }
+        Ok(())
+    };
+    check(&file)?;
+    let input = file.try_clone().map_err(|error| error.to_string())?;
+    let decoded = decode_reader(
+        PacketReader::from_format(probe_file(&key.path, input, true)?)?,
+        DecodeLimit::Clip,
+        checkpoint,
+        |block, _, _| {
+            emit(block)?;
+            Ok(true)
+        },
+    )?;
+    check(&file)?;
+    Ok(decoded.sample_rate)
+}
+
 /// Expose the actual packet rate so bounded consumers can account for PCM
 /// even when a container has no trustworthy frame count.
 pub(crate) fn visit_native_packets(
@@ -1239,12 +1272,38 @@ pub(crate) fn mix_into_track_at(
     sample_rate: u32,
     root: Option<&Path>,
 ) -> Result<(), String> {
+    mix_into_track_observed(
+        cache,
+        derived,
+        destination,
+        project,
+        clip,
+        sample_rate,
+        root,
+        false,
+    )
+    .map(|_| ())
+}
+
+/// Return the qualified native media identity actually passed to the placement
+/// mixer. Alternate processing paths without a qualified identity return none.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mix_into_track_observed(
+    cache: &crate::media_cache::MediaCache,
+    derived: &crate::derived_cache::DerivedCache,
+    destination: (u64, &mut [f32]),
+    project: &Project,
+    clip: &AudioClip,
+    sample_rate: u32,
+    root: Option<&Path>,
+    retain_identity: bool,
+) -> Result<Option<crate::media_cache::MediaKey>, String> {
     let (buffer_start, buffer) = destination;
     if !buffer.len().is_multiple_of(2) {
         return Err("audio clip target must be interleaved stereo".into());
     }
     if clip.muted {
-        return Ok(());
+        return Ok(None);
     }
     validate_mix(clip)?;
     // A stored tuning block moves the audible window through the same bake
@@ -1252,6 +1311,7 @@ pub(crate) fn mix_into_track_at(
     let harmony = crate::vocal_harmony::harmony_for_clip(project, clip);
     let tuned = crate::vocal_tune::render_window_with_key(project, clip, sample_rate, root)?;
     let mut mono_source = false;
+    let mut observed = None;
     match &tuned {
         Some((key, window)) => {
             if harmony.is_some() {
@@ -1273,9 +1333,10 @@ pub(crate) fn mix_into_track_at(
             let (key, audio, clock) =
                 clip_playback_pcm(cache, derived, project, clip, sample_rate, root)?;
             let media_frames = audio.frames();
+            observed = retain_identity.then(|| key.media.clone());
             let offset = (clip.offset_seconds * f64::from(sample_rate)).round() as usize;
             if offset >= media_frames {
-                return Ok(());
+                return Ok(observed);
             }
             if harmony.is_some() {
                 mono_source = true;
@@ -1298,7 +1359,7 @@ pub(crate) fn mix_into_track_at(
     // The harmony is a second voice on the same track: it follows the tuned
     // lead and adds to the same buffer at its own level and pan.
     let Some(harmony) = harmony else {
-        return Ok(());
+        return Ok(observed);
     };
     let lead = tuned.as_ref().map(|(key, window)| (key, window.as_slice()));
     if let Some((key, window)) = crate::vocal_harmony::render_harmony_window_with_key(
@@ -1321,7 +1382,7 @@ pub(crate) fn mix_into_track_at(
             Some(pan),
         )?;
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Add the audible overlap to a buffer with an absolute timeline origin.

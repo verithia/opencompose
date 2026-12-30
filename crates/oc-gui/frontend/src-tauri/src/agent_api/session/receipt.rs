@@ -217,6 +217,7 @@ pub(super) struct Receipt {
     entry: Entry,
     record: Record,
     cacheable: bool,
+    pub(super) recovering: bool,
     pub completed: Option<Value>,
 }
 
@@ -254,6 +255,7 @@ impl Receipt {
                 entry,
                 record,
                 cacheable,
+                recovering: true,
                 completed,
             });
         }
@@ -270,6 +272,7 @@ impl Receipt {
             entry,
             record,
             cacheable,
+            recovering: false,
             completed: None,
         };
         receipt.write(true)?;

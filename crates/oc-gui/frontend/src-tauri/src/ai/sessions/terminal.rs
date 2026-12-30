@@ -1,8 +1,9 @@
 //! External activity is host context, never an assistant reply or a human
 //! prompt. Archive audio and append its references under the same store lock.
 use super::{
-    MessageKind, SessionMeta, Store, journal::TerminalLookup, message_meta, native_audio, now,
-    read_view, saved_message, turn_record, write_meta,
+    MessageKind, SessionMeta, Store, estimate_tokens,
+    journal::{AppendOutcome, TerminalLookup},
+    message_meta, native_audio, now, read_view, saved_message, turn_record, write_meta,
 };
 use crate::ai::host_notice::{ExternalCallEntry, ExternalSource, HostNotice, notice_row};
 use serde_json::{Value, json};
@@ -92,7 +93,58 @@ pub(crate) enum TerminalArchive {
     Unconfirmed,
 }
 
+fn activity_row(
+    source: ExternalSource,
+    operation: &str,
+    revision: u64,
+    calls: &[ExternalCallEntry],
+) -> Value {
+    notice_row(&HostNotice::ExternalActivity {
+        source,
+        operation: operation.to_owned(),
+        revision,
+        calls: calls.to_vec(),
+    })
+}
+
 impl Store {
+    pub(crate) fn record_external_activity(
+        &self,
+        session: &str,
+        source: ExternalSource,
+        operation: &str,
+        revision: u64,
+        calls: &[ExternalCallEntry],
+    ) -> Result<Box<SessionMeta>, String> {
+        let _lock = self.mutation_lock()?;
+        let (dir, mut meta) = self.find(session)?;
+        let row = activity_row(source, operation, revision, calls);
+        self.append_activity(&dir, &mut meta, row)?;
+        Ok(Box::new(meta))
+    }
+
+    fn append_activity(
+        &self,
+        dir: &Path,
+        meta: &mut SessionMeta,
+        row: Value,
+    ) -> Result<Value, String> {
+        let saved = saved_message(&row).ok_or("Invalid activity")?;
+        let record = turn_record(&now(), vec![saved.clone()]);
+        // Activity needs neither a project snapshot nor a new scan of the
+        // current transcript. If the store trims at its cap, it supplies the
+        // tokens of the retained view instead of this incremental delta.
+        meta.tokens = match self.append(dir, &[record])? {
+            AppendOutcome::Appended => meta
+                .tokens
+                .saturating_add(estimate_tokens(std::slice::from_ref(&saved))),
+            AppendOutcome::Trimmed { tokens_after } => tokens_after,
+        };
+        meta.updated = self.recency_stamp();
+        write_meta(dir, meta)?;
+        Ok(saved)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_terminal_once(
         &self,
@@ -137,6 +189,19 @@ impl Store {
                 TerminalLookup::Missing => {}
             }
         }
+        if audition.is_none()
+            && history_id.is_none()
+            && !calls.is_empty()
+            && calls.iter().all(|call| !call.changed)
+        {
+            let mut row = activity_row(ExternalSource::Terminal, operation, revision, calls);
+            row["terminal_operation"] = json!(operation);
+            let saved = self.append_activity(&dir, &mut meta, row)?;
+            return Ok(TerminalArchive::Recorded {
+                rows: vec![saved],
+                meta: Box::new(meta),
+            });
+        }
         let (mut view, _) = read_view(&dir)?;
         // Resolve a panel round interrupted before the terminal took its
         // claim. Only dispatched calls can have an unknown outcome.
@@ -144,17 +209,17 @@ impl Store {
         let closed = !rows.is_empty();
         super::turns::check_pairing(&view).map_err(|error| format!("sessions: {error}"))?;
         let text = format!("External terminal activity at revision {revision}: {tools}.");
-        let mut row = if !calls.is_empty() && audition.is_none() {
-            notice_row(&HostNotice::ExternalActivity {
-                source: ExternalSource::Terminal,
-                operation: operation.to_owned(),
-                revision,
-                calls: calls.to_vec(),
-            })
+        let mut row = if !calls.is_empty() {
+            activity_row(ExternalSource::Terminal, operation, revision, calls)
         } else {
             json!({"role":"user","message_meta":message_meta(MessageKind::HostNotice),"content":text})
         };
         if let Some(result) = audition {
+            if !calls.is_empty() {
+                let saved = saved_message(&row).ok_or("Invalid activity")?;
+                view.push(saved.clone());
+                rows.push(saved);
+            }
             row = crate::ai::agent_loop::wire::delivered_audio(result, false)
                 .ok_or("Missing audio")?;
             row["content"] = json!(format!(
@@ -584,6 +649,69 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn external_http_activity_keeps_the_panel_round_open_for_its_actual_result() {
+        use crate::ai::host_notice::ExternalCallStatus;
+
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path().join("sessions"));
+        let id = store.create(None, None, Some("Panel"), None).unwrap().id;
+        store
+            .append_turn(
+                &id,
+                &[json!({"role":"assistant","tool_calls":[
+                    {"id":"a","type":"function","function":{"name":"project_get","arguments":"{}"}}
+                ]})],
+                None,
+            )
+            .unwrap();
+        store.mark_started(&id, "a").unwrap();
+        let call = ExternalCallEntry {
+            tool: "project_get".into(),
+            description: Some("Read the arrangement".into()),
+            status: Some(ExternalCallStatus::Done),
+            args_preview: None,
+            ok: true,
+            error_code: None,
+            error_message: None,
+            result_preview: None,
+            result_sha: None,
+            warnings: 0,
+            changed: false,
+        };
+        let meta = store
+            .record_external_activity(&id, ExternalSource::Http, "http-read", 3, &[call])
+            .unwrap();
+        let view = store.view(&id).unwrap();
+        assert_eq!(view.len(), 2, "{view:?}");
+        assert_eq!(
+            super::super::turns::open_calls(&view),
+            vec![("a".into(), "project_get".into())]
+        );
+        assert_eq!(super::super::turns::check_pairing(&view), Ok(()));
+        assert_eq!(meta.tokens, estimate_tokens(&view));
+        // Merely appending external activity must neither consume a started
+        // marker nor synthesize a result while the panel still owns the call.
+        let (dir, _) = store.find(&id).unwrap();
+        assert!(super::super::turns::started_in(&dir, &view).contains("a"));
+        store
+            .append_turn(
+                &id,
+                &[json!({"role":"tool","tool_call_id":"a","content":"actual result"})],
+                None,
+            )
+            .unwrap();
+        let view = store.view(&id).unwrap();
+        assert_eq!(view.len(), 3, "{view:?}");
+        assert_eq!(view[1]["content"], "actual result");
+        assert_eq!(view[2]["message_meta"]["notice"]["source"], "http");
+        assert_eq!(
+            view[2]["message_meta"]["notice"]["calls"][0]["description"],
+            "Read the arrangement"
+        );
+        assert_eq!(super::super::turns::check_pairing(&view), Ok(()));
+    }
+
+    #[test]
     fn terminal_archive_retry_preserves_valid_eof_and_recovers_from_a_torn_tail() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::new(root.path().join("sessions"));
@@ -764,6 +892,8 @@ mod tests {
         let op = "d".repeat(64);
         let call = ExternalCallEntry {
             tool: "project_edit".into(),
+            description: None,
+            status: None,
             args_preview: Some("{\"path\":\"project\"}".into()),
             ok: true,
             error_code: None,

@@ -1,6 +1,7 @@
 //! Explicit side-effect policy over the shared registry. New tools are
 //! unavailable until their path, worker and transaction behavior is known.
 use super::{Deserialize, Error, Result, Serialize, SessionMeta, Value, json};
+use crate::ai::activity_description;
 use crate::ai::agent_loop::gate::{Need, gate};
 use crate::tool_registry::{self, ToolId, ToolSpec};
 
@@ -9,11 +10,21 @@ use crate::tool_registry::{self, ToolId, ToolSpec};
 pub(super) struct Call {
     tool: String,
     args: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
 }
 
 impl Call {
     pub(super) fn identity(&self) -> Option<ToolId> {
         ToolId::parse(&self.tool.replace('.', "_"))
+    }
+
+    pub(super) fn preview_args(&self) -> &Value {
+        &self.args
+    }
+
+    pub(super) fn description(&self) -> Option<&str> {
+        self.description.as_deref().map(str::trim)
     }
 }
 
@@ -24,6 +35,13 @@ pub(super) fn check_envelope(calls: &[Call]) -> Result<()> {
     }
     let mut operations = 0usize;
     for call in calls {
+        if call
+            .description
+            .as_deref()
+            .is_some_and(|raw| activity_description::validate(raw).is_none())
+        {
+            return Err(Error::InvalidDescription);
+        }
         let count = if call.identity() == Some(ToolId::ClipEdit) && call.args["op"] == "batch" {
             call.args["changes"].as_array().map_or(1, Vec::len)
         } else {
@@ -362,7 +380,7 @@ pub(super) fn check(
                         Some("expected_revision".to_owned()),
                     )
                 })?;
-                if expected != revision && !(id == ToolId::ClipEdit && expected < revision && args["event_base"].is_string()) {
+                if expected != revision && !(id == ToolId::ClipEdit && expected < revision && crate::commands::clip_local::has_event_base(&args)) {
                     return Err(fail(Error::Stale));
                 }
             }

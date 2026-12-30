@@ -1751,19 +1751,21 @@ export function AiPanel(props: { onClose?: () => void }) {
         };
       } | null)?.external_activity;
       if (externalPayload && externalPayload.session_id === openId() && Array.isArray(externalPayload.calls)) {
-        const nextRows = externalActivityRows(externalPayload, { timestamp: Date.now() });
+        const timestamp = Date.now();
+        const nextRows = externalActivityRows(externalPayload, { timestamp });
+        const { operation, source } = externalPayload;
         const auditionRows = Array.isArray(externalPayload.auditions) && externalPayload.auditions.length > 0
           ? restoredTranscript(externalPayload.auditions)
             .filter(row => row.context === "audition")
-            .map(row => ({ ...row, wireIndex: undefined, timestamp: Date.now() }))
+            .map(row => ({ ...row, wireIndex: undefined, timestamp, external: { operation, source } }))
           : [];
-        const combined = [...nextRows, ...auditionRows];
         setMessages(previous => {
-          const op = externalPayload.operation;
-          const first = previous.findIndex(row => row.external?.operation === op);
-          if (first === -1) return [...previous, ...combined];
-          const kept = previous.filter(row => row.external?.operation !== op);
-          return [...kept.slice(0, first), ...combined, ...kept.slice(first)];
+          const matches = (row: ChatMessage) => row.external?.operation === operation && row.external?.source === source;
+          const first = previous.findIndex(matches);
+          if (first === -1) return [...previous, ...nextRows, ...auditionRows];
+          const kept = previous.filter(row => !matches(row));
+          const delivered = auditionRows.length ? auditionRows : previous.filter(row => matches(row) && row.context === "audition");
+          return [...kept.slice(0, first), ...nextRows, ...delivered, ...kept.slice(first)];
         });
         if (externalPayload.meta) {
           const metaUpdate = externalPayload.meta;
@@ -2963,22 +2965,32 @@ export function AiPanel(props: { onClose?: () => void }) {
                     summary={<>
                       <span class="ai-tool-icon"><ToolIcon name={msg.tool!.name} /></span>
                       <Show when={msg.external}>
-                        <span class="ai-tool-source-badge">{msg.external!.source === "terminal" ? "[ocp]" : "[http]"}</span>
+                        <span class="ai-tool-source-badge" title={i18n.t(msg.external!.source === "terminal" ? "ai.activity.sourceTerminal" : "ai.activity.sourceHttp")}>
+                          {msg.external!.source === "terminal" ? "[ocp]" : "[http]"}
+                        </span>
                       </Show>
-                      <span class="ai-tool-name">{activitySummary(msg.tool!, msg.content, { properties: store.project.properties })}</span>
-                      <Show when={msg.external?.running}><span class="ai-tool-running-label"> · …</span></Show>
-                      <Show when={msg.error}><span class="ai-tool-error-label"> · {i18n.t("ai.activity.failed")}</span></Show>
+                      <span class="ai-tool-name">{msg.external?.description ?? activitySummary(msg.tool!, msg.content, { properties: store.project.properties, external: !!msg.external })}</span>
+                      <Show when={msg.external?.status} fallback={
+                        <Show when={msg.error}><span class="ai-tool-error-label"> · {i18n.t("ai.activity.failed")}</span></Show>
+                      }>
+                        {status => <span class="ai-tool-status-label" data-status={status()}>· {i18n.t(`ai.activity.${status()}`)}</span>}
+                      </Show>
                     </>}
                   >
                     <div class="ai-tool-detail">
                       <div class="ai-tool-detail-head">
                         <code class="ai-tool-detail-name">{msg.tool!.name}</code>
+                        <Show when={msg.external?.description}>
+                          <div class="ai-tool-action">{activitySummary(msg.tool!, msg.content, { properties: store.project.properties, external: true })}</div>
+                        </Show>
                         <Show when={msg.tool!.call_id}>
                           <span class="ai-tool-call-id" title={msg.tool!.call_id}>{msg.tool!.call_id}</span>
                         </Show>
                       </div>
                       <Show when={msg.tool!.args}><div>{i18n.t("ai.activity.arguments")}</div><AiToolArguments content={msg.tool!.args!} /></Show>
-                      <div>{i18n.t("ai.activity.result")}</div><AiToolResult tool={msg.tool!.name} content={msg.content} args={msg.tool!.args} sessionId={openId() ?? undefined} resultSha={msg.resultSha} />
+                      <Show when={msg.content}>
+                        <div>{i18n.t("ai.activity.result")}</div><AiToolResult tool={msg.tool!.name} content={msg.content} args={msg.tool!.args} sessionId={openId() ?? undefined} resultSha={msg.resultSha} />
+                      </Show>
                     </div>
                   </LazyDetails>
                 </Show>

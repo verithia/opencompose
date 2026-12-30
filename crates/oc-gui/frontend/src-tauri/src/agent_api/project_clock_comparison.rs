@@ -7,6 +7,7 @@ use oc_engine::analysis::{
     ComparisonCancellation, ProjectClockWav, check_project_clock_comparison_budget,
     compare_project_clock_buffers_cancellable, read_project_clock_pair_cancellable,
 };
+use oc_engine::render_cache::{MediaDependency, TapDependencies};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -25,8 +26,16 @@ struct ClockEvidence<'a> {
     across_edits: bool,
     overlap: FrameSpan,
     overlap_frames: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dependency_changes: Option<DependencyChanges<'a>>,
     reference: SourceEvidence<'a>,
     candidate: SourceEvidence<'a>,
+}
+
+#[derive(Serialize)]
+struct DependencyChanges<'a> {
+    added_media: Vec<&'a MediaDependency>,
+    removed_media: Vec<&'a MediaDependency>,
 }
 
 #[derive(Serialize)]
@@ -35,6 +44,8 @@ struct SourceEvidence<'a> {
     source: &'a RenderSource,
     file_span: FrameSpan,
     output_sha256: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dependencies: Option<&'a TapDependencies>,
 }
 
 impl<'a> SourceEvidence<'a> {
@@ -47,17 +58,18 @@ impl<'a> SourceEvidence<'a> {
                 end_frame_exclusive: clock.context.file_start_frame + frames as u64,
             },
             output_sha256: &clock.output_sha256,
+            dependencies: clock.dependencies.as_ref(),
         }
     }
 }
 
 /// A revision pair admits only the declared change of document state.
 /// Sample support, clock, latency, dependencies and source still have to match.
-fn check_context(
-    before: &ArtifactClock,
-    after: &ArtifactClock,
+fn check_context<'a>(
+    before: &'a ArtifactClock,
+    after: &'a ArtifactClock,
     pair: Option<&[String; 2]>,
-) -> Result<(), ToolError> {
+) -> Result<Option<DependencyChanges<'a>>, ToolError> {
     let reference = &before.context;
     let candidate = &after.context;
     if reference.project_id != candidate.project_id {
@@ -131,16 +143,34 @@ fn check_context(
             "Project-clock inputs must share the same native rate, layout, origin and frame span",
         ));
     }
-    if reference.capture_id != candidate.capture_id
-        && (reference.dependency_scope != DependencyScope::Document
-            || candidate.dependency_scope != DependencyScope::Document)
-    {
-        return Err(ToolError::new(
-            "project_clock_capture_mismatch",
-            "Project-clock inputs with capture-scoped dependencies must come from one render",
-        ));
-    }
-    // Capture IDs may differ when the document alone defines every dependency.
+    let dependency_changes = if reference.capture_id == candidate.capture_id {
+        None
+    } else if pair.is_some() {
+        let (Some(left), Some(right)) = (&before.dependencies, &after.dependencies) else {
+            return Err(ToolError::new(
+                "project_clock_capture_mismatch",
+                "Render both committed revisions with per-tap dependency evidence.",
+            ));
+        };
+        let changes = compare_dependencies(left, right)?;
+        expected_context.dependency_scope = candidate.dependency_scope;
+        Some(changes)
+    } else {
+        let document_only = |clock: &ArtifactClock| {
+            clock.context.dependency_scope == DependencyScope::Document
+                && clock
+                    .dependencies
+                    .as_ref()
+                    .is_none_or(|proof| proof.deterministic && proof.media.is_empty())
+        };
+        if !document_only(before) || !document_only(after) {
+            return Err(ToolError::new(
+                "project_clock_capture_mismatch",
+                "Use one render capture or supply two committed revisions with verified tap dependencies.",
+            ));
+        }
+        None
+    };
     expected_context
         .capture_id
         .clone_from(&candidate.capture_id);
@@ -150,7 +180,49 @@ fn check_context(
             "Project-clock inputs must share render timing and settings",
         ));
     }
-    Ok(())
+    Ok(dependency_changes)
+}
+
+fn compare_dependencies<'a>(
+    before: &'a TapDependencies,
+    after: &'a TapDependencies,
+) -> Result<DependencyChanges<'a>, ToolError> {
+    if before.engine_build != after.engine_build {
+        return Err(ToolError::new(
+            "project_clock_renderer_mismatch",
+            "Capture both revisions with the same renderer build.",
+        ));
+    }
+    if !before.deterministic || !after.deterministic {
+        let reasons =
+            |proof: &TapDependencies| serde_json::to_string(&proof.issues).unwrap_or_default();
+        return Err(ToolError::new(
+            "project_clock_dependencies_unverified",
+            format!(
+                "The selected tap has unverified dependencies. Reference issues {}. Candidate issues {}.",
+                reasons(before),
+                reasons(after),
+            ),
+        ));
+    }
+    for left in &before.media {
+        if let Some(right) = after.media.iter().find(|right| {
+            (left.location_id == right.location_id || left.reference_id == right.reference_id)
+                && (left.sha256 != right.sha256 || left.encoded_bytes != right.encoded_bytes)
+        }) {
+            return Err(ToolError::new(
+                "project_clock_media_changed",
+                format!(
+                    "An existing tap dependency changed content. Reference SHA-256 {}. Candidate SHA-256 {}.",
+                    left.sha256, right.sha256,
+                ),
+            ));
+        }
+    }
+    Ok(DependencyChanges {
+        added_media: after.media.difference(&before.media).collect(),
+        removed_media: before.media.difference(&after.media).collect(),
+    })
 }
 
 fn check_source(side: &str, clock: &ArtifactClock) -> Result<(), ToolError> {
@@ -173,6 +245,7 @@ pub(super) fn compare(
     args: CompareArgs,
     flag: Option<&AtomicBool>,
     cancel: ComparisonCancellation<'_>,
+    retained: bool,
 ) -> Result<Value, ToolError> {
     if args.reference_start.is_some()
         || args.candidate_start.is_some()
@@ -193,7 +266,12 @@ pub(super) fn compare(
     let stems = args.stems.unwrap_or(false);
     let read = |side: &str, path: &Path| {
         cancel.check()?;
-        render_clock::read(path).map_err(|error| {
+        let metadata = if retained {
+            render_clock::read_retained(path)
+        } else {
+            render_clock::read(path)
+        };
+        metadata.map_err(|error| {
             ToolError::new(
                 "project_clock_metadata",
                 format!("The {side} input: {error}"),
@@ -202,7 +280,7 @@ pub(super) fn compare(
     };
     let reference = read("reference", reference_path)?;
     let candidate = read("candidate", candidate_path)?;
-    check_context(&reference, &candidate, args.revision_pair.as_ref())?;
+    let dependency_changes = check_context(&reference, &candidate, args.revision_pair.as_ref())?;
     let context = &reference.context;
     let span = context.realized;
     let frames = usize::try_from(span.end_frame_exclusive - span.start_frame).map_err(|_| {
@@ -274,6 +352,7 @@ pub(super) fn compare(
         across_edits: args.revision_pair.is_some(),
         overlap: span,
         overlap_frames: report.measurement_validity.aligned_pcm_frames,
+        dependency_changes,
         reference: SourceEvidence::new(&reference, frames),
         candidate: SourceEvidence::new(&candidate, frames),
     };
@@ -362,6 +441,7 @@ mod tests {
                 },
                 output_sha256,
                 encoded_bytes,
+                dependencies: Some(TapDependencies::new()),
             }
         };
         let write_sidecar = |path: &Path, clock: &ArtifactClock| {
@@ -554,6 +634,7 @@ mod tests {
         );
         version.context.musical_clock_sha256 = context.musical_clock_sha256.clone();
         version.context.dependency_scope = DependencyScope::Capture;
+        version.dependencies = None;
         write_sidecar(&candidate, &version);
         assert_eq!(
             version_pair().unwrap_err().kind(),

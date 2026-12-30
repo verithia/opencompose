@@ -418,7 +418,7 @@ fn execute<'a>(
         }
         if expected != Some(inner.revision)
             && !(id == ToolId::ClipEdit
-                && args["event_base"].is_string()
+                && crate::commands::clip_local::has_event_base(args)
                 && expected.is_some_and(|base| base < inner.revision))
         {
             return Err(Issue::refusal(
@@ -683,7 +683,7 @@ fn execute<'a>(
             variation_seeds = request.variation_seeds();
             // A query witness allows a re-resolution only on this installation.
             // Stage checks the entire matched set before touching any owner.
-            if request.event_base.is_none()
+            if !crate::commands::clip_local::has_event_base(args)
                 || request.document_start != input.stamp.document_start
                 || request.expected_content_epoch > input.stamp.epoch
             {
@@ -694,6 +694,13 @@ fn execute<'a>(
                 )?;
             }
             let (candidate, warnings) = if let Some(changes) = request.declarations()? {
+                request.check_batch_base(
+                    changes,
+                    &input.document,
+                    &input.source,
+                    request.expected_revision.0 != input.stamp.revision
+                        || request.expected_content_epoch != input.stamp.epoch,
+                )?;
                 let expanded;
                 let changes = if let [
                     crate::commands::clip_local::DeclarationChange::CopyPreset {

@@ -226,6 +226,7 @@ function projectAction(tool: ToolRow, result: string | undefined): string {
       if (args?.action === "mute") label = i18n.t("ai.activity.muteClip", { id });
       if (args?.action === "unmute") label = i18n.t("ai.activity.unmuteClip", { id });
       if (args?.action === "move") label = i18n.t("ai.activity.moveClip", { id });
+      if (args?.action === "trim") label = i18n.t("ai.activity.trimClip", { id });
       if (args?.action === "make_unique") label = i18n.t("ai.activity.uniqueClip", { id });
     }
   } else if (receipt?.valid === false) {
@@ -236,7 +237,39 @@ function projectAction(tool: ToolRow, result: string | undefined): string {
   return receipt?.playback_gap ? [label, i18n.t("ai.activity.playbackGap")].join(" · ") : label;
 }
 
-export function activitySummary(tool: ToolRow, result?: string, options?: ChangeSetOptions): string {
+function targetLabel(label: string, args: Record<string, unknown>, key = "selector"): string {
+  const target = argString(args, key);
+  if (!target || target === "project" || target === "[path]" || /^(?:[/\\]|[a-z]:[/\\]|file:\/\/)/i.test(target)) {
+    return label;
+  }
+  return `${label} · ${target}`;
+}
+
+const SCOPED_EDITS = new Map<string, I18nKey>([
+  ["transform_notes", "ai.activity.editNotes"],
+  ["transform_points", "ai.activity.editAutomationPoints"],
+  ["insert", "ai.activity.insertContent"],
+  ["remove", "ai.activity.removeSelection"],
+  ["replace", "ai.activity.replaceSelection"],
+]);
+
+function scopedEditLabel(args: Record<string, unknown>): string {
+  const key = typeof args.op === "string" ? SCOPED_EDITS.get(args.op) : undefined;
+  return targetLabel(i18n.t(key ?? "ai.step.clip"), args);
+}
+
+function batchEditLabel(args: Record<string, unknown>): string {
+  const label = i18n.t(args.dry_run === true ? "ai.activity.checkClipEdit" : "ai.activity.editBatch");
+  if (!Array.isArray(args.changes)) return label;
+  const actions = args.changes.slice(0, 2).flatMap(item => {
+    const change = asRecord(item);
+    return change ? [scopedEditLabel(change)] : [];
+  });
+  const more = args.preview_truncated === true || args.changes.length > 2;
+  return [label, ...actions, ...(more ? ["…"] : [])].join(" · ");
+}
+
+export function activitySummary(tool: ToolRow, result?: string, options?: ChangeSetOptions & { external?: boolean }): string {
   if (tool.name === "clip_operation" || tool.name === "project_validate") return projectAction(tool, result);
   if (tool.changes && hasChangeFacts(tool.changes)) return changeSetText(tool.changes, options);
   let args: Record<string, unknown> = {};
@@ -259,11 +292,17 @@ export function activitySummary(tool: ToolRow, result?: string, options?: Change
 
   // Mutations name the object they touch, so the row reads without the JSON.
   switch (tool.name) {
-    case "query":
-      if (args.op === "overview" || args.op === "placements") return i18n.t("ai.activity.inspectPlacements");
-      if (args.op === "events") return i18n.t("ai.activity.inspectClipEvents");
-      return i18n.t("ai.step.query");
+    case "query": {
+      let label = i18n.t("ai.step.query");
+      if (args.op === "overview" || args.op === "placements") label = i18n.t("ai.activity.inspectPlacements");
+      if (args.op === "events") label = i18n.t("ai.activity.inspectClipEvents");
+      return options?.external ? targetLabel(label, args) : label;
+    }
     case "edit":
+      if (args.op === "batch") return batchEditLabel(args);
+      if (options?.external) return args.dry_run === true
+        ? targetLabel(i18n.t("ai.activity.checkClipEdit"), args)
+        : scopedEditLabel(args);
       if (args.dry_run === true) return i18n.t("ai.activity.checkClipEdit");
       if (args.op === "transform_notes") return i18n.t("ai.activity.editNotes");
       if (args.op === "transform_points") return i18n.t("ai.activity.editAutomationPoints");
@@ -283,8 +322,13 @@ export function activitySummary(tool: ToolRow, result?: string, options?: Change
     case "tracks_solo": return i18n.t("ai.activity.soloTrack", { index: index ?? "?" });
     case "tracks_send_add": return i18n.t("ai.activity.sendTrack", { index: index ?? "?", bus: name("bus") });
     case "tracks_preset": return i18n.t("ai.activity.setTrackPreset", { index: index ?? "?", preset: name("preset") });
-    case "edit_subtree": return i18n.t("ai.activity.editProject");
-    case "project_edit": return projectEditLabel(args);
+    case "edit_subtree": return options?.external
+      ? targetLabel(i18n.t("ai.activity.editProject"), args, "path")
+      : i18n.t("ai.activity.editProject");
+    case "project_edit": return options?.external
+      ? targetLabel(i18n.t("ai.activity.editProject"), args, "path")
+      : projectEditLabel(args);
+    case "project_insert": return i18n.t("ai.activity.insertContent");
     case "project_set_name": return i18n.t("ai.activity.renameProject", { name: name("name") });
     case "project_set_tempo": return i18n.t("ai.activity.setTempo", { tempo: argNumber(args, "tempo") ?? "?" });
     case "project_save": return i18n.t("ai.activity.saveProject");

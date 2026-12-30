@@ -43,11 +43,11 @@ fn sample_paths_follow_preset_edits_insertions_and_removals() {
     ] {
         let old = oc_dsl::authored::parse(before).unwrap();
         let new = oc_dsl::authored::parse(after).unwrap();
-        let result = pair_with_ranges(
+        let result = edit_with_ranges(
             (&old, before),
             (&new, after),
             &source_edits(before, after),
-            PairMode::Journal,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -79,14 +79,12 @@ fn sample_paths_follow_only_changed_declarations_in_both_directions() {
             .unwrap();
         let a = (reader.project(), reader.text());
         let b = (changed.project(), changed.text());
-        let pair = local_pair(a, b, &ranges, owner, (&proof, &updated), PairMode::Journal)
+        let pair = local_edit(a, b, &ranges, owner, (&proof, &updated))
             .unwrap()
             .unwrap();
         assert_eq!(pair.samples, expected);
         assert_eq!(
-            pair_with_ranges(a, b, &ranges, PairMode::Journal)
-                .unwrap()
-                .samples,
+            edit_with_ranges(a, b, &ranges, None).unwrap().samples,
             expected
         );
     }
@@ -112,22 +110,10 @@ fn local_history_only_hashes_the_track_and_keeps_its_exact_base_across_a_turn() 
     let start = a.1.find("1:1 - 2:1").unwrap();
     let ranges = [(start..start + 9, start..start + 11)];
     proof::probe::take_typed_bytes();
-    let EncodedPair {
-        forward,
-        inverse,
-        provisional,
-        ..
-    } = local_pair(
-        a,
-        b,
-        &ranges,
-        owner,
-        (&first, &third),
-        PairMode::WithProvisionalInverse,
-    )
-    .unwrap()
-    .unwrap();
-    assert!(forward.starts_with(LOCAL_HEADER) && is_delta(&inverse));
+    let EncodedEdit { bytes: forward, .. } = local_edit(a, b, &ranges, owner, (&first, &third))
+        .unwrap()
+        .unwrap();
+    assert!(forward.starts_with(LOCAL_REVERSIBLE_HEADER));
     assert_eq!(
         take_proof_work(),
         (
@@ -152,12 +138,6 @@ fn local_history_only_hashes_the_track_and_keeps_its_exact_base_across_a_turn() 
             );
         }
     }
-    let expected_provisional = local_inverse(b, a, &ranges, owner, (&third, &first))
-        .unwrap()
-        .unwrap();
-    assert_eq!(proof::probe::take_typed_bytes(), typed_bytes);
-    assert_eq!(provisional.as_ref(), Some(&expected_provisional));
-    assert_eq!(describe(&expected_provisional).unwrap().changes, []);
     let unproven = OwnedEditSession::open(last.text(), Default::default()).unwrap();
     assert!(
         first
@@ -168,19 +148,31 @@ fn local_history_only_hashes_the_track_and_keeps_its_exact_base_across_a_turn() 
     let (mut typed, mut text) = (a.0.clone(), a.1.to_owned());
     proof::probe::take_typed_bytes();
     let mut cached = Some(first);
-    let applied = apply_cached(&forward, &mut typed, &mut text, &mut cached)
-        .unwrap()
-        .unwrap();
+    let applied = apply_cached(
+        &forward,
+        Direction::Forward,
+        &mut typed,
+        &mut text,
+        &mut cached,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(applied.owner, owner);
     assert_eq!(applied.ranges, ranges);
     assert_eq!(applied.placement_slot, Some(0));
     assert_eq!((typed.clone(), text.as_str()), (b.0.clone(), b.1));
-    let restored = apply_cached(&inverse, &mut typed, &mut text, &mut cached)
-        .unwrap()
-        .unwrap();
+    let restored = apply_cached(
+        &forward,
+        Direction::Reverse,
+        &mut typed,
+        &mut text,
+        &mut cached,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(
         restored.ranges,
-        [(ranges[0].1.clone(), ranges[0].0.clone())]
+        [(applied.ranges[0].1.clone(), applied.ranges[0].0.clone())]
     );
     assert_eq!(restored.placement_slot, Some(0));
     assert_eq!((typed, text.as_str()), (a.0.clone(), a.1));
@@ -383,16 +375,9 @@ fn assert_isolation_history(
     let b = (new.project(), new.text());
     take_proof_work();
     proof::probe::take_typed_bytes();
-    let pair = isolation_pair(
-        a,
-        b,
-        &ranges,
-        edit,
-        (before, after),
-        PairMode::WithProvisionalInverse,
-    )
-    .unwrap()
-    .unwrap();
+    let pair = isolation_edit(a, b, &ranges, edit, (before, after))
+        .unwrap()
+        .unwrap();
     assert_eq!(take_proof_work(), (0, 0));
     let first_clip = a.0.clips.len();
     let typed = serde_json::to_vec(&a.0.tracks[edit.row]).unwrap().len()
@@ -400,30 +385,42 @@ fn assert_isolation_history(
         + serde_json::to_vec(&a.0.clips[first_clip..]).unwrap().len()
         + serde_json::to_vec(&b.0.clips[first_clip..]).unwrap().len();
     assert_eq!(proof::probe::take_typed_bytes(), typed);
-    let record = decode(&pair.forward).unwrap();
+    let record = reversible::decode::<ProjectEdit>(&pair.bytes, reversible::HEADER)
+        .unwrap()
+        .orient(Direction::Forward, a.0, a.1, Some(before), None)
+        .unwrap();
     assert!(record.isolation.is_some_and(|shape| shape.append));
     assert_eq!(record.text.len(), 2);
     assert_eq!(record.text[0].insert, b.1[new_row]);
     assert_eq!(record.text[1].insert, b.1[edit.append_at..]);
-    assert_eq!(
-        describe(pair.provisional.as_ref().unwrap())
-            .unwrap()
-            .changes,
-        []
-    );
-
-    let mut corrupted = decode(&pair.forward).unwrap();
+    let mut corrupted = reversible::decode::<ProjectEdit>(&pair.bytes, reversible::HEADER)
+        .unwrap()
+        .orient(Direction::Forward, a.0, a.1, Some(before), None)
+        .unwrap();
     corrupted.to[0] ^= 1;
     let bad = encode(&corrupted).unwrap();
     let (mut project, mut source, mut cache) = (a.0.clone(), a.1.to_owned(), Some(before.clone()));
     assert!(matches!(
-        apply_cached(&bad, &mut project, &mut source, &mut cache),
+        apply_cached(
+            &bad,
+            Direction::Forward,
+            &mut project,
+            &mut source,
+            &mut cache
+        ),
         Err(ReplayError::Invalid(_))
     ));
     assert_eq!((&project, source.as_str()), a);
     assert_eq!(cache.as_ref().unwrap().source_key(), before.source_key());
     take_proof_work();
-    apply_cached(&pair.forward, &mut project, &mut source, &mut cache).unwrap();
+    apply_cached(
+        &pair.bytes,
+        Direction::Forward,
+        &mut project,
+        &mut source,
+        &mut cache,
+    )
+    .unwrap();
     let (bytes, owners) = take_proof_work();
     assert_eq!(owners, 1 + edit.added_clips);
     assert!(bytes <= after.range(owner).unwrap().len() + b.1.len() - edit.append_at + 80);
@@ -441,7 +438,14 @@ fn assert_isolation_history(
         );
     }
 
-    apply_cached(&pair.inverse, &mut project, &mut source, &mut cache).unwrap();
+    apply_cached(
+        &pair.bytes,
+        Direction::Reverse,
+        &mut project,
+        &mut source,
+        &mut cache,
+    )
+    .unwrap();
     let (bytes, owners) = take_proof_work();
     assert_eq!(owners, 1);
     assert!(bytes <= old_row.len() + 80);
@@ -458,7 +462,6 @@ fn assert_isolation_history(
             before.named_definition(a.0, &clip.name)
         );
     }
-    verify_result(&pair.inverse, &project, &source).unwrap();
 }
 
 #[test]
@@ -470,16 +473,25 @@ fn cold_scoped_replay_and_legacy_replay_reject_corrupted_endpoints() {
     let owner = EditOwner::Clip(0);
     let first = Proof::new(a.0, &initial).unwrap();
     let second = first.revise(b.0, &initial, &next, owner).unwrap();
-    let EncodedPair { forward: local, .. } =
-        local_pair(a, b, &ranges, owner, (&first, &second), PairMode::Journal)
-            .unwrap()
-            .unwrap();
-    let EncodedPair {
-        forward: legacy, ..
-    } = pair_with_ranges(a, b, &ranges, PairMode::Journal).unwrap();
+    let EncodedEdit { bytes: local, .. } = local_edit(a, b, &ranges, owner, (&first, &second))
+        .unwrap()
+        .unwrap();
+    let legacy = encode(&Delta {
+        from: stamp(a.0, a.1),
+        to: stamp(b.0, b.1),
+        text: ranges
+            .iter()
+            .map(|(old, new)| TextEdit::from_ranges(old.clone(), new.clone(), b.1))
+            .collect(),
+        project: ProjectEdit::between(a.0, b.0),
+        description: super::super::changes(a.0, b.0),
+        scope: None,
+        isolation: None,
+    })
+    .unwrap();
     let mut live = a.0.clone();
     let mut cache = Some(first.clone());
-    let (_, replay) = apply_local(&local, &mut live, a.1, &mut cache)
+    let (_, replay) = apply_local(&local, Direction::Forward, &mut live, a.1, &mut cache)
         .unwrap()
         .unwrap();
     let attached = first
@@ -530,18 +542,33 @@ fn cold_scoped_replay_and_legacy_replay_reject_corrupted_endpoints() {
         assert!(verify_result(bytes, b.0, &b.1.replace("exact tail", "other tail")).is_err());
     }
 
-    let mut bad = decode_local(&local).unwrap();
+    let mut bad = read_local(&local, Direction::Forward, a.0, a.1, &first).unwrap();
     bad.text[0].insert = "E4 q".into();
     let malformed = encode_version(LOCAL_HEADER, &bad).unwrap();
     let (mut typed, mut text) = (a.0.clone(), a.1.to_owned());
     let mut cached = Some(first);
-    assert!(apply_cached(&malformed, &mut typed, &mut text, &mut cached).is_err());
+    assert!(
+        apply_cached(
+            &malformed,
+            Direction::Forward,
+            &mut typed,
+            &mut text,
+            &mut cached
+        )
+        .is_err()
+    );
     assert_eq!((&typed, text.as_str()), a);
     assert!(cached.is_some());
     assert!(
-        apply_cached(&legacy, &mut typed, &mut text, &mut cached)
-            .unwrap()
-            .is_none()
+        apply_cached(
+            &legacy,
+            Direction::Forward,
+            &mut typed,
+            &mut text,
+            &mut cached
+        )
+        .unwrap()
+        .is_none()
     );
     assert!(cached.is_none());
     assert_eq!((&typed, text.as_str()), b);
@@ -561,13 +588,12 @@ fn scoped_history_rejects_typed_owner_corruption_even_when_source_and_ids_match(
     let owner = EditOwner::Track(0);
     let first = Proof::new(old, &initial).unwrap();
     let second = first.revise(new, &initial, &next, owner).unwrap();
-    let EncodedPair { forward, .. } = local_pair(
+    let EncodedEdit { bytes: forward, .. } = local_edit(
         (old, initial.text()),
         (new, next.text()),
         &ranges,
         owner,
         (&first, &second),
-        PairMode::Journal,
     )
     .unwrap()
     .unwrap();
@@ -576,25 +602,47 @@ fn scoped_history_rejects_typed_owner_corruption_even_when_source_and_ids_match(
     typed.tracks[0].make_mut().placements[0].trim = Some(Level::Db(0.0));
     assert_eq!(&typed, old);
     let mut text = initial.text().to_owned();
-    let mut cache = Some(first);
+    let mut cache = Some(first.clone());
     assert_eq!(
-        apply_cached(&forward, &mut typed, &mut text, &mut cache)
-            .unwrap_err()
-            .to_string(),
+        apply_cached(
+            &forward,
+            Direction::Forward,
+            &mut typed,
+            &mut text,
+            &mut cache
+        )
+        .unwrap_err()
+        .to_string(),
         "Clip history base changed"
     );
 
     let mut disguised = new.clone();
     disguised.tracks[0].make_mut().name = "altered".into();
-    let mut patch = decode_local(&forward).unwrap();
+    let mut patch = read_local(&forward, Direction::Forward, old, initial.text(), &first).unwrap();
     patch.project = LocalEdit::between(old, &disguised, owner).unwrap();
     let malformed = encode_version(LOCAL_HEADER, &patch).unwrap();
     let mut typed = old.clone();
-    assert!(apply_cached(&malformed, &mut typed, &mut text, &mut cache).is_err());
+    assert!(
+        apply_cached(
+            &malformed,
+            Direction::Forward,
+            &mut typed,
+            &mut text,
+            &mut cache
+        )
+        .is_err()
+    );
     assert_eq!((&typed, text.as_str()), (old, initial.text()));
     assert!(verify_result(&forward, &disguised, next.text()).is_err());
 
-    apply_cached(&forward, &mut typed, &mut text, &mut cache).unwrap();
+    apply_cached(
+        &forward,
+        Direction::Forward,
+        &mut typed,
+        &mut text,
+        &mut cache,
+    )
+    .unwrap();
     assert_eq!((&typed, text.as_str()), (new, next.text()));
 }
 
@@ -606,23 +654,23 @@ fn scoped_placement_history_restores_signed_zero() {
     let owner = EditOwner::Track(0);
     let first = Proof::new(old.project(), &old).unwrap();
     let second = first.revise(new.project(), &old, &new, owner).unwrap();
-    let EncodedPair {
-        forward, inverse, ..
-    } = local_pair(
+    let EncodedEdit { bytes: forward, .. } = local_edit(
         (old.project(), old.text()),
         (new.project(), new.text()),
         &ranges,
         owner,
         (&first, &second),
-        PairMode::Journal,
     )
     .unwrap()
     .unwrap();
     let mut typed = old.project().clone();
     let mut source = old.text().to_owned();
     let mut cache = Some(first);
-    for (bytes, negative, text) in [(&forward, false, new.text()), (&inverse, true, old.text())] {
-        apply_cached(bytes, &mut typed, &mut source, &mut cache).unwrap();
+    for (direction, negative, text) in [
+        (Direction::Forward, false, new.text()),
+        (Direction::Reverse, true, old.text()),
+    ] {
+        apply_cached(&forward, direction, &mut typed, &mut source, &mut cache).unwrap();
         assert_eq!(source, text);
         assert!(matches!(
             typed.tracks[0].placements[0].trim,
@@ -648,23 +696,20 @@ fn check_clip_mix_history(definition: &str, pan: impl Fn(&InstrumentClip) -> f64
     let owner = EditOwner::Clip(0);
     let first = Proof::new(old.project(), &old).unwrap();
     let second = first.revise(new.project(), &old, &new, owner).unwrap();
-    let EncodedPair {
-        forward, inverse, ..
-    } = local_pair(
+    let EncodedEdit { bytes: forward, .. } = local_edit(
         (old.project(), old.text()),
         (new.project(), new.text()),
         &ranges,
         owner,
         (&first, &second),
-        PairMode::Journal,
     )
     .unwrap()
     .unwrap();
     let mut typed = old.project().clone();
     let mut source = old.text().to_owned();
     let mut cache = Some(first);
-    for (bytes, expected) in [(&forward, &new), (&inverse, &old)] {
-        apply_cached(bytes, &mut typed, &mut source, &mut cache).unwrap();
+    for (direction, expected) in [(Direction::Forward, &new), (Direction::Reverse, &old)] {
+        apply_cached(&forward, direction, &mut typed, &mut source, &mut cache).unwrap();
         assert_eq!(source, expected.text());
         assert_eq!(pan_sign(&typed), pan_sign(expected.project()));
     }
@@ -734,29 +779,12 @@ fn cross_track_history_reuses_intervening_declarations_in_both_directions() {
         assert_eq!(take_proof_work(), (source_size(&next), 2));
         assert!(original.same_except(&next, owner));
         assert!(!original.same_except(&next, EditOwner::Track(2)));
-        let EncodedPair {
-            forward,
-            inverse,
-            provisional,
-            ..
-        } = local_pair(
-            b,
-            a,
-            &ranges,
-            owner,
-            (&original, &next),
-            PairMode::WithProvisionalInverse,
-        )
-        .unwrap()
-        .unwrap();
-        let rollback = local_inverse(a, b, &ranges, owner, (&next, &original))
-            .unwrap()
-            .unwrap();
-        assert_eq!(provisional.as_ref(), Some(&rollback));
-        assert_eq!(describe(&rollback).unwrap().changes, []);
+        let EncodedEdit { bytes: forward, .. } =
+            local_edit(b, a, &ranges, owner, (&original, &next))
+                .unwrap()
+                .unwrap();
         assert_eq!(describe(&forward).unwrap(), super::super::changes(b.0, a.0));
-        assert_eq!(describe(&inverse).unwrap(), super::super::changes(a.0, b.0));
-        let wire = decode_local(&forward).unwrap();
+        let wire = read_local(&forward, Direction::Forward, b.0, b.1, &original).unwrap();
         assert_eq!(wire.text.len(), 2);
         assert_eq!(wire.project.first_source_edits(), Some(1));
         assert!(
@@ -783,25 +811,45 @@ fn cross_track_history_reuses_intervening_declarations_in_both_directions() {
         corrupt.project = LocalEdit::between_with_split(b.0, a.0, owner, Some(0)).unwrap();
         let bad = encode_version(LOCAL_HEADER, &corrupt).unwrap();
         let (mut typed, mut text, mut cache) = (b.0.clone(), b.1.to_owned(), Some(original));
-        assert!(apply_cached(&bad, &mut typed, &mut text, &mut cache).is_err());
+        assert!(apply_cached(&bad, Direction::Forward, &mut typed, &mut text, &mut cache).is_err());
         assert_eq!((&typed, text.as_str()), b);
         take_proof_work();
-        let applied = apply_cached(&forward, &mut typed, &mut text, &mut cache)
-            .unwrap()
-            .unwrap();
+        let applied = apply_cached(
+            &forward,
+            Direction::Forward,
+            &mut typed,
+            &mut text,
+            &mut cache,
+        )
+        .unwrap()
+        .unwrap();
         assert!(matches!(applied.owner, EditOwner::Tracks(0, 2)));
         assert_eq!(applied.ranges, ranges);
         assert!(applied.placement_slot.is_none());
         assert_eq!((&typed, text.as_str()), a);
         verify_result(&forward, &typed, &text).unwrap();
         take_proof_work();
-        apply_cached(&inverse, &mut typed, &mut text, &mut cache).unwrap();
+        apply_cached(
+            &forward,
+            Direction::Reverse,
+            &mut typed,
+            &mut text,
+            &mut cache,
+        )
+        .unwrap();
         assert_eq!((&typed, text.as_str()), b);
         let restored = cache.as_ref().unwrap();
         assert_eq!(take_proof_work(), (source_size(restored), 2));
         description(restored, b.0);
         apply(&forward, &mut typed, &mut text).unwrap();
-        apply(&rollback, &mut typed, &mut text).unwrap();
+        apply_cached(
+            &forward,
+            Direction::Reverse,
+            &mut typed,
+            &mut text,
+            &mut None,
+        )
+        .unwrap();
         assert_eq!((&typed, text.as_str()), b);
     }
 }
@@ -823,27 +871,19 @@ fn scoped_distant_edits_materialize_only_the_replacement_owner() {
     let revised = original.revise(after.0, &initial, &next, owner).unwrap();
     let ranges = source_edits(before.1, after.1);
     assert!(ranges.len() >= 2);
-    let EncodedPair {
-        forward, inverse, ..
-    } = local_pair(
-        before,
-        after,
-        &ranges,
-        owner,
-        (&original, &revised),
-        PairMode::Journal,
-    )
-    .unwrap()
-    .unwrap();
+    let EncodedEdit { bytes: forward, .. } =
+        local_edit(before, after, &ranges, owner, (&original, &revised))
+            .unwrap()
+            .unwrap();
     let (mut typed, mut text) = (before.0.clone(), before.1.to_owned());
     let mut cached = Some(original.clone());
 
     FRAGMENT_BYTES.set(0);
-    let mut bad = decode_local(&forward).unwrap();
+    let mut bad = read_local(&forward, Direction::Forward, before.0, before.1, &original).unwrap();
     bad.text[0].start = before.1.find("old 🎸").unwrap() + "old ".len() + 1;
     assert!(check_local_delta(bad, &typed, &text, &original, false).is_err());
 
-    let mut bad = decode_local(&forward).unwrap();
+    let mut bad = read_local(&forward, Direction::Forward, before.0, before.1, &original).unwrap();
     bad.text.resize_with(MAX_TEXT_EDITS + 1, || TextEdit {
         start: 0,
         removed: 0,
@@ -854,24 +894,43 @@ fn scoped_distant_edits_materialize_only_the_replacement_owner() {
     let mut stale = typed.clone();
     stale.clips[0].make_mut().color = Some("blue".into());
     assert_eq!(
-        apply_cached(&forward, &mut stale, &mut text, &mut cached)
-            .unwrap_err()
-            .to_string(),
+        apply_cached(
+            &forward,
+            Direction::Forward,
+            &mut stale,
+            &mut text,
+            &mut cached
+        )
+        .unwrap_err()
+        .to_string(),
         "Clip history base changed"
     );
     assert_eq!(text, before.1);
     assert_eq!(FRAGMENT_BYTES.replace(0), 0);
 
-    let hint = apply_cached(&forward, &mut typed, &mut text, &mut cached)
-        .unwrap()
-        .unwrap();
+    let hint = apply_cached(
+        &forward,
+        Direction::Forward,
+        &mut typed,
+        &mut text,
+        &mut cached,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(hint.ranges, ranges);
     assert_eq!((&typed, text.as_str()), after);
     assert_eq!(
         FRAGMENT_BYTES.replace(0),
         revised.range(owner).unwrap().len()
     );
-    apply_cached(&inverse, &mut typed, &mut text, &mut cached).unwrap();
+    apply_cached(
+        &forward,
+        Direction::Reverse,
+        &mut typed,
+        &mut text,
+        &mut cached,
+    )
+    .unwrap();
     assert_eq!((&typed, text.as_str()), before);
     assert_eq!(
         FRAGMENT_BYTES.replace(0),
@@ -894,24 +953,16 @@ fn scoped_placement_history_reuses_the_referenced_definition() {
     let revised = original.revise(after.0, &initial, &reader, owner).unwrap();
 
     subtrees::take_inline_body_comparisons();
-    let EncodedPair {
-        forward, inverse, ..
-    } = local_pair(
-        before,
-        after,
-        &ranges,
-        owner,
-        (&original, &revised),
-        PairMode::Journal,
-    )
-    .unwrap()
-    .unwrap();
+    let EncodedEdit { bytes: forward, .. } =
+        local_edit(before, after, &ranges, owner, (&original, &revised))
+            .unwrap()
+            .unwrap();
     assert_eq!(subtrees::take_inline_body_comparisons(), 0);
 
     let (mut typed, mut text) = (before.0.clone(), before.1.to_owned());
     let mut cached = Some(original);
-    for (bytes, expected) in [(&forward, after), (&inverse, before)] {
-        let hint = apply_cached(bytes, &mut typed, &mut text, &mut cached)
+    for (direction, expected) in [(Direction::Forward, after), (Direction::Reverse, before)] {
+        let hint = apply_cached(&forward, direction, &mut typed, &mut text, &mut cached)
             .unwrap()
             .unwrap();
         assert_eq!(hint.placement_slot, Some(0));
@@ -942,25 +993,19 @@ fn scoped_automation_history_compares_each_anchor_once_per_direction() {
         let revised = original.revise(after.0, &initial, &next, owner).unwrap();
 
         subtrees::take_point_comparisons();
-        let EncodedPair {
-            forward, inverse, ..
-        } = local_pair(
-            before,
-            after,
-            &ranges,
-            owner,
-            (&original, &revised),
-            PairMode::Journal,
-        )
-        .unwrap()
-        .unwrap();
+        let EncodedEdit { bytes: forward, .. } =
+            local_edit(before, after, &ranges, owner, (&original, &revised))
+                .unwrap()
+                .unwrap();
         assert_eq!(subtrees::take_point_comparisons(), 2 * COUNT);
-        assert!(forward.len() < 2_048 && inverse.len() < 2_048);
+        assert!(forward.len() < 2_048);
 
         let (mut typed, mut text) = (before.0.clone(), before.1.to_owned());
         let mut cached = Some(original.clone());
-        for (bytes, (expected, source)) in [(&forward, after), (&inverse, before)] {
-            apply_cached(bytes, &mut typed, &mut text, &mut cached).unwrap();
+        for (direction, (expected, source)) in
+            [(Direction::Forward, after), (Direction::Reverse, before)]
+        {
+            apply_cached(&forward, direction, &mut typed, &mut text, &mut cached).unwrap();
             assert_eq!(text, source);
             // Ordinary equality folds negative zero. Compare the actual typed wire.
             assert_eq!(

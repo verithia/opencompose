@@ -200,13 +200,19 @@ impl Request {
 }
 
 /// Execute a decoded audio-analysis request.
-fn execute(request: Request, cancel: Option<&AtomicBool>) -> Result<Value, ToolError> {
+fn execute(
+    request: Request,
+    cancel: Option<&AtomicBool>,
+    retained: bool,
+) -> Result<Value, ToolError> {
     match request {
         Request::Analyze(args) => {
             crate::agent_api::audio_analyze_request(args, cancel).map_err(Into::into)
         }
         Request::Notes(args) => crate::agent_api::analyze_notes_request(args).map_err(Into::into),
-        Request::Compare(args) => crate::agent_api::audio_compare_cancellable_request(args, cancel),
+        Request::Compare(args) => {
+            crate::agent_api::audio_compare_cancellable_request(args, cancel, retained)
+        }
     }
 }
 
@@ -223,6 +229,19 @@ pub(crate) fn dispatch_cancellable(
     execute(
         Request::decode(id, value).map_err(|error| error.to_string())?,
         cancel,
+        false,
+    )
+}
+
+pub(crate) fn dispatch_retained(
+    id: ToolId,
+    value: &Value,
+    cancel: &AtomicBool,
+) -> Result<Value, ToolError> {
+    execute(
+        Request::decode(id, value).map_err(|error| error.to_string())?,
+        Some(cancel),
+        true,
     )
 }
 

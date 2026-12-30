@@ -62,10 +62,13 @@ enum Action {
     /// Pass the arguments object on standard input or in --file.
     Call {
         tool: String,
+        /// Optional activity title. Use one line of plain text up to 160 characters.
+        #[arg(long)]
+        description: Option<String>,
         #[command(flatten)]
         input: Input,
     },
-    /// Supply a JSON array of {tool,args} edits, each with the base expected_revision.
+    /// Supply a JSON array of {tool,args,description?} edits, each with the base expected_revision in args.
     Batch {
         #[command(flatten)]
         input: Input,
@@ -138,6 +141,14 @@ impl Input {
         };
         serde_json::from_slice(&bytes).map_err(|_| "invalid_json")
     }
+}
+
+fn single_call(tool: String, args: Value, description: Option<String>) -> Value {
+    let mut call = json!({"tool":tool,"args":args});
+    if let Some(description) = description {
+        call["description"] = json!(description);
+    }
+    call
 }
 
 #[derive(Deserialize)]
@@ -442,8 +453,13 @@ impl Session {
             Action::Recent => json!({"action":"recent"}),
             Action::Tools => json!({"action":"tools"}),
             Action::Schema { tool } => json!({"action":"schema","tool":tool}),
-            Action::Call { tool, input } => {
-                json!({"action":"invoke","id":input.id,"calls":[{"tool":tool,"args":input.value()?}]})
+            Action::Call {
+                tool,
+                description,
+                input,
+            } => {
+                let call = single_call(tool, input.value()?, description);
+                json!({"action":"invoke","id":input.id,"calls":[call]})
             }
             Action::Batch { input } => {
                 json!({"action":"invoke","id":input.id,"batch":true,"calls":input.value()?})
@@ -639,6 +655,33 @@ mod tests {
     use super::*;
     use clap::Parser;
     use std::net::TcpListener;
+
+    #[test]
+    fn external_description_is_forwarded_as_optional_call_metadata() {
+        let args = json!({"view":"summary"});
+        for extra in [vec![], vec!["--description", "Inspect the chorus"]] {
+            let description = extra.get(1).copied();
+            let mut command = vec!["ocp", "session", "call", "project_get", "--id", "summary"];
+            command.extend(extra);
+            let crate::Commands::Session(session) =
+                crate::Cli::try_parse_from(command).unwrap().command
+            else {
+                panic!("expected session command")
+            };
+            let Action::Call {
+                tool,
+                description: supplied,
+                ..
+            } = session.command
+            else {
+                panic!("expected call command")
+            };
+            let wire = single_call(tool, args.clone(), supplied);
+            assert_eq!(wire["tool"], "project_get");
+            assert_eq!(wire["args"], args);
+            assert_eq!(wire.get("description").and_then(Value::as_str), description);
+        }
+    }
 
     #[test]
     fn local_session_failures_explain_input_and_startup_errors() {

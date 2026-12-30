@@ -2373,8 +2373,8 @@ fn stage_window_filtered<'a>(
                 Some(name) => vec![name.to_owned()],
                 None => signal_taps.iter().map(|tap| tap.node.clone()).collect(),
             };
-            let (mut rendered, timing, tracks, mut captured) = cache
-                .render_synchronized_range_with_buses(
+            let (capture, dependencies) = if capture_clock {
+                let (capture, dependencies) = cache.render_synchronized_range_with_dependencies(
                     &project,
                     &soundfont_path,
                     sample_rate,
@@ -2382,6 +2382,21 @@ fn stage_window_filtered<'a>(
                     range,
                     &names,
                 )?;
+                (capture, Some(dependencies))
+            } else {
+                (
+                    cache.render_synchronized_range_with_buses(
+                        &project,
+                        &soundfont_path,
+                        sample_rate,
+                        &mut instances,
+                        range,
+                        &names,
+                    )?,
+                    None,
+                )
+            };
+            let (mut rendered, timing, tracks, mut captured) = capture;
             if captured.len() != names.len()
                 || captured
                     .iter()
@@ -2396,7 +2411,14 @@ fn stage_window_filtered<'a>(
                 (rendered, None)
             } else {
                 signals = captured;
-                (rendered, Some((timing, tracks)))
+                (
+                    rendered,
+                    Some((
+                        timing,
+                        tracks,
+                        dependencies.ok_or("Missing synchronized dependency facts")?,
+                    )),
+                )
             }
         } else {
             let render = if scratch_bytes.is_some() {
@@ -2425,7 +2447,7 @@ fn stage_window_filtered<'a>(
         evidence.as_ref(),
         plugins.rows.as_ref(),
     ) {
-        (true, Some((timing, tracks)), Some(evidence), Some(rows)) => {
+        (true, Some((timing, tracks, dependencies)), Some(evidence), Some(rows)) => {
             use crate::render_clock::{FrameSpan, RenderClock};
             let span = FrameSpan {
                 start_frame: start_sample,
@@ -2435,6 +2457,9 @@ fn stage_window_filtered<'a>(
             let sources = rows
                 .clock_sources(&tracks)
                 .ok_or("Missing synchronized row provenance")?;
+            let row_dependencies = rows
+                .clock_dependencies(&dependencies.tracks)
+                .ok_or("Missing synchronized row dependencies")?;
             Some(range_clock::ClockWriter::new(
                 RenderClock {
                     capture_id: crate::autosave::new_session_id(),
@@ -2462,6 +2487,9 @@ fn stage_window_filtered<'a>(
                     partial_render: !missing_sfz_samples.is_empty(),
                 },
                 sources,
+                dependencies.master,
+                row_dependencies,
+                dependencies.buses,
             ))
         }
         (false, None, _, _) => None,

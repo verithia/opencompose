@@ -1054,10 +1054,8 @@ fn empty_automation_window_accepts_ordered_inserts_and_mixed_edits_undo_exactly(
     );
     assert_eq!(read(&rig, "again", selector)["matched"], 2);
     for (id, expected) in [("undo1", mid), ("undo2", source)] {
-        assert_eq!(
-            rig.call(id, "undo", json!({"expected_revision":rig.revision()}))["ok"],
-            true
-        );
+        let reverted = rig.call(id, "undo", json!({"expected_revision": rig.revision()}));
+        assert_eq!(reverted["ok"], true, "{id}: {reverted}");
         assert_eq!(rig.source(), expected);
     }
 }
@@ -1691,4 +1689,114 @@ fn a_real_print_remains_recoverable_until_another_edit_discards_its_redo() {
     );
     assert_eq!(undo["ok"], true, "{undo}");
     assert_eq!(reopened.source(), source);
+}
+
+fn range_replace(page: &Value, selector: &str, dsl: &str) -> Value {
+    json!({
+        "op":"batch", "selector":"project",
+        "document_start":page["document_start"], "expected_revision":page["revision"],
+        "expected_content_epoch":page["content_epoch"],
+        "changes":[{"op":"replace", "selector":selector, "dsl":dsl, "event_base":page["event_base"]}]
+    })
+}
+
+#[test]
+fn scoped_dsl_replaces_one_reused_pass_and_round_trips_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = passage().replace('\n', "\r\n");
+    let original = original.trim_end_matches("\r\n");
+    fs::write(dir.path().join("Two voices Ω.ocp"), original).unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let selector = "placement(a).pass(2).instrument(voice).range(5:1,5:2)";
+    let before = read(&rig, "range-source", selector);
+    assert_eq!(before["matched"], 16);
+    let mut request = range_replace(&before, selector, "@0q [C4 G4] 8th v=75\n@1/2q A4 8th v=72");
+    let denied = rig.call("rewrite-denied", "edit", request.clone());
+    assert_eq!(denied["tool_code"], "clip.isolation_required", "{denied}");
+    request["changes"][0]["make_unique"] = json!(true);
+    request["dry_run"] = json!(true);
+    let dry = rig.call("rewrite-preview", "edit", request.clone());
+    assert_eq!(dry["ok"], true, "{dry}");
+    assert_eq!(dry["changed"], false, "{dry}");
+    assert_eq!(rig.source(), original);
+    assert_eq!(rig.revision(), before["revision"].as_u64().unwrap());
+
+    request["dry_run"] = json!(false);
+    let applied = rig.call("rewrite-apply", "edit", request.clone());
+    assert_eq!(applied["changed"], true, "{applied}");
+    assert_eq!(rig.call("rewrite-apply", "edit", request), applied);
+    let edited = rig.source();
+    assert!(
+        edited.contains("@0q [C4 G4] 1/2q v=75 // first chord"),
+        "{edited}"
+    );
+    assert!(edited.contains("@1/2q A4 1/2q v=72"));
+    assert!(edited.contains("@0q [C4 E4] q v=80 // first chord"));
+    assert!(edited.contains("name: b // unchanged"));
+    assert_eq!(edited.matches("// outside").count(), 2);
+    assert_eq!(
+        rig.call(
+            "rewrite-undo",
+            "undo",
+            json!({"expected_revision":rig.revision()})
+        )["changed"],
+        true
+    );
+    assert_eq!(rig.source(), original);
+    assert_eq!(
+        rig.call(
+            "rewrite-redo",
+            "redo",
+            json!({"expected_revision":rig.revision()})
+        )["changed"],
+        true
+    );
+    assert_eq!(rig.source(), edited);
+    drop(rig);
+    let fresh = Rig::new(dir.path(), true, None);
+    assert_eq!(fresh.source(), edited);
+}
+
+#[test]
+fn mixed_local_batch_rebases_disjoint_changes_and_refuses_intersections() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = passage() + "@clip lane | automation: master.vol, length: 4q\n  @0q 50%\n";
+    fs::write(dir.path().join("Two voices Ω.ocp"), &original).unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let first = "clip(line).instrument(voice).range(0q,1/16q)";
+    let last = "clip(line).instrument(voice).range(8q,9q)";
+    let lane = "clip(lane).range(0q,1q)";
+    let read_batch = |id: &str| {
+        let notes = read(&rig, &format!("{id}-notes"), first);
+        let points = read(&rig, &format!("{id}-points"), lane);
+        let mut args = range_replace(&notes, first, "@0q [C4 A4] 2q v=60");
+        args["changes"].as_array_mut().unwrap().push(json!({
+            "op":"transform_points", "selector":lane, "event_base":points["event_base"],
+            "changes":[{"op":"set_value","point_id":points["items"][0]["point_id"],"value":"35%"}]
+        }));
+        args
+    };
+    let pending = read_batch("initial");
+    let outside = read(&rig, "outside-base", last);
+    let independent = rig.call(
+        "outside",
+        "edit",
+        range_replace(&outside, last, "@8q D4 q v=88"),
+    );
+    assert_eq!(independent["changed"], true, "{independent}");
+    let merged = rig.call("merge-rewrites", "edit", pending);
+    assert_eq!(merged["changed"], true, "{merged}");
+    let edited = rig.source();
+    assert!(edited.contains("@0q [C4 A4] 2q v=60 // first chord"));
+    assert!(edited.contains("@8q D4 1q v=88 // outside"));
+    assert!(edited.contains("@0q 35%"));
+
+    let pending = read_batch("later");
+    let inside = read(&rig, "inside-base", first);
+    let intersecting = rig.call("inside", "edit", range_replace(&inside, first, "@0q D5 q"));
+    assert_eq!(intersecting["changed"], true, "{intersecting}");
+    let current = rig.source();
+    let refused = rig.call("reject-intersection", "edit", pending);
+    assert_eq!(refused["tool_code"], "clip.stale", "{refused}");
+    assert_eq!(rig.source(), current);
 }

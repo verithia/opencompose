@@ -37,6 +37,8 @@ mod midi_input;
 mod parallel;
 mod prepared;
 mod process_boundary;
+#[cfg(feature = "plugin-host")]
+pub(crate) mod range_dependencies;
 mod rewind;
 #[cfg(feature = "plugin-host")]
 mod sampler_master;

@@ -4,6 +4,7 @@ use crate::{
     edit_history::journal::{Journal, StoredEntry},
     state::{SourceEdit, UndoEdit, UndoEntry, UndoStack, fresh_entry_id},
 };
+pub(in crate::state) use delta::Direction;
 use delta::ScopedHint;
 use oc_dsl::{authored, source_map::SourceLimits};
 use std::{
@@ -22,9 +23,26 @@ pub(super) struct ClipTransition<'a> {
     pub(super) owner: Option<authored::EditOwner>,
 }
 
-pub(super) struct PreparedClipEntry {
-    pub(super) entry: UndoEntry,
-    pub(super) provisional: Option<Vec<u8>>,
+/// A reversible Clip row uses the forward slot on disk. Other history
+/// formats retain their own distinct inverse in the existing journal frame.
+pub(in crate::state) fn reverse_patch<'a>(forward: &'a [u8], inverse: &'a [u8]) -> &'a [u8] {
+    if entry_parts(forward).is_ok_and(|(patch, _)| delta::is_reversible(patch)) {
+        if inverse.is_empty() { forward } else { &[] }
+    } else {
+        inverse
+    }
+}
+
+pub(in crate::state) fn check_row_framing(forward: &[u8], inverse: &[u8]) -> std::io::Result<()> {
+    if entry_parts(forward).is_ok_and(|(patch, _)| delta::is_reversible(patch))
+        && !inverse.is_empty()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Unexpected inverse for a reversible clip history row",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn encode(project: &authored::Project, source: &str) -> Result<Vec<u8>, String> {
@@ -121,14 +139,21 @@ impl Replay {
         }
     }
 
-    fn apply(&mut self, bytes: &[u8]) -> Result<Option<ScopedHint>, String> {
-        match apply_cached(bytes, &mut self.project, &mut self.source, &mut self.proof) {
+    fn apply(&mut self, bytes: &[u8], direction: Direction) -> Result<Option<ScopedHint>, String> {
+        match apply_cached(
+            bytes,
+            direction,
+            &mut self.project,
+            &mut self.source,
+            &mut self.proof,
+        ) {
             Err(delta::ReplayError::BaseChanged) => {
                 let (project, source) = alternate_header(&self.project, &self.source)
                     .ok_or_else(|| delta::ReplayError::BaseChanged.to_string())?;
                 let mut alternate = Self::from_snapshot((project, source));
                 apply_cached(
                     bytes,
+                    direction,
                     &mut alternate.project,
                     &mut alternate.source,
                     &mut alternate.proof,
@@ -547,13 +572,14 @@ fn replay_copy(text: &str) -> String {
 
 pub(super) fn apply_step(
     bytes: &[u8],
+    direction: Direction,
     current: &ClipDocument,
     text: &str,
 ) -> Result<(Candidate, Option<authored::EditOwner>), String> {
     let mut project = current.project.clone();
     let mut proof = current.integrity().cloned();
     let (payload, _) = entry_parts(bytes)?;
-    match delta::apply_local(payload, &mut project, text, &mut proof) {
+    match delta::apply_local(payload, direction, &mut project, text, &mut proof) {
         Ok(Some((hint, parts))) => {
             let owner = hint.owner;
             let next = Candidate::replay_scoped(
@@ -573,7 +599,7 @@ pub(super) fn apply_step(
         source: replay_copy(text),
         proof,
     };
-    replay.apply(bytes)?;
+    replay.apply(bytes, direction)?;
     replay.retain_written_header(current.project.version.as_deref())?;
     Ok((
         prepare_step(current, text, replay.project, replay.source)?,
@@ -584,23 +610,25 @@ pub(super) fn apply_step(
 #[cfg(test)]
 pub(super) fn apply_history(
     bytes: &[u8],
+    direction: Direction,
     project: &mut authored::Project,
     source: &mut String,
 ) -> Result<(), String> {
-    apply_cached(bytes, project, source, &mut None)
+    apply_cached(bytes, direction, project, source, &mut None)
         .map(|_| ())
         .map_err(|error| error.to_string())
 }
 
 fn apply_cached(
     bytes: &[u8],
+    direction: Direction,
     project: &mut authored::Project,
     source: &mut String,
     proof: &mut Option<delta::Proof>,
 ) -> Result<Option<ScopedHint>, delta::ReplayError> {
     let (bytes, _) = entry_parts(bytes)?;
     if delta::is_delta(bytes) {
-        delta::apply_cached(bytes, project, source, proof)
+        delta::apply_cached(bytes, direction, project, source, proof)
     } else {
         (*project, *source) = decode_snapshot(bytes)?;
         *proof = None;
@@ -626,7 +654,12 @@ fn replay_journal(
                 .map_err(|error| error.to_string())?;
             for entry in rows.entries().rev() {
                 let entry = entry.map_err(|error| error.to_string())?;
-                replay.apply(&entry.inverse)?;
+                check_row_framing(&entry.forward, &entry.inverse)
+                    .map_err(|error| error.to_string())?;
+                replay.apply(
+                    reverse_patch(&entry.forward, &entry.inverse),
+                    Direction::Reverse,
+                )?;
             }
             end = start;
         }
@@ -639,7 +672,9 @@ fn replay_journal(
                 .map_err(|error| error.to_string())?;
             for entry in rows.entries() {
                 let entry = entry.map_err(|error| error.to_string())?;
-                replay.apply(&entry.forward)?;
+                check_row_framing(&entry.forward, &entry.inverse)
+                    .map_err(|error| error.to_string())?;
+                replay.apply(&entry.forward, Direction::Forward)?;
             }
             start = end;
         }
@@ -790,11 +825,13 @@ impl CollectedClip {
             .map_err(|error| error.to_string())?
             .number();
         let next = Candidate::with_saved_header(project, source, version)?.into_prepared()?;
-        let (forward, inverse) = delta::pair(before, (&next.document.project, &next.source))?;
+        let after = (&next.document.project, next.source.as_str());
+        let patch =
+            delta::edit_with_ranges(before, after, &delta::source_edits(before.1, after.1), None)?;
         let edit = UndoEdit::new("Collect OpenSynth patches", crate::state::UndoScope::Preset);
         Ok(Self {
             next,
-            entry: UndoEntry::from_clip_edit(edit, forward, inverse),
+            entry: UndoEntry::from_clip_edit(edit, patch.bytes, Vec::new()),
         })
     }
 
@@ -898,17 +935,14 @@ impl UndoStack {
                 owner,
             },
             edit,
-            delta::PairMode::Journal,
         )
-        .map(|prepared| prepared.entry)
     }
 
     pub(super) fn prepare_clip_entry(
         &self,
         transition: ClipTransition<'_>,
         edit: UndoEdit,
-        mode: delta::PairMode,
-    ) -> Result<PreparedClipEntry, String> {
+    ) -> Result<UndoEntry, String> {
         #[cfg(test)]
         if self.fail_encode {
             return Err("History encoding failed".into());
@@ -923,24 +957,25 @@ impl UndoStack {
         let owner = owner.or_else(|| after.0.local_edit_from(before.0).map(|(owner, _)| owner));
         let local = owner.and_then(|owner| {
             let proofs = (before.0.integrity()?, after.0.integrity()?);
-            delta::local_pair(old, new, ranges, owner, proofs, mode)
+            delta::local_edit(old, new, ranges, owner, proofs)
         });
         let isolation = || {
             let (shape, _) = after.0.isolation_edit_from(before.0)?;
             let proofs = (before.0.integrity()?, after.0.integrity()?);
-            delta::isolation_pair(old, new, ranges, shape, proofs, mode)
+            delta::isolation_edit(old, new, ranges, shape, proofs)
         };
-        let delta::EncodedPair {
-            forward,
-            inverse,
-            provisional,
-            samples,
-        } = local
-            .or_else(isolation)
-            .unwrap_or_else(|| delta::pair_with_ranges(old, new, ranges, mode))?;
-        let mut entry = UndoEntry::from_clip_edit(edit, forward, inverse);
+        let delta::EncodedEdit { bytes, samples } =
+            local.or_else(isolation).unwrap_or_else(|| {
+                let readers = before
+                    .0
+                    .integrity()
+                    .and_then(delta::Proof::reader)
+                    .zip(after.0.integrity().and_then(delta::Proof::reader));
+                delta::edit_with_ranges(old, new, ranges, readers)
+            })?;
+        let mut entry = UndoEntry::from_clip_edit(edit, bytes, Vec::new());
         entry.samples = samples;
-        Ok(PreparedClipEntry { entry, provisional })
+        Ok(entry)
     }
 
     pub(in crate::state) fn push_clip_entry(&mut self, entry: UndoEntry) {
@@ -952,12 +987,13 @@ impl UndoStack {
     }
 
     pub(crate) fn clip_predecessor(&self, current: &ClipDocument, text: &str) -> Option<Vec<u8>> {
-        let bytes = &self.undo.last()?.inverse;
+        let entry = self.undo.last()?;
+        let bytes = reverse_patch(&entry.forward, &entry.inverse);
         if bytes.starts_with(HEADER) {
-            return Some(bytes.clone());
+            return Some(bytes.to_vec());
         }
         let mut replay = Replay::live(current, text);
-        replay.apply(bytes).ok()?;
+        replay.apply(bytes, Direction::Reverse).ok()?;
         encode(&replay.project, &replay.source).ok()
     }
 
@@ -1016,7 +1052,17 @@ impl UndoStack {
                 self.redo.last()
             }
             .ok_or("No such history step")?;
-            let (candidate, _) = apply_step(&entry.inverse, current, text)?;
+            let (bytes, direction) = if level < applied {
+                (
+                    reverse_patch(&entry.forward, &entry.inverse),
+                    Direction::Reverse,
+                )
+            } else {
+                check_row_framing(&entry.inverse, &entry.forward)
+                    .map_err(|error| error.to_string())?;
+                (entry.inverse.as_slice(), Direction::Forward)
+            };
+            let (candidate, _) = apply_step(bytes, direction, current, text)?;
             candidate.check_retained_score(current)?;
             self.move_cursor(local);
             return Ok(candidate);
@@ -1024,8 +1070,8 @@ impl UndoStack {
         let mut replay = live();
         let mut hint = None;
         let mut first = true;
-        let mut apply = |bytes: &[u8]| {
-            let next = replay.apply(bytes)?;
+        let mut apply = |bytes: &[u8], direction| {
+            let next = replay.apply(bytes, direction)?;
             hint = if first {
                 next
             } else {
@@ -1037,12 +1083,17 @@ impl UndoStack {
         };
         if level < applied {
             for entry in self.undo[local..].iter().rev() {
-                apply(&entry.inverse)?;
+                apply(
+                    reverse_patch(&entry.forward, &entry.inverse),
+                    Direction::Reverse,
+                )?;
             }
         } else {
             for entry in self.redo.iter().rev().take(level - applied) {
+                check_row_framing(&entry.inverse, &entry.forward)
+                    .map_err(|error| error.to_string())?;
                 // The in-memory redo side stores the two directions swapped.
-                apply(&entry.inverse)?;
+                apply(&entry.inverse, Direction::Forward)?;
             }
         }
         replay.retain_written_header(current.project.version.as_deref())?;
@@ -1094,22 +1145,19 @@ fn verified_scoped_checkpoint_reuses_pull_forward_proof() {
         let replaced = start..start + replacement.len();
         let b = a.refresh_splice(replaced.clone(), replacement).unwrap();
         let next = proof.revise(b.project(), a, &b, owner).unwrap();
-        let delta::EncodedPair {
-            forward, inverse, ..
-        } = delta::local_pair(
+        let delta::EncodedEdit { bytes, .. } = delta::local_edit(
             (a.project(), a.text()),
             (b.project(), b.text()),
             &[(replaced.clone(), replaced)],
             owner,
             (proof, &next),
-            delta::PairMode::Journal,
         )
         .unwrap()
         .unwrap();
-        (b, next, forward, inverse)
+        (b, next, bytes)
     };
-    let (anchor, base, forward, _) = step(&reader, &proof, "[2 - 3]");
-    let (tip, tip_proof, forward_rest, backward_rest) = step(&anchor, &base, "[4 - 5]");
+    let (anchor, base, forward) = step(&reader, &proof, "[2 - 3]");
+    let (tip, tip_proof, rest) = step(&anchor, &base, "[4 - 5]");
     let bytes = with_checkpoint(&forward, anchor.project(), anchor.text()).unwrap();
     assert_eq!(window_patch(bytes.clone()), forward);
     assert!(entry_changes(&bytes, &[]).is_some());
@@ -1118,12 +1166,12 @@ fn verified_scoped_checkpoint_reuses_pull_forward_proof() {
     assert!(read_entry_checkpoint(&invalid).is_err());
 
     delta::take_proof_work();
-    replay.apply(&forward_rest).unwrap();
+    replay.apply(&rest, Direction::Forward).unwrap();
     assert_eq!(
         (&replay.project, replay.source.as_str()),
         (tip.project(), tip.text())
     );
-    replay.apply(&backward_rest).unwrap();
+    replay.apply(&rest, Direction::Reverse).unwrap();
     assert_eq!(
         (&replay.project, replay.source.as_str()),
         (anchor.project(), anchor.text())

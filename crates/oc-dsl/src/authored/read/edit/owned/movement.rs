@@ -203,8 +203,11 @@ impl OwnedEditSession {
         // Reserve for both lengths so the private removal buffer can become
         // the final source without reallocating the retained text.
         let intermediate = self.refresh_part(removed, remainder, Some(left), final_len)?;
-        let mut next =
-            intermediate.refresh_in_place(new_range(insert_at, inserted.len())?, content, right)?;
+        let mut next = intermediate.refresh_in_place(
+            new_range(insert_at, inserted.len())?,
+            content,
+            Some(right),
+        )?;
         let slots = track_move_slots(self.project(), next.project(), a, b)?;
         if slots != (from, to) {
             return None;

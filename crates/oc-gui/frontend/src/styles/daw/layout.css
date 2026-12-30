@@ -28,6 +28,7 @@
 
 .daw-main {
   flex: 1;
+  container: daw-main / inline-size;
   display: flex;
   flex-direction: column;
   overflow: hidden;

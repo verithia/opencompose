@@ -26,6 +26,7 @@ use tauri::{AppHandle, Emitter, Manager};
 #[cfg(test)]
 use crate::agent_tools::project_query::validation_value;
 use crate::agent_tools::separation::{SeparateStemsArgs, SeparateStemsMode};
+use crate::ai::activity_description;
 use crate::ai_service::AiError;
 pub(crate) use crate::commands::clip_reply::PublicationBase as DesktopProjectBase;
 use crate::commands::{
@@ -47,6 +48,7 @@ use access_token::make_token;
 mod audition_media;
 mod dispatch_policy;
 mod edit_publication;
+mod http_activity;
 mod mutation_reply;
 mod project_clock_comparison;
 mod window;
@@ -1221,103 +1223,17 @@ fn tool_response(result: Value) -> Value {
     envelope
 }
 
-fn emit_http_external_activity(
-    app: &AppHandle,
-    bound_session: Option<&str>,
-    operation: &str,
-    tool: &str,
-    args: &Value,
-    status: &str,
-    outcome: Option<&Result<Value, ToolError>>,
-) {
-    if app
-        .try_state::<session::Host>()
-        .is_some_and(|host| host.standalone())
-    {
-        return;
+fn http_description(value: Option<&Value>) -> Result<Option<&str>, ToolError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .and_then(activity_description::validate)
+            .map(Some)
+            .ok_or_else(|| {
+                ToolError::new("invalid_description", activity_description::INVALID_MESSAGE)
+            }),
     }
-    let (session_id, revision) = {
-        let state = app.state::<AppState>();
-        let inner = state.lock_inner();
-        let session = bound_session
-            .map(str::to_owned)
-            .or_else(|| inner.session_lock.as_ref().map(|lock| lock.id.clone()));
-        (session, inner.revision)
-    };
-    let Some(session_id) = session_id else {
-        return;
-    };
-    let args_preview = session::bounded_args_preview(args);
-    let call = match outcome {
-        None => crate::ai::host_notice::ExternalCallEntry {
-            tool: tool.to_owned(),
-            args_preview,
-            ok: true,
-            error_code: None,
-            error_message: None,
-            result_preview: None,
-            result_sha: None,
-            warnings: 0,
-            changed: false,
-        },
-        Some(Ok(value)) => {
-            let ok = value["ok"] != false && value["valid"] != false;
-            let error_code =
-                (!ok).then(|| value["code"].as_str().unwrap_or("tool_failed").to_owned());
-            let error_message = (!ok)
-                .then(|| {
-                    value["error"]
-                        .as_str()
-                        .or_else(|| value["message"].as_str())
-                        .map(session::sanitize_error_message)
-                })
-                .flatten();
-            crate::ai::host_notice::ExternalCallEntry {
-                tool: tool.to_owned(),
-                args_preview,
-                ok,
-                error_code,
-                error_message,
-                result_preview: session::bounded_result_preview(value),
-                result_sha: None,
-                warnings: value["warnings"].as_array().map_or(0, Vec::len),
-                changed: value["changed"].as_bool().unwrap_or(false),
-            }
-        }
-        Some(Err(error)) => crate::ai::host_notice::ExternalCallEntry {
-            tool: tool.to_owned(),
-            args_preview,
-            ok: false,
-            error_code: error
-                .kind
-                .map(str::to_owned)
-                .or_else(|| Some("tool_failed".into())),
-            error_message: Some(session::sanitize_error_message(&error.message)),
-            result_preview: None,
-            result_sha: None,
-            warnings: 0,
-            changed: false,
-        },
-    };
-    let _ = app.emit(
-        crate::commands::AUTO_SESSION_EVENT,
-        json!({
-            "external_activity": {
-                "session_id": session_id,
-                "operation": operation,
-                "source": "http",
-                "status": status,
-                "revision": revision,
-                "calls": [call],
-            }
-        }),
-    );
-}
-
-fn next_http_operation_id() -> String {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-    format!("http-{}-{seq}", std::process::id())
 }
 
 fn handle_call(app: &AppHandle, body: &[u8]) -> (u16, String) {
@@ -1332,11 +1248,15 @@ fn handle_call(app: &AppHandle, body: &[u8]) -> (u16, String) {
     else {
         return (400, error_body("missing 'tool'"));
     };
+    let description = match http_description(value.get("description")) {
+        Ok(description) => description,
+        Err(error) => return (error.status(), error.body()),
+    };
+    let empty = json!({});
     let args = value
         .get("args")
         .or_else(|| value.get("arguments"))
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+        .unwrap_or(&empty);
     let binding = match saved_completion::Binding::parse(&value) {
         Ok(binding) => binding,
         Err(error) => return (400, error_body(error)),
@@ -1359,29 +1279,13 @@ fn handle_call(app: &AppHandle, body: &[u8]) -> (u16, String) {
         }
         None => (HTTP_BATCH_OWNER.to_owned(), None),
     };
-    let operation = next_http_operation_id();
-    emit_http_external_activity(
+    let outcome = http_activity::dispatch(
         app,
         bound_session.as_deref(),
-        &operation,
         tool,
-        &args,
-        "running",
-        None,
-    );
-    let outcome = dispatch(app, tool, &args, &caller);
-    let status = match &outcome {
-        Ok(val) if val["ok"] != false && val["valid"] != false => "done",
-        _ => "failed",
-    };
-    emit_http_external_activity(
-        app,
-        bound_session.as_deref(),
-        &operation,
-        tool,
-        &args,
-        status,
-        Some(&outcome),
+        args,
+        description,
+        &caller,
     );
     match outcome {
         Ok(result) => (200, ok_body(result)),
@@ -1390,22 +1294,14 @@ fn handle_call(app: &AppHandle, body: &[u8]) -> (u16, String) {
 }
 
 fn handle_mcp(app: &AppHandle, body: &[u8]) -> (u16, String) {
-    handle_mcp_with(body, |name, args| {
-        let operation = next_http_operation_id();
-        emit_http_external_activity(app, None, &operation, name, args, "running", None);
-        let outcome = dispatch(app, name, args, HTTP_BATCH_OWNER);
-        let status = match &outcome {
-            Ok(val) if val["ok"] != false && val["valid"] != false => "done",
-            _ => "failed",
-        };
-        emit_http_external_activity(app, None, &operation, name, args, status, Some(&outcome));
-        outcome
+    handle_mcp_with(body, |name, args, description| {
+        http_activity::dispatch(app, None, name, args, description, HTTP_BATCH_OWNER)
     })
 }
 
 fn handle_mcp_with(
     body: &[u8],
-    call: impl FnOnce(&str, &Value) -> Result<Value, ToolError>,
+    call: impl FnOnce(&str, &Value, Option<&str>) -> Result<Value, ToolError>,
 ) -> (u16, String) {
     let value: Value = match serde_json::from_slice(body) {
         Ok(value) => value,
@@ -1435,29 +1331,7 @@ fn handle_mcp_with(
             "serverInfo": { "name": "opencompose", "version": VERSION }
         })),
         "tools/list" => Ok(json!({ "tools": mcp_tools() })),
-        "tools/call" => {
-            let params = value.get("params").cloned().unwrap_or_else(|| json!({}));
-            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            match call(name, &args) {
-                Ok(result) => {
-                    let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(true);
-                    let text = match result {
-                        Value::String(text) => text,
-                        other => serde_json::to_string_pretty(&other)
-                            .unwrap_or_else(|_| other.to_string()),
-                    };
-                    Ok(json!({
-                        "content": [{ "type": "text", "text": text }],
-                        "isError": !ok
-                    }))
-                }
-                Err(error) => Ok(mcp_error(error.message)),
-            }
-        }
+        "tools/call" => mcp_tool_call(value.get("params").unwrap_or(&Value::Null), call),
         "ping" => Ok(json!({})),
         other => Err((-32601, format!("method not found: {other}"))),
     };
@@ -1471,6 +1345,31 @@ fn handle_mcp_with(
         }),
     };
     (200, payload.to_string())
+}
+
+fn mcp_tool_call(
+    params: &Value,
+    call: impl FnOnce(&str, &Value, Option<&str>) -> Result<Value, ToolError>,
+) -> Result<Value, (i64, String)> {
+    let description = http_description(params.pointer("/_meta/opencompose~1description"))
+        .map_err(|error| (-32602, error.message))?;
+    let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+    let empty = json!({});
+    let args = params.get("arguments").unwrap_or(&empty);
+    match call(name, args, description) {
+        Ok(result) => {
+            let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(true);
+            let text = match result {
+                Value::String(text) => text,
+                other => serde_json::to_string_pretty(&other).unwrap_or_else(|_| other.to_string()),
+            };
+            Ok(json!({
+                "content": [{ "type": "text", "text": text }],
+                "isError": !ok
+            }))
+        }
+        Err(error) => Ok(mcp_error(error.message)),
+    }
 }
 
 // ============================================================================
@@ -2296,12 +2195,13 @@ pub fn audio_compare_tool(args: &Value) -> Result<Value, String> {
 pub(crate) fn audio_compare_request(
     args: crate::agent_tools::audio_analysis::CompareArgs,
 ) -> Result<Value, String> {
-    audio_compare_cancellable_request(args, None).map_err(Into::into)
+    audio_compare_cancellable_request(args, None, false).map_err(Into::into)
 }
 
 pub(crate) fn audio_compare_cancellable_request(
     args: crate::agent_tools::audio_analysis::CompareArgs,
     flag: Option<&AtomicBool>,
+    retained: bool,
 ) -> Result<Value, ToolError> {
     use oc_engine::analysis::{
         ComparisonAlignment, ComparisonCancellation, ComparisonMode, ComparisonWindow,
@@ -2311,7 +2211,7 @@ pub(crate) fn audio_compare_cancellable_request(
     let cancel = ComparisonCancellation::new(&stopped);
     cancel.check()?;
     if args.alignment == Some(ComparisonAlignment::ProjectClock) {
-        return project_clock_comparison::compare(args, flag, cancel);
+        return project_clock_comparison::compare(args, flag, cancel, retained);
     }
     if args.revision_pair.is_some() {
         return Err(ToolError::new(
@@ -6305,11 +6205,14 @@ providers:
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": { "name": name, "arguments": args }
             });
-            let (status, response) =
-                handle_mcp_with(mcp_request.to_string().as_bytes(), |tool, args| {
+            let (status, response) = handle_mcp_with(
+                mcp_request.to_string().as_bytes(),
+                |tool, args, description| {
+                    assert_eq!(description, None);
                     let id = ToolId::parse(tool).expect("registered tool");
                     crate::agent_tools::audio_analysis::dispatch(id, args).map_err(ToolError::from)
-                });
+                },
+            );
             assert_eq!(status, 200);
             let response: Value = serde_json::from_str(&response).unwrap();
             assert_eq!(response["id"], 1);
@@ -7164,6 +7067,40 @@ providers:
             let name = tool["name"].as_str().unwrap();
             assert!(names.insert(name.to_string()), "duplicate tool {name}");
         }
+    }
+
+    #[test]
+    fn external_description_mcp_metadata_is_validated_and_kept_out_of_arguments() {
+        let mut request = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "project_get", "arguments": { "view": "summary" },
+                "_meta": { "opencompose/description": "  Inspect the chorus  " }
+            }
+        });
+        let (status, reply) =
+            handle_mcp_with(request.to_string().as_bytes(), |tool, args, title| {
+                assert_eq!(tool, "project_get");
+                assert_eq!(args, &json!({"view":"summary"}));
+                assert_eq!(title, Some("Inspect the chorus"));
+                Ok(json!({"ok":true}))
+            });
+        assert_eq!(status, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply).unwrap()["result"]["isError"],
+            false
+        );
+
+        let unsafe_title = "Use Authorization: Bearer sensitive-value";
+        request["params"]["_meta"]["opencompose/description"] = json!(unsafe_title);
+        let (_, refused) = handle_mcp_with(request.to_string().as_bytes(), |_, _, _| {
+            panic!("unsafe descriptions must not dispatch")
+        });
+        assert_eq!(
+            serde_json::from_str::<Value>(&refused).unwrap()["error"]["code"],
+            -32602
+        );
+        assert!(!refused.contains(unsafe_title));
     }
 
     #[test]

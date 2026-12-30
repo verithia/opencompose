@@ -9,7 +9,8 @@ mod splice;
 pub use owned::{FormOwner, IsolationReadback, OwnedEditSession};
 
 #[derive(Debug, Clone, Copy)]
-pub(super) enum Owner {
+/// The authored declaration occupying one indexed source block.
+pub enum Owner {
     Version,
     Header,
     Source(usize),

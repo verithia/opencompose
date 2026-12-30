@@ -17,7 +17,9 @@ use std::{
 mod clips;
 mod edit;
 use edit::Owner;
-pub use edit::{EditSession, FormOwner, IsolationReadback, OwnedEditSession};
+pub use edit::{
+    EditSession, FormOwner, IsolationReadback, OwnedEditSession, Owner as DeclarationOwner,
+};
 mod snapshot;
 pub(super) use snapshot::LocalPositions;
 mod events;

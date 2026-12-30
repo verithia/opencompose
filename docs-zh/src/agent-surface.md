@@ -23,6 +23,24 @@ tool_registry::catalog  ──►  /tools, /mcp tools/list, /ai/tools
 agent_api::dispatch  ◄──  POST /call, POST /mcp tools/call, panel calls
 ```
 
+## 为外部工具调用添加说明 {#describe-an-external-tool-call}
+
+要在对话中为工具条目添加标题，请在 `POST /call` 请求中将 `description` 与 `tool` 和 `args` 放在同一层。工具仍按原样接收参数对象。
+
+```json
+{"tool":"project_get","args":{"view":"summary"},"description":"查看副歌编排"}
+```
+
+使用 MCP 时，请将标题放在 `params._meta["opencompose/description"]` 中。
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_get","arguments":{"view":"summary"},"_meta":{"opencompose/description":"查看副歌编排"}}}
+```
+
+请使用不超过 160 个 Unicode 字符的单行纯文本，避免写入路径、源码、凭据或其他隐私信息。说明未通过校验时，`/call` 返回 HTTP 400 和 `kind: "invalid_description"`，MCP 返回 JSON-RPC 错误 `-32602`。省略说明或传入 `null` 时，条目显示工具摘要。
+
+桌面端会在调用开始时选定的对话中显示实时活动，并将完成后的条目保存在该对话中。要将直接调用绑定到指定的已保存对话，请在工具和参数之外传入 `session_id` 及其绝对 `project_path`。标题的显示和保存需要有对应的对话。终端用法见[命令行](manual/cli.md#describe-a-terminal-tool-call)。
+
 ## 离线音频测量 {#offline-audio-measurements}
 
 在 `/call` 的 `result` 中读取 `measurement_validity`，或解析 MCP 的 `result.content[0].text` 中的 JSON。`oc.audio_measurement_validity.v1` schema 适用于 `audio_analyze` 的电平与频谱、`level_window` 和 `mono_fold` 报告，以及包含测量指标的 `audio_compare` 报告。使用测量值前，检查嵌套的 `valid`、`value`、`reason` 和覆盖率字段。值为 null 时可能附有上界或下界。调用成功时也可能有个别测量项不可用。
@@ -40,6 +58,8 @@ agent_api::dispatch  ◄──  POST /call, POST /mcp tools/call, panel calls
 要单独听一条总线的返回信号，可以给 `audition_range` 或 `render_range` 传入选择器 `bus(room).range(0s,2s)`。取样点在总线推子之后，侧链输入会保留。宿主沿用同步捕获的延迟补偿和工程导出采样率。工程未指定采样率时使用设备采样率。刻意加入的延时和回声会保留。试听副本可以降低采样率。要比较时序，请使用同一次同步捕获的音频引用。
 
 设置 `alignment: "project_clock"` 后，`audio_compare` 需要同步渲染的文件，并使用其完整的原生采样帧范围进行比较。在 `project_clock` 中查看时钟与音频源元数据。候选音频较晚时，`alignment.measured_lag_samples` 为正。实际位移为零。缺少延迟测量依据时，实测延迟为 null。
+
+要比较一次已提交的编辑，在编辑前后渲染同一输出、同一采样帧区间。将两次的 `clock.capture_id` 按参考、候选的顺序填入 `revision_pair`。宿主会核对所选信号及其输入，包括侧链。`project_clock.dependency_changes` 列出编辑引入和移除的媒体。若原路径的采样内容被覆盖，比较会被拒绝。请把新录音另存为新文件。
 
 AI 助手为服务商缩减较大的报告时，会在有限长度的 `measurement_validity_preview` 中保留部分测量项的状态和评分概要。要查看完整的频段数据与评分分项，请读取原始工具结果，或用 `read_toolcall` 分页读取。
 
@@ -153,7 +173,15 @@ AI 助手排除以下工具：
 
 分页时保持选择器和返回内容设置一致。把 `next_offset` 作为下一页的 `offset`，并将首条回执中的 `document_start`、`revision` 和 `content_epoch` 分别用作 `document_start`、`expected_revision` 和 `expected_content_epoch`。每次调用 `edit` 也要传入这三个字段。版本过期时重新查询。编辑会匹配完整的选择范围，包括尚未返回的分页条目。
 
-用 `edit` 将声明编辑和事件变换合成一次改动，设置 `op: "batch"` 和 `selector: "project"`，并在外层请求中传入当前的 `document_start`、`expected_revision` 和 `expected_content_epoch`。每项 `replace` 或 `remove` 用独立的选择器指定完整对象，例如 `preset(keys)`、`clip(line).instrument(voice)`、`track(Keys)`、`placement(first)` 或 `bus(room)`。`replace` 和 `insert` 需要提供完整的 `dsl`。插入会将顶层声明追加到文件末尾，前面的改动可以引用稍后才添加的名称。
+用 `edit` 将声明编辑和事件变换合成一次改动，设置 `op: "batch"` 和 `selector: "project"`，并在外层请求中传入当前的 `document_start`、`expected_revision` 和 `expected_content_epoch`。改动整项声明时，用 `replace` 或 `remove` 的选择器指定完整对象，例如 `preset(keys)`、`clip(line).instrument(voice)`、`track(Keys)`、`placement(first)` 或 `bus(room)`。`replace` 和 `insert` 需要提供完整的 `dsl`。插入会将顶层声明追加到文件末尾，前面的改动可以引用稍后才添加的名称。
+
+要重写单个乐器在某个区间内起奏的事件，可在 `changes` 中加入一项局部 `replace`。下面的例子替换乐段第一个四分音符内起奏的事件，保留从区间外延续进来的音符。
+
+```json
+{"op":"replace","selector":"clip(line).instrument(voice).range(0q,1q)","dsl":"@0q C4 8th v=80\n@1/2q E4 8th v=72"}
+```
+
+用默认的 `onset` 模式选中已有事件。要只编辑某一遍播放，可指定 `placement(a).pass(2).instrument(voice).range(5:1,5:2)`，需要隔离时在该项加上 `make_unique: true`。此时选择器使用工程时间，写入的每行事件仍须明确标出乐段内的位置，换算后必须落在所选区间内。自动化关键帧用 `transform_points` 编辑。
 
 替换乐器前，用 `query` 查询 `{"op":"preset_check","selector":"clip(line).instrument(voice)","preset":"preset(keys)"}`。这一步只比较一个候选预置，不修改工程。返回 `needs_mapping` 时，先核对缺少的鼓垫、变化的 MIDI 音高和目标鼓垫。长列表要检查截断标记。工程有变化时重新查询。
 
@@ -187,7 +215,7 @@ AI 助手排除以下工具：
 
 更换采样文件后请保留旧文件。跨目录另存时，应用也会复制撤销和重做所需的相对路径采样。若缺失，请先在原路径恢复文件。绝对路径仍指向原位置。
 
-每项 `transform_notes` 或 `transform_points` 都有自己的 `selector` 和嵌套的 `changes`，写法与单独调用事件变换时相同。需要隔离实例或某一遍重复播放时，在该项中传入 `make_unique: true`。省略外层的 `make_unique`，批次中也省略 `event_base`。
+每项 `transform_notes` 或 `transform_points` 都有自己的 `selector` 和嵌套的 `changes`，写法与单独调用事件变换时相同。需要隔离实例或某一遍重复播放时，在该项中传入 `make_unique: true`。外层不传 `make_unique` 和 `event_base`。如果整批只含局部事件替换、音符变换和自动化关键帧变换，可在同一版本查询各个选择器，并在每一项传入对应的 `event_base`。这样宿主可以保留其他地方的并发修改。任一目标有变化时整批拒绝。其他批次统一省略 `event_base`，使用当前版本提交。
 
 宿主按编辑前的工程解析所有选择器。将针对同一对象的一组改动写在同一项中。声明编辑和事件变换覆盖相同源码，或两项声明编辑的范围重叠时，`clip.overlapping_owners` 会给出两项从 1 开始的序号。每批最多 16 项，参数合计不超过 1 MiB。宿主统一校验最终工程，整批可一次撤销。在外层传入 `dry_run: true` 可以只做校验。试运行和提交回执都会在 `declaration_count` 中报告声明编辑的项数，在 `transform_count` 中报告事件变换的项数。
 

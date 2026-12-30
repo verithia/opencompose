@@ -3,13 +3,17 @@
 use super::{
     Action, AppState, AppStateInner, Binding, Client, DispatchFailure, Error, Host, Result,
     SessionMeta, Value, json,
-    outcome::{Commit, DocumentEvidence, Stage, archive_preview},
+    outcome::{ActivityStatus, Commit, DocumentEvidence, Stage, archive_preview},
     policy, receipt,
 };
 use crate::{
     ai::{
+        activity_description::absolute_path_like,
         agent_loop::Dispatched,
-        host_notice::{ExternalCallEntry, MAX_EXTERNAL_ERROR_CHARS, MAX_EXTERNAL_PREVIEW_CHARS},
+        host_notice::{
+            ExternalCallEntry, ExternalCallStatus, MAX_EXTERNAL_ERROR_CHARS,
+            MAX_EXTERNAL_PREVIEW_CHARS,
+        },
     },
     commands::DocumentBase,
     state,
@@ -223,37 +227,104 @@ enum Delivery {
     Committed { commit: Box<Commit>, recorded: bool },
 }
 
+fn finish_activity(entries: &mut [ExternalCallEntry], reply: &Value) -> ActivityStatus {
+    if reply["ok"] == true {
+        return ActivityStatus::Done;
+    }
+    let cancelled = reply["code"] == "cancelled";
+    let failed = reply["index"]
+        .as_u64()
+        .and_then(|index| usize::try_from(index).ok())
+        .or_else(|| entries.iter().position(|entry| entry.status.is_none()));
+    for (index, entry) in entries.iter_mut().enumerate() {
+        if Some(index) == failed {
+            entry.status = Some(if cancelled {
+                ExternalCallStatus::Cancelled
+            } else {
+                ExternalCallStatus::Failed
+            });
+            entry.error_code = reply["tool_code"]
+                .as_str()
+                .or_else(|| reply["code"].as_str())
+                .map(|code| clip_chars(code, crate::ai::host_notice::MAX_TOOL_NAME_CHARS));
+            entry.error_message = reply["message"].as_str().map(sanitize_error_message);
+        } else if entry.status.is_none() {
+            entry.status = Some(ExternalCallStatus::Skipped);
+        } else if entry.changed {
+            entry.status = Some(ExternalCallStatus::RolledBack);
+            entry.result_preview = None;
+        }
+        entry.ok = entry.status == Some(ExternalCallStatus::Done);
+        entry.changed = false;
+    }
+    if cancelled {
+        ActivityStatus::Cancelled
+    } else {
+        ActivityStatus::Failed
+    }
+}
+
 /// Sanitize and bound a backend failure message before sending it across the
 /// session boundary or recording it in GUI activity. Absolute filesystem paths
-/// and line breaks are redacted so host paths or raw DSL are never echoed.
+/// are redacted and whitespace is collapsed before retaining the preview.
 pub(in crate::agent_api) fn sanitize_error_message(raw: &str) -> String {
-    let collapsed = raw
-        .split_whitespace()
-        .map(|token| {
-            let trimmed = token.trim_matches(|c: char| {
-                matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']')
-            });
-            let is_unix_path = trimmed.starts_with('/') && trimmed.len() > 2;
-            let is_win_path = trimmed.len() > 3
-                && trimmed.as_bytes()[0].is_ascii_alphabetic()
-                && trimmed.as_bytes()[1] == b':'
-                && matches!(trimmed.as_bytes()[2], b'\\' | b'/');
-            if is_unix_path || is_win_path {
-                "[path]"
-            } else {
-                token
+    let max_bytes = MAX_EXTERNAL_ERROR_CHARS * 8;
+    let clipped = raw.len() > max_bytes;
+    let raw = if clipped {
+        let prefix = &raw[..raw.floor_char_boundary(max_bytes)];
+        // A cut can land inside a token whose remainder would identify it as
+        // sensitive. Drop the final partial token before redacting.
+        prefix
+            .rsplit_once(char::is_whitespace)
+            .map_or("", |(rest, _)| rest)
+    } else {
+        raw
+    };
+    let mut collapsed = String::new();
+    let mut tokens = raw.split_whitespace().peekable();
+    let mut remaining = MAX_EXTERNAL_ERROR_CHARS;
+    while let Some(token) = tokens.next() {
+        let trimmed = token.trim_matches(['"', '\'', ',', ';', '(', ')', '[', ']', '<', '>']);
+        let token = if absolute_path_like(trimmed) {
+            "[path]"
+        } else {
+            token
+        };
+        let mut chars = token.chars();
+        for ch in chars.by_ref().take(remaining) {
+            collapsed.push(if ch.is_control() { ' ' } else { ch });
+            remaining -= 1;
+        }
+        if chars.next().is_some() || (remaining <= 1 && tokens.peek().is_some()) {
+            if remaining == 0 {
+                collapsed.pop();
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    clip_chars(&collapsed, MAX_EXTERNAL_ERROR_CHARS)
+            collapsed.push('…');
+            break;
+        }
+        if tokens.peek().is_some() {
+            collapsed.push(' ');
+            remaining -= 1;
+        }
+    }
+    if clipped && !collapsed.ends_with('…') {
+        if remaining == 0 {
+            collapsed.pop();
+        }
+        collapsed.push('…');
+    }
+    collapsed
 }
 
 fn clip_chars(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
+    let mut chars = text.char_indices();
+    let Some((end, _)) = chars.nth(max.saturating_sub(1)) else {
+        return text.to_owned();
+    };
+    if chars.next().is_none() {
         return text.to_owned();
     }
-    let mut clipped: String = text.chars().take(max.saturating_sub(1)).collect();
+    let mut clipped = text[..end].to_owned();
     clipped.push('…');
     clipped
 }
@@ -276,34 +347,140 @@ pub(in crate::agent_api) fn bounded_args_preview(args: &Value) -> Option<String>
     if map.is_empty() {
         return None;
     }
-    let mut redacted = serde_json::Map::new();
-    for (key, value) in map {
-        if matches!(key.as_str(), "dsl" | "expected_dsl" | "new_dsl") {
-            let len = value.as_str().map_or(0, str::len);
-            redacted.insert(key.clone(), json!(format!("[dsl: {len} bytes]")));
-        } else if matches!(key.as_str(), "path" | "reference" | "candidate")
-            && let Some(raw) = value.as_str()
-            && (raw.starts_with('/') || raw.contains('\\'))
-        {
-            let name = std::path::Path::new(raw)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("[path]");
-            redacted.insert(key.clone(), json!(name));
-        } else {
-            redacted.insert(key.clone(), value.clone());
+    let mut remaining = 64;
+    if let Some(preview) = redact_preview(args, &mut remaining, 0, PreviewKind::Args)
+        && let Ok(text) = serde_json::to_string(&preview)
+        && text.len() <= MAX_EXTERNAL_PREVIEW_CHARS
+    {
+        return Some(text);
+    }
+    // Keep the requested action and target when the full redacted preview cannot fit.
+    let mut headline = preview_headline(map);
+    if let Some(changes) = map.get("changes").and_then(Value::as_array) {
+        headline.insert(
+            "changes".into(),
+            Value::Array(
+                changes
+                    .iter()
+                    .take(2)
+                    .filter_map(Value::as_object)
+                    .map(|change| Value::Object(preview_headline(change)))
+                    .collect(),
+            ),
+        );
+    }
+    headline.insert("preview_truncated".into(), Value::Bool(true));
+    serde_json::to_string(&headline)
+        .ok()
+        .filter(|text| text.len() <= MAX_EXTERNAL_PREVIEW_CHARS)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviewKind {
+    Args,
+    Result,
+}
+
+fn redact_preview(
+    value: &Value,
+    remaining: &mut usize,
+    depth: usize,
+    kind: PreviewKind,
+) -> Option<Value> {
+    if depth == 8 {
+        return None;
+    }
+    *remaining = remaining.checked_sub(1)?;
+    match value {
+        Value::Object(object) => {
+            if object.len() > *remaining {
+                return None;
+            }
+            let mut clean = serde_json::Map::new();
+            for (key, value) in object {
+                if key.len() > 160 || absolute_path_like(key) {
+                    return None;
+                }
+                if kind == PreviewKind::Result
+                    && matches!(
+                        key.as_str(),
+                        "base64" | "path" | "source_render" | "manifest_path"
+                    )
+                {
+                    *remaining = remaining.checked_sub(1)?;
+                    continue;
+                }
+                let value = match key.as_str() {
+                    "dsl" | "old_dsl" | "new_dsl" | "expected_dsl" | "dsl_text" | "source_text" => {
+                        *remaining = remaining.checked_sub(1)?;
+                        json!(format!(
+                            "[dsl: {} bytes]",
+                            value.as_str().map_or(0, str::len)
+                        ))
+                    }
+                    "authorization" | "api_key" | "password" | "secret" | "token" => {
+                        *remaining = remaining.checked_sub(1)?;
+                        json!("[redacted]")
+                    }
+                    _ => redact_preview(value, remaining, depth + 1, kind)?,
+                };
+                clean.insert(key.clone(), value);
+            }
+            Some(Value::Object(clean))
+        }
+        Value::Array(items) if items.len() <= *remaining => items
+            .iter()
+            .map(|item| redact_preview(item, remaining, depth + 1, kind))
+            .collect::<Option<Vec<_>>>()
+            .map(Value::Array),
+        Value::Array(_) => None,
+        Value::String(text) if preview_path_like(text) => Some(json!("[path]")),
+        Value::String(text) if kind == PreviewKind::Result => {
+            Some(Value::String(sanitize_error_message(text)))
+        }
+        Value::String(text) => Some(Value::String(clip_chars(text, 160))),
+        scalar => Some(scalar.clone()),
+    }
+}
+
+fn preview_path_like(text: &str) -> bool {
+    let prefix = &text[..text.floor_char_boundary(text.len().min(256))];
+    absolute_path_like(prefix)
+}
+
+fn preview_headline(args: &serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
+    let mut headline = serde_json::Map::new();
+    for key in ["op", "action", "selector", "path"] {
+        if let Some(value) = args.get(key).and_then(Value::as_str) {
+            let value = if preview_path_like(value) {
+                "[path]".into()
+            } else {
+                clip_chars(value, 48)
+                    .chars()
+                    .map(|ch| if ch.is_control() { ' ' } else { ch })
+                    .collect::<String>()
+            };
+            headline.insert(key.into(), Value::String(value));
         }
     }
-    serde_json::to_string(&Value::Object(redacted))
-        .ok()
-        .map(|s| clip_chars(&s, MAX_EXTERNAL_PREVIEW_CHARS))
+    if let Some(id) = args.get("placement_id").and_then(Value::as_u64) {
+        headline.insert("placement_id".into(), json!(id));
+    }
+    if let Some(dry_run) = args.get("dry_run").and_then(Value::as_bool) {
+        headline.insert("dry_run".into(), json!(dry_run));
+    }
+    headline
 }
 
 pub(in crate::agent_api) fn bounded_result_preview(result: &Value) -> Option<String> {
-    let preview = archive_preview(result);
-    serde_json::to_string(&preview)
-        .ok()
-        .map(|s| clip_chars(&s, MAX_EXTERNAL_PREVIEW_CHARS))
+    if result.is_null() {
+        return None;
+    }
+    let mut remaining = 64;
+    let preview = redact_preview(result, &mut remaining, 0, PreviewKind::Result)
+        .and_then(|value| serde_json::to_string(&value).ok())
+        .filter(|text| text.len() <= MAX_EXTERNAL_PREVIEW_CHARS);
+    preview.or_else(|| Some(r#"{"preview_truncated":true}"#.into()))
 }
 
 fn structured_tool_failure(
@@ -461,12 +638,6 @@ impl Client<'_> {
     ) -> Result<Value> {
         let _running = Running(self.host);
         let Invocation { calls, batch } = invocation;
-        let tools = calls
-            .iter()
-            .filter_map(policy::Call::identity)
-            .map(ToolId::name)
-            .collect::<Vec<_>>()
-            .join(", ");
         if let Some(mut commit) = receipt.committed() {
             self.checkpoint(calls.len(), true)?;
             if commit.journaled.unfinished() || commit.persisted.unfinished() {
@@ -474,6 +645,12 @@ impl Client<'_> {
                 self.settle_document(binding, &mut commit);
             }
             let mut result = commit.reply["result"].take();
+            let tools = calls
+                .iter()
+                .filter_map(policy::Call::identity)
+                .map(ToolId::name)
+                .collect::<Vec<_>>()
+                .join(", ");
             self.settle_archive(
                 binding,
                 &receipt.operation(),
@@ -485,6 +662,33 @@ impl Client<'_> {
             commit.reply["result"] = result;
             return Ok(receipt.acknowledge(commit, true));
         }
+        let operation = receipt.operation();
+        let mut entries: Vec<_> = calls
+            .iter()
+            .map(|call| {
+                let id = call.identity();
+                ExternalCallEntry {
+                    tool: id.map_or("unknown_tool", ToolId::name).to_owned(),
+                    description: call.description().map(str::to_owned),
+                    status: None,
+                    args_preview: id.and_then(|_| bounded_args_preview(call.preview_args())),
+                    ok: true,
+                    error_code: None,
+                    error_message: None,
+                    result_preview: None,
+                    result_sha: None,
+                    warnings: 0,
+                    changed: false,
+                }
+            })
+            .collect();
+        self.publish_activity(
+            binding,
+            &operation,
+            version.revision,
+            ActivityStatus::Running,
+            &entries,
+        );
         let delivery = policy::check(
             calls,
             batch,
@@ -494,7 +698,7 @@ impl Client<'_> {
             version.revision,
         )
         .and_then(|calls| {
-            self.execute(binding, version, &meta, calls, &mut receipt, &tools)
+            self.execute(binding, version, &meta, calls, &mut receipt, &mut entries)
                 .map_err(Error::reply)
         });
         let mut reply = match delivery {
@@ -508,6 +712,22 @@ impl Client<'_> {
         if !reply["revision"].is_u64() {
             reply["revision"] = json!(self.state.lock_inner().revision);
         }
+        let activity_revision = if reply["ok"] == true {
+            reply["revision"].as_u64().unwrap_or(version.revision)
+        } else {
+            version.revision
+        };
+        let status = finish_activity(&mut entries, &reply);
+        (self.release_ui)();
+        self.publish_activity(binding, &operation, activity_revision, status, &entries);
+        self.settle_uncommitted_activity(
+            binding,
+            &operation,
+            activity_revision,
+            status,
+            &entries,
+            receipt.recovering,
+        );
         receipt.finish(reply)
     }
 
@@ -880,18 +1100,15 @@ impl Client<'_> {
                     }
                     message
                 };
-                let mut report = crate::agent_tools::audio_analysis::dispatch_cancellable(
-                    id,
-                    &scoped,
-                    Some(cancel),
-                )
-                .map_err(|error| {
-                    DispatchFailure::tool(
-                        "analysis",
-                        error.kind().map(str::to_owned),
-                        restore(error.to_string()),
-                    )
-                })?;
+                let mut report =
+                    crate::agent_tools::audio_analysis::dispatch_retained(id, &scoped, cancel)
+                        .map_err(|error| {
+                            DispatchFailure::tool(
+                                "analysis",
+                                error.kind().map(str::to_owned),
+                                restore(error.to_string()),
+                            )
+                        })?;
                 for &key in keys {
                     let source = if key == "path" {
                         &mut report
@@ -915,7 +1132,7 @@ impl Client<'_> {
         meta: &SessionMeta,
         mut calls: Vec<policy::Checked>,
         receipt: &mut receipt::Receipt,
-        tools: &str,
+        entries: &mut [ExternalCallEntry],
     ) -> Result<Delivery> {
         let revision = version.revision;
         // Only the base IDs are visible to the caller. Reject guesses at
@@ -973,33 +1190,9 @@ impl Client<'_> {
             None
         };
         let operation = receipt.operation();
-        let started_calls: Vec<ExternalCallEntry> = calls
-            .iter()
-            .map(|call| ExternalCallEntry {
-                tool: call.id.name().to_owned(),
-                args_preview: bounded_args_preview(&call.args),
-                ok: true,
-                error_code: None,
-                error_message: None,
-                result_preview: None,
-                result_sha: None,
-                warnings: 0,
-                changed: false,
-            })
-            .collect();
-        (self.emit_activity)(json!({
-            "external_activity": {
-                "session_id": binding.session,
-                "operation": operation,
-                "source": "terminal",
-                "status": "running",
-                "revision": revision,
-                "calls": started_calls,
-            }
-        }));
         let mut handoff = Handoff::default();
         let mut results = Vec::new();
-        let mut call_entries = Vec::with_capacity(calls.len());
+        let mut previous_edit = (version.revision, version.epoch);
         let mut size = 0usize;
         let mut staged_epoch = version.epoch;
         let mut clip_edit = None;
@@ -1028,7 +1221,6 @@ impl Client<'_> {
             if history {
                 receipt.start()?;
             }
-            let args_preview = bounded_args_preview(&call.args);
             let result = if let Err(error) = self.check_workspace(binding) {
                 Err(DispatchFailure::Protocol(error))
             } else if audition {
@@ -1049,16 +1241,6 @@ impl Client<'_> {
                 handoff.0 = delivery.value["source_render"].as_str().map(Into::into);
             }
             if cancel.load(Ordering::Acquire) {
-                (self.emit_activity)(json!({
-                    "external_activity": {
-                        "session_id": binding.session,
-                        "operation": operation,
-                        "source": "terminal",
-                        "status": "cancelled",
-                        "revision": revision,
-                        "calls": started_calls,
-                    }
-                }));
                 return Err(Error::Cancelled);
             }
             let dispatched = match result {
@@ -1070,29 +1252,6 @@ impl Client<'_> {
                     if multiple_calls {
                         reply["index"] = json!(index);
                     }
-                    call_entries.push(ExternalCallEntry {
-                        tool: call.id.name().to_owned(),
-                        args_preview,
-                        ok: false,
-                        error_code: serde_json::to_value(error)
-                            .ok()
-                            .and_then(|v| v.as_str().map(str::to_owned)),
-                        error_message: error.message().map(str::to_owned),
-                        result_preview: None,
-                        result_sha: None,
-                        warnings: 0,
-                        changed: false,
-                    });
-                    (self.emit_activity)(json!({
-                        "external_activity": {
-                            "session_id": binding.session,
-                            "operation": operation,
-                            "source": "terminal",
-                            "status": "failed",
-                            "revision": revision,
-                            "calls": call_entries,
-                        }
-                    }));
                     return Ok(Delivery::Reply(reply));
                 }
                 Err(DispatchFailure::Tool {
@@ -1101,27 +1260,6 @@ impl Client<'_> {
                     message,
                 }) => {
                     let safe = sanitize_error_message(&message);
-                    call_entries.push(ExternalCallEntry {
-                        tool: call.id.name().to_owned(),
-                        args_preview,
-                        ok: false,
-                        error_code: code.clone().or_else(|| Some("tool_failed".into())),
-                        error_message: Some(safe.clone()),
-                        result_preview: None,
-                        result_sha: None,
-                        warnings: 0,
-                        changed: false,
-                    });
-                    (self.emit_activity)(json!({
-                        "external_activity": {
-                            "session_id": binding.session,
-                            "operation": operation,
-                            "source": "terminal",
-                            "status": "failed",
-                            "revision": revision,
-                            "calls": call_entries,
-                        }
-                    }));
                     return Ok(Delivery::Reply(structured_tool_failure(
                         index,
                         call.id.name(),
@@ -1158,27 +1296,6 @@ impl Client<'_> {
                     })
                     .or_else(|| result["message"].as_str());
                 let safe = raw_msg.map(sanitize_error_message);
-                call_entries.push(ExternalCallEntry {
-                    tool: call.id.name().to_owned(),
-                    args_preview,
-                    ok: false,
-                    error_code: tool_code.clone().or_else(|| Some("tool_failed".into())),
-                    error_message: safe.clone(),
-                    result_preview: None,
-                    result_sha: None,
-                    warnings: 0,
-                    changed: false,
-                });
-                (self.emit_activity)(json!({
-                    "external_activity": {
-                        "session_id": binding.session,
-                        "operation": operation,
-                        "source": "terminal",
-                        "status": "failed",
-                        "revision": revision,
-                        "calls": call_entries,
-                    }
-                }));
                 return Ok(Delivery::Reply(structured_tool_failure(
                     index,
                     call.id.name(),
@@ -1223,20 +1340,19 @@ impl Client<'_> {
                 }
                 result = receipt;
             }
-            call_entries.push(ExternalCallEntry {
-                tool: call.id.name().to_owned(),
-                args_preview,
-                ok: true,
-                error_code: None,
-                error_message: None,
-                result_preview: bounded_result_preview(&result),
-                result_sha: None,
-                warnings,
-                changed: edit,
-            });
             size = size.saturating_add(result.to_string().len());
             if size > receipt::MAX_RESULT - 4096 {
                 return Err(Error::TooLarge);
+            }
+            let entry = &mut entries[index];
+            entry.status = Some(ExternalCallStatus::Done);
+            entry.result_preview = bounded_result_preview(&result);
+            entry.warnings = warnings;
+            if edit {
+                let inner = self.state.lock_inner();
+                let current_edit = (inner.revision, inner.content_epoch);
+                entry.changed = current_edit != previous_edit;
+                previous_edit = current_edit;
             }
             results.push(result);
         }
@@ -1355,21 +1471,11 @@ impl Client<'_> {
 
         if !edit && !audition {
             reply["result"] = result;
-            (self.emit_activity)(json!({
-                "external_activity": {
-                    "session_id": binding.session,
-                    "operation": operation,
-                    "source": "terminal",
-                    "status": "done",
-                    "revision": current.revision,
-                    "calls": call_entries,
-                }
-            }));
             return Ok(Delivery::Reply(reply));
         }
 
         if !changed {
-            for entry in &mut call_entries {
+            for entry in entries.iter_mut() {
                 entry.changed = false;
             }
         }
@@ -1395,7 +1501,7 @@ impl Client<'_> {
             host: binding.host.clone(),
             destination,
             document,
-            calls: call_entries,
+            calls: entries.to_vec(),
             history_entry_id,
             version: current,
             acknowledged: Stage::Pending,
@@ -1407,11 +1513,7 @@ impl Client<'_> {
             } else {
                 Stage::Skipped
             },
-            archived: if changed || audition {
-                Stage::Pending
-            } else {
-                Stage::Skipped
-            },
+            archived: Stage::Pending,
         };
         // The terminal writer keeps the committed document private until its
         // marker is stored. Files, history and notifications follow that point.
@@ -1425,19 +1527,21 @@ impl Client<'_> {
         // document so slower `.sessions.lock` archival or receipt fsyncs never
         // stall interactive editing or trigger false timeout banners.
         (self.release_ui)();
-        self.settle_archive(binding, &operation, tools, &mut commit, &mut result, false);
-        if commit.archived == Stage::Skipped {
-            (self.emit_activity)(json!({
-                "external_activity": {
-                    "session_id": binding.session,
-                    "operation": operation,
-                    "source": "terminal",
-                    "status": "done",
-                    "revision": current.revision,
-                    "calls": commit.calls,
-                }
-            }));
-        }
+        self.publish_activity(
+            binding,
+            &operation,
+            current.revision,
+            ActivityStatus::Done,
+            &commit.calls,
+        );
+        self.settle_archive(
+            binding,
+            &operation,
+            first.name(),
+            &mut commit,
+            &mut result,
+            false,
+        );
         commit.reply["result"] = result;
         Ok(Delivery::Committed {
             commit: Box::new(commit),

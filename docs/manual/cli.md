@@ -49,6 +49,18 @@ that log. `ocp` prints the log path on stderr.
 | `sample` | Search a sample catalog and pull one sample. |
 | `session` | Discover, start, attach to, and call tools on a desktop or standalone agent host ([Terminal sessions](../terminal-sessions.md)). |
 
+## Describe a terminal tool call
+
+Use `ocp session call NAME --id ID --description "Inspect the chorus"`
+with your session's host, workspace, project, and conversation flags. Pass
+the tool arguments on standard input or through `--file`.
+
+For `ocp session batch --id ID`, add an optional `description` beside `tool`
+and `args` on each entry. Keep the title to one line of plain text with at
+most 160 Unicode characters, and omit paths, source and credentials. The
+conversation can save the title with the call. The same request ID requires
+the same descriptions on a retry. [Terminal session workflow](../terminal-sessions.md#edit-undo-and-retrieve-an-audition)
+
 ## Inspect and check
 
 ```sh

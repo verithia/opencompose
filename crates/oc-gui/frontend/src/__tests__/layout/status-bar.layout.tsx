@@ -7,12 +7,12 @@
  * load is moving, and a chip squeezed to a sliver hides them. The transport
  * state leading the bar stays whole as well, through a cold Play included.
  */
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { render } from "@solidjs/testing-library";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { fireEvent, render } from "@solidjs/testing-library";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { chromium, webkit, type Browser } from "@playwright/test";
-import { invokeMock, makeSnapshot, makeTrack, TRANSPORT_STOPPED } from "../setup";
+import { invokeMock, listenMock, makeSnapshot, makeTrack, TRANSPORT_STOPPED } from "../setup";
 import { store } from "../../stores/project";
 import { panelStore } from "../../stores/panels";
 import { i18n } from "../../stores/i18n";
@@ -42,17 +42,22 @@ const FOREGROUND = { stage: "instruments", label: "", done: 0, total: 14, genera
 // The desktop app paints with WebKit; Chromium guards the shared rules too.
 const engines: Record<string, Browser> = {};
 const markup: Record<string, string> = {};
+const agentMarkup = new Map<string, string>();
 
 beforeAll(async () => {
   engines.chromium = await chromium.launch({ headless: true });
   engines.webkit = await webkit.launch({ headless: true });
   i18n.setLocale("en");
   let build: object = BUILDS.background;
+  let stamp = { document_start: 1, revision: 1, content_epoch: 1 };
+  let acknowledge!: (stamp: { document_start: number; revision: number; content_epoch: number }) => void;
+  const acknowledgement = new Promise<typeof stamp>(resolve => { acknowledge = resolve; });
   invokeMock.mockReset();
   invokeMock.mockImplementation(async (cmd: string) => {
     if (cmd === "take_startup_project") return null;
     if (cmd === "get_transport_state") return TRANSPORT_STOPPED();
     if (cmd === "project_build_progress") return build;
+    if (cmd === "terminal_edit_answer") return acknowledgement;
     // The worker is still preparing the arrangement.
     if (cmd === "transport_play") return new Promise(() => {});
     if (cmd === "get_undo_state") return { can_undo: true, can_redo: false };
@@ -62,6 +67,7 @@ beforeAll(async () => {
         name: "QA Dark Sidebar",
         tracks: Array.from({ length: 12 }, (_, index) => makeTrack(`lane${index + 1}`, index)),
       }),
+      ...stamp,
       file_path: "/tmp/qa-dark-sidebar.ocp",
       duration_seconds: 118.5,
     };
@@ -80,6 +86,31 @@ beforeAll(async () => {
     }
     markup[name] = container.innerHTML;
   }
+
+  const captureAgent = (state: string) => {
+    for (const locale of ["en", "es", "ja"] as const) {
+      i18n.setLocale(locale);
+      agentMarkup.set(`${locale}-${state}`, container.innerHTML.replace("width: 320px", "width: 420px"));
+    }
+    i18n.setLocale("en");
+  };
+  const emit = (name: string, payload: unknown) => {
+    const handler = listenMock.mock.calls.findLast(([event]) => event === name)![1];
+    handler({ payload });
+  };
+  emit("terminal_attachment", true);
+  captureAgent("connected");
+  emit("terminal_edit_check", { ...stamp, reply: "terminal-ready-" + "a".repeat(64) });
+  captureAgent("editing");
+  const next = { ...stamp, revision: 2, content_epoch: 2 };
+  acknowledge(next);
+  await vi.waitFor(() => expect(container.querySelector(".status-external-agent button")).toBeInTheDocument());
+  captureAgent("retry");
+  emit("terminal_attachment", false);
+  stamp = next;
+  fireEvent.click(container.querySelector(".status-external-agent button")!);
+  await vi.waitFor(() => expect(container.querySelector(".status-external-agent")).toBeNull());
+
   // A cold Play while the instruments load: the transport reads PLAY while the
   // worker prepares the arrangement.
   build = FOREGROUND;
@@ -129,6 +160,23 @@ async function measure(engine: string, body: string, viewport: { width: number; 
       const name = document.querySelector<HTMLElement>(".build-progress-name");
       const project = document.querySelector(".status-project")!.getBoundingClientRect();
       const barWidth = Math.round(bar.width);
+      const agent = document.querySelector<HTMLElement>(".status-external-agent");
+      const agentBox = agent?.getBoundingClientRect();
+      const contrast = (element: HTMLElement) => {
+        const ctx = document.createElement("canvas").getContext("2d")!;
+        const style = getComputedStyle(element);
+        const luminance = (color: string) => {
+          ctx.fillStyle = color;
+          ctx.fillRect(0, 0, 1, 1);
+          const channels = [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3).map(channel => {
+            const value = channel / 255;
+            return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+          });
+          return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
+        };
+        const colors = [luminance(style.color), luminance(style.backgroundColor)];
+        return (Math.max(...colors) + 0.05) / (Math.min(...colors) + 0.05);
+      };
       return {
         // The transport state leads the left side and must survive the squeeze.
         state: {
@@ -138,6 +186,7 @@ async function measure(engine: string, body: string, viewport: { width: number; 
         },
         overlap: right.left < left.right - 0.5,
         barWidth,
+        barHeight: bar.height,
         // A box wider than its own track spills over its neighbours even when
         // its text is clipped to the box.
         project: {
@@ -152,6 +201,13 @@ async function measure(engine: string, body: string, viewport: { width: number; 
         label: whole(".build-progress-text"),
         time: whole(".status-transport-time"),
         history: whole(".undo-history-toggle"),
+        agent: agent && agentBox ? {
+          ...whole(".status-external-agent"),
+          left: agentBox.left,
+          right: agentBox.right,
+          top: agentBox.top,
+          contrast: contrast(agent),
+        } : null,
       };
     });
   } finally {
@@ -160,6 +216,32 @@ async function measure(engine: string, body: string, viewport: { width: number; 
 }
 
 describe("status bar while a project loads", () => {
+  const agentCases = ["chromium", "webkit"].flatMap(engine => [
+    { engine, locale: "en", theme: "dark" },
+    { engine, locale: "es", theme: "ivory" },
+    { engine, locale: "ja", theme: "signal" },
+  ]);
+
+  it.each(agentCases)("keeps the $locale agent status legible and stationary on a narrow $theme bar in $engine", async ({ engine, locale, theme }) => {
+    const found = await Promise.all(["connected", "editing", "retry"].map(state =>
+      measure(engine, agentMarkup.get(`${locale}-${state}`)!, { width: 933, height: 600 }, theme),
+    ));
+    expect(found[0].barWidth).toBeLessThan(540);
+    for (const current of found) {
+      expect(current.agent, JSON.stringify(current)).toMatchObject({ clipped: false, insideBar: true });
+      expect(current.agent!.contrast).toBeGreaterThanOrEqual(4.5);
+      expect(current.agent!.left).toBe(found[0].agent!.left);
+      expect(current.agent!.right).toBe(found[0].agent!.right);
+      expect(current.agent!.top).toBe(found[0].agent!.top);
+      expect(current.barHeight).toBe(found[0].barHeight);
+      expect(current.project).toEqual(found[0].project);
+      for (const part of [current.chip, current.time, current.history]) {
+        expect(part, JSON.stringify(current)).toMatchObject({ insideBar: true, clipped: false });
+      }
+    }
+    expect(new Set(found.map(current => current.agent?.text)).size).toBe(3);
+  });
+
   it("names a waiting Play once: the loading chip, not a second rendering chip", () => {
     const bar = new DOMParser().parseFromString(markup.foreground, "text/html").querySelector(".status-bar")!;
     expect(bar.querySelector(".status-chip.build-progress")).not.toBeNull();

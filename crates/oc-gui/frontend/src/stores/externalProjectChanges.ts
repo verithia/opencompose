@@ -18,7 +18,7 @@ type Check = TerminalEditStamp & { reply: string };
 
 // Undefined is still awaiting a decision. Null confirms the vote has
 // retired without a known version, so it always needs a project read.
-type Grant = { request: Check; released?: TerminalEditStamp | null; retry?: boolean };
+type Grant = { request: Check; released?: TerminalEditStamp | null; recovery?: "retry" | "syncing" };
 
 // A granted write survives listener and panel remounts. Only a replacement
 // document or its own completion can retire it, never another client's reply.
@@ -60,7 +60,12 @@ holdDocumentWrite(terminalEditing, "clip");
 const [delayed, setDelayed] = createSignal<Grant>();
 export function terminalRefreshNeeded() {
   const owner = current();
-  return !!owner && (owner.retry === true || delayed() === owner);
+  return !!owner && (owner.recovery === "retry" || delayed() === owner);
+}
+
+export function terminalSynchronizing() {
+  const owner = current();
+  return !!owner && (owner.released !== undefined || owner.recovery !== undefined);
 }
 
 async function refresh(owner: Grant): Promise<"applied" | "retry" | "superseded"> {
@@ -90,7 +95,7 @@ async function refresh(owner: Grant): Promise<"applied" | "retry" | "superseded"
     log.warn("project", String(error));
   }
   if (current() !== owner) return "superseded";
-  setGrant({ ...owner, retry: true });
+  setGrant({ ...owner, recovery: "retry" });
   return "retry";
 }
 
@@ -105,7 +110,7 @@ async function vote(owner: Grant, accept: boolean): Promise<void> {
     // with the same nonce joins the writer or retires its pending vote.
     // Never retry a yes, or read the project before this fence completes.
     if (accept) return vote(owner, false);
-    setGrant({ ...owner, retry: true });
+    setGrant({ ...owner, recovery: "retry" });
     return;
   }
   if (current() !== owner) return;
@@ -126,7 +131,7 @@ async function vote(owner: Grant, accept: boolean): Promise<void> {
 export function retryTerminalRefresh() {
   const owner = current();
   if (!owner || !terminalRefreshNeeded()) return;
-  const checking = { ...owner, retry: false };
+  const checking: Grant = { ...owner, recovery: "syncing" };
   setGrant(checking);
   if (checking.released === undefined) void vote(checking, false);
   else void refresh(checking);
@@ -182,7 +187,7 @@ export function mountExternalProjectChanges(startupReady: Promise<unknown>): () 
     });
     createComputed(() => {
       const owner = grant();
-      if (!owner || owner.retry) return;
+      if (!owner || owner.recovery === "retry") return;
       const timer = setTimeout(() => {
         if (current() === owner) setDelayed(owner);
       }, 5000);

@@ -121,6 +121,7 @@ fn parallel_builtin_tracks_are_deterministic_and_faster() {
             cancel: None,
             worker_options: crate::render_parallel::RenderWorkerOptions::default(),
             eager_work_budget: None,
+            prove_samples: false,
         },
     )
     .expect("parallel render");

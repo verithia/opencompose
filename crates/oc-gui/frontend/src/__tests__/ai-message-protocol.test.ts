@@ -189,9 +189,10 @@ describe("versioned local message semantics", () => {
     expect(rows).toHaveLength(4);
     expect(rows[0].role).toBe("tool");
     expect(rows[0].tool?.name).toBe("project_edit");
-    expect(rows[0].external).toEqual({ source: "terminal", operation: "op-1" });
+    expect(rows[0].external).toEqual({ source: "terminal", operation: "op-1", status: "done" });
     expect(rows[0].error).toBe(false);
     expect(rows[1].tool?.name).toBe("clip_operation");
+    expect(rows[1].external?.status).toBe("failed");
     expect(rows[1].error).toBe(true);
     expect(rows[2].tool?.name).toBe("ocp_session");
     expect(rows[2].external).toEqual({ source: "terminal", operation: "legacy-op-5" });

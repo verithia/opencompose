@@ -74,6 +74,71 @@ pub(crate) fn render_splices_at(
     Ok(out)
 }
 
+pub(crate) enum BatchReadback {
+    Indexed(OwnedEditSession),
+    Text(String),
+}
+
+/// Keep a splice within its own declaration even when a sibling edit is
+/// far away. A changed declaration layout still needs a fresh read.
+pub(crate) fn batch_readback(
+    source: &str,
+    reader: Option<&OwnedEditSession>,
+    mut changes: Vec<(Range<usize>, String)>,
+    mut placed: impl FnMut(&Range<usize>, usize),
+) -> Result<BatchReadback, Issue> {
+    normalize(source, &mut changes)?;
+    let mut old = 0;
+    let mut new = 0;
+    for (range, text) in &changes {
+        new += range.start - old;
+        placed(range, new);
+        new += text.len();
+        old = range.end;
+    }
+    if let Some(reader) = reader
+        && let Some(refreshed) = refresh_batch(source, reader, &changes)
+    {
+        return Ok(BatchReadback::Indexed(refreshed));
+    }
+    Ok(BatchReadback::Text(render_splices(source, changes)?))
+}
+
+fn refresh_batch(
+    source: &str,
+    reader: &OwnedEditSession,
+    changes: &[(Range<usize>, String)],
+) -> Option<OwnedEditSession> {
+    let mut groups: Vec<(Range<usize>, String)> = Vec::new();
+    let mut end = 0;
+    for (range, text) in changes {
+        if &source[range.clone()] == text {
+            continue;
+        }
+        if let Some((span, combined)) = groups.last_mut()
+            && range.start < end
+        {
+            if range.end > end {
+                return None;
+            }
+            combined.push_str(&source[span.end..range.start]);
+            combined.push_str(text);
+            span.end = range.end;
+        } else {
+            let owner = reader.declaration_range_at(range.start)?;
+            if range.end > owner.end {
+                return None;
+            }
+            end = owner.end;
+            groups.push((range.clone(), text.clone()));
+        }
+    }
+    if groups.is_empty() {
+        return Some(reader.clone());
+    }
+    reader.refresh_declarations(&groups)
+}
+
 pub(crate) fn newline(source: &str) -> &'static str {
     if source.contains("\r\n") {
         "\r\n"

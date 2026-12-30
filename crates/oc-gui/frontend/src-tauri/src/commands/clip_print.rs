@@ -504,6 +504,8 @@ fn declarations(
     let new_track = if mode == Mode::Consolidate {
         let line = authored::serialize_placement(&snippet, &placement).map_err(Issue::from)?;
         changes.push(Change::Replace {
+            make_unique: false,
+            event_base: None,
             selector: format!("placement({})", intervals[0].placement.0),
             dsl: line.trim().to_owned(),
         });
@@ -530,6 +532,8 @@ fn declarations(
             original.muted = true;
             let dsl = authored::serialize_placement(project, &original).map_err(Issue::from)?;
             changes.push(Change::Replace {
+                make_unique: false,
+                event_base: None,
                 selector: format!("placement({})", item.placement.0),
                 dsl: dsl.trim().to_owned(),
             });

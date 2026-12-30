@@ -795,9 +795,10 @@ mod read;
 mod syntax;
 pub use clock_edit::ClockEdit;
 pub use read::{
-    EditSession, FormOwner, IsolationReadback, LoweredShorthand, MaterializedClip,
-    OwnedEditSession, ShorthandScope, lower_shorthand, parse, parse_automation_value, parse_bytes,
-    parse_document, parse_event_line, parse_with_limits, scan_source,
+    DeclarationOwner, EditSession, FormOwner, IsolationReadback, LoweredShorthand,
+    MaterializedClip, OwnedEditSession, ShorthandScope, lower_shorthand, parse,
+    parse_automation_value, parse_bytes, parse_document, parse_event_line, parse_with_limits,
+    scan_source,
 };
 pub use syntax::{Diagnostic, DiagnosticKind, Document, Line, SourceTree, SyntaxSubject};
 mod write;

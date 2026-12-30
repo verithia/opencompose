@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ops::Range;
 
+mod reversible;
+pub(in crate::state) use reversible::Direction;
+use reversible::{Anchor, AnchoredSpan, Anchors};
+
 mod proof;
 pub(super) use proof::Proof;
 #[cfg(test)]
@@ -114,6 +118,7 @@ struct TextEdit<T> {
     insert: T,
 }
 
+#[cfg(test)]
 impl<'a> TextEdit<&'a str> {
     fn from_ranges(removed: Range<usize>, insert: Range<usize>, source: &'a str) -> Self {
         Self {
@@ -228,16 +233,10 @@ struct IsolationProof {
     append: bool,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum PairMode {
-    Journal,
-    WithProvisionalInverse,
-}
+const LOCAL_REVERSIBLE_HEADER: &[u8] = b"OC-CLIP\x06";
 
-pub(super) struct EncodedPair {
-    pub(super) forward: Vec<u8>,
-    pub(super) inverse: Vec<u8>,
-    pub(super) provisional: Option<Vec<u8>>,
+pub(super) struct EncodedEdit {
+    pub(super) bytes: Vec<u8>,
     pub(super) samples: crate::edit_history::SampleRefs,
 }
 
@@ -248,37 +247,35 @@ fn empty_description() -> ChangeSet {
     }
 }
 
-fn encode_pair<'a, P: Serialize + subtrees::SampleChanges>(
-    header: &[u8],
+fn encode_edit<'a, P: Serialize + subtrees::SampleChanges>(
     forward: Delta<&str, P>,
-    inverse: impl FnOnce() -> Result<Delta<&'a str, P>>,
-    mode: PairMode,
-) -> Result<EncodedPair> {
+    reverse: Delta<&str, P>,
+    text: (&'a str, &'a str),
+    groups: impl IntoIterator<Item = (AnchoredSpan, AnchoredSpan, &'a [SourceEdit])>,
+    local: bool,
+    anchors: Option<(&Anchors, &Anchors)>,
+) -> Result<EncodedEdit> {
     let mut paths = crate::edit_history::SamplePaths::default();
     forward
         .project
         .visit_samples(&mut |path| paths.record(path));
-    let forward = encode_version(header, &forward)?;
-    let mut inverse = inverse()?;
     let mut previous = crate::edit_history::SamplePaths::default();
-    inverse
+    reverse
         .project
         .visit_samples(&mut |path| previous.record(path));
-    let named_inverse = encode_version(header, &inverse)?;
-    let provisional = match mode {
-        PairMode::Journal => None,
-        PairMode::WithProvisionalInverse => {
-            // Provisional rollback uses the same typed reverse operation
-            // without the published description or selective-rewind proof.
-            inverse.description = empty_description();
-            inverse.scope = None;
-            Some(encode_version(header, &inverse)?)
-        }
-    };
-    Ok(EncodedPair {
-        forward,
-        inverse: named_inverse,
-        provisional,
+    Ok(EncodedEdit {
+        bytes: reversible::encode(
+            forward,
+            reverse,
+            text,
+            groups,
+            if local {
+                LOCAL_REVERSIBLE_HEADER
+            } else {
+                reversible::HEADER
+            },
+            anchors,
+        )?,
         samples: paths.changed_refs(previous),
     })
 }
@@ -288,10 +285,12 @@ fn limits() -> compressed::CodecLimits {
     limits.max_encoded_bytes -= HEADER.len();
     limits
 }
+#[cfg(test)]
 fn encode(delta: &Delta<impl Serialize>) -> Result<Vec<u8>> {
     encode_version(HEADER, delta)
 }
 
+#[cfg(test)]
 fn encode_version(header: &[u8], delta: &Delta<impl Serialize, impl Serialize>) -> Result<Vec<u8>> {
     let data = compressed::encode_value(delta, limits()).map_err(|reason| reason.to_string())?;
     let mut encoded = Vec::with_capacity(header.len() + data.len());
@@ -312,7 +311,7 @@ fn decode_local(bytes: &[u8]) -> Result<Delta<String, LocalEdit>> {
 }
 
 pub(super) fn is_delta(bytes: &[u8]) -> bool {
-    bytes.starts_with(HEADER) || bytes.starts_with(LOCAL_HEADER)
+    bytes.starts_with(HEADER) || bytes.starts_with(LOCAL_HEADER) || is_reversible(bytes)
 }
 
 fn decode(bytes: &[u8]) -> Result<Delta<String>> {
@@ -323,71 +322,54 @@ fn decode(bytes: &[u8]) -> Result<Delta<String>> {
     Ok(delta)
 }
 
-pub(super) fn pair(old: (&Project, &str), new: (&Project, &str)) -> Result<(Vec<u8>, Vec<u8>)> {
-    let EncodedPair {
-        forward, inverse, ..
-    } = pair_with_ranges(old, new, &source_edits(old.1, new.1), PairMode::Journal)?;
-    Ok((forward, inverse))
+pub(super) fn is_reversible(bytes: &[u8]) -> bool {
+    bytes.starts_with(reversible::HEADER) || bytes.starts_with(LOCAL_REVERSIBLE_HEADER)
 }
 
-pub(super) fn pair_with_ranges(
+#[cfg(test)]
+pub(super) fn pair(old: (&Project, &str), new: (&Project, &str)) -> Result<(Vec<u8>, Vec<u8>)> {
+    let edit = edit_with_ranges(old, new, &source_edits(old.1, new.1), None)?;
+    Ok((edit.bytes, Vec::new()))
+}
+
+pub(super) fn edit_with_ranges(
     old: (&Project, &str),
     new: (&Project, &str),
     ranges: &[SourceEdit],
-    mode: PairMode,
-) -> Result<EncodedPair> {
+    readers: Option<(&OwnedEditSession, &OwnedEditSession)>,
+) -> Result<EncodedEdit> {
     let (a, before) = old;
     let (b, after) = new;
-    let forward = ranges
-        .iter()
-        .cloned()
-        .map(|(a, b)| TextEdit::from_ranges(a, b, after))
-        .collect();
-    let inverse = ranges
-        .iter()
-        .cloned()
-        .map(|(a, b)| TextEdit::from_ranges(b, a, before))
-        .collect();
     let from = stamp(a, before);
     let to = stamp(b, after);
-    let direction = |from, to, text, a, b| Delta {
+    let anchors = readers.map(|(old, new)| (Anchors::new(a, old), Anchors::new(b, new)));
+    let direction = |from, to, a, b, description| Delta {
         from,
         to,
-        text,
+        text: Vec::new(),
         project: ProjectEdit::between(a, b),
-        description: super::changes(a, b),
+        description,
         scope: None,
         isolation: None,
     };
-    encode_pair(
-        HEADER,
-        direction(from, to, forward, a, b),
-        || Ok(direction(to, from, inverse, b, a)),
-        mode,
+    encode_edit(
+        direction(from, to, a, b, super::changes(a, b)),
+        direction(to, from, b, a, empty_description()),
+        (before, after),
+        [(
+            AnchoredSpan {
+                anchor: Anchor::Document,
+                span: 0..before.len(),
+            },
+            AnchoredSpan {
+                anchor: Anchor::Document,
+                span: 0..after.len(),
+            },
+            ranges,
+        )],
+        false,
+        anchors.as_ref().map(|(a, b)| (a, b)),
     )
-}
-
-pub(super) fn inverse(
-    current: (&Project, &str),
-    previous: (&Project, &str),
-    forward_ranges: &[SourceEdit],
-) -> Result<Vec<u8>> {
-    let (a, before) = current;
-    let (b, after) = previous;
-    let text = forward_ranges
-        .iter()
-        .cloned()
-        .map(|(old, new)| TextEdit::from_ranges(new, old, after))
-        .collect();
-    encode(&Delta {
-        from: stamp(a, before),
-        to: stamp(b, after),
-        text,
-        project: ProjectEdit::between(a, b),
-        description: empty_description(),
-        scope: None,
-        isolation: None,
-    })
 }
 
 fn local_spans(
@@ -469,99 +451,91 @@ fn local_split(
     }
 }
 
-pub(super) fn local_pair(
-    old: (&Project, &str),
-    new: (&Project, &str),
-    ranges: &[SourceEdit],
+pub(super) fn local_edit<'a>(
+    old: (&Project, &'a str),
+    new: (&Project, &'a str),
+    ranges: &'a [SourceEdit],
     owner: EditOwner,
     proofs: (&Proof, &Proof),
-    mode: PairMode,
-) -> Option<Result<EncodedPair>> {
+) -> Option<Result<EncodedEdit>> {
     let spans = local_spans(old, new, owner, proofs)?;
     let split = local_split(ranges, &spans, (old.1, new.1))?;
-    let direction = |from, to, text, a, b, proof: &Proof, next: &Proof| {
+    let direction = |from, to, a, b, proof: &Proof, next: &Proof, description| {
         Ok::<_, String>(Delta {
             from,
             to,
-            text,
+            text: Vec::new(),
             project: LocalEdit::between_with_split(a, b, owner, split).ok_or(INVALID)?,
-            description: proof.describe(a, b, owner).ok_or(INVALID)?,
+            description,
             scope: Some(ScopeProof {
                 from: proof.scope_stamp(a, owner).ok_or(INVALID)?,
                 to: next.scope_stamp(b, owner).ok_or(INVALID)?,
-                starts: proof
-                    .ranges(owner)
-                    .ok_or(INVALID)?
-                    .into_iter()
-                    .map(|range| range.start)
-                    .collect(),
+                starts: Vec::new(),
             }),
             isolation: None,
         })
     };
-    let forward = ranges
-        .iter()
-        .cloned()
-        .map(|(a, b)| TextEdit::from_ranges(a, b, new.1))
-        .collect();
-    let inverse = ranges
-        .iter()
-        .cloned()
-        .map(|(a, b)| TextEdit::from_ranges(b, a, old.1))
-        .collect();
+    let owners = match owner {
+        EditOwner::Tracks(a, b) => {
+            let (a, b) = (EditOwner::Track(a), EditOwner::Track(b));
+            if proofs.0.range(a)?.start < proofs.0.range(b)?.start {
+                vec![a, b]
+            } else {
+                vec![b, a]
+            }
+        }
+        owner => vec![owner],
+    };
+    let (left, right) = ranges.split_at(split.unwrap_or(ranges.len()));
     Some((|| {
+        let groups = owners
+            .into_iter()
+            .zip(spans)
+            .zip([left, right])
+            .map(|((owner, (a, b)), edits)| {
+                Ok::<_, String>((
+                    AnchoredSpan {
+                        anchor: Anchor::owner(old.0, owner).ok_or(INVALID)?,
+                        span: a,
+                    },
+                    AnchoredSpan {
+                        anchor: Anchor::owner(new.0, owner).ok_or(INVALID)?,
+                        span: b,
+                    },
+                    edits,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let from = proofs.0.project_stamp(old.0, owner)?;
         let to = proofs.1.project_stamp(new.0, owner)?;
-        encode_pair(
-            LOCAL_HEADER,
-            direction(from, to, forward, old.0, new.0, proofs.0, proofs.1)?,
-            || direction(to, from, inverse, new.0, old.0, proofs.1, proofs.0),
-            mode,
+        let description = proofs.0.describe(old.0, new.0, owner).ok_or(INVALID)?;
+        encode_edit(
+            direction(from, to, old.0, new.0, proofs.0, proofs.1, description)?,
+            direction(
+                to,
+                from,
+                new.0,
+                old.0,
+                proofs.1,
+                proofs.0,
+                empty_description(),
+            )?,
+            (old.1, new.1),
+            groups,
+            true,
+            None,
         )
     })())
 }
 
-pub(super) fn local_inverse(
-    current: (&Project, &str),
-    previous: (&Project, &str),
-    ranges: &[SourceEdit],
-    owner: EditOwner,
-    proofs: (&Proof, &Proof),
-) -> Option<Result<Vec<u8>>> {
-    let spans = local_spans(previous, current, owner, (proofs.1, proofs.0))?;
-    let split = local_split(ranges, &spans, (previous.1, current.1))?;
-    let text = ranges
-        .iter()
-        .cloned()
-        .map(|(old, new)| TextEdit::from_ranges(new, old, previous.1))
-        .collect();
-    let project = LocalEdit::between_with_split(current.0, previous.0, owner, split)?;
-    Some((|| {
-        encode_version(
-            LOCAL_HEADER,
-            &Delta {
-                from: proofs.0.project_stamp(current.0, owner)?,
-                to: proofs.1.project_stamp(previous.0, owner)?,
-                text,
-                project,
-                description: empty_description(),
-                scope: None,
-                isolation: None,
-            },
-        )
-    })())
-}
-
-/// Encode just the staged row and the definitions added at EOF. Both
-/// directions carry the same readback shape and use the installed proofs.
-pub(super) fn isolation_pair<'a>(
-    old: (&'a Project, &'a str),
-    new: (&'a Project, &'a str),
-    ranges: &[SourceEdit],
+/// Encode the edited row and definitions added at EOF using the installed proofs.
+pub(super) fn isolation_edit<'a>(
+    old: (&Project, &'a str),
+    new: (&Project, &'a str),
+    ranges: &'a [SourceEdit],
     shape: IsolationReadback,
     proofs: (&Proof, &Proof),
-    mode: PairMode,
-) -> Option<Result<EncodedPair>> {
+) -> Option<Result<EncodedEdit>> {
     let [(old_row, new_row), (old_tail, new_tail)] = ranges else {
         return None;
     };
@@ -590,47 +564,62 @@ pub(super) fn isolation_pair<'a>(
         return None;
     }
     let forward_project = ProjectEdit::between_isolation(old.0, new.0, shape.row, first_clip)?;
-    let inverse_project = ProjectEdit::between_isolation(new.0, old.0, shape.row, first_clip)?;
-    let direction = |append: bool, from, to, project, description| {
-        let text = if append {
-            vec![
-                TextEdit::from_ranges(old_row.clone(), new_row.clone(), new.1),
-                TextEdit::from_ranges(old_tail.clone(), new_tail.clone(), new.1),
-            ]
-        } else {
-            vec![
-                TextEdit::from_ranges(new_row.clone(), old_row.clone(), old.1),
-                TextEdit::from_ranges(new_tail.clone(), old_tail.clone(), old.1),
-            ]
-        };
-        Delta {
-            from,
-            to,
-            text,
-            project,
-            description,
-            scope: None,
-            isolation: Some(IsolationProof {
-                row: shape.row,
-                first_clip,
-                added_clips: shape.added_clips,
-                added_clip_bytes,
-                added_placements: shape.added_placements,
-                append,
-            }),
-        }
+    let reverse_project = ProjectEdit::between_isolation(new.0, old.0, shape.row, first_clip)?;
+    let owner = EditOwner::Track(shape.row);
+    let direction = |from, to, project, description| Delta {
+        from,
+        to,
+        text: Vec::new(),
+        project,
+        description,
+        scope: None,
+        isolation: Some(IsolationProof {
+            row: shape.row,
+            first_clip,
+            added_clips: shape.added_clips,
+            added_clip_bytes,
+            added_placements: shape.added_placements,
+            append: true,
+        }),
     };
     Some((|| {
         let from = proofs.0.isolation_stamp(old.0, shape.row, first_clip)?;
         let to = proofs.1.isolation_stamp(new.0, shape.row, first_clip)?;
-        let owner = EditOwner::Track(shape.row);
-        let forward = proofs.0.describe(old.0, new.0, owner).ok_or(INVALID)?;
-        let backward = proofs.1.describe(new.0, old.0, owner).ok_or(INVALID)?;
-        encode_pair(
-            HEADER,
-            direction(true, from, to, forward_project, forward),
-            || Ok(direction(false, to, from, inverse_project, backward)),
-            mode,
+        encode_edit(
+            direction(
+                from,
+                to,
+                forward_project,
+                proofs.0.describe(old.0, new.0, owner).ok_or(INVALID)?,
+            ),
+            direction(to, from, reverse_project, empty_description()),
+            (old.1, new.1),
+            [
+                (
+                    AnchoredSpan {
+                        anchor: Anchor::owner(old.0, owner).ok_or(INVALID)?,
+                        span: old_row.clone(),
+                    },
+                    AnchoredSpan {
+                        anchor: Anchor::owner(new.0, owner).ok_or(INVALID)?,
+                        span: new_row.clone(),
+                    },
+                    &ranges[..1],
+                ),
+                (
+                    AnchoredSpan {
+                        anchor: Anchor::End,
+                        span: old_tail.clone(),
+                    },
+                    AnchoredSpan {
+                        anchor: Anchor::End,
+                        span: new_tail.clone(),
+                    },
+                    &ranges[1..],
+                ),
+            ],
+            false,
+            None,
         )
     })())
 }
@@ -642,14 +631,16 @@ pub(super) fn describe(bytes: &[u8]) -> Option<ChangeSet> {
     }
     let data = bytes
         .strip_prefix(HEADER)
-        .or_else(|| bytes.strip_prefix(LOCAL_HEADER))?;
+        .or_else(|| bytes.strip_prefix(LOCAL_HEADER))
+        .or_else(|| bytes.strip_prefix(reversible::HEADER))
+        .or_else(|| bytes.strip_prefix(LOCAL_REVERSIBLE_HEADER))?;
     let stored: Description = compressed::decode_value(data, limits()).ok()?;
     Some(stored.description)
 }
 
 #[cfg(test)]
 fn apply(bytes: &[u8], project: &mut Project, source: &mut String) -> Result<()> {
-    apply_cached(bytes, project, source, &mut None)
+    apply_cached(bytes, Direction::Forward, project, source, &mut None)
         .map(|_| ())
         .map_err(|error| error.to_string())
 }
@@ -685,15 +676,32 @@ impl std::fmt::Display for ReplayError {
 /// can change the declaration layout and therefore drops the cached receipt.
 pub(super) fn apply_cached(
     bytes: &[u8],
+    direction: Direction,
     project: &mut Project,
     source: &mut String,
     proof: &mut Option<Proof>,
 ) -> std::result::Result<Option<ScopedHint>, ReplayError> {
-    if let Some((hint, changes)) = apply_local(bytes, project, source, proof)? {
+    if let Some((hint, changes)) = apply_local(bytes, direction, project, source, proof)? {
         changes.apply(source);
         return Ok(Some(hint));
     }
-    let delta = decode(bytes)?;
+    let cold;
+    let delta = if bytes.starts_with(reversible::HEADER) {
+        let record = reversible::decode::<ProjectEdit>(bytes, reversible::HEADER)?;
+        let proof = match (proof.as_ref(), record.isolation().is_some()) {
+            (None, true) => {
+                cold = cold_proof(project, source)?;
+                Some(&cold)
+            }
+            (proof, _) => proof,
+        };
+        let anchors = structural_anchors(project, source, proof, &record)?;
+        let delta = record.orient(direction, project, source, proof, anchors.as_ref())?;
+        delta.project.validate_watermark()?;
+        delta
+    } else {
+        decode(bytes)?
+    };
     if let Some(isolation) = delta.isolation {
         apply_isolation(delta, isolation, project, source, proof)?;
         return Ok(None);
@@ -701,11 +709,19 @@ pub(super) fn apply_cached(
     if delta.from != stamp(project, source) {
         return Err(ReplayError::BaseChanged);
     }
-    apply_text(delta.text, source)?;
-    delta.project.apply(project)?;
-    if delta.to != stamp(project, source) {
-        return Err(INVALID.into());
+    let mut staged_source = source.clone();
+    let mut staged_project = project.clone();
+    apply_text(delta.text, &mut staged_source)
+        .map_err(|error| format!("Clip history structural source edit: {error}"))?;
+    delta
+        .project
+        .apply(&mut staged_project)
+        .map_err(|error| format!("Clip history structural identity edit: {error}"))?;
+    if delta.to != stamp(&staged_project, &staged_source) {
+        return Err("Clip history structural result does not match the recorded endpoint".into());
     }
+    *source = staged_source;
+    *project = staged_project;
     *proof = None;
     Ok(None)
 }
@@ -820,6 +836,27 @@ fn apply_isolation(
     Ok(())
 }
 
+fn structural_anchors(
+    project: &Project,
+    source: &str,
+    proof: Option<&Proof>,
+    record: &reversible::Record<String, ProjectEdit>,
+) -> Result<Option<Anchors>> {
+    if record.isolation().is_some() || !record.uses_proof() {
+        return Ok(None);
+    }
+    let owned;
+    let reader = match proof.and_then(Proof::reader) {
+        Some(reader) if reader.text() == source => reader,
+        _ => {
+            owned = OwnedEditSession::open(source, Default::default())
+                .map_err(|error| error.to_string())?;
+            &owned
+        }
+    };
+    Ok(Some(Anchors::new(project, reader)))
+}
+
 fn cold_proof(project: &Project, source: &str) -> Result<Proof> {
     let reader = OwnedEditSession::open(source, Default::default()).map_err(|e| e.to_string())?;
     Proof::new(project, &reader).ok_or_else(|| INVALID.into())
@@ -875,14 +912,14 @@ struct CheckedLocalEdit {
 /// The caller applies the returned text changes to that same base.
 pub(super) fn apply_local(
     bytes: &[u8],
+    direction: Direction,
     project: &mut Project,
     source: &str,
     cache: &mut Option<Proof>,
 ) -> std::result::Result<Option<(ScopedHint, LocalSource)>, ReplayError> {
-    if !bytes.starts_with(LOCAL_HEADER) {
+    if !is_local(bytes) {
         return Ok(None);
     }
-    let delta = decode_local(bytes)?;
     let cold;
     let proof = if let Some(proof) = cache.as_ref() {
         proof
@@ -890,6 +927,7 @@ pub(super) fn apply_local(
         cold = cold_proof(project, source)?;
         &cold
     };
+    let delta = read_local(bytes, direction, project, source, proof)?;
     let checked = check_local_delta(delta, project, source, proof, false)?;
     checked.staged.apply(project);
     *cache = Some(checked.source.proof.clone());
@@ -905,7 +943,7 @@ pub(super) fn verifies_local_reversal(
     from: (&Project, &str, &Proof),
     to: (&Project, &Proof),
 ) -> bool {
-    let Ok(delta) = decode_local(bytes) else {
+    let Ok(delta) = read_local(bytes, Direction::Reverse, from.0, from.1, from.2) else {
         return false;
     };
     if delta.project.owner() != owner || to.1.project_stamp(to.0, owner).ok() != Some(delta.to) {
@@ -925,13 +963,12 @@ pub(super) fn rewind_cached(
 ) -> std::result::Result<(), ReplayError> {
     let revision = project.revision;
     let watermark = project.identity_high_water;
-    if !bytes.starts_with(LOCAL_HEADER) {
-        apply_cached(bytes, project, source, cache)?;
+    if !is_local(bytes) {
+        apply_cached(bytes, Direction::Reverse, project, source, cache)?;
         project.revision = revision;
         project.identity_high_water = watermark.max(project.identity_high_water);
         return Ok(());
     }
-    let delta = decode_local(bytes)?;
     let cold;
     let proof = if let Some(proof) = cache.as_ref() {
         proof
@@ -939,6 +976,7 @@ pub(super) fn rewind_cached(
         cold = cold_proof(project, source)?;
         &cold
     };
+    let delta = read_local(bytes, Direction::Reverse, project, source, proof)?;
     let checked = check_local_delta(delta, project, source, proof, true)?;
     checked.staged.apply(project);
     project.revision = revision;
@@ -946,6 +984,30 @@ pub(super) fn rewind_cached(
     *cache = Some(checked.source.proof.clone());
     checked.source.apply(source);
     Ok(())
+}
+
+fn is_local(bytes: &[u8]) -> bool {
+    bytes.starts_with(LOCAL_HEADER) || bytes.starts_with(LOCAL_REVERSIBLE_HEADER)
+}
+
+fn read_local(
+    bytes: &[u8],
+    direction: Direction,
+    project: &Project,
+    source: &str,
+    proof: &Proof,
+) -> std::result::Result<Delta<String, LocalEdit>, ReplayError> {
+    if !bytes.starts_with(LOCAL_REVERSIBLE_HEADER) {
+        return Ok(decode_local(bytes)?);
+    }
+    let record = reversible::decode(bytes, LOCAL_REVERSIBLE_HEADER)?;
+    let delta: Delta<String, LocalEdit> =
+        record.orient(direction, project, source, Some(proof), None)?;
+    if delta.isolation.is_some() {
+        return Err(INVALID.into());
+    }
+    delta.project.validate_watermark()?;
+    Ok(delta)
 }
 
 fn check_local_delta(
@@ -970,7 +1032,7 @@ fn check_local_delta(
     } else if rebase
         && let Some(scope) = delta.scope
         && proof.scope_stamp(project, owner) == Some(scope.from)
-        && scope.starts.len() == spans.len()
+        && (scope.starts.is_empty() || scope.starts.len() == spans.len())
     {
         let (left, right) = delta.text.split_at_mut(first);
         for ((span, old_start), edits) in spans.iter().zip(scope.starts).zip([left, right]) {
@@ -1030,15 +1092,18 @@ fn check_local_delta(
         })
         .collect::<Vec<_>>();
     let placement = delta.project.single_placement();
-    let staged = delta.project.stage(project)?;
+    let staged = delta
+        .project
+        .stage(project)
+        .map_err(|error| format!("Clip history typed edit: {error}"))?;
     let next = proof
         .replay(project, &staged.declaration, &fragments)
-        .ok_or(INVALID)?;
+        .ok_or("Clip history typed owner cannot be rebound")?;
     if match rebased_to {
         Some(to) => next.scope_stamp(project, owner) != Some(to),
         None => next.edited_stamp(&staged.declaration)? != delta.to,
     } {
-        return Err(INVALID.into());
+        return Err("Clip history result does not match the recorded endpoint".into());
     }
     let placement_slot = placement.and_then(|(row, slot)| {
         let before = project.tracks.get(row)?.placements.get(slot)?;
@@ -1077,7 +1142,35 @@ pub(super) fn verify_result_cached(
     project: &Project,
     source: &str,
 ) -> std::result::Result<Option<Proof>, ReplayError> {
-    let (expected, actual, proof) = if bytes.starts_with(LOCAL_HEADER) {
+    let (expected, actual, proof) = if bytes.starts_with(LOCAL_REVERSIBLE_HEADER) {
+        let record = reversible::decode::<LocalEdit>(bytes, LOCAL_REVERSIBLE_HEADER)?;
+        let proof = cold_proof(project, source)?;
+        record.verify_endpoint(project, source, Some(&proof), None)?;
+        let expected = record.result_stamp();
+        let typed = record.typed_endpoint();
+        typed.validate_watermark()?;
+        let actual = proof.project_stamp(project, typed.owner())?;
+        (expected, actual, Some(proof))
+    } else if bytes.starts_with(reversible::HEADER) {
+        let record = reversible::decode::<ProjectEdit>(bytes, reversible::HEADER)?;
+        let proof = record
+            .isolation()
+            .map(|_| cold_proof(project, source))
+            .transpose()?;
+        let anchors = structural_anchors(project, source, proof.as_ref(), &record)?;
+        record.verify_endpoint(project, source, proof.as_ref(), anchors.as_ref())?;
+        let expected = record.result_stamp();
+        let actual = match record.isolation() {
+            Some(shape) => proof.as_ref().ok_or(INVALID)?.isolation_stamp(
+                project,
+                shape.row,
+                shape.first_clip,
+            )?,
+            None => stamp(project, source),
+        };
+        record.typed_endpoint().validate_watermark()?;
+        (expected, actual, proof)
+    } else if bytes.starts_with(LOCAL_HEADER) {
         let delta = decode_local(bytes)?;
         let proof = cold_proof(project, source)?;
         let actual = proof.project_stamp(project, delta.project.owner())?;

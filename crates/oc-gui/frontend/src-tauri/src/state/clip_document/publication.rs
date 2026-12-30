@@ -20,19 +20,38 @@ pub(super) struct ClipInstallation {
 
 impl ProjectTransaction {
     fn push_clip_step(&mut self, step: Vec<u8>, budget: usize) -> Result<(), String> {
+        self.reserve_clip_step(step.len(), budget)?;
+        self.clip_steps.push(step);
+        Ok(())
+    }
+
+    fn reserve_clip_step(&mut self, len: usize, budget: usize) -> Result<(), String> {
         let bytes = self
             .clip_step_bytes
-            .checked_add(step.len())
+            .checked_add(len)
             .filter(|&bytes| bytes <= budget)
             .ok_or_else(|| "Finish this transaction before making more edits.".to_owned())?;
-        self.clip_steps.push(step);
+        // The first step shares the pending row until that row is replaced.
+        if let Some(step) = self.clip_steps.last_mut()
+            && step.is_empty()
+            && let Some(entry) = &mut self.clip_entry
+        {
+            *step = std::mem::take(&mut entry.forward);
+        }
         self.clip_step_bytes = bytes;
         Ok(())
     }
 
     fn undo_last_clip_step(&mut self) {
         if let Some(step) = self.clip_steps.pop() {
-            self.clip_step_bytes -= step.len();
+            let len = if step.is_empty() {
+                self.clip_entry
+                    .as_ref()
+                    .map_or(0, |entry| entry.forward.len())
+            } else {
+                step.len()
+            };
+            self.clip_step_bytes -= len;
         } else {
             self.clip_undos += 1;
         }
@@ -249,37 +268,31 @@ impl AppStateInner {
             ),
             None => (current, self.dsl_source.as_str()),
         };
-        // A turn retains its base-to-tip edit and a separate inverse for
-        // each provisional step. Prepare both before updating the workspace.
         let owner = local.as_ref().map(|(owner, _)| *owner);
         let ranges = local
             .map(|(_, ranges)| ranges)
             .or_else(|| isolated.as_ref().map(|(_, ranges)| ranges.clone()))
             .unwrap_or_else(|| source_edits(&self.dsl_source, &next.source));
-        // Only an unchanged epoch guarantees the batch base and immediate
-        // predecessor also agree on typed history metadata such as the watermark.
-        let (mode, batch_ranges) = match batch {
-            Some(batch) if batch.base_stamp.content_epoch == self.content_epoch => {
-                (delta::PairMode::WithProvisionalInverse, None)
-            }
-            Some(_) if !current.same_source(&self.dsl_source, Some(before.0), before.1) => (
-                delta::PairMode::Journal,
-                Some(
-                    owner
-                        .and_then(|owner| {
-                            next.document.local_ranges_since(
-                                before.0,
-                                before.1,
-                                &next.source,
-                                owner,
-                            )
-                        })
-                        .unwrap_or_else(|| source_edits(before.1, &next.source)),
-                ),
-            ),
-            _ => (delta::PairMode::Journal, None),
+        // An unchanged epoch means the pending row is also the immediate
+        // reversal. Retain a single copy until a second step replaces it.
+        let shared_step =
+            batch.is_some_and(|batch| batch.base_stamp.content_epoch == self.content_epoch);
+        let batch_ranges = if batch.is_some()
+            && !shared_step
+            && !current.same_source(&self.dsl_source, Some(before.0), before.1)
+        {
+            Some(
+                owner
+                    .and_then(|owner| {
+                        next.document
+                            .local_ranges_since(before.0, before.1, &next.source, owner)
+                    })
+                    .unwrap_or_else(|| source_edits(before.1, &next.source)),
+            )
+        } else {
+            None
         };
-        let history::PreparedClipEntry { entry, provisional } = self
+        let entry = self
             .undo
             .prepare_clip_entry(
                 history::ClipTransition {
@@ -289,47 +302,50 @@ impl AppStateInner {
                     owner,
                 },
                 edit,
-                mode,
             )
             .map_err(publication)?;
         if let Some(batch) = &mut self.transaction {
-            let tip = (&next.document.project, next.source.as_str());
-            let prior = (&current.project, self.dsl_source.as_str());
-            let step = match provisional {
-                Some(step) => step,
-                None => owner
+            let budget = SourceLimits::default().document.max_decoded_bytes;
+            if shared_step {
+                batch
+                    .reserve_clip_step(entry.forward.len(), budget)
+                    .map_err(publication)?;
+                batch.clip_steps.push(Vec::new());
+            } else {
+                let tip = (&next.document.project, next.source.as_str());
+                let prior = (&current.project, self.dsl_source.as_str());
+                let step = owner
                     .and_then(|owner| {
-                        delta::local_inverse(
-                            tip,
+                        delta::local_edit(
                             prior,
+                            tip,
                             &ranges,
                             owner,
-                            (next.document.integrity()?, current.integrity()?),
+                            (current.integrity()?, next.document.integrity()?),
                         )
                     })
                     .or_else(|| {
                         let (shape, _) = isolated?;
-                        delta::isolation_pair(
+                        delta::isolation_edit(
                             prior,
                             tip,
                             &ranges,
                             shape,
                             (current.integrity()?, next.document.integrity()?),
-                            delta::PairMode::WithProvisionalInverse,
                         )
-                        .map(|result| {
-                            result.and_then(|pair| {
-                                pair.provisional
-                                    .ok_or_else(|| "Missing isolation inverse".into())
-                            })
-                        })
                     })
-                    .unwrap_or_else(|| delta::inverse(tip, prior, &ranges))
-                    .map_err(publication)?,
-            };
-            batch
-                .push_clip_step(step, SourceLimits::default().document.max_decoded_bytes)
-                .map_err(publication)?;
+                    .unwrap_or_else(|| {
+                        let readers = current
+                            .integrity()
+                            .and_then(delta::Proof::reader)
+                            .zip(next.document.integrity().and_then(delta::Proof::reader));
+                        delta::edit_with_ranges(prior, tip, &ranges, readers)
+                    })
+                    .map_err(publication)?;
+                batch
+                    .push_clip_step(step.bytes, budget)
+                    .map_err(publication)?;
+            }
             batch.clip_entry = Some(entry);
         } else {
             self.undo.push_clip_entry(entry);
@@ -348,14 +364,25 @@ impl AppStateInner {
         &mut self,
     ) -> Result<(String, PreviousDocument), String> {
         let batch = self.transaction.as_ref().ok_or("no active transaction")?;
-        let previous = batch.clip_steps.last();
+        let previous = batch.clip_steps.last().and_then(|step| {
+            if step.is_empty() {
+                Some(batch.clip_entry.as_ref()?.forward.as_slice())
+            } else {
+                Some(step.as_slice())
+            }
+        });
         let index = self.undo.undo.len().checked_sub(batch.clip_undos + 1);
         let base = index.and_then(|index| self.undo.undo.get(index));
         let bytes = previous
-            .or_else(|| base.map(|entry| &entry.inverse))
+            .or_else(|| base.map(|entry| history::reverse_patch(&entry.forward, &entry.inverse)))
             .ok_or("Nothing to undo")?;
         let current = self.authored.as_ref().ok_or("Workspace changed")?;
-        let (candidate, owner) = history::apply_step(bytes, current, &self.dsl_source)?;
+        let (candidate, owner) = history::apply_step(
+            bytes,
+            history::Direction::Reverse,
+            current,
+            &self.dsl_source,
+        )?;
         candidate.check_retained_score(current)?;
         let entry = self.undo.clip_entry_for_owner(
             (

@@ -17,6 +17,32 @@ thread_local! {
     pub(super) static FAIL_ARCHIVE_ACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ActivityStatus {
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+fn activity_payload(
+    binding: &Binding,
+    operation: &str,
+    revision: u64,
+    status: ActivityStatus,
+    calls: &[ExternalCallEntry],
+) -> Value {
+    json!({
+        "session_id": binding.session,
+        "operation": operation,
+        "source": "terminal",
+        "status": status,
+        "revision": revision,
+        "calls": calls,
+    })
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", content = "code", rename_all = "snake_case")]
 pub(super) enum Stage {
@@ -175,6 +201,49 @@ pub(super) fn archive_preview(result: &Value) -> Value {
 }
 
 impl Client<'_> {
+    pub(super) fn publish_activity(
+        &self,
+        binding: &Binding,
+        operation: &str,
+        revision: u64,
+        status: ActivityStatus,
+        calls: &[ExternalCallEntry],
+    ) {
+        if !self.host.standalone() {
+            let external_activity = activity_payload(binding, operation, revision, status, calls);
+            (self.emit_activity)(json!({ "external_activity": external_activity }));
+        }
+    }
+
+    pub(super) fn settle_uncommitted_activity(
+        &self,
+        binding: &Binding,
+        operation: &str,
+        revision: u64,
+        status: ActivityStatus,
+        calls: &[ExternalCallEntry],
+        recovery: bool,
+    ) {
+        match self.host.store.record_terminal_once(
+            &binding.session,
+            operation,
+            "",
+            calls,
+            revision,
+            None,
+            None,
+            recovery,
+        ) {
+            Ok(TerminalArchive::Recorded { meta, .. }) if !self.host.standalone() => {
+                let mut activity = activity_payload(binding, operation, revision, status, calls);
+                activity["meta"] = json!({"updated": meta.updated, "tokens": meta.tokens});
+                (self.emit_activity)(json!({"external_activity": activity}));
+            }
+            Err(error) => log::warn!("[session] archive failed for {operation}: {error}"),
+            _ => {}
+        }
+    }
+
     pub(super) fn settle_document(&self, binding: &Binding, commit: &mut Commit) {
         let mut inner = self.state.lock_inner();
         if commit.host != binding.host {
@@ -331,7 +400,9 @@ impl Client<'_> {
         if commit.audition && commit.archived != Stage::Done {
             *result = archive_preview(result);
         }
-        if let Some((rows, meta)) = recorded_gui {
+        if let Some((rows, meta)) = recorded_gui
+            && !self.host.standalone()
+        {
             let auditions: Vec<Value> = rows
                 .into_iter()
                 .filter(|row| {
@@ -339,21 +410,18 @@ impl Client<'_> {
                         == Some(crate::ai::sessions::MessageKind::Audition)
                 })
                 .collect();
-            (self.emit_activity)(json!({
-                "external_activity": {
-                    "session_id": binding.session,
-                    "operation": operation,
-                    "source": "terminal",
-                    "status": "done",
-                    "revision": commit.version.revision(),
-                    "calls": commit.calls,
-                    "auditions": auditions,
-                    "meta": {
-                        "updated": meta.updated,
-                        "tokens": meta.tokens,
-                    }
-                }
-            }));
+            let mut activity = activity_payload(
+                binding,
+                operation,
+                commit.version.revision(),
+                ActivityStatus::Done,
+                &commit.calls,
+            );
+            activity["meta"] = json!({"updated": meta.updated, "tokens": meta.tokens});
+            if !auditions.is_empty() {
+                activity["auditions"] = json!(auditions);
+            }
+            (self.emit_activity)(json!({"external_activity": activity}));
         }
     }
 }

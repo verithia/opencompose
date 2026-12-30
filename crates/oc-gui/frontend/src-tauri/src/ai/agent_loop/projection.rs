@@ -46,7 +46,12 @@ fn resident_edit(full: &ToolSpec) -> Option<ToolSpec> {
     let mut parameters = full.parameters.clone();
     let definitions = parameters.as_object_mut()?.remove("definitions")?;
     let mut direct = Vec::new();
-    let mut more = vec!["batch", "move_effect", "remove_effect", "sample_settings"];
+    let mut more = vec![
+        "batch (including local DSL replace)",
+        "move_effect",
+        "remove_effect",
+        "sample_settings",
+    ];
     for (key, common) in [
         (
             "EventTransform",

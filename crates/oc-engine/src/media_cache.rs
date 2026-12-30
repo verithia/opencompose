@@ -75,7 +75,7 @@ impl MediaKey {
     /// Stable string used to derive the on-disk file name.
     pub fn stamp(&self) -> String {
         format!(
-            "{}|{}|{}|{}|{:?}",
+            "handle-v1|{}|{}|{}|{}|{:?}",
             self.path.display(),
             self.mtime.0,
             self.mtime.1,
@@ -518,15 +518,18 @@ impl MediaCache {
         }
         let mut peaks = DecodedPeaks::new();
         let decode_start = std::time::Instant::now();
-        let rate = audio_clip::decode_packets(&key.path, |block| {
-            cancellation.check()?;
-            pcm.append(block)?;
-            for packet in block.chunks(4096) {
-                cancellation.check()?;
-                peaks.push(packet);
-            }
-            Ok(())
-        })?;
+        let rate = audio_clip::decode_stamped_packets(
+            &key,
+            || Ok(cancellation.check()?),
+            |block| {
+                pcm.append(block)?;
+                for packet in block.chunks(4096) {
+                    cancellation.check()?;
+                    peaks.push(packet);
+                }
+                Ok(())
+            },
+        )?;
         crate::stage_log::push_worker("whole-source packet decode", decode_start);
         cancellation.check()?;
         let pcm = pcm.finish()?;
